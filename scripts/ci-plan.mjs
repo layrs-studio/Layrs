@@ -3,7 +3,8 @@
 //
 // tested:  a push whose exact commit already passed a run of this workflow
 //          that skipped no job and tested that commit's own tree, as a pull
-//          request head does before a fast-forward merge. Only packaging runs.
+//          request head does before a fast-forward merge. Only packaging runs,
+//          unless the push changes a cache key (see cacheInput).
 // exact:   this run tests the head commit's own tree (see testsExactTree).
 // rust:    the Rust-only jobs read the change. A change confined to the apps
 //          and the browser end-to-end tests skips them.
@@ -80,7 +81,12 @@ const files = changedFiles()?.filter(file => file !== '' && !file.endsWith('.md'
 const rust = files === undefined || files.some(file => !/^(apps|tests\/e2e)\//.test(file));
 const packagingInput = /^(apps\/studio-desktop\/|scripts\/package-|\.github\/workflows\/|Cargo\.lock$)/;
 const packaging = event !== 'pull_request' || files === undefined || files.some(file => packagingInput.test(file));
-const tested = await alreadyPassed();
+// Pull requests restore the caches main saved. A push that changes their keys
+// (dependencies, profiles, toolchain, the workflow, the drill image) runs every
+// gate on main, so the next pull requests start warm.
+const cacheInput = /(^|\/)Cargo\.(toml|lock)$|^rust-toolchain|^\.cargo\/|^\.github\/workflows\/|^scripts\/test-linux-native\.Dockerfile$/;
+const refreshesCaches = files === undefined || files.some(file => cacheInput.test(file));
+const tested = !refreshesCaches && await alreadyPassed();
 
 const outputs = { tested, rust, package: packaging, exact: testsExactTree() };
 console.log(JSON.stringify({ event, changedFiles: files?.length ?? 'all', ...outputs }));
