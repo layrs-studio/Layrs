@@ -55,6 +55,13 @@ jobs:
           BEFORE_SHA: ${{ github.event.before }}
           GITHUB_TOKEN: ${{ github.token }}
 
+      # A later push of this commit reuses this run only if this step ran
+      # (scripts/ci-plan.mjs): a pull request run tests the merge with its
+      # base, whose tree is the head's own only when the merge changed nothing.
+      - name: Tested the exact tree of the head commit
+        if: steps.plan.outputs.exact == 'true'
+        run: git rev-parse 'HEAD^{tree}'
+
   static:
     name: Linux / static gates
     needs: plan

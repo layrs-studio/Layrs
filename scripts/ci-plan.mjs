@@ -2,8 +2,9 @@
 // $GITHUB_OUTPUT. Unknown or unreadable input always selects more jobs, never fewer.
 //
 // tested:  a push whose exact commit already passed a run of this workflow
-//          that skipped no job, as a pull request head does before a
-//          fast-forward merge. Only packaging runs.
+//          that skipped no job and tested that commit's own tree, as a pull
+//          request head does before a fast-forward merge. Only packaging runs.
+// exact:   this run tests the head commit's own tree (see testsExactTree).
 // rust:    the Rust-only jobs read the change. A change confined to the apps
 //          and the browser end-to-end tests skips them.
 // package: build the Windows installer: on pushes and manual runs, or when a
@@ -41,6 +42,16 @@ async function github(path) {
   return response.json();
 }
 
+// A pull request run tests the merge of its head into the base. That merge
+// has the head's exact tree only when it changed nothing; the plan job then
+// runs the step below, and only runs with that step can be reused.
+const exactStep = 'Tested the exact tree of the head commit';
+function testsExactTree() {
+  if (event !== 'pull_request') return true;
+  try { return git('rev-parse', 'HEAD^{tree}') === git('rev-parse', 'HEAD^2^{tree}'); }
+  catch { return false; }
+}
+
 // A run that skipped a job (an apps-only pull request skips the Rust jobs)
 // proves nothing about the gates it skipped, so only complete runs count.
 async function alreadyPassed() {
@@ -51,7 +62,8 @@ async function alreadyPassed() {
       `actions/workflows/${workflow}/runs?head_sha=${env.GITHUB_SHA}&status=success&per_page=100`);
     for (const run of runs.filter(run => String(run.id) !== env.GITHUB_RUN_ID)) {
       const { jobs } = await github(`actions/runs/${run.id}/jobs?per_page=100`);
-      if (jobs.length > 0 && jobs.every(job => job.conclusion === 'success')) {
+      const exact = jobs.some(job => job.steps?.some(step => step.name === exactStep && step.conclusion === 'success'));
+      if (exact && jobs.every(job => job.conclusion === 'success')) {
         console.log(`Commit already passed every gate in run ${run.id} (${run.event})`);
         return true;
       }
@@ -70,7 +82,7 @@ const packagingInput = /^(apps\/studio-desktop\/|scripts\/package-|\.github\/wor
 const packaging = event !== 'pull_request' || files === undefined || files.some(file => packagingInput.test(file));
 const tested = await alreadyPassed();
 
-const outputs = { tested, rust, package: packaging };
+const outputs = { tested, rust, package: packaging, exact: testsExactTree() };
 console.log(JSON.stringify({ event, changedFiles: files?.length ?? 'all', ...outputs }));
 if (env.GITHUB_OUTPUT) {
   appendFileSync(env.GITHUB_OUTPUT, Object.entries(outputs).map(([key, value]) => `${key}=${value}\n`).join(''));
