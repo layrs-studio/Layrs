@@ -35,11 +35,6 @@ pub struct CheckoutEntry {
     pub content: CheckoutContent,
 }
 
-/// Read-only platform validation shared by previews and the materializer.
-pub fn validate_projection(entries: &[CheckoutEntry]) -> io::Result<()> {
-    super::checkout_paths::validate(entries)
-}
-
 /// Identity survives renames, but reopening requires the originally recorded path.
 /// This is a capability for reading only, never an authority to overwrite files.
 pub struct CheckoutReader {
@@ -122,21 +117,6 @@ impl CheckoutReader {
     /// Metadata-only probe for directory-to-leaf writes. Ignored descendants
     /// must not disappear from previews merely because normal capture skips
     /// their bytes. The materializer will refuse nonempty obstructing folders.
-    pub fn untracked_obstructions(
-        &self,
-        before: &[CheckoutEntry],
-        after: &[CheckoutEntry],
-        limits: CheckoutLimits,
-    ) -> io::Result<Vec<String>> {
-        super::checkout_paths::validate(before)?;
-        super::checkout_paths::validate(after)?;
-        self.untracked_obstruction_paths(
-            before.iter().map(|e| e.path.as_str()).collect(),
-            after.iter().map(|e| e.path.as_str()).collect(),
-            limits,
-        )
-    }
-
     pub fn untracked_obstructions_projection(
         &self,
         before: &[CheckoutProjectionEntry],

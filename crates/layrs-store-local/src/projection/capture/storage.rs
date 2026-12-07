@@ -16,17 +16,6 @@ use std::{
 #[cfg(all(windows, test))]
 mod batch_tests;
 
-#[allow(dead_code)]
-pub(super) fn persist(
-    c: &mut Connection,
-    store: &ProjectionStore,
-    state: &VersionedProjection,
-    scan: scan::Scan,
-    faults: &dyn CaptureFaults,
-) -> Result<CapturedPatch> {
-    persist_with_scope(c, store, state, scan, faults, None)
-}
-
 pub(super) fn persist_with_scope(
     c: &mut Connection,
     store: &ProjectionStore,
@@ -833,18 +822,6 @@ pub(in crate::projection) fn stream_file_with_scope(
     verifier.finish().map_err(invalid)?;
     Ok(())
 }
-#[allow(dead_code)]
-pub(in crate::projection) fn read_chunk(
-    c: &Connection,
-    store: &ProjectionStore,
-    file: &CapturedFile,
-    ordinal: usize,
-    expected_chunk: &FileChunk,
-    out: &mut dyn Write,
-) -> Result<()> {
-    read_chunk_with_scope(c, store, file, ordinal, expected_chunk, out, None)
-}
-
 pub(in crate::projection) fn read_chunk_with_scope(
     c: &Connection,
     store: &ProjectionStore,

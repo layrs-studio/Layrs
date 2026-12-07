@@ -48,28 +48,6 @@ pub(in crate::projection) fn scan_with_scope(
     scan_with_mode(store, c, snapshot, scope, LeafOpen::Capture, None)
 }
 
-/// A retained immutable export handle shares only read access. Every scanner
-/// leaf open, including namespace checks and identity reopens, must therefore
-/// avoid the DELETE right requested by the ordinary capture opener.
-#[cfg(windows)]
-#[allow(dead_code)]
-pub(in crate::projection) fn scan_readonly_with_scope(
-    store: &ProjectionStore,
-    c: &rusqlite::Connection,
-    snapshot: &ProjectionSnapshot,
-    _retain: bool,
-    scope: Option<&format::ContentScope<'_>>,
-    cancel: &layrs_vfs::Cancellation,
-) -> Result<Scan> {
-    let check = || {
-        cancel
-            .check()
-            .map_err(super::super::provider::recovery::ProviderBootstrapCause::from)
-            .map_err(Into::into)
-    };
-    scan_with_mode(store, c, snapshot, scope, LeafOpen::Readonly, Some(&check))
-}
-
 /// Filesystem-only interpretation of selected readonly leaves. Snapshot and
 /// selection are DATA: the caller must independently authenticate their SQL
 /// provenance and retain its owner throughout this scan and any later effect.

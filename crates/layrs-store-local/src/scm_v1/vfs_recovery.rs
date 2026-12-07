@@ -791,21 +791,6 @@ impl VfsRecovery {
         self.publish(&format!("endpoint-{id}"), bytes, &NoVfsJournalFaults)
     }
 
-    pub fn endpoint_path(&self, id: &str) -> io::Result<PathBuf> {
-        if id.len() != 36 || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
-            return Err(invalid("invalid VFS endpoint ID"));
-        }
-        Ok(self
-            .store_root
-            .join("metadata/vfs-v1")
-            .join(
-                blake3::hash(self.worktree_id.as_str().as_bytes())
-                    .to_hex()
-                    .as_str(),
-            )
-            .join(format!("endpoint-{id}")))
-    }
-
     /// The provider must independently pin this existing private directory and
     /// require its volume to match the checkout before staging any control file.
     pub fn staging_root(&self) -> io::Result<PathBuf> {

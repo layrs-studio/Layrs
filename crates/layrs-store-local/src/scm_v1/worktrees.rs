@@ -26,8 +26,6 @@ pub trait LocatorPublicationFaults {
         Ok(())
     }
 }
-pub struct NoLocatorPublicationFaults;
-impl LocatorPublicationFaults for NoLocatorPublicationFaults {}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -142,23 +140,6 @@ pub fn retire_worktree(
     PinnedDirectory::open(&metadata)?.sync()?;
     drop(store);
     Ok(())
-}
-
-/// Reserve the existing empty directory without replacing any entry. All
-/// writes are directory-relative and flushed; failure leaves evidence intact.
-pub fn write_locator(
-    root: &Path,
-    store_root: &Path,
-    creation: &WorktreeCreation,
-) -> io::Result<()> {
-    let identity = PinnedDirectory::open(store_root)?.identity_token();
-    write_locator_bound(
-        root,
-        store_root,
-        &identity,
-        creation,
-        &NoLocatorPublicationFaults,
-    )
 }
 
 pub fn write_locator_bound(

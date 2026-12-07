@@ -282,14 +282,6 @@ pub(super) fn retain_pinned_with_scope(
     accept_claim(c, store, lease, kind, owner, &[manifest])?;
     Ok(())
 }
-#[allow(dead_code)]
-pub(super) fn manifest(
-    c: &Connection,
-    store: &ProjectionStore,
-    file: &CapturedFile,
-) -> Result<FileManifest> {
-    manifest_with_scope(c, store, file, None)
-}
 pub(super) fn manifest_with_scope(
     c: &Connection,
     store: &ProjectionStore,

@@ -53,7 +53,6 @@ pub(crate) fn canonical_receipt_json<T: serde::Serialize>(receipt: &T) -> Result
 }
 
 /// Validates a receipt loaded from SQLite before it is used for replay.
-#[allow(dead_code)] // Wave 3D apply_batch consumes this replay-boundary helper.
 pub(crate) fn validate_canonical_receipt_json(receipt_json: &str) -> Result<serde_json::Value> {
     let value: serde_json::Value = serde_json::from_str(receipt_json).map_err(|error| {
         ScmSchemaError::InvalidMetadata(format!(

@@ -224,28 +224,6 @@ pub fn recovery_pending(store: &NativeStoreOpen, worktree: &WorktreeId) -> io::R
     store.connection().map_err(error)?.query_row("SELECT EXISTS(SELECT 1 FROM recovery_operations WHERE worktree_id=?1 AND recovery_type IN ('materialize','restore') AND state <> 'completed')",[worktree.as_str()],|r|r.get(0)).map_err(error)
 }
 
-/// All paths are relative canonical repository paths. The caller must capture
-/// current work into CAS first and prepare a batch against that exact state.
-pub fn apply_checkout(
-    store_root: &Path,
-    worktree_id: &WorktreeId,
-    before: &[CheckoutEntry],
-    after: &[CheckoutEntry],
-    batch: &WriteBatch,
-    faults: &dyn MaterializationFaults,
-) -> io::Result<ApplyBatchOutcome> {
-    let identity = PinnedDirectory::open(store_root)?.identity_token();
-    apply_checkout_bound(
-        store_root,
-        &identity,
-        worktree_id,
-        before,
-        after,
-        batch,
-        faults,
-    )
-}
-
 pub fn apply_checkout_bound(
     store_root: &Path,
     store_identity: &str,

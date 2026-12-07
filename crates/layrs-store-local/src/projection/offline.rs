@@ -384,15 +384,6 @@ fn preparation_dependencies(
     Ok(dependencies)
 }
 
-#[allow(dead_code)]
-pub(super) fn availability(
-    c: &Connection,
-    store: &ProjectionStore,
-    lease: &shared::Lease,
-    request: &AvailabilityRequest,
-) -> Result<ProjectionAvailability> {
-    availability_with_scope(c, store, lease, request, None)
-}
 pub(super) fn availability_with_scope(
     c: &Connection,
     store: &ProjectionStore,
@@ -1095,15 +1086,6 @@ impl ProjectionStore {
     }
 }
 
-#[allow(dead_code)]
-pub(super) fn restore_targets(
-    c: &Connection,
-    store: &ProjectionStore,
-    version: &ProjectionVersion,
-    paths: &[RepoPath],
-) -> Result<BTreeMap<RepoPath, Option<CapturedFile>>> {
-    restore_targets_with_scope(c, store, version, paths, None)
-}
 pub(super) fn restore_targets_with_scope(
     c: &Connection,
     store: &ProjectionStore,
