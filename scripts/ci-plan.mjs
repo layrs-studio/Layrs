@@ -77,17 +77,22 @@ async function alreadyPassed() {
 }
 
 const files = changedFiles()?.filter(file => file !== '' && !file.endsWith('.md'));
-// The root Cargo workspace reads no file under apps/ or tests/e2e/.
-const rust = files === undefined || files.some(file => !/^(apps|tests\/e2e)\//.test(file));
+// Toolchain and Cargo configuration files at any depth: rustup and Cargo read
+// them from the directory a build runs in, and the Rust cache keys hash them.
+const toolchainInput = /(^|\/)(rust-toolchain(\.toml)?|\.cargo\/config(\.toml)?)$/;
+// The root Cargo workspace reads no other file under apps/ or tests/e2e/.
+const rust = files === undefined
+  || files.some(file => !/^(apps|tests\/e2e)\//.test(file) || toolchainInput.test(file));
 const packagingInput = /^(apps\/studio-desktop\/|scripts\/package-|\.github\/workflows\/|Cargo\.lock$)/;
 const packaging = event !== 'pull_request' || files === undefined || files.some(file => packagingInput.test(file));
 // Pull requests restore the caches main saved. A push that changes their keys
 // (dependencies, profiles, toolchain, the workflow, the drill image) is never
 // reused: main runs its gates again and saves new caches, so the next pull
-// requests start warm. The Rust-only jobs cache the root workspace, whose key
-// inputs all lie outside apps/, so `rust` selects them whenever those change.
-const cacheInput = /(^|\/)Cargo\.(toml|lock)$|^rust-toolchain|^\.cargo\/|^\.github\/workflows\/|^scripts\/test-linux-native\.Dockerfile$/;
-const refreshesCaches = files === undefined || files.some(file => cacheInput.test(file));
+// requests start warm. The Rust-only jobs cache the root workspace, whose
+// manifests all lie outside apps/, so `rust` selects them whenever their key
+// changes.
+const cacheInput = /(^|\/)Cargo\.(toml|lock)$|^\.github\/workflows\/|^scripts\/test-linux-native\.Dockerfile$/;
+const refreshesCaches = files === undefined || files.some(file => cacheInput.test(file) || toolchainInput.test(file));
 const tested = !refreshesCaches && await alreadyPassed();
 
 const outputs = { tested, rust, package: packaging, exact: testsExactTree() };
