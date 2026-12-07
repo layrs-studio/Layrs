@@ -82,8 +82,10 @@ const rust = files === undefined || files.some(file => !/^(apps|tests\/e2e)\//.t
 const packagingInput = /^(apps\/studio-desktop\/|scripts\/package-|\.github\/workflows\/|Cargo\.lock$)/;
 const packaging = event !== 'pull_request' || files === undefined || files.some(file => packagingInput.test(file));
 // Pull requests restore the caches main saved. A push that changes their keys
-// (dependencies, profiles, toolchain, the workflow, the drill image) runs every
-// gate on main, so the next pull requests start warm.
+// (dependencies, profiles, toolchain, the workflow, the drill image) is never
+// reused: main runs its gates again and saves new caches, so the next pull
+// requests start warm. The Rust-only jobs cache the root workspace, whose key
+// inputs all lie outside apps/, so `rust` selects them whenever those change.
 const cacheInput = /(^|\/)Cargo\.(toml|lock)$|^rust-toolchain|^\.cargo\/|^\.github\/workflows\/|^scripts\/test-linux-native\.Dockerfile$/;
 const refreshesCaches = files === undefined || files.some(file => cacheInput.test(file));
 const tested = !refreshesCaches && await alreadyPassed();

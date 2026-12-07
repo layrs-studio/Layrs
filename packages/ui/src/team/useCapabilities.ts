@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { SpaceCapabilities, SpaceCapabilityFlags } from "../api/catalog-types";
 
 /**
@@ -14,9 +14,13 @@ export function useCapabilities(scope: string, load?: () => Promise<SpaceCapabil
   const [loading, setLoading] = useState(Boolean(load));
   const generation = useRef(0);
   const loader = useRef(load);
-  loader.current = load;
   const scopeRef = useRef(scope);
-  scopeRef.current = scope;
+  // Synced on commit, before the scope effect below: a render React discards
+  // must not leave its scope for `reload` to read.
+  useLayoutEffect(() => {
+    loader.current = load;
+    scopeRef.current = scope;
+  });
 
   const reload = useCallback(async () => {
     const current = ++generation.current;
