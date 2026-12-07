@@ -13,6 +13,14 @@ const suites = [
   ['native_sync_v3', 'real_service_provision_upload_advance_replay_concurrency_fetch_and_revoke'],
   ['native_clients_v3', 'two_native_clients_publish_clone_receive_divergence_and_local_operations'],
 ];
+// CI runs the slow two-client scenario in a job of its own: `--part=clients`
+// runs only it, `--part=services` every other suite, no flag runs all of them.
+const part = process.argv.find(arg => arg.startsWith('--part='))?.slice('--part='.length);
+if (part !== undefined && part !== 'clients' && part !== 'services') {
+  throw new Error(`Unknown --part=${part}; use clients or services`);
+}
+const selected = suites.filter(([suite]) =>
+  part === undefined || (suite === 'native_clients_v3') === (part === 'clients'));
 if (Object.keys(process.env).some(name => name.startsWith('LAYRS_TEST_') && name.endsWith('_ONLY'))) {
   throw new Error('Remove targeted LAYRS_TEST_*_ONLY modes before full native PostgreSQL qualification');
 }
@@ -22,7 +30,7 @@ const buildArgs = ['build', '--locked', '-p', 'layrs-weave', '--bin', 'layrs-len
 if (process.argv.includes('--offline')) buildArgs.push('--offline');
 const worker = spawnSync('cargo', buildArgs, { windowsHide: true, stdio: 'inherit' });
 if (worker.error || worker.status !== 0) process.exit(worker.status ?? 1);
-for (const [suite, test] of suites) {
+for (const [suite, test] of selected) {
   const args = ['test', '--locked'];
   if (process.argv.includes('--offline')) args.push('--offline');
   args.push('-p', 'layrs-server', '--test', suite, '--', '--exact', test,
@@ -42,4 +50,4 @@ for (const [suite, test] of suites) {
     throw new Error(`Mandatory PostgreSQL fixture ${suite}::${test} did not execute exactly once`);
   }
 }
-console.log(`${suites.length} native PostgreSQL integration suites executed; none skipped`);
+console.log(`${selected.length} of ${suites.length} native PostgreSQL integration suites executed; none skipped`);

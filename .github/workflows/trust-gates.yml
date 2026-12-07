@@ -13,11 +13,50 @@ concurrency:
   group: trust-gates-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Independent gates run as parallel jobs; each one restores its own Rust cache.
+# Line tables keep backtraces with file and line while cutting link time and
+# cache size; debug assertions and overflow checks are unchanged.
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
 jobs:
-  linux-postgres-web:
-    name: Linux / static, PostgreSQL, Web
+  static:
+    name: Linux / static gates
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24.11.1
+
+      - name: Set up Rust
+        run: rustup toolchain install 1.85.0 --profile minimal --component clippy,rustfmt --no-self-update
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install pnpm
+        run: npm install --global pnpm@9.15.0
+
+      - name: Install workspace
+        run: pnpm install --frozen-lockfile
+
+      - name: Static trust gates
+        run: pnpm check
+
+      - name: Lens package contract tests
+        run: pnpm test:packages
+
+  rust:
+    name: Linux / Rust workspace and PostgreSQL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     services:
       postgres:
         image: postgres:16.14-alpine3.23
@@ -39,31 +78,23 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Node.js
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
-        with:
-          node-version: 24.11.1
-
       - name: Set up Rust
-        run: rustup toolchain install 1.85.0 --profile minimal --component clippy,rustfmt --no-self-update
+        run: rustup toolchain install 1.85.0 --profile minimal --no-self-update
 
-      - name: Install pnpm
-        run: npm install --global pnpm@9.15.0
-
-      - name: Install workspace
-        run: pnpm install --frozen-lockfile
-
-      - name: Static trust gates
-        run: pnpm check
-
-      - name: Lens package contract tests
-        run: pnpm test:packages
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build supervised native Lens worker
         run: cargo build --locked -p layrs-weave --bin layrs-lens-worker
 
-      - name: Rust workspace with mandatory PostgreSQL
-        run: cargo test --workspace -- --test-threads=1
+      # Crates without a database run their tests in parallel, as they do on
+      # developer machines.
+      - name: Rust workspace without the database crates
+        run: cargo test --locked --workspace --exclude layrs-server --exclude layrs-store-server
+
+      # The database crates share one PostgreSQL service and stay serial.
+      - name: Server crates with mandatory PostgreSQL
+        run: cargo test --locked -p layrs-server -p layrs-store-server -- --test-threads=1
         env:
           DATABASE_URL: postgres://layrs:layrs@127.0.0.1:5432/layrs_test
           LAYRS_TEST_DATABASE_URL: postgres://layrs:layrs@127.0.0.1:5432/layrs_test
@@ -71,23 +102,84 @@ jobs:
           LAYRS_REQUIRE_TEST_DATABASE: "1"
           RUST_TEST_THREADS: "1"
 
-      - name: Install PostgreSQL and browser prerequisites
+  native-postgres:
+    name: Linux / native PostgreSQL (${{ matrix.part }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [services, clients]
+    services:
+      postgres:
+        image: postgres:16.14-alpine3.23
+        env:
+          POSTGRES_DB: layrs_test
+          POSTGRES_USER: layrs
+          POSTGRES_PASSWORD: layrs
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U layrs -d layrs_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24.11.1
+
+      - name: Set up Rust
+        run: rustup toolchain install 1.85.0 --profile minimal --no-self-update
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.part }}
+
+      - name: Install PostgreSQL client
         run: |
           sudo apt-get update
           sudo apt-get install --yes postgresql-client
-          ./node_modules/.bin/playwright install --with-deps chromium
 
       - name: Test native fresh install, extensions and legacy refusal
-        run: pnpm test:migrations:upgrade
+        if: matrix.part == 'services'
+        run: node scripts/test-migration-upgrade.mjs
         env:
           LAYRS_TEST_DATABASE_URL: postgres://layrs:layrs@127.0.0.1:5432/layrs_test
           LAYRS_TEST_DATABASE_ISOLATED: "1"
 
       - name: Mandatory native identity, maintenance and concurrent TLS clients
-        run: node scripts/test-native-postgres.mjs
+        run: node scripts/test-native-postgres.mjs --part=${{ matrix.part }}
         env:
           LAYRS_TEST_DATABASE_URL: postgres://layrs:layrs@127.0.0.1:5432/layrs_test
           LAYRS_TEST_DATABASE_ISOLATED: "1"
+
+  linux-drills:
+    name: Linux / disk-full and GC drills
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24.11.1
+
+      - name: Set up Rust
+        run: rustup toolchain install 1.85.0 --profile minimal --no-self-update
+
+      # The drill containers run without network and read crates from the host.
+      - name: Fetch Rust workspace dependencies
+        run: cargo fetch --locked
 
       - name: Actual Linux disk-full refusal and recovery
         run: |
@@ -100,6 +192,52 @@ jobs:
         run: |
           docker pull postgres:17.6-bookworm
           LAYRS_LINUX_CARGO_REGISTRY="$HOME/.cargo/registry" node scripts/test-linux-gc.mjs
+
+  web:
+    name: Linux / Studio Web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16.14-alpine3.23
+        env:
+          POSTGRES_DB: layrs_test
+          POSTGRES_USER: layrs
+          POSTGRES_PASSWORD: layrs
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U layrs -d layrs_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24.11.1
+
+      - name: Set up Rust
+        run: rustup toolchain install 1.85.0 --profile minimal --no-self-update
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install pnpm
+        run: npm install --global pnpm@9.15.0
+
+      - name: Install workspace
+        run: pnpm install --frozen-lockfile
+
+      - name: Install PostgreSQL and browser prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes postgresql-client
+          ./node_modules/.bin/playwright install --with-deps chromium
 
       - name: Renderer UI suites
         run: pnpm test:e2e:renderer
@@ -121,10 +259,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  windows-desktop-native:
-    name: Windows / Tauri native Desktop
+  windows-package:
+    name: Windows / Tauri shell and package
     runs-on: windows-2022
-    timeout-minutes: 90
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -138,6 +276,13 @@ jobs:
       - name: Set up Rust
         shell: pwsh
         run: rustup toolchain install 1.85.0 --profile minimal --component clippy,rustfmt --no-self-update
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            apps/studio-desktop/src-tauri -> target
 
       - name: Install pnpm
         run: npm install --global pnpm@9.15.0
@@ -172,6 +317,37 @@ jobs:
             dist/desktop/manifest.json
           if-no-files-found: error
           retention-days: 14
+
+  windows-native-ui:
+    name: Windows / native Desktop UI
+    runs-on: windows-2022
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24.11.1
+
+      - name: Set up Rust
+        shell: pwsh
+        run: rustup toolchain install 1.85.0 --profile minimal --no-self-update
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            apps/studio-desktop/src-tauri -> ../../../target/studio-desktop-e2e
+
+      - name: Install pnpm
+        run: npm install --global pnpm@9.15.0
+
+      - name: Install workspace
+        run: pnpm install --frozen-lockfile
 
       # The UI fixture waits for a running app, not a cold Rust compilation.
       - name: Precompile native Desktop harness and Lens worker
