@@ -431,9 +431,12 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       # The UI fixture waits for a running app, not a cold Rust compilation.
+      # Each build matches the suite's own invocation: building two packages in
+      # one command unifies their features and makes the suite rebuild.
       - name: Precompile native Desktop harness, TLS fixture and Lens worker
         run: |
-          cargo build --locked -p layrs-weave --bin layrs-lens-worker -p layrs-server --example native_ui_fixture
+          cargo build --locked -p layrs-weave --bin layrs-lens-worker
+          cargo build --locked -p layrs-server --example native_ui_fixture
           cargo build --locked --manifest-path apps/studio-desktop/src-tauri/Cargo.toml --target-dir target/studio-desktop-e2e
 
       # The runner's own PostgreSQL starts in seconds; a fresh initdb took two
