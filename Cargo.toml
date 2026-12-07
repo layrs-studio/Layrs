@@ -34,3 +34,9 @@ version = "0.0.0"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
+
+# Tests build with the dev profile. Optimizing third-party crates (hashing,
+# compression, TLS, the WASM runtime) shortens test runs; workspace crates keep
+# the unoptimized debug build. Debug assertions and overflow checks stay on.
+[profile.dev.package."*"]
+opt-level = 2
