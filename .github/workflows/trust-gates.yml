@@ -475,6 +475,12 @@ jobs:
           CARGO_TARGET_DIR="$(cygpath -w "$PWD/src-tauri/target/e2e")" \
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="node -e 0" \
             node_modules/.bin/tauri dev --no-watch --config src-tauri/tauri.e2e.conf.json
+          # Tauri's codegen writes files into the build script's OUT_DIR while the
+          # app compiles, after the start time Cargo records for that build, so the
+          # first test would rebuild the app. Date them to the build script's run.
+          for run in src-tauri/target/e2e/debug/build/layrs-studio-desktop-*/; do
+            if [ -f "$run/output" ]; then find "$run/out" -type f -exec touch -r "$run/output" {} +; fi
+          done
           wait "$fixture"
 
       # The runner's own PostgreSQL starts in seconds; a fresh initdb took two
