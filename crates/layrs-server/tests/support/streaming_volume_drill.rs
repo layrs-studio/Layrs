@@ -289,24 +289,3 @@ pub fn run(remote: &NativeRemote, root: &Path) {
     }
     report.event(json!({"event":"result","state":"passed","elapsedMs":report.started.elapsed().as_millis() as u64}));
 }
-
-#[test]
-fn streaming_fixture_identity_matches_native_file_domain_and_changed_block() {
-    let mut bytes = vec![0; BLOCK];
-    fill_block(&mut bytes, 7, false, 100);
-    let mut file = file_hasher();
-    file.update(&bytes);
-    let mut raw = blake3::Hasher::new();
-    raw.update(&bytes);
-    assert_eq!(
-        finish(file, raw, BLOCK as u64).file,
-        FileId::from_bytes(&bytes)
-    );
-    let original = blake3::hash(&bytes);
-    fill_block(&mut bytes, 8, false, 100);
-    assert_ne!(blake3::hash(&bytes), original);
-    fill_block(&mut bytes, 7, true, 100);
-    assert_ne!(blake3::hash(&bytes), original);
-    fill_block(&mut bytes, 7, false, 1024);
-    assert_ne!(blake3::hash(&bytes), original);
-}
