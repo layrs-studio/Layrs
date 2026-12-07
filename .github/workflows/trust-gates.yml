@@ -18,6 +18,9 @@ concurrency:
   cancel-in-progress: true
 
 # Independent gates run as parallel jobs; each one restores its own Rust cache.
+# rust-cache keys hash only the dependency sections of Cargo.toml: bump every
+# `prefix-key` when a Cargo profile changes, or each run rebuilds the
+# dependencies against a stale cache that it never replaces.
 # Line tables keep backtraces with file and line while cutting link time and
 # cache size; debug assertions and overflow checks are unchanged.
 env:
@@ -73,6 +76,8 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
 
       - name: Install pnpm
         run: npm install --global pnpm@9.15.0
@@ -122,6 +127,8 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
 
       # mold links the ~130 test binaries faster than the default linker.
       - name: Set up mold
@@ -185,6 +192,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: v1-rust
           key: ${{ matrix.part }}
 
       - name: Install PostgreSQL client
@@ -256,6 +264,13 @@ jobs:
           docker pull postgres:17.6-bookworm
           LAYRS_LINUX_CARGO_REGISTRY="$HOME/.cargo/registry" node scripts/test-linux-gc.mjs
 
+      # The containers build as root, and the cache saves as the runner user.
+      # Incremental session data is private to root and useless to a cache.
+      - name: Hand the drill build to the cache
+        run: |
+          sudo rm -rf ~/linux-drill-target/debug/incremental
+          sudo chown -R "$(id -u):$(id -g)" ~/linux-drill-target
+
   web:
     name: Linux / Studio Web
     needs: plan
@@ -291,6 +306,8 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
 
       - name: Install pnpm
         run: npm install --global pnpm@9.15.0
@@ -347,6 +364,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: v1-rust
           workspaces: |
             . -> target
             apps/studio-desktop/src-tauri -> target
@@ -420,6 +438,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: v1-rust
           workspaces: |
             . -> target
             apps/studio-desktop/src-tauri -> ../../../target/studio-desktop-e2e
