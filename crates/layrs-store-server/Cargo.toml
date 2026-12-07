@@ -12,7 +12,7 @@ blake3 = "1"
 bytes = "1"
 futures-core = "0.3"
 fs2 = "0.4"
-futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hmac = "0.12"
 layrs-core = { path = "../layrs-core" }
 layrs-graph = { path = "../layrs-graph" }

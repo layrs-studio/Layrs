@@ -1725,7 +1725,6 @@ dependencies = [
  "layrs-vfs",
  "layrs-weave",
  "reqwest",
- "rusqlite",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -1818,12 +1817,14 @@ dependencies = [
  "layrs-sync",
  "layrs-vfs",
  "layrs-weave",
+ "libc",
  "rusqlite",
  "serde",
  "serde_jcs",
  "serde_json",
  "time",
  "windows-sys 0.61.2",
+ "zstd",
 ]
 
 [[package]]
@@ -1856,13 +1857,11 @@ dependencies = [
 name = "layrs-sync"
 version = "0.0.0"
 dependencies = [
- "base64 0.22.1",
  "blake3",
  "layrs-core",
  "serde",
  "serde_jcs",
  "serde_json",
- "time",
  "url",
 ]
 
