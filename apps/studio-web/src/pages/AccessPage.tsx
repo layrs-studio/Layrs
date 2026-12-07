@@ -11,7 +11,7 @@ export function AccessPage() {
         title="Accès aux fichiers"
         description="Qui peut lire ou modifier chaque fichier. Choisissez une personne, puis un chemin pour comprendre ou changer son accès."
       />
-      {context.capabilities.loading && !context.capabilities.value ? <Loading label="Lecture de vos droits sur le projet…" /> : <AccessContent context={context} />}
+      {context.capabilities.initialLoad ? <Loading label="Lecture de vos droits sur le projet…" /> : <AccessContent context={context} />}
     </div>
   );
 }

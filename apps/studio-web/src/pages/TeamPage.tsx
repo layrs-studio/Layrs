@@ -29,7 +29,7 @@ export function TeamPage({ section }: { section?: string }) {
           ))
         }
       />
-      {context.capabilities.loading && !context.capabilities.value ? <Loading label="Lecture de vos droits sur le projet…" /> : <TeamContent tab={tab} context={context} />}
+      {context.capabilities.initialLoad ? <Loading label="Lecture de vos droits sur le projet…" /> : <TeamContent tab={tab} context={context} />}
     </div>
   );
 }

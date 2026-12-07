@@ -55,7 +55,7 @@ export function ProjectSettingsPage({ section, layer }: { section?: string; laye
           </ul>
         </nav>
         <div>
-          {context.capabilities.loading && !context.capabilities.value ? (
+          {context.capabilities.initialLoad ? (
             <Loading label="Lecture de vos droits sur le projet…" />
           ) : (
             <SettingsContent section={current} layer={layer} context={context} onDirtyChange={setDirty} />

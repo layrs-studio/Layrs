@@ -148,7 +148,7 @@ function Team({ context, detail, isAdmin }: { context: RemoteTeam; detail: strin
       <PageHeader title="Équipe et accès" description="Personnes, invitations, équipes et activité du projet."
         aside={context.capabilities.flags && <Badge tone={context.capabilities.flags.manageMembers ? "accent" : "info"}>{context.capabilities.flags.manageMembers ? "Administration du projet" : "Consultation"}</Badge>} />
       {isAdmin && <p><Button size="sm" onClick={() => navigate(`${path}/admin`)}>Administration de l’instance</Button></p>}
-      {context.capabilities.loading && !context.capabilities.value ? <Loading label="Lecture de vos droits…" /> : (
+      {context.capabilities.initialLoad ? <Loading label="Lecture de vos droits…" /> : (
         <Tabs label="Équipe et accès" value={current} onChange={go} items={[
           { id: "members", label: "Membres" },
           { id: "invitations", label: "Invitations" },
@@ -245,7 +245,7 @@ function Access({ context }: { context: RemoteTeam }) {
   const directory = useDirectory({ scope: context.scope, administration: context.administration, policy: context.policy,
     instanceAdmin: context.who?.instance_administrator === true, self: context.self, administer: context.capabilities.flags?.managePolicy ?? null });
   return <div className="layrs-page"><PageHeader title="Accès aux fichiers" description="Droits de lecture et de modification pour chaque chemin." />
-    {context.capabilities.loading && !context.capabilities.value ? <Loading label="Lecture de vos droits…" /> :
+    {context.capabilities.initialLoad ? <Loading label="Lecture de vos droits…" /> :
       <AccessPanel scope={context.scope} directory={directory} policy={context.policy} loadContext={context.loadContext} loadPage={context.loadPage}
         self={context.self} projectName={context.projectName} canChange={context.capabilities.flags?.managePolicy ?? null}
         recoverPendingPolicy={() => context.policy<{ preview: PolicyPreview | null }>({ action: "readPendingPolicy" }).then((result) => result.preview)}
@@ -304,7 +304,7 @@ function RemoteSettings({ context, detail }: { context: RemoteTeam; detail: stri
     <Tabs label="Réglages sur le serveur" value={current} onChange={(next) => navigate(`${path}/${next}`)}
       items={[{ id: "general", label: "Général" }, { id: "protections", label: "Protections" }, { id: "automations", label: "Automatisations" },
         { id: "webhooks", label: "Webhooks" }, { id: "advanced", label: "Avancé" }, { id: "lenses", label: "Lenses" }]}>
-      {context.capabilities.loading && !context.capabilities.value ? <Loading label="Lecture de vos droits…" /> : panel[current]}
+      {context.capabilities.initialLoad ? <Loading label="Lecture de vos droits…" /> : panel[current]}
     </Tabs></div>;
 }
 

@@ -19,7 +19,13 @@ export async function nativeUiProxy(fixture, directory) {
         const upstream = request(new URL(url.pathname + url.search, fixture.origin), {
           method: incoming.method, headers, ca: fixture.caPem, rejectUnauthorized: true, timeout: 120_000,
         }, response => { outgoing.writeHead(response.statusCode, response.headers); response.pipe(outgoing); });
-        upstream.on('error', () => { if (!outgoing.headersSent) outgoing.writeHead(502); outgoing.end(); });
+        // A 502 here fails a UI read for reasons outside the product; name it in
+        // the log (method, path and error code only, never headers or bodies).
+        upstream.on('error', error => {
+          console.error(`Native UI proxy: ${incoming.method} ${url.pathname} failed upstream (${error.code ?? error.message})`);
+          if (!outgoing.headersSent) outgoing.writeHead(502);
+          outgoing.end();
+        });
         upstream.on('timeout', () => upstream.destroy());
         incoming.pipe(upstream);
         return;
