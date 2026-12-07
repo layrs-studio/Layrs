@@ -36,7 +36,9 @@ declare global {
 
 const repoRoot = process.cwd();
 const desktopAppDir = resolve(repoRoot, "apps/studio-desktop");
-const desktopE2eCargoTargetDir = resolve(repoRoot, "target", "studio-desktop-e2e");
+// Outside the root `target/`: cleaning that directory for a cache would prune
+// the Desktop-only dependencies of a nested one.
+const desktopE2eCargoTargetDir = resolve(desktopAppDir, "src-tauri", "target", "e2e");
 const nativeWindowSize = { width: 1920, height: 1080 };
 
 export async function launchNativeTauriDesktop(
@@ -296,7 +298,7 @@ async function stopStaleE2eDesktopProcesses() {
     [
       "-NoProfile",
       "-Command",
-      "Get-Process -Name layrs-studio-desktop -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*target*studio-desktop-e2e*' } | Stop-Process -Force"
+      "Get-Process -Name layrs-studio-desktop -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*src-tauri*target*e2e*' } | Stop-Process -Force"
     ],
     {
       stdio: "ignore",

@@ -448,7 +448,7 @@ jobs:
           prefix-key: v1-rust
           workspaces: |
             . -> target
-            apps/studio-desktop/src-tauri -> ../../../target/studio-desktop-e2e
+            apps/studio-desktop/src-tauri -> target/e2e
 
       - name: Install pnpm
         run: npm install --global pnpm@9.15.0
@@ -463,15 +463,22 @@ jobs:
         run: |
           cargo build --locked -p layrs-weave --bin layrs-lens-worker
           cargo build --locked -p layrs-server --example native_ui_fixture
-          cargo build --locked --manifest-path apps/studio-desktop/src-tauri/Cargo.toml --target-dir target/studio-desktop-e2e
+          cargo build --locked --manifest-path apps/studio-desktop/src-tauri/Cargo.toml --target-dir apps/studio-desktop/src-tauri/target/e2e
 
       # The runner's own PostgreSQL starts in seconds; a fresh initdb took two
-      # minutes. Its credentials are the image's documented defaults.
+      # minutes. Its credentials are the image's documented defaults. Its data
+      # sits on the slow system disk, and this disposable database needs no
+      # crash durability: commits stop waiting for disk flushes.
       - name: Start PostgreSQL
         shell: pwsh
         run: |
           Set-Service postgresql-x64-14 -StartupType Manual
           Start-Service postgresql-x64-14
+          $env:PGPASSWORD = 'root'
+          & "$env:PGBIN\psql.exe" -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 `
+            -c "ALTER SYSTEM SET fsync = off" -c "ALTER SYSTEM SET synchronous_commit = off" `
+            -c "ALTER SYSTEM SET full_page_writes = off" -c "SELECT pg_reload_conf()"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Native Desktop UI suite
         run: node scripts/test-native-ui-ci.mjs desktop
