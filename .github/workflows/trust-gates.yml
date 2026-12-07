@@ -461,11 +461,21 @@ jobs:
       # The UI fixture waits for a running app, not a cold Rust compilation.
       # Each build matches the suite's own invocation: building two packages in
       # one command unifies their features and makes the suite rebuild.
-      - name: Precompile native Desktop harness, TLS fixture and Lens worker
+      # `tauri dev` builds the Desktop app with the suite's configuration, as each
+      # test launches it: Cargo rebuilds the app when that configuration changes.
+      # The no-op runner ends `tauri dev` once the app is built. The app's build
+      # script reads the Lens worker; the TLS fixture builds alongside the app.
+      - name: Precompile Lens worker, TLS fixture and native Desktop app
+        shell: bash
         run: |
           cargo build --locked -p layrs-weave --bin layrs-lens-worker
-          cargo build --locked -p layrs-server --example native_ui_fixture
-          cargo build --locked --manifest-path apps/studio-desktop/src-tauri/Cargo.toml --target-dir apps/studio-desktop/src-tauri/target/e2e
+          cargo build --locked -p layrs-server --example native_ui_fixture &
+          fixture=$!
+          cd apps/studio-desktop
+          CARGO_TARGET_DIR="$(cygpath -w "$PWD/src-tauri/target/e2e")" \
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="node -e 0" \
+            node_modules/.bin/tauri dev --no-watch --config src-tauri/tauri.e2e.conf.json
+          wait "$fixture"
 
       # The runner's own PostgreSQL starts in seconds; a fresh initdb took two
       # minutes. Its credentials are the image's documented defaults.

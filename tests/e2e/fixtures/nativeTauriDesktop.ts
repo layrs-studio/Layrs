@@ -1,7 +1,7 @@
 import { chromium, expect, type Browser, type Page, type TestInfo } from "@playwright/test";
 import { spawn, spawnSync, type ChildProcessByStdio } from "node:child_process";
 import type { Readable } from "node:stream";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { dirname, resolve } from "node:path";
 
@@ -39,6 +39,10 @@ const desktopAppDir = resolve(repoRoot, "apps/studio-desktop");
 // Outside the root `target/`: cleaning that directory for a cache would prune
 // the Desktop-only dependencies of a nested one.
 const desktopE2eCargoTargetDir = resolve(desktopAppDir, "src-tauri", "target", "e2e");
+// Every launch passes this same configuration: Cargo rebuilds the app whenever
+// the configuration given to `tauri dev` changes, and CI precompiles with it.
+// The app applies the per-launch title and window size from the environment.
+const e2eTauriConfigPath = resolve(desktopAppDir, "src-tauri", "tauri.e2e.conf.json");
 const nativeWindowSize = { width: 1920, height: 1080 };
 
 export async function launchNativeTauriDesktop(
@@ -46,17 +50,17 @@ export async function launchNativeTauriDesktop(
   options: NativeTauriDesktopOptions = {}
 ): Promise<NativeTauriDesktop> {
   const debugPort = await freePort();
-  const desktopPort = await freePort();
   const stateRoot = testInfo.outputPath("native-tauri-state");
   await mkdir(stateRoot, { recursive: true });
 
   const logs: string[] = [];
   const visual = options.visual ?? process.env.LAYRS_E2E_VISUAL !== "0";
   const instanceId = makeInstanceId(testInfo);
-  const desktopUrl = `http://127.0.0.1:${desktopPort}`;
-  const configPath = await writeE2eTauriConfig(stateRoot, desktopPort, instanceId);
+  const desktopUrl: string = JSON.parse(await readFile(e2eTauriConfigPath, "utf8")).build.devUrl;
   await stopStaleE2eDesktopProcesses();
-  const child = spawnTauriDev(debugPort, desktopPort, instanceId, configPath, stateRoot, logs, options, visual);
+  // The frontend port is fixed, so launches run one at a time.
+  await waitForFreePort(Number(new URL(desktopUrl).port), 15_000);
+  const child = spawnTauriDev(debugPort, instanceId, stateRoot, logs, options, visual);
 
   let browser: Browser | undefined;
   try {
@@ -125,9 +129,7 @@ async function hasRealTauriInvoke(page: Page): Promise<boolean> {
 
 function spawnTauriDev(
   debugPort: number,
-  desktopPort: number,
   instanceId: string,
-  configPath: string,
   stateRoot: string,
   logs: string[],
   options: NativeTauriDesktopOptions,
@@ -148,7 +150,6 @@ function spawnTauriDev(
     ...isolatedAppEnv,
     ...(options.selectedFolder ? { LAYRS_E2E_SELECTED_FOLDER: options.selectedFolder } : {}),
     CARGO_TARGET_DIR: desktopE2eCargoTargetDir,
-    LAYRS_E2E_DESKTOP_PORT: String(desktopPort),
     LAYRS_E2E_INSTANCE_ID: instanceId,
     LAYRS_E2E_WINDOW_SIZE: `${nativeWindowSize.width}x${nativeWindowSize.height}`,
     WEBVIEW2_USER_DATA_FOLDER: resolve(stateRoot, "WebView2"),
@@ -167,8 +168,8 @@ function spawnTauriDev(
   const child = spawn(
     process.platform === "win32" ? "cmd.exe" : "pnpm",
     process.platform === "win32"
-      ? ["/d", "/s", "/c", "node_modules\\.bin\\tauri.CMD", "dev", "--no-watch", "--config", configPath]
-      : ["tauri", "dev", "--no-watch", "--config", configPath],
+      ? ["/d", "/s", "/c", "node_modules\\.bin\\tauri.CMD", "dev", "--no-watch", "--config", e2eTauriConfigPath]
+      : ["tauri", "dev", "--no-watch", "--config", e2eTauriConfigPath],
     {
       cwd: desktopAppDir,
       env,
@@ -180,7 +181,7 @@ function spawnTauriDev(
   child.stdout.on("data", (chunk) => pushLog(logs, chunk));
   child.stderr.on("data", (chunk) => pushLog(logs, chunk));
   child.on("exit", (code, signal) => pushLog(logs, `tauri dev exited with ${signal ?? code}`));
-  pushLog(logs, `native e2e instance ${instanceId} frontend=${desktopPort} cdp=${debugPort}\n`);
+  pushLog(logs, `native e2e instance ${instanceId} cdp=${debugPort}\n`);
 
   return child;
 }
@@ -225,29 +226,22 @@ async function waitForTauriPage(
   throw new Error(`Timed out waiting for a Tauri WebView page at ${desktopUrl}. Observed page URLs: ${JSON.stringify(observed)}.\n${logs.slice(-80).join("")}`);
 }
 
-async function writeE2eTauriConfig(stateRoot: string, desktopPort: number, instanceId: string): Promise<string> {
-  const configPath = resolve(stateRoot, "tauri.e2e.conf.json");
-  const title = `Layrs Studio E2E ${instanceId}`;
-  const config = {
-    build: {
-      beforeDevCommand: `node node_modules/vite/bin/vite.js --host 127.0.0.1 --port ${desktopPort} --strictPort`,
-      devUrl: `http://127.0.0.1:${desktopPort}`
-    },
-    app: {
-      windows: [
-        {
-          label: "main",
-          title,
-          width: nativeWindowSize.width,
-          height: nativeWindowSize.height,
-          minWidth: 960,
-          minHeight: 640
-        }
-      ]
+async function waitForFreePort(port: number, timeoutMs: number) {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await portIsFree(port))) {
+    if (Date.now() > deadline) {
+      throw new Error(`Port ${port} of the Desktop e2e frontend is in use; stop the process listening on it.`);
     }
-  };
-  await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
-  return configPath;
+    await delay(250);
+  }
+}
+
+function portIsFree(port: number): Promise<boolean> {
+  return new Promise((resolveFree) => {
+    const server = createServer();
+    server.once("error", () => resolveFree(false));
+    server.listen(port, "127.0.0.1", () => server.close(() => resolveFree(true)));
+  });
 }
 
 function makeInstanceId(testInfo: TestInfo): string {

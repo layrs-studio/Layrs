@@ -14,9 +14,13 @@ Prérequis : dépendances JS verrouillées, Rust 1.85, Chromium pour Web, Postgr
 jetable autorisant CREATE DATABASE/ROLE. Fournir `LAYRS_TEST_DATABASE_URL` avec
 `LAYRS_TEST_DATABASE_ISOLATED=1`. Sur Windows sans endpoint explicite, le harness
 utilise les binaires PostgreSQL préinstallés du runner, ou `PGBIN`, et crée son
-propre cluster local. Une dépendance absente échoue explicitement. La CI
-précompile Desktop dans `apps/studio-desktop/src-tauri/target/e2e` afin que le délai de démarrage
-ne serve pas à mesurer une compilation à froid. Le worker Lens est construit
+propre cluster local. Une dépendance absente échoue explicitement. Chaque test
+Desktop lance `tauri dev` avec la même configuration,
+`apps/studio-desktop/src-tauri/tauri.e2e.conf.json` (frontend sur le port fixe
+15741, qui doit être libre) : une configuration qui change force Cargo à
+recompiler l'application. La CI précompile Desktop avec cette configuration dans
+`apps/studio-desktop/src-tauri/target/e2e` afin que le délai de démarrage ne
+serve pas à mesurer une compilation à froid. Le worker Lens est construit
 explicitement avant les tests Windows qui l'attendent.
 
 Chaque exécution crée un fichier privé de credentials et un registre de ses seuls
