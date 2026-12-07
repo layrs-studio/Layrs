@@ -1,9 +1,12 @@
 name: Trust gates
 
+# No code or test reads a Markdown file, so prose-only changes skip the gates.
 on:
   pull_request:
+    paths-ignore: ["**/*.md"]
   push:
     branches: [main, "hardening/**"]
+    paths-ignore: ["**/*.md"]
   workflow_dispatch:
 
 permissions:
@@ -53,6 +56,10 @@ jobs:
       - name: Lens package contract tests
         run: pnpm test:packages
 
+      # cargo-nextest does not run doctests; they run here, off the Rust job.
+      - name: Rust doctests
+        run: cargo test --locked --workspace --doc
+
   rust:
     name: Linux / Rust workspace and PostgreSQL
     runs-on: ubuntu-24.04
@@ -84,23 +91,27 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # mold links the ~130 test binaries faster than the default linker.
+      - name: Set up mold
+        uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-nextest
+
       - name: Build supervised native Lens worker
         run: cargo build --locked -p layrs-weave --bin layrs-lens-worker
 
-      # Crates without a database run their tests in parallel, as they do on
-      # developer machines.
-      - name: Rust workspace without the database crates
-        run: cargo test --locked --workspace --exclude layrs-server --exclude layrs-store-server
-
-      # The database crates share one PostgreSQL service and stay serial.
-      - name: Server crates with mandatory PostgreSQL
-        run: cargo test --locked -p layrs-server -p layrs-store-server -- --test-threads=1
+      # One build, every test binary at once. The server crates share the
+      # PostgreSQL service and run one test at a time (`.config/nextest.toml`).
+      - name: Rust workspace with mandatory PostgreSQL
+        run: cargo nextest run --locked --workspace --profile ci
         env:
           DATABASE_URL: postgres://layrs:layrs@127.0.0.1:5432/layrs_test
           LAYRS_TEST_DATABASE_URL: postgres://layrs:layrs@127.0.0.1:5432/layrs_test
           LAYRS_TEST_DATABASE_ISOLATED: "1"
           LAYRS_REQUIRE_TEST_DATABASE: "1"
-          RUST_TEST_THREADS: "1"
 
   native-postgres:
     name: Linux / native PostgreSQL (${{ matrix.part }})
