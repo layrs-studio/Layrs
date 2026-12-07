@@ -1859,4 +1859,4 @@ Cette section remplace les états « en cours » des sections historiques suivan
   transport durable C14 et suite L0–L9 restent nécessaires ; goal **active**.
 
 
-Les sections plus anciennes (à partir de « Reprise effective du 29 octobre ») sont dans `worktrees-partial-vfs-resume-archive-2026-10-28.md`.
+Les sections plus anciennes (à partir de « Reprise effective du 29 octobre ») étaient dans `worktrees-partial-vfs-resume-archive-2026-10-28.md` et sa suite, retirées de l’arbre ; l’historique git les conserve jusqu’au commit `31cfc4e`.

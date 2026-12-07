@@ -8,4 +8,4 @@ Mis à jour le 5 octobre 2026. Le lot L6 et la remise à jour documentaire sont 
 - [Limites du moteur et qualifications restantes](REMAINING.md).
 - [Index de documentation](../../README.md).
 
-Les anciens checkpoints sont conservés dans [l’archive de reprise](REPRISE-HISTORY.md). Ils ne décrivent ni les sources actuelles ni une instruction de travail encore active. Les paquets qualified6/7 précèdent la refonte ; reconstruire et vérifier avant toute nouvelle annonce de distribution.
+Les anciens checkpoints (archives de reprise et de pause) ont été retirés de l’arbre ; l’historique git les conserve jusqu’au commit `31cfc4e`. Ils ne décrivaient ni les sources actuelles ni une instruction de travail encore active. Les paquets qualified6/7 précèdent la refonte ; reconstruire et vérifier avant toute nouvelle annonce de distribution.

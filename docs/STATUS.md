@@ -204,7 +204,8 @@ modifie pas les Stores de production et n'active pas le provider.
 
 La passation distante `10f93d7` est intégrée par `b54d18c`, après la fusion
 des travaux locaux `a4c3551`. Les **20 268 fichiers** du
-[paquet portable](continuation/worktrees-partial-vfs/README.md) sont restaurés
+paquet portable `docs/continuation/worktrees-partial-vfs/` (retiré de l’arbre
+depuis, conservé dans l’historique git jusqu’au commit `31cfc4e`) sont restaurés
 dans `.layrs-local/validation` ; taille et SHA-256 de chaque fichier ont été
 vérifiés. Les preuves historiques n'ont pas été rejouées ni modifiées.
 

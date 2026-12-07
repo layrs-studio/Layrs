@@ -1,5 +1,10 @@
 # Worktrees / partial VFS checkpoint — 2026-10-25
 
+> The evidence archives and inventories named below lived in
+> `docs/continuation/worktrees-partial-vfs/`. That directory, the night
+> handoffs and the superseded next-slice proposal were removed from the tree;
+> they remain in git history up to commit `31cfc4e`.
+
 **28 October Paris, ordinary Protection/Checkout r39–r41 qualified:** eighteen
 recipes pass: three pure r39, fourteen SQL r40 and the native r41 case in
 1321.20 s child / 1321.25 s parent / 1321.903 s outer. Actual C CAS protection,
@@ -521,7 +526,7 @@ It includes exact source snapshots, independent review receipts, runners and
 build/runtime logs; binaries, SQLite databases and native fixtures stay local.
 
 **Latest continuation: 27 October 2026.** The user explicitly resumed after the
-[night handoff](worktrees-partial-vfs-night-handoff-2026-10-27.md). The
+night handoff of 27 October (removed, see the note at the top). The
 [managed checkpoint](worktrees-partial-vfs-managed-source-checkpoint.md) records
 passing exact installation/protection, physical checkout and retained-provenance
 private/family Ready and source Published recipes, including live reads under
@@ -622,15 +627,15 @@ Local evidence packet:
   `F5C83B5DFE4F33D07681D1A31FF31D92B674F55CD4F6984DC518705D00D24FBF`
 
 The first checkpoint omitted the ignored `.layrs-local` evidence. The follow-up
-[portable continuation packet](../continuation/worktrees-partial-vfs/README.md)
-now carries the contracts, review records, logs and frozen source copies in an
+portable continuation packet (`docs/continuation/worktrees-partial-vfs/`,
+removed, see the note at the top) carried the contracts, review records, logs and frozen source copies in an
 archive that restores their original relative paths. Binaries, build outputs and
 native fixtures remain local. Preserve them; do not clean or retry fixtures.
 
 ## Remaining work
 
-- The [next read-only design proposal](worktrees-partial-vfs-next-slice-proposal.md)
-  is a bound bootstrap catalog/descriptor handoff from the retained published
+- The next read-only design proposal (removed, see the note at the top)
+  was a bound bootstrap catalog/descriptor handoff from the retained published
   holder. This was pending at the 25 October checkpoint; its reviewed
   implementation and qualification are recorded in the continuation above.
 - Durable post-bootstrap registration, provider preparation/population, serving,

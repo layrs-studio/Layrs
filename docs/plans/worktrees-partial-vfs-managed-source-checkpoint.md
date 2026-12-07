@@ -7,8 +7,9 @@ the later product stages remain open.
 Read-only physical reopening and the historical publication handoff interpreter
 now have bounded r8 evidence in the
 [admission contract](worktrees-partial-vfs-managed-admission-contract.md).
-The [night handoff](worktrees-partial-vfs-night-handoff-2026-10-27.md) preserves
-the earlier stop point; it is no longer the current working state.
+The night handoff of 27 October preserved the earlier stop point; it is no
+longer the current working state and was removed from the tree (git history
+keeps it up to commit `31cfc4e`).
 
 The initial slice described next implemented the source side of a strict managed
 import. Later chronological sections record destination work and its evidence.

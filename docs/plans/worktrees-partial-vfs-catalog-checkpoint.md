@@ -1,7 +1,8 @@
 # Catalogue bootstrap — reprise du 26 octobre 2026
 
 La reprise demandée après la fusion locale implémente le prochain incrément du
-[plan après R7](worktrees-partial-vfs-next-slice-proposal.md) : les métadonnées
+plan après R7 (proposition remplacée, retirée de l’arbre ; historique git
+jusqu’au commit `31cfc4e`) : les métadonnées
 du bootstrap publié. Elle ne termine pas le programme Worktrees/VFS.
 
 ## Base intégrée
