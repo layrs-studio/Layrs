@@ -492,14 +492,6 @@ impl PgCollaborationStore {
             serde_json::json!({"runId":run,"proofObjectId":object.descriptor.object_id,"outcome":request.outcome}),
         )
     }
-    pub async fn list_runs(
-        &self,
-        principal: &PrincipalContext,
-        space: &SpaceId,
-    ) -> V3StoreResult<serde_json::Value> {
-        self.list_runs_page(principal, space, RunListQuery::default())
-            .await
-    }
 }
 fn placeholder() -> V3StoreResult<ObjectId> {
     parse(format!("blake3:{}", "0".repeat(64)))

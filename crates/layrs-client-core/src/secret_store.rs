@@ -10,7 +10,6 @@ pub struct SecretStoreStatus {
 }
 
 #[derive(Debug)]
-#[allow(dead_code)]
 pub enum SecretStoreError {
     Unavailable(String),
     OperationFailed(String),
@@ -33,7 +32,6 @@ pub trait SecretStore {
     fn status(&self) -> SecretStoreStatus;
     fn set_token(&self, device_id: &str, token: &str) -> Result<(), SecretStoreError>;
     fn get_token(&self, device_id: &str) -> Result<Option<String>, SecretStoreError>;
-    #[allow(dead_code)]
     fn delete_token(&self, device_id: &str) -> Result<(), SecretStoreError>;
 }
 

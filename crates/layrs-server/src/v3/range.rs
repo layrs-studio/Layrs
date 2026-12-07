@@ -19,10 +19,6 @@ impl ByteRange {
     pub const fn is_empty(self) -> bool {
         self.start == self.end_exclusive
     }
-
-    pub const fn is_full(self, total: u64) -> bool {
-        self.start == 0 && self.end_exclusive == total
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

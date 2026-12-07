@@ -1,5 +1,5 @@
 use super::*;
-use layrs_core::scm::{ObjectId, StepId};
+use layrs_core::scm::StepId;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::{error::Error, fmt};
 use url::Url;
@@ -939,6 +939,3 @@ fn reject_wire_worktrees<T>(worktrees: &[T], field: &'static str) -> V3Result<()
         ))
     }
 }
-
-#[allow(dead_code)]
-fn _typed_object_id(_: &ObjectId) {}

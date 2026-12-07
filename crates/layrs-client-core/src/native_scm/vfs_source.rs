@@ -376,9 +376,6 @@ impl VerifiedVfsSnapshot {
     pub fn step_id(&self) -> &StepId {
         &self.step_id
     }
-    pub fn retained_operation_id(&self) -> &OperationId {
-        &self.operation_id
-    }
     /// Actual callback CAS reads. Initial full closure verification is excluded.
     pub fn read_counts(&self) -> (u64, u64) {
         (

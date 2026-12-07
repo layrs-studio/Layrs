@@ -145,17 +145,6 @@ impl PgEventStore {
         }
     }
 
-    pub fn with_max_scan_per_page(mut self, maximum: usize) -> V3StoreResult<Self> {
-        if maximum == 0 || maximum > 1_000_000 {
-            return Err(V3StoreError::LimitExceeded {
-                resource: "event scan page",
-                limit: 1_000_000,
-            });
-        }
-        self.max_scan_per_page = maximum;
-        Ok(self)
-    }
-
     pub async fn page(
         &self,
         principal: &PrincipalContext,
