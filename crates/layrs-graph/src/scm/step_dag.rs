@@ -401,37 +401,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_parent_and_duplicate_batches_roll_back_atomically() {
-        let root = step(&[], 1);
-        let mut graph = StepDag::from_steps([&root]).unwrap();
-        let orphan_parent = step(&[], 9);
-        let orphan = step(&[&orphan_parent], 10);
-        let valid = step(&[&root], 2);
-
-        assert!(matches!(
-            graph.insert_batch([&valid, &orphan]),
-            Err(ScmGraphError::MissingStep { .. })
-        ));
-        assert_eq!(graph.len(), 1);
-        assert!(!graph.contains(valid.id()));
-        assert!(matches!(
-            graph.insert_batch([&root]),
-            Err(ScmGraphError::DuplicateStep(_))
-        ));
-    }
-
-    #[test]
-    fn insertion_permutations_have_identical_topology() {
-        let root = step(&[], 1);
-        let left = step(&[&root], 2);
-        let right = step(&[&root], 3);
-        let tip = step(&[&left, &right], 4);
-        let first = StepDag::from_steps([&root, &left, &right, &tip]).unwrap();
-        let second = StepDag::from_steps([&tip, &right, &left, &root]).unwrap();
-        assert_eq!(first.topological().unwrap(), second.topological().unwrap());
-    }
-
-    #[test]
     fn deep_history_uses_iterative_algorithms() {
         let mut steps = vec![step(&[], 0)];
         for seed in 1..4096 {

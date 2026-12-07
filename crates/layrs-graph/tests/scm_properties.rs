@@ -124,56 +124,6 @@ fn step_batch_failures_roll_back_after_missing_and_duplicate_objects() {
 }
 
 #[test]
-fn deep_step_dag_traversal_is_iterative_and_complete() {
-    const DEPTH: usize = 2_048;
-    let mut steps = vec![step(&[], 1_000)];
-    for offset in 1..DEPTH {
-        let next = step(&[steps.last().unwrap()], 1_000 + offset as u64);
-        steps.push(next);
-    }
-
-    let graph = StepDag::from_steps(steps.iter()).unwrap();
-    let root = steps.first().unwrap();
-    let tip = steps.last().unwrap();
-    assert_eq!(graph.len(), DEPTH);
-    assert_eq!(graph.ancestors(tip.id()).unwrap().len(), DEPTH - 1);
-    assert_eq!(graph.descendants(root.id()).unwrap().len(), DEPTH - 1);
-    assert_eq!(
-        graph
-            .parent_closure_topological(&[tip.id().clone()])
-            .unwrap()
-            .len(),
-        DEPTH
-    );
-}
-
-#[test]
-fn criss_cross_merge_bases_returns_every_maximal_common_ancestor() {
-    let root = step(&[], 20);
-    let left_base = step(&[&root], 21);
-    let right_base = step(&[&root], 22);
-    let left_tip = step(&[&left_base, &right_base], 23);
-    let right_tip = step(&[&left_base, &right_base], 24);
-    let graph =
-        StepDag::from_steps([&right_tip, &left_base, &root, &left_tip, &right_base]).unwrap();
-
-    let mut expected = vec![left_base.id().clone(), right_base.id().clone()];
-    expected.sort();
-    assert_eq!(
-        graph
-            .merge_bases(&[left_tip.id().clone(), right_tip.id().clone()])
-            .unwrap(),
-        expected
-    );
-    assert_eq!(
-        graph
-            .merge_bases(&[right_tip.id().clone(), left_tip.id().clone()])
-            .unwrap(),
-        expected
-    );
-}
-
-#[test]
 fn head_normalization_is_idempotent_and_integration_never_loses_divergence() {
     let root = step(&[], 30);
     let left = step(&[&root], 31);

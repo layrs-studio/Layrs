@@ -130,7 +130,7 @@ fn normalize_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layrs_core::scm::{LayerHeadSet, LayerId, SpaceId, Step, TreeId};
+    use layrs_core::scm::{Step, TreeId};
 
     fn oid(seed: u64) -> String {
         format!("blake3:{seed:064x}")
@@ -142,44 +142,6 @@ mod tests {
             TreeId::parse(oid(seed)).unwrap(),
         )
         .unwrap()
-    }
-
-    #[test]
-    fn normalization_is_idempotent_and_preserves_divergence() {
-        let root = step(&[], 1);
-        let left = step(&[&root], 2);
-        let right = step(&[&root], 3);
-        let graph = StepDag::from_steps([&right, &root, &left]).unwrap();
-
-        let normalized = normalize_heads(
-            &graph,
-            &[root.id().clone(), left.id().clone(), right.id().clone()],
-        )
-        .unwrap();
-        assert_eq!(normalized.len(), 2);
-        assert!(normalized.as_slice().contains(left.id()));
-        assert!(normalized.as_slice().contains(right.id()));
-        assert_eq!(
-            normalize_heads(&graph, normalized.as_slice()).unwrap(),
-            normalized
-        );
-        assert!(validate_heads(&graph, normalized.as_slice()).is_ok());
-    }
-
-    #[test]
-    fn integration_is_idempotent_and_never_drops_divergence() {
-        let root = step(&[], 1);
-        let left = step(&[&root], 2);
-        let right = step(&[&root], 3);
-        let graph = StepDag::from_steps([&root, &left, &right]).unwrap();
-        let current = normalize_heads(&graph, &[left.id().clone()]).unwrap();
-
-        let divergent = integrate_heads(&graph, &current, &[right.id().clone()]).unwrap();
-        assert_eq!(divergent.len(), 2);
-        assert_eq!(
-            integrate_heads(&graph, &divergent, &[right.id().clone()]).unwrap(),
-            divergent
-        );
     }
 
     #[test]
@@ -198,30 +160,5 @@ mod tests {
         ));
         let error = validate_heads(&graph, &[root.id().clone(), child.id().clone()]).unwrap_err();
         assert_eq!(error.code(), "layer_heads_not_antichain");
-    }
-
-    #[test]
-    fn repository_view_is_validated_per_layer() {
-        let root = step(&[], 1);
-        let child = step(&[&root], 2);
-        let graph = StepDag::from_steps([&root, &child]).unwrap();
-        let view = RepositoryView::new(
-            SpaceId::parse("space:test").unwrap(),
-            vec![
-                LayerHeadSet::new(
-                    LayerId::parse("layer:test").unwrap(),
-                    vec![root.id().clone(), child.id().clone()],
-                )
-                .unwrap(),
-            ],
-            vec![],
-            vec![],
-            vec![],
-        )
-        .unwrap();
-        assert_eq!(
-            validate_repository_view(&graph, &view).unwrap_err().code(),
-            "layer_heads_not_antichain"
-        );
     }
 }
