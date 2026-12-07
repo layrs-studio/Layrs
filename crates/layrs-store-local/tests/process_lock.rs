@@ -28,6 +28,14 @@ fn main() {
 
 fn dispatch() -> FixtureResult {
     let arguments: Vec<_> = std::env::args_os().collect();
+    // cargo-nextest lists a custom harness with libtest's `--list` protocol,
+    // then runs each listed name. This binary holds one test and no ignored one.
+    if arguments.iter().any(|argument| argument == "--list") {
+        if !arguments.iter().any(|argument| argument == "--ignored") {
+            println!("process_lock_matrix: test");
+        }
+        return Ok(());
+    }
     if let Some(index) = arguments
         .iter()
         .position(|argument| argument == OsStr::new(CHILD_MARKER))
