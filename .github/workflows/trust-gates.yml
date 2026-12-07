@@ -1,11 +1,12 @@
 name: Trust gates
 
 # No code or test reads a Markdown file, so prose-only changes skip the gates.
+# Branches are tested through their pull request; main runs after each merge.
 on:
   pull_request:
     paths-ignore: ["**/*.md"]
   push:
-    branches: [main, "hardening/**"]
+    branches: [main]
     paths-ignore: ["**/*.md"]
   workflow_dispatch:
 
@@ -24,8 +25,37 @@ env:
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
+  # Which gates this run needs (scripts/ci-plan.mjs). A merge that main
+  # fast-forwards to an already passing pull request head only packages it.
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tested: ${{ steps.plan.outputs.tested }}
+      rust: ${{ steps.plan.outputs.rust }}
+      package: ${{ steps.plan.outputs.package }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          fetch-depth: 2
+
+      - name: Select gates
+        id: plan
+        run: node scripts/ci-plan.mjs
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          GITHUB_TOKEN: ${{ github.token }}
+
   static:
     name: Linux / static gates
+    needs: plan
+    if: needs.plan.outputs.tested != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
 
@@ -62,6 +92,8 @@ jobs:
 
   rust:
     name: Linux / Rust workspace and PostgreSQL
+    needs: plan
+    if: needs.plan.outputs.tested != 'true' && needs.plan.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
@@ -115,6 +147,8 @@ jobs:
 
   native-postgres:
     name: Linux / native PostgreSQL (${{ matrix.part }})
+    needs: plan
+    if: needs.plan.outputs.tested != 'true' && needs.plan.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -173,8 +207,14 @@ jobs:
 
   linux-drills:
     name: Linux / disk-full and GC drills
+    needs: plan
+    if: needs.plan.outputs.tested != 'true' && needs.plan.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      # Both drills build in one Cargo target, a volume backed by a cached host
+      # directory, so a warm run compiles only the workspace crates.
+      LAYRS_LINUX_BUILD_VOLUME: layrs-linux-build
 
     steps:
       - name: Checkout
@@ -192,6 +232,18 @@ jobs:
       - name: Fetch Rust workspace dependencies
         run: cargo fetch --locked
 
+      - name: Drill build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/linux-drill-target
+          key: linux-drills-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'scripts/test-linux-native.Dockerfile') }}
+
+      - name: Back the build volume with the cached directory
+        run: |
+          mkdir -p ~/linux-drill-target
+          docker volume create --driver local --opt type=none --opt o=bind \
+            --opt device="$HOME/linux-drill-target" "$LAYRS_LINUX_BUILD_VOLUME"
+
       - name: Actual Linux disk-full refusal and recovery
         run: |
           docker build --file scripts/test-linux-native.Dockerfile --tag layrs-linux-tests:validation .
@@ -206,6 +258,8 @@ jobs:
 
   web:
     name: Linux / Studio Web
+    needs: plan
+    if: needs.plan.outputs.tested != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -272,6 +326,8 @@ jobs:
 
   windows-package:
     name: Windows / Tauri shell and package
+    needs: plan
+    if: needs.plan.outputs.tested != 'true' || needs.plan.outputs.package == 'true'
     runs-on: windows-2022
     timeout-minutes: 60
 
@@ -306,19 +362,31 @@ jobs:
         run: cargo fetch --locked
 
       - name: Desktop typecheck
+        if: needs.plan.outputs.tested != 'true'
         run: pnpm --filter @layrs/studio-desktop check
 
       # The Desktop build script bundles the exact debug worker image.
       - name: Build supervised native Lens worker
+        if: needs.plan.outputs.tested != 'true'
         run: cargo build --locked -p layrs-weave --bin layrs-lens-worker
 
       - name: Tauri shell tests
+        if: needs.plan.outputs.tested != 'true'
         run: pnpm test:tauri
 
+      # Packaging runs this audit first; without packaging it still runs.
+      - name: Packaged WASM guest audit
+        if: needs.plan.outputs.package != 'true'
+        run: node scripts/check-packaged-wasm.mjs --offline
+
+      # The release build takes most of this job. Pull requests build the
+      # installer only when they touch what packaging alone reads.
       - name: Package Tauri Desktop
+        if: needs.plan.outputs.package == 'true'
         run: node scripts/package-desktop-windows.mjs --output dist/desktop
 
       - name: Preserve Windows installer candidate
+        if: needs.plan.outputs.package == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: desktop-windows-${{ github.sha }}
@@ -331,6 +399,8 @@ jobs:
 
   windows-native-ui:
     name: Windows / native Desktop UI
+    needs: plan
+    if: needs.plan.outputs.tested != 'true'
     runs-on: windows-2022
     timeout-minutes: 60
 
@@ -361,13 +431,24 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       # The UI fixture waits for a running app, not a cold Rust compilation.
-      - name: Precompile native Desktop harness and Lens worker
+      - name: Precompile native Desktop harness, TLS fixture and Lens worker
         run: |
-          cargo build --locked -p layrs-weave --bin layrs-lens-worker
+          cargo build --locked -p layrs-weave --bin layrs-lens-worker -p layrs-server --example native_ui_fixture
           cargo build --locked --manifest-path apps/studio-desktop/src-tauri/Cargo.toml --target-dir target/studio-desktop-e2e
+
+      # The runner's own PostgreSQL starts in seconds; a fresh initdb took two
+      # minutes. Its credentials are the image's documented defaults.
+      - name: Start PostgreSQL
+        shell: pwsh
+        run: |
+          Set-Service postgresql-x64-14 -StartupType Manual
+          Start-Service postgresql-x64-14
 
       - name: Native Desktop UI suite
         run: node scripts/test-native-ui-ci.mjs desktop
+        env:
+          LAYRS_TEST_DATABASE_URL: postgres://postgres:root@127.0.0.1:5432/postgres
+          LAYRS_TEST_DATABASE_ISOLATED: "1"
 
       - name: Upload Windows Desktop evidence
         if: always()
