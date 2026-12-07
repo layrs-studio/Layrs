@@ -153,9 +153,3 @@ export function saveActivity(root: string, entry: ActivityEntry) {
     memory.activity[root] = [entry, ...current.filter((item) => item.id !== entry.id)].slice(0, ACTIVITY_LIMIT);
   });
 }
-
-export function clearActivity(root: string) {
-  write((memory) => {
-    delete memory.activity[root];
-  });
-}

@@ -34,7 +34,3 @@ version = "0.0.0"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
-
-[workspace.metadata.layrs]
-status = "foundation"
-core_git_compatibility = false

@@ -19,7 +19,6 @@ export type { RevealedSecret } from "./SecretReveal";
 export { TeamsPanel } from "./TeamsPanel";
 export { TokensPanel } from "./TokensPanel";
 export { WebhooksPanel } from "./WebhooksPanel";
-export { describeError as describeTeamError } from "./errors";
 export { useCapabilities } from "./useCapabilities";
 export type { Capabilities } from "./useCapabilities";
 export { useDirectory } from "./useDirectory";

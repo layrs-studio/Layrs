@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { nativeRemote } from "../tauri";
-import { explainError, type ErrorContext, type Explained } from "./errors";
+import { explainError, type ErrorContext } from "./errors";
 import {
   lastOrigin,
   normalizeOrigin,
@@ -566,12 +566,4 @@ export function RemoteProvider({
   );
 
   return <RemoteContext.Provider value={value}>{children}</RemoteContext.Provider>;
-}
-
-export function explainNotice(explained: Explained): Notice {
-  return { tone: "danger", title: explained.title, body: explained.body, detail: explained.detail };
-}
-
-export function sessionName(session: Session) {
-  return session.state === "connected" ? session.displayName || session.principalId : "";
 }
