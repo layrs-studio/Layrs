@@ -3,10 +3,8 @@ name: Pull request caches
 # A pull request's caches serve only its own runs. Once it closes they only
 # take space under the repository's 10 GB cache limit, where GitHub would
 # otherwise evict the least recently used entries.
-# pull_request_target gives forks' pull requests a token that can delete
-# caches. The job checks out nothing and runs no code from the pull request.
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
 
 permissions:
@@ -15,6 +13,9 @@ permissions:
 jobs:
   delete:
     name: Delete the closed pull request's caches
+    # A fork's pull request gets a read-only token; GitHub evicts its caches
+    # once they go unused.
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
