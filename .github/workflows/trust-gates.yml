@@ -507,6 +507,13 @@ jobs:
             . -> target
             apps/studio-desktop/src-tauri -> target/e2e
 
+      # As in the installer job: the precompile step recompiles only the
+      # workspace crates a change reaches.
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
+        with:
+          version: v0.21.0
+
       - name: Install pnpm
         run: npm install --global pnpm@9.15.0
 
@@ -520,9 +527,15 @@ jobs:
       # test launches it: Cargo rebuilds the app when that configuration changes.
       # The no-op runner ends `tauri dev` once the app is built. The app's build
       # script reads the Lens worker; the TLS fixture builds alongside the app.
+      # The compiler wrapper is not part of Cargo's fingerprints: the suite
+      # runs without it and rebuilds nothing.
       - name: Precompile Lens worker, TLS fixture and native Desktop app
         shell: bash
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
         run: |
+          sccache --start-server
           cargo build --locked -p layrs-weave --bin layrs-lens-worker
           cargo build --locked -p layrs-server --example native_ui_fixture &
           fixture=$!
