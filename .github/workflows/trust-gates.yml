@@ -348,10 +348,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  windows-package:
-    name: Windows / Tauri shell and package
+  windows-desktop:
+    name: Windows / Tauri shell
     needs: plan
-    if: needs.plan.outputs.tested != 'true' || needs.plan.outputs.package == 'true'
+    if: needs.plan.outputs.tested != 'true'
     runs-on: windows-2022
     timeout-minutes: 60
 
@@ -366,7 +366,7 @@ jobs:
 
       - name: Set up Rust
         shell: pwsh
-        run: rustup toolchain install 1.85.0 --profile minimal --component clippy,rustfmt --no-self-update
+        run: rustup toolchain install 1.85.0 --profile minimal --no-self-update
 
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -382,36 +382,86 @@ jobs:
       - name: Install workspace
         run: pnpm install --frozen-lockfile
 
-      # Packaging audits the embedded WASM guest offline from the root workspace.
-      - name: Fetch Rust workspace dependencies
-        run: cargo fetch --locked
-
       - name: Desktop typecheck
-        if: needs.plan.outputs.tested != 'true'
         run: pnpm --filter @layrs/studio-desktop check
 
       # The Desktop build script bundles the exact debug worker image.
       - name: Build supervised native Lens worker
-        if: needs.plan.outputs.tested != 'true'
         run: cargo build --locked -p layrs-weave --bin layrs-lens-worker
 
       - name: Tauri shell tests
-        if: needs.plan.outputs.tested != 'true'
         run: pnpm test:tauri
 
-      # Packaging runs this audit first; without packaging it still runs.
+      # The installer job runs this audit first; without it, this job does,
+      # offline from the root workspace.
+      - name: Fetch Rust workspace dependencies
+        if: needs.plan.outputs.package != 'true'
+        run: cargo fetch --locked
+
       - name: Packaged WASM guest audit
         if: needs.plan.outputs.package != 'true'
         run: node scripts/check-packaged-wasm.mjs --offline
 
-      # The release build takes most of this job. Pull requests build the
-      # installer only when they touch what packaging alone reads.
+  # The release build runs apart from the shell tests, so the two take the
+  # time of the longer one. Pull requests build the installer only when they
+  # touch what packaging alone reads (scripts/ci-plan.mjs).
+  windows-package:
+    name: Windows / Desktop installer
+    needs: plan
+    if: needs.plan.outputs.package == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24.11.1
+
+      - name: Set up Rust
+        shell: pwsh
+        run: rustup toolchain install 1.85.0 --profile minimal --no-self-update
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          workspaces: |
+            . -> target
+            apps/studio-desktop/src-tauri -> target
+
+      # The Rust cache keeps dependencies only, and a fresh checkout makes
+      # Cargo rebuild every workspace crate. sccache keys each crate by its
+      # inputs, so the release build recompiles only the crates a change
+      # reaches, plus the Desktop binary, which it never caches. Pull requests
+      # read the entries main saved.
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
+        with:
+          version: v0.21.0
+
+      - name: Install pnpm
+        run: npm install --global pnpm@9.15.0
+
+      - name: Install workspace
+        run: pnpm install --frozen-lockfile
+
+      # Packaging audits the embedded WASM guest offline from the root workspace.
+      - name: Fetch Rust workspace dependencies
+        run: cargo fetch --locked
+
+      # The wrapper applies to this step alone: the Rust cache key hashes the
+      # job's RUST* variables.
       - name: Package Tauri Desktop
-        if: needs.plan.outputs.package == 'true'
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
         run: node scripts/package-desktop-windows.mjs --output dist/desktop
 
       - name: Preserve Windows installer candidate
-        if: needs.plan.outputs.package == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: desktop-windows-${{ github.sha }}

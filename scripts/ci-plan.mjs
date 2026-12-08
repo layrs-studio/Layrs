@@ -55,6 +55,10 @@ function testsExactTree() {
 
 // A run that skipped a job (an apps-only pull request skips the Rust jobs)
 // proves nothing about the gates it skipped, so only complete runs count.
+// The installer job is the exception: a push builds the installer anyway.
+// This is its name in trust-gates.yml.
+const installerJob = 'Windows / Desktop installer';
+const skippable = job => job.name === installerJob && job.conclusion === 'skipped';
 async function alreadyPassed() {
   if (event !== 'push') return false;
   const workflow = env.GITHUB_WORKFLOW_REF.split('@')[0].split('/').pop();
@@ -64,7 +68,7 @@ async function alreadyPassed() {
     for (const run of runs.filter(run => String(run.id) !== env.GITHUB_RUN_ID)) {
       const { jobs } = await github(`actions/runs/${run.id}/jobs?per_page=100`);
       const exact = jobs.some(job => job.steps?.some(step => step.name === exactStep && step.conclusion === 'success'));
-      if (exact && jobs.every(job => job.conclusion === 'success')) {
+      if (exact && jobs.every(job => job.conclusion === 'success' || skippable(job))) {
         console.log(`Commit already passed every gate in run ${run.id} (${run.event})`);
         return true;
       }

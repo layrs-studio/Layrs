@@ -135,10 +135,20 @@ traces, screenshots and videos are retained as CI artifacts for 14 days.
 
 ## CI Jobs
 
-- `Linux / static, PostgreSQL, Web`: static checks, Lens packages, builds, all workspace
-  Rust tests on PostgreSQL, migration upgrade, renderer and Studio Web tests.
-- `Windows / Tauri native Desktop`: Desktop typecheck, Tauri shell tests,
-  package build and real native Desktop UI tests.
+`Plan` selects the jobs each run needs (`scripts/ci-plan.mjs`); the others run
+in parallel.
+
+- `Linux / static gates`: static checks, Lens package contracts, Rust doctests.
+- `Linux / Rust workspace and PostgreSQL`: all workspace Rust tests on PostgreSQL.
+- `Linux / native PostgreSQL`: native install, identity, maintenance and
+  concurrent TLS clients.
+- `Linux / disk-full and GC drills`: real disk-full refusal and GC recovery.
+- `Linux / Studio Web`: renderer suites and real native Studio Web tests.
+- `Windows / Tauri shell`: Desktop typecheck, Tauri shell tests, packaged WASM
+  guest audit.
+- `Windows / Desktop installer`: the release MSI candidate, built on pushes and
+  on pull requests that touch packaging.
+- `Windows / native Desktop UI`: real native Desktop UI tests.
 
 Actions are pinned by commit SHA. The test PostgreSQL image is pinned in
 `scripts/test-postgres.mjs`; override it with `LAYRS_TEST_POSTGRES_IMAGE`.
