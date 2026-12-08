@@ -1,0 +1,26 @@
+name: Pull request caches
+
+# A pull request's caches serve only its own runs. Once it closes they only
+# take space under the repository's 10 GB cache limit, where GitHub would
+# otherwise evict the least recently used entries.
+# pull_request_target gives forks' pull requests a token that can delete
+# caches. The job checks out nothing and runs no code from the pull request.
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions:
+  actions: write
+
+jobs:
+  delete:
+    name: Delete the closed pull request's caches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Delete caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CACHE_REF: refs/pull/${{ github.event.pull_request.number }}/merge
+        run: gh cache delete --all --ref "$CACHE_REF" --succeed-on-no-caches
