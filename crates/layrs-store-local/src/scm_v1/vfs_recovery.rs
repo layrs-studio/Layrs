@@ -785,7 +785,7 @@ impl VfsRecovery {
     /// Bounded control endpoint data inherits the journal's owner-only ACL.
     /// Names are immutable and supplied as random UUIDs, never file paths.
     pub fn publish_endpoint(&self, id: &str, bytes: &[u8]) -> io::Result<()> {
-        if id.len() != 36 || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
+        if !endpoint_id_valid(id) {
             return Err(invalid("invalid VFS endpoint ID"));
         }
         self.publish(&format!("endpoint-{id}"), bytes, &NoVfsJournalFaults)
@@ -813,31 +813,16 @@ impl VfsRecovery {
         worktree_id: &WorktreeId,
         id: &str,
     ) -> io::Result<Vec<u8>> {
-        if id.len() != 36 || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
+        if !endpoint_id_valid(id) {
             return Err(invalid("invalid VFS endpoint ID"));
         }
-        let store = open_bound_store(store_root, store_identity, metadata_identity)
-            .journal_context("open endpoint Store")?;
-        if store.store_id() != store_id {
-            return Err(invalid("VFS endpoint Store changed"));
-        }
-        let root = PinnedDirectory::open(store_root)?;
-        if root.identity_token() != store_identity {
-            return Err(invalid("VFS endpoint directory changed"));
-        }
-        let metadata = root.open_child_for_traversal("metadata".as_ref())?;
-        if metadata.identity_token() != metadata_identity {
-            return Err(invalid("VFS metadata replaced"));
-        }
-        let private = metadata
-            .open_private_child("vfs-v1".as_ref())
-            .journal_context("read endpoint private container")?;
-        let key = blake3::hash(worktree_id.as_str().as_bytes())
-            .to_hex()
-            .to_string();
-        let directory = private
-            .open_private_child(key.as_ref())
-            .journal_context("read endpoint private Worktree directory")?;
+        let (root, directory, _) = endpoint_directory(
+            store_root,
+            store_identity,
+            metadata_identity,
+            store_id,
+            worktree_id,
+        )?;
         let name = format!("endpoint-{id}");
         let file = directory
             .open_file(name.as_ref())
@@ -847,6 +832,51 @@ impl VfsRecovery {
         directory.verify_path_identity()?;
         root.verify_path_identity()?;
         Ok(bytes)
+    }
+
+    /// The IDs of the endpoints published for a Worktree, most recent first
+    /// (at most `limit`), listed as `read_endpoint` reads one: how a client
+    /// finds a host started under a ticket it never received.
+    pub fn recent_endpoint_ids(
+        store_root: &Path,
+        store_identity: &str,
+        metadata_identity: &str,
+        store_id: &StoreId,
+        worktree_id: &WorktreeId,
+        limit: usize,
+    ) -> io::Result<Vec<String>> {
+        let (root, directory, path) = endpoint_directory(
+            store_root,
+            store_identity,
+            metadata_identity,
+            store_id,
+            worktree_id,
+        )?;
+        let mut endpoints = Vec::new();
+        for (count, item) in std::fs::read_dir(&path)?.enumerate() {
+            if count > MAX_RECORDS * 3 {
+                return Err(invalid("VFS journal directory exceeds limit"));
+            }
+            let item = item?;
+            let Some(id) = item
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("endpoint-"))
+                .filter(|id| endpoint_id_valid(id))
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            endpoints.push((item.metadata()?.modified()?, id));
+        }
+        directory.verify_path_identity()?;
+        root.verify_path_identity()?;
+        endpoints.sort_by(|a, b| b.cmp(a));
+        Ok(endpoints
+            .into_iter()
+            .take(limit)
+            .map(|(_, id)| id)
+            .collect())
     }
 
     fn record_name(&self) -> String {
@@ -912,6 +942,46 @@ impl VfsRecovery {
             .journal_context("flush published record directory")?;
         self.verify()
     }
+}
+
+fn endpoint_id_valid(id: &str) -> bool {
+    id.len() == 36 && id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
+}
+
+/// A Worktree's private journal directory, opened without its host lease
+/// under the complete Store binding: the Store root and its private
+/// Worktree directory, and the latter's path.
+fn endpoint_directory(
+    store_root: &Path,
+    store_identity: &str,
+    metadata_identity: &str,
+    store_id: &StoreId,
+    worktree_id: &WorktreeId,
+) -> io::Result<(PinnedDirectory, PinnedDirectory, PathBuf)> {
+    let store = open_bound_store(store_root, store_identity, metadata_identity)
+        .journal_context("open endpoint Store")?;
+    if store.store_id() != store_id {
+        return Err(invalid("VFS endpoint Store changed"));
+    }
+    let root = PinnedDirectory::open(store_root)?;
+    if root.identity_token() != store_identity {
+        return Err(invalid("VFS endpoint directory changed"));
+    }
+    let metadata = root.open_child_for_traversal("metadata".as_ref())?;
+    if metadata.identity_token() != metadata_identity {
+        return Err(invalid("VFS metadata replaced"));
+    }
+    let private = metadata
+        .open_private_child("vfs-v1".as_ref())
+        .journal_context("read endpoint private container")?;
+    let key = blake3::hash(worktree_id.as_str().as_bytes())
+        .to_hex()
+        .to_string();
+    let directory = private
+        .open_private_child(key.as_ref())
+        .journal_context("read endpoint private Worktree directory")?;
+    let path = store_root.join("metadata").join("vfs-v1").join(&key);
+    Ok((root, directory, path))
 }
 
 fn read_records(

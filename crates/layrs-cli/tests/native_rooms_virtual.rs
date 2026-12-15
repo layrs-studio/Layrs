@@ -164,3 +164,56 @@ fn virtual_room_drop_keeps_unmerged_work() {
     assert_eq!(forced["unmergedKept"], true);
     assert!(!room.exists());
 }
+
+/// A host restarted by hand (`vfs stop`, then `vfs start`) holds the Room's
+/// lease under a ticket the Room never recorded: Room commands adopt it
+/// instead of starting a second host, which could not take the lease.
+#[test]
+#[ignore = "real CFAPI virtual Room; explicit disposable LAYRS_VFS_TEST_PARENT required"]
+fn virtual_room_adopts_a_host_restarted_by_hand() {
+    let root = fixture();
+    let project = root.join("project");
+    fs::write(project.join("src/a.txt"), b"a\n").unwrap();
+    run(&project, &["init", "Virtual Restart"], true);
+    let dir = root.join("rooms").join("agent-r");
+    let created = run(
+        &project,
+        &[
+            "room",
+            "new",
+            "agent-r",
+            "--virtual",
+            "--dir",
+            dir.to_str().unwrap(),
+        ],
+        true,
+    );
+    let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
+    let recorded = root.join("recorded-ticket.json");
+    fs::write(
+        &recorded,
+        serde_json::to_vec(&created["room"]["ticket"]).unwrap(),
+    )
+    .unwrap();
+    run(
+        &project,
+        &["vfs", "stop", "--ticket", recorded.to_str().unwrap()],
+        true,
+    );
+    let started = run(&project, &["vfs", "start", room.to_str().unwrap()], true);
+    assert_ne!(
+        started["ticket"]["endpointId"],
+        created["room"]["ticket"]["endpointId"]
+    );
+    run(&project, &["room", "status", "agent-r"], true);
+    assert_eq!(
+        run(&project, &["room", "list"], true)["rooms"][0]["ticket"],
+        started["ticket"],
+        "the live host's ticket is recorded"
+    );
+    fs::write(room.join("src/a.txt"), b"edited under the restarted host\n").unwrap();
+    assert_eq!(run(&room, &["room", "step"], true)["step"]["changed"], true);
+    let dropped = run(&project, &["room", "drop", "agent-r", "--force"], true);
+    assert_eq!(dropped["dropped"], true);
+    assert!(!room.exists());
+}

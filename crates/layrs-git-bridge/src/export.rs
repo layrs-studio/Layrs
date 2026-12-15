@@ -232,6 +232,9 @@ fn export_impl(
                     .iter()
                     .find(|h| h.layer_id() == layer.id())
                     .ok_or_else(|| invalid("Layer heads missing"))?;
+                // Load provenance before selection: an unselected imported
+                // Layer can still own the commits of a selected native head.
+                load_provenance(&reader, state.space.id(), layer.metadata(), &mut reports)?;
                 for step in heads.step_ids() {
                     let name = if heads.step_ids().len() == 1 {
                         base.clone()
@@ -247,7 +250,6 @@ fn export_impl(
                     if references.len() >= limits.max_objects {
                         return Err(BridgeError::Limit("export references"));
                     }
-                    load_provenance(&reader, state.space.id(), layer.metadata(), &mut reports)?;
                     references.push(Reference {
                         name,
                         step: step.clone(),
@@ -263,6 +265,7 @@ fn export_impl(
                 let name = metadata_value(marker.metadata(), "git.ref")
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("refs/tags/layrs/{}", escape_ref(marker.name())));
+                load_provenance(&reader, state.space.id(), marker.metadata(), &mut reports)?;
                 if selected
                     .as_ref()
                     .is_some_and(|names| !names.contains(&name))
@@ -272,7 +275,6 @@ fn export_impl(
                 if references.len() >= limits.max_objects {
                     return Err(BridgeError::Limit("export references"));
                 }
-                load_provenance(&reader, state.space.id(), marker.metadata(), &mut reports)?;
                 let annotation = metadata_value(marker.metadata(), "git.importId")
                     .and_then(|id| reports.get(id))
                     .and_then(|report| report.references.iter().find(|r| r.git_ref == name))
@@ -296,10 +298,15 @@ fn export_impl(
     }
     for report in reports.values() {
         for commit in &report.commits {
-            provenance
-                .entry(commit.step_id.clone())
-                .or_default()
-                .push(commit.clone());
+            let known = provenance.entry(commit.step_id.clone()).or_default();
+            // Separate imports of overlapping refs repeat the same Git commit.
+            // Only distinct commits make provenance ambiguous; equal object ids
+            // imply one object format, and the exact bytes must also match.
+            if !known.iter().any(|k| {
+                k.git_id == commit.git_id && k.raw_commit_base64 == commit.raw_commit_base64
+            }) {
+                known.push(commit.clone());
+            }
         }
     }
     if references.is_empty() {

@@ -599,6 +599,61 @@ fn duplicate_git_commits_keep_distinct_provenance_without_duplicate_native_steps
 }
 
 #[test]
+fn separate_imports_of_a_shared_commit_and_derived_native_heads_keep_attribution() {
+    let temp = Temp::new();
+    let source = temp.directory("source");
+    let git = bare(&source);
+    let base_tree = tree(&git, &[(b"file", b"base", "100644")]);
+    let base = commit(&git, &base_tree, &[], "shared base\n");
+    let main_tree = tree(&git, &[(b"file", b"main", "100644")]);
+    let main = commit(&git, &main_tree, &[&base], "main\n");
+    reference(&git, "refs/heads/side", &base);
+    reference(&git, "refs/heads/main", &main);
+    let native = NativeWorkspace::initialize(temp.directory("native"), "separate imports").unwrap();
+    for name in ["refs/heads/side", "refs/heads/main"] {
+        scan_git_selected(
+            &source,
+            &ImportSelection::References(vec![name.into()]),
+            GitBridgeLimits::default(),
+        )
+        .unwrap()
+        .install(&native)
+        .unwrap();
+    }
+    native.switch_layer("git/main").unwrap();
+    native.create_layer("derived").unwrap();
+    for (mode, refs) in [
+        (
+            ExportMode::History,
+            &["refs/heads/side", "refs/heads/main"][..],
+        ),
+        (
+            ExportMode::SelectedHistory {
+                references: vec!["refs/heads/layrs/derived".into()],
+            },
+            &["refs/heads/layrs/derived"][..],
+        ),
+    ] {
+        let destination = temp.0.join(format!("export-{}", refs.len()));
+        export_workspace(&native, &destination, mode, GitBridgeLimits::default()).unwrap();
+        // Exact original ids prove author, message and parents were rebuilt.
+        let output = process::Git::new(&destination, GitBridgeLimits::default()).unwrap();
+        for name in refs {
+            assert_eq!(
+                utf8(&output.run(&["rev-parse", name], None, 128).unwrap())
+                    .unwrap()
+                    .trim(),
+                if *name == "refs/heads/side" {
+                    &base
+                } else {
+                    &main
+                }
+            );
+        }
+    }
+}
+
+#[test]
 fn lfs_gitlinks_shallow_and_noncanonical_paths_are_explicitly_rejected() {
     for special in [
         "lfs", "gitlink", "shallow", "non-nfc", "non-utf8", "partial",

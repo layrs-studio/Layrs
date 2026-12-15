@@ -179,10 +179,12 @@ impl Session {
                     // are reconciled with this exact namespace before return.
                     self.inspect_file_for(&path, file, Vec::new(), purpose)?
                 }
-                Some(_) => return Err(Error::Unsupported("catalog file replaced by directory")),
+                // A directory now stands where the catalog file was: the
+                // file is gone, and the directory's files are entries of their
+                // own. Revalidation pins the directory with the namespace.
                 // Do not reopen an absent spelling: Win32 would resolve a
                 // differently cased ordinary replacement to the same handle.
-                None => self.deleted(&path)?,
+                Some(_) | None => self.deleted(&path)?,
             };
             entries.push(entry);
         }
@@ -464,7 +466,12 @@ impl Checkpoint<'_> {
                 {
                     return Err(Error::Busy);
                 }
-            } else if current.contains_key(entry.path.as_str()) {
+            } else if current
+                .get(entry.path.as_str())
+                .is_some_and(|node| !node.directory)
+            {
+                // Deleted: no file there now (a directory replacing it is
+                // part of the namespace compared above).
                 return Err(Error::Busy);
             }
         }

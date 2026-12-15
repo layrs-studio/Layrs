@@ -1129,10 +1129,21 @@ fn malformed_bitmaps(
                 .map(|pack| (pack.seq, (*position, pack.entries)))
         })
         .collect();
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Only the candidates' rows: no bitmap of another pack is read.
+    let in_seqs = entries
+        .keys()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     let connection = sqlite::open_read_only(sqlite_path, std::time::Duration::from_secs(5))
         .map_err(|error| error.to_string())?;
     let mut statement = connection
-        .prepare("SELECT pack_seq, bitmap FROM space_pack_admissions")
+        .prepare(&format!(
+            "SELECT pack_seq, bitmap FROM space_pack_admissions WHERE pack_seq IN ({in_seqs})"
+        ))
         .map_err(|error| error.to_string())?;
     let rows = statement
         .query_map([], |row| {
@@ -1224,22 +1235,20 @@ fn register(store: &NativeStoreExclusive, consolidation: &Consolidation) -> Resu
     let mut old_count = 0_usize;
     for space in &spaces {
         let rows: Vec<(i64, Vec<u8>)> = {
+            // The consolidated packs' rows only: the Space's other bitmaps
+            // are never read.
             let mut statement = transaction
-                .prepare_cached(
-                    "SELECT pack_seq, bitmap FROM space_pack_admissions WHERE space_id=?1",
-                )
+                .prepare_cached(&format!(
+                    "SELECT pack_seq, bitmap FROM space_pack_admissions \
+                     WHERE space_id=?1 AND pack_seq IN ({in_seqs})"
+                ))
                 .map_err(sql)?;
             let rows = statement
                 .query_map([space], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
                 })
                 .map_err(sql)?;
-            rows.filter(|row| {
-                row.as_ref()
-                    .map_or(true, |(seq, _)| by_seq.contains_key(seq))
-            })
-            .collect::<Result<_, _>>()
-            .map_err(sql)?
+            rows.collect::<Result<_, _>>().map_err(sql)?
         };
         old_count += rows.len();
         let mut expected = vec![0_u8; length.max(1)];

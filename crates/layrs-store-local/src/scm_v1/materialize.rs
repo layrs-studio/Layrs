@@ -2326,6 +2326,17 @@ fn staged_by_us(
     let Ok(metadata) = file.file().metadata() else {
         return false;
     };
+    // A mode change keeps identity, length and modification time: the
+    // staged file was given the executable bit journaled as `after`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if evidence["after"]["executable"].as_bool()
+            != Some(metadata.permissions().mode() & 0o111 != 0)
+        {
+            return false;
+        }
+    }
     let modified = modified_nanos(metadata.modified().ok());
     !modified.is_null()
         && staged["modified"] == modified
