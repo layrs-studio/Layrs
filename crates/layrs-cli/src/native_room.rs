@@ -524,7 +524,7 @@ fn status(cli: &Cli, project: &NativeWorkspace, room: &mut RoomRecord) -> Result
         }
         RoomKind::Physical => {
             let _ = cli;
-            let room_workspace = NativeWorkspace::discover(&room.path).map_err(error)?;
+            let (room_workspace, _) = project.open_room(room).map_err(error)?;
             let dirty = room_workspace.is_dirty().map_err(error)?;
             Ok(json!({ "stepId": own_base_step(&room_workspace)?, "dirty": dirty }))
         }
@@ -561,7 +561,7 @@ fn step(cli: &Cli, project: &NativeWorkspace, room: &mut RoomRecord) -> Result<V
         }
         RoomKind::Physical => {
             let _ = cli;
-            let room_workspace = NativeWorkspace::discover(&room.path).map_err(error)?;
+            let (room_workspace, _) = project.open_room(room).map_err(error)?;
             let plan = room_workspace.capture().map_err(error)?;
             let (changed, step_id) = match &plan {
                 layrs_client_core::native_scm::CapturePlan::Unchanged { step_id } => {
@@ -794,7 +794,7 @@ fn drop_room(
     // `--full` rereads every local byte. A virtual Room rechecks its
     // placeholders live.
     let span = layrs_store_local::perf::span("room.drop.verify_all");
-    let head = verify_all(cli, project, &mut room, full)?;
+    let (head, identity) = verify_all(cli, project, &mut room, full)?;
     drop(span);
     let settled = head == room.base_step_id || room.merged_step_id.as_deref() == Some(&head);
     if !settled && !force {
@@ -826,7 +826,7 @@ fn drop_room(
         // 10k files): a detached process unregisters, then deletes it.
         #[cfg(windows)]
         RoomKind::Virtual => discard_virtual_folder(&path)?,
-        _ => discard_folder(&path)?,
+        _ => discard_folder(&path, identity.as_deref())?,
     };
     drop(span);
     let _span = layrs_store_local::perf::span("room.drop.retire");
@@ -902,7 +902,7 @@ fn discard_virtual_folder(path: &Path) -> Result<Option<String>, CliError> {
                     .then(|| target.to_string_lossy().into_owned()),
             )
         } else {
-            discard_folder(path)
+            discard_folder(path, Some(&identity))
         };
     }
     Ok(Some(target.to_string_lossy().into_owned()))
@@ -940,8 +940,8 @@ pub fn purge_dropped_virtual(args: &[String]) -> i32 {
     if target != original {
         return purge_dropped(&[target.to_string_lossy().into_owned()]);
     }
-    match discard_folder(&target) {
-        Ok(Some(aside)) => purge_dropped(&[aside]),
+    match discard_folder(&target, Some(identity.as_str())) {
+        Ok(Some(aside)) => purge_dropped(&[aside, identity.clone()]),
         Ok(None) => 0,
         Err(_) => 1,
     }
@@ -952,8 +952,10 @@ const DROPPED_MARK: &str = ".dropped-";
 /// its volume, then deleted by a detached process, so dropping never waits
 /// for every file. A refused rename means a handle is still open inside
 /// (council r5): the folder is never deleted in place, the drop fails and
-/// the Room is kept. Returns the folder being deleted, if any.
-fn discard_folder(path: &Path) -> Result<Option<String>, CliError> {
+/// the Room is kept. With `identity`, only that very folder is deleted: one
+/// found renamed under another identity is put back and nothing is deleted.
+/// Returns the folder being deleted, if any.
+fn discard_folder(path: &Path, identity: Option<&str>) -> Result<Option<String>, CliError> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -978,10 +980,19 @@ fn discard_folder(path: &Path) -> Result<Option<String>, CliError> {
             path.display()
         )));
     }
+    if !same_folder(&aside, identity) {
+        let _ = std::fs::rename(&aside, path);
+        return Err(CliError::runtime(format!(
+            "Room folder {} changed before it was deleted (another folder took its place). Nothing was deleted.",
+            path.display()
+        )));
+    }
     let mut command = std::process::Command::new(std::env::current_exe().map_err(error)?);
+    command.arg(PURGE_COMMAND).arg(&aside);
+    if let Some(identity) = identity {
+        command.arg(identity);
+    }
     command
-        .arg(PURGE_COMMAND)
-        .arg(&aside)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -999,10 +1010,23 @@ fn discard_folder(path: &Path) -> Result<Option<String>, CliError> {
     Ok(Some(aside.to_string_lossy().into_owned()))
 }
 
+/// Whether `path` is the folder of filesystem `identity` (any folder when
+/// none is given).
+fn same_folder(path: &Path, identity: Option<&str>) -> bool {
+    identity.is_none_or(|identity| {
+        layrs_store_local::scm_v1::checkout::CheckoutReader::open(path, Some(identity)).is_ok()
+    })
+}
+
 /// The detached deletion. It only ever deletes a folder renamed aside by
-/// `discard_folder` (its name says so), retrying briefly while handles close.
+/// `discard_folder` (its name says so), retrying briefly while handles close;
+/// given its identity, only while it is still that very folder.
 pub fn purge_dropped(args: &[String]) -> i32 {
-    let [path] = args else { return 2 };
+    let (path, identity) = match args {
+        [path] => (path, None),
+        [path, identity] => (path, Some(identity.as_str())),
+        _ => return 2,
+    };
     let path = PathBuf::from(path);
     let marked = path
         .file_name()
@@ -1012,6 +1036,12 @@ pub fn purge_dropped(args: &[String]) -> i32 {
         return 2;
     }
     for attempt in 0..20 {
+        if !path.exists() {
+            return 0;
+        }
+        if !same_folder(&path, identity) {
+            return 2;
+        }
         match std::fs::remove_dir_all(&path) {
             Ok(()) => return 0,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
@@ -1023,12 +1053,14 @@ pub fn purge_dropped(args: &[String]) -> i32 {
 
 /// Captures the Room again reading every local byte (no change-index trust)
 /// and returns its resulting Step: the verification required before deleting.
+/// A physical Room's folder identity comes with it: only that very folder
+/// is deleted afterwards.
 fn verify_all(
     cli: &Cli,
     project: &NativeWorkspace,
     room: &mut RoomRecord,
     full: bool,
-) -> Result<String, CliError> {
+) -> Result<(String, Option<String>), CliError> {
     match room.kind {
         #[cfg(windows)]
         RoomKind::Virtual => {
@@ -1046,13 +1078,14 @@ fn verify_all(
                 room,
                 layrs_client_core::native_scm::VfsHostCommand::CaptureVerifying {},
             )?;
-            match value["stepId"].as_str() {
-                Some(step) => Ok(step.to_owned()),
-                None => Ok(status(cli, project, room)?["stepId"]
+            let step = match value["stepId"].as_str() {
+                Some(step) => step.to_owned(),
+                None => status(cli, project, room)?["stepId"]
                     .as_str()
                     .unwrap_or_default()
-                    .to_owned()),
-            }
+                    .to_owned(),
+            };
+            Ok((step, None))
         }
         #[cfg(not(windows))]
         RoomKind::Virtual => {
@@ -1061,14 +1094,14 @@ fn verify_all(
         }
         RoomKind::Physical => {
             let _ = cli;
-            let workspace = NativeWorkspace::discover(&room.path).map_err(error)?;
+            let (workspace, identity) = project.open_room(room).map_err(error)?;
             let reason = layrs_core::scm::CaptureReason::BeforeOperation;
             if full {
                 workspace.capture_verifying_all(reason).map_err(error)?;
             } else {
                 workspace.capture_before_deletion(reason).map_err(error)?;
             }
-            own_base_step(&NativeWorkspace::discover(&room.path).map_err(error)?)
+            Ok((own_base_step(&workspace)?, Some(identity)))
         }
     }
 }

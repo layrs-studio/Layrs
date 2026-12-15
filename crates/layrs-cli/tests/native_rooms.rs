@@ -446,6 +446,45 @@ fn a_fast_forward_removes_the_folders_it_empties() {
     assert!(report.contains("\"status_view.decided\""), "{report}");
 }
 
+/// A Room is bound to its folder, not to its path: once it is moved away
+/// and another project, with the same first files, is created at its path,
+/// no Room command reads, captures or deletes that project.
+#[test]
+fn room_commands_refuse_another_project_at_the_rooms_path() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let dir = fixture.room_dir("agent");
+    let created = run(&project, &["room", "new", "agent", "--dir", &dir], true);
+    let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
+    let moved = fixture.0.join("moved");
+    fs::rename(&room, &moved).unwrap();
+    fs::create_dir_all(room.join("src")).unwrap();
+    for file in ["src/a.txt", "src/b.txt", "readme.txt"] {
+        fs::copy(project.join(file), room.join(file)).unwrap();
+    }
+    run(&room, &["init", "Rooms"], true);
+    let refused = run(&project, &["room", "drop", "agent", "--full"], false);
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("another Worktree or project"),
+        "{refused}"
+    );
+    fs::write(room.join("src/a.txt"), b"the other project's work\n").unwrap();
+    run(&project, &["room", "step", "agent"], false);
+    // The other project, its history, the moved Room and its record are intact.
+    assert_eq!(run(&room, &["status"], true)["dirty"], true);
+    assert_eq!(fs::read(moved.join("src/a.txt")).unwrap(), b"a\n");
+    assert_eq!(
+        run(&project, &["room", "list"], true)["rooms"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 #[test]
 fn room_names_and_folders_are_validated() {
     let fixture = Fixture::new();

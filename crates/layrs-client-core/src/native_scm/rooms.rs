@@ -198,6 +198,28 @@ impl NativeWorkspace {
         Ok(rooms)
     }
 
+    /// Opens a physical Room's folder for a command that reads, captures or
+    /// deletes it: exactly its recorded path (no search upwards), holding the
+    /// Room's own Worktree of this Store. Returns it with the folder's
+    /// filesystem identity, which binds any later step (a rename, a purge)
+    /// to this very folder. Anything else found there refuses: a Room moved
+    /// away and another project created at its path may share its Steps,
+    /// never its Store and Worktree.
+    pub fn open_room(&self, room: &RoomRecord) -> Result<(NativeWorkspace, String)> {
+        let (workspace, session, state) = NativeWorkspace::open_session(&room.path)?;
+        drop(session);
+        if room.worktree_id.as_deref() != Some(workspace.worktree_id().as_str())
+            || workspace.store_identity() != self.store_identity()
+            || workspace.metadata_identity() != self.metadata_identity()
+        {
+            return Err(NativeClientError::InvalidState(
+                "the Room's folder holds another Worktree or project (moved or replaced?): nothing was changed",
+            ));
+        }
+        let identity = state.worktree.filesystem_identity().to_owned();
+        Ok((workspace, identity))
+    }
+
     pub fn room(&self, name: &str) -> Result<RoomRecord> {
         validate_room_name(name)?;
         let path = self.rooms_registry().join(format!("{name}.json"));
