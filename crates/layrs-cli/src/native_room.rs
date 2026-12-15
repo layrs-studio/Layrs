@@ -854,7 +854,7 @@ fn drop_room(
             project.forget_vfs_journal(worktree).map_err(error)?;
         }
     }
-    project.forget_room(&room.name).map_err(error)?;
+    project.forget_room(&room).map_err(error)?;
     Ok(Rendered {
         human: format!(
             "Room {} dropped; its Steps stay on Layer {}",
