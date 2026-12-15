@@ -83,6 +83,7 @@ impl NativeRemote {
             workspace.capture()?;
         }
         let source = workspace.state()?;
+        self.finish_admitted_clone(workspace, &source, &mut binding)?;
         if self.unchanged_candidate(workspace, &source, &binding, &bootstrap)? {
             let refreshed = self.bootstrap(source.space.id())?;
             require_complete_access(&refreshed)?;

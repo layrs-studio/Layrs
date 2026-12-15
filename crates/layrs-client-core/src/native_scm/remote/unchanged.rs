@@ -55,20 +55,15 @@ impl NativeRemote {
         )?])?)
     }
 
-    /// Reads and verifies the current local closure, then drops every Store
-    /// capability before the caller obtains a second authenticated bootstrap.
-    pub(super) fn unchanged_candidate(
+    /// Whether the current Operation is the admitted receive of exactly
+    /// `bootstrap` into this Store and Worktree, as its witness records.
+    pub(super) fn received(
         &self,
         workspace: &NativeWorkspace,
         source: &WorkspaceState,
-        binding: &Binding,
         bootstrap: &SpaceBootstrap,
     ) -> RemoteResult<bool> {
-        self.transfer_check()?;
-        if binding.clone_pending
-            || binding.pending.is_some()
-            || binding.observed.as_ref() != Some(bootstrap)
-            || source.operation.kind() != OperationKind::ReceiveRemoteState
+        if source.operation.kind() != OperationKind::ReceiveRemoteState
             || source.operation.resulting_view_id() != source.view.id()
         {
             return Ok(false);
@@ -85,14 +80,53 @@ impl NativeRemote {
         let Ok(witness) = serde_json::from_str::<Witness>(value.value()) else {
             return Ok(false);
         };
-        if witness
-            != self.witness(
+        Ok(witness
+            == self.witness(
                 workspace,
                 source,
                 source.operation.id(),
                 source.view.id(),
                 bootstrap,
-            )?
+            )?)
+    }
+
+    /// A clone interrupted after its first receive was admitted, but before it
+    /// was recorded as finished, resumes as an ordinary receive. The admitted
+    /// Operation must be the receive of the first remote state the clone
+    /// recorded; a later Capture or any other Operation keeps the clone pending.
+    pub(super) fn finish_admitted_clone(
+        &self,
+        workspace: &NativeWorkspace,
+        source: &WorkspaceState,
+        binding: &mut Binding,
+    ) -> RemoteResult<()> {
+        if !binding.clone_pending {
+            return Ok(());
+        }
+        let Some(first) = &binding.observed else {
+            return Ok(());
+        };
+        if self.received(workspace, source, first)? {
+            binding.clone_pending = false;
+            save_binding(workspace, binding)?;
+        }
+        Ok(())
+    }
+
+    /// Reads and verifies the current local closure, then drops every Store
+    /// capability before the caller obtains a second authenticated bootstrap.
+    pub(super) fn unchanged_candidate(
+        &self,
+        workspace: &NativeWorkspace,
+        source: &WorkspaceState,
+        binding: &Binding,
+        bootstrap: &SpaceBootstrap,
+    ) -> RemoteResult<bool> {
+        self.transfer_check()?;
+        if binding.clone_pending
+            || binding.pending.is_some()
+            || binding.observed.as_ref() != Some(bootstrap)
+            || !self.received(workspace, source, bootstrap)?
         {
             return Ok(false);
         }
