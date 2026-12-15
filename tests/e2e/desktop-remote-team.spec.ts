@@ -251,3 +251,16 @@ test("a scoped review comment draft stays with its review and never accompanies 
   await expect(reviews.getByRole("heading", { name: "Revue a" })).toBeVisible();
   await expect(reviews.getByLabel("Commentaire")).toHaveValue("Texte pour A");
 });
+
+test("a confirmed scoped review comment is not offered again when rereading the review fails", async ({ page }) => {
+  await installWorkStub(page, { reviewRereadFails: true });
+  const reviews = await mountScopedReviews(page);
+  await reviews.getByRole("button", { name: "Revue a · open" }).click();
+  await reviews.getByLabel("Commentaire").fill("Relu");
+  await reviews.getByRole("button", { name: "Commenter" }).click();
+
+  await expect(reviews.getByRole("status")).toContainText("Action enregistrée, mais la revue n’a pas pu être relue");
+  await expect(reviews.getByLabel("Commentaire")).toHaveValue("");
+  await expect(reviews.getByRole("button", { name: "Commenter" })).toBeDisabled();
+  expect((await reviewActs(page)).map((command) => command.request?.body)).toEqual(["Relu"]);
+});

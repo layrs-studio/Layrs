@@ -30,6 +30,8 @@ export type Scenario = {
   holdDestination?: boolean;
   /** Remote Layer remembered as the target of the limited-access folder. */
   target?: { layerId: string; name?: string };
+  /** Scoped reviews: rereading a review fails once an action was recorded. */
+  reviewRereadFails?: boolean;
 };
 
 declare global {
@@ -224,6 +226,7 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
                 const review = (reviewId: string) => ({ reviewId, candidateId: `candidate:${reviewId}`, title: `Revue ${reviewId}`, changedPaths: ["docs/allowed.txt"], lifecycle: "open" });
                 if (reviewCommand.action === "list") return reply({ reviews: [review("a"), review("b")], nextCursor: null });
                 if (reviewCommand.action === "detail") {
+                  if (scenario.reviewRereadFails && reviewActions > 0) throw new Error("remote_transport_failed: review detail unavailable");
                   return reply({ review: review(reviewCommand.reviewId ?? ""), actions: [], decisionState: "open", integration: { state: "open", approvals: 0, requiredApprovals: 1, blockingDecisions: 0, proofStatus: "not_required" } });
                 }
                 if (reviewCommand.action === "act") {

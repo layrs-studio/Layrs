@@ -17,7 +17,7 @@ export function NativeScopedReviews({root,origin,ca,disabled,candidateId}:{root:
   async function run(work:(version:number)=>Promise<void>){if(active.current||disabled)return;active.current=true;setBusy(true);setMessage("");const version=revision.current;try{await work(version);}catch(error){if(version===revision.current)setMessage(String(error));}finally{if(version===revision.current){active.current=false;setBusy(false);}}}
   async function list(){await run(async version=>{const page=await request<{reviews:Review[];nextCursor:string|null}>({action:"list",query:{limit:50}});if(version===revision.current){setReviews(page.reviews);if(page.nextCursor)setMessage("Les 50 premières revues sont affichées.");}});}
   async function open(reviewId:string){await run(async version=>{const value=await request<Detail>({action:"detail",reviewId});if(version===revision.current)setDetail(value);});}
-  async function mutate(command:Record<string,unknown>,requestBody:Record<string,unknown>){await run(async version=>{
+  async function mutate(command:Record<string,unknown>,requestBody:Record<string,unknown>,confirmed?:()=>void){await run(async version=>{
     // Preserve the exact command in memory after a lost response; a retry never
     // generates a second comment or targets another candidate.
     const key=JSON.stringify({command,requestBody});
@@ -27,11 +27,16 @@ export function NativeScopedReviews({root,origin,ca,disabled,candidateId}:{root:
     const result=await request<Review|Action|{receipt:{status:string}}>(saved.command);
     if(version!==revision.current)return;
     pending.current=null;
+    confirmed?.();
     if("receipt" in result){if(result.receipt.status!=="applied")throw new Error("Intégration refusée : actualisez la revue et vérifiez ses contrôles.");setMessage("Candidat intégré. Recevez la projection distante pour mettre à jour votre dossier.");}
-    else {setMessage("Action enregistrée.");const reviewId="candidateId" in result?result.reviewId:detail?.review.reviewId;if(reviewId){const next=await request<Detail>({action:"detail",reviewId});if(version===revision.current)setDetail(next);}}
+    else {setMessage("Action enregistrée.");const reviewId="candidateId" in result?result.reviewId:detail?.review.reviewId;if(reviewId){
+      // The write is confirmed: a failed reread only asks for a refresh, never for a second send.
+      try{const next=await request<Detail>({action:"detail",reviewId});if(version===revision.current)setDetail(next);}
+      catch(error){if(version===revision.current)setMessage(`Action enregistrée, mais la revue n’a pas pu être relue (${String(error)}). Actualisez-la avant de poursuivre.`);}}}
   });}
   const reviewId=detail?.review.reviewId??"",body=detail&&Object.hasOwn(drafts,reviewId)?drafts[reviewId]:"";
-  function act(action:string){void mutate({action:"act",reviewId},{action,body,anchorPath:null,replyTo:null});}
+  // A confirmed action consumes its draft; an unknown outcome keeps it, so a retry sends the same command and key.
+  function act(action:string){void mutate({action:"act",reviewId},{action,body,anchorPath:null,replyTo:null},()=>setDrafts(current=>{const next={...current};delete next[reviewId];return next;}));}
   const blocked=disabled||busy;
   return <section aria-label="Revues des fichiers autorisés"><h2>Revues des fichiers autorisés</h2>
     <p>Chaque revue porte sur les chemins de son candidat. Les textes rédigés avec des droits plus larges peuvent être masqués pour les autres lecteurs.</p>
