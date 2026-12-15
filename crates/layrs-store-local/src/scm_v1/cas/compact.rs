@@ -1815,8 +1815,16 @@ impl NativeCas {
                 "published pack is not the file written",
             )));
         }
-        sync_directory_compatible(packs_dir.sync())
-            .map_err(|error| general(io_error("sync CAS packs directory", &packs_path, error)))?;
+        // As an ordinary publication: `packs` may have just been created
+        // (the first on-disk pack of a format 8 Store), so its entry in
+        // `objects` must be durable before the catalog drops the sources.
+        for (directory, directory_path) in
+            [(&packs_dir, &packs_path), (&objects, &self.objects_dir)]
+        {
+            sync_directory_compatible(directory.sync()).map_err(|error| {
+                general(io_error("sync CAS packs directory", directory_path, error))
+            })?;
+        }
         self.cleanup_published_staging(open.file().map_err(general)?, &path, false)
             .map_err(general)?;
         crate::perf::count("cas.maintenance_published", consolidation.pack.2);
