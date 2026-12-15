@@ -762,11 +762,12 @@ fn merge(
         } else if conflicts.is_empty() {
             format!("Room {} merges cleanly into {target}", room.name)
         } else {
+            // The exact Step this preparation wove: the project may still
+            // see the Room's Layer at an older head.
             format!(
-                "Room {} conflicts with {target} on {} path(s); nothing was merged. Resolve with `layrs weave {} --target {target}`.",
+                "Room {} conflicts with {target} on {} path(s); nothing was merged. Resolve with `layrs weave {head} --target {target}`.",
                 room.name,
                 conflicts.len(),
-                room.layer_name
             )
         };
         return Ok(Rendered {

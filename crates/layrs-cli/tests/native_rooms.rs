@@ -551,6 +551,44 @@ fn room_merge_reaches_each_destination_and_refuses_an_unknown_one() {
     }
 }
 
+/// A conflict's hint names the exact Step the merge wove: the project may
+/// still see the Room's Layer at its first Step, where `weave room/NAME`
+/// finds nothing to merge.
+#[test]
+fn room_merge_conflict_hint_weaves_the_rooms_own_step() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let dir = fixture.room_dir("demo");
+    let created = run(&project, &["room", "new", "demo", "--dir", &dir], true);
+    let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
+    fs::write(room.join("src/a.txt"), b"a by the Room\n").unwrap();
+    run(&room, &["room", "step"], true);
+    fs::write(project.join("src/a.txt"), b"a by the project\n").unwrap();
+    run(&project, &["step"], true);
+    let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
+        .current_dir(&project)
+        .args(["room", "merge", "demo"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let human = String::from_utf8_lossy(&output.stdout);
+    let hint = human
+        .split('`')
+        .find(|part| part.starts_with("layrs weave "))
+        .unwrap_or_else(|| panic!("no hint in {human}"));
+    let mut args: Vec<&str> = hint.split(' ').skip(1).collect();
+    args.push("--preview");
+    let preview = run(&project, &args, true);
+    assert!(
+        !preview["conflicts"].as_array().unwrap().is_empty(),
+        "{hint}: {preview}"
+    );
+    assert_eq!(
+        fs::read(project.join("src/a.txt")).unwrap(),
+        b"a by the project\n"
+    );
+}
+
 #[test]
 fn room_names_and_folders_are_validated() {
     let fixture = Fixture::new();
