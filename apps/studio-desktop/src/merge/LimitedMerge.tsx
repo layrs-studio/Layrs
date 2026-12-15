@@ -8,6 +8,8 @@ import { nativeProjection } from "../tauri";
 import { bindPartialMergeChoices, clearPartialMergeChoices, loadPartialMergeChoices, savePartialMergeChoices, type PartialMergeChoice } from "./partialMergeChoices";
 
 type RebasePreview = {
+  /** The Layer the engine applies this draft to, whatever Synchronisation selects later. */
+  layerId: string;
   historical?: { stepId: string; paths: string[] } | null;
   files: { path: string; conflict: boolean; automatic: unknown }[];
   local: { captureSequence: number; target: { baseStepId: string } };
@@ -147,6 +149,8 @@ export function LimitedMerge() {
 
   const conflicts = preview?.files.filter((file) => file.conflict) ?? [];
   const unresolved = conflicts.filter((file) => !Object.hasOwn(choices, file.path)).length;
+  // A reloaded draft keeps the Layer it was prepared for; never present it as another one.
+  const otherLayer = preview !== null && preview.layerId !== target?.layerId;
 
   return (
     <div className="layrs-page">
@@ -203,9 +207,16 @@ export function LimitedMerge() {
             <header className="limited-merge__head">
               <h2>{preview.historical ? "Restauration historique proposée" : "Résultat proposé"}</h2>
               <span className="sync-muted">
-                Capture {preview.local.captureSequence} · nouvelle base <TechnicalId value={preview.local.target.baseStepId} label="Copier" />
+                Capture {preview.local.captureSequence} vers{" "}
+                {otherLayer ? <TechnicalId value={preview.layerId} label="Copier" /> : <strong>{target?.name || preview.layerId}</strong>} · nouvelle base{" "}
+                <TechnicalId value={preview.local.target.baseStepId} label="Copier" />
               </span>
             </header>
+            {otherLayer && (
+              <Banner tone="warning" title="Ce brouillon vise un autre Layer que celui choisi dans Synchronisation">
+                Préparez à nouveau la fusion pour le Layer choisi, ou choisissez de nouveau le Layer de ce brouillon avant de l’appliquer.
+              </Banner>
+            )}
             <ul className="limited-merge__files">
               {preview.files.map((file) => (
                 <li key={file.path} className="limited-merge__file">
@@ -243,7 +254,14 @@ export function LimitedMerge() {
                 variant="primary"
                 busy={workspace.busy === "Application de la fusion…"}
                 busyLabel="Application…"
-                disabledReason={blocked ?? (unresolved ? "Choisissez une version pour chaque conflit." : undefined)}
+                disabledReason={
+                  blocked ??
+                  (otherLayer
+                    ? "Ce brouillon vise un autre Layer : préparez à nouveau la fusion."
+                    : unresolved
+                      ? "Choisissez une version pour chaque conflit."
+                      : undefined)
+                }
                 onClick={() => void apply()}
               >
                 {preview.historical ? "Appliquer la restauration historique" : "Appliquer la fusion résolue"}

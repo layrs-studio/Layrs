@@ -28,6 +28,8 @@ export type Scenario = {
   canCreateOrganisation?: boolean;
   destination?: "sameProject" | "otherProject" | "unpublishedProject" | "blocked";
   holdDestination?: boolean;
+  /** Remote Layer remembered as the target of the limited-access folder. */
+  target?: { layerId: string; name?: string };
 };
 
 declare global {
@@ -150,6 +152,9 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
             if (request.action === "status") return reply(projectionStatus);
             if (request.action === "capture") return reply(capture);
             if (request.action === "history") return reply({ captures: [] });
+            // A draft saved on this computer for another Layer than any test target.
+            if (request.action === "rebaseDraft")
+              return reply({ layerId: "layer:draft", historical: null, files: [{ path: "docs/allowed.txt", conflict: false, automatic: { fileId: hash("6"), executable: false } }], local: { captureSequence: 3, target: { baseStepId: hash("1") } } });
             throw new Error(`renderer stub: projection ${String(request.action)}`);
           }
           if (command === "native_workspace") {
@@ -266,6 +271,10 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
           "layrs.desktop.servers.v1",
           JSON.stringify({ projects: { [root]: scenario.origin, ...(scenario.secondOrigin ? { "C:/projects/second": scenario.secondOrigin } : {}) }, authorities: {}, targets: {}, activity: {}, last: scenario.lastOrigin ?? scenario.origin }),
         );
+      }
+      if (scenario.target) {
+        const memory = JSON.parse(localStorage.getItem("layrs.desktop.servers.v1") ?? "{}");
+        localStorage.setItem("layrs.desktop.servers.v1", JSON.stringify({ ...memory, targets: { [root]: scenario.target } }));
       }
       if (scenario.linkedRecent && scenario.origin) {
         localStorage.setItem("layrs.desktop.recents.v1", JSON.stringify([{ root, name: "Démo", kind: "complete", openedAt: "2026-10-05T10:00:00Z" }]));
