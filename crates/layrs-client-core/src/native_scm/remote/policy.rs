@@ -130,7 +130,8 @@ fn save_intent(
     Ok(())
 }
 impl NativeRemote {
-    fn policy_identity(&self) -> RemoteResult<PrincipalId> {
+    /// The account the current credential authenticates (`v3/auth/whoami`).
+    pub(super) fn current_principal(&self) -> RemoteResult<PrincipalId> {
         serde_json::from_value(self.whoami()?["principal_id"].clone())
             .map_err(NativeRemoteError::from)
     }
@@ -169,7 +170,7 @@ impl NativeRemote {
             return Ok(None);
         }
         let preview = load_intent(workspace)?;
-        let principal = self.policy_identity()?;
+        let principal = self.current_principal()?;
         self.check_policy_scope(workspace, &preview, &principal)?;
         if pending != &preview.request {
             return Err(invalid());
@@ -188,7 +189,7 @@ impl NativeRemote {
         if binding.clone_pending {
             return Err(invalid());
         }
-        let principal = self.policy_identity()?;
+        let principal = self.current_principal()?;
         if let Some(pending) = &binding.pending {
             if pending.policy_root_mutation.is_none() {
                 return Err(NativeRemoteError::PublicationPending);
@@ -258,7 +259,7 @@ impl NativeRemote {
         if binding.clone_pending {
             return Err(invalid());
         }
-        let principal = self.policy_identity()?;
+        let principal = self.current_principal()?;
         self.check_policy_scope(workspace, preview, &principal)?;
         let evidence_uploaded = if let Some(pending) = &binding.pending {
             if pending.policy_root_mutation.is_none() {

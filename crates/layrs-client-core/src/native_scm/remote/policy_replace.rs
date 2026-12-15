@@ -100,7 +100,7 @@ impl NativeRemote {
         let rules = checked_rules(rules_json)?;
         let lock = remote_lock(workspace)?;
         let binding = self.binding(workspace)?;
-        let principal = self.policy_identity()?;
+        let principal = self.current_principal()?;
         if binding.pending.is_some() {
             let preview = load_intent(workspace)?;
             self.check_policy_scope(workspace, &preview, &principal)?;

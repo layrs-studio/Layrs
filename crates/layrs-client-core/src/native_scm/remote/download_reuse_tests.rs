@@ -226,6 +226,15 @@ impl Fixture {
                             String::new(),
                             serde_json::to_vec(&state.bootstrap).unwrap(),
                         )
+                    } else if path == "/v3/auth/whoami" {
+                        (
+                            "200 OK",
+                            String::new(),
+                            serde_json::to_vec(
+                                &json!({"principal_id": state.bootstrap.principal_id}),
+                            )
+                            .unwrap(),
+                        )
                     } else if path == format!("/v3/spaces/{}/lenses", state.bootstrap.space_id) {
                         // Successful receive also refreshes the project Lens configuration.
                         // These counters measure object transfers, not catalog requests.

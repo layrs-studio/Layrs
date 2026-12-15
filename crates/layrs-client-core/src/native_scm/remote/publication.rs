@@ -75,7 +75,7 @@ impl NativeRemote {
             Some(observed) => {
                 // The observed cursor is sealed to the account that received
                 // it. Another account must receive before a request is kept.
-                if self.bootstrap(state.space.id())?.principal_id != observed.principal_id {
+                if self.current_principal()? != observed.principal_id {
                     return Err(NativeRemoteError::Invalid(
                         "account changed since the last receive; receive before publication",
                     ));
