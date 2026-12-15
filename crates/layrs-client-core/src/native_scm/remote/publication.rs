@@ -72,7 +72,16 @@ impl NativeRemote {
     ) -> RemoteResult<(SpaceBootstrap, SyncTransactionRequest)> {
         let remote = match &binding.observed {
             _ if mode.is_none() => self.bootstrap(state.space.id())?,
-            Some(observed) => observed.clone(),
+            Some(observed) => {
+                // The observed cursor is sealed to the account that received
+                // it. Another account must receive before a request is kept.
+                if self.bootstrap(state.space.id())?.principal_id != observed.principal_id {
+                    return Err(NativeRemoteError::Invalid(
+                        "account changed since the last receive; receive before publication",
+                    ));
+                }
+                observed.clone()
+            }
             None => self.bootstrap(state.space.id())?,
         };
         let products = super::remote_products::prepare(workspace, state, &remote)?;

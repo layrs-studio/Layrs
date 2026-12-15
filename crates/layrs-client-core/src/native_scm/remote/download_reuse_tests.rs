@@ -1171,3 +1171,26 @@ fn integration_applied_on_an_unobserved_view_records_the_fetched_view() {
         observed.current_repository_view_generation + 2
     );
 }
+
+#[test]
+fn publication_under_another_account_is_refused_before_it_is_recorded() {
+    let mut fixture = Fixture::new();
+    // The last receive ran under another account than the current credential.
+    let mut observed = fixture.bootstrap();
+    observed.principal_id = PrincipalId::parse("principal:previous").unwrap();
+    fixture.binding.observed = Some(observed);
+    fixture.bind();
+    let error = fixture
+        .remote
+        .publish(&fixture.workspace, LayerMutationMode::Advance)
+        .unwrap_err();
+    assert!(
+        matches!(error, NativeRemoteError::Invalid(message) if message.contains("account changed"))
+    );
+    assert!(fixture
+        .remote
+        .binding(&fixture.workspace)
+        .unwrap()
+        .pending
+        .is_none());
+}
