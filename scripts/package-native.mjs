@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { sourceTreeDigest } from "./package-source.mjs";
+import { rustSourceInputs, sourceTreeDigest } from "./package-source.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
@@ -24,7 +24,7 @@ function run(command, argv, capture = true) {
   return result.stdout?.trim() ?? "";
 }
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
-const sourceDigest = () => sourceTreeDigest(root, ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]);
+const sourceDigest = () => sourceTreeDigest(root, rustSourceInputs);
 const sourcesBeforeBuild = sourceDigest();
 run(process.execPath, ["scripts/check-packaged-wasm.mjs", ...(options.offline ? ["--offline"] : [])], false);
 const rust = run("rustc", ["-vV"]);
