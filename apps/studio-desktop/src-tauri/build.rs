@@ -14,7 +14,12 @@ fn main() {
     } else {
         "layrs-lens-worker"
     };
-    let source = repo.join("target").join(&profile).join(executable);
+    // Packaging passes the exact worker Cargo reported, wherever its target
+    // directory is; a stale image in the repository target is never bundled.
+    println!("cargo:rerun-if-env-changed=LAYRS_DESKTOP_LENS_WORKER");
+    let source = env::var_os("LAYRS_DESKTOP_LENS_WORKER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo.join("target").join(&profile).join(executable));
     println!("cargo:rerun-if-changed={}", source.display());
     let bytes = fs::read(&source).unwrap_or_else(|error| {
         panic!(
