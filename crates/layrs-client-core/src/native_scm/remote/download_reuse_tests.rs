@@ -45,6 +45,7 @@ struct Server {
     expired_plan: Option<PlanId>,
     expiry_rejected: bool,
     renewal_drift: RenewalDrift,
+    receipt: Option<serde_json::Value>,
 }
 struct Fixture {
     root: PathBuf,
@@ -145,6 +146,7 @@ impl Fixture {
             expired_plan: None,
             expiry_rejected: false,
             renewal_drift: RenewalDrift::None,
+            receipt: None,
         }));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -232,6 +234,13 @@ impl Fixture {
                             String::new(),
                             br#"{"revision":0,"pins":[],"associations":[],"availableCatalog":[]}"#
                                 .to_vec(),
+                        )
+                    } else if path.ends_with("/transactions") {
+                        let receipt = state.receipt.as_ref().unwrap();
+                        (
+                            "200 OK",
+                            String::new(),
+                            serde_json::to_vec(receipt).unwrap(),
                         )
                     } else if path.ends_with("/fetch-plans") {
                         let request: FetchPlanRequest =
@@ -1042,4 +1051,123 @@ fn midway_batch_renewal_authority_or_closure_drift_never_advances_operation() {
             )
             .unwrap());
     }
+}
+
+#[test]
+fn integration_applied_on_an_unobserved_view_records_the_fetched_view() {
+    let fixture = Fixture::new();
+    let observed = fixture.bootstrap();
+    let space = observed.space_id.clone();
+    let heads = vec![LayerHeadSet::new(
+        observed.layers[0].record.id().clone(),
+        observed.graph_root_step_ids.clone(),
+    )
+    .unwrap()];
+    let marker = |name: &str| MarkerId::parse(format!("marker:{name}")).unwrap();
+    let proposed = RepositoryView::new(
+        space.clone(),
+        heads.clone(),
+        vec![marker("proposed")],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    // Another client added a Marker after this client's observation.
+    let concurrent = RepositoryView::new(
+        space.clone(),
+        heads.clone(),
+        vec![marker("concurrent")],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let resulting = RepositoryView::new(
+        space.clone(),
+        heads,
+        vec![marker("concurrent"), marker("proposed")],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let request = SyncTransactionRequest {
+        protocol: SyncV3Protocol::V3,
+        message_type: TransactionRequestType::Request,
+        space_id: space.clone(),
+        client_id: fixture.binding.client_id.clone(),
+        idempotency_key: IdempotencyKey::parse("fixture-integrate").unwrap(),
+        request_digest: ObjectId::parse(format!("blake3:{}", "5".repeat(64))).unwrap(),
+        known_event_cursor: Some(observed.watermark_cursor.clone()),
+        steps: vec![],
+        observations: vec![],
+        products: vec![],
+        view_mutation: Some(RepositoryViewMutation {
+            mutation_id: MutationId::parse("mutation:fixture-integrate").unwrap(),
+            expected_current_view_id: observed.current_repository_view.repository_view_id.clone(),
+            expected_generation: observed.current_repository_view_generation,
+            proposed_view: ProposedRepositoryView::Inline {
+                view: proposed.clone(),
+            },
+            layer_mutations: vec![LayerMutationIntent {
+                layer_id: observed.layers[0].record.id().clone(),
+                mode: LayerMutationMode::Integrate,
+                decision_product_object_id: None,
+            }],
+            expected_policy_version_object_ids: vec![],
+        }),
+        policy_root_mutation: None,
+    };
+    let step = observed.graph_root_step_ids.clone();
+    let mut receipt: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/contracts/sync-v3/examples/receipt.json"
+    )))
+    .unwrap();
+    receipt["spaceId"] = json!(space);
+    receipt["clientId"] = json!(request.client_id);
+    receipt["idempotencyKey"] = json!(request.idempotency_key);
+    receipt["requestDigest"] = json!(request.request_digest);
+    receipt["acceptedRepositoryViewIds"] = json!([proposed.id()]);
+    receipt["eventCursor"] = json!("cursor-after-integrate");
+    receipt["viewResult"] = json!({
+        "mutationId": "mutation:fixture-integrate",
+        "outcome": "integrated",
+        "oldRepositoryViewId": concurrent.id(),
+        "proposedRepositoryViewId": proposed.id(),
+        "newRepositoryViewId": resulting.id(),
+        "oldGeneration": observed.current_repository_view_generation + 1,
+        "newGeneration": observed.current_repository_view_generation + 2,
+        "layerResults": [{
+            "layerId": observed.layers[0].record.id(),
+            "mode": "integrate",
+            "previousHeads": step,
+            "proposedHeads": step,
+            "resultingHeads": step,
+            "divergenceCreated": false,
+            "decisionProductObjectId": null
+        }],
+        "eventId": null
+    });
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.receipt = Some(receipt);
+        state.objects.insert(
+            ObjectId::parse(resulting.id().as_str()).unwrap(),
+            CanonicalObject::RepositoryView(resulting.clone()),
+        );
+    }
+    let mut binding = fixture.binding.clone();
+    binding.observed = Some(observed.clone());
+    binding.pending = Some(request);
+    fixture
+        .remote
+        .finish_publication(&fixture.workspace, &mut binding)
+        .unwrap();
+    let saved = fixture.remote.binding(&fixture.workspace).unwrap();
+    let recorded = saved.observed.unwrap();
+    assert!(saved.pending.is_none());
+    assert_eq!(recorded.current_repository_view.record, resulting);
+    assert_eq!(
+        recorded.current_repository_view_generation,
+        observed.current_repository_view_generation + 2
+    );
 }

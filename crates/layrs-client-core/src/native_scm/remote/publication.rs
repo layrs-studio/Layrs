@@ -207,6 +207,18 @@ impl NativeRemote {
             ));
         }
         if receipt.status == ReceiptStatus::Applied {
+            // An Integrate may apply on a View this client never observed. Its
+            // result cannot be rebuilt locally, so fetch the exact View named.
+            let fetched = match (&binding.observed, receipt.view_result.as_ref()) {
+                (Some(observed), Some(result))
+                    if result.old_repository_view_id
+                        != observed.current_repository_view.repository_view_id
+                        || result.old_generation != observed.current_repository_view_generation =>
+                {
+                    Some(self.receipt_view(binding, &result.new_repository_view_id)?)
+                }
+                _ => None,
+            };
             if let (Some(observed), Some(result)) =
                 (&mut binding.observed, receipt.view_result.as_ref())
             {
@@ -221,21 +233,16 @@ impl NativeRemote {
                     .record
                     .layer_heads()
                     .to_vec();
+                let mut changed = Vec::new();
                 for change in &result.layer_results {
                     let replacement =
                         LayerHeadSet::new(change.layer_id.clone(), change.resulting_heads.clone())?;
                     if let Some(old) = heads.iter_mut().find(|h| h.layer_id() == &change.layer_id) {
-                        *old = replacement;
+                        *old = replacement.clone();
                     } else {
-                        heads.push(replacement);
+                        heads.push(replacement.clone());
                     }
-                    if let Some(layer) = observed
-                        .layers
-                        .iter_mut()
-                        .find(|l| l.record.id() == &change.layer_id)
-                    {
-                        layer.head_step_ids = change.resulting_heads.clone();
-                    }
+                    changed.push(replacement);
                 }
                 let proposed = match &request
                     .view_mutation
@@ -250,33 +257,67 @@ impl NativeRemote {
                         ));
                     }
                 };
-                let markers: BTreeSet<_> = observed
-                    .current_repository_view
-                    .record
-                    .marker_ids()
-                    .iter()
-                    .chain(proposed.marker_ids())
-                    .cloned()
-                    .collect();
-                let releases: BTreeSet<_> = observed
-                    .current_repository_view
-                    .record
-                    .release_ids()
-                    .iter()
-                    .chain(proposed.release_ids())
-                    .cloned()
-                    .collect();
-                let view = RepositoryView::new(
-                    observed.space_id.clone(),
-                    heads,
-                    markers.into_iter().collect(),
-                    releases.into_iter().collect(),
-                    vec![],
-                )?;
+                let view = match fetched {
+                    // The server keeps every current reference and adds the
+                    // proposed ones; mutated Layers hold the receipt's heads.
+                    Some(view)
+                        if view.space_id() != &observed.space_id
+                            || changed
+                                .iter()
+                                .any(|heads| !view.layer_heads().contains(heads))
+                            || proposed
+                                .marker_ids()
+                                .iter()
+                                .any(|id| !view.marker_ids().contains(id))
+                            || proposed
+                                .release_ids()
+                                .iter()
+                                .any(|id| !view.release_ids().contains(id)) =>
+                    {
+                        return Err(NativeRemoteError::Invalid(
+                            "receipt resulting View contradicts the request",
+                        ));
+                    }
+                    Some(view) => view,
+                    None => {
+                        let markers: BTreeSet<_> = observed
+                            .current_repository_view
+                            .record
+                            .marker_ids()
+                            .iter()
+                            .chain(proposed.marker_ids())
+                            .cloned()
+                            .collect();
+                        let releases: BTreeSet<_> = observed
+                            .current_repository_view
+                            .record
+                            .release_ids()
+                            .iter()
+                            .chain(proposed.release_ids())
+                            .cloned()
+                            .collect();
+                        RepositoryView::new(
+                            observed.space_id.clone(),
+                            heads,
+                            markers.into_iter().collect(),
+                            releases.into_iter().collect(),
+                            vec![],
+                        )?
+                    }
+                };
                 if view.id() != &result.new_repository_view_id {
                     return Err(NativeRemoteError::Invalid(
                         "receipt resulting View identity mismatch",
                     ));
+                }
+                for heads in view.layer_heads() {
+                    if let Some(layer) = observed
+                        .layers
+                        .iter_mut()
+                        .find(|l| l.record.id() == heads.layer_id())
+                    {
+                        layer.head_step_ids = heads.step_ids().to_vec();
+                    }
                 }
                 observed.current_repository_view = RepositoryViewProjection {
                     repository_view_id: view.id().clone(),
@@ -295,6 +336,40 @@ impl NativeRemote {
         binding.last_receipt = Some(receipt.clone());
         save_binding(workspace, binding)?;
         Ok(receipt)
+    }
+    /// Fetches the View a receipt names under that View's own authorization
+    /// root. The download verifies its content identity before it is returned.
+    fn receipt_view(
+        &self,
+        binding: &Binding,
+        id: &RepositoryViewId,
+    ) -> RemoteResult<RepositoryView> {
+        let mut view = None;
+        self.fetch_visit(
+            binding,
+            FetchClaim::Object {
+                object: ObjectReference {
+                    kind: ObjectKind::RepositoryView,
+                    object_id: ObjectId::parse(id.as_str())?,
+                },
+                root: AuthorizationRoot::RepositoryView {
+                    repository_view_id: id.clone(),
+                },
+                repo_path: Nullable::null(),
+            },
+            |object| match object {
+                CanonicalObject::RepositoryView(record) if view.is_none() => {
+                    view = Some(record);
+                    Ok(())
+                }
+                _ => Err(NativeRemoteError::Invalid(
+                    "receipt View fetch returned another object",
+                )),
+            },
+        )?;
+        view.ok_or(NativeRemoteError::Invalid(
+            "receipt View fetch returned no object",
+        ))
     }
 }
 
