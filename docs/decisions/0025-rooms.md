@@ -211,9 +211,18 @@ Garde-fous :
 - tout écrasement par une matérialisation revérifie le contenu des chemins
   touchés ;
 - un placeholder jamais hydraté n'a pas d'octets locaux à perdre ;
-- le dossier supprimé est d'abord renommé à côté (instantané), puis effacé par
-  un processus détaché. Si un handle ouvert empêche ce renommage, il est
-  supprimé sur place.
+- une Room physique n'est ouverte qu'à son chemin exact et seulement si le
+  dossier porte son propre Worktree du Store (identifiant du Worktree,
+  identités du Store et de ses métadonnées) : un autre projet installé à ce
+  chemin n'est ni capturé ni supprimé, `--force` compris. L'identité du
+  dossier lie ensuite le renommage et la purge à ce dossier-là ;
+- le dossier supprimé est d'abord renommé à côté (instantané). Le Worktree
+  n'est retiré qu'ensuite : un refus remet le dossier à sa place et garde la
+  Room. Le dossier est enfin effacé par un processus détaché, tant qu'il
+  garde son identité. Si un handle ouvert empêche le renommage, rien n'est
+  effacé et le `drop` échoue. Un `drop` interrompu se reprend en le
+  relançant : un dossier resté à côté revient à sa place, et une Room dont
+  le Worktree est déjà retiré est simplement oubliée.
 
 Capture virtuelle, comme la capture ordinaire :
 

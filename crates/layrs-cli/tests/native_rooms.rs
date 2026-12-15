@@ -589,6 +589,60 @@ fn room_merge_conflict_hint_weaves_the_rooms_own_step() {
     );
 }
 
+/// A drop is undone until its Worktree is retired, and an interrupted drop
+/// finishes when run again: a refused retirement (a full retired registry)
+/// puts the folder back and keeps the Room; a drop stopped with the folder
+/// set aside, or with only the record left, completes.
+#[test]
+fn an_interrupted_room_drop_keeps_the_room_or_finishes_again() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let dir = fixture.room_dir("agent");
+    let new = || {
+        let created = run(&project, &["room", "new", "agent", "--dir", &dir], true);
+        PathBuf::from(created["room"]["path"].as_str().unwrap())
+    };
+    let listed = || {
+        run(&project, &["room", "list"], true)["rooms"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let room = new();
+    let registry = project.join(".layrs/metadata/retired-worktrees.json");
+    let full: Vec<String> = (0..16_384).map(|n| format!("worktree:full-{n}")).collect();
+    fs::write(&registry, serde_json::to_vec(&full).unwrap()).unwrap();
+    let refused = run(&project, &["room", "drop", "agent"], false);
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("too many retired"),
+        "{refused}"
+    );
+    assert_eq!(fs::read(room.join("src/a.txt")).unwrap(), b"a\n");
+    assert_eq!(listed(), 1);
+    fs::remove_file(&registry).unwrap();
+
+    let aside = room.with_file_name(".agent.dropped-1");
+    fs::rename(&room, &aside).unwrap();
+    run(&project, &["room", "drop", "agent"], true);
+    assert!(!aside.exists() && !room.exists());
+    assert_eq!(listed(), 0);
+
+    new();
+    let record = project.join(".layrs/rooms/agent.json");
+    let bytes = fs::read(&record).unwrap();
+    run(&project, &["room", "drop", "agent"], true);
+    fs::write(&record, bytes).unwrap();
+    assert_eq!(listed(), 1);
+    assert_eq!(
+        run(&project, &["room", "drop", "agent"], true)["resumed"],
+        true
+    );
+    assert_eq!(listed(), 0);
+}
+
 #[test]
 fn room_names_and_folders_are_validated() {
     let fixture = Fixture::new();

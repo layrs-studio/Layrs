@@ -315,6 +315,27 @@ impl NativeWorkspace {
         Ok(())
     }
 
+    /// Whether the Worktree `id` was retired (its Room dropped).
+    pub fn worktree_retired(&self, id: &str) -> Result<bool> {
+        let store = self.open_store()?;
+        Ok(
+            layrs_store_local::scm_v1::worktrees::retired_worktrees(store.layout().metadata_dir())?
+                .contains(id),
+        )
+    }
+
+    /// The filesystem identity of the registered, not retired, Worktree `id`.
+    pub fn registered_worktree_identity(&self, id: &str) -> Result<Option<String>> {
+        let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;
+        let store = self.open_store()?;
+        Ok(
+            layrs_store_local::scm_v1::worktrees::registered_worktrees(&store)?
+                .into_iter()
+                .find(|worktree| worktree.id() == &id)
+                .map(|worktree| worktree.filesystem_identity().to_owned()),
+        )
+    }
+
     /// Deletes a retired Room Worktree's change index (a cache).
     pub fn forget_change_index(&self, id: &str) -> Result<()> {
         let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;

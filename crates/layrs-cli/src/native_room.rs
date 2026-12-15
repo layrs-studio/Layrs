@@ -803,6 +803,31 @@ fn drop_room(
     force: bool,
     full: bool,
 ) -> Result<Rendered, CliError> {
+    // A drop that stopped part way left the folder gone from its path.
+    let missing = matches!(
+        std::fs::symlink_metadata(&room.path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    if let Some(worktree) = room.worktree_id.as_deref().filter(|_| missing) {
+        // Stopped once the Worktree was retired: the folder's work was
+        // verified and kept then; only the record is left.
+        if project.worktree_retired(worktree).map_err(error)? {
+            forget_worktree_caches(project, &room);
+            project.forget_room(&room).map_err(error)?;
+            return Ok(Rendered {
+                human: format!(
+                    "Room {} dropped (an interrupted drop finished); its Steps stay on Layer {}",
+                    room.name, room.layer_name
+                ),
+                data: json!({ "room": room, "dropped": true, "resumed": true }),
+            });
+        }
+        // Stopped with a physical Room's folder set aside: back to its
+        // path, then dropped as usual.
+        if let Some(aside) = set_aside_folder(project, &room)? {
+            std::fs::rename(&aside, &room.path).map_err(error)?;
+        }
+    }
     // Whatever the folder holds is captured first: dropping never loses work
     // that the capture sees, it stays on the Room's Layer. Two equal passes;
     // a physical Room trusts its change index as git trusts its index
@@ -837,24 +862,52 @@ fn drop_room(
         RoomKind::Physical => {}
     }
     let span = layrs_store_local::perf::span("room.drop.discard_folder");
+    let retire = || match &room.worktree_id {
+        Some(worktree) => project.retire_worktree(worktree).map_err(error),
+        None => Ok(()),
+    };
     let purging = match room.kind {
         // Unregistering a sync root walks its every placeholder (seconds at
         // 10k files): a detached process unregisters, then deletes it.
         #[cfg(windows)]
-        RoomKind::Virtual => discard_virtual_folder(&path)?,
-        _ => discard_folder(&path, identity.as_deref())?,
+        RoomKind::Virtual => {
+            let purging = discard_virtual_folder(&path)?;
+            retire()?;
+            purging
+        }
+        // Undone until the Worktree is retired: the folder is set aside,
+        // the Worktree retired (a refusal puts the folder back), and only
+        // then is the folder deleted.
+        _ => {
+            let aside = set_aside(&path, identity.as_deref())?;
+            if let Err(e) = retire() {
+                return Err(match &aside {
+                    Some(aside) if std::fs::rename(aside, &path).is_err() => {
+                        CliError::runtime(format!(
+                            "{}; the Room's folder was left at {} (rename it back to {})",
+                            e.message,
+                            aside.display(),
+                            path.display()
+                        ))
+                    }
+                    _ => e,
+                });
+            }
+            match aside {
+                Some(aside) => purge_aside(&aside, identity.as_deref())?,
+                None => None,
+            }
+        }
     };
     drop(span);
     let _span = layrs_store_local::perf::span("room.drop.retire");
-    if let Some(worktree) = &room.worktree_id {
-        project.retire_worktree(worktree).map_err(error)?;
-        project.forget_change_index(worktree).map_err(error)?;
-        project.forget_staged_attempts(worktree).map_err(error)?;
-        if matches!(room.kind, RoomKind::Virtual) {
-            project.forget_vfs_journal(worktree).map_err(error)?;
-        }
-    }
-    project.forget_room(&room).map_err(error)?;
+    forget_worktree_caches(project, &room);
+    project.forget_room(&room).map_err(|e| {
+        error(format!(
+            "Room {} was dropped but its record stays ({e}): run `layrs room drop {}` again to finish",
+            room.name, room.name
+        ))
+    })?;
     Ok(Rendered {
         human: format!(
             "Room {} dropped; its Steps stay on Layer {}",
@@ -964,14 +1017,23 @@ pub fn purge_dropped_virtual(args: &[String]) -> i32 {
 }
 const DROPPED_MARK: &str = ".dropped-";
 
-/// Takes a dropped Room's folder out of the way at once: renamed aside on
-/// its volume, then deleted by a detached process, so dropping never waits
-/// for every file. A refused rename means a handle is still open inside
-/// (council r5): the folder is never deleted in place, the drop fails and
-/// the Room is kept. With `identity`, only that very folder is deleted: one
-/// found renamed under another identity is put back and nothing is deleted.
-/// Returns the folder being deleted, if any.
+/// Takes a dropped Room's folder out of the way at once: `set_aside`, then
+/// `purge_aside`. Returns the folder being deleted, if any.
+#[cfg(windows)]
 fn discard_folder(path: &Path, identity: Option<&str>) -> Result<Option<String>, CliError> {
+    match set_aside(path, identity)? {
+        Some(aside) => purge_aside(&aside, identity),
+        None => Ok(None),
+    }
+}
+
+/// Renames a dropped Room's folder aside on its volume (at once, and undone
+/// by renaming it back), so dropping never waits for every file. A refused
+/// rename means a handle is still open inside (council r5): the folder is
+/// never deleted in place, the drop fails and the Room is kept. With
+/// `identity`, only that very folder is taken: one found renamed under
+/// another identity is put back. `None` when the folder is already gone.
+fn set_aside(path: &Path, identity: Option<&str>) -> Result<Option<PathBuf>, CliError> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -1003,8 +1065,15 @@ fn discard_folder(path: &Path, identity: Option<&str>) -> Result<Option<String>,
             path.display()
         )));
     }
+    Ok(Some(aside))
+}
+
+/// Deletes a folder `set_aside` by a detached process (here, when none can
+/// start), only while it is still the folder of `identity`. Returns the
+/// folder being deleted, if any.
+fn purge_aside(aside: &Path, identity: Option<&str>) -> Result<Option<String>, CliError> {
     let mut command = std::process::Command::new(std::env::current_exe().map_err(error)?);
-    command.arg(PURGE_COMMAND).arg(&aside);
+    command.arg(PURGE_COMMAND).arg(aside);
     if let Some(identity) = identity {
         command.arg(identity);
     }
@@ -1020,10 +1089,60 @@ fn discard_folder(path: &Path, identity: Option<&str>) -> Result<Option<String>,
     }
     crate::native_vfs::keep_standard_handles_private();
     if command.spawn().is_err() {
-        std::fs::remove_dir_all(&aside).map_err(error)?;
+        std::fs::remove_dir_all(aside).map_err(error)?;
         return Ok(None);
     }
     Ok(Some(aside.to_string_lossy().into_owned()))
+}
+
+/// The folder of a physical Room that a drop set aside and stopped before
+/// retiring its Worktree: among the folders set aside beside its path, the
+/// one of that Worktree's registered identity.
+fn set_aside_folder(
+    project: &NativeWorkspace,
+    room: &RoomRecord,
+) -> Result<Option<PathBuf>, CliError> {
+    let path = Path::new(&room.path);
+    let (Some(worktree), RoomKind::Physical, Some(parent), Some(name)) = (
+        room.worktree_id.as_deref(),
+        room.kind,
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return Ok(None);
+    };
+    let Some(identity) = project
+        .registered_worktree_identity(worktree)
+        .map_err(error)?
+    else {
+        return Ok(None);
+    };
+    let prefix = format!(".{name}{DROPPED_MARK}");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Ok(None);
+    };
+    Ok(entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|candidate| {
+            candidate
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+                && same_folder(candidate, Some(&identity))
+        }))
+}
+
+/// Removes what a retired Room Worktree leaves in the Store besides its
+/// history: caches and leftovers, so failing to remove them changes nothing.
+fn forget_worktree_caches(project: &NativeWorkspace, room: &RoomRecord) {
+    if let Some(worktree) = &room.worktree_id {
+        let _ = project.forget_change_index(worktree);
+        let _ = project.forget_staged_attempts(worktree);
+        if matches!(room.kind, RoomKind::Virtual) {
+            let _ = project.forget_vfs_journal(worktree);
+        }
+    }
 }
 
 /// Whether `path` is the folder of filesystem `identity` (any folder when
