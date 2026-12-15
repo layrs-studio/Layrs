@@ -206,7 +206,8 @@ function ProjectFrame({ view, detail }: { view: ProjectView; detail: string }) {
   else if (view === "worktrees" && (limited || data)) content = limited ? <LimitedWorktrees /> : <WorktreesPage />;
   else if (view === "git") content = <GitBridgePage />;
   else if (view === "git-assistant") content = <GitPage />;
-  else if (view === "team" && remote.session.state === "connected" && !contextChecked) content = <div className="layrs-page"><Loading label="Vérification de l’espace du projet…" /></div>;
+  // Only a complete checkout reads its Space here; a limited folder never would.
+  else if (view === "team" && remote.session.state === "connected" && !limited && !contextChecked) content = <div className="layrs-page"><Loading label="Vérification de l’espace du projet…" /></div>;
   else if (view === "team" && projectContextKind === "personal") content = <div className="layrs-page"><PageHeader title="Projet personnel" /><EmptyState icon={<Lock size={22} />} title="Accès réservé à votre compte">Ce projet personnel ne possède ni équipe ni invitations.</EmptyState></div>;
   else if (["team", "reviews", "published", "access", "admin", "remote-settings"].includes(view)) content = <TeamPage section={view} detail={detail} />;
   else if (view === "merge") content = <MergePage conflictId={detail ? decodeURIComponent(detail) : undefined} />;
