@@ -251,6 +251,48 @@ impl VfsHostClient {
         }
         Ok(Self { endpoint })
     }
+
+    /// The connected host serving `checkout_root` for `binding`'s Worktree,
+    /// found among the endpoints most recently published for it (`binding`'s
+    /// own endpoint ID is not used): how a client reaches a host started under
+    /// a ticket it never received (`layrs vfs start`). One host at a time
+    /// holds a Worktree's lease; each candidate must authenticate and report
+    /// that very Worktree and folder.
+    pub fn find_live(
+        binding: &VfsHostTicket,
+        checkout_root: &std::path::Path,
+    ) -> Result<Option<VfsHostTicket>> {
+        const CANDIDATES: usize = 4;
+        for endpoint_id in VfsRecovery::recent_endpoint_ids(
+            &binding.store_root,
+            &binding.store_identity,
+            &binding.store_metadata_identity,
+            &binding.store_id,
+            &binding.worktree_id,
+            CANDIDATES,
+        )? {
+            let ticket = VfsHostTicket {
+                endpoint_id,
+                ..binding.clone()
+            };
+            let Ok(client) = Self::open(&ticket) else {
+                continue;
+            };
+            if let Ok(VfsHostResponse::Ok { value }) =
+                client.request_with_timeout(VfsHostCommand::Status {}, Duration::from_secs(3))
+            {
+                if value["connected"] == true
+                    && value["worktreeId"] == binding.worktree_id.as_str()
+                    && value["checkoutRoot"].as_str().map(std::path::Path::new)
+                        == Some(checkout_root)
+                {
+                    return Ok(Some(ticket));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub fn request(&self, command: VfsHostCommand) -> Result<VfsHostResponse> {
         self.request_with_timeout(command, Duration::from_secs(300))
     }

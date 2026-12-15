@@ -473,7 +473,26 @@ fn host_request(
         }
     }
     if !ticket.as_ref().is_some_and(connected) {
-        let data = crate::native_vfs::start_room_host(cli, Path::new(&room.path))?;
+        // A host started by hand (`layrs vfs start`) holds the Room's lease
+        // under a ticket never recorded here: adopt it once it proves to
+        // serve this Room's Worktree and folder in this project's Store,
+        // rather than start a second host that cannot take the lease.
+        let live = ticket
+            .as_ref()
+            .filter(|recorded| {
+                recorded.store_identity == project.store_identity()
+                    && recorded.store_metadata_identity == project.metadata_identity()
+                    && room.worktree_id.as_deref() == Some(recorded.worktree_id.as_str())
+            })
+            .and_then(|recorded| {
+                VfsHostClient::find_live(recorded, Path::new(&room.path))
+                    .ok()
+                    .flatten()
+            });
+        let data = match live {
+            Some(live) => json!({ "ticket": live }),
+            None => crate::native_vfs::start_room_host(cli, Path::new(&room.path))?,
+        };
         room.ticket = Some(data["ticket"].clone());
         project.update_room(room).map_err(error)?;
         ticket = Some(
