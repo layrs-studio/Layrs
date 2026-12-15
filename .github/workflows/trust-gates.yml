@@ -98,6 +98,10 @@ jobs:
       - name: Lens package contract tests
         run: pnpm test:packages
 
+      # The Node script tests of `pnpm test` (scripts/test-all.mjs).
+      - name: Node script tests
+        run: pnpm test:node
+
       # cargo-nextest does not run doctests; they run here, off the Rust job.
       - name: Rust doctests
         run: cargo test --locked --workspace --doc
