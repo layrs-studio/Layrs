@@ -275,9 +275,14 @@ pub fn run(cli: &Cli, command: &RoomCommand) -> Result<Rendered, CliError> {
             context.project.release_held_session();
             merged
         }
-        RoomCommand::Drop { name, force, full } => {
+        RoomCommand::Drop {
+            name,
+            force,
+            full,
+            discard_ignored,
+        } => {
             let room = selected(&context, name.as_ref())?;
-            drop_room(cli, &context.project, room, *force, *full)
+            drop_room(cli, &context.project, room, *force, *full, *discard_ignored)
         }
     }
 }
@@ -802,6 +807,7 @@ fn drop_room(
     mut room: RoomRecord,
     force: bool,
     full: bool,
+    discard_ignored: bool,
 ) -> Result<Rendered, CliError> {
     // A drop that stopped part way left the folder gone from its path.
     let missing = matches!(
@@ -845,6 +851,25 @@ fn drop_room(
         )));
     }
     let path = PathBuf::from(&room.path);
+    // The whole folder goes, but its capture skips what `.layrsignore` (or
+    // `.git`) keeps out: such files would be lost, `--force` included,
+    // unless the drop is told to delete them.
+    if let Some(identity) = identity.as_deref().filter(|_| !discard_ignored) {
+        let step = layrs_core::scm::StepId::parse(head.clone())
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        let outside = project
+            .entries_outside_step(&path, identity, &step, 6)
+            .map_err(error)?;
+        if !outside.is_empty() {
+            let more = if outside.len() > 5 { ", ..." } else { "" };
+            return Err(CliError::usage(format!(
+                "Room {} holds files no Step keeps (ignored): {}{more}. Move them out of {}, or drop it with --discard-ignored to delete them with the folder.",
+                room.name,
+                outside[..outside.len().min(5)].join(", "),
+                path.display()
+            )));
+        }
+    }
     match room.kind {
         #[cfg(windows)]
         RoomKind::Virtual => {

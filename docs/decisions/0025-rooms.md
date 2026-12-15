@@ -38,7 +38,7 @@ particulier une par agent :
   projet principal ne voient donc jamais les Rooms.
 - **Commandes** : `layrs room new NOM [--virtual]` (affiche le chemin), `room list`,
   `room path NOM`, `room merge NOM [--into LAYER] [--preview] [--capture]`,
-  `room drop NOM [--force] [--full]`.
+  `room drop NOM [--force] [--full] [--discard-ignored]`.
   Une Room ne change jamais de Layer : on en ouvre une autre.
 
 ## Invariants
@@ -63,6 +63,13 @@ particulier une par agent :
   voit n'est effacé sans avoir été conservé dans le Store. Une réécriture qui
   garde exactement taille et dates n'est vue, comme dans git, que par
   `room drop --full` (voir « Garde-fous » et « Limites assumées »).
+  `--full` ne change que la vérification du contenu capturé : il ne lève
+  pas le filtrage de `.layrsignore`. Or le `drop` efface tout le dossier :
+  un fichier ou un dossier non vide que la capture tient à l'écart (ignoré,
+  ou `.git`) refuse le `drop`, `--force` compris, et la commande le nomme.
+  `--discard-ignored` l'efface avec le dossier ; sinon on le sort de la
+  Room d'abord. Un chemin déjà suivi puis ignoré reste capturé et ne
+  bloque pas.
 - `room merge` fusionne la dernière Step capturée de la Room, lue dans
   l'Opération active de son Worktree, sans lire ses fichiers (conseil s13 Q4,
   2026-11-12, comme git fusionne le dernier commit d'une branche) : une

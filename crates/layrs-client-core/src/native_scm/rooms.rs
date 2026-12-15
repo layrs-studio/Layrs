@@ -315,6 +315,28 @@ impl NativeWorkspace {
         Ok(())
     }
 
+    /// Entries of the folder at `root`, of filesystem `identity`, that
+    /// `step` does not keep: what deleting that folder would lose although
+    /// its capture is kept (what `.layrsignore` or `.git` keeps out of the
+    /// capture). At most `report` of them.
+    pub fn entries_outside_step(
+        &self,
+        root: &Path,
+        identity: &str,
+        step: &layrs_core::scm::StepId,
+        report: usize,
+    ) -> Result<Vec<String>> {
+        use layrs_store_local::scm_v1::checkout::{CheckoutLimits, CheckoutReader};
+        let kept = self.read_step_projection(step)?;
+        let limits = CheckoutLimits {
+            max_entries: layrs_core::scm::MAX_CHECKOUT_ENTRIES,
+            max_depth: 128,
+            max_file_bytes: usize::MAX,
+            max_total_bytes: usize::MAX,
+        };
+        Ok(CheckoutReader::open(root, Some(identity))?.entries_outside(&kept, limits, report)?)
+    }
+
     /// Whether the Worktree `id` was retired (its Room dropped).
     pub fn worktree_retired(&self, id: &str) -> Result<bool> {
         let store = self.open_store()?;

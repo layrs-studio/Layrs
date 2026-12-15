@@ -40,10 +40,13 @@ pub enum RoomCommand {
     },
     /// `full`: reread every local byte before deleting (else a physical
     /// Room trusts its change index, as git trusts its index).
+    /// `discard_ignored`: also delete what no Step keeps (ignored files),
+    /// which otherwise refuses the drop.
     Drop {
         name: Option<String>,
         force: bool,
         full: bool,
+        discard_ignored: bool,
     },
 }
 
@@ -142,15 +145,17 @@ pub(super) fn parse(invoked_as: &str, mut args: Vec<String>) -> Result<CliComman
             args.remove(0);
             let force = take_bool_flag(&mut args, "--force")?;
             let full = take_bool_flag(&mut args, "--full")?;
+            let discard_ignored = take_bool_flag(&mut args, "--discard-ignored")?;
             Ok(CliCommand::Room(RoomCommand::Drop {
                 name: optional_name(args, "drop")?,
                 force,
                 full,
+                discard_ignored,
             }))
         }
         Some("create" | "open" | "resume") => Ok(CliCommand::Worktree(worktree::parse(args)?)),
         _ => Err(CliParseError::new(
-            "usage: layrs room new NAME [--virtual | --physical] [--dir PATH] | list | path NAME | location [set DIR | reset] [--global] | status [NAME] | step [NAME] | merge [NAME] [--into LAYER] [--preview] [--capture] | drop [NAME] [--force] [--full]  (alias: loom)",
+            "usage: layrs room new NAME [--virtual | --physical] [--dir PATH] | list | path NAME | location [set DIR | reset] [--global] | status [NAME] | step [NAME] | merge [NAME] [--into LAYER] [--preview] [--capture] | drop [NAME] [--force] [--full] [--discard-ignored]  (alias: loom)",
         )),
     }
 }
@@ -258,15 +263,19 @@ mod tests {
                 CliCommand::Room(RoomCommand::Drop {
                     name: Some("agent-a".into()),
                     force: true,
-                    full: false
+                    full: false,
+                    discard_ignored: false
                 })
             );
             assert_eq!(
-                parse_args([name, "drop", "--full"]).unwrap().command,
+                parse_args([name, "drop", "--full", "--discard-ignored"])
+                    .unwrap()
+                    .command,
                 CliCommand::Room(RoomCommand::Drop {
                     name: None,
                     force: false,
-                    full: true
+                    full: true,
+                    discard_ignored: true
                 })
             );
             assert_eq!(

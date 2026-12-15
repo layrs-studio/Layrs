@@ -643,6 +643,54 @@ fn an_interrupted_room_drop_keeps_the_room_or_finishes_again() {
     assert_eq!(listed(), 0);
 }
 
+/// A drop deletes the whole folder, but its capture keeps out what
+/// `.layrsignore` ignores: an ignored file or folder refuses the drop,
+/// `--force` included, until it is moved out or `--discard-ignored` says to
+/// delete it. A tracked path that is now ignored is still captured.
+#[test]
+fn room_drop_refuses_to_delete_ignored_files_unless_told_to() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let dir = fixture.room_dir("agent");
+    let created = run(&project, &["room", "new", "agent", "--dir", &dir], true);
+    let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
+    fs::write(
+        room.join(".layrsignore"),
+        b"readme.txt\nlocal-only/\n*.log\n",
+    )
+    .unwrap();
+    fs::create_dir(room.join("local-only")).unwrap();
+    fs::write(room.join("local-only/work.txt"), b"the only copy\n").unwrap();
+    fs::write(room.join("src/debug.log"), b"log\n").unwrap();
+    fs::write(room.join("readme.txt"), b"readme, now ignored\n").unwrap();
+    run(&room, &["room", "step"], true);
+    run(&project, &["room", "merge", "agent"], true);
+    assert_eq!(
+        fs::read(project.join("readme.txt")).unwrap(),
+        b"readme, now ignored\n"
+    );
+    for flag in ["--full", "--force"] {
+        let refused = run(&project, &["room", "drop", "agent", flag], false);
+        let message = refused["message"].as_str().unwrap();
+        assert!(
+            message.contains("local-only") && message.contains("src/debug.log"),
+            "{message}"
+        );
+        assert!(!message.contains("readme.txt"), "{message}");
+    }
+    assert_eq!(
+        fs::read(room.join("local-only/work.txt")).unwrap(),
+        b"the only copy\n"
+    );
+    fs::remove_dir_all(room.join("local-only")).unwrap();
+    run(
+        &project,
+        &["room", "drop", "agent", "--discard-ignored"],
+        true,
+    );
+    assert!(!room.exists());
+}
+
 #[test]
 fn room_names_and_folders_are_validated() {
     let fixture = Fixture::new();
