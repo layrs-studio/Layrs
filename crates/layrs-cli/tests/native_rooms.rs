@@ -511,6 +511,46 @@ fn room_merge_weaves_a_step_that_does_not_descend_from_the_target() {
     assert_eq!(fs::read(project.join("agent.txt")).unwrap(), b"agent\n");
 }
 
+/// Each destination is decided by its own head: a merge into one Layer
+/// does not count as a merge into another, and an unknown one refuses.
+#[test]
+fn room_merge_reaches_each_destination_and_refuses_an_unknown_one() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    run(&project, &["layer", "create", "side"], true);
+    let dir = fixture.room_dir("agent");
+    let created = run(&project, &["room", "new", "agent", "--dir", &dir], true);
+    let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
+    fs::write(room.join("new.txt"), b"new\n").unwrap();
+    run(&room, &["room", "step"], true);
+    let side = run(
+        &project,
+        &["room", "merge", "agent", "--into", "side"],
+        true,
+    );
+    assert_eq!(side["merged"], true, "{side}");
+    run(
+        &project,
+        &["room", "merge", "agent", "--into", "missing"],
+        false,
+    );
+    let main = run(
+        &project,
+        &["room", "merge", "agent", "--into", "main"],
+        true,
+    );
+    assert_eq!(main["merged"], true, "{main}");
+    assert_eq!(fs::read(project.join("new.txt")).unwrap(), b"new\n");
+    for target in ["main", "side"] {
+        let again = run(
+            &project,
+            &["room", "merge", "agent", "--into", target],
+            true,
+        );
+        assert_eq!(again["merged"], false, "{again}");
+    }
+}
+
 #[test]
 fn room_names_and_folders_are_validated() {
     let fixture = Fixture::new();

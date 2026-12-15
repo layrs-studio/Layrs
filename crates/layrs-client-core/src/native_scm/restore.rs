@@ -250,6 +250,26 @@ impl NativeWorkspace {
         }
     }
 
+    /// Whether `layer` already holds `step`: one of its heads is that Step or
+    /// descends from it.
+    pub fn layer_contains_step(&self, layer: &LayerId, step: &StepId) -> Result<bool> {
+        let store = self.session_store()?;
+        let state = self.state_with(&store)?;
+        let heads = state
+            .view
+            .layer_heads()
+            .iter()
+            .find(|h| h.layer_id() == layer)
+            .ok_or(NativeClientError::Missing("target Layer heads"))?;
+        let reader = NativeScmReader::new(&store)?;
+        for head in heads.step_ids() {
+            if head == step || reader.is_step_ancestor(step, head)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn fast_forward_layer_once(
         &self,
         target: &LayerId,

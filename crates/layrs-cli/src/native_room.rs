@@ -645,7 +645,29 @@ fn merge(
         Some(note) => format!("{human}\n{note}"),
         None => human,
     };
-    if head == room.base_step_id || room.merged_step_id.as_deref() == Some(&head) {
+    // Layer names and ids are those discovery read: the Room's capture
+    // changes only its own Layer's head. An unknown target refuses here.
+    let target_id = NativeWorkspace::layer_named_in(project_state, &target).map_err(error)?;
+    let parse = |step: &str| {
+        layrs_core::scm::StepId::parse(step.to_owned())
+            .map_err(|e| CliError::runtime(e.to_string()))
+    };
+    // Nothing to merge: the Room captured nothing, or the target already
+    // holds its Step. The Room's last merge is only a hint (it may have gone
+    // to another Layer): the target's own head decides.
+    let nothing_new = head == room.base_step_id || {
+        let step = parse(&head)?;
+        let at_head = project_state
+            .view
+            .layer_heads()
+            .iter()
+            .any(|h| h.layer_id() == &target_id && h.step_ids() == [step.clone()]);
+        (at_head || room.merged_step_id.as_deref() == Some(&head))
+            && project
+                .layer_contains_step(&target_id, &step)
+                .map_err(error)?
+    };
+    if nothing_new {
         return Ok(Rendered {
             human: with_note(format!(
                 "Room {}: no new captured Step to merge into {target}",
@@ -657,17 +679,10 @@ fn merge(
     // Fast path: the target has not moved since the Room forked (or since its
     // last merge), so the target simply advances to the Room's Step and only
     // the changed files are written. Otherwise a full Weave reconciles both.
-    // Layer names and ids are those discovery read: the Room's capture
-    // changes only its own Layer's head.
-    let target_id = NativeWorkspace::layer_named_in(project_state, &target).map_err(error)?;
     let expected = room
         .merged_step_id
         .clone()
         .unwrap_or_else(|| room.base_step_id.clone());
-    let parse = |step: &str| {
-        layrs_core::scm::StepId::parse(step.to_owned())
-            .map_err(|e| CliError::runtime(e.to_string()))
-    };
     if !preview {
         let span = layrs_store_local::perf::span("room.merge.fast_forward_attempt");
         // The Room's record after a fast-forward is written and synced
