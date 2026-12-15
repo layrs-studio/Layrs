@@ -38,7 +38,7 @@ particulier une par agent :
   projet principal ne voient donc jamais les Rooms.
 - **Commandes** : `layrs room new NOM [--virtual]` (affiche le chemin), `room list`,
   `room path NOM`, `room merge NOM [--into LAYER] [--preview] [--capture]`,
-  `room drop NOM [--force] [--full]`.
+  `room drop NOM [--force] [--full] [--discard-ignored]`.
   Une Room ne change jamais de Layer : on en ouvre une autre.
 
 ## Invariants
@@ -63,6 +63,13 @@ particulier une par agent :
   voit n'est effacé sans avoir été conservé dans le Store. Une réécriture qui
   garde exactement taille et dates n'est vue, comme dans git, que par
   `room drop --full` (voir « Garde-fous » et « Limites assumées »).
+  `--full` ne change que la vérification du contenu capturé : il ne lève
+  pas le filtrage de `.layrsignore`. Or le `drop` efface tout le dossier :
+  un fichier ou un dossier non vide que la capture tient à l'écart (ignoré,
+  ou `.git`) refuse le `drop`, `--force` compris, et la commande le nomme.
+  `--discard-ignored` l'efface avec le dossier ; sinon on le sort de la
+  Room d'abord. Un chemin déjà suivi puis ignoré reste capturé et ne
+  bloque pas.
 - `room merge` fusionne la dernière Step capturée de la Room, lue dans
   l'Opération active de son Worktree, sans lire ses fichiers (conseil s13 Q4,
   2026-11-12, comme git fusionne le dernier commit d'une branche) : une
@@ -211,9 +218,18 @@ Garde-fous :
 - tout écrasement par une matérialisation revérifie le contenu des chemins
   touchés ;
 - un placeholder jamais hydraté n'a pas d'octets locaux à perdre ;
-- le dossier supprimé est d'abord renommé à côté (instantané), puis effacé par
-  un processus détaché. Si un handle ouvert empêche ce renommage, il est
-  supprimé sur place.
+- une Room physique n'est ouverte qu'à son chemin exact et seulement si le
+  dossier porte son propre Worktree du Store (identifiant du Worktree,
+  identités du Store et de ses métadonnées) : un autre projet installé à ce
+  chemin n'est ni capturé ni supprimé, `--force` compris. L'identité du
+  dossier lie ensuite le renommage et la purge à ce dossier-là ;
+- le dossier supprimé est d'abord renommé à côté (instantané). Le Worktree
+  n'est retiré qu'ensuite : un refus remet le dossier à sa place et garde la
+  Room. Le dossier est enfin effacé par un processus détaché, tant qu'il
+  garde son identité. Si un handle ouvert empêche le renommage, rien n'est
+  effacé et le `drop` échoue. Un `drop` interrompu se reprend en le
+  relançant : un dossier resté à côté revient à sa place, et une Room dont
+  le Worktree est déjà retiré est simplement oubliée.
 
 Capture virtuelle, comme la capture ordinaire :
 

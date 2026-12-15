@@ -199,6 +199,34 @@ impl CheckoutReader {
         Ok(collisions)
     }
 
+    /// Entries of this checkout that `kept` (a projection holding its
+    /// content) does not hold: what deleting the whole folder would lose,
+    /// such as what `.layrsignore` or `.git` keeps out of a capture. Folders
+    /// holding kept paths are walked; any other non-empty folder is named
+    /// once, without walking it. The checkout's own `.layrs` marker is not
+    /// an entry. Stops at `report` entries.
+    pub fn entries_outside(
+        &self,
+        kept: &[CheckoutProjectionEntry],
+        limits: CheckoutLimits,
+        report: usize,
+    ) -> io::Result<Vec<String>> {
+        validate_streaming_projection(kept)?;
+        let known: std::collections::BTreeSet<&str> =
+            kept.iter().map(|entry| entry.path.as_str()).collect();
+        let mut outside = Outside {
+            root: &self.root,
+            known,
+            limits,
+            report,
+            visited: 0,
+            found: Vec::new(),
+        };
+        outside.walk(&self.directory, "", 0)?;
+        self.directory.verify_path_identity()?;
+        Ok(outside.found)
+    }
+
     /// Two matching bounded scans provide an optimistic stable capture. A live
     /// application must still coordinate its own multi-file transactions.
     pub fn capture(&self, limits: CheckoutLimits) -> io::Result<Vec<CheckoutEntry>> {
@@ -260,6 +288,69 @@ impl CheckoutReader {
         super::checkout_paths::validate(&state.entries)?;
         self.directory.verify_path_identity()?;
         Ok(state.entries)
+    }
+}
+
+/// `CheckoutReader::entries_outside`'s walk.
+struct Outside<'a> {
+    root: &'a Path,
+    known: std::collections::BTreeSet<&'a str>,
+    limits: CheckoutLimits,
+    report: usize,
+    visited: usize,
+    found: Vec<String>,
+}
+impl Outside<'_> {
+    fn walk(
+        &mut self,
+        directory: &PinnedDirectory,
+        relative: &str,
+        depth: usize,
+    ) -> io::Result<()> {
+        if depth > self.limits.max_depth.min(128) {
+            return Err(invalid("checkout depth limit exceeded"));
+        }
+        directory.verify_path_identity()?;
+        let disk = self.root.join(relative);
+        for name in list(&disk, self.limits.max_entries)? {
+            if self.found.len() >= self.report {
+                return Ok(());
+            }
+            if relative.is_empty() && name.eq_ignore_ascii_case(".layrs") {
+                continue;
+            }
+            self.visited += 1;
+            if self.visited > self.limits.max_entries {
+                return Err(invalid("checkout entry limit exceeded"));
+            }
+            let path = if relative.is_empty() {
+                name.clone()
+            } else {
+                format!("{relative}/{name}")
+            };
+            if self.known.contains(path.as_str()) {
+                continue;
+            }
+            let prefix = format!("{path}/");
+            let holds_kept = self
+                .known
+                .range(prefix.as_str()..)
+                .next()
+                .is_some_and(|kept| kept.starts_with(&prefix));
+            if holds_kept {
+                let child = directory.open_child_for_traversal(name.as_ref())?;
+                self.walk(&child, &path, depth + 1)?;
+                continue;
+            }
+            let metadata = fs::symlink_metadata(disk.join(&name))?;
+            let empty_folder = metadata.is_dir()
+                && !reparse(&metadata)
+                && fs::read_dir(disk.join(&name))?.next().is_none();
+            if !empty_folder {
+                self.found.push(path);
+            }
+        }
+        directory.verify_path_identity()
     }
 }
 

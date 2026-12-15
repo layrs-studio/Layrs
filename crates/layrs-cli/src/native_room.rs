@@ -275,9 +275,14 @@ pub fn run(cli: &Cli, command: &RoomCommand) -> Result<Rendered, CliError> {
             context.project.release_held_session();
             merged
         }
-        RoomCommand::Drop { name, force, full } => {
+        RoomCommand::Drop {
+            name,
+            force,
+            full,
+            discard_ignored,
+        } => {
             let room = selected(&context, name.as_ref())?;
-            drop_room(cli, &context.project, room, *force, *full)
+            drop_room(cli, &context.project, room, *force, *full, *discard_ignored)
         }
     }
 }
@@ -524,7 +529,7 @@ fn status(cli: &Cli, project: &NativeWorkspace, room: &mut RoomRecord) -> Result
         }
         RoomKind::Physical => {
             let _ = cli;
-            let room_workspace = NativeWorkspace::discover(&room.path).map_err(error)?;
+            let (room_workspace, _) = project.open_room(room).map_err(error)?;
             let dirty = room_workspace.is_dirty().map_err(error)?;
             Ok(json!({ "stepId": own_base_step(&room_workspace)?, "dirty": dirty }))
         }
@@ -561,7 +566,7 @@ fn step(cli: &Cli, project: &NativeWorkspace, room: &mut RoomRecord) -> Result<V
         }
         RoomKind::Physical => {
             let _ = cli;
-            let room_workspace = NativeWorkspace::discover(&room.path).map_err(error)?;
+            let (room_workspace, _) = project.open_room(room).map_err(error)?;
             let plan = room_workspace.capture().map_err(error)?;
             let (changed, step_id) = match &plan {
                 layrs_client_core::native_scm::CapturePlan::Unchanged { step_id } => {
@@ -645,7 +650,29 @@ fn merge(
         Some(note) => format!("{human}\n{note}"),
         None => human,
     };
-    if head == room.base_step_id || room.merged_step_id.as_deref() == Some(&head) {
+    // Layer names and ids are those discovery read: the Room's capture
+    // changes only its own Layer's head. An unknown target refuses here.
+    let target_id = NativeWorkspace::layer_named_in(project_state, &target).map_err(error)?;
+    let parse = |step: &str| {
+        layrs_core::scm::StepId::parse(step.to_owned())
+            .map_err(|e| CliError::runtime(e.to_string()))
+    };
+    // Nothing to merge: the Room captured nothing, or the target already
+    // holds its Step. The Room's last merge is only a hint (it may have gone
+    // to another Layer): the target's own head decides.
+    let nothing_new = head == room.base_step_id || {
+        let step = parse(&head)?;
+        let at_head = project_state
+            .view
+            .layer_heads()
+            .iter()
+            .any(|h| h.layer_id() == &target_id && h.step_ids() == [step.clone()]);
+        (at_head || room.merged_step_id.as_deref() == Some(&head))
+            && project
+                .layer_contains_step(&target_id, &step)
+                .map_err(error)?
+    };
+    if nothing_new {
         return Ok(Rendered {
             human: with_note(format!(
                 "Room {}: no new captured Step to merge into {target}",
@@ -657,17 +684,10 @@ fn merge(
     // Fast path: the target has not moved since the Room forked (or since its
     // last merge), so the target simply advances to the Room's Step and only
     // the changed files are written. Otherwise a full Weave reconciles both.
-    // Layer names and ids are those discovery read: the Room's capture
-    // changes only its own Layer's head.
-    let target_id = NativeWorkspace::layer_named_in(project_state, &target).map_err(error)?;
     let expected = room
         .merged_step_id
         .clone()
         .unwrap_or_else(|| room.base_step_id.clone());
-    let parse = |step: &str| {
-        layrs_core::scm::StepId::parse(step.to_owned())
-            .map_err(|e| CliError::runtime(e.to_string()))
-    };
     if !preview {
         let span = layrs_store_local::perf::span("room.merge.fast_forward_attempt");
         // The Room's record after a fast-forward is written and synced
@@ -747,11 +767,12 @@ fn merge(
         } else if conflicts.is_empty() {
             format!("Room {} merges cleanly into {target}", room.name)
         } else {
+            // The exact Step this preparation wove: the project may still
+            // see the Room's Layer at an older head.
             format!(
-                "Room {} conflicts with {target} on {} path(s); nothing was merged. Resolve with `layrs weave {} --target {target}`.",
+                "Room {} conflicts with {target} on {} path(s); nothing was merged. Resolve with `layrs weave {head} --target {target}`.",
                 room.name,
                 conflicts.len(),
-                room.layer_name
             )
         };
         return Ok(Rendered {
@@ -786,7 +807,33 @@ fn drop_room(
     mut room: RoomRecord,
     force: bool,
     full: bool,
+    discard_ignored: bool,
 ) -> Result<Rendered, CliError> {
+    // A drop that stopped part way left the folder gone from its path.
+    let missing = matches!(
+        std::fs::symlink_metadata(&room.path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    if let Some(worktree) = room.worktree_id.as_deref().filter(|_| missing) {
+        // Stopped once the Worktree was retired: the folder's work was
+        // verified and kept then; only the record is left.
+        if project.worktree_retired(worktree).map_err(error)? {
+            forget_worktree_caches(project, &room);
+            project.forget_room(&room).map_err(error)?;
+            return Ok(Rendered {
+                human: format!(
+                    "Room {} dropped (an interrupted drop finished); its Steps stay on Layer {}",
+                    room.name, room.layer_name
+                ),
+                data: json!({ "room": room, "dropped": true, "resumed": true }),
+            });
+        }
+        // Stopped with a physical Room's folder set aside: back to its
+        // path, then dropped as usual.
+        if let Some(aside) = set_aside_folder(project, &room)? {
+            std::fs::rename(&aside, &room.path).map_err(error)?;
+        }
+    }
     // Whatever the folder holds is captured first: dropping never loses work
     // that the capture sees, it stays on the Room's Layer. Two equal passes;
     // a physical Room trusts its change index as git trusts its index
@@ -794,7 +841,7 @@ fn drop_room(
     // `--full` rereads every local byte. A virtual Room rechecks its
     // placeholders live.
     let span = layrs_store_local::perf::span("room.drop.verify_all");
-    let head = verify_all(cli, project, &mut room, full)?;
+    let (head, identity) = verify_all(cli, project, &mut room, full)?;
     drop(span);
     let settled = head == room.base_step_id || room.merged_step_id.as_deref() == Some(&head);
     if !settled && !force {
@@ -804,6 +851,25 @@ fn drop_room(
         )));
     }
     let path = PathBuf::from(&room.path);
+    // The whole folder goes, but its capture skips what `.layrsignore` (or
+    // `.git`) keeps out: such files would be lost, `--force` included,
+    // unless the drop is told to delete them.
+    if let Some(identity) = identity.as_deref().filter(|_| !discard_ignored) {
+        let step = layrs_core::scm::StepId::parse(head.clone())
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        let outside = project
+            .entries_outside_step(&path, identity, &step, 6)
+            .map_err(error)?;
+        if !outside.is_empty() {
+            let more = if outside.len() > 5 { ", ..." } else { "" };
+            return Err(CliError::usage(format!(
+                "Room {} holds files no Step keeps (ignored): {}{more}. Move them out of {}, or drop it with --discard-ignored to delete them with the folder.",
+                room.name,
+                outside[..outside.len().min(5)].join(", "),
+                path.display()
+            )));
+        }
+    }
     match room.kind {
         #[cfg(windows)]
         RoomKind::Virtual => {
@@ -821,24 +887,52 @@ fn drop_room(
         RoomKind::Physical => {}
     }
     let span = layrs_store_local::perf::span("room.drop.discard_folder");
+    let retire = || match &room.worktree_id {
+        Some(worktree) => project.retire_worktree(worktree).map_err(error),
+        None => Ok(()),
+    };
     let purging = match room.kind {
         // Unregistering a sync root walks its every placeholder (seconds at
         // 10k files): a detached process unregisters, then deletes it.
         #[cfg(windows)]
-        RoomKind::Virtual => discard_virtual_folder(&path)?,
-        _ => discard_folder(&path)?,
+        RoomKind::Virtual => {
+            let purging = discard_virtual_folder(&path)?;
+            retire()?;
+            purging
+        }
+        // Undone until the Worktree is retired: the folder is set aside,
+        // the Worktree retired (a refusal puts the folder back), and only
+        // then is the folder deleted.
+        _ => {
+            let aside = set_aside(&path, identity.as_deref())?;
+            if let Err(e) = retire() {
+                return Err(match &aside {
+                    Some(aside) if std::fs::rename(aside, &path).is_err() => {
+                        CliError::runtime(format!(
+                            "{}; the Room's folder was left at {} (rename it back to {})",
+                            e.message,
+                            aside.display(),
+                            path.display()
+                        ))
+                    }
+                    _ => e,
+                });
+            }
+            match aside {
+                Some(aside) => purge_aside(&aside, identity.as_deref())?,
+                None => None,
+            }
+        }
     };
     drop(span);
     let _span = layrs_store_local::perf::span("room.drop.retire");
-    if let Some(worktree) = &room.worktree_id {
-        project.retire_worktree(worktree).map_err(error)?;
-        project.forget_change_index(worktree).map_err(error)?;
-        project.forget_staged_attempts(worktree).map_err(error)?;
-        if matches!(room.kind, RoomKind::Virtual) {
-            project.forget_vfs_journal(worktree).map_err(error)?;
-        }
-    }
-    project.forget_room(&room.name).map_err(error)?;
+    forget_worktree_caches(project, &room);
+    project.forget_room(&room).map_err(|e| {
+        error(format!(
+            "Room {} was dropped but its record stays ({e}): run `layrs room drop {}` again to finish",
+            room.name, room.name
+        ))
+    })?;
     Ok(Rendered {
         human: format!(
             "Room {} dropped; its Steps stay on Layer {}",
@@ -902,7 +996,7 @@ fn discard_virtual_folder(path: &Path) -> Result<Option<String>, CliError> {
                     .then(|| target.to_string_lossy().into_owned()),
             )
         } else {
-            discard_folder(path)
+            discard_folder(path, Some(&identity))
         };
     }
     Ok(Some(target.to_string_lossy().into_owned()))
@@ -940,20 +1034,31 @@ pub fn purge_dropped_virtual(args: &[String]) -> i32 {
     if target != original {
         return purge_dropped(&[target.to_string_lossy().into_owned()]);
     }
-    match discard_folder(&target) {
-        Ok(Some(aside)) => purge_dropped(&[aside]),
+    match discard_folder(&target, Some(identity.as_str())) {
+        Ok(Some(aside)) => purge_dropped(&[aside, identity.clone()]),
         Ok(None) => 0,
         Err(_) => 1,
     }
 }
 const DROPPED_MARK: &str = ".dropped-";
 
-/// Takes a dropped Room's folder out of the way at once: renamed aside on
-/// its volume, then deleted by a detached process, so dropping never waits
-/// for every file. A refused rename means a handle is still open inside
-/// (council r5): the folder is never deleted in place, the drop fails and
-/// the Room is kept. Returns the folder being deleted, if any.
-fn discard_folder(path: &Path) -> Result<Option<String>, CliError> {
+/// Takes a dropped Room's folder out of the way at once: `set_aside`, then
+/// `purge_aside`. Returns the folder being deleted, if any.
+#[cfg(windows)]
+fn discard_folder(path: &Path, identity: Option<&str>) -> Result<Option<String>, CliError> {
+    match set_aside(path, identity)? {
+        Some(aside) => purge_aside(&aside, identity),
+        None => Ok(None),
+    }
+}
+
+/// Renames a dropped Room's folder aside on its volume (at once, and undone
+/// by renaming it back), so dropping never waits for every file. A refused
+/// rename means a handle is still open inside (council r5): the folder is
+/// never deleted in place, the drop fails and the Room is kept. With
+/// `identity`, only that very folder is taken: one found renamed under
+/// another identity is put back. `None` when the folder is already gone.
+fn set_aside(path: &Path, identity: Option<&str>) -> Result<Option<PathBuf>, CliError> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -978,10 +1083,26 @@ fn discard_folder(path: &Path) -> Result<Option<String>, CliError> {
             path.display()
         )));
     }
+    if !same_folder(&aside, identity) {
+        let _ = std::fs::rename(&aside, path);
+        return Err(CliError::runtime(format!(
+            "Room folder {} changed before it was deleted (another folder took its place). Nothing was deleted.",
+            path.display()
+        )));
+    }
+    Ok(Some(aside))
+}
+
+/// Deletes a folder `set_aside` by a detached process (here, when none can
+/// start), only while it is still the folder of `identity`. Returns the
+/// folder being deleted, if any.
+fn purge_aside(aside: &Path, identity: Option<&str>) -> Result<Option<String>, CliError> {
     let mut command = std::process::Command::new(std::env::current_exe().map_err(error)?);
+    command.arg(PURGE_COMMAND).arg(aside);
+    if let Some(identity) = identity {
+        command.arg(identity);
+    }
     command
-        .arg(PURGE_COMMAND)
-        .arg(&aside)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -993,16 +1114,79 @@ fn discard_folder(path: &Path) -> Result<Option<String>, CliError> {
     }
     crate::native_vfs::keep_standard_handles_private();
     if command.spawn().is_err() {
-        std::fs::remove_dir_all(&aside).map_err(error)?;
+        std::fs::remove_dir_all(aside).map_err(error)?;
         return Ok(None);
     }
     Ok(Some(aside.to_string_lossy().into_owned()))
 }
 
+/// The folder of a physical Room that a drop set aside and stopped before
+/// retiring its Worktree: among the folders set aside beside its path, the
+/// one of that Worktree's registered identity.
+fn set_aside_folder(
+    project: &NativeWorkspace,
+    room: &RoomRecord,
+) -> Result<Option<PathBuf>, CliError> {
+    let path = Path::new(&room.path);
+    let (Some(worktree), RoomKind::Physical, Some(parent), Some(name)) = (
+        room.worktree_id.as_deref(),
+        room.kind,
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return Ok(None);
+    };
+    let Some(identity) = project
+        .registered_worktree_identity(worktree)
+        .map_err(error)?
+    else {
+        return Ok(None);
+    };
+    let prefix = format!(".{name}{DROPPED_MARK}");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Ok(None);
+    };
+    Ok(entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|candidate| {
+            candidate
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+                && same_folder(candidate, Some(&identity))
+        }))
+}
+
+/// Removes what a retired Room Worktree leaves in the Store besides its
+/// history: caches and leftovers, so failing to remove them changes nothing.
+fn forget_worktree_caches(project: &NativeWorkspace, room: &RoomRecord) {
+    if let Some(worktree) = &room.worktree_id {
+        let _ = project.forget_change_index(worktree);
+        let _ = project.forget_staged_attempts(worktree);
+        if matches!(room.kind, RoomKind::Virtual) {
+            let _ = project.forget_vfs_journal(worktree);
+        }
+    }
+}
+
+/// Whether `path` is the folder of filesystem `identity` (any folder when
+/// none is given).
+fn same_folder(path: &Path, identity: Option<&str>) -> bool {
+    identity.is_none_or(|identity| {
+        layrs_store_local::scm_v1::checkout::CheckoutReader::open(path, Some(identity)).is_ok()
+    })
+}
+
 /// The detached deletion. It only ever deletes a folder renamed aside by
-/// `discard_folder` (its name says so), retrying briefly while handles close.
+/// `discard_folder` (its name says so), retrying briefly while handles close;
+/// given its identity, only while it is still that very folder.
 pub fn purge_dropped(args: &[String]) -> i32 {
-    let [path] = args else { return 2 };
+    let (path, identity) = match args {
+        [path] => (path, None),
+        [path, identity] => (path, Some(identity.as_str())),
+        _ => return 2,
+    };
     let path = PathBuf::from(path);
     let marked = path
         .file_name()
@@ -1012,6 +1196,12 @@ pub fn purge_dropped(args: &[String]) -> i32 {
         return 2;
     }
     for attempt in 0..20 {
+        if !path.exists() {
+            return 0;
+        }
+        if !same_folder(&path, identity) {
+            return 2;
+        }
         match std::fs::remove_dir_all(&path) {
             Ok(()) => return 0,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
@@ -1023,12 +1213,14 @@ pub fn purge_dropped(args: &[String]) -> i32 {
 
 /// Captures the Room again reading every local byte (no change-index trust)
 /// and returns its resulting Step: the verification required before deleting.
+/// A physical Room's folder identity comes with it: only that very folder
+/// is deleted afterwards.
 fn verify_all(
     cli: &Cli,
     project: &NativeWorkspace,
     room: &mut RoomRecord,
     full: bool,
-) -> Result<String, CliError> {
+) -> Result<(String, Option<String>), CliError> {
     match room.kind {
         #[cfg(windows)]
         RoomKind::Virtual => {
@@ -1046,13 +1238,14 @@ fn verify_all(
                 room,
                 layrs_client_core::native_scm::VfsHostCommand::CaptureVerifying {},
             )?;
-            match value["stepId"].as_str() {
-                Some(step) => Ok(step.to_owned()),
-                None => Ok(status(cli, project, room)?["stepId"]
+            let step = match value["stepId"].as_str() {
+                Some(step) => step.to_owned(),
+                None => status(cli, project, room)?["stepId"]
                     .as_str()
                     .unwrap_or_default()
-                    .to_owned()),
-            }
+                    .to_owned(),
+            };
+            Ok((step, None))
         }
         #[cfg(not(windows))]
         RoomKind::Virtual => {
@@ -1061,14 +1254,14 @@ fn verify_all(
         }
         RoomKind::Physical => {
             let _ = cli;
-            let workspace = NativeWorkspace::discover(&room.path).map_err(error)?;
+            let (workspace, identity) = project.open_room(room).map_err(error)?;
             let reason = layrs_core::scm::CaptureReason::BeforeOperation;
             if full {
                 workspace.capture_verifying_all(reason).map_err(error)?;
             } else {
                 workspace.capture_before_deletion(reason).map_err(error)?;
             }
-            own_base_step(&NativeWorkspace::discover(&room.path).map_err(error)?)
+            Ok((own_base_step(&workspace)?, Some(identity)))
         }
     }
 }

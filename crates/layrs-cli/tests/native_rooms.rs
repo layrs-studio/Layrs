@@ -446,6 +446,251 @@ fn a_fast_forward_removes_the_folders_it_empties() {
     assert!(report.contains("\"status_view.decided\""), "{report}");
 }
 
+/// A Room is bound to its folder, not to its path: once it is moved away
+/// and another project, with the same first files, is created at its path,
+/// no Room command reads, captures or deletes that project.
+#[test]
+fn room_commands_refuse_another_project_at_the_rooms_path() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let dir = fixture.room_dir("agent");
+    let created = run(&project, &["room", "new", "agent", "--dir", &dir], true);
+    let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
+    let moved = fixture.0.join("moved");
+    fs::rename(&room, &moved).unwrap();
+    fs::create_dir_all(room.join("src")).unwrap();
+    for file in ["src/a.txt", "src/b.txt", "readme.txt"] {
+        fs::copy(project.join(file), room.join(file)).unwrap();
+    }
+    run(&room, &["init", "Rooms"], true);
+    let refused = run(&project, &["room", "drop", "agent", "--full"], false);
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("another Worktree or project"),
+        "{refused}"
+    );
+    fs::write(room.join("src/a.txt"), b"the other project's work\n").unwrap();
+    run(&project, &["room", "step", "agent"], false);
+    // The other project, its history, the moved Room and its record are intact.
+    assert_eq!(run(&room, &["status"], true)["dirty"], true);
+    assert_eq!(fs::read(moved.join("src/a.txt")).unwrap(), b"a\n");
+    assert_eq!(
+        run(&project, &["room", "list"], true)["rooms"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// A fast-forward needs the target's head as an ancestor: a Room switched
+/// to another Layer holds a Step of another line, and its merge is a Weave
+/// that keeps the target's own work.
+#[test]
+fn room_merge_weaves_a_step_that_does_not_descend_from_the_target() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    run(&project, &["layer", "create", "side"], true);
+    fs::write(project.join("keep.txt"), b"kept on main\n").unwrap();
+    run(&project, &["step"], true);
+    let dir = fixture.room_dir("agent");
+    let created = run(&project, &["room", "new", "agent", "--dir", &dir], true);
+    let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
+    run(&room, &["layer", "use", "side"], true);
+    fs::write(room.join("agent.txt"), b"agent\n").unwrap();
+    run(&room, &["room", "step"], true);
+    let merged = run(&project, &["room", "merge", "agent"], true);
+    assert_eq!(merged["merged"], true, "{merged}");
+    assert!(merged["fastForward"].is_null(), "{merged}");
+    assert_eq!(
+        fs::read(project.join("keep.txt")).unwrap(),
+        b"kept on main\n"
+    );
+    assert_eq!(fs::read(project.join("agent.txt")).unwrap(), b"agent\n");
+}
+
+/// Each destination is decided by its own head: a merge into one Layer
+/// does not count as a merge into another, and an unknown one refuses.
+#[test]
+fn room_merge_reaches_each_destination_and_refuses_an_unknown_one() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    run(&project, &["layer", "create", "side"], true);
+    let dir = fixture.room_dir("agent");
+    let created = run(&project, &["room", "new", "agent", "--dir", &dir], true);
+    let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
+    fs::write(room.join("new.txt"), b"new\n").unwrap();
+    run(&room, &["room", "step"], true);
+    let side = run(
+        &project,
+        &["room", "merge", "agent", "--into", "side"],
+        true,
+    );
+    assert_eq!(side["merged"], true, "{side}");
+    run(
+        &project,
+        &["room", "merge", "agent", "--into", "missing"],
+        false,
+    );
+    let main = run(
+        &project,
+        &["room", "merge", "agent", "--into", "main"],
+        true,
+    );
+    assert_eq!(main["merged"], true, "{main}");
+    assert_eq!(fs::read(project.join("new.txt")).unwrap(), b"new\n");
+    for target in ["main", "side"] {
+        let again = run(
+            &project,
+            &["room", "merge", "agent", "--into", target],
+            true,
+        );
+        assert_eq!(again["merged"], false, "{again}");
+    }
+}
+
+/// A conflict's hint names the exact Step the merge wove: the project may
+/// still see the Room's Layer at its first Step, where `weave room/NAME`
+/// finds nothing to merge.
+#[test]
+fn room_merge_conflict_hint_weaves_the_rooms_own_step() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let dir = fixture.room_dir("demo");
+    let created = run(&project, &["room", "new", "demo", "--dir", &dir], true);
+    let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
+    fs::write(room.join("src/a.txt"), b"a by the Room\n").unwrap();
+    run(&room, &["room", "step"], true);
+    fs::write(project.join("src/a.txt"), b"a by the project\n").unwrap();
+    run(&project, &["step"], true);
+    let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
+        .current_dir(&project)
+        .args(["room", "merge", "demo"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let human = String::from_utf8_lossy(&output.stdout);
+    let hint = human
+        .split('`')
+        .find(|part| part.starts_with("layrs weave "))
+        .unwrap_or_else(|| panic!("no hint in {human}"));
+    let mut args: Vec<&str> = hint.split(' ').skip(1).collect();
+    args.push("--preview");
+    let preview = run(&project, &args, true);
+    assert!(
+        !preview["conflicts"].as_array().unwrap().is_empty(),
+        "{hint}: {preview}"
+    );
+    assert_eq!(
+        fs::read(project.join("src/a.txt")).unwrap(),
+        b"a by the project\n"
+    );
+}
+
+/// A drop is undone until its Worktree is retired, and an interrupted drop
+/// finishes when run again: a refused retirement (a full retired registry)
+/// puts the folder back and keeps the Room; a drop stopped with the folder
+/// set aside, or with only the record left, completes.
+#[test]
+fn an_interrupted_room_drop_keeps_the_room_or_finishes_again() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let dir = fixture.room_dir("agent");
+    let new = || {
+        let created = run(&project, &["room", "new", "agent", "--dir", &dir], true);
+        PathBuf::from(created["room"]["path"].as_str().unwrap())
+    };
+    let listed = || {
+        run(&project, &["room", "list"], true)["rooms"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let room = new();
+    let registry = project.join(".layrs/metadata/retired-worktrees.json");
+    let full: Vec<String> = (0..16_384).map(|n| format!("worktree:full-{n}")).collect();
+    fs::write(&registry, serde_json::to_vec(&full).unwrap()).unwrap();
+    let refused = run(&project, &["room", "drop", "agent"], false);
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("too many retired"),
+        "{refused}"
+    );
+    assert_eq!(fs::read(room.join("src/a.txt")).unwrap(), b"a\n");
+    assert_eq!(listed(), 1);
+    fs::remove_file(&registry).unwrap();
+
+    let aside = room.with_file_name(".agent.dropped-1");
+    fs::rename(&room, &aside).unwrap();
+    run(&project, &["room", "drop", "agent"], true);
+    assert!(!aside.exists() && !room.exists());
+    assert_eq!(listed(), 0);
+
+    new();
+    let record = project.join(".layrs/rooms/agent.json");
+    let bytes = fs::read(&record).unwrap();
+    run(&project, &["room", "drop", "agent"], true);
+    fs::write(&record, bytes).unwrap();
+    assert_eq!(listed(), 1);
+    assert_eq!(
+        run(&project, &["room", "drop", "agent"], true)["resumed"],
+        true
+    );
+    assert_eq!(listed(), 0);
+}
+
+/// A drop deletes the whole folder, but its capture keeps out what
+/// `.layrsignore` ignores: an ignored file or folder refuses the drop,
+/// `--force` included, until it is moved out or `--discard-ignored` says to
+/// delete it. A tracked path that is now ignored is still captured.
+#[test]
+fn room_drop_refuses_to_delete_ignored_files_unless_told_to() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let dir = fixture.room_dir("agent");
+    let created = run(&project, &["room", "new", "agent", "--dir", &dir], true);
+    let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
+    fs::write(
+        room.join(".layrsignore"),
+        b"readme.txt\nlocal-only/\n*.log\n",
+    )
+    .unwrap();
+    fs::create_dir(room.join("local-only")).unwrap();
+    fs::write(room.join("local-only/work.txt"), b"the only copy\n").unwrap();
+    fs::write(room.join("src/debug.log"), b"log\n").unwrap();
+    fs::write(room.join("readme.txt"), b"readme, now ignored\n").unwrap();
+    run(&room, &["room", "step"], true);
+    run(&project, &["room", "merge", "agent"], true);
+    assert_eq!(
+        fs::read(project.join("readme.txt")).unwrap(),
+        b"readme, now ignored\n"
+    );
+    for flag in ["--full", "--force"] {
+        let refused = run(&project, &["room", "drop", "agent", flag], false);
+        let message = refused["message"].as_str().unwrap();
+        assert!(
+            message.contains("local-only") && message.contains("src/debug.log"),
+            "{message}"
+        );
+        assert!(!message.contains("readme.txt"), "{message}");
+    }
+    assert_eq!(
+        fs::read(room.join("local-only/work.txt")).unwrap(),
+        b"the only copy\n"
+    );
+    fs::remove_dir_all(room.join("local-only")).unwrap();
+    run(
+        &project,
+        &["room", "drop", "agent", "--discard-ignored"],
+        true,
+    );
+    assert!(!room.exists());
+}
+
 #[test]
 fn room_names_and_folders_are_validated() {
     let fixture = Fixture::new();
