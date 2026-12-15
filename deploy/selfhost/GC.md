@@ -69,8 +69,10 @@ d'inode, vérifie SHA256 et longueurs, et utilise `renameat2(RENAME_NOREPLACE)` 
 
 Filesystems Linux acceptés : ext4, XFS, Btrfs, tmpfs et overlay. NFS, SMB et FUSE
 sont refusés. Les bornes sont 1 000 candidats, 64 Mio par objet/fichier, 1 Gio de
-contenu à vérifier, 100 000 objets catalogués/réservés et 2 Mio par document de
-plan/manifeste. Profondeur relative maximale 8, chemin 1 024 octets. Dépasser une
+contenu à vérifier, 100 000 objets catalogués/réservés, 2 Mio par plan ou journal
+GC et 256 Mio pour le manifeste de backup, la borne du lecteur de backup. Un
+manifeste de 100 000 objets reste sous cette borne. Profondeur relative maximale
+8, chemin 1 024 octets. Dépasser une
 borne fait refuser l'opération entière ; aucun résultat partiel ne vaut succès.
 Un catalogue corrompu/quarantiné, un fichier manquant ou un backup incomplet bloque
 également la collecte. Aucun parcours de membres aux droits partiels n'est utilisé.

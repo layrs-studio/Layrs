@@ -594,13 +594,10 @@ fn encode(object: &CanonicalObject) -> RemoteResult<(ObjectKind, Vec<u8>)> {
         CanonicalObject::Symlink(o) => (ObjectKind::Symlink, serde_jcs::to_vec(o)?),
         CanonicalObject::Tombstone(o) => (ObjectKind::Tombstone, serde_jcs::to_vec(o)?),
         CanonicalObject::Step(o) => (ObjectKind::Step, serde_jcs::to_vec(o)?),
+        // The client fetches only a receipt's resulting View; it never uploads one.
+        CanonicalObject::RepositoryView(o) => (ObjectKind::RepositoryView, serde_jcs::to_vec(o)?),
         CanonicalObject::Product(o) => (ObjectKind::Product, o.canonical_json().to_vec()),
         CanonicalObject::Conflict(o) => (ObjectKind::Conflict, o.canonical_json().to_vec()),
-        _ => {
-            return Err(NativeRemoteError::Invalid(
-                "unsupported object in native transfer",
-            ));
-        }
     })
 }
 /// The wire carries v1 files only (council s13 Q5, s16 r2): a `whole` chunk
@@ -627,6 +624,9 @@ fn decode(kind: ObjectKind, bytes: &[u8]) -> RemoteResult<CanonicalObject> {
         ObjectKind::Symlink => CanonicalObject::Symlink(serde_json::from_slice(bytes)?),
         ObjectKind::Tombstone => CanonicalObject::Tombstone(serde_json::from_slice(bytes)?),
         ObjectKind::Step => CanonicalObject::Step(serde_json::from_slice(bytes)?),
+        ObjectKind::RepositoryView => {
+            CanonicalObject::RepositoryView(serde_json::from_slice(bytes)?)
+        }
         ObjectKind::Conflict => {
             let parsed = layrs_weave::graph_merge::PlannedConflict::from_canonical_bytes(bytes)
                 .map_err(|_| NativeRemoteError::Invalid("invalid structural Conflict"))?;

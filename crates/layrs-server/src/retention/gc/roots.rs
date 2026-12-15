@@ -22,6 +22,14 @@ pub struct Roots {
 pub fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
+/// The manifest lists every catalogued object, so it takes the backup reader's
+/// bound, not the small bound of GC plan and journal records.
+fn read_backup_manifest(backup_path: &Path) -> GcResult<backup::BackupManifest> {
+    let bytes = Directory::root(backup_path)?
+        .read("manifest.json", backup::MAX_MANIFEST_BYTES)?
+        .ok_or("GC backup manifest missing")?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
 pub async fn read(
     pool: &PgPool,
     config: &ServerConfig,
@@ -29,10 +37,7 @@ pub async fn read(
     root: &Directory,
 ) -> GcResult<Roots> {
     let backup_path = std::fs::canonicalize(backup_path)?;
-    let manifest_bytes = Directory::root(&backup_path)?
-        .read("manifest.json", MAX_RECORD_BYTES)?
-        .ok_or("GC backup manifest missing")?;
-    let bounded: backup::BackupManifest = serde_json::from_slice(&manifest_bytes)?;
+    let bounded = read_backup_manifest(&backup_path)?;
     if bounded.objects.len() > 100000 {
         return Err("GC backup object bound exceeded".into());
     }
@@ -155,4 +160,46 @@ pub async fn read(
         digest,
         backup_digest,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use layrs_core::scm::StoreId;
+    use layrs_sync::v3::{Compression, ObjectKind};
+
+    #[test]
+    fn backup_manifest_above_record_bound_is_read() {
+        let objects = (0..20_000u32)
+            .map(|index| ObjectDescriptor {
+                kind: ObjectKind::Chunk,
+                object_id: ObjectId::parse(format!("sha256:{}", digest(&index.to_le_bytes())))
+                    .unwrap(),
+                canonical_byte_len: 10,
+                encoded_byte_len: 10,
+                compression: Compression::Identity,
+            })
+            .collect::<Vec<_>>();
+        let manifest = backup::BackupManifest {
+            format: "layrs.backup.v1".into(),
+            baseline: "baseline".into(),
+            deployment_id: "deployment".into(),
+            store_id: StoreId::parse("store:gc-manifest").unwrap(),
+            writer_role: "writer".into(),
+            snapshot: "snapshot".into(),
+            database_watermark_unix: 1,
+            cas_completed_unix: 1,
+            database_dump_sha256: digest(b""),
+            event_watermarks: BTreeMap::new(),
+            objects,
+        };
+        let bytes = serde_jcs::to_vec(&manifest).unwrap();
+        assert!(bytes.len() > MAX_RECORD_BYTES);
+        let root = std::env::temp_dir().join(format!("layrs-gc-manifest-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("manifest.json"), &bytes).unwrap();
+        let read = read_backup_manifest(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(read.unwrap().objects, manifest.objects);
+    }
 }

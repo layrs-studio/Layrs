@@ -28,6 +28,8 @@ mod references;
 const MANIFEST: &str = "manifest.json";
 pub const RESTORE_MARKER: &str = ".layrs-restore-in-progress";
 const MAX_OBJECTS: usize = 1_000_000;
+/// Bound on `manifest.json`. Offline GC reads the same file with this bound.
+pub const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -271,7 +273,7 @@ pub async fn create_backup(
 
 pub async fn verify_backup(directory: &Path) -> BackupResult<BackupManifest> {
     let metadata = std::fs::symlink_metadata(directory.join(MANIFEST))?;
-    if !metadata.is_file() || metadata.len() > 256 * 1024 * 1024 {
+    if !metadata.is_file() || metadata.len() > MAX_MANIFEST_BYTES as u64 {
         return Err("invalid or oversized backup manifest".into());
     }
     let bytes = std::fs::read(directory.join(MANIFEST))?;

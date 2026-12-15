@@ -45,6 +45,7 @@ struct Server {
     expired_plan: Option<PlanId>,
     expiry_rejected: bool,
     renewal_drift: RenewalDrift,
+    receipt: Option<serde_json::Value>,
 }
 struct Fixture {
     root: PathBuf,
@@ -145,6 +146,7 @@ impl Fixture {
             expired_plan: None,
             expiry_rejected: false,
             renewal_drift: RenewalDrift::None,
+            receipt: None,
         }));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -232,6 +234,13 @@ impl Fixture {
                             String::new(),
                             br#"{"revision":0,"pins":[],"associations":[],"availableCatalog":[]}"#
                                 .to_vec(),
+                        )
+                    } else if path.ends_with("/transactions") {
+                        let receipt = state.receipt.as_ref().unwrap();
+                        (
+                            "200 OK",
+                            String::new(),
+                            serde_json::to_vec(receipt).unwrap(),
                         )
                     } else if path.ends_with("/fetch-plans") {
                         let request: FetchPlanRequest =
@@ -404,6 +413,59 @@ impl Fixture {
             CanonicalObject::Step(step),
         );
         state.expiry_path = Some("aa.bin".into());
+    }
+    /// Publishes a descendant of the current head that adds `remote.txt`.
+    fn advance_remote(&self) {
+        let mut state = self.state.lock().unwrap();
+        let head = state.bootstrap.graph_root_step_ids[0].clone();
+        let CanonicalObject::Step(step) = &state.objects[&ObjectId::parse(head.as_str()).unwrap()]
+        else {
+            panic!()
+        };
+        let CanonicalObject::Tree(tree) =
+            &state.objects[&ObjectId::parse(step.root_tree_id().as_str()).unwrap()]
+        else {
+            panic!()
+        };
+        let chunk = Chunk::new(b"remote advance".to_vec()).unwrap();
+        let manifest =
+            FileManifest::from_chunks(ChunkingDescriptor::single(), std::slice::from_ref(&chunk))
+                .unwrap();
+        let mut entries = tree.entries().to_vec();
+        entries.push(TreeEntry::new(
+            RepoPathComponent::parse("remote.txt").unwrap(),
+            TreeEntryTarget::file(manifest.file_id().clone()),
+            false,
+        ));
+        let tree = Tree::new(entries).unwrap();
+        let step = Step::new(vec![head], tree.id().clone()).unwrap();
+        let layer = state.bootstrap.layers[0].record.id().clone();
+        let view = RepositoryView::new(
+            state.bootstrap.space_id.clone(),
+            vec![LayerHeadSet::new(layer, vec![step.id().clone()]).unwrap()],
+            vec![],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        state.bootstrap.graph_root_step_ids = vec![step.id().clone()];
+        state.bootstrap.layers[0].head_step_ids = vec![step.id().clone()];
+        state.bootstrap.current_repository_view_generation += 1;
+        state.bootstrap.current_repository_view = RepositoryViewProjection {
+            repository_view_id: view.id().clone(),
+            record: view,
+        };
+        for object in [
+            CanonicalObject::ChunkRaw(chunk),
+            CanonicalObject::FileManifest(manifest),
+            CanonicalObject::Tree(tree),
+            CanonicalObject::Step(step),
+        ] {
+            state.objects.insert(
+                ObjectId::parse(object.object_id().as_str()).unwrap(),
+                object,
+            );
+        }
     }
 }
 impl Server {
@@ -1042,4 +1104,194 @@ fn midway_batch_renewal_authority_or_closure_drift_never_advances_operation() {
             )
             .unwrap());
     }
+}
+
+#[test]
+fn integration_applied_on_an_unobserved_view_records_the_fetched_view() {
+    let fixture = Fixture::new();
+    let observed = fixture.bootstrap();
+    let space = observed.space_id.clone();
+    let heads = vec![LayerHeadSet::new(
+        observed.layers[0].record.id().clone(),
+        observed.graph_root_step_ids.clone(),
+    )
+    .unwrap()];
+    let marker = |name: &str| MarkerId::parse(format!("marker:{name}")).unwrap();
+    let proposed = RepositoryView::new(
+        space.clone(),
+        heads.clone(),
+        vec![marker("proposed")],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    // Another client added a Marker after this client's observation.
+    let concurrent = RepositoryView::new(
+        space.clone(),
+        heads.clone(),
+        vec![marker("concurrent")],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let resulting = RepositoryView::new(
+        space.clone(),
+        heads,
+        vec![marker("concurrent"), marker("proposed")],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let request = SyncTransactionRequest {
+        protocol: SyncV3Protocol::V3,
+        message_type: TransactionRequestType::Request,
+        space_id: space.clone(),
+        client_id: fixture.binding.client_id.clone(),
+        idempotency_key: IdempotencyKey::parse("fixture-integrate").unwrap(),
+        request_digest: ObjectId::parse(format!("blake3:{}", "5".repeat(64))).unwrap(),
+        known_event_cursor: Some(observed.watermark_cursor.clone()),
+        steps: vec![],
+        observations: vec![],
+        products: vec![],
+        view_mutation: Some(RepositoryViewMutation {
+            mutation_id: MutationId::parse("mutation:fixture-integrate").unwrap(),
+            expected_current_view_id: observed.current_repository_view.repository_view_id.clone(),
+            expected_generation: observed.current_repository_view_generation,
+            proposed_view: ProposedRepositoryView::Inline {
+                view: proposed.clone(),
+            },
+            layer_mutations: vec![LayerMutationIntent {
+                layer_id: observed.layers[0].record.id().clone(),
+                mode: LayerMutationMode::Integrate,
+                decision_product_object_id: None,
+            }],
+            expected_policy_version_object_ids: vec![],
+        }),
+        policy_root_mutation: None,
+    };
+    let step = observed.graph_root_step_ids.clone();
+    let mut receipt: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/contracts/sync-v3/examples/receipt.json"
+    )))
+    .unwrap();
+    receipt["spaceId"] = json!(space);
+    receipt["clientId"] = json!(request.client_id);
+    receipt["idempotencyKey"] = json!(request.idempotency_key);
+    receipt["requestDigest"] = json!(request.request_digest);
+    receipt["acceptedRepositoryViewIds"] = json!([proposed.id()]);
+    receipt["eventCursor"] = json!("cursor-after-integrate");
+    receipt["viewResult"] = json!({
+        "mutationId": "mutation:fixture-integrate",
+        "outcome": "integrated",
+        "oldRepositoryViewId": concurrent.id(),
+        "proposedRepositoryViewId": proposed.id(),
+        "newRepositoryViewId": resulting.id(),
+        "oldGeneration": observed.current_repository_view_generation + 1,
+        "newGeneration": observed.current_repository_view_generation + 2,
+        "layerResults": [{
+            "layerId": observed.layers[0].record.id(),
+            "mode": "integrate",
+            "previousHeads": step,
+            "proposedHeads": step,
+            "resultingHeads": step,
+            "divergenceCreated": false,
+            "decisionProductObjectId": null
+        }],
+        "eventId": null
+    });
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.receipt = Some(receipt);
+        state.objects.insert(
+            ObjectId::parse(resulting.id().as_str()).unwrap(),
+            CanonicalObject::RepositoryView(resulting.clone()),
+        );
+    }
+    let mut binding = fixture.binding.clone();
+    binding.observed = Some(observed.clone());
+    binding.pending = Some(request);
+    fixture
+        .remote
+        .finish_publication(&fixture.workspace, &mut binding)
+        .unwrap();
+    let saved = fixture.remote.binding(&fixture.workspace).unwrap();
+    let recorded = saved.observed.unwrap();
+    assert!(saved.pending.is_none());
+    assert_eq!(recorded.current_repository_view.record, resulting);
+    assert_eq!(
+        recorded.current_repository_view_generation,
+        observed.current_repository_view_generation + 2
+    );
+}
+
+#[test]
+fn publication_under_another_account_is_refused_before_it_is_recorded() {
+    let mut fixture = Fixture::new();
+    // The last receive ran under another account than the current credential.
+    let mut observed = fixture.bootstrap();
+    observed.principal_id = PrincipalId::parse("principal:previous").unwrap();
+    fixture.binding.observed = Some(observed);
+    fixture.bind();
+    let error = fixture
+        .remote
+        .publish(&fixture.workspace, LayerMutationMode::Advance)
+        .unwrap_err();
+    assert!(
+        matches!(error, NativeRemoteError::Invalid(message) if message.contains("account changed"))
+    );
+    assert!(fixture
+        .remote
+        .binding(&fixture.workspace)
+        .unwrap()
+        .pending
+        .is_none());
+}
+
+#[test]
+fn clone_interrupted_after_its_receive_resumes_after_a_remote_advance() {
+    let fixture = Fixture::new();
+    // Each clone is interrupted after its receive was admitted, before the
+    // clone was recorded as finished.
+    let interrupted = |name: &str| {
+        let target = fixture.root.join(name);
+        std::fs::create_dir(&target).unwrap();
+        let clone = fixture
+            .remote
+            .clone_into(&target, &fixture.bootstrap().space_id, name)
+            .unwrap();
+        let mut binding = fixture.remote.binding(&clone).unwrap();
+        binding.clone_pending = true;
+        save_binding(&clone, &binding).unwrap();
+        (target, clone)
+    };
+    let (ordinary, ordinary_clone) = interrupted("ordinary");
+    let (cancellable, cancellable_clone) = interrupted("cancellable");
+    let (edited, edited_clone) = interrupted("edited");
+    std::fs::write(edited.join("local.txt"), b"local edit").unwrap();
+    fixture.advance_remote();
+    fixture.remote.receive(&ordinary_clone).unwrap();
+    fixture
+        .remote
+        .receive_cancellable(&cancellable_clone, &NativeTransferControl::new())
+        .unwrap();
+    for (target, clone) in [
+        (&ordinary, &ordinary_clone),
+        (&cancellable, &cancellable_clone),
+    ] {
+        assert!(!fixture.remote.binding(clone).unwrap().clone_pending);
+        assert_eq!(
+            std::fs::read(target.join("remote.txt")).unwrap(),
+            b"remote advance"
+        );
+    }
+    // A local edit is not the admitted receive: the clone stays pending.
+    assert!(matches!(
+        fixture.remote.receive(&edited_clone),
+        Err(NativeRemoteError::Invalid(
+            "interrupted clone has acquired local changes"
+        ))
+    ));
+    assert!(fixture.remote.binding(&edited_clone).unwrap().clone_pending);
+    assert!(!edited.join("remote.txt").exists());
 }

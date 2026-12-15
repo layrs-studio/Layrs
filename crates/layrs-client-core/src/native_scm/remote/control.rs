@@ -91,6 +91,7 @@ impl NativeRemote {
                 "capture or preserve edits before cancellable receive",
             ));
         }
+        self.finish_admitted_clone(workspace, &source, &mut binding)?;
         let binding_path = workspace.store_root().join("native-remote.json");
         let before = if binding_path.try_exists()? {
             Some(bounded_file(&binding_path, MAX_OBJECT)?)
