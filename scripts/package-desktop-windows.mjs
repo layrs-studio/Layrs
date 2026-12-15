@@ -12,8 +12,8 @@ const app = join(root, "apps/studio-desktop");
 const output = resolve(process.argv[3]);
 if (existsSync(output)) throw new Error("Refuse to mix installers in an existing output directory");
 mkdirSync(dirname(output), { recursive: true }); mkdirSync(output);
-const run = (command, args, cwd = root, capture = true) => {
-  const result = spawnSync(command, args, { cwd, encoding: "utf8", stdio: capture ? ["ignore", "pipe", "inherit"] : "inherit", maxBuffer: 32 * 1024 * 1024 });
+const run = (command, args, cwd = root, capture = true, env = process.env) => {
+  const result = spawnSync(command, args, { cwd, env, encoding: "utf8", stdio: capture ? ["ignore", "pipe", "inherit"] : "inherit", maxBuffer: 32 * 1024 * 1024 });
   if (result.error || result.status !== 0) throw new Error(`${command} failed: ${result.error?.message ?? result.status}`);
   return result.stdout?.trim() ?? "";
 };
@@ -25,10 +25,17 @@ const sourceFiles = () => sourceTreeFiles(root, ["crates", "packages", "apps/stu
 const beforeFiles = sourceFiles();
 const beforeBuild = digestFiles(beforeFiles);
 run(process.execPath, ["scripts/check-packaged-wasm.mjs", "--offline"], root, false);
-// The Desktop build script bundles this exact release worker image.
-run("cargo", ["build", "--locked", "--release", "-p", "layrs-weave", "--bin", "layrs-lens-worker"], root, false);
+// The Desktop build script bundles this exact release worker image: the path
+// Cargo reports, also when CARGO_TARGET_DIR places it outside the repository.
+const worker = run("cargo", ["build", "--locked", "--release", "--message-format=json-render-diagnostics", "-p", "layrs-weave", "--bin", "layrs-lens-worker"])
+  .split("\n")
+  .filter((line) => line.trim())
+  .map((line) => JSON.parse(line))
+  .filter((event) => event.reason === "compiler-artifact" && event.executable && event.target.name === "layrs-lens-worker")
+  .map((event) => event.executable);
+if (worker.length !== 1) throw new Error("Cargo did not report exactly one Lens worker executable; incomplete output must not be distributed");
 const started = Date.now();
-run(process.execPath, [join(app, "node_modules/@tauri-apps/cli/tauri.js"), "build", "--bundles", "msi", "--config", config, "--ci", "--no-sign", "--", "--locked"], app, false);
+run(process.execPath, [join(app, "node_modules/@tauri-apps/cli/tauri.js"), "build", "--bundles", "msi", "--config", config, "--ci", "--no-sign", "--", "--locked"], app, false, { ...process.env, LAYRS_DESKTOP_LENS_WORKER: worker[0] });
 const changes = sourceTreeChanges(beforeFiles, sourceFiles());
 if (changes.length > 0) throw new Error(`Sources changed during compilation; retry from a stable checkout in a new output directory: ${changes.join(", ")}`);
 const bundle = join(metadata.target_directory, "release/bundle/msi");

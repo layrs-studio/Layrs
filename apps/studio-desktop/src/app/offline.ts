@@ -75,6 +75,10 @@ export function exactPaths(input: string, semantics: "case_sensitive" | "portabl
   }
   return paths.sort(utf8Compare);
 }
+/** Historical restore selection: each non-empty line verbatim, spaces included, unique, in Rust's UTF-8 order. */
+export function historicalRestorePaths(input: string): string[] {
+  return [...new Set(input.split(/\r?\n/).filter(path => path !== ""))].sort(utf8Compare);
+}
 export function availabilityRequest(v: Version, other: Version | null, paths: string[], operation: Operation): AvailabilityRequest {
   if (!["read", "edit", "compareMetadata", "compareContent"].includes(operation)) return fail("Cette opération ne peut pas être préparée hors ligne.");
   if (operation.startsWith("compare") !== Boolean(other)) return fail("La comparaison requiert deux versions exactes.");

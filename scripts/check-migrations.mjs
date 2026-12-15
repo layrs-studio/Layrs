@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -5,8 +6,17 @@ import { fileURLToPath } from "node:url";
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const migrationDirectory = resolve(rootDir, "crates/layrs-store-server/migrations");
-const manifestPath = resolve(rootDir, "scripts/migrations.lock.json");
+const manifestRelativePath = "scripts/migrations.lock.json";
+const manifestPath = resolve(rootDir, manifestRelativePath);
 const appendOnly = process.argv.includes("--append");
+// `--base <revision>`: the manifest that revision published must stay an exact
+// prefix of this one. Otherwise a migration and its checksum could be
+// rewritten together, and installations that applied it would refuse to start.
+const baseFlag = process.argv.indexOf("--base");
+const baseRevision = baseFlag >= 0 ? process.argv[baseFlag + 1] : undefined;
+if (baseFlag >= 0 && !baseRevision) {
+  fail("--base needs a Git revision");
+}
 
 const manifest = readManifest();
 const files = readMigrationFiles();
@@ -29,6 +39,10 @@ for (const locked of manifest.migrations) {
 
 if (failures.length > 0) {
   fail(failures.join("\n"));
+}
+
+if (baseRevision) {
+  verifyBaseManifest(baseRevision);
 }
 
 const newMigrations = files.filter((migration) => !lockedByName.has(migration.file));
@@ -81,6 +95,37 @@ function readManifest() {
     fail("scripts/migrations.lock.json has an unsupported schema");
   }
   return parsed;
+}
+
+function verifyBaseManifest(revision) {
+  const git = (...args) => execFileSync("git", args, { cwd: rootDir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  try {
+    git("rev-parse", "--verify", "--quiet", `${revision}^{commit}`);
+  } catch {
+    fail(`base revision ${revision} is unavailable; fetch it before checking migrations`);
+  }
+  let text;
+  try {
+    text = git("show", `${revision}:${manifestRelativePath}`);
+  } catch {
+    console.log(`Layrs migrations: ${revision} published no migration manifest.`);
+    return;
+  }
+  const base = JSON.parse(text);
+  if (base.schema !== manifest.schema || base.hash !== manifest.hash || base.directory !== manifest.directory || !Array.isArray(base.migrations)) {
+    fail(`the migration manifest format differs from the one published by ${revision}`);
+  }
+  const changed = base.migrations.flatMap((published, index) => {
+    const proposed = manifest.migrations[index];
+    if (!proposed) return [`published migration was removed from the manifest: ${published.file}`];
+    return proposed.version === published.version && proposed.file === published.file && proposed.sha256 === published.sha256
+      ? []
+      : [`published manifest entry was rewritten: ${published.file}\n  published ${published.sha256}\n  proposed  ${proposed.sha256}`];
+  });
+  if (changed.length > 0) {
+    fail(`the manifest published by ${revision} must stay an exact prefix of this one:\n${changed.join("\n")}`);
+  }
+  console.log(`Layrs migrations: ${base.migrations.length} checksum(s) published by ${revision} kept.`);
 }
 
 function initialManifest() {

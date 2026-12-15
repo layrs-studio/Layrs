@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, FileWarning, GitMerge, History } from "lucide-react";
-import { Badge, Banner, Button, Card, EmptyState, PageHeader, SelectField, TechnicalId, TextAreaField, TextField, useToast } from "@layrs/ui";
+import { Badge, Banner, Button, Card, Checkbox, EmptyState, PageHeader, SelectField, TechnicalId, TextAreaField, TextField, useToast } from "@layrs/ui";
+import { historicalRestorePaths } from "../app/offline";
 import { useProjection } from "../app/projection";
 import { useRemote } from "../app/remote";
 import { useWorkspace } from "../app/workspace";
@@ -8,6 +9,8 @@ import { nativeProjection } from "../tauri";
 import { bindPartialMergeChoices, clearPartialMergeChoices, loadPartialMergeChoices, savePartialMergeChoices, type PartialMergeChoice } from "./partialMergeChoices";
 
 type RebasePreview = {
+  /** The Layer the engine applies this draft to, whatever Synchronisation selects later. */
+  layerId: string;
   historical?: { stepId: string; paths: string[] } | null;
   files: { path: string; conflict: boolean; automatic: unknown }[];
   local: { captureSequence: number; target: { baseStepId: string } };
@@ -36,6 +39,7 @@ export function LimitedMerge() {
   const [message, setMessage] = useState("");
   const [historicalStep, setHistoricalStep] = useState("");
   const [historicalPaths, setHistoricalPaths] = useState("");
+  const [historicalAll, setHistoricalAll] = useState(false);
   const binding = useRef<Awaited<ReturnType<typeof bindPartialMergeChoices>> | null>(null);
   const origin = data?.identity.origin ?? "";
   const root = workspace.root;
@@ -105,15 +109,22 @@ export function LimitedMerge() {
       await accept(value, revision, value ? "Brouillon et choix locaux rechargés." : "Aucun brouillon de fusion enregistré.");
     });
 
+  // Paths keep their exact characters; every writable file is an explicit choice, never an empty list.
+  const historicalSelection = historicalAll ? [] : historicalRestorePaths(historicalPaths);
+  const historicalReason = !historicalStep.trim()
+    ? "Indiquez la version publiée."
+    : !historicalAll && !historicalSelection.length
+      ? "Indiquez au moins un chemin, ou choisissez tous les fichiers modifiables."
+      : undefined;
+
   const prepareHistorical = () =>
     projection.perform("Préparation de la restauration…", async (revision) => {
-      if (sequence === null || !target?.layerId || !historicalStep.trim()) return;
-      const paths = [...new Set(historicalPaths.split(/\r?\n/).map((path) => path.trim()).filter(Boolean))].sort();
+      if (sequence === null || !target?.layerId || historicalReason) return;
       const value = await remote.transport<RebasePreview>({
         action: "previewProjectionHistoricalRestore",
         patchId: sequence,
         layerId: target.layerId,
-        selection: { stepId: historicalStep.trim(), paths },
+        selection: { stepId: historicalStep.trim(), paths: historicalSelection },
       });
       await accept(value, revision, "Aperçu historique enregistré. Vérifiez les fichiers avant de restaurer.");
     });
@@ -147,6 +158,8 @@ export function LimitedMerge() {
 
   const conflicts = preview?.files.filter((file) => file.conflict) ?? [];
   const unresolved = conflicts.filter((file) => !Object.hasOwn(choices, file.path)).length;
+  // A reloaded draft keeps the Layer it was prepared for; never present it as another one.
+  const otherLayer = preview !== null && preview.layerId !== target?.layerId;
 
   return (
     <div className="layrs-page">
@@ -183,13 +196,20 @@ export function LimitedMerge() {
               <History aria-hidden size={14} /> Restaurer une version publiée
             </summary>
             <p className="sync-muted">
-              Les fichiers ordinaires actuellement modifiables peuvent être restaurés. Une liste vide sélectionne tous ces fichiers ; les fichiers protégés
-              restent réservés. La version distante reste inchangée jusqu’à publication.
+              Les fichiers ordinaires actuellement modifiables peuvent être restaurés, chemin par chemin ou tous ensemble ; les fichiers protégés restent
+              réservés. La version distante reste inchangée jusqu’à publication.
             </p>
             <TextField label="Identifiant de la version publiée" value={historicalStep} placeholder="blake3:…" onChange={(event) => setHistoricalStep(event.target.value)} />
-            <TextAreaField label="Chemins historiques à restaurer, un par ligne" value={historicalPaths} rows={3} onChange={(event) => setHistoricalPaths(event.target.value)} />
+            <Checkbox label="Restaurer tous les fichiers modifiables" checked={historicalAll} onChange={(event) => setHistoricalAll(event.target.checked)} />
+            <TextAreaField
+              label="Chemins historiques à restaurer, un par ligne"
+              value={historicalPaths}
+              rows={3}
+              disabled={historicalAll}
+              onChange={(event) => setHistoricalPaths(event.target.value)}
+            />
             <div>
-              <Button disabledReason={prepareReason ?? (!historicalStep.trim() ? "Indiquez la version publiée." : undefined)} onClick={() => void prepareHistorical()}>
+              <Button disabledReason={prepareReason ?? historicalReason} onClick={() => void prepareHistorical()}>
                 Préparer la restauration historique
               </Button>
             </div>
@@ -203,9 +223,16 @@ export function LimitedMerge() {
             <header className="limited-merge__head">
               <h2>{preview.historical ? "Restauration historique proposée" : "Résultat proposé"}</h2>
               <span className="sync-muted">
-                Capture {preview.local.captureSequence} · nouvelle base <TechnicalId value={preview.local.target.baseStepId} label="Copier" />
+                Capture {preview.local.captureSequence} vers{" "}
+                {otherLayer ? <TechnicalId value={preview.layerId} label="Copier" /> : <strong>{target?.name || preview.layerId}</strong>} · nouvelle base{" "}
+                <TechnicalId value={preview.local.target.baseStepId} label="Copier" />
               </span>
             </header>
+            {otherLayer && (
+              <Banner tone="warning" title="Ce brouillon vise un autre Layer que celui choisi dans Synchronisation">
+                Préparez à nouveau la fusion pour le Layer choisi, ou choisissez de nouveau le Layer de ce brouillon avant de l’appliquer.
+              </Banner>
+            )}
             <ul className="limited-merge__files">
               {preview.files.map((file) => (
                 <li key={file.path} className="limited-merge__file">
@@ -243,7 +270,14 @@ export function LimitedMerge() {
                 variant="primary"
                 busy={workspace.busy === "Application de la fusion…"}
                 busyLabel="Application…"
-                disabledReason={blocked ?? (unresolved ? "Choisissez une version pour chaque conflit." : undefined)}
+                disabledReason={
+                  blocked ??
+                  (otherLayer
+                    ? "Ce brouillon vise un autre Layer : préparez à nouveau la fusion."
+                    : unresolved
+                      ? "Choisissez une version pour chaque conflit."
+                      : undefined)
+                }
                 onClick={() => void apply()}
               >
                 {preview.historical ? "Appliquer la restauration historique" : "Appliquer la fusion résolue"}

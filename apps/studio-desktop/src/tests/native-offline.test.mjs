@@ -78,6 +78,10 @@ test("exact paths reject globs aliases traversal and limits; sort by native UTF8
   for (const s of ["", "a.txt\na.txt", "a.txt\nA.txt", "../a", "src/**", "a[0]", ".layrs/file", Array.from({ length: 1025 }, (_, i) => `a${i}`).join("\n")]) assert.throws(() => m.exactPaths(s, "portable_windows"));
   assert.deepEqual(plain(m.exactPaths("\u{10000}\n\ue000", "case_sensitive")), ["\ue000", "\u{10000}"]);
 });
+test("historical restore paths keep their exact characters, drop only empty lines, and use native UTF8 order", () => {
+  assert.deepEqual(plain(m.historicalRestorePaths("report.txt\r\n report.txt\n\n\u{1F600}\n\ue000\nreport.txt\n   ")), ["   ", " report.txt", "report.txt", "\ue000", "\u{1F600}"]);
+  assert.deepEqual(plain(m.historicalRestorePaths("\n\r\n")), []);
+});
 test("comparisons require exactly two operands, preparation cannot fake capture or restore", () => {
   assert.throws(() => m.availabilityRequest(current, null, ["a"], "compareContent"));
   assert.throws(() => m.availabilityRequest(current, capture, ["a"], "read"));

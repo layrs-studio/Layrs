@@ -3,7 +3,9 @@ name: Native packaging
 on:
   workflow_dispatch:
   pull_request:
-    paths: ["crates/**", "Cargo.*", "rust-toolchain.toml", "scripts/*native*", "scripts/package-*", "deploy/selfhost/**", ".github/workflows/native-packaging.yml"]
+    # The last four are compiled into the binaries (compiledResources in scripts/package-source.mjs).
+    paths: ["crates/**", "Cargo.*", "rust-toolchain.toml", "scripts/*native*", "scripts/package-*", "deploy/selfhost/**", ".github/workflows/native-packaging.yml",
+      "deploy/lens-runtime.html", "deploy/lenses/builtin-packets.json", "packages/ui/src/assets/layrs-icon.svg", "packages/ui/src/foundation/tokens.css"]
 
 permissions:
   contents: read

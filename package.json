@@ -22,6 +22,7 @@
     "migrations:append": "node scripts/check-migrations.mjs --append",
     "test": "node scripts/test-all.mjs",
     "test:all": "node scripts/test-all.mjs",
+    "test:node": "node --test scripts/check-migrations.test.mjs scripts/test-local-dev.mjs scripts/test-native-project-files.mjs scripts/test-native-remote-project-files.mjs scripts/test-native-policy-path-form.mjs scripts/test-native-projection-store.mjs scripts/test-partial-merge-choices.mjs apps/studio-desktop/src/tests/native-git-bridge.test.mjs apps/studio-desktop/src/tests/native-offline.test.mjs apps/studio-desktop/src/tests/native-worktrees-selection.test.mjs",
     "test:dev": "node scripts/test-local-dev.mjs",
     "test:rust": "node scripts/test-postgres.mjs --workspace",
     "test:postgres": "node scripts/test-postgres.mjs --server",

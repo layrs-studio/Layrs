@@ -5,7 +5,7 @@ import {createRequire} from "node:module";
 import {webcrypto} from "node:crypto";
 import vm from "node:vm";
 const ts=createRequire(new URL("../apps/studio-desktop/package.json",import.meta.url))("typescript");
-const code=ts.transpileModule(readFileSync(new URL("../apps/studio-desktop/src/partialMergeChoices.ts",import.meta.url),"utf8"),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+const code=ts.transpileModule(readFileSync(new URL("../apps/studio-desktop/src/merge/partialMergeChoices.ts",import.meta.url),"utf8"),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
 const module={exports:{}};
 vm.runInNewContext(code,{module,exports:module.exports,TextEncoder,crypto:webcrypto});
 const {bindPartialMergeChoices:bind,loadPartialMergeChoices:load,savePartialMergeChoices:save,clearPartialMergeChoices:clear}=module.exports;

@@ -352,6 +352,27 @@ test("opens a limited-access folder in the same shell with its real capabilities
   }
 });
 
+test("a limited-access file created outside Studio is a file in Files right after its capture", async ({ page }) => {
+  await installWorkStub(page, { kind: "projection" });
+  await page.goto(projectPath("changes"));
+  await page.getByRole("button", { name: "Capturer les modifications autorisées" }).click();
+  await expect(page.getByRole("region", { name: "Dernière capture locale" })).toContainText("docs/new.txt");
+
+  // In-app navigation: no status is read again before the file list renders.
+  await page.getByRole("complementary", { name: "Navigation principale" }).getByRole("link", { name: "Fichiers" }).click();
+  await expect(page.getByRole("listitem").filter({ hasText: "docs/new.txt" })).toContainText("Matérialisé · modifiable");
+});
+
+test("a reloaded limited merge draft shows its own Layer and cannot be applied for another target", async ({ page }) => {
+  await installWorkStub(page, { kind: "projection", target: { layerId: "layer:chosen", name: "Révision" } });
+  await page.goto(projectPath("merge"));
+
+  await page.getByRole("button", { name: "Recharger le brouillon de fusion" }).click();
+  await expect(page.getByText("Ce brouillon vise un autre Layer que celui choisi dans Synchronisation")).toBeVisible();
+  await expect(page.locator(".limited-merge__head")).not.toContainText("Révision");
+  await expect(page.getByRole("button", { name: "Appliquer la fusion résolue" })).toHaveAttribute("aria-disabled", "true");
+});
+
 test("opens Git from the keyboard palette and keeps the compact layout usable", async ({ page }, testInfo) => {
   await installWorkStub(page, {});
   await page.setViewportSize({ width: 960, height: 800 });

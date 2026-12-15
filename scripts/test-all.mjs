@@ -11,11 +11,12 @@ const steps = [
     command: "pnpm",
     args: ["run", "test:packages"]
   },
-  ...["local-dev", "native-project-files", "native-remote-project-files", "native-policy-path-form", "native-projection-store", "partial-merge-choices"].map((name) => ({
-    label: name,
-    command: "node",
-    args: [`scripts/test-${name}.mjs`]
-  })),
+  // The same command runs in CI (trust-gates.yml, static gates).
+  {
+    label: "Node script tests",
+    command: "pnpm",
+    args: ["run", "test:node"]
+  },
   {
     label: "Rust workspace with mandatory PostgreSQL",
     command: "pnpm",

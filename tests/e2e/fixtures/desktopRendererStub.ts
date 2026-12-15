@@ -28,6 +28,10 @@ export type Scenario = {
   canCreateOrganisation?: boolean;
   destination?: "sameProject" | "otherProject" | "unpublishedProject" | "blocked";
   holdDestination?: boolean;
+  /** Remote Layer remembered as the target of the limited-access folder. */
+  target?: { layerId: string; name?: string };
+  /** Scoped reviews: rereading a review fails once an action was recorded. */
+  reviewRereadFails?: boolean;
 };
 
 declare global {
@@ -60,6 +64,7 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
       let multiOrganisationEnabled = scenario.multiContexts === true;
       window.__layrsSetMultiOrganisation = (enabled) => { multiOrganisationEnabled = enabled; };
       let polls = 0;
+      let reviewActions = 0;
       let conflicted = scenario.conflicted === true;
       let releaseWhoami: (() => void) | null = null;
       window.__layrsReleaseWhoami = async () => {
@@ -124,7 +129,8 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
           entries: [
             { path: "docs", target: { kind: "tree", treeId: hash("f") }, executable: false, writable: true, state: "materialized" },
             { path: "docs/allowed.txt", target: { kind: "file", fileId: hash("7") }, executable: false, writable: true, state: "materialized" },
-            { path: "docs/readme.txt", target: { kind: "file", fileId: hash("8") }, executable: false, writable: false, state: "reserved" },
+            { path: "docs/new.txt", target: null, executable: false, writable: true, state: "absent" },
+            { path: "docs/readme.txt",target: { kind: "file", fileId: hash("8") }, executable: false, writable: false, state: "reserved" },
           ],
         },
       };
@@ -134,7 +140,11 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
         projectionGeneration: 4,
         projectionDigest: "a".repeat(64),
         identity,
-        changes: [{ path: "docs/allowed.txt", expected: { fileId: hash("7"), executable: false }, replacement: { fileId: hash("6"), executable: false, bytes: 12 } }],
+        changes: [
+          { path: "docs/allowed.txt", expected: { fileId: hash("7"), executable: false }, replacement: { fileId: hash("6"), executable: false, bytes: 12 } },
+          // Created outside Studio at a writable path observed as absent.
+          { path: "docs/new.txt", expected: null, replacement: { fileId: hash("5"), executable: false, bytes: 3 } },
+        ],
         digest: hash("c"),
       };
       const projectionStatus = { identity, projection, needsRepair: false, capabilities: { capture: true, publish: true, namespace: true, receive: true, restore: true }, latestCapture: null, pendingPublication: null };
@@ -150,6 +160,9 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
             if (request.action === "status") return reply(projectionStatus);
             if (request.action === "capture") return reply(capture);
             if (request.action === "history") return reply({ captures: [] });
+            // A draft saved on this computer for another Layer than any test target.
+            if (request.action === "rebaseDraft")
+              return reply({ layerId: "layer:draft", historical: null, files: [{ path: "docs/allowed.txt", conflict: false, automatic: { fileId: hash("6"), executable: false } }], local: { captureSequence: 3, target: { baseStepId: hash("1") } } });
             throw new Error(`renderer stub: projection ${String(request.action)}`);
           }
           if (command === "native_workspace") {
@@ -208,6 +221,20 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
                     { id: "workspace:org", workspaceId: "workspace:org", kind: "organisation", name: "Design", role: "owner", canCreateProject: true },
                   ] : []),
                 ], canCreateOrganisation: scenario.canCreateOrganisation === true });
+              case "scopedReview": {
+                const reviewCommand = action.command as { action: string; reviewId?: string; request?: { action: string; body: string } };
+                const review = (reviewId: string) => ({ reviewId, candidateId: `candidate:${reviewId}`, title: `Revue ${reviewId}`, changedPaths: ["docs/allowed.txt"], lifecycle: "open" });
+                if (reviewCommand.action === "list") return reply({ reviews: [review("a"), review("b")], nextCursor: null });
+                if (reviewCommand.action === "detail") {
+                  if (scenario.reviewRereadFails && reviewActions > 0) throw new Error("remote_transport_failed: review detail unavailable");
+                  return reply({ review: review(reviewCommand.reviewId ?? ""), actions: [], decisionState: "open", integration: { state: "open", approvals: 0, requiredApprovals: 1, blockingDecisions: 0, proofStatus: "not_required" } });
+                }
+                if (reviewCommand.action === "act") {
+                  reviewActions++;
+                  return reply({ actionId: `action:${reviewActions}`, actorPrincipalId: "principal:alice", action: reviewCommand.request?.action, body: reviewCommand.request?.body ?? null, bodyRedacted: false });
+                }
+                throw new Error(`renderer stub: scoped review ${reviewCommand.action}`);
+              }
               case "collaboration":
                 if (scenario.bootstrapDenied && (action.command as { action?: string })?.action === "projectionContext") throw new Error("remote_forbidden: project access revoked");
                 throw new Error("renderer stub: collaboration unavailable");
@@ -266,6 +293,10 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
           "layrs.desktop.servers.v1",
           JSON.stringify({ projects: { [root]: scenario.origin, ...(scenario.secondOrigin ? { "C:/projects/second": scenario.secondOrigin } : {}) }, authorities: {}, targets: {}, activity: {}, last: scenario.lastOrigin ?? scenario.origin }),
         );
+      }
+      if (scenario.target) {
+        const memory = JSON.parse(localStorage.getItem("layrs.desktop.servers.v1") ?? "{}");
+        localStorage.setItem("layrs.desktop.servers.v1", JSON.stringify({ ...memory, targets: { [root]: scenario.target } }));
       }
       if (scenario.linkedRecent && scenario.origin) {
         localStorage.setItem("layrs.desktop.recents.v1", JSON.stringify([{ root, name: "Démo", kind: "complete", openedAt: "2026-10-05T10:00:00Z" }]));

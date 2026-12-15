@@ -1,9 +1,10 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { resolve } from "node:path";
 import { hash, installWorkStub, projectPath, remoteActions } from "./fixtures/desktopRendererStub";
 
 const policyModule = `/@fs/${resolve("packages/ui/src/team/PolicyChangeDialog.tsx").replaceAll("\\", "/")}`;
 const policyHarnessModule = `/@fs/${resolve("tests/e2e/fixtures/desktopPolicyReplayHarness.tsx").replaceAll("\\", "/")}`;
+const scopedReviewsHarnessModule = `/@fs/${resolve("tests/e2e/fixtures/scopedReviewsHarness.tsx").replaceAll("\\", "/")}`;
 
 declare global {
   interface Window {
@@ -212,4 +213,54 @@ test("a rejected recovery releases the pending file policy and permits a fresh e
   const state = await page.evaluate(() => window.__layrsAccessReplay?.state());
   expect(state?.actions).toContain("previewReplacePolicyRules");
   await page.evaluate(() => window.__layrsAccessReplay?.dispose());
+});
+
+async function mountScopedReviews(page: Page) {
+  await page.goto("/");
+  await page.evaluate(async (moduleUrl) => {
+    const { mountScopedReviewsHarness } = await import(/* @vite-ignore */ moduleUrl);
+    const host = document.createElement("div");
+    document.body.append(host);
+    mountScopedReviewsHarness(host);
+  }, scopedReviewsHarnessModule);
+  const reviews = page.getByRole("region", { name: "Revues des fichiers autorisés" });
+  await reviews.getByRole("button", { name: "Charger les revues accessibles" }).click();
+  return reviews;
+}
+
+async function reviewActs(page: Page) {
+  return (await remoteActions(page))
+    .filter((action) => action.action === "scopedReview")
+    .map((action) => action.command as { action: string; reviewId?: string; request?: { action: string; body: string } })
+    .filter((command) => command.action === "act");
+}
+
+test("a scoped review comment draft stays with its review and never accompanies another review's approval", async ({ page }) => {
+  await installWorkStub(page, {});
+  const reviews = await mountScopedReviews(page);
+  await reviews.getByRole("button", { name: "Revue a · open" }).click();
+  await reviews.getByLabel("Commentaire").fill("Texte pour A");
+  await reviews.getByRole("button", { name: "Revue b · open" }).click();
+  await expect(reviews.getByRole("heading", { name: "Revue b" })).toBeVisible();
+  await expect(reviews.getByLabel("Commentaire")).toHaveValue("");
+  await reviews.getByRole("button", { name: "Approuver ce candidat" }).click();
+  await expect(reviews.getByRole("status")).toHaveText("Action enregistrée.");
+  expect((await reviewActs(page)).map((command) => [command.reviewId, command.request?.action, command.request?.body])).toEqual([["b", "approve", ""]]);
+
+  await reviews.getByRole("button", { name: "Revue a · open" }).click();
+  await expect(reviews.getByRole("heading", { name: "Revue a" })).toBeVisible();
+  await expect(reviews.getByLabel("Commentaire")).toHaveValue("Texte pour A");
+});
+
+test("a confirmed scoped review comment is not offered again when rereading the review fails", async ({ page }) => {
+  await installWorkStub(page, { reviewRereadFails: true });
+  const reviews = await mountScopedReviews(page);
+  await reviews.getByRole("button", { name: "Revue a · open" }).click();
+  await reviews.getByLabel("Commentaire").fill("Relu");
+  await reviews.getByRole("button", { name: "Commenter" }).click();
+
+  await expect(reviews.getByRole("status")).toContainText("Action enregistrée, mais la revue n’a pas pu être relue");
+  await expect(reviews.getByLabel("Commentaire")).toHaveValue("");
+  await expect(reviews.getByRole("button", { name: "Commenter" })).toBeDisabled();
+  expect((await reviewActs(page)).map((command) => command.request?.body)).toEqual(["Relu"]);
 });

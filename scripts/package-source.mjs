@@ -2,6 +2,18 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
+// Files outside crates/ that Rust sources compile in with include_str! or
+// include_bytes!. Package provenance hashes them with the Rust sources, and
+// .github/workflows/native-packaging.yml runs when one changes; the test in
+// scripts/verify-native-package.test.mjs keeps the three aligned.
+export const compiledResources = [
+  "deploy/lens-runtime.html",
+  "deploy/lenses/builtin-packets.json",
+  "packages/ui/src/assets/layrs-icon.svg",
+  "packages/ui/src/foundation/tokens.css",
+];
+export const rustSourceInputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ...compiledResources];
+
 // Build outputs written inside the source tree. The Desktop build script copies
 // the exact Lens worker here and bakes its digest into the binary.
 const generatedFiles = new Set(["apps/studio-desktop/src-tauri/resources/layrs-lens-worker.exe"]);
