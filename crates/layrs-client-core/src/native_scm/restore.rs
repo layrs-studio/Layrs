@@ -206,7 +206,8 @@ impl NativeWorkspace {
     /// head). If this folder has `target` active, only the files that differ
     /// are materialized (O(changes)); otherwise only the Layer head moves.
     /// Returns whether this folder's files were updated. Refuses (caller then
-    /// performs a full Weave) when the target moved since `expected_head`.
+    /// performs a full Weave) when the target moved since `expected_head`,
+    /// or when `step` does not descend from it.
     ///
     /// The folder is not captured first (council s10, Q2: git's merge): its
     /// working changes are neither recorded nor touched. Every path the
@@ -260,31 +261,38 @@ impl NativeWorkspace {
         // From here to the batch, every read uses one held session (council
         // s4, Q2), released before the materialization writes.
         let session = HeldSessionGuard::hold(self)?;
-        let (source, admitted) = {
+        let source = {
             let store = self.session_store()?;
             // A pending recovery refuses, as a capture would have.
             if scm_v1::materialize::recovery_pending(&store, self.worktree_id())? {
                 return Err(NativeClientError::NeedsRepair);
             }
             let source = self.state_with(&store)?;
+            let current = source
+                .view
+                .layer_heads()
+                .iter()
+                .find(|h| h.layer_id() == target)
+                .ok_or(NativeClientError::Missing("target Layer heads"))?;
+            if current.step_ids() != [expected_head.clone()] {
+                return Err(NativeClientError::NeedsIntegration);
+            }
             let reader = NativeScmReader::new(&store)?;
-            let admitted = reader
-                .object_admitted_to_space(&StoreObjectId::Step(step.clone()), source.space.id())?;
-            (source, admitted)
+            if !reader
+                .object_admitted_to_space(&StoreObjectId::Step(step.clone()), source.space.id())?
+            {
+                return Err(NativeClientError::Missing("Step admitted to this Space"));
+            }
+            // Only a descendant of the head replaces it: a Step of another
+            // line (a Room switched to another Layer, say) would drop the
+            // target's own work from its files. Proven in the session that
+            // read the head; a Weave reconciles any other Step.
+            if !reader.is_step_ancestor(expected_head, step)? {
+                return Err(NativeClientError::NeedsIntegration);
+            }
+            source
         };
         drop(span);
-        let current = source
-            .view
-            .layer_heads()
-            .iter()
-            .find(|h| h.layer_id() == target)
-            .ok_or(NativeClientError::Missing("target Layer heads"))?;
-        if current.step_ids() != [expected_head.clone()] {
-            return Err(NativeClientError::NeedsIntegration);
-        }
-        if !admitted {
-            return Err(NativeClientError::Missing("Step admitted to this Space"));
-        }
         let heads = source
             .view
             .layer_heads()

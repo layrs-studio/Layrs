@@ -485,6 +485,32 @@ fn room_commands_refuse_another_project_at_the_rooms_path() {
     );
 }
 
+/// A fast-forward needs the target's head as an ancestor: a Room switched
+/// to another Layer holds a Step of another line, and its merge is a Weave
+/// that keeps the target's own work.
+#[test]
+fn room_merge_weaves_a_step_that_does_not_descend_from_the_target() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    run(&project, &["layer", "create", "side"], true);
+    fs::write(project.join("keep.txt"), b"kept on main\n").unwrap();
+    run(&project, &["step"], true);
+    let dir = fixture.room_dir("agent");
+    let created = run(&project, &["room", "new", "agent", "--dir", &dir], true);
+    let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
+    run(&room, &["layer", "use", "side"], true);
+    fs::write(room.join("agent.txt"), b"agent\n").unwrap();
+    run(&room, &["room", "step"], true);
+    let merged = run(&project, &["room", "merge", "agent"], true);
+    assert_eq!(merged["merged"], true, "{merged}");
+    assert!(merged["fastForward"].is_null(), "{merged}");
+    assert_eq!(
+        fs::read(project.join("keep.txt")).unwrap(),
+        b"kept on main\n"
+    );
+    assert_eq!(fs::read(project.join("agent.txt")).unwrap(), b"agent\n");
+}
+
 #[test]
 fn room_names_and_folders_are_validated() {
     let fixture = Fixture::new();
