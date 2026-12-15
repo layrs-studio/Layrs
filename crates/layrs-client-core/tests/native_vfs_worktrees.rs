@@ -777,6 +777,56 @@ fn disconnected_renamed_placeholders_export_actual_bytes_then_capture_the_move()
     }
 }
 
+/// A catalog file replaced by a folder of the same name is a deletion plus
+/// the folder's new files, in the recovery export (before any capture and
+/// after a restart, whose catalog still names the file) and in a capture.
+#[test]
+#[ignore = "real CFAPI file replaced by a directory; disposable parent required"]
+fn file_replaced_by_directory_exports_and_captures_its_new_files() {
+    let mut fixture = Fixture::native();
+    let ordinary = fixture.source.checkout_root().unwrap();
+    fs::write(ordinary.join("config"), b"flat configuration").unwrap();
+    fixture.source.capture().unwrap();
+    fixture.step = fixture
+        .source
+        .state()
+        .unwrap()
+        .view
+        .worktrees()
+        .iter()
+        .find(|entry| entry.worktree_id() == fixture.source.worktree_id())
+        .unwrap()
+        .base_step_id()
+        .unwrap()
+        .clone();
+    let mut worktree = fixture.virtual_root("file-to-directory");
+    let root = worktree.checkout_root().to_path_buf();
+    fs::remove_file(root.join("config")).unwrap();
+    fs::create_dir(root.join("config")).unwrap();
+    let settings = b"nested settings replace the flat file";
+    fs::write(root.join("config/settings.json"), settings).unwrap();
+    let exported = |worktree: &mut VfsWorktree| {
+        let export = worktree.export_quiesced(&fixture.root).unwrap();
+        assert_eq!(
+            fs::read(export.tree_root.join("config/settings.json")).unwrap(),
+            settings
+        );
+    };
+    exported(&mut worktree);
+    drop(worktree);
+    let mut worktree = VfsWorktree::open(&root).unwrap();
+    exported(&mut worktree);
+    let captured = worktree.capture_quiesced().unwrap();
+    assert!(captured.changed);
+    let projection = fixture
+        .source
+        .read_step_projection(&captured.step_id)
+        .unwrap();
+    assert!(projection.iter().any(|e| e.path == "config/settings.json"));
+    assert!(!projection.iter().any(|e| e.path == "config"));
+    assert!(!worktree.capture_quiesced_verifying().unwrap().changed);
+}
+
 #[test]
 #[ignore = "real CFAPI exact-case replacement capture/export; disposable parent required"]
 fn case_replaced_directory_preserves_actual_bytes_in_capture_and_export() {
