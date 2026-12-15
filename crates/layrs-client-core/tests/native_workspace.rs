@@ -471,20 +471,40 @@ fn recovery_preserves_edits_made_after_interruption() {
             }
         }
     }
-    let checkout = Checkout::new();
-    let workspace = checkout.init();
-    let marker = workspace.create_marker("initial", "").unwrap();
-    fs::write(checkout.0.join("hello"), b"saved before restore").unwrap();
-    workspace.capture().unwrap();
-    assert!(workspace
-        .restore_step_with_faults(marker.target_step_id(), None, &Stop)
-        .is_err());
+    let interrupted = || {
+        let checkout = Checkout::new();
+        let workspace = checkout.init();
+        let marker = workspace.create_marker("initial", "").unwrap();
+        fs::write(checkout.0.join("hello"), b"saved before restore").unwrap();
+        workspace.capture().unwrap();
+        assert!(workspace
+            .restore_step_with_faults(marker.target_step_id(), None, &Stop)
+            .is_err());
+        (checkout, workspace)
+    };
+    let (checkout, workspace) = interrupted();
     fs::write(checkout.0.join("hello"), b"edited while repair pending").unwrap();
     assert!(workspace.recover().is_err());
     assert_eq!(
         fs::read(checkout.0.join("hello")).unwrap(),
         b"edited while repair pending"
     );
+    // A mode change alone keeps the file's identity, length and
+    // modification time: it is an edit all the same, never quarantined.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let (checkout, workspace) = interrupted();
+        let hello = checkout.0.join("hello");
+        let installed = fs::read(&hello).unwrap();
+        fs::set_permissions(&hello, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(workspace.recover().is_err());
+        assert_eq!(fs::read(&hello).unwrap(), installed);
+        assert_ne!(
+            fs::metadata(&hello).unwrap().permissions().mode() & 0o111,
+            0
+        );
+    }
 }
 
 #[test]
