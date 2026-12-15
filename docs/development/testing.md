@@ -112,9 +112,12 @@ new migration is not recorded. `migrations:append` adds only higher sequence
 numbers and refuses to replace an existing checksum. This accepts a legitimate
 new migration without permitting a historical rewrite.
 
-CI also creates an empty upgrade database, applies the PR base migrations with
-`sqlx-cli 0.8.6`, then applies current migrations. This complements the fresh
-database server tests.
+CI also runs `node scripts/check-migrations.mjs --base <revision>` against the
+base of the change: the pull request base, or the commit main held before a
+push. The manifest that base published must stay an exact prefix of the
+proposed one, so a migration and its checksum cannot be rewritten together.
+No CI job yet upgrades a database populated by the previous release; the
+server tests apply the current migrations to a fresh database.
 
 ## Playwright UI Tests
 
