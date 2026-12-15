@@ -126,7 +126,8 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
           entries: [
             { path: "docs", target: { kind: "tree", treeId: hash("f") }, executable: false, writable: true, state: "materialized" },
             { path: "docs/allowed.txt", target: { kind: "file", fileId: hash("7") }, executable: false, writable: true, state: "materialized" },
-            { path: "docs/readme.txt", target: { kind: "file", fileId: hash("8") }, executable: false, writable: false, state: "reserved" },
+            { path: "docs/new.txt", target: null, executable: false, writable: true, state: "absent" },
+            { path: "docs/readme.txt",target: { kind: "file", fileId: hash("8") }, executable: false, writable: false, state: "reserved" },
           ],
         },
       };
@@ -136,7 +137,11 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
         projectionGeneration: 4,
         projectionDigest: "a".repeat(64),
         identity,
-        changes: [{ path: "docs/allowed.txt", expected: { fileId: hash("7"), executable: false }, replacement: { fileId: hash("6"), executable: false, bytes: 12 } }],
+        changes: [
+          { path: "docs/allowed.txt", expected: { fileId: hash("7"), executable: false }, replacement: { fileId: hash("6"), executable: false, bytes: 12 } },
+          // Created outside Studio at a writable path observed as absent.
+          { path: "docs/new.txt", expected: null, replacement: { fileId: hash("5"), executable: false, bytes: 3 } },
+        ],
         digest: hash("c"),
       };
       const projectionStatus = { identity, projection, needsRepair: false, capabilities: { capture: true, publish: true, namespace: true, receive: true, restore: true }, latestCapture: null, pendingPublication: null };

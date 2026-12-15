@@ -232,11 +232,11 @@ export function ProjectionProvider({ children, mode = "ordinary" }: { children: 
         const result = await nativeProjection<NativeCapturedProjectionPatch>(root, { action: "capture", expectedGeneration: data.projection.generation });
         if (!projectionCaptureMatches(data, result)) throw new Error("Capture incohérente avec l’accès limité ouvert. Actualisez avant de poursuivre.");
         // The first capture after conversion changes provenance and publication
-        // capabilities. Ordinary captures already return their exact local patch.
+        // capabilities. Ordinary captures already return their exact local patch,
+        // which becomes the status's latest capture: the file list reads it.
         const next = data.latestCaptureImported === true ? await status() : null;
         if (revision === generation.current) {
-          if (next) accept(next);
-          else setPatch(result);
+          accept(next ?? { ...data, latestCapture: result });
           setNamespacePreview(null);
           setNotice({
             tone: "success",
