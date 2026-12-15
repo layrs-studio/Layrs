@@ -1170,6 +1170,47 @@ fn accepted_receipt_replay_and_killed_host_preserve_unaccepted_work() {
     assert!(recovered.capture_quiesced().unwrap().changed);
 }
 
+/// A path accepted by a capture whose acknowledgment was lost stays tracked
+/// once ignored: the change index (an unsynced cache) never decides it.
+#[test]
+#[ignore = "real CFAPI ignored path accepted before a lost acknowledgment"]
+fn path_accepted_before_lost_acknowledgment_stays_tracked_once_ignored() {
+    let fixture = Fixture::native();
+    let mut worktree = fixture.virtual_root("ignored-after-receipt");
+    let root = worktree.checkout_root().to_path_buf();
+    fs::write(
+        root.join("notes.log"),
+        b"accepted before the reply was lost",
+    )
+    .unwrap();
+    assert!(worktree
+        .capture_quiesced_with_faults(&FailAfterAccept)
+        .is_err());
+    drop(worktree);
+    let mut worktree = VfsWorktree::open(&root).unwrap();
+    assert!(!worktree.status().unwrap().capture_ack_pending);
+    let edited = b"edited once ignored";
+    fs::write(root.join("notes.log"), edited).unwrap();
+    fs::write(root.join(".layrsignore"), b"*.log\n").unwrap();
+    let captured = worktree.capture_quiesced().unwrap();
+    assert!(captured.changed);
+    let projection = fixture
+        .source
+        .read_step_projection(&captured.step_id)
+        .unwrap();
+    let notes = projection
+        .iter()
+        .find(|entry| entry.path == "notes.log")
+        .expect("the tracked path is still captured");
+    assert!(matches!(
+        notes.content,
+        scm_v1::checkout::CheckoutProjectionContent::File { byte_length, .. }
+            if byte_length == edited.len() as u64
+    ));
+    // The full verification before a Room is deleted sees it too.
+    assert!(!worktree.capture_quiesced_verifying().unwrap().changed);
+}
+
 struct FailEvent {
     phase: &'static str,
     locator: RefCell<Option<VfsWorktreeLocator>>,

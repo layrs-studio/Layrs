@@ -25,12 +25,14 @@ use std::{
 
 /// The root `.layrsignore` rules, as an ordinary capture applies them: an
 /// ignored path is neither read nor captured unless it is already tracked
-/// (in the provider catalog, checked by the provider, or captured since, as
-/// recorded by the change index). `None` without rules.
+/// (in the provider catalog, checked by the provider, or in the accepted
+/// Step, read by `accepted` only when there are rules). Never the change
+/// index: an unsynced cache, it can miss a path an interrupted capture had
+/// accepted. `None` without rules.
 fn capture_filter(
     root: &Path,
     source: &VerifiedVfsSnapshot,
-    index: &scm_v1::change_index::ChangeIndex,
+    accepted: &mut dyn FnMut() -> Result<Vec<scm_v1::checkout::CheckoutProjectionEntry>>,
 ) -> Result<Option<layrs_vfs::CaptureFilter>> {
     const ERROR_CLOUD_FILE_ACCESS_DENIED: i32 = 395;
     let bytes = match std::fs::read(root.join(".layrsignore")) {
@@ -61,7 +63,8 @@ fn capture_filter(
     if rules.is_empty() {
         return Ok(None);
     }
-    let captured: std::collections::BTreeSet<String> = index.paths().map(str::to_owned).collect();
+    let captured: std::collections::BTreeSet<String> =
+        accepted()?.into_iter().map(|entry| entry.path).collect();
     Ok(Some(std::sync::Arc::new(
         move |path: &str, directory: bool| {
             if !rules.ignores(path, directory) || (directory && rules.has_exceptions) {
@@ -853,7 +856,16 @@ impl VfsWorktree {
         };
         let filter = {
             let _span = layrs_store_local::perf::span("vfs.capture.filter");
-            capture_filter(self.checkout_root(), self.source.as_ref(), &index)?
+            capture_filter(self.checkout_root(), self.source.as_ref(), &mut || {
+                let store = self.client.open_store()?;
+                let reader = NativeScmReader::new(&store)?;
+                super::projection::read_admitted_step_projection(
+                    &reader,
+                    self.locator.creation.worktree.space_id(),
+                    &original_step,
+                    Some(store.layout().root()),
+                )
+            })?
         };
         let mut checkpoint = {
             let _span = layrs_store_local::perf::span("vfs.capture_checkpoint");
