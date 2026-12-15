@@ -62,6 +62,7 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
       let multiOrganisationEnabled = scenario.multiContexts === true;
       window.__layrsSetMultiOrganisation = (enabled) => { multiOrganisationEnabled = enabled; };
       let polls = 0;
+      let reviewActions = 0;
       let conflicted = scenario.conflicted === true;
       let releaseWhoami: (() => void) | null = null;
       window.__layrsReleaseWhoami = async () => {
@@ -218,6 +219,19 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
                     { id: "workspace:org", workspaceId: "workspace:org", kind: "organisation", name: "Design", role: "owner", canCreateProject: true },
                   ] : []),
                 ], canCreateOrganisation: scenario.canCreateOrganisation === true });
+              case "scopedReview": {
+                const reviewCommand = action.command as { action: string; reviewId?: string; request?: { action: string; body: string } };
+                const review = (reviewId: string) => ({ reviewId, candidateId: `candidate:${reviewId}`, title: `Revue ${reviewId}`, changedPaths: ["docs/allowed.txt"], lifecycle: "open" });
+                if (reviewCommand.action === "list") return reply({ reviews: [review("a"), review("b")], nextCursor: null });
+                if (reviewCommand.action === "detail") {
+                  return reply({ review: review(reviewCommand.reviewId ?? ""), actions: [], decisionState: "open", integration: { state: "open", approvals: 0, requiredApprovals: 1, blockingDecisions: 0, proofStatus: "not_required" } });
+                }
+                if (reviewCommand.action === "act") {
+                  reviewActions++;
+                  return reply({ actionId: `action:${reviewActions}`, actorPrincipalId: "principal:alice", action: reviewCommand.request?.action, body: reviewCommand.request?.body ?? null, bodyRedacted: false });
+                }
+                throw new Error(`renderer stub: scoped review ${reviewCommand.action}`);
+              }
               case "collaboration":
                 if (scenario.bootstrapDenied && (action.command as { action?: string })?.action === "projectionContext") throw new Error("remote_forbidden: project access revoked");
                 throw new Error("renderer stub: collaboration unavailable");

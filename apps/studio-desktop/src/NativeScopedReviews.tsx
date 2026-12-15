@@ -6,7 +6,9 @@ type Action={actionId:string;actorPrincipalId:string;action:string;body:string|n
 type Detail={review:Review;actions:Action[];decisionState:string;integration:{state:string;approvals:number;requiredApprovals:number;blockingDecisions:number;proofStatus:string}};
 export function NativeScopedReviews({root,origin,ca,disabled,candidateId}:{root:string;origin:string;ca:string;disabled:boolean;candidateId:string}) {
   const [reviews,setReviews]=useState<Review[]>([]),[detail,setDetail]=useState<Detail|null>(null);
-  const [candidate,setCandidate]=useState(candidateId),[title,setTitle]=useState(""),[body,setBody]=useState("");
+  const [candidate,setCandidate]=useState(candidateId),[title,setTitle]=useState("");
+  // Comment drafts belong to one review: another review's decision never carries them.
+  const [drafts,setDrafts]=useState<Record<string,string>>({});
   const [busy,setBusy]=useState(false),[message,setMessage]=useState("");
   const active=useRef(false),revision=useRef(0),pending=useRef<{key:string;command:unknown}|null>(null);
   useEffect(()=>{setCandidate(candidateId);},[candidateId]);
@@ -28,6 +30,8 @@ export function NativeScopedReviews({root,origin,ca,disabled,candidateId}:{root:
     if("receipt" in result){if(result.receipt.status!=="applied")throw new Error("Intégration refusée : actualisez la revue et vérifiez ses contrôles.");setMessage("Candidat intégré. Recevez la projection distante pour mettre à jour votre dossier.");}
     else {setMessage("Action enregistrée.");const reviewId="candidateId" in result?result.reviewId:detail?.review.reviewId;if(reviewId){const next=await request<Detail>({action:"detail",reviewId});if(version===revision.current)setDetail(next);}}
   });}
+  const reviewId=detail?.review.reviewId??"",body=detail&&Object.hasOwn(drafts,reviewId)?drafts[reviewId]:"";
+  function act(action:string){void mutate({action:"act",reviewId},{action,body,anchorPath:null,replyTo:null});}
   const blocked=disabled||busy;
   return <section aria-label="Revues des fichiers autorisés"><h2>Revues des fichiers autorisés</h2>
     <p>Chaque revue porte sur les chemins de son candidat. Les textes rédigés avec des droits plus larges peuvent être masqués pour les autres lecteurs.</p>
@@ -40,10 +44,10 @@ export function NativeScopedReviews({root,origin,ca,disabled,candidateId}:{root:
       <p>Chemins concernés :</p><ul>{detail.review.changedPaths.map(path=><li key={path}><code>{path}</code></li>)}</ul>
       <p>Approbations : {detail.integration.approvals}/{detail.integration.requiredApprovals} · Décisions bloquantes : {detail.integration.blockingDecisions} · Vérifications : {detail.integration.proofStatus}</p>
       <ul>{detail.actions.map(action=><li key={action.actionId}><strong>{action.actorPrincipalId}</strong> · {action.action}<p>{action.bodyRedacted?"Texte masqué selon vos droits actuels.":action.body}</p></li>)}</ul>
-      <label>Commentaire<textarea value={body} disabled={blocked} maxLength={16000} onChange={e=>setBody(e.target.value)}/></label>
-      <button disabled={blocked||!body.trim()} onClick={()=>void mutate({action:"act",reviewId:detail.review.reviewId},{action:"comment",body,anchorPath:null,replyTo:null})}>Commenter</button>
-      <button disabled={blocked} onClick={()=>void mutate({action:"act",reviewId:detail.review.reviewId},{action:"approve",body,anchorPath:null,replyTo:null})}>Approuver ce candidat</button>
-      <button disabled={blocked} onClick={()=>void mutate({action:"act",reviewId:detail.review.reviewId},{action:"request_changes",body,anchorPath:null,replyTo:null})}>Demander des modifications</button>
+      <label>Commentaire<textarea value={body} disabled={blocked} maxLength={16000} onChange={e=>setDrafts(current=>({...current,[reviewId]:e.target.value}))}/></label>
+      <button disabled={blocked||!body.trim()} onClick={()=>act("comment")}>Commenter</button>
+      <button disabled={blocked} onClick={()=>act("approve")}>Approuver ce candidat</button>
+      <button disabled={blocked} onClick={()=>act("request_changes")}>Demander des modifications</button>
       <button disabled={blocked||detail.integration.state!=="approved"||!["passed","not_required"].includes(detail.integration.proofStatus)} onClick={()=>void mutate({action:"integrate",reviewId:detail.review.reviewId},{})}>Intégrer le candidat approuvé</button>
     </article>}
     {message&&<p role="status">{message}</p>}
