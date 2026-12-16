@@ -17,7 +17,7 @@ test("a migration and its checksum rewritten together fail against the base mani
   mkdirSync(join(root, "scripts"));
   copyFileSync(script, join(root, "scripts/check-migrations.mjs"));
   const check = (...args) => spawnSync(process.execPath, ["scripts/check-migrations.mjs", ...args], { cwd: root, encoding: "utf8" });
-  const git = (...args) => assert.equal(spawnSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "core.autocrlf=false", ...args], { cwd: root }).status, 0);
+  const git = (...args) => assert.equal(spawnSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "core.autocrlf=false", "-c", "commit.gpgSign=false", ...args], { cwd: root }).status, 0);
 
   writeFileSync(join(migrations, "0001_baseline.sql"), "CREATE TABLE a (id int);\n");
   assert.equal(check("--append").status, 0);
