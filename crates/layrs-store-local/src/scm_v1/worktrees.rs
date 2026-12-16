@@ -110,6 +110,8 @@ pub fn retired_worktrees(metadata_dir: &Path) -> io::Result<std::collections::BT
 }
 
 /// Durably adds `id` to the retired registry under the exclusive Store lock.
+/// Already there, the registry is synced again: a retirement whose sync
+/// failed is durable once this returns.
 pub fn retire_worktree(
     store_root: &Path,
     store_identity: &str,
@@ -123,6 +125,7 @@ pub fn retire_worktree(
     let metadata = store.layout().metadata_dir().to_path_buf();
     let mut retired = retired_worktrees(&metadata)?;
     if !retired.insert(id.as_str().to_owned()) {
+        PinnedDirectory::open(&metadata)?.sync()?;
         return Ok(());
     }
     if retired.len() > MAX_RETIRED {

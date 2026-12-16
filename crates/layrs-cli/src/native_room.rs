@@ -850,8 +850,10 @@ fn drop_room(
         let aside = set_aside_folder(project, &room)?;
         // Stopped once the Worktree was retired: the folder's work was
         // verified and kept then. A physical Room's folder still set aside
-        // (that very folder, by its identity) is deleted, then the record.
+        // (that very folder, by its identity) is deleted, then the record,
+        // once the retirement is durable (its first sync may have failed).
         if project.worktree_retired(worktree).map_err(error)? {
+            project.retire_worktree(worktree).map_err(error)?;
             let purging = match &aside {
                 Some((aside, identity)) => purge_aside(aside, identity)?,
                 None => None,
