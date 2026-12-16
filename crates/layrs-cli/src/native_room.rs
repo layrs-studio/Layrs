@@ -1119,7 +1119,9 @@ const DROPPED_MARK: &str = ".dropped-";
 #[cfg(windows)]
 fn discard_folder(path: &Path, identity: &str) -> Result<Option<String>, CliError> {
     match set_aside(path, identity)? {
-        Some(aside) => purge_aside(&aside, identity),
+        // A virtual Room's folder left here is retried by its caller.
+        Some(aside) => purge_aside(&aside, identity)
+            .or_else(|_| Ok(Some(aside.to_string_lossy().into_owned()))),
         None => Ok(None),
     }
 }
@@ -1167,7 +1169,9 @@ fn set_aside(path: &Path, identity: &str) -> Result<Option<PathBuf>, CliError> {
 
 /// Deletes a folder `set_aside` by a detached process (here, when none can
 /// start), only while it is still the folder of `identity` (`purge_dropped`
-/// either way). Returns the folder being deleted or left, if any.
+/// either way). Returns the folder being deleted, if any. A folder neither
+/// handed to that process nor deleted here is an error: the Room's record
+/// then stays, and dropping it again resumes the purge.
 fn purge_aside(aside: &Path, identity: &str) -> Result<Option<String>, CliError> {
     let aside_text = aside.to_string_lossy().into_owned();
     let mut command = std::process::Command::new(std::env::current_exe().map_err(error)?);
@@ -1186,8 +1190,12 @@ fn purge_aside(aside: &Path, identity: &str) -> Result<Option<String>, CliError>
     }
     crate::native_vfs::keep_standard_handles_private();
     if command.spawn().is_err() {
-        let left = purge_dropped(&[aside_text.clone(), identity.to_owned()]) != 0;
-        return Ok(left.then_some(aside_text));
+        if purge_dropped(&[aside_text.clone(), identity.to_owned()]) != 0 {
+            return Err(CliError::runtime(format!(
+                "The Room's folder, set aside at {aside_text}, could not be deleted; its record stays: drop the Room again to finish"
+            )));
+        }
+        return Ok(None);
     }
     Ok(Some(aside_text))
 }
