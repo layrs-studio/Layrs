@@ -234,7 +234,15 @@ fn export_impl(
                     .ok_or_else(|| invalid("Layer heads missing"))?;
                 // Load provenance before selection: an unselected imported
                 // Layer can still own the commits of a selected native head.
-                load_provenance(&reader, state.space.id(), layer.metadata(), &mut reports)?;
+                // A clone keeps the Layer, not its import Operation: such a
+                // report is only required once a head is selected (below).
+                load_provenance(
+                    &reader,
+                    state.space.id(),
+                    layer.metadata(),
+                    &mut reports,
+                    false,
+                )?;
                 for step in heads.step_ids() {
                     let name = if heads.step_ids().len() == 1 {
                         base.clone()
@@ -250,6 +258,13 @@ fn export_impl(
                     if references.len() >= limits.max_objects {
                         return Err(BridgeError::Limit("export references"));
                     }
+                    load_provenance(
+                        &reader,
+                        state.space.id(),
+                        layer.metadata(),
+                        &mut reports,
+                        true,
+                    )?;
                     references.push(Reference {
                         name,
                         step: step.clone(),
@@ -265,7 +280,13 @@ fn export_impl(
                 let name = metadata_value(marker.metadata(), "git.ref")
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("refs/tags/layrs/{}", escape_ref(marker.name())));
-                load_provenance(&reader, state.space.id(), marker.metadata(), &mut reports)?;
+                load_provenance(
+                    &reader,
+                    state.space.id(),
+                    marker.metadata(),
+                    &mut reports,
+                    false,
+                )?;
                 if selected
                     .as_ref()
                     .is_some_and(|names| !names.contains(&name))
@@ -275,6 +296,13 @@ fn export_impl(
                 if references.len() >= limits.max_objects {
                     return Err(BridgeError::Limit("export references"));
                 }
+                load_provenance(
+                    &reader,
+                    state.space.id(),
+                    marker.metadata(),
+                    &mut reports,
+                    true,
+                )?;
                 let annotation = metadata_value(marker.metadata(), "git.importId")
                     .and_then(|id| reports.get(id))
                     .and_then(|report| report.references.iter().find(|r| r.git_ref == name))
@@ -776,13 +804,22 @@ fn load_provenance(
     space: &SpaceId,
     metadata: &Metadata,
     reports: &mut BTreeMap<String, ImportReport>,
+    required: bool,
 ) -> Result<()> {
     if let Some(id) = metadata_value(metadata, "git.importId") {
         if !reports.contains_key(id) {
             let operation = reader
                 .get_operation(&install::import_operation_id(id, space)?)
-                .map_err(invalid)?
-                .ok_or_else(|| invalid("import provenance Operation missing"))?;
+                .map_err(invalid)?;
+            let Some(operation) = operation else {
+                // Only an exported reference requires its report; the
+                // others' commits fall back to synthetic attribution.
+                return if required {
+                    Err(invalid("import provenance Operation missing"))
+                } else {
+                    Ok(())
+                };
+            };
             reports.insert(id.to_owned(), install::read_report(operation.metadata())?);
         }
     }
