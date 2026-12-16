@@ -69,14 +69,21 @@ particulier une par agent :
   ou `.git`) refuse le `drop`, `--force` compris, et la commande le nomme.
   `--discard-ignored` l'efface avec le dossier ; sinon on le sort de la
   Room d'abord. Un chemin déjà suivi puis ignoré reste capturé et ne
-  bloque pas.
+  bloque pas. Une Room virtuelle applique la même règle : son hôte VFS
+  nomme ce que sa capture vérifiante a tenu à l'écart, pendant son propre
+  parcours des métadonnées (aucun fichier ouvert ni hydraté, seule l'entrée
+  de contrôle `.layrs` validée est exemptée) ; un hôte plus ancien qui ne le
+  dit pas est arrêté puis remplacé, et sans réponse le `drop` refuse.
 - `room merge` fusionne la dernière Step capturée de la Room, lue dans
   l'Opération active de son Worktree, sans lire ses fichiers (conseil s13 Q4,
   2026-11-12, comme git fusionne le dernier commit d'une branche) : une
   modification de la Room qui n'a pas été capturée reste dans la Room et la
   sortie le rappelle ; `room merge --capture` capture d'abord la Room (le
   comportement d'avant). `room drop` continue de protéger ce qui n'est ni
-  capturé ni fusionné.
+  capturé ni fusionné. Quand la cible contient déjà la Step de la Room,
+  `room merge` n'a rien à fusionner mais enregistre cette fusion si la Room
+  l'ignorait (fusion interrompue avant d'être notée) ; `--preview`
+  n'écrit rien.
 - `room merge` ne capture jamais le dossier du projet (conseil s10,
   2026-11-09, comme la fusion de git) : une modification de travail sur un
   chemin que la fusion n'écrit pas est conservée telle quelle, sans être
@@ -223,13 +230,20 @@ Garde-fous :
   identités du Store et de ses métadonnées) : un autre projet installé à ce
   chemin n'est ni capturé ni supprimé, `--force` compris. L'identité du
   dossier lie ensuite le renommage et la purge à ce dossier-là ;
-- le dossier supprimé est d'abord renommé à côté (instantané). Le Worktree
+- le dossier supprimé est d'abord renommé à côté (instantané), puis listé
+  là : une entrée apparue depuis la capture qu'aucune Step ne garde (fichier
+  ignoré ou nouveau) refuse le `drop`, sauf `--discard-ignored`. Le Worktree
   n'est retiré qu'ensuite : un refus remet le dossier à sa place et garde la
-  Room. Le dossier est enfin effacé par un processus détaché, tant qu'il
-  garde son identité. Si un handle ouvert empêche le renommage, rien n'est
-  effacé et le `drop` échoue. Un `drop` interrompu se reprend en le
-  relançant : un dossier resté à côté revient à sa place, et une Room dont
-  le Worktree est déjà retiré est simplement oubliée.
+  Room. Une retraite publiée puis en échec (synchronisation des métadonnées)
+  reste acquise : le dossier reste à côté et le `drop` demande d'être
+  relancé. Le dossier est enfin effacé par un processus détaché, qui vérifie
+  son identité juste avant chaque suppression. Si un handle ouvert empêche
+  le renommage, rien n'est effacé et le `drop` échoue. Un `drop` interrompu
+  se reprend en le relançant : un dossier resté à côté revient à sa place ;
+  si le Worktree est déjà retiré, le dossier resté à côté qui porte son
+  identité est effacé, puis la Room oubliée. Deux `drop` d'une même Room ne
+  s'entrelacent pas : chacun tient un verrou propre à la Room et relit son
+  enregistrement une fois le verrou pris.
 
 Capture virtuelle, comme la capture ordinaire :
 

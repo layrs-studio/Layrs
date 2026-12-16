@@ -113,6 +113,16 @@ fn physical_room_new_step_merge_drop_and_recreate() {
         b"a changed by the agent\n"
     );
     assert_eq!(fs::read(project.join("src/new.txt")).unwrap(), b"new\n");
+    // A merge the record lost (interrupted before recording it): the
+    // target holds the Room's Step, so the next merge records it, and the
+    // drop then sees the work merged. A preview changes nothing.
+    let record = project.join(".layrs/rooms/agent-a.json");
+    let mut stale: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    stale.as_object_mut().unwrap().remove("mergedStepId");
+    fs::write(&record, serde_json::to_vec(&stale).unwrap()).unwrap();
+    run(&project, &["room", "merge", "agent-a", "--preview"], true);
+    let refused = run(&project, &["room", "drop", "agent-a"], false);
+    assert!(refused["message"].as_str().unwrap().contains("not merged"));
     assert_eq!(
         run(&project, &["room", "merge", "agent-a"], true)["merged"],
         false,
@@ -626,9 +636,44 @@ fn an_interrupted_room_drop_keeps_the_room_or_finishes_again() {
 
     let aside = room.with_file_name(".agent.dropped-1");
     fs::rename(&room, &aside).unwrap();
+    // The detached deletion acts only on the folder of the identity it is
+    // given: without one, or under another, it deletes nothing.
+    for identity in [None, Some("another-folder")] {
+        let status = Command::new(env!("CARGO_BIN_EXE_layrs"))
+            .arg("__layrs-purge-dropped-room")
+            .arg(&aside)
+            .args(identity)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(2));
+        assert_eq!(fs::read(aside.join("src/a.txt")).unwrap(), b"a\n");
+    }
     run(&project, &["room", "drop", "agent"], true);
     assert!(!aside.exists() && !room.exists());
     assert_eq!(listed(), 0);
+
+    // Stopped once the Worktree was retired, its folder still set aside:
+    // that very folder is deleted, then the record.
+    let room = new();
+    let worktree = run(&project, &["room", "list"], true)["rooms"][0]["worktreeId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let aside = room.with_file_name(".agent.dropped-2");
+    fs::rename(&room, &aside).unwrap();
+    let mut retired: Vec<String> = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+    retired.push(worktree);
+    fs::write(&registry, serde_json::to_vec(&retired).unwrap()).unwrap();
+    let resumed = run(&project, &["room", "drop", "agent"], true);
+    assert_eq!(resumed["resumed"], true, "{resumed}");
+    assert_eq!(listed(), 0);
+    for _ in 0..200 {
+        if !aside.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(!aside.exists());
 
     new();
     let record = project.join(".layrs/rooms/agent.json");
@@ -677,6 +722,17 @@ fn room_drop_refuses_to_delete_ignored_files_unless_told_to() {
             "{message}"
         );
         assert!(!message.contains("readme.txt"), "{message}");
+    }
+    // On a case-sensitive volume, a `.LAYRS` beside the Room's `.layrs`
+    // marker is an ordinary entry the capture keeps out.
+    if fs::create_dir(room.join(".LAYRS")).is_ok() {
+        fs::write(room.join(".LAYRS/only.txt"), b"only\n").unwrap();
+        let refused = run(&project, &["room", "drop", "agent"], false);
+        assert!(
+            refused["message"].as_str().unwrap().contains(".LAYRS"),
+            "{refused}"
+        );
+        fs::remove_dir_all(room.join(".LAYRS")).unwrap();
     }
     assert_eq!(
         fs::read(room.join("local-only/work.txt")).unwrap(),
