@@ -923,7 +923,10 @@ fn drop_room(
         // the Worktree retired (a refusal puts the folder back), and only
         // then is the folder deleted.
         _ => {
-            let aside = set_aside(&path, identity.as_deref())?;
+            let identity = identity
+                .as_deref()
+                .ok_or_else(|| CliError::runtime("the Room's folder identity is unknown"))?;
+            let aside = set_aside(&path, identity)?;
             if let Err(e) = retire() {
                 return Err(match &aside {
                     Some(aside) if std::fs::rename(aside, &path).is_err() => {
@@ -938,7 +941,7 @@ fn drop_room(
                 });
             }
             match aside {
-                Some(aside) => purge_aside(&aside, identity.as_deref())?,
+                Some(aside) => purge_aside(&aside, identity)?,
                 None => None,
             }
         }
@@ -1011,11 +1014,11 @@ fn discard_virtual_folder(path: &Path) -> Result<Option<String>, CliError> {
         }
         return if renamed {
             Ok(
-                (purge_dropped(&[target.to_string_lossy().into_owned()]) != 0)
+                (purge_dropped(&[target.to_string_lossy().into_owned(), identity.clone()]) != 0)
                     .then(|| target.to_string_lossy().into_owned()),
             )
         } else {
-            discard_folder(path, Some(&identity))
+            discard_folder(path, &identity)
         };
     }
     Ok(Some(target.to_string_lossy().into_owned()))
@@ -1051,9 +1054,9 @@ pub fn purge_dropped_virtual(args: &[String]) -> i32 {
         return 2;
     }
     if target != original {
-        return purge_dropped(&[target.to_string_lossy().into_owned()]);
+        return purge_dropped(&[target.to_string_lossy().into_owned(), identity.clone()]);
     }
-    match discard_folder(&target, Some(identity.as_str())) {
+    match discard_folder(&target, identity) {
         Ok(Some(aside)) => purge_dropped(&[aside, identity.clone()]),
         Ok(None) => 0,
         Err(_) => 1,
@@ -1064,7 +1067,7 @@ const DROPPED_MARK: &str = ".dropped-";
 /// Takes a dropped Room's folder out of the way at once: `set_aside`, then
 /// `purge_aside`. Returns the folder being deleted, if any.
 #[cfg(windows)]
-fn discard_folder(path: &Path, identity: Option<&str>) -> Result<Option<String>, CliError> {
+fn discard_folder(path: &Path, identity: &str) -> Result<Option<String>, CliError> {
     match set_aside(path, identity)? {
         Some(aside) => purge_aside(&aside, identity),
         None => Ok(None),
@@ -1074,10 +1077,10 @@ fn discard_folder(path: &Path, identity: Option<&str>) -> Result<Option<String>,
 /// Renames a dropped Room's folder aside on its volume (at once, and undone
 /// by renaming it back), so dropping never waits for every file. A refused
 /// rename means a handle is still open inside (council r5): the folder is
-/// never deleted in place, the drop fails and the Room is kept. With
-/// `identity`, only that very folder is taken: one found renamed under
-/// another identity is put back. `None` when the folder is already gone.
-fn set_aside(path: &Path, identity: Option<&str>) -> Result<Option<PathBuf>, CliError> {
+/// never deleted in place, the drop fails and the Room is kept. Only the
+/// folder of `identity` is taken: one found renamed under another identity
+/// is put back. `None` when the folder is already gone.
+fn set_aside(path: &Path, identity: &str) -> Result<Option<PathBuf>, CliError> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -1113,15 +1116,15 @@ fn set_aside(path: &Path, identity: Option<&str>) -> Result<Option<PathBuf>, Cli
 }
 
 /// Deletes a folder `set_aside` by a detached process (here, when none can
-/// start), only while it is still the folder of `identity`. Returns the
-/// folder being deleted, if any.
-fn purge_aside(aside: &Path, identity: Option<&str>) -> Result<Option<String>, CliError> {
+/// start), only while it is still the folder of `identity` (`purge_dropped`
+/// either way). Returns the folder being deleted or left, if any.
+fn purge_aside(aside: &Path, identity: &str) -> Result<Option<String>, CliError> {
+    let aside_text = aside.to_string_lossy().into_owned();
     let mut command = std::process::Command::new(std::env::current_exe().map_err(error)?);
-    command.arg(PURGE_COMMAND).arg(aside);
-    if let Some(identity) = identity {
-        command.arg(identity);
-    }
     command
+        .arg(PURGE_COMMAND)
+        .arg(aside)
+        .arg(identity)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -1133,10 +1136,10 @@ fn purge_aside(aside: &Path, identity: Option<&str>) -> Result<Option<String>, C
     }
     crate::native_vfs::keep_standard_handles_private();
     if command.spawn().is_err() {
-        std::fs::remove_dir_all(aside).map_err(error)?;
-        return Ok(None);
+        let left = purge_dropped(&[aside_text.clone(), identity.to_owned()]) != 0;
+        return Ok(left.then_some(aside_text));
     }
-    Ok(Some(aside.to_string_lossy().into_owned()))
+    Ok(Some(aside_text))
 }
 
 /// The folder of a physical Room that a drop set aside and stopped before
@@ -1173,7 +1176,7 @@ fn set_aside_folder(
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with(&prefix))
-                && same_folder(candidate, Some(&identity))
+                && same_folder(candidate, &identity)
         }))
 }
 
@@ -1189,22 +1192,18 @@ fn forget_worktree_caches(project: &NativeWorkspace, room: &RoomRecord) {
     }
 }
 
-/// Whether `path` is the folder of filesystem `identity` (any folder when
-/// none is given).
-fn same_folder(path: &Path, identity: Option<&str>) -> bool {
-    identity.is_none_or(|identity| {
-        layrs_store_local::scm_v1::checkout::CheckoutReader::open(path, Some(identity)).is_ok()
-    })
+/// Whether `path` is the folder of filesystem `identity`.
+fn same_folder(path: &Path, identity: &str) -> bool {
+    layrs_store_local::scm_v1::checkout::CheckoutReader::open(path, Some(identity)).is_ok()
 }
 
 /// The detached deletion. It only ever deletes a folder renamed aside by
-/// `discard_folder` (its name says so), retrying briefly while handles close;
-/// given its identity, only while it is still that very folder.
+/// `set_aside` (its name says so), retrying briefly while handles close,
+/// and only while it is still the folder of the given identity, checked
+/// right before each removal: anything else is left for recovery.
 pub fn purge_dropped(args: &[String]) -> i32 {
-    let (path, identity) = match args {
-        [path] => (path, None),
-        [path, identity] => (path, Some(identity.as_str())),
-        _ => return 2,
+    let [path, identity] = args else {
+        return 2;
     };
     let path = PathBuf::from(path);
     let marked = path

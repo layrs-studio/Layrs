@@ -626,6 +626,18 @@ fn an_interrupted_room_drop_keeps_the_room_or_finishes_again() {
 
     let aside = room.with_file_name(".agent.dropped-1");
     fs::rename(&room, &aside).unwrap();
+    // The detached deletion acts only on the folder of the identity it is
+    // given: without one, or under another, it deletes nothing.
+    for identity in [None, Some("another-folder")] {
+        let status = Command::new(env!("CARGO_BIN_EXE_layrs"))
+            .arg("__layrs-purge-dropped-room")
+            .arg(&aside)
+            .args(identity)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(2));
+        assert_eq!(fs::read(aside.join("src/a.txt")).unwrap(), b"a\n");
+    }
     run(&project, &["room", "drop", "agent"], true);
     assert!(!aside.exists() && !room.exists());
     assert_eq!(listed(), 0);
