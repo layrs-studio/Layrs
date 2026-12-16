@@ -696,6 +696,15 @@ fn merge(
                 .map_err(error)?
     };
     if nothing_new {
+        // The target holds the Room's Step: a merge recorded nowhere (an
+        // interrupted one, or a Weave by hand) is recorded now, so that a
+        // drop sees the work merged. A preview changes nothing.
+        if !preview && head != room.base_step_id && room.merged_step_id.as_deref() != Some(&head) {
+            room.merged_step_id = Some(head.clone());
+            project
+                .update_room(room)
+                .map_err(|e| error(format!("recording the merge in Room {}: {e}", room.name)))?;
+        }
         return Ok(Rendered {
             human: with_note(format!(
                 "Room {}: no new captured Step to merge into {target}",

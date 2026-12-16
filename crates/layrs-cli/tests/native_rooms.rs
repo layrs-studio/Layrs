@@ -113,6 +113,16 @@ fn physical_room_new_step_merge_drop_and_recreate() {
         b"a changed by the agent\n"
     );
     assert_eq!(fs::read(project.join("src/new.txt")).unwrap(), b"new\n");
+    // A merge the record lost (interrupted before recording it): the
+    // target holds the Room's Step, so the next merge records it, and the
+    // drop then sees the work merged. A preview changes nothing.
+    let record = project.join(".layrs/rooms/agent-a.json");
+    let mut stale: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    stale.as_object_mut().unwrap().remove("mergedStepId");
+    fs::write(&record, serde_json::to_vec(&stale).unwrap()).unwrap();
+    run(&project, &["room", "merge", "agent-a", "--preview"], true);
+    let refused = run(&project, &["room", "drop", "agent-a"], false);
+    assert!(refused["message"].as_str().unwrap().contains("not merged"));
     assert_eq!(
         run(&project, &["room", "merge", "agent-a"], true)["merged"],
         false,

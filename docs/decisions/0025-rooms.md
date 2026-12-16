@@ -80,7 +80,10 @@ particulier une par agent :
   modification de la Room qui n'a pas été capturée reste dans la Room et la
   sortie le rappelle ; `room merge --capture` capture d'abord la Room (le
   comportement d'avant). `room drop` continue de protéger ce qui n'est ni
-  capturé ni fusionné.
+  capturé ni fusionné. Quand la cible contient déjà la Step de la Room,
+  `room merge` n'a rien à fusionner mais enregistre cette fusion si la Room
+  l'ignorait (fusion interrompue avant d'être notée) ; `--preview`
+  n'écrit rien.
 - `room merge` ne capture jamais le dossier du projet (conseil s10,
   2026-11-09, comme la fusion de git) : une modification de travail sur un
   chemin que la fusion n'écrit pas est conservée telle quelle, sans être
