@@ -88,7 +88,8 @@ fn virtual_room_detects_edits_renames_and_ignores_without_reopening_files() {
     fs::write(project.join("src/a.txt"), b"a\n").unwrap();
     fs::write(project.join("src/b.txt"), b"b content\n").unwrap();
     fs::write(project.join("readme.txt"), b"readme\n").unwrap();
-    fs::write(project.join(".layrsignore"), b"build/\n").unwrap();
+    fs::write(project.join("cache"), b"tracked\n").unwrap();
+    fs::write(project.join(".layrsignore"), b"build/\ncache/\n").unwrap();
     run(&project, &["init", "Virtual Rooms"], true);
     let dir = root.join("rooms").join("agent-v");
     let created = run(
@@ -104,6 +105,7 @@ fn virtual_room_detects_edits_renames_and_ignores_without_reopening_files() {
         true,
     );
     assert_eq!(created["room"]["kind"], "virtual");
+    let _host = HostGuard::new(&created["room"]["ticket"]);
     let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
 
     // Reading every file hydrates it; nothing changed.
@@ -129,6 +131,11 @@ fn virtual_room_detects_edits_renames_and_ignores_without_reopening_files() {
     fs::create_dir_all(room.join("build")).unwrap();
     fs::write(room.join("build/out.bin"), vec![7u8; 4096]).unwrap();
     fs::write(room.join("src/new.txt"), b"new\n").unwrap();
+    // A tracked file replaced by an ignored folder: its deletion is captured,
+    // the folder's content is not.
+    fs::remove_file(room.join("cache")).unwrap();
+    fs::create_dir(room.join("cache")).unwrap();
+    fs::write(room.join("cache/local.bin"), b"local\n").unwrap();
     // A rename inside the Room is accepted and captured at its new path.
     fs::rename(room.join("src/b.txt"), room.join("src/b2.txt")).unwrap();
     assert_eq!(run(&room, &["room", "step"], true)["step"]["changed"], true);
@@ -150,8 +157,9 @@ fn virtual_room_detects_edits_renames_and_ignores_without_reopening_files() {
     // Merged and verified, but the ignored output exists only in the
     // folder: the drop refuses until told to delete it.
     let refused = run(&project, &["room", "drop", "agent-v"], false);
+    let message = refused["message"].as_str().unwrap();
     assert!(
-        refused["message"].as_str().unwrap().contains("build"),
+        message.contains("build") && message.contains("cache"),
         "{refused}"
     );
     assert_eq!(fs::read(room.join("build/out.bin")).unwrap().len(), 4096);

@@ -907,7 +907,8 @@ impl VfsWorktree {
             .map(|entry| (entry.path.clone(), entry.evidence.clone()))
             .collect();
         // What the filter named but the checkpoint walked anyway (tracked
-        // content) is captured, hence not lost.
+        // content) is captured, hence not lost. Deletion evidence is not
+        // content: a tracked file replaced by an ignored folder stays listed.
         let ignored = || {
             verify_all.then(|| {
                 kept_out
@@ -915,7 +916,10 @@ impl VfsWorktree {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .iter()
                     .filter(|ignored| {
-                        !entries.iter().any(|(path, _)| {
+                        !entries.iter().any(|(path, evidence)| {
+                            if matches!(evidence, layrs_vfs::CaptureEvidence::Deleted { .. }) {
+                                return false;
+                            }
                             let path = path.as_str();
                             path == ignored.as_str()
                                 || path
