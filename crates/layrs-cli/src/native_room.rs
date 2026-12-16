@@ -860,7 +860,7 @@ fn drop_room(
     // `--full` rereads every local byte. A virtual Room rechecks its
     // placeholders live.
     let span = layrs_store_local::perf::span("room.drop.verify_all");
-    let (head, identity) = verify_all(cli, project, &mut room, full)?;
+    let (head, identity, outside) = verify_all(cli, project, &mut room, full, !discard_ignored)?;
     drop(span);
     let settled = head == room.base_step_id || room.merged_step_id.as_deref() == Some(&head);
     if !settled && !force {
@@ -873,21 +873,8 @@ fn drop_room(
     // The whole folder goes, but its capture skips what `.layrsignore` (or
     // `.git`) keeps out: such files would be lost, `--force` included,
     // unless the drop is told to delete them.
-    if let Some(identity) = identity.as_deref().filter(|_| !discard_ignored) {
-        let step = layrs_core::scm::StepId::parse(head.clone())
-            .map_err(|e| CliError::runtime(e.to_string()))?;
-        let outside = project
-            .entries_outside_step(&path, identity, &step, 6)
-            .map_err(error)?;
-        if !outside.is_empty() {
-            let more = if outside.len() > 5 { ", ..." } else { "" };
-            return Err(CliError::usage(format!(
-                "Room {} holds files no Step keeps (ignored): {}{more}. Move them out of {}, or drop it with --discard-ignored to delete them with the folder.",
-                room.name,
-                outside[..outside.len().min(5)].join(", "),
-                path.display()
-            )));
-        }
+    if !discard_ignored {
+        refuse_ignored(&room, &outside)?;
     }
     match room.kind {
         #[cfg(windows)]
@@ -962,6 +949,21 @@ fn drop_room(
         ),
         data: json!({ "room": room, "dropped": true, "unmergedKept": !settled, "purging": purging }),
     })
+}
+
+/// Refuses to delete a Room's folder holding the files `outside` no Step
+/// keeps.
+fn refuse_ignored(room: &RoomRecord, outside: &[String]) -> Result<(), CliError> {
+    if outside.is_empty() {
+        return Ok(());
+    }
+    let more = if outside.len() > 5 { ", ..." } else { "" };
+    Err(CliError::usage(format!(
+        "Room {} holds files no Step keeps (ignored): {}{more}. Move them out of {}, or drop it with --discard-ignored to delete them with the folder.",
+        room.name,
+        outside[..outside.len().min(5)].join(", "),
+        room.path
+    )))
 }
 
 /// Hidden first argument of the detached folder deletion.
@@ -1238,7 +1240,8 @@ fn verify_all(
     project: &NativeWorkspace,
     room: &mut RoomRecord,
     full: bool,
-) -> Result<(String, Option<String>), CliError> {
+    check_ignored: bool,
+) -> Result<(String, Option<String>, Vec<String>), CliError> {
     match room.kind {
         #[cfg(windows)]
         RoomKind::Virtual => {
@@ -1250,12 +1253,29 @@ fn verify_all(
                     "A registered pack of this Store cannot be read: a virtual Room is not deleted while its folder may hold the only copy of content. Copy what it holds, or repair the Store first.",
                 ));
             }
-            let value = host_request(
-                cli,
-                project,
-                room,
-                layrs_client_core::native_scm::VfsHostCommand::CaptureVerifying {},
-            )?;
+            use layrs_client_core::native_scm::VfsHostCommand;
+            let mut value = host_request(cli, project, room, VfsHostCommand::CaptureVerifying {})?;
+            // The host lists what `.layrsignore` kept out of its capture (its
+            // own metadata-only walk; no file is opened or hydrated). A host
+            // started by an older layrs does not: it is stopped (its work
+            // stays in the folder) and the capture asked of a new one.
+            if value.get("ignored").is_none() {
+                host_request(cli, project, room, VfsHostCommand::Stop {})?;
+                value = host_request(cli, project, room, VfsHostCommand::CaptureVerifying {})?;
+            }
+            let ignored = value["ignored"]
+                .as_array()
+                .map(|ignored| {
+                    ignored
+                        .iter()
+                        .filter_map(|path| path.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .ok_or_else(|| {
+                    CliError::runtime(
+                        "the Room's VFS host did not say which files its capture kept out; nothing was deleted",
+                    )
+                })?;
             let step = match value["stepId"].as_str() {
                 Some(step) => step.to_owned(),
                 None => status(cli, project, room)?["stepId"]
@@ -1263,11 +1283,11 @@ fn verify_all(
                     .unwrap_or_default()
                     .to_owned(),
             };
-            Ok((step, None))
+            Ok((step, None, ignored))
         }
         #[cfg(not(windows))]
         RoomKind::Virtual => {
-            let _ = (cli, project);
+            let _ = (cli, project, check_ignored);
             Err(CliError::runtime("virtual Rooms need Windows today"))
         }
         RoomKind::Physical => {
@@ -1279,7 +1299,18 @@ fn verify_all(
             } else {
                 workspace.capture_before_deletion(reason).map_err(error)?;
             }
-            Ok((own_base_step(&workspace)?, Some(identity)))
+            let head = own_base_step(&workspace)?;
+            // The capture keeps out what `.layrsignore` (or `.git`) names.
+            let ignored = if check_ignored {
+                let step = layrs_core::scm::StepId::parse(head.clone())
+                    .map_err(|e| CliError::runtime(e.to_string()))?;
+                project
+                    .entries_outside_step(Path::new(&room.path), &identity, &step, 6)
+                    .map_err(error)?
+            } else {
+                Vec::new()
+            };
+            Ok((head, Some(identity), ignored))
         }
     }
 }

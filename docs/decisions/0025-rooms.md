@@ -69,7 +69,11 @@ particulier une par agent :
   ou `.git`) refuse le `drop`, `--force` compris, et la commande le nomme.
   `--discard-ignored` l'efface avec le dossier ; sinon on le sort de la
   Room d'abord. Un chemin déjà suivi puis ignoré reste capturé et ne
-  bloque pas.
+  bloque pas. Une Room virtuelle applique la même règle : son hôte VFS
+  nomme ce que sa capture vérifiante a tenu à l'écart, pendant son propre
+  parcours des métadonnées (aucun fichier ouvert ni hydraté, seule l'entrée
+  de contrôle `.layrs` validée est exemptée) ; un hôte plus ancien qui ne le
+  dit pas est arrêté puis remplacé, et sans réponse le `drop` refuse.
 - `room merge` fusionne la dernière Step capturée de la Room, lue dans
   l'Opération active de son Worktree, sans lire ses fichiers (conseil s13 Q4,
   2026-11-12, comme git fusionne le dernier commit d'une branche) : une

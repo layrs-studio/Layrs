@@ -118,8 +118,19 @@ fn virtual_room_detects_edits_renames_and_ignores_without_reopening_files() {
         "ignored output must not be merged"
     );
 
-    // Merged and verified: the drop succeeds and the folder is gone at once.
-    let dropped = run(&project, &["room", "drop", "agent-v"], true);
+    // Merged and verified, but the ignored output exists only in the
+    // folder: the drop refuses until told to delete it.
+    let refused = run(&project, &["room", "drop", "agent-v"], false);
+    assert!(
+        refused["message"].as_str().unwrap().contains("build"),
+        "{refused}"
+    );
+    assert_eq!(fs::read(room.join("build/out.bin")).unwrap().len(), 4096);
+    let dropped = run(
+        &project,
+        &["room", "drop", "agent-v", "--discard-ignored"],
+        true,
+    );
     assert_eq!(dropped["dropped"], true);
     assert!(!room.exists());
     assert_eq!(

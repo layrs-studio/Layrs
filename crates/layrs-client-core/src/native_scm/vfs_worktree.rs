@@ -278,6 +278,10 @@ pub struct VfsCaptureReport {
     pub active_operation_id: OperationId,
     pub changed: bool,
     pub counts: VfsCaptureCounts,
+    /// Verifying captures only: the entries `.layrsignore` kept out of the
+    /// capture, which deleting the folder would lose (ADR 0025).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignored: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -816,6 +820,7 @@ impl VfsWorktree {
                     active_operation_id: previous.operation.clone(),
                     changed: false,
                     counts: previous.counts,
+                    ignored: None,
                 };
                 self.quiet = sentinel.take().map(|sentinel| QuietCapture {
                     sentinel,
@@ -867,6 +872,26 @@ impl VfsWorktree {
                 )
             })?
         };
+        // Before a deletion, what the filter keeps out is listed as the
+        // checkpoint meets it (its own metadata-only walk, the attached
+        // control entry excepted): deleting the folder would lose it.
+        let kept_out = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let filter = filter.map(|filter| -> layrs_vfs::CaptureFilter {
+            if !verify_all {
+                return filter;
+            }
+            let kept_out = kept_out.clone();
+            Arc::new(move |path: &str, directory: bool| {
+                let skipped = filter(path, directory);
+                if skipped {
+                    kept_out
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(path.to_owned());
+                }
+                skipped
+            })
+        });
         let mut checkpoint = {
             let _span = layrs_store_local::perf::span("vfs.capture_checkpoint");
             if verify_all {
@@ -881,6 +906,27 @@ impl VfsWorktree {
             .iter()
             .map(|entry| (entry.path.clone(), entry.evidence.clone()))
             .collect();
+        // What the filter named but the checkpoint walked anyway (tracked
+        // content) is captured, hence not lost.
+        let ignored = || {
+            verify_all.then(|| {
+                kept_out
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .iter()
+                    .filter(|ignored| {
+                        !entries.iter().any(|(path, _)| {
+                            let path = path.as_str();
+                            path == ignored.as_str()
+                                || path
+                                    .strip_prefix(ignored.as_str())
+                                    .is_some_and(|rest| rest.starts_with('/'))
+                        })
+                    })
+                    .cloned()
+                    .collect()
+            })
+        };
         let assemble = layrs_store_local::perf::span("vfs.capture.assemble");
         let captured = super::vfs_capture::assemble_snapshot(
             &self.source,
@@ -974,6 +1020,7 @@ impl VfsWorktree {
                         active_operation_id: original_operation,
                         changed: false,
                         counts: captured.counts,
+                        ignored: ignored(),
                     });
                 }
                 CapturePlan::Change(change) => {
@@ -1008,6 +1055,7 @@ impl VfsWorktree {
                             active_operation_id: intent.operation_id,
                             changed: true,
                             counts: captured.counts,
+                            ignored: ignored(),
                         });
                     }
                     match accepted {
