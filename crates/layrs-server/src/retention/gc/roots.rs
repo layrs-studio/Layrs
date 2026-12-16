@@ -173,8 +173,11 @@ mod tests {
         let objects = (0..20_000u32)
             .map(|index| ObjectDescriptor {
                 kind: ObjectKind::Chunk,
-                object_id: ObjectId::parse(format!("sha256:{}", digest(&index.to_le_bytes())))
-                    .unwrap(),
+                object_id: ObjectId::parse(format!(
+                    "blake3:{}",
+                    blake3::hash(&index.to_le_bytes()).to_hex()
+                ))
+                .unwrap(),
                 canonical_byte_len: 10,
                 encoded_byte_len: 10,
                 compression: Compression::Identity,
