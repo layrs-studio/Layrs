@@ -3,12 +3,41 @@
 //! Covers change detection without reopening files (in-sync placeholders and
 //! the change index), `.layrsignore`, renames inside the Room, and `drop`.
 #![cfg(windows)]
+use layrs_client_core::native_scm::{
+    VfsHostClient, VfsHostCommand, VfsHostResponse, VfsHostTicket,
+};
 use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
+
+/// Stops the host of `ticket` (bounded) if the test panics while it may
+/// still run, so a failed assertion never leaves it holding its lease.
+struct HostGuard(VfsHostTicket);
+impl HostGuard {
+    fn new(ticket: &Value) -> Self {
+        Self(serde_json::from_value(ticket.clone()).unwrap())
+    }
+}
+impl Drop for HostGuard {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let result = VfsHostClient::open(&self.0).and_then(|client| {
+            client.request_with_timeout(VfsHostCommand::Stop {}, Duration::from_secs(3))
+        });
+        if !matches!(result, Ok(VfsHostResponse::Ok { .. })) {
+            eprintln!(
+                "host stop not confirmed (already stopped?): endpoint {}",
+                self.0.endpoint_id
+            );
+        }
+    }
+}
 
 fn run(root: &Path, args: &[&str], success: bool) -> Value {
     let result = Command::new(env!("CARGO_BIN_EXE_layrs"))
@@ -188,6 +217,7 @@ fn virtual_room_adopts_a_host_restarted_by_hand() {
         ],
         true,
     );
+    let _created_host = HostGuard::new(&created["room"]["ticket"]);
     let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
     let recorded = root.join("recorded-ticket.json");
     fs::write(
@@ -201,6 +231,7 @@ fn virtual_room_adopts_a_host_restarted_by_hand() {
         true,
     );
     let started = run(&project, &["vfs", "start", room.to_str().unwrap()], true);
+    let _started_host = HostGuard::new(&started["ticket"]);
     assert_ne!(
         started["ticket"]["endpointId"],
         created["room"]["ticket"]["endpointId"]
