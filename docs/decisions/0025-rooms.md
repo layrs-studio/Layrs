@@ -237,7 +237,12 @@ Garde-fous :
   Room. Une retraite publiée puis en échec (synchronisation des métadonnées)
   reste acquise : le dossier reste à côté et le `drop` demande d'être
   relancé. Le dossier est enfin effacé par un processus détaché, qui vérifie
-  son identité juste avant chaque suppression. Si un handle ouvert empêche
+  son identité juste avant chaque suppression. Sous Windows, il le tient
+  ouvert sans partage de suppression de cette vérification jusqu'à ce que
+  son contenu soit effacé : il ne peut être ni renommé ni remplacé, et seul
+  un dossier vide est ensuite retiré par son chemin. Unix ne permet pas de
+  retenir le nom d'un dossier : la purge s'y fie au nom privé du dossier mis
+  à côté. Si un handle ouvert empêche
   le renommage, rien n'est effacé et le `drop` échoue. Un `drop` interrompu
   se reprend en le relançant : un dossier resté à côté revient à sa place ;
   si le Worktree est déjà retiré, le dossier resté à côté qui porte son

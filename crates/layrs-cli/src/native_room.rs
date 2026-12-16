@@ -1265,16 +1265,61 @@ pub fn purge_dropped(args: &[String]) -> i32 {
         if !path.exists() {
             return 0;
         }
+        // Pinned before the identity check and until its content is gone, so
+        // the content deleted is that of the folder checked.
+        let pin = pin_folder(&path);
         if !same_folder(&path, identity) {
             return 2;
         }
-        match std::fs::remove_dir_all(&path) {
+        // The pin is released at the end of this closure, before removal.
+        let emptied = pin.and_then(|_pin| empty_folder(&path));
+        // Only an empty folder is removed by path: a folder that took this
+        // name after the pin was released keeps its content.
+        match emptied.and_then(|()| std::fs::remove_dir(&path)) {
             Ok(()) => return 0,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(250 * (attempt + 1))),
         }
     }
     1
+}
+
+/// Holds a folder in place: on Windows, a handle that does not share
+/// deletion keeps it from being renamed, replaced or deleted while open.
+/// Unix cannot hold a directory's name; there `purge_dropped` relies on
+/// the folder's private set-aside name.
+#[cfg(windows)]
+fn pin_folder(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_READ_ATTRIBUTES; FILE_SHARE_READ | FILE_SHARE_WRITE;
+    // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
+    std::fs::OpenOptions::new()
+        .access_mode(0x0000_0080)
+        .share_mode(0x0000_0003)
+        .custom_flags(0x0200_0000 | 0x0020_0000)
+        .open(path)
+}
+#[cfg(not(windows))]
+fn pin_folder(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Deletes everything inside `path`, never following a link.
+fn empty_folder(path: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let (kind, path) = (entry.file_type()?, entry.path());
+        if kind.is_dir() {
+            std::fs::remove_dir_all(path)?;
+        } else if kind.is_symlink() {
+            // The link itself: a Windows directory link or junction is
+            // removed as a directory.
+            std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path))?;
+        } else {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Captures the Room again reading every local byte (no change-index trust)
