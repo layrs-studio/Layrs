@@ -642,6 +642,29 @@ fn an_interrupted_room_drop_keeps_the_room_or_finishes_again() {
     assert!(!aside.exists() && !room.exists());
     assert_eq!(listed(), 0);
 
+    // Stopped once the Worktree was retired, its folder still set aside:
+    // that very folder is deleted, then the record.
+    let room = new();
+    let worktree = run(&project, &["room", "list"], true)["rooms"][0]["worktreeId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let aside = room.with_file_name(".agent.dropped-2");
+    fs::rename(&room, &aside).unwrap();
+    let mut retired: Vec<String> = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+    retired.push(worktree);
+    fs::write(&registry, serde_json::to_vec(&retired).unwrap()).unwrap();
+    let resumed = run(&project, &["room", "drop", "agent"], true);
+    assert_eq!(resumed["resumed"], true, "{resumed}");
+    assert_eq!(listed(), 0);
+    for _ in 0..200 {
+        if !aside.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(!aside.exists());
+
     new();
     let record = project.join(".layrs/rooms/agent.json");
     let bytes = fs::read(&record).unwrap();

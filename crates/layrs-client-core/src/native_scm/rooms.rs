@@ -346,16 +346,25 @@ impl NativeWorkspace {
         )
     }
 
-    /// The filesystem identity of the registered, not retired, Worktree `id`.
-    pub fn registered_worktree_identity(&self, id: &str) -> Result<Option<String>> {
+    /// The filesystem identity of the folder of Worktree `id`, retired or
+    /// not.
+    pub fn worktree_identity(&self, id: &str) -> Result<Option<String>> {
+        use layrs_store::scm::ScmReader;
         let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;
         let store = self.open_store()?;
-        Ok(
-            layrs_store_local::scm_v1::worktrees::registered_worktrees(&store)?
-                .into_iter()
-                .find(|worktree| worktree.id() == &id)
-                .map(|worktree| worktree.filesystem_identity().to_owned()),
-        )
+        Ok(layrs_store_local::scm_v1::NativeScmReader::new(&store)?
+            .get_worktree(&id)?
+            .map(|worktree| worktree.filesystem_identity().to_owned()))
+    }
+
+    /// Held by a whole `room drop` (and its recovery) of the Room `name`:
+    /// two drops of one Room never interleave. The caller reads the record
+    /// again once it holds the lock.
+    pub fn lock_room(&self, name: &str) -> Result<std::fs::File> {
+        validate_room_name(name)?;
+        let directory = self.rooms_registry();
+        std::fs::create_dir_all(&directory)?;
+        lock_file(&directory.join(format!(".{name}.lock")))
     }
 
     /// Deletes a retired Room Worktree's change index (a cache).
@@ -411,12 +420,16 @@ impl NativeWorkspace {
 /// never resurrects a dropped Room or replaces a later one of the same name.
 /// A creation needs no lock: it never replaces a record.
 fn lock_registry(directory: &Path) -> Result<std::fs::File> {
+    lock_file(&directory.join(".lock"))
+}
+
+fn lock_file(path: &Path) -> Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(directory.join(".lock"))?;
+        .open(path)?;
     fs2::FileExt::lock_exclusive(&file)?;
     Ok(file)
 }
