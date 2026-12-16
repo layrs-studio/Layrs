@@ -203,8 +203,8 @@ impl CheckoutReader {
     /// content) does not hold: what deleting the whole folder would lose,
     /// such as what `.layrsignore` or `.git` keeps out of a capture. Folders
     /// holding kept paths are walked; any other non-empty folder is named
-    /// once, without walking it. The checkout's own `.layrs` marker is not
-    /// an entry. Stops at `report` entries.
+    /// once, without walking it. The checkout's own `.layrs` marker (that
+    /// exact name) is not an entry. Stops at `report` entries.
     pub fn entries_outside(
         &self,
         kept: &[CheckoutProjectionEntry],
@@ -316,7 +316,9 @@ impl Outside<'_> {
             if self.found.len() >= self.report {
                 return Ok(());
             }
-            if relative.is_empty() && name.eq_ignore_ascii_case(".layrs") {
+            // Only the exact marker: on a case-sensitive volume, a `.LAYRS`
+            // beside it is an ordinary entry the capture keeps out.
+            if relative.is_empty() && name == ".layrs" {
                 continue;
             }
             self.visited += 1;

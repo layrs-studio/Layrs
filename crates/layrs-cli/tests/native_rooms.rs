@@ -678,6 +678,17 @@ fn room_drop_refuses_to_delete_ignored_files_unless_told_to() {
         );
         assert!(!message.contains("readme.txt"), "{message}");
     }
+    // On a case-sensitive volume, a `.LAYRS` beside the Room's `.layrs`
+    // marker is an ordinary entry the capture keeps out.
+    if fs::create_dir(room.join(".LAYRS")).is_ok() {
+        fs::write(room.join(".LAYRS/only.txt"), b"only\n").unwrap();
+        let refused = run(&project, &["room", "drop", "agent"], false);
+        assert!(
+            refused["message"].as_str().unwrap().contains(".LAYRS"),
+            "{refused}"
+        );
+        fs::remove_dir_all(room.join(".LAYRS")).unwrap();
+    }
     assert_eq!(
         fs::read(room.join("local-only/work.txt")).unwrap(),
         b"the only copy\n"
