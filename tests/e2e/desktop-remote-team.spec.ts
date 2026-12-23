@@ -154,24 +154,29 @@ test("a committed policy with a lost answer reopens the exact pending preview ag
   await page.evaluate(() => window.__layrsPolicyReplay?.dispose());
 });
 
-test("a lost file-policy addition recovers its native intent after the current rules become a replacement", async ({ page }) => {
+/** Loses the answer of a file-policy change, remounts, then reopens the pending change. */
+async function reopenLostAccessChange(page: Page, outcome?: "rejected") {
   await page.goto(projectPath("team"));
-  await page.evaluate(async (moduleUrl) => {
+  await page.evaluate(async ({ moduleUrl, outcome }) => {
     const { mountAccessReplayHarness } = await import(/* @vite-ignore */ moduleUrl);
     const host = document.createElement("div");
     host.id = "access-replay-harness";
     document.body.append(host);
-    window.__layrsAccessReplay = mountAccessReplayHarness(host);
-  }, policyHarnessModule);
+    window.__layrsAccessReplay = mountAccessReplayHarness(host, outcome);
+  }, { moduleUrl: policyHarnessModule, outcome });
   const host = page.locator("#access-replay-harness");
   await host.getByRole("button", { name: "readme.txt" }).click();
   await host.getByRole("button", { name: "Prévisualiser le changement" }).click();
-  let dialog = host.getByRole("dialog", { name: "Confirmer le changement d’accès" });
-  await dialog.getByRole("button", { name: "Appliquer ce changement" }).click();
-  await expect(dialog.getByText(/La réponse du serveur n’est pas arrivée/)).toBeVisible();
+  const lost = host.getByRole("dialog", { name: "Confirmer le changement d’accès" });
+  await lost.getByRole("button", { name: "Appliquer ce changement" }).click();
+  await expect(lost.getByText(/La réponse du serveur n’est pas arrivée/)).toBeVisible();
   await page.evaluate(() => window.__layrsAccessReplay?.remount());
   await host.getByRole("button", { name: "Reprendre la modification en attente" }).click();
-  dialog = host.getByRole("dialog", { name: "Reprendre la modification en attente" });
+  return { host, dialog: host.getByRole("dialog", { name: "Reprendre la modification en attente" }) };
+}
+
+test("a lost file-policy addition recovers its native intent after the current rules become a replacement", async ({ page }) => {
+  const { host, dialog } = await reopenLostAccessChange(page);
   await expect(dialog.getByText(/aucune nouvelle règle n’est préparée/)).toBeVisible();
   await dialog.getByRole("button", { name: "Réessayer ce même aperçu" }).click();
   await expect(host.getByText("Politique appliquée")).toBeVisible();
@@ -187,23 +192,7 @@ test("a lost file-policy addition recovers its native intent after the current r
 });
 
 test("a rejected recovery releases the pending file policy and permits a fresh edit without remount", async ({ page }) => {
-  await page.goto(projectPath("team"));
-  await page.evaluate(async (moduleUrl) => {
-    const { mountAccessReplayHarness } = await import(/* @vite-ignore */ moduleUrl);
-    const host = document.createElement("div");
-    host.id = "access-replay-harness";
-    document.body.append(host);
-    window.__layrsAccessReplay = mountAccessReplayHarness(host, "rejected");
-  }, policyHarnessModule);
-  const host = page.locator("#access-replay-harness");
-  await host.getByRole("button", { name: "readme.txt" }).click();
-  await host.getByRole("button", { name: "Prévisualiser le changement" }).click();
-  let dialog = host.getByRole("dialog", { name: "Confirmer le changement d’accès" });
-  await dialog.getByRole("button", { name: "Appliquer ce changement" }).click();
-  await expect(dialog.getByText(/La réponse du serveur n’est pas arrivée/)).toBeVisible();
-  await page.evaluate(() => window.__layrsAccessReplay?.remount());
-  await host.getByRole("button", { name: "Reprendre la modification en attente" }).click();
-  dialog = host.getByRole("dialog", { name: "Reprendre la modification en attente" });
+  const { host, dialog } = await reopenLostAccessChange(page, "rejected");
   await dialog.getByRole("button", { name: "Réessayer ce même aperçu" }).click();
   await expect(dialog.getByText(/Le serveur a refusé la modification/)).toBeVisible();
   await dialog.getByRole("button", { name: "Annuler" }).click();
