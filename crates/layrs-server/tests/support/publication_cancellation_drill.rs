@@ -1,9 +1,6 @@
 //! Real TLS upload cancellation and the exact durable publication boundary.
-use axum::{
-    Router,
-    extract::Request,
-    middleware::{self, Next},
-};
+use crate::gate::Gate;
+use axum::http::Method;
 use layrs_client_core::native_scm::{
     NativeRemote, NativeRemoteError, NativeTransferCancelStatus, NativeTransferControl,
     NativeWorkspace,
@@ -11,81 +8,20 @@ use layrs_client_core::native_scm::{
 use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
 use std::{
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
-    },
-    time::{Duration, Instant},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
-pub struct Probe {
-    phase: AtomicU8,
-    hit: AtomicBool,
-    release: tokio::sync::Semaphore,
+fn hold_upload(gate: &Gate) {
+    gate.arm(Method::PUT, "/v3/transfers/uploads");
 }
-impl Probe {
-    fn arm(&self, phase: u8) {
-        self.hit.store(false, Ordering::Release);
-        self.phase.store(phase, Ordering::Release);
-    }
-    fn wait(&self) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !self.hit.load(Ordering::Acquire) {
-            assert!(
-                Instant::now() < deadline,
-                "publication did not reach expected HTTP boundary"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    fn resume(&self) {
-        self.release.add_permits(1);
-    }
-}
-pub fn wrap(app: Router) -> (Router, Arc<Probe>) {
-    let probe = Arc::new(Probe {
-        phase: AtomicU8::new(0),
-        hit: AtomicBool::new(false),
-        release: tokio::sync::Semaphore::new(0),
-    });
-    let state = probe.clone();
-    let app = app.layer(middleware::from_fn(move |request: Request, next: Next| {
-        let state = state.clone();
-        async move {
-            let phase = if request.method() == axum::http::Method::PUT
-                && request.uri().path() == "/v3/transfers/uploads"
-            {
-                1
-            } else if request.method() == axum::http::Method::POST
-                && request.uri().path().ends_with("/transactions")
-            {
-                2
-            } else {
-                0
-            };
-            if phase != 0
-                && state
-                    .phase
-                    .compare_exchange(phase, 0, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                state.hit.store(true, Ordering::Release);
-                if let Ok(Ok(permit)) =
-                    tokio::time::timeout(Duration::from_secs(25), state.release.acquire()).await
-                {
-                    permit.forget();
-                }
-            }
-            next.run(request).await
-        }
-    }));
-    (app, probe)
+fn hold_transaction(gate: &Gate) {
+    gate.arm(Method::POST, "/transactions");
 }
 fn journal(workspace: &NativeWorkspace) -> Vec<u8> {
     std::fs::read(workspace.store_root().join("native-remote.json")).unwrap()
 }
 
-pub fn run(remote: &NativeRemote, root: &Path, probe: &Probe, lose_response: &AtomicBool) {
+pub fn run(remote: &NativeRemote, root: &Path, gate: &Gate, lose_response: &AtomicBool) {
     let directory = root.join("publication-cancellation");
     std::fs::create_dir(&directory).unwrap();
     let file = directory.join("content");
@@ -139,7 +75,7 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &Probe, lose_response: &At
         workspace.capture().unwrap();
         let operation = workspace.state().unwrap().operation.id().clone();
         let control = NativeTransferControl::new();
-        probe.arm(1);
+        hold_upload(gate);
         std::thread::scope(|scope| {
             let task = scope.spawn(|| {
                 if candidate {
@@ -148,12 +84,12 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &Probe, lose_response: &At
                     remote.publish_cancellable(&workspace, LayerMutationMode::Advance, &control)
                 }
             });
-            probe.wait();
+            gate.wait("publication did not reach expected HTTP boundary");
             assert_eq!(
                 control.request_cancel(),
                 NativeTransferCancelStatus::CancelRequested
             );
-            probe.resume();
+            gate.resume();
             assert!(matches!(
                 task.join().unwrap(),
                 Err(NativeRemoteError::Cancelled)
@@ -176,15 +112,15 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &Probe, lose_response: &At
     std::fs::write(&file, b"upload before concurrent capture").unwrap();
     workspace.capture().unwrap();
     let control = NativeTransferControl::new();
-    probe.arm(1);
+    hold_upload(gate);
     std::thread::scope(|scope| {
         let task = scope
             .spawn(|| remote.publish_cancellable(&workspace, LayerMutationMode::Advance, &control));
-        probe.wait();
+        gate.wait("publication did not reach expected HTTP boundary");
         std::fs::write(&file, b"concurrent captured bytes").unwrap();
         workspace.capture().unwrap();
         let operation = workspace.state().unwrap().operation.id().clone();
-        probe.resume();
+        gate.resume();
         assert!(task.join().unwrap().is_err());
         assert_eq!(workspace.state().unwrap().operation.id(), &operation);
     });
@@ -192,12 +128,12 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &Probe, lose_response: &At
     // Once the journal is durable, cancellation is TooLate even before the
     // server receives a transaction. Simulate a committed, lost HTTP response.
     let control = NativeTransferControl::new();
-    probe.arm(2);
+    hold_transaction(gate);
     lose_response.store(true, Ordering::SeqCst);
     let pending = std::thread::scope(|scope| {
         let task = scope
             .spawn(|| remote.publish_cancellable(&workspace, LayerMutationMode::Advance, &control));
-        probe.wait();
+        gate.wait("publication did not reach expected HTTP boundary");
         assert_eq!(
             control.request_cancel(),
             NativeTransferCancelStatus::TooLate
@@ -205,7 +141,7 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &Probe, lose_response: &At
         let pending = journal(&workspace);
         let value: serde_json::Value = serde_json::from_slice(&pending).unwrap();
         assert!(value["pending"].is_object());
-        probe.resume();
+        gate.resume();
         assert!(matches!(
             task.join().unwrap(),
             Err(NativeRemoteError::Http(502))
@@ -248,17 +184,17 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &Probe, lose_response: &At
     std::fs::write(&file, b"candidate only").unwrap();
     workspace.capture().unwrap();
     let control = NativeTransferControl::new();
-    probe.arm(2);
+    hold_transaction(gate);
     std::thread::scope(|scope| {
         let task = scope.spawn(|| remote.publish_candidates_cancellable(&workspace, &control));
-        probe.wait();
+        gate.wait("publication did not reach expected HTTP boundary");
         assert_eq!(
             control.request_cancel(),
             NativeTransferCancelStatus::TooLate
         );
         let request: serde_json::Value = serde_json::from_slice(&journal(&workspace)).unwrap();
         assert!(request["pending"]["viewMutation"].is_null());
-        probe.resume();
+        gate.resume();
         assert_eq!(task.join().unwrap().unwrap().status, ReceiptStatus::Applied);
     });
     assert_eq!(

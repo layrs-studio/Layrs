@@ -21,6 +21,8 @@ mod durable_download_drill;
 mod empty_project_clone_drill;
 #[path = "support/endpoint.rs"]
 mod endpoint;
+#[path = "support/gate.rs"]
+mod gate;
 #[path = "support/installation.rs"]
 mod installation;
 #[path = "support/unchanged_drill.rs"]
@@ -252,8 +254,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
             }
         },
     ));
-    let (app, cancellation_probe) = cancellation_drill::wrap(app);
-    let (app, publication_probe) = publication_cancellation_drill::wrap(app);
+    let (app, gate) = gate::wrap(app);
     let (app, rewrite_probe) = rewrite_client_drill::wrap(app);
     let (app, unchanged_probe) = unchanged_drill::wrap(app);
     let (app, expiry_probe) = transfer_expiry_drill::wrap(app, short_plans);
@@ -406,13 +407,8 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         choose_client_drill::run(&remote, &client_root);
         rename_conflict_drill::run(&remote, &client_root, &alice, &lose_response);
         rewrite_client_drill::run(&remote, &client_root, &rewrite_probe, &alice);
-        cancellation_drill::run(&remote, &client_root, &cancellation_probe);
-        publication_cancellation_drill::run(
-            &remote,
-            &client_root,
-            &publication_probe,
-            &lose_response,
-        );
+        cancellation_drill::run(&remote, &client_root, &gate);
+        publication_cancellation_drill::run(&remote, &client_root, &gate, &lose_response);
         transfer_drill::run(
             &remote,
             &provision.space_id,

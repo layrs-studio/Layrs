@@ -1,5 +1,8 @@
 //! Authenticated unchanged receive: real TLS requests, immutable witness and races.
-use crate::endpoint::{Endpoint, applied, ok};
+use crate::{
+    endpoint::{Endpoint, applied, ok},
+    gate::Gate,
+};
 use axum::{
     Router,
     extract::Request,
@@ -14,9 +17,8 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 pub struct Probe {
@@ -24,8 +26,7 @@ pub struct Probe {
     plans: AtomicUsize,
     bootstraps: AtomicUsize,
     hold_at: AtomicUsize,
-    hit: AtomicBool,
-    release: tokio::sync::Semaphore,
+    gate: Gate,
 }
 impl Probe {
     fn counts(&self) -> (usize, usize, usize) {
@@ -35,22 +36,15 @@ impl Probe {
             self.bootstraps.load(Ordering::Acquire),
         )
     }
-    fn hold_second(&self) {
-        self.hit.store(false, Ordering::Release);
-        self.hold_at.store(self.counts().2 + 2, Ordering::Release);
+    /// Holds the response to the bootstrap that comes after `others`.
+    fn hold_after(&self, others: usize) {
+        self.gate.reset();
+        self.hold_at
+            .store(self.counts().2 + others + 1, Ordering::Release);
     }
     fn wait(&self) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !self.hit.load(Ordering::Acquire) {
-            assert!(
-                Instant::now() < deadline,
-                "second authenticated bootstrap never reached"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    fn resume(&self) {
-        self.release.add_permits(1);
+        self.gate
+            .wait("second authenticated bootstrap never reached");
     }
 }
 pub fn wrap(app: Router) -> (Router, Arc<Probe>) {
@@ -59,8 +53,7 @@ pub fn wrap(app: Router) -> (Router, Arc<Probe>) {
         plans: AtomicUsize::new(0),
         bootstraps: AtomicUsize::new(0),
         hold_at: AtomicUsize::new(usize::MAX),
-        hit: AtomicBool::new(false),
-        release: tokio::sync::Semaphore::new(0),
+        gate: Gate::default(),
     });
     let state = probe.clone();
     (
@@ -79,12 +72,7 @@ pub fn wrap(app: Router) -> (Router, Arc<Probe>) {
                         == state.hold_at.load(Ordering::Acquire);
                 let response = next.run(request).await;
                 if hold {
-                    state.hit.store(true, Ordering::Release);
-                    if let Ok(Ok(permit)) =
-                        tokio::time::timeout(Duration::from_secs(25), state.release.acquire()).await
-                    {
-                        permit.forget();
-                    }
+                    state.gate.hold().await;
                 }
                 response
             }
@@ -181,7 +169,7 @@ pub fn run(
     std::fs::write(&tree_path, bytes).unwrap();
 
     // Cancellation after the verified local closure still precedes commit.
-    probe.hold_second();
+    probe.hold_after(1);
     let control = NativeTransferControl::new();
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| remote.receive_cancellable(&clone, &control));
@@ -190,7 +178,7 @@ pub fn run(
             control.request_cancel(),
             NativeTransferCancelStatus::CancelRequested
         );
-        probe.resume();
+        probe.gate.resume();
         assert!(matches!(
             worker.join().unwrap(),
             Err(NativeRemoteError::Cancelled)
@@ -261,14 +249,14 @@ pub fn run(
     source.capture().unwrap();
     applied(remote.publish(&source, LayerMutationMode::Advance));
     remote.receive(&clone).unwrap();
-    probe.hold_second();
+    probe.hold_after(1);
     std::thread::scope(|scope| {
         let worker =
             scope.spawn(|| remote.receive_cancellable(&clone, &NativeTransferControl::new()));
         probe.wait();
         std::fs::write(dest.join("contents.txt"), b"concurrent local bytes").unwrap();
         clone.capture().unwrap();
-        probe.resume();
+        probe.gate.resume();
         assert!(matches!(
             worker.join().unwrap(),
             Err(NativeRemoteError::Local(NativeClientError::StaleCapture))
@@ -369,15 +357,14 @@ pub fn run(
     let before_binding = std::fs::read(revoked.store_root().join("native-remote.json")).unwrap();
     // Hold the first authenticated response; revoke before local verification
     // and the second bootstrap, which must independently reject this session.
-    probe.hit.store(false, Ordering::Release);
-    probe.hold_at.store(probe.counts().2 + 1, Ordering::Release);
+    probe.hold_after(0);
     std::thread::scope(|scope| {
         let worker =
             scope.spawn(|| member.receive_cancellable(&revoked, &NativeTransferControl::new()));
         probe.wait();
         let response = session.request("POST", "/v3/auth/logout").send().unwrap();
         assert!(response.status().is_success());
-        probe.resume();
+        probe.gate.resume();
         let result = worker.join().unwrap();
         assert!(
             matches!(
