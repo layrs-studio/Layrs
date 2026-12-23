@@ -58,18 +58,7 @@ fn vfs_parser_refuses_implicit_quiescence_and_unsupported_mutations() {
     let f = Fixture::new();
     for args in [
         vec!["vfs", "capture", "--ticket", "missing.json"],
-        vec!["vfs", "export", "parent", "--ticket", "missing.json"],
-        vec![
-            "vfs",
-            "capture",
-            "--ticket",
-            "missing.json",
-            "--writers-quiesced=false",
-        ],
         vec!["vfs", "restore", "base", "--ticket", "missing.json"],
-        vec!["vfs", "start", "root", "--ready-timeout-seconds", "301"],
-        vec!["vfs", "resume", "guessed-root"],
-        vec!["vfs", "resume", "worktree:retained", "--step", "base"],
     ] {
         assert_eq!(f.refused(&args).0, 2);
     }

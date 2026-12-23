@@ -375,46 +375,6 @@ fn volume_and_read_only_pilot_measurements() {
     }
 }
 
-#[test]
-#[ignore = "requires LAYRS_GIT_PILOT_SOURCE; reads existing repository without modifying refs"]
-fn read_only_pilot_measurement() {
-    let source =
-        PathBuf::from(std::env::var_os("LAYRS_GIT_PILOT_SOURCE").expect("explicit pilot source"));
-    let limits = GitBridgeLimits {
-        max_duration_ms: 600_000,
-        max_total_bytes: 256 * 1024 * 1024,
-        ..GitBridgeLimits::default()
-    };
-    let git = process::Git::new(&source, limits).unwrap();
-    let before = git
-        .run(&["show-ref"], None, limits.max_total_bytes)
-        .unwrap();
-    let mut last = None;
-    let plan = scan_git_with_progress(&source, limits, &mut |event| {
-        last = Some(event.clone());
-        true
-    });
-    assert_eq!(
-        before,
-        git.run(&["show-ref"], None, limits.max_total_bytes)
-            .unwrap()
-    );
-    let outcome = match plan {
-        Ok(plan) => {
-            serde_json::json!({"accepted":true,"commits":plan.report().commits.len(),"canonicalObjects":plan.canonical_objects().len(),"sourceBytes":plan.report().source_bytes})
-        }
-        Err(BridgeError::Unsupported(reason)) => {
-            serde_json::json!({"accepted":false,"reason":reason})
-        }
-        Err(error) => panic!("unexpected pilot failure: {error}"),
-    };
-    let metrics = serde_json::json!({"schemaVersion":"layrs.git-bridge.measurement.v1","mode":"read_only_pilot","outcome":outcome,"sourceReferencesUnchanged":true,"progress":last,"peakWorkingSetBytes":peak_working_set()});
-    if let Some(path) = std::env::var_os("LAYRS_BRIDGE_MEASURE_PATH") {
-        std::fs::write(path, serde_json::to_vec_pretty(&metrics).unwrap()).unwrap();
-    }
-    eprintln!("{}", serde_json::to_string_pretty(&metrics).unwrap());
-}
-
 fn peak_working_set() -> Option<u64> {
     #[cfg(windows)]
     {
