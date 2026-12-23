@@ -108,6 +108,7 @@ impl Endpoint {
             assert!(plan.missing_objects.is_empty());
             return false;
         };
+        assert_eq!(plan.upload_capabilities.len(), 1);
         let upload = self.http.put(&capability.upload_url);
         let response = upload.bearer_auth(&capability.token).body(bytes).send();
         let status = response.unwrap().status();

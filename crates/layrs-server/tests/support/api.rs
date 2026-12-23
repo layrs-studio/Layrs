@@ -70,17 +70,30 @@ impl Api {
     }
 }
 
-/// Sends a request built by the caller.
+/// Sends a request built by the caller. A reply has no body or a JSON one,
+/// except the plain text of a 422, which the JSON extractor answers.
 pub async fn respond(router: &Router, request: Request<Body>) -> Reply {
     let label = format!("{} {}", request.method(), request.uri());
     let response = router.clone().oneshot(request).await.unwrap();
     let (parts, body) = response.into_parts();
     let bytes = to_bytes(body, 2 * 1024 * 1024).await.unwrap();
+    let text = parts.headers.get("content-type").is_some_and(|kind| {
+        parts.status == StatusCode::UNPROCESSABLE_ENTITY
+            && kind.as_bytes().starts_with(b"text/plain")
+    });
+    let body = if bytes.is_empty() || text {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+            let text = String::from_utf8_lossy(&bytes);
+            panic!("{label}: {} {error}: {text}", parts.status)
+        })
+    };
     Reply {
         request: label,
         status: parts.status,
         headers: parts.headers,
-        body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        body,
     }
 }
 

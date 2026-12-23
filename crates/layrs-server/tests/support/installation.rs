@@ -229,7 +229,7 @@ impl Installation {
     pub async fn account(&self, owner: &Api, name: &str) -> Account {
         let login = format!("{}@example.com", name.to_lowercase());
         let request = json!({"login":login,"password":PASSWORD,"displayName":name});
-        owner
+        let created = owner
             .post("/v3/auth/accounts", request)
             .await
             .expect(StatusCode::CREATED);
@@ -238,6 +238,7 @@ impl Installation {
             password: PASSWORD.into(),
         };
         let session = self.identity.login(credentials).await.unwrap();
+        assert_eq!(created["principalId"], session.principal_id.as_str());
         Account {
             principal_id: session.principal_id,
             api: owner.with_token(&session.access_token),
