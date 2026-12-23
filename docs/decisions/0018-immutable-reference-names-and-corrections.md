@@ -34,9 +34,9 @@ Le nom seul ne suffit donc jamais à autoriser publication ou révocation.
 Les entrées invalides et versions déjà visibles sont refusées avant la capture
 automatique. Une création valide capture le travail courant, puis accepte le
 nouvel objet et la View par comparaison de l'état attendu. Les règles de rétention
-de T8 incluent les références historiques ; cette décision n'atteste pas une
+incluent les références historiques ; cette décision n'atteste pas une
 implémentation de GC.
 
 Preuves : deux tests `native_references` (ambiguïté, hide/show, correction par
 nouvelle version, réouverture, fsck, refus sans capture). Publication/révocation
-immutable : recette HTTPS/PostgreSQL du journal T3 et ADR 0016.
+immutable : recette HTTPS/PostgreSQL `native_clients_v3` et ADR 0016.

@@ -65,6 +65,6 @@ HTTPS/PostgreSQL `LAYRS_TEST_DURABLE_DOWNLOAD_ONLY=1` dans
 réutilisé, bearer refusé, mutation réelle epoch, corruption et absence de Store
 avant fermeture. Le lot complémentaire `LAYRS_TEST_TRANSFER_RESTART_ONLY=1`
 qualifie séparément l'expiration chronologique et les arrêts de processus aux
-frontières transaction/reçu ; voir le journal T4 pour le résultat exact. Les
+frontières transaction/reçu. Les
 arrêts forcés à chaque instruction filesystem et redémarrages serveur restent
 des preuves distinctes.

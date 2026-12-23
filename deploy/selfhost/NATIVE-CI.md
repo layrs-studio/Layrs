@@ -41,6 +41,5 @@ secrets. Le journal de démarrage reste privé en cas d'échec.
 nettoyage, sans navigateur. Exécuté localement avec succès le 20 septembre 2026,
 ainsi que les contrôles TLS/origine de l'API du proxy. La collecte du test Web
 réussit ; **le navigateur Web CI n'a pas été exécuté dans cette session locale**.
-Les preuves Desktop natives locales figurent dans les journaux T1/T5/T8.
 `nativeProofSeed` fournit des données de preuve synthétiques via la vraie API ;
 il ne remplace pas la recette séparée du runner Docker.

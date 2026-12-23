@@ -1,6 +1,6 @@
 # Parcours natifs actuellement raccordés
 
-Mis à jour le 6 octobre 2026. Les limites et validations détaillées se trouvent
+Mis à jour le 6 octobre 2026. Les limites se trouvent
 dans [l’état courant](STATUS.md) et le [registre de livraison](design/redesign/03-delivery.md).
 Ce guide décrit les parcours disponibles dans les sources ; il ne constitue
 pas une annonce de disponibilité générale.
@@ -204,16 +204,14 @@ L'import conserve une provenance explicite et ne remplace pas le checkout couran
 
 La progression est écrite sur stderr ; stdout conserve l'enveloppe JSON. `--resume` exige la destination et le plan exacts de l'export interrompu ; il ne transforme pas un dépôt arbitraire en destination autorisée. Les filtres `operation-history --actor ACTOR_ID --since RFC3339 --until RFC3339` portent sur les Operations locales. Les bornes temporelles sont inclusives et comparent les instants, indépendamment du fuseau ; les Steps anonymes ne reçoivent pas de date artificielle.
 
-Le scan/export Git dispose de 60 secondes par défaut, réglables par `--timeout-seconds N` (1 à 86 400). L’export de 2 000 commits a été mesuré à 15,246 secondes après passage au format pack Git ; la mesure précédente de 278,687 secondes reste conservée dans T7. Ces mesures synthétiques ne garantissent pas un délai pour tout dépôt. L'installation atomique native après le scan possède ses propres limites d'admission et n'est pas couverte par ce délai Git.
+Le scan/export Git dispose de 60 secondes par défaut, réglables par `--timeout-seconds N` (1 à 86 400). L’export de 2 000 commits a été mesuré à 15,246 secondes après passage au format pack Git. Cette mesure synthétique ne garantit pas un délai pour tout dépôt. L'installation atomique native après le scan possède ses propres limites d'admission et n'est pas couverte par ce délai Git.
 
 ## Limites encore ouvertes
 
-Les mesures de temps, mémoire et concurrence sont consignées dans
-[la recette de volumes](plans/pme/measurements/T8-local-volumes.md), avec leur
-configuration et leurs limites.
+La liste complète est dans le [travail ouvert](plans/open-work.md).
 
 - Changements fichier/dossier et symlinks Linux matérialisés avec sauvegarde et reprise, y compris après interruption. Modifications de symlinks refusées sous Windows/macOS ; bit exécutable non matérialisable sous Windows.
-- Capture et restauration en flux bornées à 100 000 entrées, dossiers compris, 1 GiB par fichier et 4 GiB de contenu par projection. Les parcours locaux de 1 GiB sont qualifiés Windows/Linux ; les parcours HTTPS complets de 100 MiB et 1 GiB sont qualifiés sous Windows, avec modification incrémentale et restauration exactes. Mesures et limites dans les journaux T4/T8 ; les temps observés ne garantissent pas ceux d'une installation en production.
+- Capture et restauration en flux bornées à 100 000 entrées, dossiers compris, 1 GiB par fichier et 4 GiB de contenu par projection. Les parcours locaux de 1 GiB sont qualifiés Windows/Linux ; les parcours HTTPS complets de 100 MiB et 1 GiB sont qualifiés sous Windows, avec modification incrémentale et restauration exactes. Le [guide de tests](development/testing.md#large-files-over-https) décrit la recette ; les temps observés ne garantissent pas ceux d'une installation en production.
 - Les budgets de vérification du contenu historique restent bornés : 4 GiB logiques par parcours, 256 MiB de métadonnées, 64 MiB par objet. Les versions distinctes et reconstructions répétées consomment ce budget même si leurs chunks sont dédupliqués ; le dépasser entraîne un refus explicite. Ce ne sont pas des quotas de disque ni une garantie pour un historique arbitrairement volumineux.
 - Les gros diffs affichent chemins, identités, tailles et modes sans charger tout le texte ; le rendu détaillé est conservé pour les comparaisons totalisant au plus 8 MiB. Les API historiques retournant tous les octets et la résolution sémantique gardent leurs propres limites de 64/256 MiB.
 - Lens WASM isolée et reçus testés sous Windows et Linux x86_64 ; distribution signée, recette macOS et pilote PME externe restent à effectuer.

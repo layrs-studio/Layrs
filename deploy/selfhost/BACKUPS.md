@@ -58,5 +58,3 @@ hôte, récupération d'une copie externe, démarrage/readiness et bascule du tr
 elles ne constituent pas un RTO de service ni un SLA d'entreprise. Aucun objectif
 RPO/RTO de production n'est annoncé. Refaire la mesure avec le volume, le matériel,
 la copie externe et le scénario d'incident réellement prévus avant d'en fixer un.
-
-[Mesure structurée et périmètre exact](../../docs/plans/pme/measurements/T8-backup-restore-2026-09-20.json).

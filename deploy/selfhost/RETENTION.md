@@ -64,7 +64,7 @@ Les comptes, tokens, générations de révocation, devices et journaux SQL ne so
 
 ## Frontière locale : Operations, Worktrees et reprises
 
-Ces racines locales ne sont pas exportées comme autorité serveur : [ADR 0011](../../docs/decisions/0011-sync-v3-multi-head-transactions.md). Elles doivent néanmoins figurer dans l'inventaire T8 global pour ne pas confondre un futur collecteur serveur et un collecteur de poste.
+Ces racines locales ne sont pas exportées comme autorité serveur : [ADR 0011](../../docs/decisions/0011-sync-v3-multi-head-transactions.md). Elles doivent néanmoins figurer dans l'inventaire global pour ne pas confondre un futur collecteur serveur et un collecteur de poste.
 
 [repository.rs::rebuild_gc_roots](../../crates/layrs-store-local/src/scm_v1/repository.rs) retient actuellement : Products admis, Views courantes, têtes d'Operations, **toutes** les Operations et leurs Views, anciens/nouveaux Steps des rewrites, View/Step de base/Tree matérialisé de chaque Worktree, cibles des Markers/Releases, observations et `object_pins`. Le calcul de [fsck/graphs.rs](../../crates/layrs-store-local/src/scm_v1/fsck/graphs.rs) compare ces racines aux attentes indépendantes avant de parcourir les arêtes ; son inventaire d'inaccessibilité n'est pas une autorisation de suppression.
 

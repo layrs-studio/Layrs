@@ -51,7 +51,7 @@ for supervised semantic execution; the pure/structural engine remains separate.
 Tests cover memory exhaustion, exact/unraisable limits, process-creation refusal,
 deadline/output/input, parent death, image seals/replacement/symlinks, exact guest
 output, pins and long lines. Linux recipes run in a network-disabled Docker
-container with read-only sources; see [T2 journal](../../docs/plans/pme/journal/T2.md).
+container with read-only sources.
 
 Kernel contracts: [resource limits](https://man7.org/linux/man-pages/man2/getrlimit.2.html),
 [seccomp](https://man7.org/linux/man-pages/man2/seccomp.2.html),

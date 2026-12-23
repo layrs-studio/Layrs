@@ -189,9 +189,8 @@ temporaire, importe puis réexporte le dépôt. `LAYRS_GIT_PILOT_SOURCE` ajoute 
 lecture seule du dépôt choisi ; `LAYRS_BRIDGE_MEASURE_PATH` reçoit le rapport JSON.
 `LAYRS_BRIDGE_KEEP_FIXTURE=1` conserve explicitement la fixture de cette recette
 et affiche son chemin, pour répéter seulement l'export sans réimporter.
-Lancer explicitement avec `-- --ignored --nocapture`. Mesures et limites observées
-sont consignées dans `docs/plans/pme/journal/T7.md` ; aucun engagement de performance
-n'en découle. Le pic mémoire Windows mesure seulement le processus Rust de test,
+Lancer explicitement avec `-- --ignored --nocapture`. Ses mesures n'engagent pas
+de performance. Le pic mémoire Windows mesure seulement le processus Rust de test,
 pas les sous-processus Git ni une limite globale de mémoire.
 
 Références du prototype : [git-cat-file](https://git-scm.com/docs/git-cat-file),

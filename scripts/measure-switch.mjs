@@ -11,7 +11,7 @@ import { cpus, platform, release, totalmem } from "node:os";
 import { performance } from "node:perf_hooks";
 
 const binary = resolve(process.argv[2] || `target/release/layrs${process.platform === "win32" ? ".exe" : ""}`);
-const reportPath = resolve(process.argv[3] || "docs/plans/pme/measurements/switch.json");
+const reportPath = resolve(process.argv[3] || "target/switch.json");
 const base = resolve(process.argv[4] || `../tmp/layrs-switch-${randomUUID()}`);
 const counts = (process.argv[5] || "1000,10000").split(",").map(Number);
 if (counts.some(n => !Number.isSafeInteger(n) || n < 1000 || n > 100000 || n % 1000)) {

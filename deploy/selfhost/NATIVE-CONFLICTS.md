@@ -77,7 +77,7 @@ effectivement exécuté ; écrire une recette ne signifie pas qu'elle a passé.
 Dernière suite commune **PASS 297,84 s** : elle comprend aussi le déplacement
 d'un dossier, les quatre placements couplés, clone/réouverture/résolution sur
 le second Store et retour au premier, plus quatre falsifications de renommage.
-La revue T5 y refuse les versions encore conflictuelle et partielle malgré
+La revue y refuse les versions encore conflictuelle et partielle malgré
 approbation ; la version finale exige une nouvelle approbation exacte.
 Cette recette de revue n'invente ni exécution CI ni preuve : sa protection
 isole les règles d'approbation et de refus des conflits.
@@ -89,4 +89,3 @@ isole les règles d'approbation et de refus des conflits.
 - [Validation des renommages](../../crates/layrs-store-server/src/v3/closure/renames.rs)
 - [Recette TLS renommages](../../crates/layrs-server/tests/support/rename_conflict_drill.rs)
 - [Recette TLS](../../crates/layrs-server/tests/support/semantic_conflict_drill.rs)
-- [Journal T4](../../docs/plans/pme/journal/T4.md)

@@ -1,7 +1,8 @@
 # Native collaboration API v1
 
-Implementation in progress (T5/T6). This document defines the server-side contract;
-it is not evidence that every endpoint/UI is already delivered.
+This document defines the server-side contract; it is not evidence that every
+endpoint/UI is already delivered. See the
+[delivery registry](../design/redesign/03-delivery.md).
 
 Reviews use immutable canonical **Evidence** documents, referenced by rebuildable
 PostgreSQL projections. They do not introduce an undeclared variant into the closed
@@ -61,8 +62,6 @@ canonical native IDs; mutation idempotency keys must be 16–128 ASCII character
 - `/v3/spaces/:space/runs`: start exact-Step runs and submit bounded completion.
 - `/v3/spaces/:space/notifications`: app-local, ordered, deduplicated notifications
   with a per-Principal read watermark.
-
-Endpoint implementation and real integration proofs are tracked in journals T5/T6.
 
 `GET /runs/:run` returns runId, stepId, recipeObjectId, runnerPrincipalId,
 proofObjectId, outcome, expiresAt, completedAt, native product and evidence

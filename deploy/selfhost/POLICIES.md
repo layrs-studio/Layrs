@@ -56,7 +56,7 @@ aperçu. Recharger les équipes après restauration des rôles gérés.
 
 La surface Web affiche le mode courant ; l’application de la politique avec
 journal de reprise est disponible dans la CLI et Desktop. Les parcours sont
-qualifiés séparément dans les journaux T4/T8 ; une compilation Web ne constitue
+qualifiés séparément ; une compilation Web ne constitue
 pas une recette navigateur.
 
 ## Créer des règles personnalisées
