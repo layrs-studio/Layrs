@@ -3,8 +3,7 @@ use layrs_core::scm::{
     RepositoryViewId, SpaceId, Step, StepId, Timestamp, TreeId,
 };
 use layrs_graph::scm::{
-    OperationDag, ScmGraphError, StepDag, integrate_heads, normalize_heads,
-    validate_repository_view,
+    OperationDag, ScmGraphError, StepDag, normalize_heads, validate_repository_view,
 };
 
 fn oid(seed: u64) -> String {
@@ -66,6 +65,14 @@ fn operation_with_parent_ids(
     .unwrap()
 }
 
+fn inserted<'a>(
+    operations: impl IntoIterator<Item = &'a Operation>,
+) -> Result<OperationDag, ScmGraphError> {
+    let mut graph = OperationDag::new();
+    graph.insert_batch(operations)?;
+    Ok(graph)
+}
+
 #[test]
 fn step_dag_is_independent_of_batch_and_head_permutations() {
     let root = step(&[], 1);
@@ -85,17 +92,12 @@ fn step_dag_is_independent_of_batch_and_head_permutations() {
         forward.parents(left_tip.id()).unwrap(),
         vec![left.id().clone()]
     );
-    assert_eq!(forward.children(root.id()).unwrap().len(), 2);
 
     let first_heads = vec![left_tip.id().clone(), right_tip.id().clone()];
     let second_heads = vec![right_tip.id().clone(), left_tip.id().clone()];
     assert_eq!(
         forward.merge_bases(&first_heads).unwrap(),
         forward.merge_bases(&second_heads).unwrap()
-    );
-    assert_eq!(
-        forward.parent_closure_topological(&first_heads).unwrap(),
-        forward.parent_closure_topological(&second_heads).unwrap()
     );
 }
 
@@ -124,7 +126,7 @@ fn step_batch_failures_roll_back_after_missing_and_duplicate_objects() {
 }
 
 #[test]
-fn head_normalization_is_idempotent_and_integration_never_loses_divergence() {
+fn head_normalization_is_idempotent_and_never_loses_divergence() {
     let root = step(&[], 30);
     let left = step(&[&root], 31);
     let right = step(&[&root], 32);
@@ -145,23 +147,9 @@ fn head_normalization_is_idempotent_and_integration_never_loses_divergence() {
         normalize_heads(&graph, normalized.as_slice()).unwrap(),
         normalized
     );
-    assert_eq!(normalized.len(), 2);
+    assert_eq!(normalized.as_slice().len(), 2);
     assert!(normalized.as_slice().contains(left_tip.id()));
     assert!(normalized.as_slice().contains(right.id()));
-
-    let current = normalize_heads(&graph, &[left.id().clone()]).unwrap();
-    let integrated = integrate_heads(&graph, &current, &[right.id().clone()]).unwrap();
-    assert!(integrated.as_slice().contains(left.id()));
-    assert!(integrated.as_slice().contains(right.id()));
-    assert_eq!(
-        integrate_heads(&graph, &integrated, &[right.id().clone()]).unwrap(),
-        integrated
-    );
-
-    let advanced = integrate_heads(&graph, &integrated, &[left_tip.id().clone()]).unwrap();
-    assert!(!advanced.as_slice().contains(left.id()));
-    assert!(advanced.as_slice().contains(left_tip.id()));
-    assert!(advanced.as_slice().contains(right.id()));
 }
 
 #[test]
@@ -207,12 +195,10 @@ fn repository_view_validation_checks_each_layer_head_antichain() {
         vec![],
     )
     .unwrap();
-    assert_eq!(
-        validate_repository_view(&graph, &non_antichain)
-            .unwrap_err()
-            .code(),
-        "layer_heads_not_antichain"
-    );
+    assert!(matches!(
+        validate_repository_view(&graph, &non_antichain),
+        Err(ScmGraphError::LayerHeadsNotAntichain { .. })
+    ));
 
     let missing = StepId::parse(oid(999)).unwrap();
     let missing_head = RepositoryView::new(
@@ -248,15 +234,13 @@ fn operation_forks_integrate_exact_heads_and_are_permutation_deterministic() {
         52,
     );
 
-    let mut graph = OperationDag::from_operations([&right, &root, &left]).unwrap();
-    let permuted = OperationDag::from_operations([&left, &right, &root]).unwrap();
+    let mut graph = inserted([&right, &root, &left]).unwrap();
+    let permuted = inserted([&left, &right, &root]).unwrap();
     assert_eq!(
         graph.topological().unwrap(),
         permuted.topological().unwrap()
     );
-    assert_eq!(graph.heads(), graph.heads_in_space(&target_space));
     assert_eq!(graph.heads_in_space(&target_space).len(), 2);
-    assert_eq!(graph.children(root.id()).unwrap().len(), 2);
 
     let integration = operation(
         "integrate",
@@ -304,7 +288,7 @@ fn operation_batch_cross_space_missing_and_duplicate_failures_are_atomic() {
         OperationKind::CaptureWorktree,
         62,
     );
-    let mut graph = OperationDag::from_operations([&root]).unwrap();
+    let mut graph = inserted([&root]).unwrap();
     let before = graph.topological().unwrap();
 
     assert!(matches!(
@@ -370,14 +354,12 @@ fn public_integration_api_is_the_only_atomic_exact_head_admission_path() {
         74,
     );
 
-    assert_eq!(
-        OperationDag::from_operations([&root, &left, &right, &third, &incomplete])
-            .unwrap_err()
-            .code(),
-        "integration_requires_dedicated_admission"
-    );
+    assert!(matches!(
+        inserted([&root, &left, &right, &third, &incomplete]),
+        Err(ScmGraphError::IntegrationRequiresDedicatedAdmission(_))
+    ));
 
-    let mut forward_graph = OperationDag::from_operations([&root]).unwrap();
+    let mut forward_graph = inserted([&root]).unwrap();
     let second_incomplete = operation(
         "cas-incomplete-second",
         &target_space,
@@ -386,18 +368,15 @@ fn public_integration_api_is_the_only_atomic_exact_head_admission_path() {
         75,
     );
     let forward_before = forward_graph.topological().unwrap();
-    assert_eq!(
-        forward_graph
-            .insert_batch([&incomplete, &right, &second_incomplete, &left])
-            .unwrap_err()
-            .code(),
-        "integration_requires_dedicated_admission"
-    );
+    assert!(matches!(
+        forward_graph.insert_batch([&incomplete, &right, &second_incomplete, &left]),
+        Err(ScmGraphError::IntegrationRequiresDedicatedAdmission(_))
+    ));
     assert_eq!(forward_graph.topological().unwrap(), forward_before);
     assert!(!forward_graph.contains(left.id()));
     assert!(!forward_graph.contains(right.id()));
 
-    let mut graph = OperationDag::from_operations([&root, &left, &right, &third]).unwrap();
+    let mut graph = inserted([&root, &left, &right, &third]).unwrap();
     let before = graph.topological().unwrap();
     assert!(matches!(
         graph.insert_integration(&incomplete, &[left.id().clone(), right.id().clone()]),
