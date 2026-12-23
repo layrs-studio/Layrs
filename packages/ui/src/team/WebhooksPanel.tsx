@@ -8,6 +8,7 @@ import { useToast } from "../components/Toast";
 import { when } from "./time";
 import { ConfirmDialog, type Confirmation } from "./ConfirmDialog";
 import { describeError } from "./errors";
+import { FormDialog } from "./FormDialog";
 import { SecretReveal, type RevealedSecret } from "./SecretReveal";
 import { eventLabels, webhookEvents, type Delivery, type TeamTransport, type Webhook } from "./types";
 import { useTask } from "./useTask";
@@ -219,13 +220,10 @@ function CreateWebhook({
 }) {
   const [url, setUrl] = useState("");
   const [events, setEvents] = useState<string[]>(["review.proposed", "proof.completed"]);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
   useEffect(() => {
     if (!open) return;
     setUrl("");
     setEvents(["review.proposed", "proof.completed"]);
-    setError("");
   }, [open]);
   let urlError: string | undefined;
   try {
@@ -238,65 +236,48 @@ function CreateWebhook({
   const invalid = !url ? "Indiquez l’adresse du récepteur." : urlError ?? (!events.length ? "Choisissez au moins un événement." : events.length > 8 ? "Huit événements au plus." : undefined);
 
   async function submit() {
-    setBusy(true);
-    setError("");
-    try {
-      const value = await administration<{ webhookId: string; secret: string; secretGeneration: number }>({ action: "createWebhook", request: { url, eventKinds: events } });
-      onCreated(value, url);
-      onClose();
-    } catch (cause) {
-      setError(describeError(cause, "Le webhook n’a pas été créé."));
-    } finally {
-      setBusy(false);
-    }
+    const value = await administration<{ webhookId: string; secret: string; secretGeneration: number }>({ action: "createWebhook", request: { url, eventKinds: events } });
+    onCreated(value, url);
+    onClose();
   }
 
   return (
-    <Dialog
+    <FormDialog
       open={open}
-      onClose={() => !busy && onClose()}
-      dismissible={!busy}
+      onClose={onClose}
       title="Nouveau webhook"
       description={`Projet ${projectName}. Seuls les événements postérieurs à la création sont envoyés.`}
-      footer={
-        <>
-          <Button onClick={onClose} disabled={busy}>
-            Annuler
-          </Button>
-          <Button variant="primary" busy={busy} busyLabel="Création…" disabledReason={invalid} onClick={() => void submit()}>
-            Créer le webhook
-          </Button>
-        </>
-      }
+      submitLabel="Créer le webhook"
+      busyLabel="Création…"
+      disabledReason={invalid}
+      onSubmit={submit}
+      failure="Le webhook n’a pas été créé."
     >
-      <div className="team-form">
-        <TextField
-          label="Adresse HTTPS du récepteur"
-          type="url"
-          value={url}
-          maxLength={2048}
-          placeholder="https://outils.exemple/webhooks/layrs"
-          error={urlError}
-          onChange={(event) => setUrl(event.target.value.trim())}
-        />
-        <fieldset className="team-choices team-choices--compact">
-          <legend className="layrs-field__label">Événements transmis ({events.length}/8)</legend>
-          {webhookEvents.map((kind) => (
-            <label key={kind} className="team-check">
-              <input
-                type="checkbox"
-                checked={events.includes(kind)}
-                disabled={!events.includes(kind) && events.length >= 8}
-                onChange={(event) => setEvents(event.target.checked ? [...events, kind] : events.filter((item) => item !== kind))}
-              />
-              {eventLabels[kind]}
-            </label>
-          ))}
-        </fieldset>
-        <p className="team-muted team-small">Le secret de signature s’affichera une seule fois après la création.</p>
-        {error && <Banner tone="danger">{error}</Banner>}
-      </div>
-    </Dialog>
+      <TextField
+        label="Adresse HTTPS du récepteur"
+        type="url"
+        value={url}
+        maxLength={2048}
+        placeholder="https://outils.exemple/webhooks/layrs"
+        error={urlError}
+        onChange={(event) => setUrl(event.target.value.trim())}
+      />
+      <fieldset className="team-choices team-choices--compact">
+        <legend className="layrs-field__label">Événements transmis ({events.length}/8)</legend>
+        {webhookEvents.map((kind) => (
+          <label key={kind} className="team-check">
+            <input
+              type="checkbox"
+              checked={events.includes(kind)}
+              disabled={!events.includes(kind) && events.length >= 8}
+              onChange={(event) => setEvents(event.target.checked ? [...events, kind] : events.filter((item) => item !== kind))}
+            />
+            {eventLabels[kind]}
+          </label>
+        ))}
+      </fieldset>
+      <p className="team-muted team-small">Le secret de signature s’affichera une seule fois après la création.</p>
+    </FormDialog>
   );
 }
 

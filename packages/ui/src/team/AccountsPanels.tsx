@@ -6,7 +6,7 @@ import { Dialog } from "../components/Dialog";
 import { PasswordField, SelectField, TextField } from "../components/Field";
 import { useToast } from "../components/Toast";
 import { ConfirmDialog, type Confirmation } from "./ConfirmDialog";
-import { describeError } from "./errors";
+import { FormDialog } from "./FormDialog";
 import { SecretReveal, type RevealedSecret } from "./SecretReveal";
 import { accountKinds, type Account, type TeamTransport } from "./types";
 import { useTask } from "./useTask";
@@ -127,13 +127,10 @@ function CreateAccount({ open, onClose, administration, onCreated }: { open: boo
   const [displayName, setDisplayName] = useState("");
   const [login, setLogin] = useState("");
   const [password, setPassword] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
   useEffect(() => {
     setDisplayName("");
     setLogin("");
     setPassword("");
-    setError("");
   }, [open]);
   // The initial password never lingers in memory.
   useEffect(() => {
@@ -151,38 +148,27 @@ function CreateAccount({ open, onClose, administration, onCreated }: { open: boo
         : undefined;
 
   async function submit() {
-    setBusy(true);
-    setError("");
     try {
       await administration({ action: "createAccount", request: { login: normalized, displayName: displayName.trim(), password } });
       toast.show({ tone: "success", title: "Compte créé", description: `${displayName.trim()} · transmettez le mot de passe initial par votre canal sécurisé habituel.` });
       onCreated();
       onClose();
-    } catch (cause) {
-      setError(describeError(cause, "Le compte n’a pas été créé (identifiant peut-être déjà utilisé)."));
     } finally {
       setPassword("");
-      setBusy(false);
     }
   }
 
   return (
-    <Dialog
+    <FormDialog
       open={open}
-      onClose={() => !busy && onClose()}
-      dismissible={!busy}
+      onClose={onClose}
       title="Créer un compte"
       description="Compte humain de l’instance. Il ne donne accès à aucun projet tant qu’il n’y est pas invité."
-      footer={
-        <>
-          <Button onClick={onClose} disabled={busy}>
-            Annuler
-          </Button>
-          <Button variant="primary" busy={busy} busyLabel="Création…" disabledReason={invalid} onClick={() => void submit()}>
-            Créer le compte
-          </Button>
-        </>
-      }
+      submitLabel="Créer le compte"
+      busyLabel="Création…"
+      disabledReason={invalid}
+      onSubmit={submit}
+      failure="Le compte n’a pas été créé (identifiant peut-être déjà utilisé)."
     >
       <form className="team-form" autoComplete="off" onSubmit={(event) => event.preventDefault()}>
         <TextField label="Nom affiché" maxLength={128} value={displayName} onChange={(event) => setDisplayName(event.target.value)} />
@@ -195,9 +181,8 @@ function CreateAccount({ open, onClose, administration, onCreated }: { open: boo
           value={password}
           onChange={(event) => setPassword(event.target.value)}
         />
-        {error && <Banner tone="danger">{error}</Banner>}
       </form>
-    </Dialog>
+    </FormDialog>
   );
 }
 

@@ -2,12 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Mail, UserPlus } from "lucide-react";
 import { Button } from "../components/Button";
 import { Avatar, Badge, Banner, EmptyState, Loading } from "../components/Feedback";
-import { Dialog } from "../components/Dialog";
 import { SelectField } from "../components/Field";
 import { useToast } from "../components/Toast";
 import { ago, when } from "./time";
 import { ConfirmDialog, type Confirmation } from "./ConfirmDialog";
-import { describeError } from "./errors";
+import { FormDialog } from "./FormDialog";
 import { PersonPicker } from "./PersonPicker";
 import { invitationStates, personName, type Invitation, type InvitationPage, type Person, type TeamTransport } from "./types";
 import type { Directory } from "./useDirectory";
@@ -197,8 +196,6 @@ function InviteDialog({
   const [recipient, setRecipient] = useState("");
   const [role, setRole] = useState<"member" | "auditor">("member");
   const [days, setDays] = useState(7);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
   // The same form content reuses its key, so a lost answer is retried safely.
   const pending = useRef({ signature: "", key: "" });
   const candidates = useMemo(() => {
@@ -213,7 +210,6 @@ function InviteDialog({
     setRecipient("");
     setRole("member");
     setDays(7);
-    setError("");
   }, [open]);
 
   const name = recipient ? personName(directory.people, recipient) : "";
@@ -223,79 +219,62 @@ function InviteDialog({
     const payload = { recipientPrincipalId: recipient, role, expiresInSeconds: days * 86_400 };
     const signature = JSON.stringify(payload);
     if (pending.current.signature !== signature) pending.current = { signature, key: `invite-${crypto.randomUUID()}` };
-    setBusy(true);
-    setError("");
-    try {
-      const created = await administration<Invitation>({ action: "inviteMember", request: { ...payload, idempotencyKey: pending.current.key } });
-      pending.current = { signature: "", key: "" };
-      toast.show({
-        tone: "success",
-        title: "Invitation créée",
-        description: `${name} · expire le ${when(created.expiresAt ?? expires.toISOString())}. La personne doit l’accepter depuis sa boîte de réception.`,
-      });
-      onCreated();
-      onClose();
-    } catch (cause) {
-      setError(describeError(cause, "L’invitation n’a pas été créée."));
-    } finally {
-      setBusy(false);
-    }
+    const created = await administration<Invitation>({ action: "inviteMember", request: { ...payload, idempotencyKey: pending.current.key } });
+    pending.current = { signature: "", key: "" };
+    toast.show({
+      tone: "success",
+      title: "Invitation créée",
+      description: `${name} · expire le ${when(created.expiresAt ?? expires.toISOString())}. La personne doit l’accepter depuis sa boîte de réception.`,
+    });
+    onCreated();
+    onClose();
   }
 
   return (
-    <Dialog
+    <FormDialog
       open={open}
-      onClose={() => !busy && onClose()}
-      dismissible={!busy}
+      onClose={onClose}
       size="lg"
       title="Inviter une personne"
       description={`Projet ${projectName}. La personne doit déjà avoir un compte sur cette instance.`}
-      footer={
-        <>
-          <Button onClick={onClose} disabled={busy}>
-            Annuler
-          </Button>
-          <Button variant="primary" busy={busy} busyLabel="Création…" disabledReason={!recipient ? "Choisissez la personne à inviter." : undefined} onClick={() => void submit()}>
-            Créer l’invitation
-          </Button>
-        </>
-      }
+      submitLabel="Créer l’invitation"
+      busyLabel="Création…"
+      disabledReason={!recipient ? "Choisissez la personne à inviter." : undefined}
+      onSubmit={submit}
+      failure="L’invitation n’a pas été créée."
     >
-      <div className="team-form">
-        <PersonPicker
-          label="Personne à inviter"
-          people={candidates}
-          value={recipient}
-          onChange={setRecipient}
-          exclude={self ? [self.principalId] : []}
-          hint={
-            directory.accounts.length
-              ? "Comptes actifs de l’instance (visibles car vous administrez l’instance)."
-              : "Membres actifs de l’organisation de ce projet. Pour une personne extérieure, utilisez son identifiant technique ci-dessous."
-          }
-          emptyText="Aucun compte proposé : utilisez l’identifiant technique de la personne."
-        />
-        <div className="team-grid-2">
-          <SelectField label="Droits proposés" value={role} onChange={(event) => setRole(event.target.value as "member" | "auditor")}>
-            <option value="member">Membre : consulter, publier et participer aux revues</option>
-            <option value="auditor">Lecture seule : consulter le projet et les revues</option>
-          </SelectField>
-          <SelectField label="Expiration" value={days} onChange={(event) => setDays(Number(event.target.value))} hint={`Jusqu’au ${when(expires.toISOString())} environ.`}>
-            {[1, 2, 3, 5, 7].map((value) => (
-              <option key={value} value={value}>
-                {value} jour{value > 1 ? "s" : ""}
-              </option>
-            ))}
-          </SelectField>
-        </div>
-        {recipient && (
-          <Banner tone="info" title="Ce qui va se passer">
-            {name} verra l’invitation dans sa boîte de réception. En l’acceptant avant expiration, elle obtiendra le rôle « {role === "member" ? "Membre" : "Lecture seule"} » sur{" "}
-            {projectName}. Si les droits du projet changent d’ici là, l’invitation devient caduque et devra être renouvelée.
-          </Banner>
-        )}
-        {error && <Banner tone="danger">{error}</Banner>}
+      <PersonPicker
+        label="Personne à inviter"
+        people={candidates}
+        value={recipient}
+        onChange={setRecipient}
+        exclude={self ? [self.principalId] : []}
+        hint={
+          directory.accounts.length
+            ? "Comptes actifs de l’instance (visibles car vous administrez l’instance)."
+            : "Membres actifs de l’organisation de ce projet. Pour une personne extérieure, utilisez son identifiant technique ci-dessous."
+        }
+        emptyText="Aucun compte proposé : utilisez l’identifiant technique de la personne."
+      />
+      <div className="team-grid-2">
+        <SelectField label="Droits proposés" value={role} onChange={(event) => setRole(event.target.value as "member" | "auditor")}>
+          <option value="member">Membre : consulter, publier et participer aux revues</option>
+          <option value="auditor">Lecture seule : consulter le projet et les revues</option>
+        </SelectField>
+        <SelectField label="Expiration" value={days} onChange={(event) => setDays(Number(event.target.value))} hint={`Jusqu’au ${when(expires.toISOString())} environ.`}>
+          {[1, 2, 3, 5, 7].map((value) => (
+            <option key={value} value={value}>
+              {value} jour{value > 1 ? "s" : ""}
+            </option>
+          ))}
+        </SelectField>
       </div>
-    </Dialog>
+      {recipient && (
+        <Banner tone="info" title="Ce qui va se passer">
+          {name} verra l’invitation dans sa boîte de réception. En l’acceptant avant expiration, elle obtiendra le rôle « {role === "member" ? "Membre" : "Lecture seule"} » sur{" "}
+          {projectName}. Si les droits du projet changent d’ici là, l’invitation devient caduque et devra être renouvelée.
+        </Banner>
+      )}
+    </FormDialog>
   );
 }
