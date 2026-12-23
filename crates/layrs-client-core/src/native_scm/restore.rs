@@ -466,29 +466,15 @@ impl NativeWorkspace {
     }
 
     pub fn read_step_files(&self, step: &StepId) -> Result<Vec<CheckoutEntry>> {
-        let state = self.state()?;
-        let store = self.open_store()?;
-        // Content is read from a verified copy: one readable pack suffices
-        // (council s17, B1a).
-        let reader = NativeScmReader::new(&store)?.with_positive_evidence();
-        if !reader.object_admitted_to_space(&StoreObjectId::Step(step.clone()), state.space.id())? {
-            // Beside an unreadable pack it may be there, unreadable: never
-            // "not admitted" then (council s18 r3).
-            return Err(
-                self.explain_unreadable(NativeClientError::Missing("Step admitted to this Space"))
-            );
-        }
-        let step = reader
-            .get_step(step)?
-            .ok_or(NativeClientError::Missing("Step"))?;
-        read_tree(&reader, step.root_tree_id())
+        self.read_step_files_selected(step, None)
     }
 
-    /// Verified content of only the `selected` paths of an admitted Step.
+    /// Verified content of an admitted Step: of only the `selected` paths, if
+    /// given.
     pub(super) fn read_step_files_selected(
         &self,
         step: &StepId,
-        selected: &BTreeSet<String>,
+        selected: Option<&BTreeSet<String>>,
     ) -> Result<Vec<CheckoutEntry>> {
         let state = self.state()?;
         let store = self.open_store()?;
@@ -505,7 +491,7 @@ impl NativeWorkspace {
         let step = reader
             .get_step(step)?
             .ok_or(NativeClientError::Missing("Step"))?;
-        read_tree_selected(&reader, step.root_tree_id(), Some(selected))
+        read_tree(&reader, step.root_tree_id(), selected)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -839,13 +825,10 @@ pub(super) fn snapshot_entries(entries: &[CheckoutEntry]) -> Result<PreparedSnap
     builder.finish()
 }
 
-fn read_tree(reader: &impl ScmReader, root: &TreeId) -> Result<Vec<CheckoutEntry>> {
-    read_tree_selected(reader, root, None)
-}
-
-/// As `read_tree`, but with `selected` only those paths carry content (and are
-/// returned); Trees are still walked in full so limits and order are unchanged.
-pub(super) fn read_tree_selected(
+/// Every file of a Tree. With `selected`, only those paths carry content (and
+/// are returned); Trees are still walked in full so limits and order are
+/// unchanged.
+fn read_tree(
     reader: &impl ScmReader,
     root: &TreeId,
     selected: Option<&BTreeSet<String>>,

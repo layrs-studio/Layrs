@@ -385,7 +385,7 @@ impl NativeWorkspace {
                 .filter(|path| prior.get(*path) != next.get(*path))
                 .map(|path| (*path).to_owned())
                 .collect();
-            let old = self.read_step_files_selected(&base_step(state)?, &changed)?;
+            let old = self.read_step_files_selected(&base_step(state)?, Some(&changed))?;
             // Current bytes of the changed paths only, each proven equal to
             // the projection just observed (otherwise the folder moved on).
             let current = read_changed_files(checkout.root(), &after, &changed)?;
