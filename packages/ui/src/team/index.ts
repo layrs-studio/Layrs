@@ -20,7 +20,7 @@ export { TeamsPanel } from "./TeamsPanel";
 export { TokensPanel } from "./TokensPanel";
 export { WebhooksPanel } from "./WebhooksPanel";
 export { useCapabilities } from "./useCapabilities";
-export type { Capabilities } from "./useCapabilities";
+
 export { useDirectory } from "./useDirectory";
 export type { Directory } from "./useDirectory";
 export { applyPathChange, parseRules, pathAccess, roleSummary } from "./access-model";

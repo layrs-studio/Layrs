@@ -252,7 +252,7 @@ fn pins_require_strict_sha256_digests() {
 #[test]
 fn rust_bundle_validation_matches_shared_vectors() {
     let vectors: BundleValidationVectors = serde_json::from_str(include_str!(
-        "../../../packages/lens-sdk/test/bundle-validation.vectors.json"
+        "../../../tests/fixtures/lenses/v1/bundle-validation.vectors.json"
     ))
     .expect("bundle validation vectors parse");
 
@@ -345,7 +345,7 @@ struct NamedValueVector {
 
 fn contract_negative_vectors() -> ContractNegativeVectors {
     serde_json::from_str(include_str!(
-        "../../../packages/lens-sdk/test/contract-negative.vectors.json"
+        "../../../tests/fixtures/lenses/v1/contract-negative.vectors.json"
     ))
     .expect("shared negative contract vectors parse")
 }

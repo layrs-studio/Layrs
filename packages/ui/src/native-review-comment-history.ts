@@ -2,6 +2,7 @@ export type ReviewCommentAction = {
   actionId: string; version: number; action: string; body: string; actorPrincipalId: string; createdAt: string;
   replyTo?: string | null; anchor?: { path: string; startLine: number; endLine: number } | null;
 };
+export type CommentCorrectionRequest = { idempotencyKey: string; version: number; expectedRevision: number; body: string; reason: string };
 export type CommentCorrection = {
   evidenceObjectId: string;
   record: {

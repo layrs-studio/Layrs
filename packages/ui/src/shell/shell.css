@@ -465,12 +465,6 @@
   max-width: 880px;
 }
 
-.layrs-page--full {
-  max-width: none;
-  height: 100%;
-  padding: 0;
-}
-
 .layrs-page-header {
   display: flex;
   flex-wrap: wrap;

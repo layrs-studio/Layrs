@@ -7,10 +7,6 @@ export type NativeProjectionSelection =
 
 export type ProjectionPathSemantics = "case_sensitive" | "portable_windows";
 
-export function projectionSelectionIncludes(selection: NativeProjectionSelection, path: string): boolean {
-  return projectionSelectionMatcher(selection)(path);
-}
-
 /** Compile once for a bounded registry; avoid comparing every entry to every rule. */
 export function projectionSelectionMatcher(selection: NativeProjectionSelection): (path: string) => boolean {
   if (selection.kind === "all") return () => true;

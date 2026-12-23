@@ -56,13 +56,6 @@ export interface SpaceCatalogPage {
   hasMore: boolean;
 }
 
-export interface SpaceCatalogQuery {
-  /** 1..=100, default 50. */
-  limit?: number;
-  cursor?: string;
-  contextId?: string;
-}
-
 export interface SpaceCapabilityFlags {
   open: boolean;
   browseFiles: boolean;
@@ -109,14 +102,3 @@ export interface WhoAmI {
   /** UI hint: every instance-administration endpoint rechecks it. */
   instance_administrator: boolean;
 }
-
-/** Error body shared by these routes. */
-export interface ApiErrorBody {
-  error: { code: string };
-}
-
-/** Desktop `native_remote` actions (Tauri); `root` is ignored by both. */
-export type CatalogRemoteAction =
-  | { action: "listContexts" }
-  | { action: "listSpaces"; limit?: number; cursor?: string; contextId?: string }
-  | { action: "spaceCapabilities"; space: string };

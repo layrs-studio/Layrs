@@ -23,5 +23,6 @@ preview and diff windows, and reconcile requests and responses.
   SHA-256 verification; a manifest digest supplied by a caller is not proof.
 
 The shared golden fixture lives at
-`tests/fixtures/lenses/v1/contract.golden.json`. Rust and TypeScript package
-tests serialize the same values and compare against that file.
+`tests/fixtures/lenses/v1/contract.golden.json`. The Rust contract tests
+serialize the same values and compare against that file; `schema.test.mjs`
+beside it checks the schema against the fixture and the shared vectors.

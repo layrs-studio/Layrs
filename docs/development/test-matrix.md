@@ -8,7 +8,7 @@ Les preuves sont dans [l’état courant](../STATUS.md) et le
 | Périmètre | Commande | Portée |
 | --- | --- | --- |
 | Migrations, sources, Rust, TypeScript, builds Web/Desktop | `pnpm check` | Contrôles statiques ; aucun parcours natif |
-| Packages Lens | `pnpm test:packages` | Contrats et diff des packages actuels |
+| Schéma Lens | `node --test tests/fixtures/lenses/v1/schema.test.mjs` | Schéma publié, fixture canonique et vecteurs refusés |
 | Cœur local et CLI | `pnpm test:core` | Suites Rust cœur/CLI et conservation des données |
 | Workspace PostgreSQL | `pnpm test:rust` | Base jetable obligatoire et intégrations natives explicites |
 | Serveur seul | `pnpm test:postgres` | Serveur et intégrations natives sur base isolée |

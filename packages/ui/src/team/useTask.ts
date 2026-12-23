@@ -58,5 +58,3 @@ export function useTask(scope: string) {
 
   return { run, pending, busy: pending !== null, error, setError, invalidate };
 }
-
-export type Task = ReturnType<typeof useTask>;

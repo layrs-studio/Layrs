@@ -90,12 +90,10 @@ Use `RUST_TEST_THREADS=1` until all temp-path-sensitive tests are parallel-safe.
 
 ```powershell
 pnpm check:typescript
-pnpm test:packages
 pnpm build:apps
 ```
 
-Lens package tests are separate because TypeScript compilation does not execute
-contract and diff assertions.
+`pnpm test:node` checks the published Lens schema against the shared fixtures.
 
 ## Migration Integrity
 

@@ -113,9 +113,6 @@ jobs:
       - name: Static trust gates
         run: pnpm check
 
-      - name: Lens package contract tests
-        run: pnpm test:packages
-
       # The Node script tests of `pnpm test` (scripts/test-all.mjs).
       - name: Node script tests
         run: pnpm test:node

@@ -89,11 +89,3 @@ export function useAppearance() {
   const update = useCallback((next: Partial<Appearance>) => setAppearance(next), []);
   return { appearance, persisted, setAppearance: update };
 }
-
-/** True when the OS or Layrs asks for reduced motion. */
-export function prefersReducedMotion() {
-  return (
-    current.reduceMotion ||
-    Boolean(globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches)
-  );
-}

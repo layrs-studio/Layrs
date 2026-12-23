@@ -6,11 +6,6 @@ const steps = [
     command: "pnpm",
     args: ["run", "check"]
   },
-  {
-    label: "Lens package contract tests",
-    command: "pnpm",
-    args: ["run", "test:packages"]
-  },
   // The same command runs in CI (trust-gates.yml, static gates).
   {
     label: "Node script tests",

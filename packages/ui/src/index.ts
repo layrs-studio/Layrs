@@ -1,22 +1,17 @@
-export { NativeReviewSurface } from "./native-review";
 export type { NativeReviewContext } from "./native-review-context";
-
-export { NativeAdminSurface, nativeAdminRoute } from "./native-admin";
-export type { NativeAdminCommand } from "./native-admin";
-export { NativeReleaseSurface } from "./native-release";
-export { NativeHistorySurface } from "./native-history";
+export { nativeAdminRoute } from "./native-admin-route";
+export type { NativeAdminCommand } from "./native-admin-route";
 export { NativeProjectFiles } from "./native-project-files";
 export { projectionStoreFiles, projectionCaptureMatches } from "./native-projection-store-model";
-export { validateProjectionSelection, selectedProjectionPaths, projectionSelectionIncludes } from "./native-projection-selection";
+export { validateProjectionSelection, selectedProjectionPaths } from "./native-projection-selection";
 export type { NativeProjectionSelection, ProjectionPathSemantics } from "./native-projection-selection";
 export type {NativeProjectionIdentity,NativeStoreProjection,NativeProjectionStatus,NativeCapturedProjectionPatch} from "./native-projection-store-model";
-export { NativeRemoteProjectFiles } from "./native-remote-project-files";
 export type { NativeProjectionContext, NativeProjectionPage, NativeProjectionPageRequest, NativeProjectionPageEntry, NativeProjectionTarget } from "./native-remote-project-files-model";
 export { checkNativeNamespaceMutation, nativePathKey, nativeProjectionReady, nativeProjectFileLabel } from "./native-project-files-model";
 export type { NativeProjectionAnchor, NativeProjectFile, NativePathReservation, NativeProjectFilesSnapshot, NativeNamespaceMutation, NativeNamespacePreviewRequest, NativeNamespaceCheck } from "./native-project-files-model";
 
 // Redesign foundations: appearance, routing, shell and components.
-export { APPEARANCE_STORAGE_KEY, applyAppearance, prefersReducedMotion, resolveTheme, setAppearance, useAppearance } from "./foundation/appearance";
+export { APPEARANCE_STORAGE_KEY, applyAppearance, resolveTheme, setAppearance, useAppearance } from "./foundation/appearance";
 export type { Appearance, ResolvedTheme, ThemePreference } from "./foundation/appearance";
 export { href, Link, matchRoute, navigate, segment, useLocation } from "./shell/router";
 export type { Location } from "./shell/router";
