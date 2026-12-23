@@ -1,5 +1,5 @@
 //! Selection adapters retain the existing authenticated remote mutation engine.
-use super::{remote_error, NativeRemote};
+use super::{open_projection, remote_error, NativeRemote};
 use layrs_core::projection::{PathSemantics, ProjectionSelection};
 use layrs_store_local::projection::ProjectionStore;
 use serde_json::{json, Value};
@@ -18,7 +18,7 @@ pub(super) fn expand(
     expected_generation: u64,
     additions: &ProjectionSelection,
 ) -> Result<Value, String> {
-    let store = ProjectionStore::open(root).map_err(|e| format!("projection_store_error: {e}"))?;
+    let store = open_projection(root)?;
     let (before, selection) = store.state_with_selection().map_err(|e| e.to_string())?;
     if before.generation != expected_generation {
         return Err("selection expansion generation changed".into());

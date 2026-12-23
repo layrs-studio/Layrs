@@ -4,6 +4,7 @@
 use super::{NativeDevicePoll, NativeRemote, NativeWorkspace};
 use crate::secret_store::{OsSecretStore, SecretStore};
 use layrs_core::scm::{LayerId, ObjectId, SpaceId, StepId};
+use layrs_store_local::projection::ProjectionStore;
 use layrs_sync::v3::LayerMutationMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -324,6 +325,10 @@ fn execute_remote_with_store(
             );
         }
     }
+    let register = |transfer_id: &str| {
+        super::transfer_control::register(transfer_id, remote.origin(), root, &token)
+            .map_err(remote_error)
+    };
     match request.action {
         NativeRemoteAction::Whoami => remote.whoami().map_err(remote_error),
         NativeRemoteAction::ListContexts => remote.list_contexts().map_err(remote_error),
@@ -374,9 +379,7 @@ fn execute_remote_with_store(
             name,
             transfer_id,
         } => {
-            let registration =
-                super::transfer_control::register(&transfer_id, remote.origin(), root, &token)
-                    .map_err(remote_error)?;
+            let registration = register(&transfer_id)?;
             let workspace = remote
                 .clone_into_cancellable(root, &space, &name, &registration.control)
                 .map_err(remote_error)?;
@@ -442,8 +445,7 @@ fn execute_remote_with_store(
             step,
             paths,
         } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
+            let store = open_projection(root)?;
             let version = remote
                 .observe_projection_version(&store, expected_generation, &step, &paths)
                 .map_err(remote_error)?;
@@ -453,8 +455,7 @@ fn execute_remote_with_store(
             expected_generation,
             request,
         } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
+            let store = open_projection(root)?;
             let preparation = remote
                 .prepare_projection_offline(&store, expected_generation, &request)
                 .map_err(remote_error)?;
@@ -464,36 +465,22 @@ fn execute_remote_with_store(
             expected_generation,
             preparation_id,
         } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
+            let store = open_projection(root)?;
             let preparation = remote
                 .resume_projection_offline(&store, expected_generation, &preparation_id)
                 .map_err(remote_error)?;
             Ok(json!({"status":"projectionOfflinePrepared", "preparation":preparation}))
         }
-        NativeRemoteAction::PublishProjection { patch_id, layer_id } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .publish_projection(&store, patch_id, &layer_id)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid projection publication response".into())
-        }
-        NativeRemoteAction::PublishProjectionCandidate { patch_id, layer_id } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .publish_projection_candidate(&store, patch_id, &layer_id)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid candidate publication response".into())
-        }
+        NativeRemoteAction::PublishProjection { patch_id, layer_id } => response(
+            remote.publish_projection(&open_projection(root)?, patch_id, &layer_id),
+            "invalid projection publication response",
+        ),
+        NativeRemoteAction::PublishProjectionCandidate { patch_id, layer_id } => response(
+            remote.publish_projection_candidate(&open_projection(root)?, patch_id, &layer_id),
+            "invalid candidate publication response",
+        ),
         NativeRemoteAction::ScopedReview { command } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
+            let store = open_projection(root)?;
             if remote.origin().trim_end_matches('/') != store.identity().origin {
                 return Err("projection origin mismatch".into());
             }
@@ -509,133 +496,84 @@ fn execute_remote_with_store(
             patch_id,
             layer_id,
             selection,
-        } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .preview_projection_historical_restore(&store, patch_id, &layer_id, &selection)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid partial historical restoration preview".into())
-        }
-        NativeRemoteAction::PreviewProjectionRebase { patch_id, layer_id } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .preview_projection_rebase(&store, patch_id, &layer_id)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid partial merge preview".into())
-        }
-        NativeRemoteAction::ApplyProjectionRebase { preview, choices } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .apply_projection_rebase(&store, &preview, &choices)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid partial merge result".into())
-        }
-        NativeRemoteAction::ReceiveProjection { layer_id } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .receive_projection(&store, &layer_id)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid projection receive response".into())
-        }
+        } => response(
+            remote.preview_projection_historical_restore(
+                &open_projection(root)?,
+                patch_id,
+                &layer_id,
+                &selection,
+            ),
+            "invalid partial historical restoration preview",
+        ),
+        NativeRemoteAction::PreviewProjectionRebase { patch_id, layer_id } => response(
+            remote.preview_projection_rebase(&open_projection(root)?, patch_id, &layer_id),
+            "invalid partial merge preview",
+        ),
+        NativeRemoteAction::ApplyProjectionRebase { preview, choices } => response(
+            remote.apply_projection_rebase(&open_projection(root)?, &preview, &choices),
+            "invalid partial merge result",
+        ),
+        NativeRemoteAction::ReceiveProjection { layer_id } => response(
+            remote.receive_projection(&open_projection(root)?, &layer_id),
+            "invalid projection receive response",
+        ),
         NativeRemoteAction::MigrateProjection {
             destination,
             layer_id,
         } => {
             let workspace = NativeWorkspace::discover(root).map_err(|e| e.to_string())?;
-            serde_json::to_value(
-                remote
-                    .migrate_projection_into(&workspace, Path::new(&destination), &layer_id)
-                    .map_err(remote_error)?,
+            response(
+                remote.migrate_projection_into(&workspace, Path::new(&destination), &layer_id),
+                "invalid projection migration response",
             )
-            .map_err(|_| "invalid projection migration response".into())
         }
         NativeRemoteAction::PreviewProjectionNamespace {
             expected_generation,
             mutation,
-        } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .preview_projection_namespace(&store, expected_generation, &mutation)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid namespace preview response".into())
-        }
-        NativeRemoteAction::ApplyProjectionNamespace { preview } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .apply_projection_namespace(&store, &preview)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid namespace application response".into())
-        }
+        } => response(
+            remote.preview_projection_namespace(
+                &open_projection(root)?,
+                expected_generation,
+                &mutation,
+            ),
+            "invalid namespace preview response",
+        ),
+        NativeRemoteAction::ApplyProjectionNamespace { preview } => response(
+            remote.apply_projection_namespace(&open_projection(root)?, &preview),
+            "invalid namespace application response",
+        ),
         NativeRemoteAction::PreviewProjectionDirectoryMove {
             expected_generation,
             source,
             destination,
-        } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .preview_projection_directory_move(
-                        &store,
-                        expected_generation,
-                        &source,
-                        &destination,
-                    )
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid directory preview response".into())
-        }
-        NativeRemoteAction::ApplyProjectionDirectoryMove { preview } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .apply_projection_directory_move(&store, &preview)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid directory application response".into())
-        }
+        } => response(
+            remote.preview_projection_directory_move(
+                &open_projection(root)?,
+                expected_generation,
+                &source,
+                &destination,
+            ),
+            "invalid directory preview response",
+        ),
+        NativeRemoteAction::ApplyProjectionDirectoryMove { preview } => response(
+            remote.apply_projection_directory_move(&open_projection(root)?, &preview),
+            "invalid directory application response",
+        ),
         NativeRemoteAction::PreviewProjectionRestore {
             expected_generation,
             source,
-        } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .preview_projection_restore(&store, expected_generation, &source)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid restoration preview response".into())
-        }
-        NativeRemoteAction::ApplyProjectionRestore { preview } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .apply_projection_restore(&store, &preview)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid restoration application response".into())
-        }
+        } => response(
+            remote.preview_projection_restore(
+                &open_projection(root)?,
+                expected_generation,
+                &source,
+            ),
+            "invalid restoration preview response",
+        ),
+        NativeRemoteAction::ApplyProjectionRestore { preview } => response(
+            remote.apply_projection_restore(&open_projection(root)?, &preview),
+            "invalid restoration application response",
+        ),
         action => {
             let workspace = if matches!(
                 &action,
@@ -672,13 +610,7 @@ fn execute_remote_with_store(
                     integrate,
                     transfer_id,
                 } => {
-                    let registration = super::transfer_control::register(
-                        &transfer_id,
-                        remote.origin(),
-                        root,
-                        &token,
-                    )
-                    .map_err(remote_error)?;
+                    let registration = register(&transfer_id)?;
                     let mode = if integrate {
                         LayerMutationMode::Integrate
                     } else {
@@ -689,13 +621,7 @@ fn execute_remote_with_store(
                     )
                 }
                 NativeRemoteAction::PublishCandidatesCancellable { transfer_id } => {
-                    let registration = super::transfer_control::register(
-                        &transfer_id,
-                        remote.origin(),
-                        root,
-                        &token,
-                    )
-                    .map_err(remote_error)?;
+                    let registration = register(&transfer_id)?;
                     Ok(
                         json!({"transferId":transfer_id,"receipt":remote.publish_candidates_cancellable(&workspace,&registration.control).map_err(remote_error)?}),
                     )
@@ -704,13 +630,7 @@ fn execute_remote_with_store(
                     Ok(json!({"received":remote.receive(&workspace).map_err(remote_error)?}))
                 }
                 NativeRemoteAction::ReceiveCancellable { transfer_id } => {
-                    let registration = super::transfer_control::register(
-                        &transfer_id,
-                        remote.origin(),
-                        root,
-                        &token,
-                    )
-                    .map_err(remote_error)?;
+                    let registration = register(&transfer_id)?;
                     Ok(
                         json!({"transferId":transfer_id,"received":remote.receive_cancellable(&workspace,&registration.control).map_err(remote_error)?}),
                     )
@@ -745,10 +665,10 @@ fn execute_remote_with_store(
                 NativeRemoteAction::PreviewReplacePolicyRules { policy_id, rules } => Ok(
                     json!({"preview":remote.preview_replace_policy_rules(&workspace,&policy_id,&serde_json::to_vec(&rules).map_err(|_|"invalid policy rules JSON")?).map_err(remote_error)?}),
                 ),
-                NativeRemoteAction::ReadPolicyRules {} => serde_json::to_value(
-                    remote.read_policy_rules(&workspace).map_err(remote_error)?,
-                )
-                .map_err(|_| "invalid policy rules response".into()),
+                NativeRemoteAction::ReadPolicyRules {} => response(
+                    remote.read_policy_rules(&workspace),
+                    "invalid policy rules response",
+                ),
                 NativeRemoteAction::ReadPendingPolicy {} => Ok(json!({
                     "preview": remote.pending_policy_preview(&workspace).map_err(remote_error)?
                 })),
@@ -860,6 +780,18 @@ fn validate_offline_action(action: &NativeRemoteAction) -> Result<(), String> {
         return Err("expected projection generation exceeds bound".into());
     }
     Ok(())
+}
+
+fn open_projection(root: &Path) -> Result<ProjectionStore, String> {
+    ProjectionStore::open(root).map_err(|e| format!("projection_store_error: {e}"))
+}
+
+/// The JSON of a remote answer; `invalid` reports one that has no JSON form.
+fn response(
+    answer: Result<impl Serialize, super::NativeRemoteError>,
+    invalid: &str,
+) -> Result<Value, String> {
+    serde_json::to_value(answer.map_err(remote_error)?).map_err(|_| invalid.into())
 }
 
 fn credential_key(canonical_origin: &str) -> String {
