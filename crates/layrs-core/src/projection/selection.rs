@@ -134,11 +134,6 @@ impl ProjectionSelection {
         }
     }
 
-    /// Includes ancestors needed for traversal. Platform aliases must be visited
-    /// and rejected by the namespace verifier rather than silently skipped.
-    pub fn intersects(&self, path: &str, semantics: PathSemantics) -> Result<bool> {
-        self.traversal(semantics)?.intersects(path)
-    }
     pub fn traversal(&self, semantics: PathSemantics) -> Result<SelectionTraversal> {
         let (paths, subtrees) = match self {
             Self::All => (BTreeSet::new(), BTreeSet::new()),

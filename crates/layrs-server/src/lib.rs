@@ -6,7 +6,6 @@ pub mod collaboration;
 pub mod config;
 pub mod identity;
 pub mod installation;
-pub mod lenses;
 pub mod retention;
 pub mod storage_budget;
 pub mod telemetry;

@@ -1,7 +1,6 @@
 use super::*;
 use layrs_lens_sdk::{
     LENS_CONTRACT_VERSION, LensReconcileInput, LensReconcileResultStatus, LensReconcileSide,
-    ReconcileStatus,
 };
 
 #[test]
@@ -48,58 +47,6 @@ fn manifest_matches_text_golden_contract() {
             ResolutionMethod::Both,
             ResolutionMethod::Manual,
         ]
-    );
-}
-
-#[test]
-fn preview_and_diff_remain_available_offline() {
-    let output =
-        analyze(AnalysisInput::new("artifact", b"one\ntwo\n").with_previous_bytes(b"one\nold\n"));
-
-    assert_eq!(output.preview.expect("preview").kind, PreviewKind::Text);
-    assert_eq!(output.diff.expect("diff").kind, DiffKind::TextLines);
-    assert_eq!(output.reconcile.status, ReconcileStatus::Unsupported);
-    assert_eq!(output.reconcile.summary, LEGACY_ANALYSIS_RECONCILE_SUMMARY);
-}
-
-#[test]
-fn extracts_relative_and_url_references() {
-    let text = r#"
-import "./widgets/card.ts";
-background: url('../assets/bg.png');
-mask-image: URL(icons/mask.svg);
-docs: assets/readme.md
-skip: /var/tmp/file.txt https://example.test/app.css data:image/png;base64,aa
-"#;
-
-    let refs = extract_references(text);
-
-    assert!(refs.iter().any(|reference| {
-        reference.kind == ReferenceKind::RelativePath && reference.target == "./widgets/card.ts"
-    }));
-    assert!(refs.iter().any(|reference| {
-        reference.kind == ReferenceKind::UrlFunction && reference.target == "../assets/bg.png"
-    }));
-    assert!(refs.iter().any(|reference| {
-        reference.kind == ReferenceKind::UrlFunction && reference.target == "icons/mask.svg"
-    }));
-    assert!(refs.iter().any(|reference| {
-        reference.kind == ReferenceKind::RelativePath && reference.target == "assets/readme.md"
-    }));
-    assert!(
-        !refs
-            .iter()
-            .any(|reference| reference.target == "/var/tmp/file.txt")
-    );
-    assert!(
-        !refs
-            .iter()
-            .any(|reference| reference.target.starts_with("https://"))
-    );
-    assert!(
-        !refs
-            .iter()
-            .any(|reference| reference.target.starts_with("data:"))
     );
 }
 
@@ -178,9 +125,9 @@ fn reconcile_preserves_matching_deletion_as_absent() {
     let result = reconcile_text(LensReconcileInput {
         path: None,
         media_type: Some("text/plain"),
-        base: LensReconcileSide::present(b"base\n", None),
-        ours: LensReconcileSide::absent(),
-        theirs: LensReconcileSide::absent(),
+        base: side(Some(b"base\n")),
+        ours: side(None),
+        theirs: side(None),
         ours_label: "target",
         theirs_label: "source",
     });
@@ -196,9 +143,9 @@ fn reconcile_distinguishes_empty_present_from_deletion() {
     let result = reconcile_text(LensReconcileInput {
         path: None,
         media_type: Some("text/plain"),
-        base: LensReconcileSide::absent(),
-        ours: LensReconcileSide::present(b"", None),
-        theirs: LensReconcileSide::present(b"", None),
+        base: side(None),
+        ours: side(Some(b"")),
+        theirs: side(Some(b"")),
         ours_label: "target",
         theirs_label: "source",
     });
@@ -214,9 +161,9 @@ fn reconcile_propagates_one_sided_deletion_when_other_side_is_unchanged() {
     let result = reconcile_text(LensReconcileInput {
         path: None,
         media_type: Some("text/plain"),
-        base: LensReconcileSide::present(b"base\n", None),
-        ours: LensReconcileSide::present(b"base\n", None),
-        theirs: LensReconcileSide::absent(),
+        base: side(Some(b"base\n")),
+        ours: side(Some(b"base\n")),
+        theirs: side(None),
         ours_label: "target",
         theirs_label: "source",
     });
@@ -224,58 +171,24 @@ fn reconcile_propagates_one_sided_deletion_when_other_side_is_unchanged() {
     assert!(!result.resolved.expect("resolved tombstone").exists);
 }
 
-#[test]
-fn text_lens_refuses_invalid_or_incomplete_block_methods() {
-    assert_eq!(
-        resolve_text_block_choice("base\n", "ours\n", "theirs\n", "both", None).expect("resolve"),
-        "ours\ntheirs\n"
-    );
-    assert_eq!(
-        resolve_text_block_choice("base\n", "ours\n", "theirs\n", "incoming", None)
-            .expect("incoming"),
-        "theirs\n"
-    );
-    assert!(resolve_text_block_choice("base\n", "ours\n", "theirs\n", "manual", None).is_err());
-    assert!(resolve_text_block_choice("base\n", "ours\n", "theirs\n", "base", None).is_err());
-}
-
-#[test]
-fn lens_assembles_text_resolution_from_segments() {
-    let blocks = [layrs_lens_sdk::LensBlockResolutionInput {
-        block_id: "block-1",
-        base: "base\n",
-        existing: "existing\n",
-        incoming: "incoming\n",
-        method: ResolutionMethod::Incoming,
-        manual_text: None,
-        resolved_text: None,
-    }];
-    let segments = [
-        layrs_lens_sdk::LensResolutionSegment {
-            kind: LensConflictSegmentKind::Text,
-            text: Some("before\n"),
-            block_id: None,
-        },
-        layrs_lens_sdk::LensResolutionSegment {
-            kind: LensConflictSegmentKind::Block,
-            text: None,
-            block_id: Some("block-1"),
-        },
-    ];
-
-    let content = resolve_text_conflict(&blocks, &segments).expect("resolved");
-
-    assert_eq!(content.bytes, b"before\nincoming\n");
-}
-
 fn reconcile_case(base: &[u8], existing: &[u8], incoming: &[u8]) -> LensReconcileResult {
     reconcile_text(LensReconcileInput {
         path: None,
         media_type: Some("text/plain"),
-        base: LensReconcileSide::present(base, None),
-        ours: LensReconcileSide::present(existing, None),
-        theirs: LensReconcileSide::present(incoming, None),
+        base: side(Some(base)),
+        ours: side(Some(existing)),
+        theirs: side(Some(incoming)),
         ours_label: "target",
         theirs_label: "source",
     })
+}
+
+fn side(content: Option<&[u8]>) -> LensReconcileSide<'_> {
+    let bytes = content.unwrap_or_default();
+    LensReconcileSide {
+        exists: content.is_some(),
+        bytes,
+        content_hash: None,
+        size: bytes.len() as u64,
+    }
 }

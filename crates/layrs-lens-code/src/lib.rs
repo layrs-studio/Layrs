@@ -1,18 +1,12 @@
 use layrs_lens_sdk::{
-    AnalysisInput, AnalysisOutput, Analyzer, AnalyzerContract, ArtifactKind, ArtifactMetadata,
-    DiffKind, InspectorField, InspectorValueType, LensCapability, LensManifest, LensResult,
-    MetadataValue, PreviewKind, PreviewModel, ViewerContract, infer_media_type_from_path,
+    AnalyzerContract, DiffKind, InspectorField, InspectorValueType, LensCapability, LensManifest,
+    PreviewKind, ViewerContract,
 };
-use layrs_lens_text::{diff_lines, extract_references, line_stats};
-use std::path::Path;
 
 pub const CODE_LENS_ID: &str = "layrs.code";
 pub const CODE_LENS_VERSION: &str = "1.0.0";
 pub const CODE_LENS_DIGEST: &str =
     "sha256:76b4b9f1179a6d105706684fbdbb05bf4b92a8ee367e8e7332dfed3410e74090";
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct CodeLens;
 
 /// Explicit three-way code reconciliation using exact UTF-8 lines (no AST or
 /// lossy decoding). Hosts must enforce resource limits before calling it.
@@ -32,16 +26,6 @@ pub fn reconciliation_manifest() -> LensManifest {
     result.analyzer.capabilities.push(LensCapability::Reconcile);
     result.resolution_methods = layrs_lens_text::resolution_methods();
     result
-}
-
-impl Analyzer for CodeLens {
-    fn manifest(&self) -> LensManifest {
-        manifest()
-    }
-
-    fn analyze(&self, input: AnalysisInput<'_>) -> LensResult<AnalysisOutput> {
-        Ok(analyze(input))
-    }
 }
 
 pub fn manifest() -> LensManifest {
@@ -103,102 +87,6 @@ pub fn manifest() -> LensManifest {
     .with_digest(CODE_LENS_DIGEST)
 }
 
-pub fn analyze(input: AnalysisInput<'_>) -> AnalysisOutput {
-    let text = String::from_utf8_lossy(input.bytes);
-    let utf8_lossy = matches!(text, std::borrow::Cow::Owned(_));
-    let text = text.as_ref();
-    let stats = line_stats(text, utf8_lossy);
-    let references = extract_references(text);
-    let media_type = input
-        .media_type
-        .or_else(|| infer_media_type_from_path(input.path))
-        .unwrap_or("text/plain");
-    let language = input.path.and_then(language_from_path);
-
-    let mut metadata = ArtifactMetadata::new(
-        input.artifact_id,
-        CODE_LENS_ID,
-        ArtifactKind::Code,
-        media_type,
-        input.bytes,
-    );
-    metadata.fields.insert(
-        "line_count".to_string(),
-        MetadataValue::Unsigned(stats.line_count as u64),
-    );
-    metadata.fields.insert(
-        "non_empty_line_count".to_string(),
-        MetadataValue::Unsigned(stats.non_empty_line_count as u64),
-    );
-    metadata.fields.insert(
-        "max_line_length".to_string(),
-        MetadataValue::Unsigned(stats.max_line_length as u64),
-    );
-    metadata.fields.insert(
-        "utf8_lossy".to_string(),
-        MetadataValue::Bool(stats.utf8_lossy),
-    );
-    metadata.fields.insert(
-        "reference_count".to_string(),
-        MetadataValue::Unsigned(references.len() as u64),
-    );
-    if let Some(language) = language {
-        metadata.fields.insert(
-            "language".to_string(),
-            MetadataValue::String(language.to_string()),
-        );
-    }
-
-    let mut preview = PreviewModel::new(PreviewKind::Code, "Code artifact", media_type);
-    preview.language = language.map(ToString::to_string);
-    preview.body = Some(preview_body(text));
-    preview.fields.insert(
-        "line_count".to_string(),
-        MetadataValue::Unsigned(stats.line_count as u64),
-    );
-    preview.fields.insert(
-        "reference_count".to_string(),
-        MetadataValue::Unsigned(references.len() as u64),
-    );
-
-    let diff = input.previous_bytes.map(|previous| {
-        let previous = String::from_utf8_lossy(previous);
-        diff_lines(previous.as_ref(), text)
-    });
-    let mut output = AnalysisOutput::new(metadata);
-    output.preview = Some(preview);
-    output.diff = diff;
-    output.references = references;
-    output
-}
-
-pub fn language_from_path(path: &Path) -> Option<&'static str> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    match extension.as_str() {
-        "rs" => Some("rust"),
-        "ts" | "tsx" => Some("typescript"),
-        "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
-        "json" => Some("json"),
-        "css" => Some("css"),
-        "html" | "htm" => Some("html"),
-        "toml" => Some("toml"),
-        "yaml" | "yml" => Some("yaml"),
-        "py" => Some("python"),
-        "go" => Some("go"),
-        "java" => Some("java"),
-        "kt" | "kts" => Some("kotlin"),
-        "swift" => Some("swift"),
-        "c" | "h" => Some("c"),
-        "cc" | "cpp" | "cxx" | "hpp" => Some("cpp"),
-        "cs" => Some("csharp"),
-        "php" => Some("php"),
-        "rb" => Some("ruby"),
-        "sh" | "bash" | "zsh" | "ps1" => Some("shell"),
-        "sql" => Some("sql"),
-        _ => None,
-    }
-}
-
 pub fn code_extensions() -> &'static [&'static str] {
     &[
         "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "json", "css", "html", "htm", "toml", "yaml",
@@ -207,23 +95,10 @@ pub fn code_extensions() -> &'static [&'static str] {
     ]
 }
 
-fn preview_body(text: &str) -> String {
-    const MAX_PREVIEW_BYTES: usize = 8 * 1024;
-    if text.len() <= MAX_PREVIEW_BYTES {
-        return text.to_string();
-    }
-
-    let mut end = MAX_PREVIEW_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &text[..end])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layrs_lens_sdk::{LENS_CONTRACT_VERSION, ReconcileStatus};
+    use layrs_lens_sdk::LENS_CONTRACT_VERSION;
 
     #[test]
     fn manifest_matches_code_golden_contract_without_reconcile() {
@@ -254,22 +129,5 @@ mod tests {
                 .file_extensions
                 .contains(&"rs".to_string())
         );
-    }
-
-    #[test]
-    fn preview_and_diff_remain_available_without_reconcile() {
-        let output = analyze(
-            AnalysisInput::new("artifact", b"fn main() {}\n")
-                .with_path(Path::new("src/main.rs"))
-                .with_previous_bytes(b"fn old() {}\n"),
-        );
-
-        assert_eq!(output.metadata.kind, ArtifactKind::Code);
-        assert_eq!(output.preview.as_ref().unwrap().kind, PreviewKind::Code);
-        assert_eq!(
-            output.diff.as_ref().expect("diff").kind,
-            DiffKind::TextLines
-        );
-        assert_eq!(output.reconcile.status, ReconcileStatus::Unsupported);
     }
 }

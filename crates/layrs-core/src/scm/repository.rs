@@ -184,9 +184,6 @@ impl Space {
     pub fn created_at(&self) -> &Timestamp {
         &self.created_at
     }
-    pub fn metadata(&self) -> &Metadata {
-        &self.metadata
-    }
 }
 
 #[derive(Deserialize)]
@@ -249,12 +246,6 @@ impl LayerSettings {
             automatic_capture,
             automatic_capture_idle_ms,
         })
-    }
-    pub fn automatic_capture(&self) -> bool {
-        self.automatic_capture
-    }
-    pub fn automatic_capture_idle_ms(&self) -> u64 {
-        self.automatic_capture_idle_ms
     }
 }
 
@@ -340,9 +331,6 @@ impl Layer {
     }
     pub fn parent_layer_ids(&self) -> &[LayerId] {
         &self.parent_layer_ids
-    }
-    pub fn settings(&self) -> &LayerSettings {
-        &self.settings
     }
     pub fn created_at(&self) -> &Timestamp {
         &self.created_at

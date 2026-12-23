@@ -17,11 +17,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
 fs2 = "0.4"
 layrs-core = { path = "../layrs-core" }
-layrs-lens-code = { path = "../layrs-lens-code" }
-layrs-lens-image = { path = "../layrs-lens-image" }
-layrs-lens-raw = { path = "../layrs-lens-raw" }
 layrs-lens-sdk = { path = "../layrs-lens-sdk" }
-layrs-lens-text = { path = "../layrs-lens-text" }
 layrs-store-server = { path = "../layrs-store-server" }
 layrs-sync = { path = "../layrs-sync" }
 serde = { workspace = true }
@@ -41,7 +37,6 @@ layrs-weave = { path = "../layrs-weave" }
 layrs-runner = { path = "../layrs-runner" }
 axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 rcgen = "0.13"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 layrs-client-core = { path = "../layrs-client-core" }
 layrs-store-local = { path = "../layrs-store-local" }
 tower = { version = "0.5", features = ["util"] }

@@ -67,9 +67,6 @@ impl ReservedPaths {
         self.check_path(source)?;
         self.check_path(destination)
     }
-    pub fn semantics(&self) -> PathSemantics {
-        self.semantics
-    }
 }
 
 pub(super) fn path_key(path: &str, semantics: PathSemantics) -> Result<String> {

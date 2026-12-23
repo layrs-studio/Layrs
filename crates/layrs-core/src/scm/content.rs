@@ -612,13 +612,6 @@ impl FileManifest {
             chunks: &self.chunks,
         })
     }
-
-    pub fn identity_bytes(&self) -> Result<Vec<u8>> {
-        Ok(domain_separated_bytes(
-            FILE_MANIFEST_DOMAIN,
-            &self.canonical_payload()?,
-        ))
-    }
 }
 
 /// A `whole` manifest: one chunk covering 1 byte to `WHOLE_MAX_BYTES`,

@@ -1,9 +1,0 @@
-[package]
-name = "layrs-gates"
-edition.workspace = true
-license.workspace = true
-rust-version.workspace = true
-version.workspace = true
-
-[dependencies]
-layrs-proof = { path = "../layrs-proof" }

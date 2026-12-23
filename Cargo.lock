@@ -1091,20 +1091,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "layrs-daemon"
-version = "0.0.0"
-dependencies = [
- "layrs-steps",
-]
-
-[[package]]
-name = "layrs-gates"
-version = "0.0.0"
-dependencies = [
- "layrs-proof",
-]
-
-[[package]]
 name = "layrs-git-bridge"
 version = "0.0.0"
 dependencies = [
@@ -1140,20 +1126,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "layrs-lens-image"
-version = "0.0.0"
-dependencies = [
- "layrs-lens-sdk",
-]
-
-[[package]]
-name = "layrs-lens-raw"
-version = "0.0.0"
-dependencies = [
- "layrs-lens-sdk",
-]
-
-[[package]]
 name = "layrs-lens-sdk"
 version = "0.0.0"
 dependencies = [
@@ -1174,10 +1146,6 @@ version = "0.0.0"
 dependencies = [
  "layrs-weave",
 ]
-
-[[package]]
-name = "layrs-proof"
-version = "0.0.0"
 
 [[package]]
 name = "layrs-runner"
@@ -1212,11 +1180,7 @@ dependencies = [
  "hmac",
  "layrs-client-core",
  "layrs-core",
- "layrs-lens-code",
- "layrs-lens-image",
- "layrs-lens-raw",
  "layrs-lens-sdk",
- "layrs-lens-text",
  "layrs-runner",
  "layrs-store",
  "layrs-store-local",
@@ -1226,7 +1190,6 @@ dependencies = [
  "libc",
  "rcgen",
  "reqwest",
- "rustls",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -1237,10 +1200,6 @@ dependencies = [
  "url",
  "uuid",
 ]
-
-[[package]]
-name = "layrs-steps"
-version = "0.0.0"
 
 [[package]]
 name = "layrs-store"
