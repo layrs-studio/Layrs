@@ -1,22 +1,18 @@
 # Worktrees, offline availability and recovery
 
-Source-checked runbook for the `feature/worktrees-partial-vfs` programme,
-24 October 2026. Commands below describe the current parser and implementation;
-they are not a report of successful execution. Root must verify these recipes
-against fresh CLI and native test results before declaring them qualified.
+The commands below describe the current parser and implementation. They are not a
+report of successful execution: try a recipe on disposable data before you rely
+on it.
 
-Read this alongside the [programme and qualification journal](../plans/worktrees-partial-vfs.md),
-[shared partial Store contract](../plans/worktrees-partial-vfs-storage.md),
-[Windows provider contract](../plans/worktrees-partial-vfs-provider.md), and
-[partial/VFS convergence design](../plans/worktrees-partial-vfs-convergence.md).
+The formats, bounds and rules are in the
+[partial projections contract](../contracts/partial-projections.md).
 
 | Surface | Current boundary |
 | --- | --- |
-| Ordinary native Worktrees | Shared immutable Store, separate checkout roots and private active Operations/Views. Recovery commands exist; use current root validation, not historical suite results. |
-| Partial selection and format-4 offline storage | Implemented commands described below. Format-3 conversion is explicit and source-preserving. Recent recovery/retention corrections still require the root's corresponding fresh evidence. |
-| Windows CFAPI provider | R9: **26 unit tests**, retained export-parent guards and disconnected visibility passed. The twelve-case renamed-export matrix and control-publication regressions passed on the unchanged R8 visibility/export paths. Dirty/nonresident recovery remains unqualified (0/2 seeded arms). |
-| Complete-Store native VFS | R9: **13 integrated native recipes**, two retained-parent unit recipes and both CLI lifecycle/resume recipes passed. Evidence is recorded in `l4-client-r9-results.json`, `l4-client-r9-parent-guard.log`, `l8-cli-vfs-lifecycle-r9.log` and `l8-cli-vfs-resume-r9.log`. These bounded results do not qualify partial VFS, power loss or general rename capture. |
-| Partial VFS / L5 | **Unimplemented / pending.** The convergence document is a design. There is no supported partial-family VFS launch or automatic partial/VFS conversion command. |
+| Ordinary native Worktrees | Shared immutable Store, separate checkout roots and private active Operations and Views. |
+| Partial selection and format-4 offline storage | Format-3 conversion is explicit and keeps the source. |
+| Complete-Store VFS Worktrees | Windows, local NTFS. Recovery of a file both changed and not fully present is not qualified, nor is a power loss. |
+| Partial checkout through placeholders | Does not exist. The command `layrs partial provider status` is retired, and a private database written by a newer schema is refused. |
 
 ## Example inputs and credential entry
 
@@ -115,8 +111,8 @@ stopped between preview and apply: the CLI apply replans and performs checked
 acceptance; the preview output is not itself an authorization token. Test the
 resulting combined Step, including unchanged dependencies. A local `step` or
 `weave` does not publish remotely. Remote review/proof gates still apply to the
-exact combined result; a parent or sibling Proof is not transferable. See the
-[L7 review contract](../plans/worktrees-partial-vfs-reviews.md).
+exact combined result; a parent or sibling Proof is not transferable. See
+[reviews limited to paths](../contracts/partial-projections.md#reviews-limited-to-paths).
 
 Worktree isolation covers files and native metadata, not application ports,
 databases, processes, environment variables or external services. Configure
@@ -346,11 +342,11 @@ foreign files or unrecoverable journals require inspection; do not delete contro
 or overwrite files to make a check pass. Ordinary creation does not expose a
 generic abandon/delete command.
 
-## Complete-Store VFS host lifecycle — bounded R9 qualification
+## Complete-Store VFS host lifecycle
 
 These commands require supported Windows/local NTFS and a complete native source
 Store. They neither enable OS features nor install a system service. Do not point
-them at a format-3/4 partial checkout. A ready host is not evidence that all L4/L5
+them at a format-3/4 partial checkout. A ready host is not evidence that all
 capture and recovery guarantees have been qualified.
 
 Named empty directories, executable directory entries and every Tombstone-bearing
@@ -448,9 +444,7 @@ identity-only overlap validation does not waive those refusals.
 Renaming a placeholder after stopping its provider does not retarget its immutable
 catalog identity. Normal capture continues to refuse that rename. Explicit export
 uses the current exact name and hashes bytes from the retained actual file,
-including private edits. The R6 native matrix and integrated recipe cover clean,
-resident and dirty renamed files, case-only changes, and missing-source refusal
-followed by verified source restoration. Export never fills missing bytes with
+including private edits. Export never fills missing bytes with
 zeros or substitutes the immutable source for private work. If hydration fails,
 retain the root, ticket, journal and incomplete output; the diagnostic includes
 the actual path and native failure. Retry only after the verified backing content
@@ -468,25 +462,9 @@ These guards do not make child-name or attribute changes atomic; writers must st
 quiesced. Native destination tests exercised Unicode spelling and an available 8.3
 alias with the same directory identity; this does not broaden the provider's user
 file namespace contract.
-The R7 native streaming recipe passed with a 70 MiB + 17 byte file in both
-hydrated-clean and relocated states, checking exported bytes and unchanged history.
-Mixed dirty/nonresident recovery is not yet qualified: the first native fixture
-could not establish that state because Windows refused its preparatory write.
-A later seeded fixture established partial residency but exposed a metadata
-classification disagreement after disconnect. Native probing traced it to Windows
-placeholder compatibility masking. The scoped exposure correction now passes its
-26 unit tests and the native disconnected forced-DISGUISE regression, preserving
-the caller's mode and performing no metadata hydration. The unchanged seeded
-fixture now agrees with native identity and residency, but both predetermined
-source-window arms still fail at the private write with Windows error 389 while
-requesting an unavailable range. Its result is **0/2 mixed-state arms qualified**;
-the harness's successful exit is not a dirty/nonresident recovery pass. Raw logs
-are `l4-provider-r8-lib.log`, `l4-provider-r8-visibility.log`, and
-`l4-provider-r8-seeded-dirty-partial.log` under `.layrs-local/validation`. Subsequent
-R9 retained-parent and visibility tests passed, as did all thirteen integrated
-native recipes listed in `l4-client-r9-results.json`, including large streaming
-exports and a genuinely available 8.3 destination alias. These results do not
-change the mixed-state qualification count.
+Recovery of a file that is both changed and not fully present is not qualified:
+Windows refuses the private write that would create that state (error 389) when
+the missing range is unavailable.
 
 Ordinary `step`/`status`, Layer switching and restore are refused inside VFS roots;
 the supported control commands above do not provide rename/restore/Layer-switch
@@ -579,20 +557,17 @@ Limits remain explicit:
   races need their own qualification. A namespace recheck and open-handle guards
   are not an atomic filesystem snapshot; writers must remain quiesced.
 - Process-interruption tests do not prove Windows power-loss durability. Backup
-  restore, multi-volume behavior and full native VFS remain unqualified where
-  fresh root logs are absent. No automatic cleanup is a substitute for that proof.
+  restore, multi-volume behavior and full native VFS are not qualified. No automatic cleanup is a substitute for that proof.
 
 The command contracts were checked against [help](../../crates/layrs-cli/src/args/help.rs),
 [Worktree parser/adapter](../../crates/layrs-cli/src/native_worktree.rs),
 [offline parser](../../crates/layrs-cli/src/args/offline.rs),
 [offline adapter](../../crates/layrs-cli/src/native_offline.rs), and
 [VFS parser](../../crates/layrs-cli/src/args/vfs.rs)/[Windows host adapter](../../crates/layrs-cli/src/native_vfs_windows.rs).
-Recovery evidence should reference fresh results for the existing
+The recipes are exercised by the
 [Worktree CLI tests](../../crates/layrs-cli/tests/native_worktrees.rs),
 [offline CLI tests](../../crates/layrs-cli/tests/native_offline.rs),
 [VFS CLI tests](../../crates/layrs-cli/tests/native_vfs.rs),
 [shared recovery tests](../../crates/layrs-store-local/src/projection/tests/shared/recovery.rs),
 [complete VFS recipes](../../crates/layrs-client-core/tests/native_vfs_worktrees.rs),
 and [native provider recipes](../../crates/layrs-vfs/tests/windows_native.rs).
-Their existence or historical results do not mark this runbook's current recipes
-as passed. Root owns execution, independent review and the final qualification record.
