@@ -1,28 +1,20 @@
 //! `layrs room` (ADR 0025) across process boundaries: physical Rooms, so the
 //! test runs on every platform. Virtual Rooms need a Windows CFAPI host.
+mod command;
+
+use command::*;
 use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
-struct Fixture(PathBuf);
+struct Fixture(TempDir);
 impl Fixture {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "layrs-cli-rooms-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(root.join("project")).unwrap();
+        let root = TempDir::best_effort("cli-rooms");
+        fs::create_dir(root.join("project")).unwrap();
         Self(root)
     }
     fn project(&self) -> PathBuf {
@@ -31,36 +23,6 @@ impl Fixture {
     /// Rooms of the test live in the fixture, never in the user's profile.
     fn room_dir(&self, name: &str) -> String {
         self.0.join("rooms").join(name).to_str().unwrap().to_owned()
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-}
-
-fn run(root: &Path, args: &[&str], success: bool) -> Value {
-    let result = Command::new(env!("CARGO_BIN_EXE_layrs"))
-        .current_dir(root)
-        .arg("--json")
-        .args(args)
-        .output()
-        .unwrap();
-    assert_eq!(
-        result.status.success(),
-        success,
-        "{args:?}: {} {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let envelope: Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(envelope["ok"], success);
-    if success {
-        envelope["data"].clone()
-    } else {
-        envelope["error"].clone()
     }
 }
 
@@ -769,27 +731,11 @@ fn room_names_and_folders_are_validated() {
 
 /// As `run`, with the user's configuration folder redirected to `config`.
 fn run_in(root: &Path, config: &Path, args: &[&str], success: bool) -> Value {
-    let result = Command::new(env!("CARGO_BIN_EXE_layrs"))
-        .current_dir(root)
+    let mut command = layrs(root, args);
+    command
         .env("APPDATA", config)
-        .env("XDG_CONFIG_HOME", config)
-        .arg("--json")
-        .args(args)
-        .output()
-        .unwrap();
-    assert_eq!(
-        result.status.success(),
-        success,
-        "{args:?}: {} {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let envelope: Value = serde_json::from_slice(&result.stdout).unwrap();
-    if success {
-        envelope["data"].clone()
-    } else {
-        envelope["error"].clone()
-    }
+        .env("XDG_CONFIG_HOME", config);
+    outcome(&mut command, success)
 }
 
 #[test]

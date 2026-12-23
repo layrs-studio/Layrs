@@ -1,37 +1,20 @@
 //! Failure paths need no provider activation and must not fabricate a ready host.
+mod command;
+
+use command::*;
 use serde_json::{Value, json};
 use std::{
     fs,
-    path::PathBuf,
-    process::Command,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
-struct Fixture(PathBuf);
+struct Fixture(TempDir);
 impl Fixture {
     fn new() -> Self {
-        // Parallel tests may read the same clock tick: a counter tells them
-        // apart.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "layrs-cli-vfs-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).unwrap();
-        Self(root)
+        Self(TempDir::new("cli-vfs"))
     }
     fn refused(&self, args: &[&str]) -> (i32, Value) {
-        let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
-            .current_dir(&self.0)
-            .arg("--json")
-            .args(args)
-            .output()
-            .unwrap();
+        let output = layrs(&self.0, args).output().unwrap();
         assert!(
             !output.status.success(),
             "{args:?}: {}",
@@ -43,13 +26,6 @@ impl Fixture {
         assert_eq!(value["ok"], false);
         assert!(value["data"]["ticket"].is_null());
         (output.status.code().unwrap(), value)
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
     }
 }
 

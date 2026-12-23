@@ -1,5 +1,8 @@
 //! Black-box format3 CLI routing and recovery. Remote parsing deliberately uses
 //! an invalid HTTP origin: these cases make no network or credential-store calls.
+mod command;
+
+use command::*;
 use layrs_core::{
     projection::{
         EntryState, PathSemantics, ProjectionEntry, ProjectionSelection, ProjectionSnapshot,
@@ -15,15 +18,14 @@ use serde_json::{Value, json};
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    process::{Command, ExitStatus},
-    time::{SystemTime, UNIX_EPOCH},
+    process::ExitStatus,
 };
 
 #[path = "partial/recovery_binding.rs"]
 mod recovery_binding;
 
 struct Fixture {
-    outer: PathBuf,
+    outer: TempDir,
     root: PathBuf,
 }
 impl Fixture {
@@ -31,18 +33,9 @@ impl Fixture {
         Self::with_selection(ProjectionSelection::All)
     }
     fn with_selection(selection: ProjectionSelection) -> (Self, ProjectionStore) {
-        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let outer = std::env::temp_dir().join(format!(
-            "layrs-cli-partial-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        let outer = TempDir::new("cli-partial");
         let root = outer.join("project");
-        fs::create_dir_all(&root).unwrap();
+        fs::create_dir(&root).unwrap();
         let identity = ProjectionIdentity {
             store_id: StoreId::parse("store:cli-partial").unwrap(),
             worktree_id: WorktreeId::parse("worktree:cli-partial").unwrap(),
@@ -90,40 +83,14 @@ impl Fixture {
         self.run_with_status(args, success).0
     }
     fn run_with_status(&self, args: &[&str], success: bool) -> (Value, ExitStatus) {
-        let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
-            .current_dir(&self.root)
-            .arg("--json")
-            .args(args)
-            .env_remove("LAYRS_SERVER_ENDPOINT")
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.success(),
-            success,
-            "{args:?}: {} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(result["ok"], success);
-        (result, output.status)
+        let mut command = layrs(&self.root, args);
+        envelope(command.env_remove("LAYRS_SERVER_ENDPOINT"), success)
     }
     fn document(&self, name: &str, value: &Value) -> PathBuf {
         let path = self.outer.join(name);
         fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
         path
     }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.outer.parent() == Some(std::env::temp_dir().as_path())
-        {
-            fs::remove_dir_all(&self.outer).unwrap();
-        }
-    }
-}
-fn text(path: &Path) -> &str {
-    path.to_str().unwrap()
 }
 
 #[test]

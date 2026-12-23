@@ -1,46 +1,23 @@
-use serde_json::Value;
-use std::{fs, path::PathBuf, process::Command};
+mod command;
 
-struct Checkout(PathBuf);
+use command::*;
+use serde_json::Value;
+use std::{fs, process::Command};
+
+struct Checkout(TempDir);
 impl Checkout {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "layrs-cli-rename-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(TempDir::best_effort("cli-rename"))
     }
-    fn command(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_layrs"))
-            .current_dir(&self.0)
-            .arg("--json")
-            .args(args)
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = layrs(&self.0, args);
+        command
             .env_remove("LAYRS_LENS_WORKER")
-            .env_remove("LAYRS_LENS_WORKER_SHA256")
-            .output()
-            .unwrap()
+            .env_remove("LAYRS_LENS_WORKER_SHA256");
+        command
     }
     fn run(&self, args: &[&str]) -> Value {
-        let out = self.command(args);
-        assert!(
-            out.status.success(),
-            "{args:?}: {} {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"].clone()
-    }
-}
-impl Drop for Checkout {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+        outcome(&mut self.command(args), true)
     }
 }
 
@@ -103,7 +80,7 @@ fn cli_rename_refuses_single_file_reads_and_resolves_all_coupled_paths() {
             "main",
         ],
     ] {
-        assert!(!checkout.command(&args).status.success());
+        assert!(!checkout.command(&args).output().unwrap().status.success());
     }
     assert_eq!(checkout.run(&["timeline"]), before);
     assert_eq!(fs::read(checkout.0.join("old")).unwrap(), b"changed");

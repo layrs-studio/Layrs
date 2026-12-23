@@ -1,3 +1,6 @@
+mod command;
+
+use command::*;
 use serde_json::Value;
 use std::{
     fs,
@@ -6,43 +9,17 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-struct Checkout(PathBuf);
+struct Checkout(TempDir);
 impl Checkout {
     fn new() -> Self {
-        // pid + nanos alone collide between tests running in parallel.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "layrs-cli-native-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(TempDir::new("cli-native"))
     }
     fn run(&self, args: &[&str]) -> Value {
         self.run_env(args, &[])
     }
     fn run_env(&self, args: &[&str], environment: &[(&str, &str)]) -> Value {
-        let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
-            .current_dir(&self.0)
-            .arg("--json")
-            .args(args)
-            .envs(environment.iter().copied())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "args={args:?} stdout={} stderr={}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["ok"], true);
-        value["data"].clone()
+        let mut command = layrs(&self.0, args);
+        outcome(command.envs(environment.iter().copied()), true)
     }
 }
 
@@ -207,15 +184,6 @@ fn cli_resolve_block_guards_preview_and_preserves_manual_fragment_across_command
     );
     fs::remove_file(manual).unwrap();
 }
-impl Drop for Checkout {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("preserved {}", self.0.display());
-        } else {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-}
 
 #[test]
 fn cli_git_cache_resumes_without_source_rejects_wrong_digest_and_exports_only_selected_refs() {
@@ -269,7 +237,7 @@ fn cli_git_cache_resumes_without_source_rejects_wrong_digest_and_exports_only_se
     assert_eq!(source.0.parent(), Some(std::env::temp_dir().as_path()));
     assert_eq!(moved.parent(), source.0.parent());
     fs::rename(&source.0, &moved).unwrap();
-    source.0 = moved;
+    source.0.0 = moved;
     let checkout = Checkout::new();
     let dry = checkout.run(&[
         "git",

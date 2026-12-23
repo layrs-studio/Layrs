@@ -1,38 +1,18 @@
+mod command;
+
+use command::*;
 use layrs_client_core::native_scm::NativeWorkspace;
 use layrs_store_local::scm_v1::compaction::*;
 use serde_json::Value;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, path::Path, process::Command};
 
-struct Fixture(PathBuf);
+struct Fixture(TempDir);
 impl Fixture {
     fn new() -> Self {
-        // Tests run in parallel: the clock alone can repeat (100 ns on
-        // Windows), a counter cannot.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "layrs-cli-secondary-maintenance-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).unwrap();
-        Self(root)
-    }
-    fn directory(&self, name: &str) -> PathBuf {
-        let root = self.0.join(name);
-        fs::create_dir(&root).unwrap();
-        root
+        Self(TempDir::new("cli-secondary-maintenance"))
     }
     fn workspaces(&self) -> (NativeWorkspace, NativeWorkspace) {
-        let primary_root = self.directory("primary");
+        let primary_root = self.0.directory("primary");
         fs::write(primary_root.join("file"), b"base").unwrap();
         let primary = NativeWorkspace::initialize(&primary_root, "Maintenance").unwrap();
         let state = primary.state().unwrap();
@@ -44,38 +24,13 @@ impl Fixture {
             .unwrap();
         let secondary = primary
             .create_worktree(
-                self.directory("secondary"),
+                self.0.directory("secondary"),
                 own.active_layer_id().unwrap(),
                 own.base_step_id().unwrap(),
             )
             .unwrap();
         (primary, secondary)
     }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-}
-fn run(root: &Path, args: &[&str], success: bool) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
-        .current_dir(root)
-        .arg("--json")
-        .args(args)
-        .output()
-        .unwrap();
-    assert_eq!(
-        output.status.success(),
-        success,
-        "{args:?}: {} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["ok"], success);
-    value["data"].clone()
 }
 struct Interrupt;
 impl CompactionFaults for Interrupt {
@@ -150,8 +105,8 @@ fn secondary_maintenance_refuses_unknown_locators_without_touching_the_store() {
     let fixture = Fixture::new();
     let (primary, secondary) = fixture.workspaces();
     let secondary_root = secondary.checkout_root().unwrap();
-    let copied = fixture.directory("copied");
-    let unknown = fixture.directory("unknown");
+    let copied = fixture.0.directory("copied");
+    let unknown = fixture.0.directory("unknown");
     let original = fs::read(secondary_root.join(".layrs")).unwrap();
     fs::write(copied.join(".layrs"), &original).unwrap();
     fs::write(unknown.join(".layrs"), b"not a supported locator").unwrap();
@@ -178,15 +133,7 @@ fn secondary_maintenance_refuses_unknown_locators_without_touching_the_store() {
 
 #[test]
 fn cli_compacts_from_nested_checkout_and_resumes_a_fenced_store_without_losing_history() {
-    let fixture = Fixture(std::env::temp_dir().join(format!(
-            "layrs-cli-maintenance-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )));
-    fs::create_dir(&fixture.0).unwrap();
+    let fixture = Fixture(TempDir::new("cli-maintenance"));
     let nested = fixture.0.join("nested");
     fs::create_dir(&nested).unwrap();
     fs::write(fixture.0.join("file"), b"initial").unwrap();
@@ -274,29 +221,14 @@ fn cli_maintenance_runs_a_pass_on_the_checkout_store() {
 #[test]
 fn format_8_maintenance_rewrites_the_metadata() {
     let fixture = Fixture::new();
-    let checkout = fixture.directory("format-8");
+    let checkout = fixture.0.directory("format-8");
     fs::write(checkout.join("file"), b"base").unwrap();
-    let layrs_in = |dir: &Path, args: &[&std::ffi::OsStr], format: &str| {
-        Command::new(env!("CARGO_BIN_EXE_layrs"))
-            .current_dir(dir)
-            .env("LAYRS_STORE_FORMAT", format)
-            .env("LAYRS_AUTO_MAINTENANCE", "0")
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let layrs = |args: &[&std::ffi::OsStr], format: &str| layrs_in(&checkout, args, format);
     let json_in = |dir: &Path, args: &[&str], format: &str| -> Value {
-        let mut all: Vec<&std::ffi::OsStr> = vec![std::ffi::OsStr::new("--json")];
-        all.extend(args.iter().map(std::ffi::OsStr::new));
-        let output = layrs_in(dir, &all, format);
-        assert!(
-            output.status.success(),
-            "{args:?}: {} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].clone()
+        let mut command = layrs(dir, args);
+        command
+            .env("LAYRS_STORE_FORMAT", format)
+            .env("LAYRS_AUTO_MAINTENANCE", "0");
+        outcome(&mut command, true)
     };
     let json = |args: &[&str]| json_in(&checkout, args, "8");
     json(&["init", "Format 8"]);
@@ -312,14 +244,20 @@ fn format_8_maintenance_rewrites_the_metadata() {
     let data = json(&["maintenance"]);
     assert_eq!(data["metadata"]["status"], "notDue", "{data}");
     fs::remove_file(&note).unwrap();
-    let command = std::ffi::OsStr::new(layrs_cli::native::MAINTENANCE_COMMAND);
-    let detached = layrs(&[command, store.as_os_str()], "8");
+    let detached = Command::new(env!("CARGO_BIN_EXE_layrs"))
+        .current_dir(&checkout)
+        .env("LAYRS_STORE_FORMAT", "8")
+        .env("LAYRS_AUTO_MAINTENANCE", "0")
+        .arg(layrs_cli::native::MAINTENANCE_COMMAND)
+        .arg(&store)
+        .output()
+        .unwrap();
     assert_eq!(detached.status.code(), Some(0));
     assert!(note.exists(), "the detached run rewrote nothing");
     let data = json(&["status"]);
     assert!(data.is_object(), "{data}");
     // Format 7: no rewrite, no field.
-    let other = fixture.directory("format-7");
+    let other = fixture.0.directory("format-7");
     fs::write(other.join("file"), b"base").unwrap();
     json_in(&other, &["init", "Format 7"], "7");
     let data = json_in(&other, &["maintenance"], "7");
@@ -335,30 +273,20 @@ fn format_8_maintenance_rewrites_the_metadata() {
 #[test]
 fn format_8_explicit_maintenance_packs_all_into_one_and_trims_projections() {
     let fixture = Fixture::new();
-    let checkout = fixture.directory("format-8");
+    let checkout = fixture.0.directory("format-8");
     fs::create_dir(checkout.join("src")).unwrap();
     for n in 0..5 {
         fs::write(checkout.join(format!("src/f{n}.txt")), format!("f{n}\n")).unwrap();
     }
     let layrs_in = |dir: &Path, args: &[&str], format: &str, perf: Option<&Path>| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_layrs"));
+        let mut command = layrs(dir, args);
         command
-            .current_dir(dir)
             .env("LAYRS_STORE_FORMAT", format)
-            .env("LAYRS_AUTO_MAINTENANCE", "0")
-            .arg("--json")
-            .args(args);
+            .env("LAYRS_AUTO_MAINTENANCE", "0");
         if let Some(perf) = perf {
             command.env("LAYRS_PERF", "1").env("LAYRS_PERF_OUT", perf);
         }
-        let output = command.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{args:?}: {} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].clone()
+        outcome(&mut command, true)
     };
     let json = |args: &[&str]| layrs_in(&checkout, args, "8", None);
     let append = |dir: &Path, n: usize, text: &str| {
@@ -445,7 +373,7 @@ fn format_8_explicit_maintenance_packs_all_into_one_and_trims_projections() {
     assert_eq!(detached.code(), Some(0));
     assert!(projections() < before);
     // Format 7: no trim, no field.
-    let other = fixture.directory("format-7");
+    let other = fixture.0.directory("format-7");
     fs::write(other.join("file"), b"base").unwrap();
     layrs_in(&other, &["init", "Format 7"], "7", None);
     let data = layrs_in(&other, &["maintenance"], "7", None);
