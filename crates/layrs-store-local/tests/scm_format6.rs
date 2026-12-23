@@ -1404,179 +1404,105 @@ fn format_8_replays_from_compact_receipts_and_refuses_damaged_ones() {
     );
 }
 
-/// Replaces, in a pack image, the block holding an Operation and a
-/// StepObservation by a valid block of the same geometry: the Operation's
-/// summary changes case (its id and canonical form stay valid), the block
-/// is recompressed to its stored length (padded with a skippable zstd
-/// frame) and its stored checksum recomputed. Whether it found one.
-fn replace_history_block(image: &mut [u8]) -> bool {
+/// One block of a pack image: where its stored bytes start and how long they
+/// are, stored and raw.
+struct PackBlock {
+    flags: u8,
+    raw_len: usize,
+    start: usize,
+    stored_len: usize,
+}
+
+impl PackBlock {
+    fn raw(&self, image: &[u8]) -> Vec<u8> {
+        let stored = &image[self.start..self.start + self.stored_len];
+        if self.flags & 1 != 0 {
+            stored.to_vec()
+        } else {
+            zstd::bulk::decompress(stored, self.raw_len).unwrap()
+        }
+    }
+}
+
+/// One record of a pack image, from its metadata.
+struct PackRecord {
+    kind: u8,
+    key: [u8; 32],
+    block: usize,
+    offset: usize,
+}
+
+fn varint(bytes: &[u8], cursor: &mut usize) -> usize {
+    let mut value = 0_u64;
+    let mut shift = 0;
+    loop {
+        let byte = bytes[*cursor];
+        *cursor += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        shift += 7;
+        if byte & 0x80 == 0 {
+            return value as usize;
+        }
+    }
+}
+
+/// The blocks and the records (file records as kind 10) of a pack image, v2
+/// to v4. Read here by hand, never with the crate's own decoder: a defect of
+/// the decoder must not hide in the fixtures that check it.
+fn read_pack(image: &[u8]) -> (Vec<PackBlock>, Vec<PackRecord>) {
+    let version = u32::from_le_bytes(image[8..12].try_into().unwrap());
     let footer = image.len() - 72;
     let at = |range: std::ops::Range<usize>| {
         u64::from_le_bytes(image[range].try_into().unwrap()) as usize
     };
     let (meta, meta_len) = (at(footer..footer + 8), at(footer + 8..footer + 16));
-    let metadata = image[meta..meta + meta_len].to_vec();
-    fn varint(bytes: &[u8], cursor: &mut usize) -> usize {
-        let mut value = 0_u64;
-        let mut shift = 0;
-        loop {
-            let byte = bytes[*cursor];
-            *cursor += 1;
-            value |= u64::from(byte & 0x7f) << shift;
-            shift += 7;
-            if byte & 0x80 == 0 {
-                return value as usize;
-            }
-        }
-    }
+    let metadata = &image[meta..meta + meta_len];
     let mut cursor = 0;
-    let count = varint(&metadata, &mut cursor);
     let mut blocks = Vec::new();
-    for _ in 0..count {
+    let mut start = 16 + 5;
+    for _ in 0..varint(metadata, &mut cursor) {
         let flags = metadata[cursor];
         cursor += 1;
-        let raw = varint(&metadata, &mut cursor);
-        let stored = varint(&metadata, &mut cursor);
-        cursor += 32; // the raw hash (packs v4)
-        blocks.push((flags, raw, stored));
-    }
-    let mut offset = 16;
-    for (flags, raw_len, stored_len) in blocks {
-        let start = offset + 5;
-        let stored = image[start..start + stored_len].to_vec();
-        offset = start + stored_len + 8;
-        let mut raw = if flags & 1 != 0 {
-            stored.clone()
-        } else {
-            zstd::bulk::decompress(&stored, raw_len).unwrap()
-        };
-        // Binary records (phase 3c): the Operation's summary "Capture" is a
-        // text value (tag 5, length 7), the observation's id is text too.
-        let summary = b"\x05\x07";
-        let Some(found) = raw
-            .windows(9)
-            .position(|w| w[..2] == summary[..] && &w[2..] == b"Capture")
-        else {
-            continue;
-        };
-        let observation = b"observation:replaced-block";
-        if !raw.windows(observation.len()).any(|w| w == observation) {
-            continue;
+        let raw_len = varint(metadata, &mut cursor);
+        let stored_len = varint(metadata, &mut cursor);
+        if version >= 4 {
+            cursor += 32; // the raw hash
         }
-        let letter = found + summary.len();
-        assert!(raw[letter].is_ascii_alphabetic());
-        raw[letter] ^= 0x20;
-        let replacement = if flags & 1 != 0 {
-            raw
-        } else {
-            let Some(mut bytes) = (1..=19)
-                .map(|level| zstd::bulk::compress(&raw, level).unwrap())
-                .find(|bytes| bytes.len() == stored_len || bytes.len() + 8 <= stored_len)
-            else {
-                continue;
-            };
-            if bytes.len() < stored_len {
-                let pad = stored_len - bytes.len() - 8;
-                bytes.extend_from_slice(&0x184D_2A50_u32.to_le_bytes());
-                bytes.extend_from_slice(&(pad as u32).to_le_bytes());
-                bytes.extend(std::iter::repeat_n(0_u8, pad));
-            }
-            assert_eq!(zstd::bulk::decompress(&bytes, raw_len).unwrap(), raw);
-            bytes
-        };
-        assert_eq!(replacement.len(), stored_len);
-        image[start..start + stored_len].copy_from_slice(&replacement);
-        image[start + stored_len..start + stored_len + 8]
-            .copy_from_slice(&blake3::hash(&replacement).as_bytes()[..8]);
-        return true;
+        blocks.push(PackBlock {
+            flags,
+            raw_len,
+            start,
+            stored_len,
+        });
+        // The stored checksum, then the next block's header.
+        start += stored_len + 8 + 5;
     }
-    false
-}
-
-/// The raw length of each block of a pack v4 image, from its metadata.
-fn block_raw_lengths(image: &[u8]) -> Vec<usize> {
-    let footer = image.len() - 72;
-    let at = |range: std::ops::Range<usize>| {
-        u64::from_le_bytes(image[range].try_into().unwrap()) as usize
-    };
-    let (meta, meta_len) = (at(footer..footer + 8), at(footer + 8..footer + 16));
-    let metadata = &image[meta..meta + meta_len];
-    fn varint(bytes: &[u8], cursor: &mut usize) -> usize {
-        let mut value = 0_u64;
-        let mut shift = 0;
-        loop {
-            let byte = bytes[*cursor];
-            *cursor += 1;
-            value |= u64::from(byte & 0x7f) << shift;
-            shift += 7;
-            if byte & 0x80 == 0 {
-                return value as usize;
-            }
-        }
-    }
-    let mut cursor = 0;
-    (0..varint(metadata, &mut cursor))
-        .map(|_| {
-            cursor += 1;
-            let raw = varint(metadata, &mut cursor);
-            varint(metadata, &mut cursor);
-            cursor += 32;
-            raw
-        })
-        .collect()
-}
-
-/// Every record of a pack v4 image (file records as kind 10): its kind,
-/// key, block and offset in the block, from its metadata.
-fn record_places(image: &[u8]) -> Vec<(u8, [u8; 32], usize, usize)> {
-    let footer = image.len() - 72;
-    let at = |range: std::ops::Range<usize>| {
-        u64::from_le_bytes(image[range].try_into().unwrap()) as usize
-    };
-    let (meta, meta_len) = (at(footer..footer + 8), at(footer + 8..footer + 16));
-    let metadata = &image[meta..meta + meta_len];
-    fn varint(bytes: &[u8], cursor: &mut usize) -> usize {
-        let mut value = 0_u64;
-        let mut shift = 0;
-        loop {
-            let byte = bytes[*cursor];
-            *cursor += 1;
-            value |= u64::from(byte & 0x7f) << shift;
-            shift += 7;
-            if byte & 0x80 == 0 {
-                return value as usize;
-            }
-        }
-    }
-    let mut cursor = 0;
+    let mut records = Vec::new();
     for _ in 0..varint(metadata, &mut cursor) {
-        cursor += 1;
-        varint(metadata, &mut cursor);
-        varint(metadata, &mut cursor);
-        cursor += 32;
-    }
-    let mut places = Vec::new();
-    for _ in 0..varint(metadata, &mut cursor) {
-        let run_kind = metadata[cursor];
+        let kind = metadata[cursor];
         cursor += 1;
         let count = varint(metadata, &mut cursor);
         // History keys (Operations, StepObservations) are stored in 16
         // bytes, the rest zero (draft 12).
-        let stored = if matches!(run_kind, 11 | 12) { 16 } else { 32 };
-        let keys: Vec<[u8; 32]> = (0..count)
-            .map(|n| {
-                let mut key = [0_u8; 32];
-                key[..stored]
-                    .copy_from_slice(&metadata[cursor + stored * n..cursor + stored * (n + 1)]);
-                key
-            })
-            .collect();
+        let stored = if version >= 4 && matches!(kind, 11 | 12) {
+            16
+        } else {
+            32
+        };
+        let keys = &metadata[cursor..cursor + stored * count];
         cursor += stored * count;
-        for key in keys {
+        for stored_key in keys.chunks_exact(stored) {
+            let mut key = [0_u8; 32];
+            key[..stored].copy_from_slice(stored_key);
             let block = varint(metadata, &mut cursor);
             let offset = varint(metadata, &mut cursor);
             varint(metadata, &mut cursor);
-            places.push((run_kind, key, block, offset));
+            records.push(PackRecord {
+                kind,
+                key,
+                block,
+                offset,
+            });
         }
     }
     // File records (kind 10): id, location, recipe (and its id unless
@@ -1593,9 +1519,72 @@ fn record_places(image: &[u8]) -> Vec<(u8, [u8; 32], usize, usize)> {
             cursor += 32;
         }
         cursor += 4;
-        places.push((10, key, block, offset));
+        records.push(PackRecord {
+            kind: 10,
+            key,
+            block,
+            offset,
+        });
     }
-    places
+    (blocks, records)
+}
+
+/// Replaces the first block of a pack image that `edit` changes (keeping its
+/// raw length) by a valid block of the same geometry: recompressed to its
+/// stored length (padded with a skippable zstd frame), its stored checksum
+/// recomputed. Whether it found one.
+fn replace_block(image: &mut [u8], edit: impl Fn(&mut [u8]) -> bool) -> bool {
+    for block in read_pack(image).0 {
+        let mut raw = block.raw(image);
+        if !edit(&mut raw) {
+            continue;
+        }
+        let stored_len = block.stored_len;
+        let replacement = if block.flags & 1 != 0 {
+            raw
+        } else {
+            let Some(mut bytes) = (1..=19)
+                .map(|level| zstd::bulk::compress(&raw, level).unwrap())
+                .find(|bytes| bytes.len() == stored_len || bytes.len() + 8 <= stored_len)
+            else {
+                continue;
+            };
+            if bytes.len() < stored_len {
+                let pad = stored_len - bytes.len() - 8;
+                bytes.extend_from_slice(&0x184D_2A50_u32.to_le_bytes());
+                bytes.extend_from_slice(&(pad as u32).to_le_bytes());
+                bytes.extend(std::iter::repeat_n(0_u8, pad));
+            }
+            assert_eq!(zstd::bulk::decompress(&bytes, block.raw_len).unwrap(), raw);
+            bytes
+        };
+        assert_eq!(replacement.len(), stored_len);
+        let end = block.start + stored_len;
+        image[block.start..end].copy_from_slice(&replacement);
+        image[end..end + 8].copy_from_slice(&blake3::hash(&replacement).as_bytes()[..8]);
+        return true;
+    }
+    false
+}
+
+/// Replaces, in a pack image, the block holding an Operation and a
+/// StepObservation: the Operation's summary changes case (its id and
+/// canonical form stay valid). Whether it found one.
+fn replace_history_block(image: &mut [u8]) -> bool {
+    // Binary records (phase 3c): the Operation's summary "Capture" is a
+    // text value (tag 5, length 7), the observation's id is text too.
+    let summary = b"\x05\x07Capture";
+    let observation = b"observation:replaced-block";
+    replace_block(image, |raw| {
+        let Some(found) = raw.windows(summary.len()).position(|w| w == summary) else {
+            return false;
+        };
+        if !raw.windows(observation.len()).any(|w| w == observation) {
+            return false;
+        }
+        raw[found + 2] ^= 0x20;
+        true
+    })
 }
 
 /// The blocks of a pack v4 image holding records of `kind` (only the one
@@ -1605,58 +1594,12 @@ fn record_blocks(
     kind: u8,
     key: Option<&[u8; 32]>,
 ) -> std::collections::BTreeSet<usize> {
-    record_places(image)
+    read_pack(image)
+        .1
         .into_iter()
-        .filter(|(found_kind, found, _, _)| {
-            *found_kind == kind && key.is_none_or(|key| found == key)
-        })
-        .map(|(_, _, block, _)| block)
+        .filter(|record| record.kind == kind && key.is_none_or(|key| record.key == *key))
+        .map(|record| record.block)
         .collect()
-}
-
-/// How many blocks of a pack v4 image hold `needle` in their raw bytes.
-fn blocks_holding(image: &[u8], needle: &[u8]) -> usize {
-    let footer = image.len() - 72;
-    let at = |range: std::ops::Range<usize>| {
-        u64::from_le_bytes(image[range].try_into().unwrap()) as usize
-    };
-    let (meta, meta_len) = (at(footer..footer + 8), at(footer + 8..footer + 16));
-    let metadata = &image[meta..meta + meta_len];
-    fn varint(bytes: &[u8], cursor: &mut usize) -> usize {
-        let mut value = 0_u64;
-        let mut shift = 0;
-        loop {
-            let byte = bytes[*cursor];
-            *cursor += 1;
-            value |= u64::from(byte & 0x7f) << shift;
-            shift += 7;
-            if byte & 0x80 == 0 {
-                return value as usize;
-            }
-        }
-    }
-    let mut cursor = 0;
-    let count = varint(metadata, &mut cursor);
-    let mut offset = 16;
-    let mut holding = 0;
-    for _ in 0..count {
-        let flags = metadata[cursor];
-        cursor += 1;
-        let raw_len = varint(metadata, &mut cursor);
-        let stored_len = varint(metadata, &mut cursor);
-        cursor += 32;
-        let stored = &image[offset + 5..offset + 5 + stored_len];
-        offset += 5 + stored_len + 8;
-        let raw = if flags & 1 != 0 {
-            stored.to_vec()
-        } else {
-            zstd::bulk::decompress(stored, raw_len).unwrap()
-        };
-        if raw.windows(needle.len()).any(|window| window == needle) {
-            holding += 1;
-        }
-    }
-    holding
 }
 
 /// Phase 3a (council s30): a history record's bytes are committed by its
@@ -2142,10 +2085,16 @@ fn consolidation_keeps_the_order_written(plain: bool) -> Vec<(u8, [u8; 32])> {
     let mut large_tree_block = false;
     for name in registered_packs(&root.0) {
         let image = fs::read(root.0.join("objects/packs").join(&name)).unwrap();
-        let lengths = block_raw_lengths(&image);
+        let (blocks, records) = read_pack(&image);
         let mut kinds_of: std::collections::HashMap<usize, std::collections::BTreeSet<u8>> =
             Default::default();
-        for (kind, key, block, offset) in record_places(&image) {
+        for PackRecord {
+            kind,
+            key,
+            block,
+            offset,
+        } in records
+        {
             places.insert((kind, key), (name.clone(), block, offset));
             kinds_of.entry(block).or_default().insert(kind);
             if matches!(kind, 6 | 7 | 11 | 12) {
@@ -2160,7 +2109,7 @@ fn consolidation_keeps_the_order_written(plain: bool) -> Vec<(u8, [u8; 32])> {
                 // A Tree block holds Trees only (no file record either);
                 // past 256 KiB raw when there are that many.
                 assert_eq!(kinds.len(), 1, "{name} block {block}: {kinds:?}");
-                large_tree_block |= lengths[block] > 256 * 1024;
+                large_tree_block |= blocks[block].raw_len > 256 * 1024;
             }
         }
     }
@@ -2229,9 +2178,10 @@ fn consolidation_keeps_the_order_written(plain: bool) -> Vec<(u8, [u8; 32])> {
     for name in registered_packs(&root.0) {
         let image = fs::read(root.0.join("objects/packs").join(&name)).unwrap();
         keys.extend(
-            record_places(&image)
+            read_pack(&image)
+                .1
                 .into_iter()
-                .map(|(kind, key, _, _)| (kind, key)),
+                .map(|record| (record.kind, record.key)),
         );
     }
     keys.sort_unstable();
@@ -2266,10 +2216,8 @@ fn a_whole_read_of_a_batch_pack_decompresses_each_block_once() {
     let mut holding = std::collections::BTreeSet::new();
     for name in registered_packs(&root.0) {
         let image = fs::read(root.0.join("objects/packs").join(&name)).unwrap();
-        for (kind, _, block, _) in record_places(&image) {
-            if kind == 10 {
-                holding.insert((name.clone(), block));
-            }
+        for block in record_blocks(&image, 10, None) {
+            holding.insert((name.clone(), block));
         }
     }
     assert!(holding.len() > 64, "{}", holding.len());
@@ -2364,10 +2312,13 @@ fn rebuilding_keys_rows_stops_at_the_fsck_budget() {
     let history_blocks: usize = registered_packs(&root.0)
         .iter()
         .map(|name| {
-            blocks_holding(
-                &fs::read(root.0.join("objects/packs").join(name)).unwrap(),
-                b"observation:budget-",
-            )
+            let image = fs::read(root.0.join("objects/packs").join(name)).unwrap();
+            let needle = b"observation:budget-";
+            read_pack(&image)
+                .0
+                .iter()
+                .filter(|block| block.raw(&image).windows(needle.len()).any(|w| w == needle))
+                .count()
         })
         .sum();
     let before = blocks_read_on_this_thread();
@@ -2397,77 +2348,20 @@ fn rebuilding_keys_rows_stops_at_the_fsck_budget() {
     );
 }
 
-/// The codec byte of every Tree record in a pack image (packs v2 to v4).
-fn tree_record_codecs(image: &[u8]) -> Vec<u8> {
-    let version = u32::from_le_bytes(image[8..12].try_into().unwrap());
-    let footer = image.len() - 72;
-    let at = |range: std::ops::Range<usize>| {
-        u64::from_le_bytes(image[range].try_into().unwrap()) as usize
-    };
-    let (meta, meta_len) = (at(footer..footer + 8), at(footer + 8..footer + 16));
-    let metadata = &image[meta..meta + meta_len];
-    fn varint(bytes: &[u8], cursor: &mut usize) -> usize {
-        let mut value = 0_u64;
-        let mut shift = 0;
-        loop {
-            let byte = bytes[*cursor];
-            *cursor += 1;
-            value |= u64::from(byte & 0x7f) << shift;
-            shift += 7;
-            if byte & 0x80 == 0 {
-                return value as usize;
-            }
-        }
-    }
-    let mut cursor = 0;
-    let mut blocks = Vec::new();
-    let mut offset = 16;
-    for _ in 0..varint(metadata, &mut cursor) {
-        let flags = metadata[cursor];
-        cursor += 1;
-        let raw_len = varint(metadata, &mut cursor);
-        let stored_len = varint(metadata, &mut cursor);
-        if version >= 4 {
-            cursor += 32;
-        }
-        let stored = &image[offset + 5..offset + 5 + stored_len];
-        offset += 5 + stored_len + 8;
-        blocks.push(if flags & 1 != 0 {
-            stored.to_vec()
-        } else {
-            zstd::bulk::decompress(stored, raw_len).unwrap()
-        });
-    }
+/// The codec byte of every Tree record in the registered packs.
+fn tree_codecs_of(root: &Path) -> Vec<u8> {
     let mut codecs = Vec::new();
-    for _ in 0..varint(metadata, &mut cursor) {
-        let kind = metadata[cursor];
-        cursor += 1;
-        let count = varint(metadata, &mut cursor);
-        cursor += if version >= 4 && matches!(kind, 11 | 12) {
-            16
-        } else {
-            32
-        } * count;
-        for _ in 0..count {
-            let block = varint(metadata, &mut cursor);
-            let record = varint(metadata, &mut cursor);
-            let _length = varint(metadata, &mut cursor);
-            if kind == 3 {
-                assert_eq!(blocks[block][record], 3);
-                codecs.push(blocks[block][record + 1]);
-            }
+    for name in registered_packs(root) {
+        let image = fs::read(root.join("objects/packs").join(name)).unwrap();
+        let (blocks, records) = read_pack(&image);
+        let blocks: Vec<_> = blocks.iter().map(|block| block.raw(&image)).collect();
+        for record in records.iter().filter(|record| record.kind == 3) {
+            let bytes = &blocks[record.block][record.offset..];
+            assert_eq!(bytes[0], 3);
+            codecs.push(bytes[1]);
         }
     }
     codecs
-}
-
-fn tree_codecs_of(root: &Path) -> Vec<u8> {
-    registered_packs(root)
-        .iter()
-        .flat_map(|name| {
-            tree_record_codecs(&fs::read(root.join("objects/packs").join(name)).unwrap())
-        })
-        .collect()
 }
 
 /// Phase 3b (council s32): a format 8 Store writes its Tree records binary
@@ -2680,8 +2574,13 @@ fn fsck_charges_every_copy_a_read_may_decode() {
         let mut image = fs::read(&path).unwrap();
         // The first name, whole: its length's varint ends in a 0x01 too.
         let from = [vec![1_u8; 200], b"00000".to_vec()].concat();
-        let to = [vec![b'p'; 200], b"00000".to_vec()].concat();
-        if rewrite_block(&mut image, &from, &to) {
+        if replace_block(&mut image, |raw| {
+            let Some(found) = raw.windows(from.len()).position(|w| w == from) else {
+                return false;
+            };
+            raw[found..found + 200].fill(b'p');
+            true
+        }) {
             fs::write(&path, &image).unwrap();
             forged = true;
             break;
@@ -2712,76 +2611,6 @@ fn fsck_charges_every_copy_a_read_may_decode() {
         "{:#?}",
         report.findings
     );
-}
-
-/// Replaces `from` by `to` (same length) in the first block of a pack v4
-/// image that holds it, recompressing the block to its stored length and
-/// recomputing its stored checksum (its registered hash no longer matches).
-fn rewrite_block(image: &mut [u8], from: &[u8], to: &[u8]) -> bool {
-    let footer = image.len() - 72;
-    let at = |range: std::ops::Range<usize>| {
-        u64::from_le_bytes(image[range].try_into().unwrap()) as usize
-    };
-    let (meta, meta_len) = (at(footer..footer + 8), at(footer + 8..footer + 16));
-    let metadata = image[meta..meta + meta_len].to_vec();
-    fn varint(bytes: &[u8], cursor: &mut usize) -> usize {
-        let mut value = 0_u64;
-        let mut shift = 0;
-        loop {
-            let byte = bytes[*cursor];
-            *cursor += 1;
-            value |= u64::from(byte & 0x7f) << shift;
-            shift += 7;
-            if byte & 0x80 == 0 {
-                return value as usize;
-            }
-        }
-    }
-    let mut cursor = 0;
-    let count = varint(&metadata, &mut cursor);
-    let mut offset = 16;
-    for _ in 0..count {
-        let flags = metadata[cursor];
-        cursor += 1;
-        let raw_len = varint(&metadata, &mut cursor);
-        let stored_len = varint(&metadata, &mut cursor);
-        cursor += 32;
-        let start = offset + 5;
-        offset = start + stored_len + 8;
-        let stored = image[start..start + stored_len].to_vec();
-        let mut raw = if flags & 1 != 0 {
-            stored.clone()
-        } else {
-            zstd::bulk::decompress(&stored, raw_len).unwrap()
-        };
-        let Some(found) = raw.windows(from.len()).position(|w| w == from) else {
-            continue;
-        };
-        raw[found..found + from.len()].copy_from_slice(to);
-        let replacement = if flags & 1 != 0 {
-            raw
-        } else {
-            let Some(mut bytes) = (1..=19)
-                .map(|level| zstd::bulk::compress(&raw, level).unwrap())
-                .find(|bytes| bytes.len() == stored_len || bytes.len() + 8 <= stored_len)
-            else {
-                continue;
-            };
-            if bytes.len() < stored_len {
-                let pad = stored_len - bytes.len() - 8;
-                bytes.extend_from_slice(&0x184D_2A50_u32.to_le_bytes());
-                bytes.extend_from_slice(&(pad as u32).to_le_bytes());
-                bytes.extend(std::iter::repeat_n(0_u8, pad));
-            }
-            bytes
-        };
-        assert_eq!(replacement.len(), stored_len);
-        image[start..start + stored_len].copy_from_slice(&replacement);
-        image[start + stored_len..start + stored_len + 8]
-            .copy_from_slice(&blake3::hash(&replacement).as_bytes()[..8]);
-        return true;
-    }
-    false
 }
 
 /// Format 8: history records are never admitted; fsck reports a bitmap
