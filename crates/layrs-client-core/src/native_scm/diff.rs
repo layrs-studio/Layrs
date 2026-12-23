@@ -38,9 +38,9 @@ impl NativeWorkspace {
 
     /// Whether the folder differs from its base, from the projection
     /// comparison alone (no diff text, no extra content read).
-    pub(super) fn working_tree_changed(&self, trust_index: bool) -> Result<bool> {
+    pub(super) fn working_tree_changed(&self) -> Result<bool> {
         Ok(self
-            .working_changes(trust_index, false)?
+            .working_changes(true, false)?
             .is_none_or(|changes| !changes.is_empty()))
     }
 

@@ -369,7 +369,7 @@ impl NativeWorkspace {
         self.release_session();
     }
 
-    /// `NativeClient::worktree_base_step`, in the held session if one is.
+    /// `NativeClient::worktree_base_step_with`, in the held session if one is.
     pub fn worktree_base_step(&self, worktree_id: &WorktreeId) -> Result<StepId> {
         self.client
             .worktree_base_step_with(&*self.session_store()?, worktree_id)
@@ -833,12 +833,7 @@ impl NativeWorkspace {
     }
 
     pub fn is_dirty(&self) -> Result<bool> {
-        self.working_tree_changed(true)
-    }
-
-    /// As `is_dirty`, reading every file instead of trusting the change index.
-    pub fn is_dirty_verifying(&self) -> Result<bool> {
-        self.working_tree_changed(false)
+        self.working_tree_changed()
     }
 
     pub fn needs_repair(&self) -> Result<bool> {

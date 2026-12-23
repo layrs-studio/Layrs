@@ -5,7 +5,7 @@
 use layrs_core::scm::WorktreeId;
 use layrs_store_local::projection::{
     read_provider_ticket_document, PartialStoreFamily, ProviderActivationFailureKind,
-    ProviderActiveOpenFailure, ProviderBootstrapBinding, ProviderDatabaseScope,
+    ProviderActiveOpenFailure, ProviderBootstrapBinding,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -120,13 +120,6 @@ impl ProviderStatusError {
                 ProviderActivationFailureKind::NativeUnavailable => "native_unavailable",
                 ProviderActivationFailureKind::NeedsRepair => "needs_repair",
             },
-        }
-    }
-
-    pub fn database(&self) -> Option<ProviderDatabaseScope> {
-        match self {
-            Self::Store(failure) => failure.database,
-            _ => None,
         }
     }
 }

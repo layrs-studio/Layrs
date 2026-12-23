@@ -1,6 +1,5 @@
 //! Exact, durable publications from a format3 capture. No complete local Step.
 use super::*;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use layrs_core::projection::{EntryState, ProjectionSnapshot};
 use layrs_store_local::projection::{
     CompletedPublication, ProjectionIdentity, ProjectionStore, VersionedProjection,
@@ -86,15 +85,15 @@ impl NativeRemote {
             });
         }
         let state = store.state().map_err(local)?;
-        let pending = match store.pending_publication().map_err(local)? {
-            Some(pending) => pending,
-            None => {
-                let submission = self.prepare_projection_publication(store, sequence, layer)?;
-                store
-                    .begin_publication(sequence, state.generation, &serde_jcs::to_vec(&submission)?)
-                    .map_err(local)?
-            }
-        };
+        // New captures are only published by the scoped protocol: a v1 request
+        // is resumed when a released build saved it, never prepared again.
+        let pending =
+            store
+                .pending_publication()
+                .map_err(local)?
+                .ok_or(NativeRemoteError::Invalid(
+                    "partial publication changed concurrently; retry",
+                ))?;
         let submission: PathPatchSubmission = serde_json::from_slice(&pending.request_bytes)?;
         if pending.sequence != sequence
             || &submission.request.layer_id != layer
@@ -182,88 +181,6 @@ impl NativeRemote {
             pending_local_acceptance: false,
             historical: false,
         })
-    }
-
-    fn prepare_projection_publication(
-        &self,
-        store: &ProjectionStore,
-        sequence: u64,
-        layer: &LayerId,
-    ) -> RemoteResult<PathPatchSubmission> {
-        store.require_publishable_capture(sequence).map_err(local)?;
-        let state = store.state().map_err(local)?;
-        let capture = store.captured_patch(sequence).map_err(local)?;
-        if capture.projection_generation != state.generation
-            || capture.projection_digest != state.digest
-            || capture.identity != *store.identity()
-            || capture.changes.is_empty()
-        {
-            return Err(NativeRemoteError::Invalid(
-                "partial capture is empty or stale",
-            ));
-        }
-        let base = self.bootstrap(&store.identity().space_id)?;
-        if base.principal_id.as_str() != store.identity().principal_id
-            || base.current_policy_set_id != state.snapshot.observed_policy_set_id
-            || base.authorization_epoch != state.snapshot.observed_authorization_epoch
-            || !base.layers.iter().any(|l| {
-                l.record.id() == layer && l.head_step_ids == [state.snapshot.base_step_id.clone()]
-            })
-        {
-            return Err(NativeRemoteError::Invalid(
-                "partial checkout must receive current head and permissions before publishing",
-            ));
-        }
-        let mut files = Vec::new();
-        let mut changes = Vec::new();
-        for change in &capture.changes {
-            let replacement = if let Some(file) = &change.replacement {
-                let mut bytes = Vec::new();
-                store
-                    .write_captured_file(sequence, &change.path, &mut bytes)
-                    .map_err(local)?;
-                if FileId::from_bytes(&bytes) != file.file_id || bytes.len() as u64 != file.bytes {
-                    return Err(NativeRemoteError::Invalid("captured file mismatch"));
-                }
-                files.push(PathPatchFile {
-                    path: change.path.clone(),
-                    bytes_base64: STANDARD.encode(bytes),
-                });
-                Some(PathPatchEntry {
-                    target: TreeEntryTarget::file(file.file_id.clone()),
-                    executable: file.executable,
-                })
-            } else {
-                None
-            };
-            changes.push(PathPatchChange {
-                path: change.path.clone(),
-                expected: Nullable(change.expected.as_ref().map(|old| PathPatchEntry {
-                    target: TreeEntryTarget::file(old.file_id.clone()),
-                    executable: old.executable,
-                })),
-                replacement: Nullable(replacement),
-            });
-        }
-        let (client_id, idempotency_key) =
-            publication_binding(&store.identity().worktree_id, &capture.digest, layer)?;
-        let mut request = PathPatchRequest {
-            schema_version: PathPatchSchema::V1,
-            space_id: base.space_id,
-            client_id,
-            idempotency_key,
-            request_digest: base.current_policy_set_id.clone(),
-            layer_id: layer.clone(),
-            base_step_id: state.snapshot.base_step_id,
-            expected_repository_view_id: base.current_repository_view.repository_view_id,
-            expected_generation: base.current_repository_view_generation,
-            expected_policy_set_id: base.current_policy_set_id,
-            expected_authorization_epoch: base.authorization_epoch,
-            changes,
-        };
-        request.request_digest = request.computed_request_digest()?;
-        request.validate().map_err(local)?;
-        Ok(PathPatchSubmission { request, files })
     }
 
     pub(super) fn accepted_projection(

@@ -5,7 +5,6 @@ pub enum ExitCode {
     Success = 0,
     Runtime = 1,
     Usage = 2,
-    AuthRequired = 3,
 }
 
 impl ExitCode {
@@ -31,13 +30,6 @@ impl CliError {
         Self {
             message: with_hint(message.into()),
             exit_code: ExitCode::Runtime,
-        }
-    }
-
-    pub fn auth_required(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            exit_code: ExitCode::AuthRequired,
         }
     }
 }

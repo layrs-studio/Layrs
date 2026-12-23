@@ -1173,9 +1173,6 @@ impl VfsWorktree {
     pub fn store_id(&self) -> &StoreId {
         &self.locator.source.store_id
     }
-    pub fn locator(&self) -> &VfsWorktreeLocator {
-        &self.locator
-    }
     pub(super) fn journal(&self) -> &VfsRecovery {
         &self.journal
     }

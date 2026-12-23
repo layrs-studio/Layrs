@@ -171,9 +171,6 @@ impl NativeClient {
     pub fn whole_files(&self) -> bool {
         self.whole_files
     }
-    pub fn store_identity(&self) -> &str {
-        &self.store_identity
-    }
     pub fn metadata_identity(&self) -> &str {
         &self.metadata_identity
     }
@@ -257,11 +254,6 @@ impl NativeClient {
     /// without capturing the Room, as git merges a branch's last commit
     /// (council s13 Q4). A pending recovery, or a Worktree that is not
     /// ready, refuses.
-    pub fn worktree_base_step(&self, worktree_id: &WorktreeId) -> Result<StepId> {
-        self.worktree_base_step_with(&self.open_store()?, worktree_id)
-    }
-
-    /// `worktree_base_step` on an already open Store.
     pub fn worktree_base_step_with(
         &self,
         store: &layrs_store_local::scm_v1::NativeStoreOpen,
