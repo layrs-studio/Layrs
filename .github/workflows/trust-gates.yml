@@ -226,6 +226,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes postgresql-client
 
+      # Starts its own container, from the image the service above already pulled.
+      - name: Published schema baseline on a fresh database, refusals and drift
+        if: matrix.part == 'services'
+        run: node scripts/test-server-schema-v3.mjs
+        env:
+          LAYRS_TEST_POSTGRES_IMAGE: postgres:16.14-alpine3.23
+
       - name: Test native fresh install, extensions and legacy refusal
         if: matrix.part == 'services'
         run: node scripts/test-migration-upgrade.mjs
