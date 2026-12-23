@@ -148,12 +148,11 @@ export const SelectField = forwardRef<HTMLSelectElement, SelectFieldProps>(funct
 export function Checkbox({
   label,
   hint,
-  className,
   ...props
-}: Omit<InputHTMLAttributes<HTMLInputElement>, "type"> & { label: ReactNode; hint?: ReactNode }) {
+}: Omit<InputHTMLAttributes<HTMLInputElement>, "type" | "className"> & { label: ReactNode; hint?: ReactNode }) {
   const id = useId();
   return (
-    <div className={["layrs-check", className].filter(Boolean).join(" ")}>
+    <div className="layrs-check">
       <input id={id} type="checkbox" aria-describedby={hint ? `${id}-hint` : undefined} {...props} />
       <div>
         <label htmlFor={id}>{label}</label>

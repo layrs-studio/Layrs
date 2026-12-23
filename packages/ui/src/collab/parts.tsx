@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { Check, Copy, Lock } from "lucide-react";
 import { Button } from "../components/Button";
 import { Banner, Skeleton, TechnicalId, useDelayedFlag } from "../components/Feedback";
@@ -11,20 +11,18 @@ export function CollabError({
   title,
   kept,
   onRetry,
-  retryLabel = "Réessayer",
 }: {
   error: unknown;
   title?: string;
   kept?: string;
   onRetry?: () => void;
-  retryLabel?: string;
 }) {
   const info: CollabErrorInfo = explainCollabError(error);
   return (
     <Banner
       tone={info.forbidden ? "warning" : "danger"}
       title={title ?? (info.forbidden ? "Accès refusé" : "L’opération n’a pas abouti")}
-      actions={onRetry ? <Button size="sm" onClick={onRetry}>{retryLabel}</Button> : undefined}
+      actions={onRetry ? <Button size="sm" onClick={onRetry}>Réessayer</Button> : undefined}
     >
       <p>{info.message}</p>
       {kept && <p>{kept}</p>}
@@ -91,11 +89,11 @@ export function When({ value }: { value: string | null | undefined }) {
   );
 }
 
-export function LockedContent({ children }: { children?: ReactNode }) {
+export function LockedContent() {
   return (
     <span className="collab-locked">
       <Lock aria-hidden size={14} />
-      {children ?? "Contenu non accessible"}
+      Contenu non accessible
     </span>
   );
 }

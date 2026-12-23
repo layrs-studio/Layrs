@@ -48,13 +48,11 @@ export function CommandPalette({
   open,
   onClose,
   commands,
-  placeholder = "Rechercher un projet, une page ou une action…",
   scopeNote,
 }: {
   open: boolean;
   onClose: () => void;
   commands: Command[];
-  placeholder?: string;
   /** States what is searched, e.g. "Projets accessibles et pages de ce projet". */
   scopeNote?: string;
 }) {
@@ -133,7 +131,7 @@ export function CommandPalette({
               aria-controls={listId}
               aria-activedescendant={results.length ? `${listId}-${active}` : undefined}
               aria-label="Rechercher"
-              placeholder={placeholder}
+              placeholder="Rechercher un projet, une page ou une action…"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               onKeyDown={onKeyDown}

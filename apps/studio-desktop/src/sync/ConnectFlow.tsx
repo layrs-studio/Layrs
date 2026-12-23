@@ -20,7 +20,7 @@ function timeOf(timestamp: number) {
  * authorizes the device; Desktop follows the same operation. The enterprise
  * certificate lives in an advanced step, never on the daily screens.
  */
-export function ConnectFlow({ onDone, doneLabel = "Revenir au projet" }: { onDone?: () => void; doneLabel?: string }) {
+export function ConnectFlow({ onDone }: { onDone?: () => void }) {
   const remote = useRemote();
   const toast = useToast();
   const { session, login, origin, fixed } = remote;
@@ -127,7 +127,7 @@ export function ConnectFlow({ onDone, doneLabel = "Revenir au projet" }: { onDon
           {!fixed && <Button onClick={() => setEditing(true)}>Changer de serveur</Button>}
           {onDone && (
             <Button variant="primary" onClick={onDone}>
-              {doneLabel}
+              Revenir au projet
             </Button>
           )}
         </div>

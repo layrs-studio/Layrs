@@ -16,14 +16,12 @@ export function InvitationInbox({
   administration,
   projectName,
   onOpenProject,
-  onDecided,
 }: {
   scope: string;
   /** Instance-level transport (no project needed). */
   administration: TeamTransport;
   projectName: (spaceId: string) => string | undefined;
   onOpenProject: (spaceId: string) => void;
-  onDecided?: (invitation: Invitation) => void;
 }) {
   const task = useTask(scope);
   const toast = useToast();
@@ -50,7 +48,6 @@ export function InvitationInbox({
   const name = (item: Invitation) => projectName(item.spaceId) ?? `Projet ${item.spaceId.replace(/^space:/, "").slice(0, 8)}…`;
   async function decide(item: Invitation, decision: "accept" | "reject") {
     await administration<Invitation>({ action: "decideInvitation", invitation: item.invitationId, decision });
-    onDecided?.(item);
     if (decision === "accept")
       toast.show({
         tone: "success",
@@ -177,14 +174,12 @@ export function ProjectActivity({
   administration,
   projectName,
   onOpenReview,
-  describeActor,
 }: {
   scope: string;
   /** Transport bound to the selected project. */
   administration: TeamTransport;
   projectName: string;
   onOpenReview?: (context: { reviewId: string; version: number }) => void;
-  describeActor?: (principalId: string) => string | undefined;
 }) {
   const task = useTask(scope);
   const [items, setItems] = useState<Notice[] | null>(null);
@@ -244,7 +239,6 @@ export function ProjectActivity({
         <ul className="team-list" aria-label={`Activité de ${projectName}`}>
           {ordered.map((item) => {
             const fresh = item.sequence > lastRead;
-            const actor = item.actorPrincipalId ? describeActor?.(item.actorPrincipalId) : undefined;
             return (
               <li key={item.sequence} className={["team-row", fresh && "team-row--unread"].filter(Boolean).join(" ")}>
                 <Activity aria-hidden size={18} />
@@ -253,10 +247,7 @@ export function ProjectActivity({
                     {eventLabels[item.kind] ?? item.kind}
                     {fresh && <Badge tone="accent">Non lu</Badge>}
                   </p>
-                  <p className="team-row__meta">
-                    {ago(item.createdAt)}
-                    {actor && ` · ${actor}`}
-                  </p>
+                  <p className="team-row__meta">{ago(item.createdAt)}</p>
                 </div>
                 {validReviewContext(item.reviewContext) && onOpenReview && (
                   <div className="team-row__aside">

@@ -130,31 +130,21 @@ export function NavItem({
   to,
   icon,
   label,
-  badge,
-  exact,
   dot,
 }: {
   to: string;
   icon?: ReactNode;
   label: string;
-  /** Real count only, rendered as text for assistive technology. */
-  badge?: { count: number; label: string };
-  exact?: boolean;
   /** Coloured project marker; points up, then right when selected. */
   dot?: "accent" | "muted";
 }) {
   const { path } = useLocation();
-  const active = exact ? path === to : path === to || path.startsWith(`${to}/`);
+  const active = path === to || path.startsWith(`${to}/`);
   return (
     <li>
       <Link to={to} className="layrs-nav__item" aria-current={active ? "page" : undefined} title={label}>
         {dot ? <Triangle className={`layrs-nav__dot layrs-nav__dot--${dot}`} strokeWidth={0} aria-hidden /> : icon}
         <span className="layrs-nav__label">{label}</span>
-        {badge && badge.count > 0 && (
-          <span className="layrs-nav__badge" aria-label={badge.label}>
-            {badge.count}
-          </span>
-        )}
       </Link>
     </li>
   );

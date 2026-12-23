@@ -129,21 +129,19 @@ export function segment(value: string) {
 
 type LinkProps = Omit<AnchorHTMLAttributes<HTMLAnchorElement>, "href"> & {
   to: string;
-  query?: Record<string, string | undefined>;
   replace?: boolean;
   children: ReactNode;
 };
 
-export function Link({ to, query, replace, onClick, children, ...props }: LinkProps) {
-  const target = href(to, query);
+export function Link({ to, replace, onClick, children, ...props }: LinkProps) {
   function handleClick(event: MouseEvent<HTMLAnchorElement>) {
     onClick?.(event);
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
-    navigate(to, { replace, query });
+    navigate(to, { replace });
   }
   return (
-    <a href={target} onClick={handleClick} {...props}>
+    <a href={href(to)} onClick={handleClick} {...props}>
       {children}
     </a>
   );

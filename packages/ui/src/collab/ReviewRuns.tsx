@@ -162,7 +162,6 @@ export function RunDetail({
   references,
   people,
   onBack,
-  backLabel = "Retour à la revue",
 }: {
   scope: string;
   transport: CollabTransport;
@@ -170,7 +169,6 @@ export function RunDetail({
   references: ProjectReferences;
   people?: PeopleDirectory;
   onBack?: () => void;
-  backLabel?: string;
 }) {
   const key = `${scope}|${runId}`;
   const tasks = useScopedTasks(key);
@@ -230,7 +228,7 @@ export function RunDetail({
       {onBack && (
         <div>
           <Button variant="ghost" size="sm" icon={<ArrowLeft aria-hidden size={16} />} onClick={onBack}>
-            {backLabel}
+            Retour à la revue
           </Button>
         </div>
       )}

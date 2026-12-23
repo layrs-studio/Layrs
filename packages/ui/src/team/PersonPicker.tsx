@@ -18,10 +18,7 @@ export function PersonPicker({
   onChange,
   exclude = [],
   hint,
-  allowManual = true,
-  manualHint = "Demandez à la personne son identifiant technique (Compte → Identifiant technique).",
   emptyText = "Aucune personne proposée.",
-  disabled,
 }: {
   label: string;
   people: Person[];
@@ -29,10 +26,7 @@ export function PersonPicker({
   onChange: (principalId: string) => void;
   exclude?: string[];
   hint?: string;
-  allowManual?: boolean;
-  manualHint?: string;
   emptyText?: string;
-  disabled?: boolean;
 }) {
   const [query, setQuery] = useState("");
   const [manual, setManual] = useState("");
@@ -49,7 +43,7 @@ export function PersonPicker({
   const selectedManual = value && !candidates.some((person) => person.principalId === value);
 
   return (
-    <fieldset className="team-picker" disabled={disabled}>
+    <fieldset className="team-picker">
       <legend className="layrs-field__label">{label}</legend>
       {hint && <p className="layrs-field__hint">{hint}</p>}
       {candidates.length > 6 && (
@@ -85,32 +79,30 @@ export function PersonPicker({
       ) : (
         <p className="team-muted">{emptyText}</p>
       )}
-      {allowManual && (
-        <details className="team-picker__manual" open={Boolean(selectedManual)}>
-          <summary>La personne n’est pas dans la liste</summary>
-          <p className="layrs-field__hint">{manualHint}</p>
-          <div className="team-inline">
-            <TextField
-              label="Identifiant technique du compte"
-              placeholder="principal:…"
-              value={manual}
-              spellCheck={false}
-              autoComplete="off"
-              error={manual && !PRINCIPAL.test(manual.trim()) ? "Format attendu : principal:…" : undefined}
-              onChange={(event) => setManual(event.target.value)}
-            />
-            <button
-              type="button"
-              className="layrs-button layrs-button--secondary layrs-button--md"
-              disabled={!PRINCIPAL.test(manual.trim())}
-              onClick={() => onChange(manual.trim())}
-            >
-              Utiliser cet identifiant
-            </button>
-          </div>
-          {selectedManual && <p className="team-muted">Identifiant saisi : {value}. Le serveur vérifiera qu’il désigne un compte actif.</p>}
-        </details>
-      )}
+      <details className="team-picker__manual" open={Boolean(selectedManual)}>
+        <summary>La personne n’est pas dans la liste</summary>
+        <p className="layrs-field__hint">Demandez à la personne son identifiant technique (Compte → Identifiant technique).</p>
+        <div className="team-inline">
+          <TextField
+            label="Identifiant technique du compte"
+            placeholder="principal:…"
+            value={manual}
+            spellCheck={false}
+            autoComplete="off"
+            error={manual && !PRINCIPAL.test(manual.trim()) ? "Format attendu : principal:…" : undefined}
+            onChange={(event) => setManual(event.target.value)}
+          />
+          <button
+            type="button"
+            className="layrs-button layrs-button--secondary layrs-button--md"
+            disabled={!PRINCIPAL.test(manual.trim())}
+            onClick={() => onChange(manual.trim())}
+          >
+            Utiliser cet identifiant
+          </button>
+        </div>
+        {selectedManual && <p className="team-muted">Identifiant saisi : {value}. Le serveur vérifiera qu’il désigne un compte actif.</p>}
+      </details>
     </fieldset>
   );
 }

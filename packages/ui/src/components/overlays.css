@@ -181,12 +181,8 @@
   animation: layrs-fade-in var(--motion-fast) ease;
 }
 
-.layrs-menu--end .layrs-menu__list {
+.layrs-menu .layrs-menu__list {
   right: 0;
-}
-
-.layrs-menu--start .layrs-menu__list {
-  left: 0;
 }
 
 .layrs-menu__item {
