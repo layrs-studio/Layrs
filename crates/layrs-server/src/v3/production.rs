@@ -67,6 +67,13 @@ impl ProductionV3Facade {
             .await
             .map_err(map_error)
     }
+    fn patches(&self) -> store::PgPathPatchService {
+        store::PgPathPatchService::new(
+            self.repository.clone(),
+            self.cursors.clone(),
+            self.transfer_base_url.clone(),
+        )
+    }
     async fn context(
         &self,
         principal: &AuthenticatedPrincipal,
@@ -160,25 +167,10 @@ impl V3Facade for ProductionV3Facade {
         request: ScopedReviewIntegrationRequest,
     ) -> Result<SyncTransactionReceipt, V3ServiceError> {
         let principal = self.principal(principal).await?;
-        store::PgPathPatchService::new(
-            self.repository.clone(),
-            self.cursors.clone(),
-            self.transfer_base_url.clone(),
-        )
-        .integrate_scoped_review(&principal, space, review_id, &request.idempotency_key)
-        .await
-        .map_err(|error| match error {
-            store::TransactionServiceError::Store(error) => map_error(error),
-            store::TransactionServiceError::RequestDigestMismatch => V3ServiceError::Conflict {
-                code: "request_digest_mismatch",
-            },
-            store::TransactionServiceError::IdempotencyDigestMismatch => {
-                V3ServiceError::IdempotencyDigestMismatch
-            }
-            store::TransactionServiceError::Busy => V3ServiceError::Conflict {
-                code: "view_generation_conflict",
-            },
-        })
+        self.patches()
+            .integrate_scoped_review(&principal, space, review_id, &request.idempotency_key)
+            .await
+            .map_err(map_transaction_error)
     }
     async fn begin_scoped_patch(
         &self,
@@ -186,14 +178,10 @@ impl V3Facade for ProductionV3Facade {
         request: ScopedPathPatchRequest,
     ) -> Result<ScopedPatchProgress, V3ServiceError> {
         let principal = self.principal(principal).await?;
-        store::PgPathPatchService::new(
-            self.repository.clone(),
-            self.cursors.clone(),
-            self.transfer_base_url.clone(),
-        )
-        .begin_scoped(&principal, &request)
-        .await
-        .map_err(map_error)
+        self.patches()
+            .begin_scoped(&principal, &request)
+            .await
+            .map_err(map_error)
     }
     async fn scoped_patch_progress(
         &self,
@@ -202,14 +190,10 @@ impl V3Facade for ProductionV3Facade {
         session_id: &str,
     ) -> Result<ScopedPatchProgress, V3ServiceError> {
         let principal = self.principal(principal).await?;
-        store::PgPathPatchService::new(
-            self.repository.clone(),
-            self.cursors.clone(),
-            self.transfer_base_url.clone(),
-        )
-        .scoped_progress(&principal, space, session_id)
-        .await
-        .map_err(map_error)
+        self.patches()
+            .scoped_progress(&principal, space, session_id)
+            .await
+            .map_err(map_error)
     }
     async fn upload_scoped_patch_chunk(
         &self,
@@ -221,14 +205,10 @@ impl V3Facade for ProductionV3Facade {
         bytes: Vec<u8>,
     ) -> Result<(), V3ServiceError> {
         let principal = self.principal(principal).await?;
-        store::PgPathPatchService::new(
-            self.repository.clone(),
-            self.cursors.clone(),
-            self.transfer_base_url.clone(),
-        )
-        .upload_scoped_chunk(&principal, space, session_id, file_index, ordinal, bytes)
-        .await
-        .map_err(map_error)
+        self.patches()
+            .upload_scoped_chunk(&principal, space, session_id, file_index, ordinal, bytes)
+            .await
+            .map_err(map_error)
     }
     async fn finalize_scoped_patch(
         &self,
@@ -237,25 +217,10 @@ impl V3Facade for ProductionV3Facade {
         session_id: &str,
     ) -> Result<ScopedPathPatchReceipt, V3ServiceError> {
         let principal = self.principal(principal).await?;
-        store::PgPathPatchService::new(
-            self.repository.clone(),
-            self.cursors.clone(),
-            self.transfer_base_url.clone(),
-        )
-        .finalize_scoped(&principal, space, session_id)
-        .await
-        .map_err(|error| match error {
-            store::TransactionServiceError::Store(error) => map_error(error),
-            store::TransactionServiceError::RequestDigestMismatch => V3ServiceError::Conflict {
-                code: "request_digest_mismatch",
-            },
-            store::TransactionServiceError::IdempotencyDigestMismatch => {
-                V3ServiceError::IdempotencyDigestMismatch
-            }
-            store::TransactionServiceError::Busy => V3ServiceError::Conflict {
-                code: "view_generation_conflict",
-            },
-        })
+        self.patches()
+            .finalize_scoped(&principal, space, session_id)
+            .await
+            .map_err(map_transaction_error)
     }
     async fn submit_path_patch(
         &self,
@@ -263,25 +228,10 @@ impl V3Facade for ProductionV3Facade {
         submission: PathPatchSubmission,
     ) -> Result<PathPatchReceipt, V3ServiceError> {
         let principal = self.principal(principal).await?;
-        store::PgPathPatchService::new(
-            self.repository.clone(),
-            self.cursors.clone(),
-            self.transfer_base_url.clone(),
-        )
-        .submit(&principal, &submission)
-        .await
-        .map_err(|error| match error {
-            store::TransactionServiceError::Store(error) => map_error(error),
-            store::TransactionServiceError::RequestDigestMismatch => V3ServiceError::Conflict {
-                code: "request_digest_mismatch",
-            },
-            store::TransactionServiceError::IdempotencyDigestMismatch => {
-                V3ServiceError::IdempotencyDigestMismatch
-            }
-            store::TransactionServiceError::Busy => V3ServiceError::Conflict {
-                code: "view_generation_conflict",
-            },
-        })
+        self.patches()
+            .submit(&principal, &submission)
+            .await
+            .map_err(map_transaction_error)
     }
     async fn projection_access(
         &self,
@@ -531,18 +481,7 @@ impl V3Facade for ProductionV3Facade {
         let receipt = store::PgTransactionStore::new(self.repository.clone(), self.cursors.clone())
             .transact(&principal, &request)
             .await
-            .map_err(|e| match e {
-                store::TransactionServiceError::Store(e) => map_error(e),
-                store::TransactionServiceError::RequestDigestMismatch => V3ServiceError::Conflict {
-                    code: "request_digest_mismatch",
-                },
-                store::TransactionServiceError::IdempotencyDigestMismatch => {
-                    V3ServiceError::IdempotencyDigestMismatch
-                }
-                store::TransactionServiceError::Busy => V3ServiceError::Conflict {
-                    code: "view_generation_conflict",
-                },
-            })?;
+            .map_err(map_transaction_error)?;
         StoredTransactionReceipt::new(receipt.receipt, Bytes::from(receipt.canonical_jcs))
     }
     async fn events(
@@ -741,5 +680,19 @@ fn map_error(error: store::V3StoreError) -> V3ServiceError {
         store::V3StoreError::LengthMismatch { .. } => V3ServiceError::LengthMismatch,
         store::V3StoreError::Backend(_) | store::V3StoreError::Io(_) => V3ServiceError::Unavailable,
         error => V3ServiceError::InvalidRequest { code: error.code() },
+    }
+}
+fn map_transaction_error(error: store::TransactionServiceError) -> V3ServiceError {
+    match error {
+        store::TransactionServiceError::Store(error) => map_error(error),
+        store::TransactionServiceError::RequestDigestMismatch => V3ServiceError::Conflict {
+            code: "request_digest_mismatch",
+        },
+        store::TransactionServiceError::IdempotencyDigestMismatch => {
+            V3ServiceError::IdempotencyDigestMismatch
+        }
+        store::TransactionServiceError::Busy => V3ServiceError::Conflict {
+            code: "view_generation_conflict",
+        },
     }
 }

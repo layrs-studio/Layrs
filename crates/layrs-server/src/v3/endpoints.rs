@@ -31,9 +31,7 @@ pub async fn provision_space(
     State(state): State<V3HttpState>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let body: layrs_store_server::v3::ProvisionSpaceRequest = limited_json(request, 4096).await?;
     let response = state.facade().provision_space(&principal, body).await?;
     Ok((StatusCode::CREATED, Json(response)).into_response())
@@ -64,9 +62,7 @@ pub async fn create_project(
     State(state): State<V3HttpState>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let body: layrs_store_server::v3::CreateProjectRequest = limited_json(request, 4096).await?;
     let response = state.facade().create_project(&principal, body).await?;
     Ok((StatusCode::CREATED, Json(response)).into_response())
@@ -76,9 +72,7 @@ pub async fn check_local_project(
     State(state): State<V3HttpState>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let body: layrs_store_server::v3::CheckLocalProjectRequest =
         limited_json(request, 4096).await?;
     Ok(Json(state.facade().check_local_project(&principal, body).await?).into_response())
@@ -112,9 +106,7 @@ pub async fn update_organisation_mode(
     State(state): State<V3HttpState>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let body: layrs_store_server::v3::UpdateOrganisationModeRequest =
         limited_json(request, 4096).await?;
     Ok(Json(
@@ -130,9 +122,7 @@ pub async fn create_organisation(
     State(state): State<V3HttpState>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let body: layrs_store_server::v3::CreateOrganisationRequest =
         limited_json(request, 4096).await?;
     Ok((
@@ -147,9 +137,7 @@ pub async fn compare_steps(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let space_id = parse_space_id(&space)?;
     let body = limited_json(request, 1024).await?;
     Ok(Json(
@@ -166,9 +154,7 @@ pub async fn file_preview(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let space_id = parse_space_id(&space)?;
     let body = limited_json(request, 8192).await?;
     Ok(Json(
@@ -185,9 +171,7 @@ pub async fn projection_access(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let space_id = parse_space_id(&space)?;
     let body: layrs_sync::v3::ProjectionAccessRequest = limited_json(request, 1024 * 1024).await?;
     body.validate()
@@ -222,9 +206,7 @@ pub async fn projection_page(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let space_id = parse_space_id(&space)?;
     let body: layrs_sync::v3::ProjectionPageRequest = limited_json(request, 8192).await?;
     let response = state
@@ -252,9 +234,7 @@ pub async fn submit_path_patch(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let space_id = parse_space_id(&space)?;
     let body: layrs_sync::v3::PathPatchSubmission = limited_json(request, 24 * 1024 * 1024).await?;
     if body.request.space_id != space_id {
@@ -285,9 +265,7 @@ pub async fn begin_scoped_patch(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let space_id = parse_space_id(&space)?;
     let body: layrs_sync::v3::ScopedPathPatchRequest =
         limited_json(request, 4 * 1024 * 1024).await?;
@@ -384,9 +362,7 @@ pub async fn integrate_scoped_review(
     Path((space, review_id)): Path<(String, String)>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let space_id = parse_space_id(&space)?;
     let body: layrs_sync::v3::ScopedReviewIntegrationRequest = limited_json(request, 1024).await?;
     let receipt = state
@@ -405,9 +381,7 @@ pub async fn step_history(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let space_id = parse_space_id(&space)?;
     let body = limited_json(request, 2048).await?;
     Ok(Json(
@@ -437,9 +411,7 @@ pub async fn object_plan(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let limit = state.limits().object_plan_json_bytes;
     let body: ObjectPlanRequest = limited_json(request, limit).await?;
     validate_wire_request(&space, &body)?;
@@ -454,9 +426,7 @@ pub async fn fetch_plan(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let limit = state.limits().fetch_plan_json_bytes;
     let body: FetchPlanRequest = limited_json(request, limit).await?;
     validate_wire_request(&space, &body)?;
@@ -471,9 +441,7 @@ pub async fn transact(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let limit = state.limits().transaction_json_bytes;
     let body: SyncTransactionRequest = limited_json(request, limit).await?;
     validate_transaction_transport(&space, &body)?;
@@ -499,9 +467,7 @@ pub async fn events(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let limit = state.limits().events_json_bytes;
     let body: SpaceEventPageRequest = limited_json(request, limit).await?;
     validate_wire_request(&space, &body)?;
@@ -569,6 +535,13 @@ async fn authenticate(
 
 fn principal_token(request: &Request) -> Result<String, V3HttpError> {
     bearer_token(request.headers()).map(str::to_owned)
+}
+
+/// The query and the media type are refused before the token is read.
+fn json_token(request: &Request) -> Result<String, V3HttpError> {
+    reject_query(request)?;
+    require_json(request.headers())?;
+    principal_token(request)
 }
 
 fn reject_query(request: &Request) -> Result<(), V3HttpError> {
