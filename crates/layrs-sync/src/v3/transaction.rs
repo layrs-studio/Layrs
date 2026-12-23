@@ -258,21 +258,4 @@ impl SyncTransactionRequest {
         Ok(ObjectId::parse(format!("blake3:{}", hasher.finalize()))
             .expect("BLAKE3 is a valid ObjectId"))
     }
-
-    /// Returns the closed HTTP 409 DTO for a malformed request digest before
-    /// semantic evaluation or idempotency-row creation.
-    pub fn presemantic_digest_error(
-        &self,
-    ) -> Result<Option<super::SyncTransactionError>, serde_json::Error> {
-        let computed = self.computed_request_digest()?;
-        Ok((computed != self.request_digest).then(|| {
-            super::SyncTransactionError::request_digest_mismatch(
-                self.space_id.clone(),
-                self.client_id.clone(),
-                self.idempotency_key.clone(),
-                self.request_digest.clone(),
-                computed,
-            )
-        }))
-    }
 }

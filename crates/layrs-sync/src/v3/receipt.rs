@@ -199,10 +199,6 @@ impl SyncTransactionReceipt {
             .expect("BLAKE3 is a valid ObjectId"))
     }
 
-    pub fn verify_storage_digest(&self, expected: &ObjectId) -> Result<bool, serde_json::Error> {
-        Ok(&self.computed_storage_digest()? == expected)
-    }
-
     /// Replay authorization is independent from the current epoch/PolicySet:
     /// those values changing does not rewrite or invalidate a stored receipt.
     /// Revocation and identity binding always fail closed.

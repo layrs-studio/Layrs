@@ -441,6 +441,8 @@ fn digest_mismatches_are_closed_presemantic_errors_not_receipts() {
         invalid.validate_v3().unwrap_err().code,
         "invalid_transaction_error"
     );
+    invalid.existing_receipt_unchanged = None;
+    invalid.validate_v3().unwrap();
 }
 
 #[test]
@@ -452,7 +454,6 @@ fn receipt_storage_digest_and_replay_binding_are_exact() {
     .unwrap();
     assert_eq!(receipt.canonical_storage_bytes().unwrap().len(), 1552);
     assert_eq!(receipt.computed_storage_digest().unwrap(), expected);
-    assert!(receipt.verify_storage_digest(&expected).unwrap());
 
     let principal = PrincipalId::parse("principal:alexa").unwrap();
     let client = ClientId::parse("client:desktop-a").unwrap();
@@ -530,10 +531,10 @@ fn request_digest_is_domain_separated_jcs_and_stable() {
     let mut wrong = reordered;
     wrong.request_digest =
         serde_json::from_value(json!(format!("blake3:{}", "f".repeat(64)))).unwrap();
-    let error = wrong.presemantic_digest_error().unwrap().unwrap();
-    assert_eq!(error.code, TransactionErrorCode::RequestDigestMismatch);
-    assert!(!error.receipt_created);
-    error.validate_v3().unwrap();
+    assert_ne!(
+        wrong.computed_request_digest().unwrap(),
+        wrong.request_digest
+    );
 }
 
 #[test]
