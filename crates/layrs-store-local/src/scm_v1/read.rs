@@ -21,6 +21,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use super::cas::kind_name;
 use super::sqlite::rfc3339_to_epoch_millis;
 use super::{CasError, NativeCas, NativeCasWriter, NativeStoreOpen};
 mod history;
@@ -510,20 +511,6 @@ fn enum_name(value: impl Serialize) -> String {
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_default()
-}
-
-fn kind_name(kind: StoreObjectKind) -> &'static str {
-    match kind {
-        StoreObjectKind::ChunkRaw => "chunk_raw",
-        StoreObjectKind::FileManifest => "file_manifest",
-        StoreObjectKind::Tree => "tree",
-        StoreObjectKind::Symlink => "symlink",
-        StoreObjectKind::Tombstone => "tombstone",
-        StoreObjectKind::Step => "step",
-        StoreObjectKind::RepositoryView => "repository_view",
-        StoreObjectKind::Conflict => "conflict",
-        StoreObjectKind::Product => "product",
-    }
 }
 
 fn normalize_storage_path(path: &Path) -> String {

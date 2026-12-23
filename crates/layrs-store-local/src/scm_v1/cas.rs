@@ -2121,6 +2121,7 @@ pub(crate) use pack2::digest_text as pack2_digest_text;
 pub(crate) use pack2::{OBSERVATION_KIND, OPERATION_KIND, history_key, is_history_code};
 mod packs;
 mod paths;
+pub(crate) use paths::{kind_name, parse_kind, valid_object_id};
 mod value_codec;
 use codec::*;
 pub(crate) use compact::{

@@ -4,7 +4,7 @@
 //! checked against the decoded content; references that may name content
 //! (pins, GC roots, recovery paths) are resolved through the catalog.
 use super::*;
-use crate::scm_v1::cas::{AuditEvent, RegisteredCatalog, is_content};
+use crate::scm_v1::cas::{AuditEvent, RegisteredCatalog, is_content, kind_name};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -191,10 +191,7 @@ impl Context<'_> {
             if is_content(object.object_id().kind()) {
                 continue;
             }
-            row.execute(rusqlite::params![
-                id,
-                crate::scm_v1::repository::kind_name(object.object_id().kind())
-            ])?;
+            row.execute(rusqlite::params![id, kind_name(object.object_id().kind())])?;
         }
         drop(row);
         for object in self.objects.values() {
@@ -477,7 +474,7 @@ impl Context<'_> {
                 rows.collect::<rusqlite::Result<_>>()?
             };
             for (source, target) in rows {
-                match parse_object_id(*kind, &target) {
+                match valid_object_id(*kind, &target) {
                     Some(id) => found.push((format!("{table}:{source}"), Reference::Record(id))),
                     None => self.error(
                         FsckFindingCode::ForeignKeyViolation,
@@ -836,7 +833,7 @@ impl Context<'_> {
                 );
                 continue;
             };
-            let Some(object_id) = parse_object_id(kind, &id_text) else {
+            let Some(object_id) = valid_object_id(kind, &id_text) else {
                 self.finding(
                     FsckFindingCode::ObjectKindMismatch,
                     FsckSeverity::Error,
@@ -1285,6 +1282,6 @@ fn may_be_unreadable(catalog: &RegisteredCatalog, id: &str) -> bool {
             StoreObjectKind::Product,
         ]
         .into_iter()
-        .filter_map(|kind| super::parse_object_id(kind, id))
+        .filter_map(|kind| valid_object_id(kind, id))
         .any(|object| catalog.may_hold_unreadably(&object).unwrap_or(true))
 }

@@ -19,7 +19,7 @@ use serde::Serialize;
 
 use super::acquisition::{SHORT_WAIT, acquire};
 
-use super::cas::{CasFaultInjector, CasFaultPoint, NativeCasWriter, PutItem};
+use super::cas::{CasFaultInjector, CasFaultPoint, NativeCasWriter, PutItem, kind_name};
 use super::sqlite::{
     canonical_receipt_json, rfc3339_to_epoch_millis, validate_canonical_receipt_json,
 };
@@ -2447,19 +2447,6 @@ fn enum_name<T: Serialize>(v: T) -> Result<String> {
         .ok_or_else(|| StoreError::Serialization {
             message: "enum did not serialize as string".into(),
         })
-}
-pub(super) fn kind_name(k: layrs_store::scm::StoreObjectKind) -> &'static str {
-    match k {
-        layrs_store::scm::StoreObjectKind::ChunkRaw => "chunk_raw",
-        layrs_store::scm::StoreObjectKind::FileManifest => "file_manifest",
-        layrs_store::scm::StoreObjectKind::Tree => "tree",
-        layrs_store::scm::StoreObjectKind::Symlink => "symlink",
-        layrs_store::scm::StoreObjectKind::Tombstone => "tombstone",
-        layrs_store::scm::StoreObjectKind::Step => "step",
-        layrs_store::scm::StoreObjectKind::RepositoryView => "repository_view",
-        layrs_store::scm::StoreObjectKind::Conflict => "conflict",
-        layrs_store::scm::StoreObjectKind::Product => "product",
-    }
 }
 fn native_backend(e: impl std::fmt::Display) -> StoreError {
     StoreError::Backend {

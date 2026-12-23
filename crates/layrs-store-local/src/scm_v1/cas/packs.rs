@@ -58,13 +58,13 @@ impl PackKey {
             })?;
         }
         Ok(Self {
-            kind: kind_code(object_id.kind()),
+            kind: pack2::kind_code(object_id.kind()),
             digest,
         })
     }
 
     pub(super) fn object_id(&self) -> CasResult<StoreObjectId> {
-        let kind = kind_from_code(self.kind).ok_or_else(|| CasError::KindMismatch {
+        let kind = pack2::kind_of_code(self.kind).ok_or_else(|| CasError::KindMismatch {
             expected: StoreObjectKind::ChunkRaw,
             actual: format!("pack kind code {}", self.kind),
         })?;
@@ -78,35 +78,6 @@ impl PackKey {
             });
         parse_object_id(kind, &format!("blake3:{hex}"))
     }
-}
-
-fn kind_code(kind: StoreObjectKind) -> u8 {
-    match kind {
-        StoreObjectKind::ChunkRaw => 1,
-        StoreObjectKind::FileManifest => 2,
-        StoreObjectKind::Tree => 3,
-        StoreObjectKind::Symlink => 4,
-        StoreObjectKind::Tombstone => 5,
-        StoreObjectKind::Step => 6,
-        StoreObjectKind::RepositoryView => 7,
-        StoreObjectKind::Conflict => 8,
-        StoreObjectKind::Product => 9,
-    }
-}
-
-fn kind_from_code(code: u8) -> Option<StoreObjectKind> {
-    Some(match code {
-        1 => StoreObjectKind::ChunkRaw,
-        2 => StoreObjectKind::FileManifest,
-        3 => StoreObjectKind::Tree,
-        4 => StoreObjectKind::Symlink,
-        5 => StoreObjectKind::Tombstone,
-        6 => StoreObjectKind::Step,
-        7 => StoreObjectKind::RepositoryView,
-        8 => StoreObjectKind::Conflict,
-        9 => StoreObjectKind::Product,
-        _ => return None,
-    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,7 +250,7 @@ fn parse_entries(index: &[u8], records_end: u64, path: &Path) -> CasResult<Vec<P
     let mut entries: Vec<PackEntry> = Vec::with_capacity(index.len() / ENTRY_LEN as usize);
     for raw in index.chunks_exact(ENTRY_LEN as usize) {
         let kind = raw[0];
-        if kind_from_code(kind).is_none() {
+        if pack2::kind_of_code(kind).is_none() {
             return Err(invalid_pack(
                 path,
                 format!("pack index has unknown kind {kind}"),
@@ -420,7 +391,7 @@ pub(super) fn scan_records(
         let mut header = [0_u8; RECORD_HEADER_LEN as usize];
         read_exact_at(file, path, offset, &mut header)?;
         let length = u32_at(&header, 33);
-        if kind_from_code(header[0]).is_none() || length as usize > PACK_MAX_OBJECT_BYTES {
+        if pack2::kind_of_code(header[0]).is_none() || length as usize > PACK_MAX_OBJECT_BYTES {
             break;
         }
         let mut digest = [0_u8; 32];

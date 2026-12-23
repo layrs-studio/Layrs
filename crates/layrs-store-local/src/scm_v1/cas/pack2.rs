@@ -563,6 +563,8 @@ pub(super) enum RecordRef {
     File(usize),
 }
 
+/// The code of `kind` in the packs of every format: never renumbered.
+#[inline]
 pub(super) fn kind_code(kind: StoreObjectKind) -> u8 {
     match kind {
         StoreObjectKind::ChunkRaw => 1,
@@ -577,6 +579,7 @@ pub(super) fn kind_code(kind: StoreObjectKind) -> u8 {
     }
 }
 
+#[inline]
 pub(super) fn kind_of_code(code: u8) -> Option<StoreObjectKind> {
     Some(match code {
         1 => StoreObjectKind::ChunkRaw,

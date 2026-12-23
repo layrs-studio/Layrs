@@ -275,7 +275,7 @@ impl Context<'_> {
                 );
                 continue;
             };
-            let Some(object_id) = parse_object_id(kind, &id_text) else {
+            let Some(object_id) = valid_object_id(kind, &id_text) else {
                 self.finding(
                     FsckFindingCode::ObjectKindMismatch,
                     FsckSeverity::Error,

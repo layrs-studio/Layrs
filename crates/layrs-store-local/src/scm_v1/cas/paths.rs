@@ -69,14 +69,17 @@ pub(super) fn object_id_from_path(root: &Path, path: &Path) -> CasResult<StoreOb
 }
 
 pub(super) fn parse_object_id(kind: StoreObjectKind, value: &str) -> CasResult<StoreObjectId> {
+    valid_object_id(kind, value).ok_or_else(|| CasError::InvalidObjectId {
+        kind,
+        id: value.into(),
+    })
+}
+
+/// The object id `value` spells for `kind`, if it is a valid one.
+pub(crate) fn valid_object_id(kind: StoreObjectKind, value: &str) -> Option<StoreObjectId> {
     macro_rules! parse {
         ($type:ty, $variant:path) => {
-            <$type>::parse(value.to_owned())
-                .map($variant)
-                .map_err(|_| CasError::InvalidObjectId {
-                    kind,
-                    id: value.into(),
-                })
+            <$type>::parse(value.to_owned()).ok().map($variant)
         };
     }
     match kind {
@@ -94,7 +97,8 @@ pub(super) fn parse_object_id(kind: StoreObjectKind, value: &str) -> CasResult<S
     }
 }
 
-pub(super) fn kind_name(kind: StoreObjectKind) -> &'static str {
+#[inline]
+pub(crate) fn kind_name(kind: StoreObjectKind) -> &'static str {
     match kind {
         StoreObjectKind::ChunkRaw => "chunk_raw",
         StoreObjectKind::FileManifest => "file_manifest",
@@ -108,7 +112,8 @@ pub(super) fn kind_name(kind: StoreObjectKind) -> &'static str {
     }
 }
 
-pub(super) fn parse_kind(value: &str) -> Option<StoreObjectKind> {
+#[inline]
+pub(crate) fn parse_kind(value: &str) -> Option<StoreObjectKind> {
     match value {
         "chunk_raw" => Some(StoreObjectKind::ChunkRaw),
         "file_manifest" => Some(StoreObjectKind::FileManifest),

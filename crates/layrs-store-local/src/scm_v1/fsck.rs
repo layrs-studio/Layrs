@@ -1,6 +1,6 @@
 //! Bounded, strictly read-only integrity inspection for native SCM stores.
 
-use super::cas::NativeCas;
+use super::cas::{NativeCas, parse_kind, valid_object_id};
 use super::format::{
     MAX_FORMAT_BYTES, NativeStoreError, NativeStoreInspection, inspect, open_audit,
 };
@@ -8,8 +8,7 @@ use super::layout::{NativeStoreAudit, NativeStoreLayout};
 use super::schema::{Baseline, SCHEMA_MAGIC, baseline_for_format};
 use super::sqlite;
 use layrs_core::scm::{
-    ChunkId, ConflictId, FileManifestId, Layer, Marker, Operation, Release, ReleasePublication,
-    RepositoryViewId, Space, StepId, StepObservation, SymlinkId, TombstoneId, TreeId, Worktree,
+    Layer, Marker, Operation, Release, ReleasePublication, Space, StepObservation, Worktree,
     canonical_json,
 };
 use layrs_store::scm::{CanonicalObject, StoreObjectId, StoreObjectKind};
@@ -647,42 +646,6 @@ fn decode_core_projection(
         // Store identity is format-owned and has no independent Core entity;
         // its exact marker invariant is checked by check_format.
         _ => serde_json::from_str(payload),
-    }
-}
-
-fn parse_kind(value: &str) -> Option<StoreObjectKind> {
-    match value {
-        "chunk_raw" => Some(StoreObjectKind::ChunkRaw),
-        "file_manifest" => Some(StoreObjectKind::FileManifest),
-        "tree" => Some(StoreObjectKind::Tree),
-        "symlink" => Some(StoreObjectKind::Symlink),
-        "tombstone" => Some(StoreObjectKind::Tombstone),
-        "step" => Some(StoreObjectKind::Step),
-        "repository_view" => Some(StoreObjectKind::RepositoryView),
-        "conflict" => Some(StoreObjectKind::Conflict),
-        "product" => Some(StoreObjectKind::Product),
-        _ => None,
-    }
-}
-
-fn parse_object_id(kind: StoreObjectKind, value: &str) -> Option<StoreObjectId> {
-    macro_rules! parse {
-        ($type:ty, $variant:path) => {
-            <$type>::parse(value.to_owned()).ok().map($variant)
-        };
-    }
-    match kind {
-        StoreObjectKind::ChunkRaw => parse!(ChunkId, StoreObjectId::ChunkRaw),
-        StoreObjectKind::FileManifest => parse!(FileManifestId, StoreObjectId::FileManifest),
-        StoreObjectKind::Tree => parse!(TreeId, StoreObjectId::Tree),
-        StoreObjectKind::Symlink => parse!(SymlinkId, StoreObjectId::Symlink),
-        StoreObjectKind::Tombstone => parse!(TombstoneId, StoreObjectId::Tombstone),
-        StoreObjectKind::Step => parse!(StepId, StoreObjectId::Step),
-        StoreObjectKind::RepositoryView => {
-            parse!(RepositoryViewId, StoreObjectId::RepositoryView)
-        }
-        StoreObjectKind::Conflict => parse!(ConflictId, StoreObjectId::Conflict),
-        StoreObjectKind::Product => parse!(layrs_core::scm::ObjectId, StoreObjectId::Product),
     }
 }
 
