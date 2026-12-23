@@ -1,3 +1,5 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::StepId;
 use layrs_store_local::scm_v1::{
@@ -6,15 +8,14 @@ use layrs_store_local::scm_v1::{
 };
 use std::{
     fs,
-    path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
 };
+use temp_dir::TempDir;
 
-struct Fixture(PathBuf);
+struct Fixture(TempDir);
 impl Fixture {
     fn new() -> Self {
-        let p = std::env::temp_dir().join(format!("layrs-type-change-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&p).unwrap();
+        let p = TempDir::best_effort("type-change");
         fs::write(p.join("p"), [0, 255, 1]).unwrap();
         fs::write(p.join("keep"), b"unchanged").unwrap();
         Self(p)
@@ -47,13 +48,6 @@ impl Fixture {
             assert_eq!(fs::read(self.0.join("p/deep/b")).unwrap(), [0, 255, 7]);
         } else {
             assert_eq!(fs::read(self.0.join("p")).unwrap(), [0, 255, 1]);
-        }
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
 }

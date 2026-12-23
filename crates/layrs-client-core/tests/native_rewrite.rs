@@ -1,14 +1,16 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::*;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{self, NativeScmReader, NativeScmRepository};
-use std::{fs, path::PathBuf};
+use std::fs;
+use temp_dir::TempDir;
 
-struct Fixture(PathBuf);
+struct Fixture(TempDir);
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("layrs-rewrite-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&root).unwrap();
+        let root = TempDir::best_effort("rewrite");
         fs::write(root.join("code.ts"), b"a\nb\nc\n").unwrap();
         Self(root)
     }
@@ -17,13 +19,6 @@ impl Fixture {
     }
     fn text(&self, bytes: &[u8]) {
         fs::write(self.0.join("code.ts"), bytes).unwrap();
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
     }
 }
 fn head(workspace: &NativeWorkspace) -> StepId {

@@ -3,19 +3,18 @@ use layrs_client_core::native_scm::*;
 use layrs_core::scm::*;
 use layrs_store_local::scm_v1;
 use std::{fs, path::PathBuf};
+use temp_dir::TempDir;
 
-pub struct Fixture(pub PathBuf);
+#[path = "../temp_dir/mod.rs"]
+pub mod temp_dir;
+
+pub struct Fixture(pub TempDir);
 impl Fixture {
     pub fn new() -> Self {
-        let root =
-            std::env::temp_dir().join(format!("layrs-worktree-safety-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&root).unwrap();
-        Self(root)
+        Self(TempDir::new("worktree-safety"))
     }
     pub fn directory(&self, name: &str) -> PathBuf {
-        let root = self.0.join(name);
-        fs::create_dir(&root).unwrap();
-        root
+        self.0.directory(name)
     }
     pub fn primary(&self) -> NativeWorkspace {
         let root = self.directory("primary");
@@ -31,13 +30,6 @@ impl Fixture {
                 state.base_step_id().unwrap(),
             )
             .unwrap()
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
     }
 }
 pub fn own(workspace: &NativeWorkspace) -> WorktreeViewState {

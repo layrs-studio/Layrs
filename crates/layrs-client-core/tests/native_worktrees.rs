@@ -1,45 +1,12 @@
+mod worktree_support;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::*;
 use layrs_store::scm::{ScmReader, StoreObjectId};
 use layrs_store_local::scm_v1::{self, NativeScmRepository};
 use std::{fs, io, path::PathBuf, sync::Barrier};
+use worktree_support::*;
 
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("layrs-worktrees-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&root).unwrap();
-        Self(root)
-    }
-    fn directory(&self, name: &str) -> PathBuf {
-        let root = self.0.join(name);
-        fs::create_dir(&root).unwrap();
-        root
-    }
-    fn primary(&self) -> NativeWorkspace {
-        let root = self.directory("primary");
-        fs::write(root.join("same.txt"), b"base\0bytes").unwrap();
-        NativeWorkspace::initialize(&root, "Shared Worktrees").unwrap()
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-}
-fn own_state(workspace: &NativeWorkspace) -> WorktreeViewState {
-    workspace
-        .state()
-        .unwrap()
-        .view
-        .worktrees()
-        .iter()
-        .find(|w| w.worktree_id() == workspace.worktree_id())
-        .unwrap()
-        .clone()
-}
 fn captured(workspace: &NativeWorkspace) -> StepId {
     match workspace.capture().unwrap() {
         CapturePlan::Change(change) => change.step_id().clone(),
@@ -63,7 +30,7 @@ fn assert_clean(workspace: &NativeWorkspace, protected: &[StepId]) {
 fn independent_captures_views_layers_and_retention_share_one_store() {
     let fixture = Fixture::new();
     let primary = fixture.primary();
-    let initial = own_state(&primary);
+    let initial = own(&primary);
     let base = initial.base_step_id().unwrap().clone();
     let main = initial.active_layer_id().unwrap().clone();
     let alt = primary.create_layer("alternate").unwrap();
@@ -85,7 +52,7 @@ fn independent_captures_views_layers_and_retention_share_one_store() {
             .strip_prefix("store:")
     );
     assert_eq!(primary.state().unwrap().operation.id(), &primary_operation);
-    assert_eq!(own_state(&secondary).base_step_id(), Some(&base));
+    assert_eq!(own(&secondary).base_step_id(), Some(&base));
     assert_eq!(primary.list_worktrees().unwrap().len(), 2);
     fs::write(primary.checkout_root().unwrap().join("same.txt"), b"left").unwrap();
     let left = captured(&primary);
@@ -123,8 +90,8 @@ fn independent_captures_views_layers_and_retention_share_one_store() {
     );
     let primary_before_switch = primary.state().unwrap().operation.id().clone();
     secondary.switch_layer(alt.id().as_str()).unwrap();
-    assert_eq!(own_state(&secondary).active_layer_id(), Some(alt.id()));
-    assert_eq!(own_state(&primary).active_layer_id(), Some(&main));
+    assert_eq!(own(&secondary).active_layer_id(), Some(alt.id()));
+    assert_eq!(own(&primary).active_layer_id(), Some(&main));
     assert_eq!(
         primary.state().unwrap().operation.id(),
         &primary_before_switch
@@ -149,7 +116,7 @@ fn independent_captures_views_layers_and_retention_share_one_store() {
 fn concurrent_different_worktrees_preserve_both_operation_histories() {
     let fixture = Fixture::new();
     let primary = fixture.primary();
-    let state = own_state(&primary);
+    let state = own(&primary);
     let initial = primary.state().unwrap().operation.id().clone();
     let secondary = primary
         .create_worktree(
@@ -259,7 +226,7 @@ fn concurrent_different_worktrees_preserve_both_operation_histories() {
 fn locator_spoof_and_replaced_root_are_rejected_without_touching_bytes() {
     let fixture = Fixture::new();
     let primary = fixture.primary();
-    let state = own_state(&primary);
+    let state = own(&primary);
     let root = fixture.directory("secondary");
     let secondary = primary
         .create_worktree(
@@ -295,7 +262,7 @@ fn locator_spoof_and_replaced_root_are_rejected_without_touching_bytes() {
 fn nonempty_or_nested_roots_are_refused_and_discovery_validates_locator() {
     let fixture = Fixture::new();
     let primary = fixture.primary();
-    let state = own_state(&primary);
+    let state = own(&primary);
     let occupied = fixture.directory("occupied");
     fs::write(occupied.join("valuable"), b"external").unwrap();
     assert!(primary
@@ -365,7 +332,7 @@ impl scm_v1::materialize::MaterializationFaults for Stop {
 fn failed_creation_is_stale_and_recoverable_without_claiming_ready() {
     let fixture = Fixture::new();
     let primary = fixture.primary();
-    let state = own_state(&primary);
+    let state = own(&primary);
     let root = fixture.directory("secondary");
     assert!(primary
         .create_worktree_with_faults(
@@ -376,12 +343,12 @@ fn failed_creation_is_stale_and_recoverable_without_claiming_ready() {
         )
         .is_err());
     let secondary = NativeWorkspace::open(&root).unwrap();
-    assert_eq!(own_state(&secondary).status(), WorktreeStatus::Stale);
+    assert_eq!(own(&secondary).status(), WorktreeStatus::Stale);
     assert!(secondary.needs_repair().unwrap());
     assert!(secondary.capture().is_err());
     secondary.recover().unwrap();
     secondary.resume_worktree_creation().unwrap();
-    assert_eq!(own_state(&secondary).status(), WorktreeStatus::Ready);
+    assert_eq!(own(&secondary).status(), WorktreeStatus::Ready);
     assert_eq!(fs::read(root.join("same.txt")).unwrap(), b"base\0bytes");
     assert_clean(&primary, &[state.base_step_id().unwrap().clone()]);
 }
@@ -390,7 +357,7 @@ fn failed_creation_is_stale_and_recoverable_without_claiming_ready() {
 fn reopen_after_an_independent_process_exits() {
     let fixture = Fixture::new();
     let primary = fixture.primary();
-    let state = own_state(&primary);
+    let state = own(&primary);
     let root = fixture.directory("secondary");
     let secondary = primary
         .create_worktree(
@@ -422,10 +389,7 @@ fn reopen_after_an_independent_process_exits() {
         reopened.capture().unwrap(),
         CapturePlan::Unchanged { .. }
     ));
-    assert_clean(
-        &primary,
-        &[own_state(&reopened).base_step_id().unwrap().clone()],
-    );
+    assert_clean(&primary, &[own(&reopened).base_step_id().unwrap().clone()]);
 }
 #[test]
 fn process_worker() {
@@ -447,7 +411,7 @@ struct StopAfterLocator;
 fn explicit_same_space_layer_can_be_selected_from_another_worktrees_history() {
     let fixture = Fixture::new();
     let primary = fixture.primary();
-    let state = own_state(&primary);
+    let state = own(&primary);
     let secondary = primary
         .create_worktree(
             fixture.directory("secondary"),
@@ -469,8 +433,8 @@ fn explicit_same_space_layer_can_be_selected_from_another_worktrees_history() {
             state.base_step_id().unwrap(),
         )
         .unwrap();
-    assert_eq!(own_state(&third).active_layer_id(), Some(layer.id()));
-    assert_eq!(own_state(&third).base_step_id(), state.base_step_id());
+    assert_eq!(own(&third).active_layer_id(), Some(layer.id()));
+    assert_eq!(own(&third).base_step_id(), state.base_step_id());
     assert_eq!(primary.list_worktrees().unwrap().len(), 3);
     assert_clean(&primary, &[state.base_step_id().unwrap().clone()]);
 }
@@ -484,7 +448,7 @@ impl WorktreeCreationFaults for StopAfterLocator {
 fn reservation_before_registration_resumes_exact_identity_and_base() {
     let fixture = Fixture::new();
     let primary = fixture.primary();
-    let state = own_state(&primary);
+    let state = own(&primary);
     let root = fixture.directory("secondary");
     assert!(primary
         .create_worktree_with_creation_faults(
@@ -506,7 +470,7 @@ fn reservation_before_registration_resumes_exact_identity_and_base() {
     let advanced = captured(&primary);
     let resumed = NativeWorkspace::resume_worktree(&root).unwrap();
     assert_eq!(resumed.worktree_id(), &locator.worktree_id);
-    assert_eq!(own_state(&resumed).base_step_id(), state.base_step_id());
+    assert_eq!(own(&resumed).base_step_id(), state.base_step_id());
     assert_eq!(fs::read(root.join("same.txt")).unwrap(), b"base\0bytes");
     assert_eq!(
         fs::read(primary.checkout_root().unwrap().join("same.txt")).unwrap(),
@@ -539,7 +503,7 @@ impl WorktreeCreationFaults for CaptureAfterLocator<'_> {
 fn source_advance_between_preflight_and_registration_is_cas_rejected() {
     let fixture = Fixture::new();
     let primary = fixture.primary();
-    let state = own_state(&primary);
+    let state = own(&primary);
     let root = fixture.directory("secondary");
     let result = primary.create_worktree_with_creation_faults(
         &root,
@@ -550,9 +514,9 @@ fn source_advance_between_preflight_and_registration_is_cas_rejected() {
     );
     assert_eq!(result.err().unwrap().code(), "cas_mismatch");
     assert_eq!(primary.list_worktrees().unwrap().len(), 1);
-    assert_ne!(own_state(&primary).base_step_id(), state.base_step_id());
+    assert_ne!(own(&primary).base_step_id(), state.base_step_id());
     let resumed = NativeWorkspace::resume_worktree(&root).unwrap();
-    assert_eq!(own_state(&resumed).base_step_id(), state.base_step_id());
+    assert_eq!(own(&resumed).base_step_id(), state.base_step_id());
     assert_eq!(fs::read(root.join("same.txt")).unwrap(), b"base\0bytes");
 }
 
@@ -570,7 +534,7 @@ impl WorktreeCreationFaults for RegistrationBarrier {
 fn concurrent_registrations_preserve_capture_cas_and_supported_resumption() {
     let fixture = Fixture::new();
     let primary = fixture.primary();
-    let state = own_state(&primary);
+    let state = own(&primary);
     let source_operation = primary.state().unwrap().operation.id().clone();
     let unrelated = primary
         .create_worktree(
@@ -673,7 +637,7 @@ fn concurrent_registrations_preserve_capture_cas_and_supported_resumption() {
         "{stale_capture:?}"
     );
     assert_eq!(primary.state().unwrap().operation.id(), &source_operation);
-    assert_eq!(own_state(&primary), state);
+    assert_eq!(own(&primary), state);
     assert_eq!(
         unrelated.state().unwrap().operation.id(),
         &unrelated_operation
@@ -688,8 +652,8 @@ fn concurrent_registrations_preserve_capture_cas_and_supported_resumption() {
             workspace.state().unwrap().worktree.filesystem_identity(),
             locator.filesystem_identity
         );
-        assert_eq!(own_state(&workspace).status(), WorktreeStatus::Ready);
-        assert_eq!(own_state(&workspace).base_step_id(), state.base_step_id());
+        assert_eq!(own(&workspace).status(), WorktreeStatus::Ready);
+        assert_eq!(own(&workspace).base_step_id(), state.base_step_id());
         let store = workspace.open_store().unwrap();
         let reader = scm_v1::NativeScmReader::new(&store).unwrap();
         let registration = reader
@@ -714,7 +678,7 @@ fn concurrent_registrations_preserve_capture_cas_and_supported_resumption() {
     }
     drop(reader);
     drop(store);
-    assert_eq!(own_state(&primary), state);
+    assert_eq!(own(&primary), state);
     assert_eq!(
         unrelated.state().unwrap().operation.id(),
         &unrelated_operation
@@ -748,7 +712,7 @@ impl scm_v1::materialize::MaterializationFaults for ExternalCollision {
 fn external_collision_during_creation_is_preserved_and_never_ready() {
     let fixture = Fixture::new();
     let primary = fixture.primary();
-    let state = own_state(&primary);
+    let state = own(&primary);
     let root = fixture.directory("secondary");
     assert!(primary
         .create_worktree_with_faults(
@@ -763,7 +727,7 @@ fn external_collision_during_creation_is_preserved_and_never_ready() {
         b"valuable external collision"
     );
     let secondary = NativeWorkspace::open(&root).unwrap();
-    assert_eq!(own_state(&secondary).status(), WorktreeStatus::Stale);
+    assert_eq!(own(&secondary).status(), WorktreeStatus::Stale);
     assert!(secondary.capture().is_err());
     assert!(secondary.resume_worktree_creation().is_err());
 }
@@ -776,7 +740,7 @@ fn shared_worktree_divergence_produces_durable_explicit_conflicts() {
     };
     let fixture = Fixture::new();
     let primary = fixture.primary();
-    let state = own_state(&primary);
+    let state = own(&primary);
     let root = fixture.directory("secondary");
     let secondary = primary
         .create_worktree(
@@ -805,7 +769,7 @@ fn shared_worktree_divergence_produces_durable_explicit_conflicts() {
     let accepted = primary.accept_merge(&preview).unwrap();
     assert!(!accepted.conflict_ids.is_empty());
     assert!(!accepted.materialized);
-    assert_eq!(own_state(&primary).status(), WorktreeStatus::Conflicted);
+    assert_eq!(own(&primary).status(), WorktreeStatus::Conflicted);
     assert_eq!(
         secondary.state().unwrap().operation.id(),
         &secondary_operation

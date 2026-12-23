@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn family(f: &Fixture) -> PartialStoreFamily {
+pub(super) fn family(f: &TempDir) -> PartialStoreFamily {
     let id = identity();
     PartialStoreFamily::create(
         f.directory("family"),
@@ -117,7 +117,7 @@ pub(super) fn kill_spilled_writer(path: &Path, mode: &str, ready: &Path) {
 #[test]
 fn hot_shared_databases_route_without_writes_and_refuse_explicit_recovery() {
     for mode in ["catalog", "owner"] {
-        let f = Fixture::new();
+        let f = TempDir::new("routing");
         let family = family(&f);
         let root = f.directory("checkout");
         let store = family
@@ -209,7 +209,7 @@ impl CreationFaults for StopAtMarker {
 
 #[test]
 fn initializing_marker_routes_without_writes_and_resumes_only_its_recorded_bootstrap() {
-    let f = Fixture::new();
+    let f = TempDir::new("routing");
     let family = family(&f);
     let root = f.directory("checkout");
     assert!(family

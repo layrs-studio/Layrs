@@ -1,5 +1,7 @@
 //! Virtual wall time advances over multiple five-minute leases while real files
 //! are installed/restored. No sleeps and no production TTL override.
+mod temp_dir;
+
 use layrs_client_core::native_scm::NativeWorkspace;
 use layrs_core::scm::StepId;
 use layrs_store_local::scm_v1::{
@@ -12,14 +14,12 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, AtomicI64, Ordering},
 };
+use temp_dir::TempDir;
 
-struct Fixture(PathBuf);
+struct Fixture(TempDir);
 impl Fixture {
     fn new() -> Self {
-        let path =
-            std::env::temp_dir().join(format!("layrs-materialize-lease-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(TempDir::best_effort("materialize-lease"))
     }
     fn files(&self, old: bool) {
         for i in 0..12 {
@@ -45,13 +45,6 @@ impl Fixture {
         self.files(false);
         w.capture().unwrap();
         (w, target)
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
     }
 }
 struct Clock {

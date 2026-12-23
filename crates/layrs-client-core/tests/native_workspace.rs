@@ -1,27 +1,20 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::{OperationKind, StoreId};
 use layrs_store_local::scm_v1;
 use std::{fs, path::PathBuf};
+use temp_dir::TempDir;
 
-struct Checkout(PathBuf);
+struct Checkout(TempDir);
 impl Checkout {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("layrs-workspace-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&root).unwrap();
+        let root = TempDir::new("workspace");
         fs::write(root.join("hello"), b"hello\0world").unwrap();
         Self(root)
     }
     fn init(&self) -> NativeWorkspace {
         NativeWorkspace::initialize(&self.0, "My project").unwrap()
-    }
-}
-impl Drop for Checkout {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("preserved fixture {}", self.0.display());
-        } else {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
     }
 }
 

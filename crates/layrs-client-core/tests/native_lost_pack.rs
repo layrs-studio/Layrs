@@ -2,21 +2,14 @@
 //! (council s17, B1a): readers answer what a readable copy proves, writers
 //! act only on that, and a full capture brings back from the working tree
 //! the content only the lost pack held.
+mod temp_dir;
+
 use layrs_client_core::native_scm::{CapturePlan, NativeWorkspace};
 use layrs_core::scm::CaptureReason;
 use layrs_store_local::scm_v1::checkout::CheckoutContent;
 use std::fs;
 use std::path::PathBuf;
-
-struct Fixture(PathBuf);
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-}
+use temp_dir::TempDir;
 
 fn base_step(workspace: &NativeWorkspace) -> layrs_core::scm::StepId {
     let state = workspace.state().unwrap();
@@ -64,11 +57,10 @@ fn a_pack_truncated_under_its_cached_index_is_lost_in_this_process_too() {
 }
 
 fn lost_pack(loss: Loss) {
-    let root = std::env::temp_dir().join(format!("layrs-lost-pack-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(root.join("d")).unwrap();
+    let root = TempDir::best_effort("lost-pack");
+    fs::create_dir(root.join("d")).unwrap();
     fs::write(root.join("a.txt"), b"alpha\n").unwrap();
     fs::write(root.join("d/b.txt"), b"beta\n").unwrap();
-    let fixture = Fixture(root.clone());
     let workspace = NativeWorkspace::initialize(&root, "Lost pack").unwrap();
     let store = workspace.store_root().to_owned();
     if !layrs_store_local::scm_v1::open(&store).unwrap().compact() {
@@ -156,5 +148,5 @@ fn lost_pack(loss: Loss) {
     // The refusal names the remedy: a lost Step needs repair, a full
     // capture cannot bring it back (council s18 r3).
     assert!(refused.contains("needs repair"), "{refused}");
-    drop(fixture);
+    drop(root);
 }

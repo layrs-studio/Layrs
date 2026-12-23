@@ -1,4 +1,6 @@
 #![cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::*;
 use layrs_store::scm::ScmReader;
@@ -8,19 +10,11 @@ use layrs_weave::{
     reconciliation::*,
     wasm_host::*,
 };
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{collections::BTreeMap, fs};
+use temp_dir::TempDir;
 
-struct Fixture(PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-}
-fn fixture() -> (Fixture, NativeWorkspace, LayerId, serde_json::Value) {
-    let root = std::env::temp_dir().join(format!("layrs-blocks-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&root).unwrap();
+fn fixture() -> (TempDir, NativeWorkspace, LayerId, serde_json::Value) {
+    let root = TempDir::best_effort("blocks");
     fs::write(root.join("code.ts"), b"zero\r\nsame\r\nzero\r\n").unwrap();
     let w = NativeWorkspace::initialize(&root, "blocks").unwrap();
     w.create_layer("topic").unwrap();
@@ -90,7 +84,7 @@ fn fixture() -> (Fixture, NativeWorkspace, LayerId, serde_json::Value) {
     assert_eq!(document["blocks"].as_array().unwrap().len(), 2);
     let accepted = w.accept_merge(&preview).unwrap();
     assert!(!accepted.materialized);
-    (Fixture(root), w, target, document)
+    (root, w, target, document)
 }
 fn select(
     document: &serde_json::Value,

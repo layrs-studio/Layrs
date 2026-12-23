@@ -1,31 +1,20 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::*;
 use layrs_store::scm::{CanonicalObject, ScmReader, StoreObjectId, TransactionId};
 use layrs_store_local::scm_v1::{self, FsckOptions, NativeScmRepository};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::fs;
+use temp_dir::TempDir;
 
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 struct Fixture {
-    root: PathBuf,
+    root: TempDir,
     client: NativeClient,
     worktree: WorktreeId,
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "layrs-native-client-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
+        let root = TempDir::new("native-client");
         fs::create_dir_all(root.join("checkout")).unwrap();
         fs::create_dir_all(root.join("checkout/src")).unwrap();
         fs::write(root.join("checkout/src/main.rs"), b"first").unwrap();
@@ -93,15 +82,6 @@ impl Fixture {
         {
             CapturePlan::Change(change) => change,
             CapturePlan::Unchanged { .. } => panic!("expected changed snapshot"),
-        }
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("preserved native capture fixture: {}", self.root.display());
-        } else {
-            fs::remove_dir_all(&self.root).unwrap();
         }
     }
 }

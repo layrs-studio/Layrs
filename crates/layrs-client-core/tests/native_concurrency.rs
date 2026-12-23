@@ -1,26 +1,19 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::*;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{self, NativeScmRepository};
-use std::{fs, path::PathBuf, sync::Barrier};
+use std::{fs, sync::Barrier};
+use temp_dir::TempDir;
 
-struct Fixture(PathBuf, NativeWorkspace);
+struct Fixture(TempDir, NativeWorkspace);
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("layrs-concurrent-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&root).unwrap();
+        let root = TempDir::new("concurrent");
         fs::write(root.join("file"), b"original").unwrap();
         let workspace = NativeWorkspace::initialize(&root, "Concurrent").unwrap();
         Self(root, workspace)
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("preserved concurrency fixture {}", self.0.display());
-        } else {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
     }
 }
 

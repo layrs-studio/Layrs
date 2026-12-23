@@ -1,3 +1,5 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::*;
 use layrs_store::scm::ScmReader;
@@ -6,13 +8,13 @@ use layrs_weave::{
     graph_merge::{ConflictReplacement, GraphMergeLimits},
     reconciliation::*,
 };
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{collections::BTreeMap, fs};
+use temp_dir::TempDir;
 
-struct Fixture(PathBuf);
+struct Fixture(TempDir);
 impl Fixture {
     fn new(nested: bool) -> Self {
-        let path = std::env::temp_dir().join(format!("layrs-rename-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
+        let path = TempDir::best_effort("rename");
         if nested {
             fs::create_dir(path.join("old")).unwrap();
         }
@@ -23,13 +25,6 @@ impl Fixture {
         .unwrap();
         fs::write(path.join("keep"), b"untouched").unwrap();
         Self(path)
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.0);
-        }
     }
 }
 fn head(w: &NativeWorkspace) -> StepId {

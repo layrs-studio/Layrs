@@ -1,16 +1,18 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::*;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{self, materialize::*, NativeScmReader};
 use layrs_sync::v3::ProductEnvelope;
 use layrs_weave::{graph_merge::GraphMergeLimits, reconciliation::*};
-use std::{fs, path::PathBuf};
+use std::fs;
+use temp_dir::TempDir;
 
-struct Fixture(PathBuf);
+struct Fixture(TempDir);
 impl Fixture {
     fn new() -> Self {
-        let p = std::env::temp_dir().join(format!("layrs-accept-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&p).unwrap();
+        let p = TempDir::best_effort("accept");
         fs::write(p.join("code.ts"), b"a\nb\nc\n").unwrap();
         fs::write(p.join("b"), b"old\n").unwrap();
         Self(p)
@@ -20,13 +22,6 @@ impl Fixture {
     }
     fn write(&self, path: &str, bytes: &[u8]) {
         fs::write(self.0.join(path), bytes).unwrap();
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
     }
 }
 fn head(w: &NativeWorkspace) -> StepId {

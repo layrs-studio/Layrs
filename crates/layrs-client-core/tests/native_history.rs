@@ -1,6 +1,8 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
-use std::{fs, path::PathBuf};
-struct Checkout(PathBuf);
+use std::fs;
+use temp_dir::TempDir;
 
 fn append_observation(workspace: &NativeWorkspace, step: layrs_core::scm::StepId, when: &str) {
     append_observation_as(workspace, step, when, None).unwrap();
@@ -41,7 +43,7 @@ fn append_observation_as(
 #[test]
 fn explicit_local_identity_is_persisted_and_captured_without_changing_step_identity() {
     use layrs_core::scm::{ActorId, DeviceId, Timestamp};
-    let dir = Checkout::new();
+    let dir = TempDir::new("history");
     let workspace = NativeWorkspace::initialize(&dir.0, "Identities").unwrap();
     assert!(workspace.local_identity().unwrap().is_none());
     let alice = LocalIdentity {
@@ -144,26 +146,10 @@ fn explicit_local_identity_is_persisted_and_captured_without_changing_step_ident
         1
     );
 }
-impl Checkout {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("layrs-history-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Checkout {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("preserved {}", self.0.display());
-        } else {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-}
 
 #[test]
 fn history_pages_keep_the_same_immutable_root_during_new_captures() {
-    let dir = Checkout::new();
+    let dir = TempDir::new("history");
     fs::write(dir.0.join("a"), "0").unwrap();
     let workspace = NativeWorkspace::initialize(&dir.0, "Paged").unwrap();
     for n in 1..=4 {
@@ -199,7 +185,7 @@ fn history_pages_keep_the_same_immutable_root_during_new_captures() {
 
 #[test]
 fn exact_path_history_and_step_pages_never_infer_renames() {
-    let dir = Checkout::new();
+    let dir = TempDir::new("history");
     fs::write(dir.0.join("a"), "zero").unwrap();
     let workspace = NativeWorkspace::initialize(&dir.0, "Paths").unwrap();
     let baseline = workspace.create_marker("baseline", "").unwrap();
@@ -253,7 +239,7 @@ fn exact_path_history_and_step_pages_never_infer_renames() {
 fn automatic_capture_records_its_reason_outside_step_identity() {
     use layrs_core::scm::CaptureReason;
     use layrs_store::scm::EntityRecord;
-    let dir = Checkout::new();
+    let dir = TempDir::new("history");
     let workspace = NativeWorkspace::initialize(&dir.0, "Reasons").unwrap();
     fs::write(dir.0.join("a"), "idle").unwrap();
     let stamp = MutationStamp::fresh().unwrap();
@@ -282,7 +268,7 @@ fn automatic_capture_records_its_reason_outside_step_identity() {
 #[test]
 fn operation_periods_compare_instants_and_pin_all_filters_in_cursors() {
     use layrs_core::scm::{ActorId, Timestamp};
-    let dir = Checkout::new();
+    let dir = TempDir::new("history");
     let workspace = NativeWorkspace::initialize(&dir.0, "Periods").unwrap();
     for hour in 0..3 {
         fs::write(dir.0.join("a"), hour.to_string()).unwrap();
@@ -348,7 +334,7 @@ fn operation_periods_compare_instants_and_pin_all_filters_in_cursors() {
 #[test]
 fn step_observation_projection_is_rebuilt_and_pages_exclude_backdated_appends() {
     use layrs_core::scm::{ActorId, Timestamp};
-    let dir = Checkout::new();
+    let dir = TempDir::new("history");
     let workspace = NativeWorkspace::initialize(&dir.0, "Observations").unwrap();
     for hour in 0..3 {
         fs::write(dir.0.join("a"), hour.to_string()).unwrap();

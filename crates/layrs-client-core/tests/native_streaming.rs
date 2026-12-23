@@ -1,3 +1,5 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::{Chunk, ChunkId};
 use layrs_store::scm::{CanonicalObject, StoreError};
@@ -13,9 +15,9 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, Write},
-    path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
 };
+use temp_dir::TempDir;
 
 struct Meter;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -47,19 +49,6 @@ unsafe impl GlobalAlloc for Meter {
 #[global_allocator]
 static ALLOCATOR: Meter = Meter;
 
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new() -> Self {
-        let p = std::env::temp_dir().join(format!("layrs-streaming-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&p).unwrap();
-        Self(p)
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 fn bytes(index: usize) -> Vec<u8> {
     let mut b = vec![37; 1024 * 1024];
     b[..8].copy_from_slice(&(index as u64).to_le_bytes());
@@ -90,7 +79,7 @@ impl MaterializationFaults for Fault {
 }
 
 fn exercise(count: usize) {
-    let fixture = Fixture::new();
+    let fixture = TempDir::best_effort("streaming");
     fs::write(fixture.0.join("large.bin"), b"original").unwrap();
     let workspace = NativeWorkspace::initialize(&fixture.0, "Streaming").unwrap();
     let original = workspace.state().unwrap();

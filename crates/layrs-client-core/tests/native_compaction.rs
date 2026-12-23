@@ -1,20 +1,12 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_store_local::scm_v1::{self, compaction::*, NativeScmReader};
-use std::{fs, path::PathBuf};
-struct Fixture(PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-}
+use std::fs;
+use temp_dir::TempDir;
 #[test]
 fn compaction_retains_historical_targets_operations_views_dirty_state_and_observations() {
-    let f = Fixture(
-        std::env::temp_dir().join(format!("layrs-native-compaction-{}", uuid::Uuid::new_v4())),
-    );
-    fs::create_dir(&f.0).unwrap();
+    let f = TempDir::new("native-compaction");
     fs::write(f.0.join("file"), b"original").unwrap();
     let w = NativeWorkspace::initialize(&f.0, "Compaction").unwrap();
     let marker = w.create_marker("initial", "").unwrap();
@@ -135,11 +127,7 @@ fn compaction_retains_historical_targets_operations_views_dirty_state_and_observ
 
 #[test]
 fn unfinished_recovery_in_store_refuses_compaction_without_changing_metadata() {
-    let f = Fixture(std::env::temp_dir().join(format!(
-        "layrs-compaction-recovery-{}",
-        uuid::Uuid::new_v4()
-    )));
-    fs::create_dir(&f.0).unwrap();
+    let f = TempDir::new("compaction-recovery");
     let w = NativeWorkspace::initialize(&f.0, "Recovery").unwrap();
     let path = {
         let guard = scm_v1::open_exclusive(w.store_root()).unwrap();

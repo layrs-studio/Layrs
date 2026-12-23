@@ -1,25 +1,20 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::{OperationKind, StepId};
-use std::{fs, path::PathBuf};
+use std::fs;
+use temp_dir::TempDir;
 
-struct Fixture(PathBuf);
+struct Fixture(TempDir);
 impl Fixture {
     fn new() -> Self {
-        let path =
-            std::env::temp_dir().join(format!("layrs-restore-preview-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(TempDir::best_effort("restore-preview"))
     }
     fn init(&self) -> (NativeWorkspace, StepId) {
         fs::write(self.0.join("tracked"), b"original\0").unwrap();
         let workspace = NativeWorkspace::initialize(&self.0, "Preview").unwrap();
         let marker = workspace.create_marker("initial", "").unwrap();
         (workspace, marker.target_step_id().clone())
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

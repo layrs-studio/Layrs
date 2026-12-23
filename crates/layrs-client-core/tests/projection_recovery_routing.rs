@@ -3,6 +3,7 @@
 mod binding;
 #[path = "projection_recovery_routing/recovery.rs"]
 mod recovery;
+mod temp_dir;
 
 use layrs_client_core::native_scm::{
     checkout_kind, execute_projection, execute_projection_offline, ProjectionAction,
@@ -25,27 +26,8 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
+use temp_dir::TempDir;
 
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("layrs-routing-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-    fn directory(&self, name: &str) -> PathBuf {
-        let path = self.0.join(name);
-        fs::create_dir(&path).unwrap();
-        path
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-}
 fn identity() -> ProjectionIdentity {
     ProjectionIdentity {
         store_id: StoreId::parse("store:routing").unwrap(),
@@ -116,7 +98,7 @@ impl InstallFaults for StopAfterJournal {
 /// refused as unsupported).
 #[test]
 fn every_readable_complete_store_format_routes_as_complete() {
-    let fixture = Fixture::new();
+    let fixture = TempDir::new("routing");
     for version in [
         layrs_store_local::scm_v1::FORMAT_VERSION,
         layrs_store_local::scm_v1::PACKED_FORMAT_VERSION,
@@ -142,7 +124,7 @@ fn every_readable_complete_store_format_routes_as_complete() {
 
 #[test]
 fn interrupted_shared_checkout_is_classified_without_replay_then_explicitly_resumed() {
-    let f = Fixture::new();
+    let f = TempDir::new("routing");
     let root = f.directory("checkout");
     let family_root = f.directory("family");
     let id = identity();
@@ -208,7 +190,7 @@ fn interrupted_shared_checkout_is_classified_without_replay_then_explicitly_resu
 
 #[test]
 fn conversion_inspection_refuses_legacy_schema_without_migrating_source_bytes() {
-    let f = Fixture::new();
+    let f = TempDir::new("routing");
     let root = f.directory("legacy");
     drop(ProjectionStore::create(&root, identity(), snapshot()).unwrap());
     let inspected =
@@ -241,7 +223,7 @@ fn conversion_inspection_refuses_legacy_schema_without_migrating_source_bytes() 
 
 #[test]
 fn conversion_inspection_marks_pending_legacy_source_ineligible_without_writes() {
-    let f = Fixture::new();
+    let f = TempDir::new("routing");
     let root = f.directory("pending-source");
     let store = ProjectionStore::create(&root, identity(), snapshot()).unwrap();
     let mut target = snapshot();
@@ -280,7 +262,7 @@ fn conversion_inspection_marks_pending_legacy_source_ineligible_without_writes()
 
 #[test]
 fn conversion_inspection_validates_source_identity_and_refuses_copied_checkout() {
-    let f = Fixture::new();
+    let f = TempDir::new("routing");
     let root = f.directory("source");
     drop(ProjectionStore::create(&root, identity(), snapshot()).unwrap());
     let before = files(&root);
@@ -304,8 +286,8 @@ fn conversion_inspection_validates_source_identity_and_refuses_copied_checkout()
     );
 }
 
-fn installed_shared(writable: bool) -> (Fixture, ProjectionStore) {
-    let f = Fixture::new();
+fn installed_shared(writable: bool) -> (TempDir, ProjectionStore) {
+    let f = TempDir::new("routing");
     let root = f.directory("checkout");
     let id = identity();
     let family = PartialStoreFamily::create(

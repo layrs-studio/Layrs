@@ -1,3 +1,5 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::{
     MutationStamp, NativeWorkspace, VerifiedVfsSnapshot, VerifiedVfsSnapshotBinding,
 };
@@ -8,10 +10,10 @@ use layrs_vfs::{Cancellation, SnapshotSource};
 use std::{
     collections::BTreeMap,
     fs,
-    path::PathBuf,
     sync::{mpsc, Arc},
     time::Duration,
 };
+use temp_dir::TempDir;
 
 fn current_step(workspace: &NativeWorkspace) -> StepId {
     workspace
@@ -25,24 +27,6 @@ fn current_step(workspace: &NativeWorkspace) -> StepId {
         .base_step_id()
         .unwrap()
         .clone()
-}
-
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("layrs-vfs-source-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("retained {}", self.0.display());
-        } else {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
 }
 
 #[derive(Default)]
@@ -222,7 +206,7 @@ fn unrepresentable_trees_are_refused_before_vfs_creation_or_source_reopen() {
         "mixed-tombstone-directory",
         "executable-directory",
     ] {
-        let fixture = Fixture::new();
+        let fixture = TempDir::new("vfs-source");
         let workspace =
             NativeWorkspace::initialize(&fixture.0, "Exact unsupported VFS source").unwrap();
         let mut graph = CanonicalTrees::default();
@@ -311,7 +295,7 @@ fn unrepresentable_trees_are_refused_before_vfs_creation_or_source_reopen() {
         }
         #[cfg(windows)]
         {
-            let destination = Fixture::new(); // A sibling, outside the ordinary Worktree.
+            let destination = TempDir::new("vfs-source"); // A sibling, outside the ordinary Worktree.
             let store = workspace.open_store().unwrap();
             layrs_store_local::scm_v1::worktrees::validate_secondary_root(&store, &destination.0)
                 .unwrap();
@@ -374,7 +358,7 @@ fn unrepresentable_trees_are_refused_before_vfs_creation_or_source_reopen() {
 #[test]
 fn canonical_empty_root_and_nonempty_directory_aliases_remain_supported() {
     for case in ["empty-root", "nonempty-aliases"] {
-        let fixture = Fixture::new();
+        let fixture = TempDir::new("vfs-source");
         let workspace = NativeWorkspace::initialize(&fixture.0, "Supported VFS metadata").unwrap();
         let mut graph = CanonicalTrees::default();
         let root = match case {
@@ -411,7 +395,7 @@ fn canonical_empty_root_and_nonempty_directory_aliases_remain_supported() {
 
 #[test]
 fn exact_source_reads_only_intersecting_chunks_and_survives_worktree_advance() {
-    let fixture = Fixture::new();
+    let fixture = TempDir::new("vfs-source");
     let content: Vec<u8> = (0..2_300_000)
         .map(|n| ((n * 31 + n / 67) % 251) as u8)
         .collect();
@@ -464,7 +448,7 @@ fn exact_source_reads_only_intersecting_chunks_and_survives_worktree_advance() {
 
 #[test]
 fn invalid_ranges_missing_files_and_cancellation_never_succeed() {
-    let fixture = Fixture::new();
+    let fixture = TempDir::new("vfs-source");
     fs::write(fixture.0.join("file"), b"base").unwrap();
     let workspace = NativeWorkspace::initialize(&fixture.0, "VFS bounds").unwrap();
     let marker = workspace.create_marker("base", "").unwrap();
@@ -493,8 +477,8 @@ fn invalid_ranges_missing_files_and_cancellation_never_succeed() {
 
 #[test]
 fn source_rejects_another_store_step_and_unsupported_namespace_before_mount() {
-    let a = Fixture::new();
-    let b = Fixture::new();
+    let a = TempDir::new("vfs-source");
+    let b = TempDir::new("vfs-source");
     fs::write(a.0.join("ascii"), b"a").unwrap();
     fs::write(b.0.join("accent-é"), b"b").unwrap();
     let first = NativeWorkspace::initialize(&a.0, "A").unwrap();
@@ -516,7 +500,7 @@ fn source_rejects_another_store_step_and_unsupported_namespace_before_mount() {
 
 #[test]
 fn corruption_after_preparation_is_not_served_as_verified_content() {
-    let fixture = Fixture::new();
+    let fixture = TempDir::new("vfs-source");
     let content = b"original asset";
     fs::write(fixture.0.join("asset.bin"), content).unwrap();
     let workspace = NativeWorkspace::initialize(&fixture.0, "Corruption").unwrap();
@@ -571,7 +555,7 @@ fn corruption_after_preparation_is_not_served_as_verified_content() {
 
 #[test]
 fn range_read_waits_for_concurrent_writer_and_can_cancel_while_waiting() {
-    let fixture = Fixture::new();
+    let fixture = TempDir::new("vfs-source");
     fs::write(fixture.0.join("file"), b"base").unwrap();
     let workspace = NativeWorkspace::initialize(&fixture.0, "Contended source").unwrap();
     let source = Arc::new(
@@ -636,7 +620,7 @@ fn prepared_source_and_serialized_binding_reject_store_replacement() {
             }
         }
     }
-    let fixture = Fixture::new();
+    let fixture = TempDir::new("vfs-source");
     fs::write(fixture.0.join("file"), b"base").unwrap();
     let workspace = NativeWorkspace::initialize(&fixture.0, "Bound source").unwrap();
     let source = VerifiedVfsSnapshot::prepare(
