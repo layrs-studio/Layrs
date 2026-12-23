@@ -1,13 +1,11 @@
 mod blocks;
 mod git;
 pub(crate) mod offline;
-mod partial_provider;
 mod room;
 mod vfs;
 mod worktree;
 pub use blocks::BlockChoice;
 pub use offline::OfflineCommand;
-pub use partial_provider::PartialProviderCommand;
 pub use room::{RoomCommand, RoomLocationAction};
 use std::fmt;
 use std::path::PathBuf;
@@ -30,7 +28,6 @@ pub struct GlobalFlags {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Offline(OfflineCommand),
-    PartialProvider(PartialProviderCommand),
     Vfs(VfsCommand),
     Worktree(WorktreeCommand),
     Room(RoomCommand),
@@ -394,11 +391,6 @@ where
         "vfs" => CliCommand::Vfs(vfs::parse(args)?),
         "partial" if args.first().is_some_and(|arg| arg == "offline") => {
             CliCommand::Offline(offline::parse(args.into_iter().skip(1).collect())?)
-        }
-        "partial" if args.first().is_some_and(|arg| arg == "provider") => {
-            CliCommand::PartialProvider(partial_provider::parse(
-                args.into_iter().skip(1).collect(),
-            )?)
         }
         "partial" => CliCommand::Partial { args },
         "init" => parse_init(args)?,

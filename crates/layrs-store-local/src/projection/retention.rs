@@ -1,19 +1,8 @@
 //! Two-database acceptance: protect first, accept a private claim second.
 //! A failed/ambiguous acceptance leaks protection rather than losing bytes.
 use super::*;
-#[cfg(windows)]
-mod cancellation;
 mod staging;
 use crate::secure_fs::PinnedFile;
-#[cfg(windows)]
-pub(in crate::projection) use cancellation::{
-    LocalCaptureCancellation, LocalRestoreScope, RestoreCancellationData,
-    cancel_admitted_with_access, restore_cancellation_preflight,
-};
-#[cfg(all(windows, test))]
-pub(in crate::projection) use cancellation::{
-    RestoreCancellationPoint, cancel_admitted_with_faults,
-};
 use layrs_core::scm::{FileId, FileManifest, FileManifestId};
 use rusqlite::{Connection, OptionalExtension, params};
 pub(super) use staging::{accept_staging, require_no_staging, track_directory, track_file};
@@ -36,24 +25,6 @@ CREATE TABLE projection_conversion(singleton INTEGER PRIMARY KEY CHECK(singleton
 #[cfg(test)]
 #[path = "retention/exact_tests.rs"]
 mod exact_tests;
-
-/// Largest budget `reserve_checkout_with_scope` can request for one restore:
-/// three file classes of `checkout_requirements` (changed result, preimages,
-/// replacements), each <=1024 files and <=4GiB, plus old+new staging bytes.
-pub(in crate::projection) const MAX_RESTORE_BUDGET_BYTES: u64 = 65536
-    + 2 * MAX_CAPTURE_BYTES
-    + 3 * (MAX_CAPTURE_BYTES
-        + 1024 * (2048 + 256)
-        + MAX_CAPTURE_BYTES.div_ceil(CAPTURE_CHUNK_BYTES as u64) * 256);
-
-/// Validate the one restore prejournal row against its owning operation.
-#[cfg(windows)]
-pub(in crate::projection) fn require_restore_staging(
-    c: &Connection,
-    operation: &str,
-) -> Result<bool> {
-    Ok(staging::read_restore(c, Some(operation))?.is_some())
-}
 
 pub(super) fn budget_for(files: &[CapturedFile], extra: u64) -> Result<u64> {
     let mut ids = BTreeSet::new();
@@ -156,21 +127,10 @@ pub(super) fn settle(c: &Connection, store: &ProjectionStore) -> Result<()> {
     settle_with_lease(c, store, lease.as_ref())
 }
 
-/// The caller retains its admitted owner scope and existing typed family lease.
-/// Never rediscover a generic ordinary lease while that owner is held.
 pub(super) fn settle_with_lease(
     c: &Connection,
     store: &ProjectionStore,
     lease: Option<&shared::Lease>,
-) -> Result<()> {
-    settle_with_lease_after_release(c, store, lease, || Ok(()))
-}
-
-fn settle_with_lease_after_release(
-    c: &Connection,
-    store: &ProjectionStore,
-    lease: Option<&shared::Lease>,
-    after_release: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let Some(lease) = lease else {
         return Ok(());
@@ -184,7 +144,6 @@ fn settle_with_lease_after_release(
         .optional()?;
     if let Some(id) = id {
         lease.release_reservation(&id, &store.identity().worktree_id)?;
-        after_release()?;
         c.execute(
             "DELETE FROM projection_budgets WHERE singleton=1 AND state='committed'",
             [],
@@ -672,15 +631,11 @@ impl ProjectionStore {
         if self.marker.shared.is_none() {
             return Err(invalid("reservation recovery requires format4"));
         }
-        cancel_with_access(self, format::cancel_recovery_access(self, None)?)
+        cancel_with_access(self, format::recovery_access(self, None, false)?)
     }
 }
 
 pub(super) fn cancel_with_access(store: &ProjectionStore, access: format::Access) -> Result<()> {
-    #[cfg(windows)]
-    if matches!(&access.connection, format::PrivateConnection::Admitted(_)) {
-        return cancel_admitted_with_access(store, access);
-    }
     access.run(|access| {
         database::require_mutable(&access.connection)?;
         if store.marker.shared.is_none() {

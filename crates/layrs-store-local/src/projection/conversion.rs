@@ -117,11 +117,6 @@ pub(super) fn provenance(
     c: &Connection,
     store: &ProjectionStore,
 ) -> Result<Option<ConversionReceipt>> {
-    if admitted_schema(c)? {
-        return Err(invalid(
-            "managed schema9 provenance requires the typed admitted-import reader",
-        ));
-    }
     let Some(expected) = &store.marker.import_digest else {
         return Ok(None);
     };
@@ -208,20 +203,6 @@ pub(super) fn validate_capture_identity(
     store: &ProjectionStore,
     patch: &CapturedPatch,
 ) -> Result<()> {
-    if admitted_schema(c)? {
-        #[cfg(windows)]
-        return provider::admitted_ordinary::validate_capture_identity(
-            c,
-            &store.marker,
-            patch,
-            None,
-        )
-        .map_err(Into::into);
-        #[cfg(not(windows))]
-        return Err(invalid(
-            "managed schema9 capture origin requires Windows support",
-        ));
-    }
     if let Some(import) = provenance(c, store)? {
         if patch.sequence <= import.imported_capture_count {
             if patch.identity != import.source_identity
@@ -238,23 +219,7 @@ pub(super) fn validate_capture_identity(
     Ok(())
 }
 pub(super) fn imported(c: &Connection, store: &ProjectionStore, sequence: u64) -> Result<bool> {
-    if admitted_schema(c)? {
-        #[cfg(windows)]
-        return provider::admitted_ordinary::imported(c, &store.marker, sequence, None)
-            .map_err(Into::into);
-        #[cfg(not(windows))]
-        return Err(invalid(
-            "managed schema9 capture origin requires Windows support",
-        ));
-    }
     Ok(provenance(c, store)?.is_some_and(|p| sequence > 0 && sequence <= p.imported_capture_count))
-}
-
-fn admitted_schema(c: &Connection) -> Result<bool> {
-    Ok(matches!(
-        c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
-        provider::PROJECTION_MANAGED_ADMISSION_SCHEMA_VERSION | 10
-    ))
 }
 
 /// Connection-local dispatch also used by bounded SQL qualification. Physical
@@ -264,15 +229,6 @@ pub(super) fn imported_publication_record(
     store: &ProjectionStore,
     sequence: u64,
 ) -> Result<Option<(ProjectionIdentity, CompletedPublication)>> {
-    if admitted_schema(c)? {
-        #[cfg(windows)]
-        return provider::admitted_ordinary::imported_publication(c, &store.marker, sequence, None)
-            .map_err(Into::into);
-        #[cfg(not(windows))]
-        return Err(invalid(
-            "managed schema9 publication origin requires Windows support",
-        ));
-    }
     let Some(p) = provenance(c, store)? else {
         return Ok(None);
     };
@@ -416,7 +372,7 @@ fn convert(
 ) -> Result<(ProjectionStore, ConversionReceipt)> {
     let lease = shared::for_store_discovery(&target)?
         .ok_or_else(|| invalid("missing conversion family"))?;
-    drop(lease.inspection_catalog(false)?);
+    drop(lease.catalog(false)?);
     lease.registered_state(&target.marker)?;
     let metadata_path = target.marker.metadata_path(&target.root);
     let _lock =
@@ -441,14 +397,11 @@ fn convert(
     boundaries.verify(&target.root, &target.marker)?;
     let mut c = database::connect(&metadata_path.join("projection.sqlite3"), true)?;
     let version: u32 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let copied = matches!(version, 7 | 8)
+    let copied = version == 7
         && c.query_row("SELECT EXISTS(SELECT 1 FROM projection_imports)", [], |r| {
             r.get::<_, bool>(0)
         })?;
     if !copied {
-        if !matches!(version, 6 | 7) {
-            return Err(invalid("conversion cannot replace an upgraded destination"));
-        }
         rusqlite::backup::Backup::new(&source_access.connection, &mut c)?.run_to_completion(
             128,
             Duration::from_millis(1),

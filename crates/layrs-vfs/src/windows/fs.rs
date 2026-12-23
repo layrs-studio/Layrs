@@ -15,6 +15,8 @@ use windows_sys::Win32::{
     Storage::FileSystem::*,
 };
 
+pub(super) const ALL_SHARING: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
 pub(super) fn wide(value: &OsStr) -> Result<Vec<u16>> {
     let mut chars: Vec<_> = value.encode_wide().collect();
     if chars.contains(&0) || chars.len() > 30_000 {

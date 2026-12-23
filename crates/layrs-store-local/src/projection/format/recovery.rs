@@ -1,12 +1,10 @@
 //! Nonmutating discovery and explicit, typed SQLite rollback recovery.
 use super::*;
 use rusqlite::OptionalExtension;
-#[cfg(windows)]
-mod admitted;
 mod handle;
+pub(in crate::projection) use handle::access;
 pub(super) use handle::verify_binding;
 pub use handle::{ProjectionRecovery, RecoveryBinding};
-pub(in crate::projection) use handle::{access, cancel_access, restore_access};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,45 +121,13 @@ fn inspect(
     // All filesystem boundaries, including both database inodes, precede any
     // SQLite query and therefore any classification of its typed error.
     verify()?;
-    #[cfg(windows)]
-    if has_admitted_header(&pin)? {
-        if recover {
-            return Err(invalid(
-                "admitted recovery does not grant SQLite rollback recovery",
-            ));
-        }
-        let access = admitted::inspection_access(
-            &store,
-            family,
-            _lock,
-            metadata,
-            pin,
-            boundaries,
-            binding.clone(),
-        )?;
-        return access.run(|access| {
-            requested_pin.verify_path_identity()?;
-            if read_marker(&requested)? != store.marker || read_marker(&store.root)? != store.marker
-            {
-                return Err(invalid(
-                    "projection identity changed during admitted inspection",
-                ));
-            }
-            let reasons = admitted::inspection_reasons(access)?;
-            access.verify()?;
-            requested_pin.verify_path_identity()?;
-            Ok(result(&store, binding, reasons))
-        });
-    }
     if recover && family.is_some() {
-        // Establish ordinary ownership from the complete private database on
-        // a strictly read-only connection, while the bound owner/lifecycle
-        // locks and both filesystem pins are held. A private hot journal cannot
-        // reveal its backend and must refuse before any writable fallback.
-        // Family catalog admission itself also refuses hot journals because
-        // their version and exact-installation state cannot be read safely.
-        // Nonshared legacy worktrees have no provider backend and retain their
-        // explicit recovery path.
+        // Validate the complete private database on a strictly read-only
+        // connection, while the bound owner/lifecycle locks and both filesystem
+        // pins are held. A hot journal hides the schema version and staged
+        // content, privately and in the family catalog, so both refuse before
+        // any writable fallback. Only nonshared legacy worktrees retain an
+        // explicit rollback path.
         drop(database::read_owner_readonly(
             &path.join(DATABASE),
             &store.marker,
@@ -171,7 +137,7 @@ fn inspect(
     }
     let mut reasons = Vec::new();
     if let Some(lease) = &family {
-        let catalog = match lease.inspection_catalog(recover) {
+        let catalog = match lease.catalog(false) {
             Err(e) if !recover && database::readonly_rollback(&e) => {
                 verify()?;
                 return Ok(result(

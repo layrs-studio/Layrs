@@ -658,12 +658,6 @@ pub(crate) mod lenses;
 mod observations;
 mod path_patch;
 mod projection;
-mod provider_observation;
-pub use provider_observation::{
-    ObservedProviderTransitionScope, ProviderTransitionDescriptor,
-    ProviderTransitionObservationRequest, ProviderTransitionObservationStrategy,
-    ProviderTransitionSourceAnchor,
-};
 mod projection_namespace;
 pub use projection_namespace::{
     NativeProjectionNamespaceMutation, NativeProjectionNamespacePreview,

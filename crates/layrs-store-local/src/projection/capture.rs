@@ -86,7 +86,7 @@ impl ProjectionStore {
         expected_generation: u64,
         faults: &dyn CaptureFaults,
     ) -> Result<CapturedPatch> {
-        let access = format::access_for_local_capture(self)?;
+        let access = format::access(self, SessionMode::Exclusive)?;
         access.run(|access| {
             access.with_content(|c, scope| database::require_mutable_with_scope(c, self, scope))?;
             let state = database::current(&access.connection)?;
@@ -111,13 +111,6 @@ impl ProjectionStore {
                 storage::persist_with_scope(c, self, &state, captured, faults, Some(scope))
             })?;
             access.verify()?;
-            #[cfg(windows)]
-            if matches!(&access.connection, format::PrivateConnection::Admitted(handle)
-                if handle.admission().data().ready().plan.denial_coverage.is_some())
-            {
-                retention::settle_with_lease(&access.connection, self, access.family.as_ref())?;
-                access.verify()?;
-            }
             Ok(result)
         })
     }

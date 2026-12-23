@@ -476,9 +476,6 @@ fn sqlite_spill_child() {
         }
     } else {
         c.execute("DELETE FROM projection_claims", []).unwrap();
-        if mode == "provider-owner" {
-            c.execute_batch("DELETE FROM projection_provider_companion_files; DELETE FROM projection_provider_companion_deletions; DELETE FROM projection_provider_companions;").unwrap();
-        }
         for i in 0..128 {
             c.execute(
                 "INSERT INTO projection_observations VALUES(?1,?2)",

@@ -1816,7 +1816,6 @@ dependencies = [
  "layrs-graph",
  "layrs-store",
  "layrs-sync",
- "layrs-vfs",
  "layrs-weave",
  "libc",
  "rusqlite",

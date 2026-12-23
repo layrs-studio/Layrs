@@ -43,5 +43,4 @@ test-support = []
 layrs-store-local = { path = ".", features = ["test-support"] }
 
 [target.'cfg(windows)'.dependencies]
-layrs-vfs = { path = "../layrs-vfs" }
 windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading"] }

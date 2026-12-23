@@ -1,8 +1,7 @@
 use super::*;
 mod connection;
-pub(in crate::projection) use connection::PrivateConnection;
 mod content_scope;
-pub(in crate::projection) use content_scope::{ContentScope, DenialReady, content_family};
+pub(in crate::projection) use content_scope::{ContentScope, content_family};
 mod family;
 mod recovery;
 use crate::{
@@ -15,8 +14,6 @@ pub(super) use family::{
     create_with_faults as create_shared_with_faults, resume as resume_shared,
 };
 pub(super) use recovery::access as recovery_access;
-pub(super) use recovery::cancel_access as cancel_recovery_access;
-pub(super) use recovery::restore_access as restore_recovery_access;
 pub use recovery::{
     ProjectionInspection, ProjectionRecovery, ProjectionRecoveryReason, RecoveryBinding,
 };
@@ -47,10 +44,6 @@ pub(super) struct Marker {
     pub(super) import_digest: Option<String>,
 }
 impl Marker {
-    pub(super) fn store_identity(&self) -> &str {
-        &self.store_identity
-    }
-
     pub(super) fn checkout_identity(&self) -> &str {
         &self.checkout_identity
     }
@@ -277,8 +270,7 @@ pub(super) fn open(root: &Path) -> Result<ProjectionStore> {
     let result = ProjectionStore { root, marker };
     // Upgrade the exact legacy schema under the store's exclusive lock before
     // any shared reader validates the new schema.
-    access_with_settlement(&result, SessionMode::Exclusive, true, AccessPurpose::Open)?
-        .run(|_| Ok(()))?;
+    access(&result, SessionMode::Exclusive)?.run(|_| Ok(()))?;
     let current = result.state()?;
     validate_platform(&current.snapshot)?;
     Ok(result)
@@ -306,7 +298,7 @@ pub(super) fn open_for_recovery(root: &Path) -> Result<ProjectionStore> {
         let catalog = family
             .as_ref()
             .ok_or_else(|| invalid("missing family lease"))?
-            .catalog_once(false)?;
+            .catalog(false)?;
         let (payload, state): (Vec<u8>, String) = catalog.connection.query_row(
             "SELECT marker,state FROM worktrees WHERE id=?1 AND length(marker)<=65536",
             [result.identity().worktree_id.as_str()],
@@ -390,7 +382,7 @@ pub(super) fn resume_selected(
     open(&root)
 }
 pub(super) struct Access {
-    pub connection: PrivateConnection,
+    pub connection: rusqlite::Connection,
     pub metadata: PinnedDirectory,
     pub database: super::file::DatabasePin,
     root: PathBuf,
@@ -410,11 +402,6 @@ impl Access {
         operation: impl FnOnce(&mut rusqlite::Connection, &ContentScope<'_>) -> Result<T>,
     ) -> Result<T> {
         self.verify()?;
-        #[cfg(windows)]
-        let admission = match &self.connection {
-            PrivateConnection::Legacy(_) => None,
-            PrivateConnection::Admitted(handle) => Some(handle.admission()),
-        };
         let scope = ContentScope::new(
             &self.marker,
             &self.root,
@@ -424,8 +411,6 @@ impl Access {
             &self.database,
             &self._boundaries,
             self.recovery_binding.as_ref(),
-            #[cfg(windows)]
-            admission,
         );
         operation(&mut self.connection, &scope)
     }
@@ -435,31 +420,12 @@ impl Access {
     pub fn run<T>(mut self, operation: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let result = operation(&mut self);
         let result = result.and_then(|value| self.verify().map(|_| value));
-        self.connection.finish(result)
+        connection::finish(self.connection, result)
     }
 
-    /// A failed enclosing close forbids new validation probes on this path.
-    /// Keep owner/family pins until rollback and positive native close finish;
-    /// this entry accepts only an error and never acknowledges success.
-    pub(in crate::projection) fn close_failed_operation<T>(
-        self,
-        error: ProjectionStoreError,
-    ) -> Result<T> {
-        self.connection.close_failed_operation(error)
-    }
     pub fn verify(&self) -> Result<()> {
         self._boundaries.verify(&self.root, &self.marker)?;
-        match &self.connection {
-            PrivateConnection::Legacy(c) => provider::require_ordinary(c)?,
-            #[cfg(windows)]
-            PrivateConnection::Admitted(handle) => {
-                handle.verify()?;
-                self.family
-                    .as_ref()
-                    .ok_or_else(|| invalid("admitted private handle lost family lease"))?
-                    .require_same_admission(handle.data())?;
-            }
-        }
+        database::require_known_schema(&self.connection)?;
         if let Some(family) = &self.family {
             family.verify()?;
         }
@@ -477,60 +443,7 @@ impl Access {
     }
 }
 pub(super) fn access(store: &ProjectionStore, mode: SessionMode) -> Result<Access> {
-    access_with_settlement(store, mode, true, AccessPurpose::General)
-}
-
-#[derive(Clone, Copy)]
-enum AccessPurpose {
-    General,
-    // Legacy schema migration still holds the exclusive owner lock; admitted
-    // databases need only a clean read handle and must never receive a writer.
-    Open,
-    LocalCapture,
-    LocalRestore,
-}
-
-/// Explicitly scoped to the public local Capture operation. Generic exclusive
-/// access retains its C14 refusal for every other mutator.
-pub(super) fn access_for_local_capture(store: &ProjectionStore) -> Result<Access> {
-    access_with_settlement(
-        store,
-        SessionMode::Exclusive,
-        true,
-        AccessPurpose::LocalCapture,
-    )
-}
-
-/// Explicitly scoped to the public local Restore apply. Its C14 writer exists
-/// only after the authenticated reader accepted the local Capture/Restore
-/// suffix; generic exclusive access retains its C14 refusal.
-pub(super) fn access_for_local_restore(store: &ProjectionStore) -> Result<Access> {
-    access_with_settlement(
-        store,
-        SessionMode::Exclusive,
-        true,
-        AccessPurpose::LocalRestore,
-    )
-}
-
-/// Explicit managed retry/cancellation must not settle another ordinary
-/// operation's committed budget. This route accepts genuine private9 only.
-#[cfg(windows)]
-pub(in crate::projection) fn access_for_managed_export_retry(
-    store: &ProjectionStore,
-    mode: SessionMode,
-) -> Result<Access> {
-    access_with_settlement(store, mode, false, AccessPurpose::General)
-}
-
-#[cfg_attr(not(windows), allow(unused_variables, unused_mut))]
-fn access_with_settlement(
-    store: &ProjectionStore,
-    mode: SessionMode,
-    settle_ordinary: bool,
-    purpose: AccessPurpose,
-) -> Result<Access> {
-    let mut family = shared::for_store_discovery(store)?;
+    let family = shared::for_store_discovery(store)?;
     let metadata_path = store.marker.metadata_path(&store.root);
     let _lock =
         StoreLock::acquire_existing(&metadata_path.join("layrs.lock"), mode).map_err(invalid)?;
@@ -541,89 +454,6 @@ fn access_with_settlement(
     let metadata = PinnedDirectory::open(&metadata_path)?;
     let database = super::file::DatabasePin::open(&metadata_path.join(DATABASE))?;
     let boundaries = preliminary_pins(&store.root, &marker, &metadata, &database)?;
-    #[cfg(windows)]
-    if has_admitted_header(&database)? {
-        let binding = marker
-            .shared
-            .as_ref()
-            .ok_or_else(|| invalid("admitted private database requires shared FORMAT"))?;
-        if database.identity() != binding.database_identity {
-            return Err(invalid("admitted private database replaced"));
-        }
-        // This dispatch read grants no authority. Only the independently and
-        // positively closed clean RO probe can mint durable admitted provenance.
-        let preflight = provider::admitted_private_io::AdmittedPreflight::open(
-            &metadata_path.join(DATABASE),
-            database.identity(),
-            &marker,
-        )?;
-        family
-            .as_mut()
-            .ok_or_else(|| invalid("admitted family lease absent"))?
-            .admit(preflight.data())?;
-        boundaries.verify(&store.root, &marker)?;
-        verify_boundaries(&store.root, &marker, &metadata, &database)?;
-        let read_only_open = matches!(purpose, AccessPurpose::Open)
-            && preflight.data().ready().plan.denial_coverage.is_some();
-        // Non-C14 admitted Restore keeps the generic writer and settlement.
-        let purpose = match purpose {
-            AccessPurpose::LocalRestore
-                if preflight.data().ready().plan.denial_coverage.is_none() =>
-            {
-                AccessPurpose::General
-            }
-            purpose => purpose,
-        };
-        let handle = match purpose {
-            AccessPurpose::General => preflight.into_handle(mode == SessionMode::Exclusive)?,
-            AccessPurpose::Open => {
-                preflight.into_handle(!read_only_open && mode == SessionMode::Exclusive)?
-            }
-            AccessPurpose::LocalCapture => preflight.into_local_capture_handle()?,
-            AccessPurpose::LocalRestore => preflight.into_local_restore_handle()?,
-        };
-        let result = Access {
-            connection: PrivateConnection::Admitted(handle),
-            metadata,
-            database,
-            root: store.root.clone(),
-            marker,
-            recovery_binding: None,
-            _boundaries: boundaries,
-            _lock,
-            family,
-        };
-        let checked = (|| {
-            result.verify()?;
-            if settle_ordinary
-                && mode == SessionMode::Exclusive
-                && !read_only_open
-                && !match purpose {
-                    AccessPurpose::General | AccessPurpose::Open => {
-                        provider::ordinary_transition::has_live(&result.connection)?
-                    }
-                    AccessPurpose::LocalCapture | AccessPurpose::LocalRestore => {
-                        match &result.connection {
-                            PrivateConnection::Admitted(handle) => handle
-                                .admission()
-                                .has_live(&result.connection, &result.marker)?,
-                            PrivateConnection::Legacy(_) => unreachable!("admitted dispatch"),
-                        }
-                    }
-                }
-            {
-                retention::settle_with_lease(&result.connection, store, result.family.as_ref())?;
-            }
-            result.verify()
-        })();
-        if let Err(error) = checked {
-            return result.run(|_| Err(error));
-        }
-        return Ok(result);
-    }
-    if !settle_ordinary {
-        return Err(invalid("managed export retry requires admitted private9"));
-    }
     if let Some(binding) = &marker.shared {
         if database.identity() != binding.database_identity {
             return Err(invalid("shared Worktree database replaced"));
@@ -632,7 +462,7 @@ fn access_with_settlement(
         let catalog = family
             .as_ref()
             .ok_or_else(|| invalid("missing family lease"))?
-            .inspection_catalog(false)?;
+            .catalog(false)?;
         let (payload, state): (Vec<u8>, String) = catalog.connection.query_row(
             "SELECT marker,state FROM worktrees WHERE id=?1 AND length(marker)<=65536",
             [marker.identity.worktree_id.as_str()],
@@ -673,7 +503,7 @@ fn access_with_settlement(
         retention::settle(&connection, store)?;
     }
     let result = Access {
-        connection: PrivateConnection::Legacy(connection),
+        connection,
         metadata,
         database,
         family,
@@ -686,27 +516,8 @@ fn access_with_settlement(
     result.verify()?;
     Ok(result)
 }
-/// Read only the physical SQLite header for route selection, before any SQLite
-/// opener. A wrong or stale header cannot grant admission: both routes validate
-/// their complete schema independently, and neither route recovers a journal.
-#[cfg(windows)]
-fn has_admitted_header(pin: &super::file::DatabasePin) -> Result<bool> {
-    use std::io::{Seek, SeekFrom};
-    let mut file = pin.file.try_clone()?;
-    file.seek(SeekFrom::Start(0))?;
-    let mut header = [0u8; 100];
-    file.read_exact(&mut header)?;
-    if &header[..16] != b"SQLite format 3\0" {
-        return Err(invalid("projection database header differs"));
-    }
-    Ok(matches!(
-        u32::from_be_bytes(header[60..64].try_into().expect("fixed header slice")),
-        9 | 10
-    ))
-}
 /// Filesystem identity only: deliberately contains no CheckoutReader or SQL.
-/// Generic directory pins refuse CFAPI roots until the provider control guard
-/// joins in Stage1b. A refusal does not manufacture ordinary namespace proof.
+/// Generic directory pins refuse CFAPI roots.
 pub(super) struct PreliminaryPins {
     root: PinnedDirectory,
     control: PinnedDirectory,

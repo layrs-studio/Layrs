@@ -1,26 +1,13 @@
 mod api;
-mod attached;
 mod callback;
 mod checkpoint;
 mod control;
-mod control_directory;
-mod control_directory_io;
-mod control_directory_privacy;
-mod control_directory_publish;
-mod control_stage_observation;
 mod export;
 mod fs;
-mod ordinary_root;
-mod population;
-mod provider_root;
 mod publication;
 mod raw;
 mod root_probe;
 mod sentinel;
-#[cfg(test)]
-mod stage2_fixture;
-#[cfg(test)]
-mod stage2_tests;
 mod visibility;
 mod warm;
 pub use sentinel::ChangeSentinel;
@@ -31,23 +18,11 @@ use crate::{
     SnapshotSource, classify_placeholder,
 };
 use api::{Api, check};
-use attached::AttachedControl;
 pub use callback::{CallbackFailure, HydrationRequest};
 pub use checkpoint::{CaptureFilter, Checkpoint, TrustHook};
 pub use control::read_control_file;
-pub use control_directory::{
-    ControlDirectoryGuard, ControlRootPreflight, discover_control_directory,
-    observe_control_directory_stage,
-};
-pub use control_directory_publish::publish_control_directory_recoverable;
-pub use control_stage_observation::{
-    ObservedAllocatedControlStage, ObservedAllocatedControlStageIdentity, ObservedRootNamespace,
-    observe_allocated_control_stage,
-};
 pub use export::ExportCheckpoint;
 use layrs_core::scm::RepoPath;
-pub use ordinary_root::OrdinaryRootGuard;
-pub use provider_root::ProviderRootGuard;
 pub use root_probe::ExportParentGuard;
 use std::{
     collections::BTreeSet,
@@ -106,7 +81,7 @@ pub struct Session {
     registration: Registration,
     connection: Option<CF_CONNECTION_KEY>,
     context: Option<Box<callback::Context>>,
-    control: AttachedControl,
+    control: Option<control::ControlGuard>,
     catalog: Arc<crate::Catalog>,
     timings: PopulationTimings,
 }
@@ -198,7 +173,6 @@ impl Session {
             catalog_id: catalog.identity().clone(),
             volume: identity.dwVolumeSerialNumber,
             file_index: fs::index(&identity),
-            flavor: crate::registration::RegistrationFlavor::Legacy,
         };
         let mut session = Self {
             api,
@@ -207,7 +181,7 @@ impl Session {
             registration,
             connection: None,
             context: None,
-            control: AttachedControl::None,
+            control: None,
             catalog,
             timings: PopulationTimings::default(),
         };
@@ -231,7 +205,6 @@ impl Session {
     /// Reconnect an already populated root. This never repopulates, replaces,
     /// marks files in-sync, or repairs namespace changes behind the caller.
     pub fn reconnect(registration: Registration, source: Arc<dyn SnapshotSource>) -> Result<Self> {
-        registration.require_legacy()?;
         let catalog = Arc::new(source.catalog().clone());
         if registration.catalog_id != *catalog.identity() {
             return Err(Error::IdentityMismatch);
@@ -245,7 +218,7 @@ impl Session {
             registration,
             connection: None,
             context: None,
-            control: AttachedControl::None,
+            control: None,
             catalog,
             timings: PopulationTimings::default(),
         };
@@ -254,51 +227,6 @@ impl Session {
     }
     pub fn registration(&self) -> &Registration {
         &self.registration
-    }
-    /// Sole V2 source-binding route. Compares source metadata once and remains
-    /// disconnected. The provider cannot authenticate a caller-supplied source:
-    /// private Store phase/map binding is a separate adapter responsibility.
-    pub fn reconnect_disconnected_with_control_directory(
-        proof: ProviderRootGuard,
-        source: Arc<dyn SnapshotSource>,
-    ) -> Result<Self> {
-        proof.revalidate()?;
-        if source.catalog().identity() != proof.catalog().identity() {
-            return Err(Error::IdentityMismatch);
-        }
-        let catalog = proof.frozen_catalog();
-        let registration = proof.registration().clone();
-        let api = Arc::new(Api::load()?);
-        let root = fs::RootGuard::open(proof.root(), true)?;
-        let native = fs::identity(root.file())?;
-        if native.dwVolumeSerialNumber != registration.volume
-            || fs::index(&native) != registration.file_index
-        {
-            return Err(Error::IdentityMismatch);
-        }
-        let value = Self {
-            api,
-            source,
-            root,
-            registration,
-            connection: None,
-            context: None,
-            control: AttachedControl::Directory(proof),
-            catalog,
-            timings: PopulationTimings::default(),
-        };
-        value.verify_registration()?;
-        Ok(value)
-    }
-
-    /// Clones the actual retained V2 proof. Legacy sessions cannot mint one.
-    pub fn root_guard(&self) -> Result<ProviderRootGuard> {
-        self.control
-            .proof()
-            .ok_or(Error::Unsupported(
-                "legacy session has no complete provider root guard",
-            ))?
-            .try_clone()
     }
     pub fn is_connected(&self) -> bool {
         self.connection.is_some()
@@ -338,19 +266,12 @@ impl Session {
             self.source.clone(),
             self.catalog.clone(),
             &self.registration,
-            self.control
-                .proof()
-                .map(|proof| proof.try_clone())
-                .transpose()?,
         ));
         let callbacks = callback::table();
         let path = fs::wide(self.root.root.as_os_str())?;
         let mut key = 0;
-        // This is the last metadata boundary before native connection. A V2
-        // context owns its own actual proof, including all callback-lifetime pins.
+        // This is the last metadata boundary before native connection.
         self.verify_registration()?;
-        #[cfg(test)]
-        stage2_tests::connection_call();
         check("CfConnectSyncRoot", unsafe {
             (self.api.connect)(
                 path.as_ptr(),
@@ -501,17 +422,7 @@ impl Session {
     }
 
     fn verify_registration(&self) -> Result<()> {
-        if let Some(proof) = self.control.proof() {
-            if proof.registration().encode() != self.registration.encode()
-                || proof.catalog().identity() != self.catalog.identity()
-            {
-                return Err(Error::IdentityMismatch);
-            }
-            proof.revalidate()
-        } else {
-            self.registration.require_legacy()?;
-            verify_owned_registration(&self.api, &self.root, &self.registration)
-        }
+        verify_owned_registration(&self.api, &self.root, &self.registration)
     }
 
     /// No content reads. Unchanged partial evidence keeps a handle denying writes
@@ -767,11 +678,7 @@ impl Session {
                 // provider's reserved-name validation. Verify its native
                 // identity first; all other paths still use normal validation.
                 if name == ".layrs" && self.control.is_some() {
-                    let file = fs::open(
-                        &item.path(),
-                        control_directory_io::ALL_SHARING,
-                        self.control.observer_access(),
-                    )?;
+                    let file = fs::open(&item.path(), fs::ALL_SHARING, FILE_READ_ATTRIBUTES)?;
                     if self.is_control(&name, &file)? {
                         budget.verified_control_entry()?;
                         continue;
@@ -808,7 +715,6 @@ impl Session {
             }
         }
         budget.finish(self.control.is_some())?;
-        self.control.revalidate()?;
         Ok(files.into_iter().collect())
     }
 
@@ -818,8 +724,6 @@ impl Session {
         let inspected = self.inspect(path)?;
         if inspected.placeholder.is_some() {
             let file = inspected._guard.as_ref().unwrap();
-            #[cfg(test)]
-            stage2_tests::hydration_call();
             check("CfHydratePlaceholder", unsafe {
                 (self.api.hydrate)(
                     fs::handle(file),
@@ -838,7 +742,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         if self.disconnect().is_err() {
             // A failed disconnect cannot establish that callbacks have stopped.
-            // Keep context, source, DLL and V2 actual proof/pins alive instead of
+            // Keep context, source and DLL alive instead of
             // a use-after-free. This retains ownership locks and can block work;
             // it is not a harmless leak or successful teardown.
             // This exceptional leak lasts until process exit; explicit callers

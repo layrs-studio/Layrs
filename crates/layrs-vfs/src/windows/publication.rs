@@ -30,7 +30,6 @@ impl Session {
         persist: impl FnOnce(&ControlFileIdentity) -> Result<()>,
         faults: &dyn ControlPublishFaults,
     ) -> Result<ControlFileIdentity> {
-        self.registration.require_legacy()?;
         self.verify_registration()?;
         self.reject_control_catalog_collision()?;
         if self.control.is_some() {

@@ -185,7 +185,7 @@ pub(super) fn resolve_with_scope(
     if let Some(scope) = scope {
         scope.validate(c, store)?;
     } else {
-        provider::require_ordinary(c)?;
+        database::require_known_schema(c)?;
     }
     match version {
         ProjectionVersion::Generation {
@@ -394,7 +394,7 @@ pub(super) fn availability_with_scope(
     if let Some(scope) = scope {
         scope.validate(c, store)?;
     } else {
-        provider::require_ordinary(c)?;
+        database::require_known_schema(c)?;
     }
     request.validate()?;
     let first = resolve_with_scope(c, store, &request.version, scope)?;
@@ -611,7 +611,7 @@ impl ProjectionStore {
                     .as_ref()
                     .ok_or_else(|| invalid("missing shared reader lease"))?;
                 let result = availability_with_scope(c, self, lease, request, Some(scope))?;
-                scope.verify(c, self)?;
+                scope.validate(c, self)?;
                 Ok(result)
             })
         })
@@ -627,7 +627,7 @@ impl ProjectionStore {
         access.run(|access: &mut format::Access| -> Result<_> {
             access.with_content(|c, scope| {
                 let state = resolve_with_scope(c, self, version, Some(scope))?;
-                scope.verify(c, self)?;
+                scope.validate(c, self)?;
                 Ok((state.snapshot, state.selection))
             })
         })
@@ -716,7 +716,7 @@ impl ProjectionStore {
                 let manifest = retention::lookup(c, self, lease, file_id)?
                     .ok_or_else(|| invalid(format!("offline_missing_content: {path} {file_id}")))?;
                 lease.stream(&manifest, out)?;
-                scope.verify(c, self)
+                scope.validate(c, self)
             })
         })
     }
@@ -772,7 +772,7 @@ impl ProjectionStore {
                         });
                     }
                 }
-                scope.verify(c, self)?;
+                scope.validate(c, self)?;
                 Ok(rows)
             })
         })
@@ -851,7 +851,7 @@ impl ProjectionStore {
                     params![id, payload, reservation],
                 )?;
                 tx.commit()?;
-                scope.verify(c, self)?;
+                scope.validate(c, self)?;
                 Ok(preparation)
             })
         })
@@ -933,7 +933,7 @@ impl ProjectionStore {
                 let dependencies = preparation_dependencies(c, self, lease, &p.request, Some(scope))?;
                 if status == "ready" {
                     lease.release_reservation(&reservation, &self.identity().worktree_id)?;
-                    scope.verify(c, self)?;
+                    scope.validate(c, self)?;
                     return Ok(p);
                 }
                 faults.check(PreparationPoint::IntentDurable)?;
@@ -1009,7 +1009,7 @@ impl ProjectionStore {
                 tx.commit()?;
                 faults.check(PreparationPoint::ReadyDurable)?;
                 lease.release_reservation(&reservation, &self.identity().worktree_id)?;
-                scope.verify(c, self)?;
+                scope.validate(c, self)?;
                 Ok(p)
             })
         })

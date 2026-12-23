@@ -45,16 +45,6 @@ falsifié puis rehashé. La compilation et les tests passent ; le
 [checkpoint d’import](plans/worktrees-partial-vfs-import-seams-checkpoint.md)
 distingue cette preuve SQL du driver physique encore à raccorder.
 
-## Statut provider dans le CLI produit
-
-La commande Windows `layrs partial provider status --ticket FILE` fonctionne
-sur l’exécutable audité. Cinq processus CLI vérifient les sorties JSON/texte,
-les refus de tickets étrangers et d’un provider encore Prepared, sans modifier
-les bases. Le profil SQLite est déclaré uniquement par cette route du binaire.
-Le [checkpoint produit](plans/worktrees-partial-vfs-product-host-checkpoint.md)
-conserve l’audit EXE/PDB et ses limites. Les autres routes provider et Desktop
-restent à intégrer.
-
 ## Copie d’historique importé
 
 La copie SQL vérifie les collisions avant écriture, conserve exactement les douze
@@ -84,21 +74,6 @@ quota libéré et octets du checkout conservés. Le
 [checkpoint de capture](plans/worktrees-partial-vfs-capture-checkpoint.md)
 conserve le binaire et les limites ; le cut intermédiaire installation/protection,
 les fermetures incertaines et la coupure électrique restent non qualifiés.
-
-## Lecture d’historique importé et statut provider
-
-La lecture des captures et publications peut vérifier une origine héritée sans
-récursion dans la provenance. La commande dédiée
-`layrs partial provider status --ticket FILE` est câblée avec un ticket borné
-lu sans suivre de liens. Elle reste conditionnée à la déclaration explicite du
-profil SQLite d’un hôte audité ; la route Status du binaire Windows est désormais
-qualifiée dans le checkpoint produit ci-dessus, contrairement aux hôtes embarqués.
-
-Les **110 tests purs provider**, les **deux tests ciblés client/CLI** et les
-**cinq recettes de métadonnées, ticket et régressions ordinaires** passent.
-Le [checkpoint des lecteurs](plans/worktrees-partial-vfs-import-seams-checkpoint.md)
-conserve leurs limites. Le validateur SQL complet d’import et les transitions
-managed/companion restent en cours ; cette tranche ne les déclare pas terminés.
 
 ## Export de récupération du 26 octobre 2026
 

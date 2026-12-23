@@ -15,120 +15,9 @@ mod file;
 mod format;
 mod install;
 mod offline;
-// The partial projection provider (C13/C14 stages) is built ahead of its
-// wiring into the product: its staged records, guards and recipes are not
-// all reachable yet, and its staged code has not had its lint pass. These
-// allowances are scoped to it and go away when it is wired and cleaned.
-#[allow(
-    dead_code,
-    unused_imports,
-    unused_mut,
-    private_interfaces,
-    clippy::boxed_local,
-    clippy::comparison_chain,
-    clippy::drop_non_drop,
-    clippy::duplicate_mod,
-    clippy::enum_variant_names,
-    clippy::err_expect,
-    clippy::field_reassign_with_default,
-    clippy::for_kv_map,
-    clippy::format_collect,
-    clippy::items_after_test_module,
-    clippy::large_enum_variant,
-    clippy::manual_range_patterns,
-    clippy::needless_borrow,
-    clippy::needless_borrows_for_generic_args,
-    clippy::needless_lifetimes,
-    clippy::needless_question_mark,
-    clippy::needless_return,
-    clippy::nonminimal_bool,
-    clippy::permissions_set_readonly_false,
-    clippy::redundant_closure,
-    clippy::single_element_loop,
-    clippy::too_many_arguments,
-    clippy::type_complexity,
-    clippy::unnecessary_to_owned,
-    clippy::unused_unit,
-    clippy::useless_conversion
-)]
-mod provider;
-pub use provider::{
-    NoProviderSchemaUpgradeFaults, PROJECTION_PROVIDER_SCHEMA_VERSION,
-    PROVIDER_CATALOG_AGGREGATE_MAX_BYTES, PROVIDER_CATALOG_MAX_BYTES,
-    PROVIDER_CATALOG_MAX_DESCRIPTORS, PROVIDER_COMPANION_AGGREGATE_MAX_BYTES,
-    PROVIDER_COMPANION_MAX_DELETIONS, PROVIDER_COMPANION_MAX_FILES, PROVIDER_DESCRIPTOR_MAX_BYTES,
-    ProviderSchemaUpgradeFaults, ProviderSchemaUpgradePoint,
-};
-#[cfg(windows)]
-pub use provider::{
-    OrdinaryManagedExport, PROVIDER_SQLITE_SOURCE_ID, ProviderActivationFailure,
-    ProviderActivationFailureKind, ProviderActivationOutcome, ProviderActivationSqlPhase,
-    ProviderActivationWithheld, ProviderActivationWriteEffect, ProviderActivationWriteReport,
-    ProviderActivationWriteReportProvenance, ProviderActivationWriteState,
-    ProviderActivationWriteStep, ProviderActive, ProviderActiveOpenFailure,
-    ProviderActiveRangeFailure, ProviderActiveReopened, ProviderActiveSession,
-    ProviderActiveSessionCause, ProviderActiveSessionWithheld, ProviderBootstrapAttempt,
-    ProviderBootstrapBinding, ProviderBootstrapCatalog, ProviderBootstrapCause,
-    ProviderBootstrapCreate, ProviderBootstrapFailure, ProviderBootstrapFailureKind,
-    ProviderBootstrapInspection, ProviderBootstrapPhase, ProviderBootstrapReceipt,
-    ProviderBootstrapRecovery, ProviderBootstrapSource, ProviderBootstrapSqlWrite,
-    ProviderBootstrapState, ProviderBootstrapWriteEffect, ProviderBootstrapWriteReport,
-    ProviderBootstrapWriteReportProvenance, ProviderBootstrapWriteState,
-    ProviderBootstrapWriteStep, ProviderBootstrapWriterOperation, ProviderCaptureAcknowledgement,
-    ProviderCaptureFailure, ProviderCaptureStep, ProviderCatalogDescriptor,
-    ProviderControlCommitDisposition, ProviderControlLocation, ProviderControlPublicationOutcome,
-    ProviderControlPublished, ProviderControlWithheld, ProviderDatabaseInspection,
-    ProviderDatabaseScope, ProviderDatabaseStatus, ProviderFormatState, ProviderJournalRefusal,
-    ProviderPreparationFailure, ProviderPreparationFailureKind, ProviderPreparationOutcome,
-    ProviderPreparationSqlPhase, ProviderPreparationWithheld, ProviderPreparationWriteEffect,
-    ProviderPreparationWriteReport, ProviderPreparationWriteReportProvenance,
-    ProviderPreparationWriteState, ProviderPreparationWriteStep, ProviderPrepared,
-    ProviderPreparedBinding, ProviderPreparedOpenFailure, ProviderPreparedReopened,
-    ProviderRangeFailure, ProviderReceiptReference, ProviderRecoveryEffect,
-    ProviderRecoveryEffectState, ProviderRecoveryExportCause, ProviderRecoveryExportClass,
-    ProviderRecoveryExportDeletion, ProviderRecoveryExportFailure, ProviderRecoveryExportFile,
-    ProviderRecoveryExportGap, ProviderRecoveryExportGapKind, ProviderRecoveryExportOutcome,
-    ProviderRecoveryExportReport, ProviderRecoveryExportStep, ProviderRollbackTrigger,
-    ProviderSourceDescriptor, ProviderSqliteBuildProfile, ProviderSqliteProcessDeclaration,
-    ProviderSqliteProfileError, ProviderTransitionSource, declare_provider_sqlite_process_profile,
-    read_provider_ticket_document,
-};
 mod refresh;
 mod retention;
 mod selection;
-// Shared provider records and checks, staged with `provider`.
-#[allow(
-    dead_code,
-    unused_imports,
-    unused_mut,
-    private_interfaces,
-    clippy::boxed_local,
-    clippy::comparison_chain,
-    clippy::drop_non_drop,
-    clippy::duplicate_mod,
-    clippy::enum_variant_names,
-    clippy::err_expect,
-    clippy::field_reassign_with_default,
-    clippy::for_kv_map,
-    clippy::format_collect,
-    clippy::items_after_test_module,
-    clippy::large_enum_variant,
-    clippy::manual_range_patterns,
-    clippy::needless_borrow,
-    clippy::needless_borrows_for_generic_args,
-    clippy::needless_lifetimes,
-    clippy::needless_question_mark,
-    clippy::needless_return,
-    clippy::nonminimal_bool,
-    clippy::permissions_set_readonly_false,
-    clippy::redundant_closure,
-    clippy::single_element_loop,
-    clippy::too_many_arguments,
-    clippy::type_complexity,
-    clippy::unnecessary_to_owned,
-    clippy::unused_unit,
-    clippy::useless_conversion
-)]
 mod shared;
 pub use conversion::{ConversionFaults, ConversionPoint, ConversionReceipt, NoConversionFaults};
 pub use offline::{
@@ -180,14 +69,7 @@ pub enum ProjectionStoreError {
     Io(io::Error),
     Database(rusqlite::Error),
     Invalid(String),
-    Stale {
-        expected: u64,
-        actual: u64,
-    },
-    #[cfg(windows)]
-    ProviderBootstrap(Box<ProviderBootstrapFailure>),
-    #[cfg(windows)]
-    ProviderContent(Box<ProviderBootstrapCause>),
+    Stale { expected: u64, actual: u64 },
 }
 impl fmt::Display for ProjectionStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -199,33 +81,13 @@ impl fmt::Display for ProjectionStoreError {
                 f,
                 "projection generation changed: expected {expected}, actual {actual}"
             ),
-            #[cfg(windows)]
-            Self::ProviderBootstrap(e) => e.fmt(f),
-            #[cfg(windows)]
-            Self::ProviderContent(e) => e.fmt(f),
         }
     }
 }
-impl std::error::Error for ProjectionStoreError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            #[cfg(windows)]
-            Self::ProviderBootstrap(e) => Some(e.as_ref()),
-            #[cfg(windows)]
-            Self::ProviderContent(e) => Some(e.as_ref()),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for ProjectionStoreError {}
 impl From<io::Error> for ProjectionStoreError {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
-    }
-}
-#[cfg(windows)]
-impl From<ProviderBootstrapCause> for ProjectionStoreError {
-    fn from(e: ProviderBootstrapCause) -> Self {
-        Self::ProviderContent(Box::new(e))
     }
 }
 impl From<rusqlite::Error> for ProjectionStoreError {

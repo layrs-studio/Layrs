@@ -1,27 +1,6 @@
 //! Format-4 content family. This catalog never admits native SCM graph objects.
-#[cfg(windows)]
-mod admitted_access;
-#[cfg(windows)]
-pub(in crate::projection) mod admitted_catalog;
 mod content;
-pub(in crate::projection) use content::Protection;
-#[cfg(windows)]
-pub(in crate::projection) use content::read_manifest_exact;
-#[cfg(windows)]
-pub(in crate::projection) mod exact_content;
-#[cfg(windows)]
-pub(in crate::projection) mod exact_protection;
 mod maintenance;
-#[cfg(windows)]
-pub(super) mod provider_access;
-#[cfg(windows)]
-pub(super) mod provider_content;
-#[cfg(windows)]
-pub(in crate::projection) mod schema_v2;
-#[cfg(windows)]
-pub(in crate::projection) mod source_companion;
-#[cfg(windows)]
-pub(in crate::projection) mod source_denial;
 mod staging;
 use super::*;
 use crate::{lock::StoreLock, secure_fs::PinnedDirectory};
@@ -51,64 +30,17 @@ CREATE TABLE installations(reservation TEXT NOT NULL REFERENCES reservations(id)
 CREATE TABLE sweep(kind TEXT NOT NULL CHECK(kind IN ('chunks','manifests')),id TEXT NOT NULL,bytes INTEGER NOT NULL CHECK(bytes>=0),PRIMARY KEY(kind,id)) STRICT;
 "#;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::projection) enum CatalogSchema {
-    V1,
-    #[cfg(windows)]
-    V2,
-}
-
-fn catalog_schema_version(c: &Connection) -> Result<CatalogSchema> {
-    match c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? {
-        1 => Ok(CatalogSchema::V1),
-        #[cfg(windows)]
-        2 => Ok(CatalogSchema::V2),
-        #[cfg(not(windows))]
-        2 => Err(invalid(
-            "family schema2 is currently supported on Windows only",
-        )),
-        _ => Err(invalid("unsupported shared catalog schema version")),
+fn require_catalog_schema(c: &Connection) -> Result<()> {
+    if c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? != 1 {
+        return Err(invalid("unsupported shared catalog schema version"));
     }
-}
-
-/// Ordinary references preserve the ordinary SQLite opening contract. The
-/// provider uses its own profile-gated reference opener in provider_access.
-fn require_catalog_schema(c: &Connection) -> Result<CatalogSchema> {
-    let version = catalog_schema_version(c)?;
     let reference = Connection::open_in_memory()?;
-    match version {
-        CatalogSchema::V1 => reference.execute_batch(SQL)?,
-        #[cfg(windows)]
-        CatalogSchema::V2 => schema_v2::initialize_reference(&reference)
-            .map_err(|cause| ProjectionStoreError::ProviderContent(Box::new(cause)))?,
-    }
+    reference.execute_batch(SQL)?;
     if database::schema(c)? != database::schema(&reference)? {
         return Err(invalid("shared content schema fingerprint differs"));
     }
-    Ok(version)
-}
-
-fn require_no_exact_installations(c: &Connection, schema: CatalogSchema) -> Result<()> {
-    #[cfg(windows)]
-    if schema == CatalogSchema::V2
-        && c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM exact_installations)",
-            [],
-            |r| r.get::<_, bool>(0),
-        )?
-    {
-        return Err(invalid(
-            "exact managed installations prevent ordinary catalog access",
-        ));
-    }
-    #[cfg(not(windows))]
-    let _ = (c, schema);
     Ok(())
 }
-
-#[cfg(all(test, windows))]
-#[path = "shared/admission_tests.rs"]
-mod admission_tests;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -163,79 +95,6 @@ pub struct PartialStoreFamily {
 pub(super) struct Lease {
     family: PartialStoreFamily,
     _lock: StoreLock,
-    content_catalog: ContentCatalogPolicy,
-}
-enum ContentCatalogPolicy {
-    Ordinary,
-    #[cfg(windows)]
-    Admitted(Box<admitted_access::AdmittedContext>),
-    #[cfg(windows)]
-    Provider(Box<crate::projection::provider::content_catalog::ProviderContext>),
-}
-#[cfg(windows)]
-pub(in crate::projection) struct ProviderLease(Lease);
-#[cfg(windows)]
-impl ProviderLease {
-    fn context(&self) -> &crate::projection::provider::content_catalog::ProviderContext {
-        let ContentCatalogPolicy::Provider(context) = &self.0.content_catalog else {
-            unreachable!("provider lease always has provider catalog policy");
-        };
-        context
-    }
-
-    pub(in crate::projection) fn reserve_exact(
-        &self,
-        id: &str,
-        owner: &WorktreeId,
-        operation: &str,
-        bytes: u64,
-    ) -> Result<()> {
-        self.context()
-            .authorize_reservation(id, owner, operation, bytes)?;
-        self.0.reserve_exact(id, owner, operation, bytes)
-    }
-
-    pub(in crate::projection) fn install_file(
-        &self,
-        input: &mut dyn std::io::Read,
-        expected: &CapturedFile,
-        reservation: &str,
-    ) -> Result<layrs_core::scm::FileManifest> {
-        self.context().authorize_install(expected, reservation)?;
-        self.0.install_file(input, expected, reservation)
-    }
-
-    pub(in crate::projection) fn release_accepted_reservation(
-        &self,
-        reservation: &str,
-        owner: &WorktreeId,
-        transaction_id: &str,
-    ) -> Result<()> {
-        self.context()
-            .authorize_accepted_release(reservation, owner, transaction_id)?;
-        self.0.release_reservation(reservation, owner)
-    }
-
-    pub(in crate::projection) fn protect(
-        &self,
-        marker: &format::Marker,
-        operation: &str,
-        manifests: &[layrs_core::scm::FileManifest],
-    ) -> Result<(String, String)> {
-        self.context()
-            .authorize_protection(marker, operation, manifests)?;
-        self.0.protect(marker, operation, manifests)
-    }
-
-    pub(in crate::projection) fn verify_protection(
-        &self,
-        marker: &format::Marker,
-        id: &str,
-        expected: &str,
-    ) -> Result<Vec<layrs_core::scm::FileManifest>> {
-        self.context().authorize_marker(marker)?;
-        self.0.verify_protection(marker, id, expected)
-    }
 }
 pub(super) struct Catalog {
     pub connection: Connection,
@@ -354,12 +213,9 @@ impl PartialStoreFamily {
         Self::open(root)
     }
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
-        Self::open_inner(root.as_ref(), true)
-    }
-    fn open_inner(root: &Path, recover: bool) -> Result<Self> {
-        let family = Self::read_bound(root)?;
+        let family = Self::read_bound(root.as_ref())?;
         let lease = family.lease(SessionMode::Shared)?;
-        drop(lease.inspection_catalog(recover)?);
+        drop(lease.catalog(false)?);
         Ok(family)
     }
     /// Filesystem identities only; does not touch SQLite, even for hot journals.
@@ -447,7 +303,6 @@ impl PartialStoreFamily {
         Ok(Lease {
             family: self.clone(),
             _lock: lock,
-            content_catalog: ContentCatalogPolicy::Ordinary,
         })
     }
     fn verify(&self) -> Result<()> {
@@ -477,12 +332,9 @@ impl PartialStoreFamily {
     }
 }
 pub(super) fn for_store(store: &ProjectionStore) -> Result<Option<Lease>> {
-    for_store_inner(store, true)
-}
-fn for_store_inner(store: &ProjectionStore, recover: bool) -> Result<Option<Lease>> {
     let lease = for_store_discovery(store)?;
     if let Some(lease) = &lease {
-        drop(lease.inspection_catalog(recover)?);
+        drop(lease.catalog(false)?);
     }
     Ok(lease)
 }
@@ -504,169 +356,21 @@ pub(super) fn for_store_discovery(store: &ProjectionStore) -> Result<Option<Leas
     }
     Ok(Some(family.lease(SessionMode::Shared)?))
 }
-#[cfg(windows)]
-pub(in crate::projection) fn provider_content_lease(
-    family: provider_access::FamilyAccess,
-    allocation: crate::projection::provider::records::AllocationRecord,
-    proof: crate::projection::provider::validation::PrivateCaptureProof,
-) -> Result<ProviderLease> {
-    use crate::projection::provider::content_catalog::ProviderContext;
-    let lifecycle = family
-        .writer_lifecycle(false)
-        .map_err(|cause| ProjectionStoreError::ProviderContent(Box::new(cause)))?;
-    let root = PartialStoreFamily::read_bound(family.root())?;
-    let context = ProviderContext::new(family, allocation, proof)?;
-    let lease = Lease {
-        family: root,
-        _lock: lifecycle,
-        content_catalog: ContentCatalogPolicy::Provider(Box::new(context)),
-    };
-    lease.with_content_catalog(false, |_| Ok(()))?;
-    Ok(ProviderLease(lease))
-}
-/// Explicit publication-aware provider capture context. The opaque complete
-/// gate stays owned by ProviderContext through all content engine operations.
-#[cfg(windows)]
-pub(in crate::projection) fn provider_publication_content_lease(
-    family: provider_access::FamilyAccess,
-    allocation: crate::projection::provider::records::AllocationRecord,
-    proof: crate::projection::provider::validation::PrivateCaptureMutationValidation,
-) -> Result<ProviderLease> {
-    use crate::projection::provider::content_catalog::ProviderContext;
-    let lifecycle = family
-        .writer_lifecycle(false)
-        .map_err(|cause| ProjectionStoreError::ProviderContent(Box::new(cause)))?;
-    let root = PartialStoreFamily::read_bound(family.root())?;
-    let context = ProviderContext::new_publication(family, allocation, proof)?;
-    let lease = Lease {
-        family: root,
-        _lock: lifecycle,
-        content_catalog: ContentCatalogPolicy::Provider(Box::new(context)),
-    };
-    lease.with_content_catalog(false, |_| Ok(()))?;
-    Ok(ProviderLease(lease))
-}
 impl Lease {
-    /// The physical caller already retains owner/lifecycle/private identities.
-    /// This transition acquires no owner lock and opens no private database.
-    #[cfg(windows)]
-    pub(super) fn admit(
-        &mut self,
-        data: &crate::projection::provider::admitted_ordinary::AdmittedOrdinaryData,
-    ) -> Result<()> {
-        match &self.content_catalog {
-            ContentCatalogPolicy::Ordinary => {}
-            ContentCatalogPolicy::Admitted(context) => {
-                return context.require_same_admission(data);
-            }
-            ContentCatalogPolicy::Provider(_) => {
-                return Err(invalid(
-                    "provider lease cannot become admitted ordinary content",
-                ));
-            }
-        }
-        let context = admitted_access::AdmittedContext::new(&self.family, data)?;
-        self.content_catalog = ContentCatalogPolicy::Admitted(Box::new(context));
-        Ok(())
-    }
-
-    pub(super) fn is_admitted(&self) -> bool {
-        match &self.content_catalog {
-            #[cfg(windows)]
-            ContentCatalogPolicy::Admitted(_) => true,
-            _ => false,
-        }
-    }
-
-    #[cfg(windows)]
-    pub(super) fn require_same_admission(
-        &self,
-        data: &crate::projection::provider::admitted_ordinary::AdmittedOrdinaryData,
-    ) -> Result<()> {
-        let ContentCatalogPolicy::Admitted(context) = &self.content_catalog else {
-            return Err(invalid("content lease has no admitted ordinary policy"));
-        };
-        context.require_same_admission(data)
-    }
-
-    /// An ordinary operation must authorize its existing reservation before
-    /// any SQL or filesystem effect. The admitted gate's later readback is not
-    /// a substitute for this fence against modifying immutable import DATA.
-    pub(in crate::projection) fn authorize_content_reservation(
-        &self,
-        c: &Connection,
-        id: &str,
-    ) -> Result<()> {
-        #[cfg(windows)]
-        if let ContentCatalogPolicy::Admitted(context) = &self.content_catalog {
-            return context.authorize_reservation(c, id);
-        }
-        let _ = (c, id);
-        Ok(())
-    }
-
-    /// New roots are bound to the admitted owner and cannot use an import
-    /// operation. Content callers invoke this before publishing any root.
-    pub(in crate::projection) fn authorize_content_protection(
-        &self,
-        marker: &format::Marker,
-        operation: &str,
-    ) -> Result<()> {
-        #[cfg(windows)]
-        if let ContentCatalogPolicy::Admitted(context) = &self.content_catalog {
-            return context.authorize_protection(marker, operation);
-        }
-        let _ = (marker, operation);
-        Ok(())
-    }
-
-    pub(in crate::projection) fn authorize_content_directory(
-        &self,
-        c: &Connection,
-        directory: &str,
-        identity: &str,
-    ) -> Result<()> {
-        #[cfg(windows)]
-        if let ContentCatalogPolicy::Admitted(context) = &self.content_catalog {
-            return context.authorize_directory(c, directory, identity);
-        }
-        let _ = (c, directory, identity);
-        Ok(())
-    }
-
-    fn authorize_content_owner(&self, owner: &WorktreeId) -> Result<()> {
-        #[cfg(windows)]
-        if let ContentCatalogPolicy::Admitted(context) = &self.content_catalog {
-            return context.authorize_owner(owner);
-        }
-        let _ = owner;
-        Ok(())
-    }
-
-    /// Content engine calls use one scoped catalog opener. Ordinary access
-    /// requires readable admission; the provider policy has its own opener.
+    /// One catalog operation, with the family and file identities rechecked after
+    /// success.
     pub(in crate::projection) fn with_content_catalog<T>(
         &self,
         write: bool,
         operation: impl FnOnce(&mut Connection) -> Result<T>,
     ) -> Result<T> {
-        match &self.content_catalog {
-            ContentCatalogPolicy::Ordinary => {
-                let mut catalog = self.catalog(write)?;
-                let result = operation(&mut catalog.connection);
-                if result.is_ok() {
-                    catalog
-                        .pin
-                        .verify(&self.family.root.join("metadata/catalog.sqlite3"))?;
-                    self.family.verify()?;
-                }
-                result
-            }
-            #[cfg(windows)]
-            ContentCatalogPolicy::Provider(context) => context.with_catalog(write, operation),
-            #[cfg(windows)]
-            ContentCatalogPolicy::Admitted(context) => context.with_catalog(write, operation),
-        }
+        let mut catalog = self.catalog(write)?;
+        let value = operation(&mut catalog.connection)?;
+        catalog
+            .pin
+            .verify(&self.family.root.join("metadata/catalog.sqlite3"))?;
+        self.family.verify()?;
+        Ok(value)
     }
     pub(super) fn recovery_marker_digest(&self) -> Result<String> {
         self.verify()?;
@@ -675,37 +379,15 @@ impl Lease {
         digest.update(&canonical_json(&self.family.marker).map_err(invalid)?);
         Ok(format!("blake3:{}", digest.finalize()))
     }
-    pub(super) fn inspection_catalog(&self, recover: bool) -> Result<Catalog> {
-        let catalog = if recover {
-            self.catalog(false)?
-        } else {
-            self.catalog_once(false)?
-        };
-        require_catalog_schema(&catalog.connection)?;
-        Ok(catalog)
-    }
     pub(in crate::projection) fn family_root(&self) -> &Path {
         &self.family.root
     }
     pub(super) fn usage(&self) -> Result<SharedUsage> {
         self.with_content_catalog(false, |c| usage(c))
     }
+    /// A rollback error cannot identify the catalog version or its staged
+    /// owners. Never infer permission for recovery from that error alone.
     pub(super) fn catalog(&self, write: bool) -> Result<Catalog> {
-        #[cfg(windows)]
-        if !matches!(&self.content_catalog, ContentCatalogPolicy::Ordinary) {
-            return Err(invalid(
-                "typed content policy cannot use ordinary catalog recovery",
-            ));
-        }
-        // A rollback error cannot identify the catalog version or its staged
-        // owners. Never infer permission for recovery from that error alone.
-        self.catalog_once(write)
-    }
-    pub(super) fn catalog_once(&self, write: bool) -> Result<Catalog> {
-        #[cfg(windows)]
-        if !matches!(&self.content_catalog, ContentCatalogPolicy::Ordinary) {
-            return Err(invalid("typed content policy cannot open ordinary catalog"));
-        }
         let mode = if write {
             SessionMode::Exclusive
         } else {
@@ -720,27 +402,25 @@ impl Lease {
         if pin.identity() != self.family.marker.database_identity {
             return Err(invalid("shared catalog replaced"));
         }
-        // Keep the exclusive catalog gate across RO admission and RW opening.
-        // In particular, no RW setup pragma may recover an unknown/hot v2
-        // catalog before its exact-installation fence has been examined.
+        // Keep the exclusive catalog gate across RO validation and RW opening:
+        // no RW setup pragma may recover a hot catalog of an unknown version.
         if write {
             let read = database::connect(&path, false)?;
-            self.validate_ordinary_catalog(&read)?;
+            self.validate_catalog(&read)?;
             read.close().map_err(|(_, error)| error)?;
             pin.verify(&path)?;
             self.family.verify()?;
         }
         let c = database::connect(&path, write)?;
-        self.validate_ordinary_catalog(&c)?;
+        self.validate_catalog(&c)?;
         Ok(Catalog {
             connection: c,
             pin,
             _lock: lock,
         })
     }
-    fn validate_ordinary_catalog(&self, c: &Connection) -> Result<()> {
-        let schema = require_catalog_schema(c)?;
-        require_no_exact_installations(c, schema)?;
+    fn validate_catalog(&self, c: &Connection) -> Result<()> {
+        require_catalog_schema(c)?;
         let bytes: Vec<u8> = c.query_row(
             "SELECT marker FROM family WHERE singleton=1 AND length(marker)<=65536",
             [],
@@ -752,12 +432,7 @@ impl Lease {
         Ok(())
     }
     pub(super) fn verify(&self) -> Result<()> {
-        self.family.verify()?;
-        #[cfg(windows)]
-        if let ContentCatalogPolicy::Admitted(context) = &self.content_catalog {
-            context.verify()?;
-        }
-        Ok(())
+        self.family.verify()
     }
     pub(super) fn register(&self, marker: &format::Marker, ready: bool) -> Result<()> {
         let binding = marker
@@ -806,41 +481,7 @@ impl Lease {
         bytes: u64,
     ) -> Result<String> {
         let id = unique_id()?;
-        self.reserve_exact(&id, owner, operation, bytes)?;
-        Ok(id)
-    }
-    pub(in crate::projection) fn reserve_exact(
-        &self,
-        id: &str,
-        owner: &WorktreeId,
-        operation: &str,
-        bytes: u64,
-    ) -> Result<()> {
-        if id.is_empty() || id.len() > 128 {
-            return Err(invalid("shared reservation identifier exceeds bound"));
-        }
-        #[cfg(windows)]
-        if let ContentCatalogPolicy::Admitted(context) = &self.content_catalog {
-            context.authorize_reservation_request(id, owner, operation)?;
-        }
         self.with_content_catalog(true, |c| {
-            self.authorize_content_reservation(c, id)?;
-            let existing: Option<(String, String, u64)> = c
-                .query_row(
-                    "SELECT owner,operation,remaining FROM reservations WHERE id=?1",
-                    [id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            if let Some((actual_owner, actual_operation, remaining)) = existing {
-                if actual_owner != owner.as_str()
-                    || actual_operation != operation
-                    || remaining > bytes
-                {
-                    return Err(invalid("shared reservation identity or charge differs"));
-                }
-                return Ok(());
-            }
             let current = usage(c)?;
             if current
                 .content_bytes
@@ -859,7 +500,8 @@ impl Lease {
                 params![id, owner.as_str(), operation, bytes],
             )?;
             Ok(())
-        })
+        })?;
+        Ok(id)
     }
     pub(in crate::projection) fn ensure_reservation_capacity(
         &self,
@@ -867,9 +509,7 @@ impl Lease {
         owner: &WorktreeId,
         minimum: u64,
     ) -> Result<()> {
-        self.authorize_content_owner(owner)?;
         self.with_content_catalog(true, |c| {
-            self.authorize_content_reservation(c, id)?;
             let remaining: u64 = c.query_row(
                 "SELECT remaining FROM reservations WHERE id=?1 AND owner=?2",
                 params![id, owner.as_str()],
@@ -885,7 +525,6 @@ impl Lease {
         remaining: u64,
         minimum: u64,
     ) -> Result<()> {
-        self.authorize_content_reservation(c, id)?;
         let delta = minimum.saturating_sub(remaining);
         if delta == 0 {
             return Ok(());
@@ -909,9 +548,7 @@ impl Lease {
         Ok(())
     }
     pub(super) fn release_reservation(&self, id: &str, owner: &WorktreeId) -> Result<()> {
-        self.authorize_content_owner(owner)?;
         self.with_content_catalog(true, |c| {
-            self.authorize_content_reservation(c, id)?;
             if c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM installations WHERE reservation=?1)",
                 [id],
@@ -931,19 +568,6 @@ impl Lease {
 }
 fn usage(c: &Connection) -> Result<SharedUsage> {
     let content_bytes: u64 = c.query_row("SELECT COALESCE((SELECT SUM(bytes) FROM chunks),0)+COALESCE((SELECT SUM(length(payload)) FROM manifests),0)+COALESCE((SELECT SUM(bytes) FROM sweep),0)", [], |r| r.get(0))?;
-    #[cfg(windows)]
-    let content_bytes = if catalog_schema_version(c)? == CatalogSchema::V2 {
-        let journal_bytes: u64 = c.query_row(
-            "SELECT COUNT(*) * 8192 + COALESCE(SUM(length(manifest)),0) FROM exact_installations",
-            [],
-            |r| r.get(0),
-        )?;
-        content_bytes
-            .checked_add(journal_bytes)
-            .ok_or_else(|| invalid("exact installation usage exceeds bound"))?
-    } else {
-        content_bytes
-    };
     Ok(SharedUsage {
         content_bytes,
         reserved_bytes: c.query_row(

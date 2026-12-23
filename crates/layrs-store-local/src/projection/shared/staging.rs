@@ -2,8 +2,6 @@
 //! physical attempt while the first attempt's bytes remain charged ambiguously.
 use super::*;
 use layrs_core::scm::FileId;
-#[cfg(windows)]
-mod cancellation;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -30,7 +28,6 @@ impl Stage {
     }
     pub fn begin(lease: &Lease, reservation: &str, expected: &CapturedFile) -> Result<Self> {
         lease.with_content_catalog(true, |c| {
-        lease.authorize_content_reservation(c, reservation)?;
         let (owner, operation, database_identity): (String, String, String) = c.query_row(
             "SELECT r.owner,r.operation,w.database_identity FROM reservations r JOIN worktrees w ON w.id=r.owner WHERE r.id=?1",
             [reservation], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -107,21 +104,6 @@ impl Stage {
         Ok(())
     }
     pub fn directory(&self, lease: &Lease) -> Result<PinnedDirectory> {
-        if lease.is_admitted() {
-            lease.with_content_catalog(false, |c| {
-                lease.authorize_content_reservation(c, &self.intent.reservation)?;
-                #[cfg(windows)]
-                cancellation::require_exclusive_installation_directories(
-                    c,
-                    std::slice::from_ref(self),
-                )?;
-                lease.authorize_content_directory(
-                    c,
-                    &self.intent.directory,
-                    &self.intent.directory_identity,
-                )
-            })?;
-        }
         if self.intent.directory.is_empty()
             || self.intent.directory.len() > 128
             || !self
@@ -132,17 +114,8 @@ impl Stage {
         {
             return Err(invalid("installation directory is not bounded"));
         }
-        let parent = if lease.is_admitted() {
-            PinnedDirectory::open(&lease.family.root)?
-                .open_private_child_for_write("staging".as_ref())?
-        } else {
-            PinnedDirectory::open(&lease.family.root.join("staging"))?
-        };
-        let directory = if lease.is_admitted() {
-            parent.open_private_child_for_write(self.intent.directory.as_ref())?
-        } else {
-            parent.open_child(self.intent.directory.as_ref())?
-        };
+        let parent = PinnedDirectory::open(&lease.family.root.join("staging"))?;
+        let directory = parent.open_child(self.intent.directory.as_ref())?;
         if directory.identity_token() != self.intent.directory_identity {
             return Err(invalid("installation directory replaced"));
         }
@@ -155,20 +128,10 @@ impl Stage {
         self.clean_files(lease)
     }
     fn clean_files(&self, lease: &Lease) -> Result<()> {
-        if lease.is_admitted() {
-            lease.with_content_catalog(false, |c| {
-                lease.authorize_content_reservation(c, &self.intent.reservation)
-            })?;
-        }
         let directory = self.directory(lease)?;
         let names = self.inventory(lease, &directory)?;
         for name in names {
             let file = directory.open_file(&name)?;
-            #[cfg(windows)]
-            if lease.is_admitted() {
-                crate::projection::file::require_single_link(file.file())?;
-                self.directory(lease)?;
-            }
             file.verify_parent()?;
             file.unlink()?;
         }
@@ -207,10 +170,6 @@ impl Stage {
             let pin = directory.open_readonly_file(&name)?;
             #[cfg(not(windows))]
             let pin = directory.open_file(&name)?;
-            #[cfg(windows)]
-            if lease.is_admitted() {
-                crate::projection::file::require_single_link(pin.file())?;
-            }
             let limit = if name == "manifest" {
                 262144
             } else {
@@ -231,7 +190,6 @@ impl Stage {
             return Err(invalid("verified installation identity mismatch"));
         }
         let changed = lease.with_content_catalog(true, |c| {
-            lease.authorize_content_reservation(c, &self.intent.reservation)?;
             Ok(c.execute("UPDATE installations SET manifest=?1 WHERE reservation=?2 AND file_id=?3 AND payload=?4 AND published=0", params![payload, self.intent.reservation, self.intent.file_id.as_str(), self.payload])?)
         })?;
         if changed != 1 {
@@ -247,34 +205,20 @@ impl Stage {
         Ok(())
     }
     pub fn finish(&self, lease: &Lease) -> Result<()> {
-        if lease.is_admitted() {
-            lease.with_content_catalog(false, |c| {
-                lease.authorize_content_reservation(c, &self.intent.reservation)
-            })?;
-        }
-        // Fully admitted content is verified before caller permits this cleanup.
+        // Published content is verified before caller permits this cleanup.
         match self.directory(lease) {
             Ok(directory) => {
                 self.clean_files(lease)?;
                 drop(directory);
-                let parent = if lease.is_admitted() {
-                    PinnedDirectory::open(&lease.family.root)?
-                        .open_private_child_for_write("staging".as_ref())?
-                } else {
-                    PinnedDirectory::open(&lease.family.root.join("staging"))?
-                };
+                let parent = PinnedDirectory::open(&lease.family.root.join("staging"))?;
                 parent.remove_empty_child(self.intent.directory.as_ref())?;
             }
             Err(ProjectionStoreError::Io(e))
                 if e.kind() == io::ErrorKind::NotFound
-                    && (self.published || self.manifest.is_none()) =>
-            {
-                ()
-            }
+                    && (self.published || self.manifest.is_none()) => {}
             Err(e) => return Err(e),
         }
         if lease.with_content_catalog(true, |c| {
-            lease.authorize_content_reservation(c, &self.intent.reservation)?;
             Ok(c.execute(
                 "DELETE FROM installations WHERE reservation=?1 AND file_id=?2 AND payload=?3",
                 params![
@@ -295,7 +239,6 @@ impl Stage {
         expected: &CapturedFile,
     ) -> Result<()> {
         let exists = lease.with_content_catalog(false, |c| {
-            lease.authorize_content_reservation(c, reservation)?;
             Ok(load(c, reservation, &expected.file_id)?.is_some())
         })?;
         if exists {

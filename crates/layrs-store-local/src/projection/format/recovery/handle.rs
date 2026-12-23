@@ -106,21 +106,13 @@ impl ProjectionRecovery {
         namespace::resume_with_access(&self.store, self.access(false)?)
     }
     pub fn resume_restore(&self) -> Result<RestoreReceipt> {
-        self.caller.verify_path_identity()?;
-        restore::resume_with_access(
-            &self.store,
-            restore_access(&self.store, Some(&self.binding))?,
-        )
+        restore::resume_with_access(&self.store, self.access(false)?)
     }
     pub fn resume_rebase(&self) -> Result<CapturedPatch> {
         rebase::resume_with_access(&self.store, self.access(false)?)
     }
     pub fn cancel_shared_reservation(&self) -> Result<()> {
-        self.caller.verify_path_identity()?;
-        retention::cancel_with_access(
-            &self.store,
-            cancel_access(&self.store, Some(&self.binding))?,
-        )
+        retention::cancel_with_access(&self.store, self.access(false)?)
     }
 }
 
@@ -145,37 +137,6 @@ pub(in crate::projection) fn access(
     store: &ProjectionStore,
     expected: Option<&RecoveryBinding>,
     initializing: bool,
-) -> Result<Access> {
-    access_mode(store, expected, initializing, RecoveryMode::Common)
-}
-
-/// Only restore's pending journal may cross the admitted schema9 boundary.
-/// Legacy worktrees use the unchanged common route under the same owner lock.
-pub(in crate::projection) fn restore_access(
-    store: &ProjectionStore,
-    expected: Option<&RecoveryBinding>,
-) -> Result<Access> {
-    access_mode(store, expected, false, RecoveryMode::Restore)
-}
-
-pub(in crate::projection) fn cancel_access(
-    store: &ProjectionStore,
-    expected: Option<&RecoveryBinding>,
-) -> Result<Access> {
-    access_mode(store, expected, false, RecoveryMode::CancelRestore)
-}
-
-enum RecoveryMode {
-    Common,
-    Restore,
-    CancelRestore,
-}
-
-fn access_mode(
-    store: &ProjectionStore,
-    expected: Option<&RecoveryBinding>,
-    initializing: bool,
-    mode: RecoveryMode,
 ) -> Result<Access> {
     if let Some(expected) = expected {
         expected.validate()?;
@@ -203,24 +164,8 @@ fn access_mode(
         family.as_ref(),
         expected.unwrap_or(&actual),
     )?;
-    #[cfg(windows)]
-    if has_admitted_header(&pin)? {
-        return match mode {
-            RecoveryMode::Common => Err(invalid(
-                "admitted pending operations require a dedicated recovery route",
-            )),
-            RecoveryMode::Restore => super::admitted::restore_access(
-                store, family, lock, metadata, pin, boundaries, actual,
-            ),
-            RecoveryMode::CancelRestore => super::admitted::cancel_access(
-                store, family, lock, metadata, pin, boundaries, actual,
-            ),
-        };
-    }
-    #[cfg(not(windows))]
-    let _ = mode;
     if let Some(lease) = &family {
-        let catalog = lease.inspection_catalog(false)?;
+        let catalog = lease.catalog(false)?;
         let (bytes, state, registered_path, identity): (Vec<u8>, String, String, String) = catalog.connection.query_row(
             "SELECT marker,state,metadata_path,database_identity FROM worktrees WHERE id=?1 AND length(marker)<=65536",
             [store.identity().worktree_id.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -260,7 +205,7 @@ fn access_mode(
     let connection = database::connect(&path.join(DATABASE), true)?;
     validate(&connection)?;
     let access = Access {
-        connection: PrivateConnection::Legacy(connection),
+        connection,
         metadata,
         database: pin,
         root: store.root.clone(),

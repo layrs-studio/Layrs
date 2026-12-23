@@ -4,6 +4,9 @@ use layrs_core::scm::{
 };
 use std::{collections::BTreeSet, io::Read};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::projection) enum InstallationPoint {
     IntentDurable,
@@ -16,12 +19,12 @@ pub(in crate::projection) enum InstallationPoint {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(in crate::projection) struct Protection {
-    pub incarnation: String,
-    pub owner: WorktreeId,
-    pub database_identity: String,
-    pub operation: String,
-    pub manifests: Vec<FileManifest>,
+struct Protection {
+    incarnation: String,
+    owner: WorktreeId,
+    database_identity: String,
+    operation: String,
+    manifests: Vec<FileManifest>,
 }
 impl Lease {
     /// Reuse the private owner's exact representation rather than choosing a
@@ -137,7 +140,6 @@ impl Lease {
         let staging = attempt.directory(self)?;
         let payload = canonical_json(&manifest).map_err(invalid)?;
         self.with_content_catalog(true, |c| {
-        self.authorize_content_reservation(c, &reservation)?;
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut cost = 0u64;
         let mut unique = BTreeSet::new();
@@ -171,7 +173,6 @@ impl Lease {
                 "partial_store_quota: installation exceeds reservation",
             ));
         }
-        prepare_manifest_file(&tx, &manifest)?;
         let chunks = directory
             .open_child("objects".as_ref())?
             .open_child("chunks".as_ref())?;
@@ -184,23 +185,12 @@ impl Lease {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e.into()),
             };
-            #[cfg(windows)]
-            if self.is_admitted() {
-                if let Some(source) = &source {
-                    crate::projection::file::require_single_link(source.file())?;
-                }
-            }
             let name = object_name(id.as_str())?;
             let existed = source
                 .as_ref()
                 .map(|source| source.rename_to(&chunks, name.as_ref()))
                 .transpose()?
                 .unwrap_or(false);
-            #[cfg(windows)]
-            if self.is_admitted() {
-                let destination = chunks.open_readonly_file(name.as_ref())?;
-                crate::projection::file::require_single_link(destination.file())?;
-            }
             let actual = read_chunk_at(&chunks, id, size)?;
             verifier.push(actual.bytes()).map_err(invalid)?;
             if actual.byte_length() != size {
@@ -235,23 +225,12 @@ impl Lease {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        #[cfg(windows)]
-        if self.is_admitted() {
-            if let Some(source) = &source {
-                crate::projection::file::require_single_link(source.file())?;
-            }
-        }
         let name = object_name(manifest.id().as_str())?;
         let existed = source
             .as_ref()
             .map(|source| source.rename_to(&manifests, name.as_ref()))
             .transpose()?
             .unwrap_or(false);
-        #[cfg(windows)]
-        if self.is_admitted() {
-            let destination = manifests.open_readonly_file(name.as_ref())?;
-            crate::projection::file::require_single_link(destination.file())?;
-        }
         if bounded_file(
             &self.family.root.join("objects/manifests").join(&name),
             262144,
@@ -400,7 +379,6 @@ impl Lease {
         operation: &str,
         manifests: &[FileManifest],
     ) -> Result<(String, String)> {
-        self.authorize_content_protection(marker, operation)?;
         let binding = marker
             .shared
             .as_ref()
@@ -510,37 +488,6 @@ impl Lease {
     }
 }
 
-/// The active catalog gate and caller transaction cover this check and the
-/// subsequent publication. A schema-2 length collision is refused before any
-/// immutable filesystem object is renamed into the family.
-#[cfg_attr(not(windows), allow(unused_variables))]
-fn prepare_manifest_file(c: &Connection, manifest: &FileManifest) -> Result<()> {
-    if c.is_autocommit() {
-        return Err(invalid(
-            "manifest file metadata requires caller transaction",
-        ));
-    }
-    match catalog_schema_version(c)? {
-        CatalogSchema::V1 => Ok(()),
-        #[cfg(windows)]
-        CatalogSchema::V2 => {
-            c.execute(
-                "INSERT INTO files(file_id,bytes) VALUES(?1,?2) ON CONFLICT(file_id) DO NOTHING",
-                params![manifest.file_id().as_str(), manifest.byte_length()],
-            )?;
-            let bytes: u64 = c.query_row(
-                "SELECT bytes FROM files WHERE file_id=?1",
-                [manifest.file_id().as_str()],
-                |r| r.get(0),
-            )?;
-            if bytes != manifest.byte_length() {
-                return Err(invalid("shared FileId length collision"));
-            }
-            Ok(())
-        }
-    }
-}
-
 fn read_manifest_for(c: &Connection, file: &FileId) -> Result<Option<FileManifest>> {
     let key_bytes: Option<u64> = c
         .query_row(
@@ -567,26 +514,6 @@ fn read_manifest_for(c: &Connection, file: &FileId) -> Result<Option<FileManifes
         return Err(invalid("shared FileId index mismatch"));
     }
     Ok(Some(manifest))
-}
-
-/// Exact ManifestId SQL DATA only. The caller authenticates the family and
-/// checks its expected FileId/length, aggregate bound and physical bytes.
-/// This never chooses another representation or creates a lease/capability.
-#[cfg(windows)]
-pub(in crate::projection) fn read_manifest_exact(
-    c: &Connection,
-    id: &FileManifestId,
-    cancel: Option<&layrs_vfs::Cancellation>,
-) -> Result<Option<FileManifest>> {
-    crate::projection::provider::cancellation::check(cancel)?;
-    if c.is_autocommit() {
-        return Err(invalid(
-            "exact manifest DATA requires retained caller transaction",
-        ));
-    }
-    let manifest = read_manifest_optional(c, id)?;
-    crate::projection::provider::cancellation::check(cancel)?;
-    Ok(manifest)
 }
 
 fn read_manifest_optional(c: &Connection, id: &FileManifestId) -> Result<Option<FileManifest>> {
@@ -697,7 +624,3 @@ fn decode_manifest(bytes: &[u8]) -> Result<FileManifest> {
     }
     Ok(manifest)
 }
-
-#[cfg(all(test, windows))]
-#[path = "content/exact_tests.rs"]
-mod exact_tests;

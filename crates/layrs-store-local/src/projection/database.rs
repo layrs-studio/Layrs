@@ -171,9 +171,26 @@ pub(super) fn schema(c: &Connection) -> Result<Vec<(String, String, String)>> {
     Ok(s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
+/// Newest private schema this build reads: 6 for a lone checkout, 7 for a member
+/// of a shared family.
+const NEWEST_SCHEMA: u32 = 7;
+
+/// Refuse a private schema written by a newer Layrs. Operations repeat this
+/// fence on every access. Reclamation validates each owner's exact schema, so an
+/// owner this build cannot interpret never looks unreferenced.
+pub(super) fn require_known_schema(c: &Connection) -> Result<()> {
+    let version: u32 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version > NEWEST_SCHEMA {
+        return Err(invalid(
+            "projection schema is newer than this Layrs; ordinary access refused",
+        ));
+    }
+    Ok(())
+}
+
 /// Check only the existing schema/version/bounds and exact stored FORMAT bytes.
-/// Success does not validate backend ownership, bootstrap/history, selection,
-/// foreign keys, or readiness; every caller still needs its complete validator.
+/// Success does not validate bootstrap/history, selection, foreign keys, or
+/// readiness; every caller still needs its complete validator.
 pub(super) fn validate_schema_identity(c: &Connection, marker: &format::Marker) -> Result<()> {
     let version: u32 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let reference = Connection::open_in_memory()?;
@@ -182,15 +199,8 @@ pub(super) fn validate_schema_identity(c: &Connection, marker: &format::Marker) 
     if marker.shared.is_some() {
         reference.execute_batch(retention::SQL)?;
     }
-    if marker.shared.is_some() && version == provider::PROJECTION_PROVIDER_SCHEMA_VERSION {
-        reference.execute_batch(provider::schema::SQL)?;
-    }
-    let supported = if marker.shared.is_some() {
-        matches!(version, 7 | 8)
-    } else {
-        version == 6
-    };
-    if !supported || schema(c)? != schema(&reference)? {
+    let expected = if marker.shared.is_some() { 7 } else { 6 };
+    if version != expected || schema(c)? != schema(&reference)? {
         return Err(invalid(
             "projection schema mismatch; explicit migration required",
         ));
@@ -215,9 +225,6 @@ pub(super) fn validate_schema_identity(c: &Connection, marker: &format::Marker) 
 
 pub(super) fn validate(c: &Connection, marker: &format::Marker) -> Result<()> {
     validate_schema_identity(c, marker)?;
-    // Stage1a never scans or interprets populated provider evidence, including
-    // inherited history. Reject it before unbounded FK/data traversal.
-    provider::require_ordinary(c)?;
     let initial: String = c.query_row(
         "SELECT digest FROM projection_snapshots WHERE generation=0",
         [],
@@ -338,24 +345,16 @@ pub(super) fn current(c: &Connection) -> Result<VersionedProjection> {
     })
 }
 
-pub(super) fn require_idle(c: &Connection) -> Result<()> {
-    #[cfg(windows)]
-    provider::ordinary_transition::require_no_live(c)?;
-    require_no_filesystem_pending(c)
-}
-
 pub(super) fn require_idle_with_scope(
     c: &Connection,
     store: &ProjectionStore,
     scope: &format::ContentScope<'_>,
 ) -> Result<()> {
-    if scope.has_live_export(c, store)? {
-        return Err(invalid("ordinary source has a live managed export intent"));
-    }
-    require_no_filesystem_pending(c)
+    scope.validate(c, store)?;
+    require_idle(c)
 }
 
-fn require_no_filesystem_pending(c: &Connection) -> Result<()> {
+pub(super) fn require_idle(c: &Connection) -> Result<()> {
     let pending: bool =
         c.query_row("SELECT EXISTS(SELECT 1 FROM projection_install) OR EXISTS(SELECT 1 FROM projection_namespace_pending) OR EXISTS(SELECT 1 FROM projection_refresh_pending) OR EXISTS(SELECT 1 FROM projection_restore_pending) OR EXISTS(SELECT 1 FROM projection_rebase_pending)", [], |r| {
             r.get(0)
