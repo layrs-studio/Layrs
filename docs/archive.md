@@ -31,7 +31,7 @@ ne qualifie pas une nouvelle version.
 
 | Retiré | Rôle | Pour s'en resservir |
 | --- | --- | --- |
-| fournisseur de placeholders des checkouts partiels (commit `dafb9ff`) | jamais relié à un parcours produit | voir le [contrat](contracts/partial-projections.md#removed-placeholders-for-partial-checkouts) |
+| fournisseur de placeholders des checkouts partiels (décembre 2026) | jamais relié à un parcours produit | voir le [contrat](contracts/partial-projections.md#removed-placeholders-for-partial-checkouts) |
 | `scripts/measure-worktrees.mjs` et son test, `scripts/measure-worktree-process.ps1`, `crates/layrs-store-local/examples/measure_worktree_audit.rs` | mesure des Worktrees | n'accepte qu'un Store au format 2 : le créer avec `LAYRS_STORE_FORMAT=2` |
 | `scripts/measure-native-volumes.mjs`, `scripts/measure-native-memory.ps1` | mesures locales de volume et de mémoire | relancer depuis le tag |
 | `scripts/test-git-public-pilot.mjs` | import et export d'un dépôt Git public | relancer depuis le tag |

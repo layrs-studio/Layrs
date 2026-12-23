@@ -185,7 +185,7 @@ VFS Worktrees (`layrs vfs`). A partial checkout never uses it.
 ## Removed: placeholders for partial checkouts
 
 A provider that would have served partial checkouts through placeholders was
-written in stages and removed in commit `dafb9ff`. No product path ever created
+written in stages and removed in December 2026. No product path ever created
 its mounts. Its only command, `layrs partial provider status --ticket FILE` on
 Windows, is retired. A database it may have written has a newer private schema,
 and is refused as said above. Its design is reachable through the

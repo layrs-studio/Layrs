@@ -97,6 +97,9 @@ Longer texts: ADR [0025](0025-rooms.md) (Rooms), [0026](0026-cas-packs.md)
   batch may reuse a pack whose batch never reached its barrier.
 - **s8 r1**: inline packs merge among themselves, from 8 of them. Small batches
   must not rewrite the pack files every few commands.
+- **s8 r2**: an inline image that cannot be read damages its own pack only, and
+  an inline merge has the same budgets as a merge of files. Each image is read
+  alone, in the snapshot that lists them.
 - **s8 r3**: a registered pack name keeps its file, whatever its damaged row
   declares. A wrong row must never cost the file.
 - **s9 r1, r3**: pack files stay open only during a bulk read, 16 per catalog
@@ -119,9 +122,13 @@ Longer texts: ADR [0025](0025-rooms.md) (Rooms), [0026](0026-cas-packs.md)
   refuses before any journal, as git does.
 - **s11 r2**: a conflicting merge needs the folder equal to its base. Resolving
   or undoing it could not tell the user's changes apart.
+- **s11 r3**: an empty untracked folder in the replaced folder refuses it too.
+  Only the parents of removed tracked paths are removed.
 - **s12 r1**: derived caches share `metadata/derived.sqlite3`, whose commits are
   not synced. A lost or damaged cache is rebuilt, and opening one file is
   cheaper than several under an antivirus.
+- **s12 r2**: a replaced projection is written complete, never as a delta. The
+  base it would read may be the value it replaces.
 - **s12 r3**: a damaged or foreign cache is replaced by the next writer, never
   repaired in place; one that is only busy is kept.
 
@@ -187,6 +194,9 @@ Longer texts: ADR [0025](0025-rooms.md) (Rooms), [0026](0026-cas-packs.md)
   temporary pack.
 - **s19 r2**: a pass removes only the file it created and keeps the lock until
   its outcome is recorded. An absent lock file means that no pass is building.
+- **s19 r3**: a pass whose scans run out is `Abandoned`, and the next one goes on
+  without the damaged packs. It tries the maintenance lock a few times before
+  `Busy`: another process may only be probing it.
 
 ## s20 to s23: large folders and long histories
 

@@ -60,6 +60,8 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   par tous les membres.
 - La création du lien distant vérifie le dossier après le réseau, mais pas
   contre un processus local malveillant qui le remplace juste après.
+- Bascule du mode des organisations : ni la concurrence forcée ni la
+  pause/reprise des webhooks n'ont de test dédié.
 - `layrs room` n'a pas de guide utilisateur : seuls l'[ADR 0025](../decisions/0025-rooms.md)
   et l'aide de la commande le décrivent.
 
