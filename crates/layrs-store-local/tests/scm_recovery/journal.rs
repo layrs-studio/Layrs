@@ -14,7 +14,7 @@ fn every_journal_boundary_is_idempotently_restartable() {
     {
         let root = initialize(&format!("fault-{index}"), &["worktree:one"]);
         let mut store = open_exclusive(&root.0).unwrap();
-        let faults = Arc::new(FailOnce::new(point));
+        let faults = Arc::new(FailAt::once(point));
         let mut recovery = NativeRecovery::with_fault_injector(&mut store, faults).unwrap();
         let candidate = plan(
             &format!("recovery:fault-{index}"),

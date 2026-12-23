@@ -36,7 +36,7 @@ fn streamed_chunks_are_atomic_replayable_and_exclusively_staged() {
     let descriptors = vec![(chunk.id().clone(), chunk.bytes().len() as u64)];
     let mut repo = NativeScmRepository::with_fault_injector(
         &root,
-        Arc::new(OneFault::new(RepositoryFaultPoint::AfterValidation)),
+        Arc::new(FailAt::once(RepositoryFaultPoint::AfterValidation)),
     );
     let mut calls = 0;
     assert!(

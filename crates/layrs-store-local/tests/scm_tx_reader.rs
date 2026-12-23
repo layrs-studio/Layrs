@@ -1,8 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use layrs_core::scm::{Chunk, ChunkingDescriptor, FileManifest, StepId, StoreId, canonical_json};
 use layrs_store::scm::{CanonicalObject, ScmReader, StoreObjectId};
@@ -11,33 +8,8 @@ use layrs_store_local::scm_v1::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-struct TestRoot(PathBuf);
-
-impl TestRoot {
-    fn new(name: &str) -> Self {
-        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        Self(std::env::temp_dir().join(format!(
-            "layrs-scm-tx-reader-{name}-{}-{nanos:032x}-{sequence:016x}",
-            std::process::id()
-        )))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TestRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+mod common;
+use common::{TestRoot, init};
 
 fn assert_reader(_reader: &dyn ScmReader) {}
 
@@ -211,19 +183,4 @@ fn transaction_reader_requires_active_transaction_and_checks_sql_cas_projection(
             .code(),
         "backend_error"
     );
-}
-
-/// These tests exercise format 5 internals (v2 SQL rows, the loose and
-/// packed v1 CAS layout): their Stores are format 5 whatever
-/// `LAYRS_STORE_FORMAT` selects. Format 6 is covered by `scm_format6.rs`.
-fn init(
-    root: impl AsRef<std::path::Path>,
-    store_id: layrs_core::scm::StoreId,
-) -> Result<layrs_store_local::scm_v1::NativeStoreOpen, layrs_store_local::scm_v1::NativeStoreError>
-{
-    layrs_store_local::scm_v1::init_with_format(
-        root,
-        store_id,
-        layrs_store_local::scm_v1::PACKED_FORMAT_VERSION,
-    )
 }

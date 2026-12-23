@@ -1,8 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use layrs_core::scm::{
     CaptureReason, Chunk, ChunkingDescriptor, FileChunk, FileManifest, Layer, LayerHeadSet,
@@ -23,22 +21,8 @@ use layrs_store_local::scm_v1::{
 };
 use rusqlite::{Connection, params};
 
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-/// These tests exercise format 5 internals (v2 SQL rows, the loose and
-/// packed v1 CAS layout): their Stores are format 5 whatever
-/// `LAYRS_STORE_FORMAT` selects. Format 6 is covered by `scm_format6.rs`.
-fn init(
-    root: impl AsRef<std::path::Path>,
-    store_id: layrs_core::scm::StoreId,
-) -> Result<layrs_store_local::scm_v1::NativeStoreOpen, layrs_store_local::scm_v1::NativeStoreError>
-{
-    layrs_store_local::scm_v1::init_with_format(
-        root,
-        store_id,
-        layrs_store_local::scm_v1::PACKED_FORMAT_VERSION,
-    )
-}
+mod common;
+use common::{assert_snapshot_eq, cleanup, init, snapshot, unique_root};
 
 struct Fixture {
     store_id: StoreId,
@@ -497,55 +481,4 @@ fn checkpoint(connection: &Connection) {
 
 fn transaction(label: &str) -> TransactionId {
     TransactionId::new(format!("transaction:{label}")).unwrap()
-}
-
-fn unique_root(label: &str) -> PathBuf {
-    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "layrs-scm-admission-{label}-{}-{nanos}-{sequence}",
-        std::process::id()
-    ))
-}
-
-fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-    fn visit(root: &Path, path: &Path, output: &mut Vec<(PathBuf, Vec<u8>)>) {
-        let mut entries: Vec<_> = fs::read_dir(path).unwrap().map(Result::unwrap).collect();
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let path = entry.path();
-            let relative = path.strip_prefix(root).unwrap().to_path_buf();
-            if path.is_dir() {
-                output.push((relative, b"<directory>".to_vec()));
-                visit(root, &path, output);
-            } else {
-                output.push((relative, fs::read(path).unwrap()));
-            }
-        }
-    }
-    let mut result = Vec::new();
-    visit(root, root, &mut result);
-    result
-}
-
-fn assert_snapshot_eq(actual: &[(PathBuf, Vec<u8>)], expected: &[(PathBuf, Vec<u8>)]) {
-    assert_eq!(actual.len(), expected.len());
-    for ((actual_path, actual_bytes), (expected_path, expected_bytes)) in
-        actual.iter().zip(expected)
-    {
-        assert_eq!(actual_path, expected_path);
-        assert_eq!(
-            actual_bytes,
-            expected_bytes,
-            "bytes changed at {}",
-            actual_path.display()
-        );
-    }
-}
-
-fn cleanup(root: &Path) {
-    fs::remove_dir_all(root).unwrap();
 }

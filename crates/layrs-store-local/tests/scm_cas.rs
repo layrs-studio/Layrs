@@ -5,45 +5,19 @@ use layrs_core::scm::{
 };
 use layrs_store::scm::{CanonicalConflict, CanonicalObject, StoreObjectId};
 use layrs_store_local::scm_v1::{
-    CasError, CasFaultInjector, CasFaultPoint, NativeCas, NativeStoreExclusive, NativeStoreOpen,
-    open as open_store, open_audit, open_exclusive,
+    CasError, CasFaultPoint, NativeCas, NativeStoreExclusive, NativeStoreOpen, open as open_store,
+    open_audit, open_exclusive,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-struct TestRoot(PathBuf);
-
-impl TestRoot {
-    fn new(name: &str) -> Self {
-        let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "layrs-scm-cas-{name}-{}-{nanos:032x}-{sequence:016x}",
-            std::process::id()
-        ));
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TestRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+mod common;
+use common::{FailAt, TestRoot, init};
 
 fn fixture_objects() -> Vec<CanonicalObject> {
     let chunk = Chunk::new(b"native cas bytes".to_vec()).unwrap();
@@ -117,8 +91,9 @@ fn fixture_conflict() -> CanonicalConflict {
 }
 
 fn init_handle(root: &TestRoot) -> NativeStoreOpen {
-    let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    init_store(
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    init(
         root.path(),
         StoreId::parse(format!("store:cas-{sequence}")).unwrap(),
     )
@@ -403,38 +378,13 @@ fn concurrent_writers_publish_one_immutable_object() {
     cas.verify(&object.object_id()).unwrap();
 }
 
-#[derive(Debug)]
-struct FailOnce {
-    point: CasFaultPoint,
-    armed: AtomicBool,
-}
-
-impl FailOnce {
-    fn new(point: CasFaultPoint) -> Self {
-        Self {
-            point,
-            armed: AtomicBool::new(true),
-        }
-    }
-}
-
-impl CasFaultInjector for FailOnce {
-    fn check(&self, point: CasFaultPoint) -> Result<(), String> {
-        if point == self.point && self.armed.swap(false, Ordering::SeqCst) {
-            Err("simulated crash boundary".into())
-        } else {
-            Ok(())
-        }
-    }
-}
-
 #[test]
 fn crash_boundaries_leave_recoverable_staging_and_never_hide_published_objects() {
     let root = TestRoot::new("fault-staging");
     let exclusive = exclusive_store(&root);
     let cas = layrs_store_local::scm_v1::NativeCasWriter::with_fault_injector(
         &exclusive,
-        Arc::new(FailOnce::new(CasFaultPoint::AfterStagingSync)),
+        Arc::new(FailAt::once(CasFaultPoint::AfterStagingSync)),
     )
     .unwrap();
     let object = CanonicalObject::ChunkRaw(Chunk::new(b"fault staged".to_vec()).unwrap());
@@ -452,7 +402,7 @@ fn crash_boundaries_leave_recoverable_staging_and_never_hide_published_objects()
     let exclusive = exclusive_store(&root);
     let cas = layrs_store_local::scm_v1::NativeCasWriter::with_fault_injector(
         &exclusive,
-        Arc::new(FailOnce::new(CasFaultPoint::AfterPublication)),
+        Arc::new(FailAt::once(CasFaultPoint::AfterPublication)),
     )
     .unwrap();
     let prepared = cas.stage(&object).unwrap();
@@ -650,19 +600,4 @@ fn remove_directory_link(link: &Path) {
 #[cfg(windows)]
 fn remove_directory_link(link: &Path) {
     fs::remove_dir(link).unwrap();
-}
-
-/// These tests exercise format 5 internals (v2 SQL rows, the loose and
-/// packed v1 CAS layout): their Stores are format 5 whatever
-/// `LAYRS_STORE_FORMAT` selects. Format 6 is covered by `scm_format6.rs`.
-fn init_store(
-    root: impl AsRef<std::path::Path>,
-    store_id: layrs_core::scm::StoreId,
-) -> Result<layrs_store_local::scm_v1::NativeStoreOpen, layrs_store_local::scm_v1::NativeStoreError>
-{
-    layrs_store_local::scm_v1::init_with_format(
-        root,
-        store_id,
-        layrs_store_local::scm_v1::PACKED_FORMAT_VERSION,
-    )
 }

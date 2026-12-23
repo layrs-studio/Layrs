@@ -2,7 +2,6 @@
 //! registered in SQLite, per-Space admission bitmaps, file records.
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use layrs_core::scm::{
@@ -19,40 +18,23 @@ use layrs_store::scm::{
 use layrs_store_local::scm_v1::{
     CasError, CasFaultInjector, CasFaultPoint, CasLocation, FsckFindingCode, FsckOptions,
     MaintenanceOutcome, MetadataRewrite, NativeCas, NativeScmReader, NativeScmRepository,
-    RepositoryFaultInjector, RepositoryFaultPoint, blocks_read_on_this_thread,
-    existence_proofs_on_this_thread, forget_loaded_packs, fsck_existing, held_pack_files, init,
-    maintain, maintain_with_pause, maintenance_paused, open, open_exclusive, rewrite_metadata,
-    set_cluster_max_raw, set_consolidation_budget, set_inline_pack_limit, set_vacuum_min_pages,
-    take_maintenance_due,
+    RepositoryFaultPoint, blocks_read_on_this_thread, existence_proofs_on_this_thread,
+    forget_loaded_packs, fsck_existing, held_pack_files, init, maintain, maintain_with_pause,
+    maintenance_paused, open, open_exclusive, rewrite_metadata, set_cluster_max_raw,
+    set_consolidation_budget, set_inline_pack_limit, set_vacuum_min_pages, take_maintenance_due,
 };
 use rusqlite::Connection;
 
+mod common;
+use common::{FailAt, TestRoot, assert_fsck_clean, copy_tree};
+
 const MIB: usize = 1024 * 1024;
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// `init` reads `LAYRS_STORE_FORMAT`; tests of this binary set it only
 /// under this lock.
 fn serial() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-struct TestRoot(PathBuf);
-
-impl TestRoot {
-    fn new(label: &str) -> Self {
-        Self(std::env::temp_dir().join(format!(
-            "layrs-format6-{label}-{}-{}",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        )))
-    }
-}
-
-impl Drop for TestRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 fn create(root: &Path, label: &str, format: &str) {
@@ -384,11 +366,6 @@ fn pack_counts(path: &Path) -> (u64, u64) {
     (word(16), word(24))
 }
 
-fn assert_fsck_clean(root: &Path) {
-    let report = fsck_existing(root, FsckOptions::default()).unwrap();
-    assert!(report.is_clean(), "{:#?}", report.findings);
-}
-
 fn reader_answers(root: &Path, files: &[File], space: &SpaceId) -> Vec<String> {
     let store = open(root).unwrap();
     let reader = NativeScmReader::new(&store).unwrap();
@@ -657,19 +634,6 @@ fn whole_files_and_their_packs_stay_in_format_7() {
     assert_eq!(store.format_version(), 6);
     let reader = NativeScmReader::new(&store).unwrap();
     assert!(reader.get_chunk(files[0].chunks[0].id()).is_err());
-}
-
-fn copy_tree(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), &target).unwrap();
-        }
-    }
 }
 
 /// A File kept whole in one pack and as a v1 file record in another (its
@@ -3577,28 +3541,6 @@ fn alternative_manifests_of_one_file_and_a_shared_chunk_resolve_exactly() {
     assert_fsck_clean(&root.0);
 }
 
-struct CasFault(CasFaultPoint);
-impl CasFaultInjector for CasFault {
-    fn check(&self, point: CasFaultPoint) -> Result<(), String> {
-        if point == self.0 {
-            Err("format 6 test".into())
-        } else {
-            Ok(())
-        }
-    }
-}
-
-struct RepositoryFault(RepositoryFaultPoint);
-impl RepositoryFaultInjector for RepositoryFault {
-    fn check(&self, point: RepositoryFaultPoint) -> Result<(), String> {
-        if point == self.0 {
-            Err("format 6 test".into())
-        } else {
-            Ok(())
-        }
-    }
-}
-
 #[test]
 fn crash_points_leave_the_old_state_and_orphan_packs_are_never_present() {
     let files = vec![
@@ -3622,12 +3564,12 @@ fn crash_points_leave_the_old_state_and_orphan_packs_are_never_present() {
         let mut faulty = if index < cas_points.len() {
             NativeScmRepository::with_cas_fault_injector(
                 &root.0,
-                Arc::new(CasFault(cas_points[index])),
+                Arc::new(FailAt::always(cas_points[index])),
             )
         } else {
             NativeScmRepository::with_fault_injector(
                 &root.0,
-                Arc::new(RepositoryFault(repository_points[index - cas_points.len()])),
+                Arc::new(FailAt::always(repository_points[index - cas_points.len()])),
             )
         };
         assert!(faulty.apply_batch(&batch).is_err(), "fault {index}");
@@ -4743,7 +4685,7 @@ fn streamed_chunks_become_file_records_and_stay_atomic() {
     };
     let mut faulty = NativeScmRepository::with_fault_injector(
         &root.0,
-        Arc::new(RepositoryFault(RepositoryFaultPoint::AfterValidation)),
+        Arc::new(FailAt::always(RepositoryFaultPoint::AfterValidation)),
     );
     assert!(
         faulty
@@ -5686,7 +5628,7 @@ fn an_inline_pack_committed_before_a_stop_is_recovered() {
     let (lane, batch) = Lane::begin("alpha", &files);
     let mut faulty = NativeScmRepository::with_fault_injector(
         &root.0,
-        Arc::new(RepositoryFault(RepositoryFaultPoint::AfterCommit)),
+        Arc::new(FailAt::always(RepositoryFaultPoint::AfterCommit)),
     );
     assert!(faulty.apply_batch(&batch).is_err());
     drop(faulty);
@@ -5898,23 +5840,6 @@ fn format_6_databases_return_freed_pages() {
     }
 }
 
-/// Fails every pack publication after the first `allowed`.
-struct PublicationsAfter {
-    allowed: usize,
-    seen: AtomicU64,
-}
-impl CasFaultInjector for PublicationsAfter {
-    fn check(&self, point: CasFaultPoint) -> Result<(), String> {
-        if point == CasFaultPoint::AfterPackPublication
-            && self.seen.fetch_add(1, Ordering::SeqCst) >= self.allowed as u64
-        {
-            Err("consolidation test".into())
-        } else {
-            Ok(())
-        }
-    }
-}
-
 /// A general failure is retried by the next batch; after two in a row,
 /// consolidation pauses (as git pauses its automatic gc after a failure),
 /// and the batches themselves keep succeeding (council s6 r3).
@@ -5949,10 +5874,10 @@ fn repeated_general_failures_pause_consolidation() {
     let failing = || {
         NativeScmRepository::with_cas_fault_injector(
             &root.0,
-            Arc::new(PublicationsAfter {
-                allowed: 1,
-                seen: AtomicU64::new(0),
-            }),
+            Arc::new(FailAt::passages(
+                CasFaultPoint::AfterPackPublication,
+                2..=u64::MAX,
+            )),
         )
     };
     for failures in 1..=2 {
@@ -5985,23 +5910,6 @@ fn repeated_general_failures_pause_consolidation() {
             .all(|answer| !answer.contains("admitted=false"))
     );
     assert_fsck_clean(&root.0);
-}
-
-/// Fails the `at`-th pack publication.
-struct NthPublication {
-    at: usize,
-    seen: AtomicU64,
-}
-impl CasFaultInjector for NthPublication {
-    fn check(&self, point: CasFaultPoint) -> Result<(), String> {
-        if point == CasFaultPoint::AfterPackPublication
-            && self.seen.fetch_add(1, Ordering::SeqCst) + 1 == self.at as u64
-        {
-            Err("consolidation test".into())
-        } else {
-            Ok(())
-        }
-    }
 }
 
 /// A consolidation stopped after publishing its pack, or after its
@@ -6040,14 +5948,11 @@ fn a_stopped_consolidation_leaves_a_consistent_store() {
         let mut faulty = match stop {
             "after publication" => NativeScmRepository::with_cas_fault_injector(
                 &root.0,
-                Arc::new(NthPublication {
-                    at: 2,
-                    seen: AtomicU64::new(0),
-                }),
+                Arc::new(FailAt::passages(CasFaultPoint::AfterPackPublication, 2..=2)),
             ),
             _ => NativeScmRepository::with_fault_injector(
                 &root.0,
-                Arc::new(RepositoryFault(
+                Arc::new(FailAt::always(
                     RepositoryFaultPoint::AfterConsolidationCommit,
                 )),
             ),

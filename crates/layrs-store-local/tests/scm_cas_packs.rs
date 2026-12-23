@@ -3,16 +3,17 @@
 use layrs_core::scm::{Chunk, StoreId};
 use layrs_store::scm::{CanonicalObject, StoreObjectId};
 use layrs_store_local::scm_v1::{
-    CasFaultInjector, CasFaultPoint, CasLocation, CasResult, InstallOutcome, NativeCas,
-    NativeCasWriter, NativeStoreExclusive, PutItem, init as init_store, open as open_store,
-    open_exclusive,
+    CasFaultPoint, CasLocation, CasResult, InstallOutcome, NativeCas, NativeCasWriter,
+    NativeStoreExclusive, PutItem, init as init_store, open as open_store, open_exclusive,
 };
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+mod common;
+use common::{FailAt, TestRoot};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -21,28 +22,6 @@ fn serial() -> MutexGuard<'static, ()> {
     SERIAL
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-struct TestRoot(PathBuf);
-
-impl TestRoot {
-    fn new(name: &str) -> Self {
-        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        Self(std::env::temp_dir().join(format!(
-            "layrs-scm-packs-{name}-{}-{nanos:x}-{sequence}",
-            std::process::id()
-        )))
-    }
-}
-
-impl Drop for TestRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 fn exclusive_store(root: &TestRoot, format_2: bool) -> NativeStoreExclusive {
@@ -347,20 +326,6 @@ fn per_object_durability_disables_packs() {
     assert!(packs(&cas).is_empty());
 }
 
-struct FailAt {
-    point: CasFaultPoint,
-    fired: AtomicBool,
-}
-
-impl CasFaultInjector for FailAt {
-    fn check(&self, point: CasFaultPoint) -> Result<(), String> {
-        if point == self.point && !self.fired.swap(true, Ordering::AcqRel) {
-            return Err(format!("injected at {point:?}"));
-        }
-        Ok(())
-    }
-}
-
 #[test]
 fn a_failed_pack_publication_is_retried_and_an_orphan_pack_is_reused() {
     let _serial = serial();
@@ -372,14 +337,9 @@ fn a_failed_pack_publication_is_retried_and_an_orphan_pack_is_reused() {
         let exclusive = exclusive_store(&root, false);
         let objects = chunks("fault", 64);
         {
-            let cas = NativeCasWriter::with_fault_injector(
-                &exclusive,
-                Arc::new(FailAt {
-                    point,
-                    fired: AtomicBool::new(false),
-                }),
-            )
-            .unwrap();
+            let cas =
+                NativeCasWriter::with_fault_injector(&exclusive, Arc::new(FailAt::once(point)))
+                    .unwrap();
             let outcomes = put_all(&cas, &objects);
             assert!(outcomes.iter().any(Result::is_err), "{point:?}");
             assert_eq!(staging_leftovers(&cas), 0, "{point:?}");

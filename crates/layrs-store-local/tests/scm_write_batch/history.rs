@@ -259,7 +259,7 @@ fn passive_imports_do_not_move_heads_and_can_share_a_batch_with_publication() {
         Some(passive_two)
     );
     drop(repository);
-    assert_clean_db(&root);
+    assert_clean(&root);
     cleanup(&root);
 }
 
@@ -446,7 +446,7 @@ fn worktree_cas_updates_payload_atomically_and_fault_rolls_everything_back() {
     .unwrap();
     let mut faulted = NativeScmRepository::with_fault_injector(
         &root,
-        Arc::new(OneFault::new(RepositoryFaultPoint::AfterWorktreeCas)),
+        Arc::new(FailAt::once(RepositoryFaultPoint::AfterWorktreeCas)),
     );
     assert!(faulted.apply_batch(&next_batch).is_err());
     drop(faulted);
@@ -539,7 +539,7 @@ fn worktree_cas_updates_payload_atomically_and_fault_rolls_everything_back() {
         next.id()
     );
     drop(repository);
-    assert_clean_db(&root);
+    assert_clean(&root);
     cleanup(&root);
 }
 
@@ -664,6 +664,6 @@ fn integration_uses_the_complete_seeded_two_head_frontier() {
         vec![integration.id().clone()]
     );
     drop(repository);
-    assert_clean_db(&root);
+    assert_clean(&root);
     cleanup(&root);
 }

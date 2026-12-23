@@ -1,7 +1,5 @@
-use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 use layrs_core::scm::StoreId;
 use layrs_store_local::scm_v1::{
@@ -9,6 +7,9 @@ use layrs_store_local::scm_v1::{
     inspect, open, open_audit, open_exclusive,
 };
 use rusqlite::Connection;
+
+mod common;
+use common::{Snapshot, assert_snapshot_eq, cleanup, snapshot, unique_root};
 
 #[test]
 fn missing_inspection_and_open_are_strictly_read_only() {
@@ -377,54 +378,11 @@ fn layout_rejects_empty_and_filesystem_root_targets() {
     assert!(NativeStoreLayout::new(filesystem_root).is_err());
 }
 
-fn assert_refused_without_mutation(root: &Path, before: &BTreeMap<PathBuf, Vec<u8>>) {
+fn assert_refused_without_mutation(root: &Path, before: &Snapshot) {
     assert!(open(root).is_err());
     assert_snapshot_eq(&snapshot(root), before);
     assert!(init(root, store_id("must-not-install")).is_err());
     assert_snapshot_eq(&snapshot(root), before);
-}
-
-fn assert_snapshot_eq(actual: &BTreeMap<PathBuf, Vec<u8>>, expected: &BTreeMap<PathBuf, Vec<u8>>) {
-    assert_eq!(
-        actual.keys().collect::<Vec<_>>(),
-        expected.keys().collect::<Vec<_>>()
-    );
-    for (path, expected_bytes) in expected {
-        let actual_bytes = actual.get(path).unwrap();
-        assert_eq!(
-            actual_bytes,
-            expected_bytes,
-            "filesystem bytes changed at {}",
-            path.display()
-        );
-    }
-}
-
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut result = BTreeMap::new();
-    snapshot_directory(root, root, &mut result);
-    result
-}
-
-fn snapshot_directory(root: &Path, directory: &Path, result: &mut BTreeMap<PathBuf, Vec<u8>>) {
-    let mut entries: Vec<_> = fs::read_dir(directory)
-        .unwrap()
-        .map(|entry| entry.unwrap())
-        .collect();
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let path = entry.path();
-        let relative = path.strip_prefix(root).unwrap().to_path_buf();
-        let metadata = fs::symlink_metadata(&path).unwrap();
-        if metadata.is_dir() {
-            result.insert(relative.clone(), b"<directory>".to_vec());
-            snapshot_directory(root, &path, result);
-        } else if metadata.is_file() {
-            result.insert(relative, fs::read(path).unwrap());
-        } else {
-            result.insert(relative, b"<special>".to_vec());
-        }
-    }
 }
 
 fn checkpoint(connection: &Connection) {
@@ -439,25 +397,4 @@ fn checkpoint(connection: &Connection) {
 
 fn store_id(label: &str) -> StoreId {
     StoreId::parse(format!("store:{label}")).unwrap()
-}
-
-fn unique_root(label: &str) -> PathBuf {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "layrs-store-local-scm-format-{label}-{}-{timestamp}",
-        std::process::id()
-    ))
-}
-
-fn cleanup(root: &Path) {
-    assert!(root.starts_with(std::env::temp_dir()));
-    assert!(
-        root.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("layrs-store-local-scm-format-"))
-    );
-    fs::remove_dir_all(root).unwrap();
 }

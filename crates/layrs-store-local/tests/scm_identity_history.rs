@@ -1,38 +1,14 @@
 use layrs_core::scm::{ActorId, DeviceId, SpaceId, StoreId};
 use layrs_store::scm::StoreError;
 use layrs_store_local::scm_v1::{self, LocalIdentity, NativeScmReader};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        Self(std::env::temp_dir().join(format!(
-            "layrs-identity-{}-{nonce}-{}",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        )))
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-}
+use std::fs;
+
+mod common;
+use common::TestRoot;
 
 #[test]
 fn registry_scope_canonical_bytes_and_limits_are_authoritative() {
-    let dir = Directory::new();
+    let dir = TestRoot::new("identity");
     let store = scm_v1::init(&dir.0, StoreId::parse("store:identity-tests").unwrap()).unwrap();
     assert!(scm_v1::local_identity(&store).unwrap().is_none());
     drop(store);
@@ -75,7 +51,7 @@ fn registry_scope_canonical_bytes_and_limits_are_authoritative() {
 
 #[test]
 fn observation_projection_rejects_oversized_row_population_before_decoding() {
-    let dir = Directory::new();
+    let dir = TestRoot::new("identity");
     let store = scm_v1::init(&dir.0, StoreId::parse("store:history-budget").unwrap()).unwrap();
     let path = store.layout().sqlite_path().to_owned();
     // Format 8 keeps observations in packs: no SQL rows to inject.

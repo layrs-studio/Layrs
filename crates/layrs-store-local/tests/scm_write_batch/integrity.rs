@@ -67,11 +67,7 @@ fn fault_after_second_cas_leaves_complete_orphans_and_zero_metadata() {
     .unwrap();
     let mut repository = NativeScmRepository::with_fault_injector(
         &root,
-        Arc::new(NthFault {
-            point: RepositoryFaultPoint::AfterEachCas,
-            target: 2,
-            count: AtomicU64::new(0),
-        }),
+        Arc::new(FailAt::passages(RepositoryFaultPoint::AfterEachCas, 2..=2)),
     );
     assert!(repository.apply_batch(&batch).is_err());
     drop(repository);
@@ -110,7 +106,7 @@ fn apply_batch_cas_fault_boundaries_never_publish_metadata() {
         let batch = initialize(&root, &format!("casboundary{index}"));
         let object = batch.canonical_objects()[0].object_id();
         let mut repository =
-            NativeScmRepository::with_cas_fault_injector(&root, Arc::new(OneCasFault { point }));
+            NativeScmRepository::with_cas_fault_injector(&root, Arc::new(FailAt::always(point)));
         assert!(repository.apply_batch(&batch).is_err());
         drop(repository);
         let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
@@ -176,7 +172,7 @@ fn apply_batch_cas_fault_boundaries_never_publish_metadata() {
             1
         );
         drop(retry);
-        assert_clean_db(&root);
+        assert_clean(&root);
         cleanup(&root);
     }
 }
@@ -304,6 +300,6 @@ fn forward_step_reference_child_sorts_before_parent_and_roundtrips() {
             .unwrap()
     );
     drop(repository);
-    assert_clean_db(&root);
+    assert_clean(&root);
     cleanup(&root);
 }

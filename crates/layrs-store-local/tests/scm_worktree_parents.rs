@@ -3,7 +3,10 @@
 use layrs_core::scm::*;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{self, NativeScmRepository};
-use std::{fs, path::PathBuf};
+use std::path::PathBuf;
+
+mod common;
+use common::{cleanup, unique_root};
 
 struct Fixture {
     root: PathBuf,
@@ -40,19 +43,7 @@ fn operation(
 }
 impl Fixture {
     fn new() -> Self {
-        // Tests run in parallel: the clock alone can repeat (100 ns on
-        // Windows), a counter cannot.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let suffix = format!(
-            "{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let root = std::env::temp_dir().join(format!("layrs-worktree-parent-{suffix}"));
+        let root = unique_root("store");
         let store_id = StoreId::parse("store:worktree-parent").unwrap();
         drop(scm_v1::init(&root, store_id.clone()).unwrap());
         let space = Space::new(
@@ -268,8 +259,8 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        if !std::thread::panicking() && self.root.parent() == Some(std::env::temp_dir().as_path()) {
-            fs::remove_dir_all(&self.root).unwrap();
+        if !std::thread::panicking() {
+            cleanup(&self.root);
         }
     }
 }

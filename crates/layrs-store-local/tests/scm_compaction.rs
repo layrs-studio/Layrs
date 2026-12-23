@@ -1,25 +1,14 @@
 use layrs_core::scm::StoreId;
 use layrs_store_local::scm_v1::{self, compaction::*};
-use std::{
-    fs,
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, path::PathBuf};
+
+mod common;
+use common::{cleanup, unique_root};
+
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        // Parallel tests may read the same clock tick: a counter keeps each
-        // fixture's Store its own.
-        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "layrs-compact-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        let root = unique_root("store");
         drop(scm_v1::init(&root, StoreId::parse("store:compaction").unwrap()).unwrap());
         Self(root)
     }
@@ -44,8 +33,8 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            fs::remove_dir_all(&self.0).unwrap();
+        if !std::thread::panicking() {
+            cleanup(&self.0);
         }
     }
 }

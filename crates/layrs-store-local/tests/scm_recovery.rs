@@ -1,42 +1,16 @@
 use layrs_core::scm::{OperationId, StoreId, WorktreeId};
 use layrs_store_local::scm_v1::{
-    MutationOutcome, NativeRecovery, PathEvidence, RecoveryError, RecoveryFaultInjector,
-    RecoveryFaultPoint, RecoveryId, RecoveryPathPlan, RecoveryPathResult, RecoveryPathRole,
-    RecoveryPathState, RecoveryPlan, RecoveryPreparation, RecoveryState, RecoveryType,
-    open_exclusive,
+    MutationOutcome, NativeRecovery, PathEvidence, RecoveryError, RecoveryFaultPoint, RecoveryId,
+    RecoveryPathPlan, RecoveryPathResult, RecoveryPathRole, RecoveryPathState, RecoveryPlan,
+    RecoveryPreparation, RecoveryState, RecoveryType, open_exclusive,
 };
 use rusqlite::Connection;
 use serde_json::json;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
-struct TestRoot(PathBuf);
-
-impl TestRoot {
-    fn new(label: &str) -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "layrs-native-recovery-{label}-{}-{nonce}-{serial}",
-            std::process::id()
-        ));
-        Self(root)
-    }
-}
-
-impl Drop for TestRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+mod common;
+use common::{FailAt, TestRoot, init};
 
 fn initialize(label: &str, worktrees: &[&str]) -> TestRoot {
     let root = TestRoot::new(label);
@@ -201,48 +175,9 @@ fn operation_snapshot(root: &Path) -> Vec<Vec<String>> {
         .collect()
 }
 
-struct FailOnce {
-    point: RecoveryFaultPoint,
-    fired: AtomicBool,
-}
-
-impl FailOnce {
-    fn new(point: RecoveryFaultPoint) -> Self {
-        Self {
-            point,
-            fired: AtomicBool::new(false),
-        }
-    }
-}
-
-impl RecoveryFaultInjector for FailOnce {
-    fn check(&self, point: RecoveryFaultPoint) -> Result<(), String> {
-        if point == self.point && !self.fired.swap(true, Ordering::SeqCst) {
-            Err("simulated crash".into())
-        } else {
-            Ok(())
-        }
-    }
-}
-
 #[path = "scm_recovery/journal.rs"]
 mod journal;
 #[path = "scm_recovery/leases.rs"]
 mod leases;
 #[path = "scm_recovery/lifecycle.rs"]
 mod lifecycle;
-
-/// These tests exercise format 5 internals (v2 SQL rows, the loose and
-/// packed v1 CAS layout): their Stores are format 5 whatever
-/// `LAYRS_STORE_FORMAT` selects. Format 6 is covered by `scm_format6.rs`.
-fn init(
-    root: impl AsRef<std::path::Path>,
-    store_id: layrs_core::scm::StoreId,
-) -> Result<layrs_store_local::scm_v1::NativeStoreOpen, layrs_store_local::scm_v1::NativeStoreError>
-{
-    layrs_store_local::scm_v1::init_with_format(
-        root,
-        store_id,
-        layrs_store_local::scm_v1::PACKED_FORMAT_VERSION,
-    )
-}

@@ -1,7 +1,5 @@
-use std::fs;
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use layrs_core::scm::{
     Metadata, Operation, OperationId, OperationKind, RepositoryView, Space, SpaceId, StoreId,
@@ -11,18 +9,14 @@ use layrs_store::scm::{
     ApplyBatchOutcome, CanonicalObject, EntityRecord, OperationHeadsCas, RepositoryViewCas,
     ScmRepository, SpaceObjectAdmission, StoreMutation, StoreObjectId, TransactionId, WriteBatch,
 };
-use layrs_store_local::scm_v1::{FsckOptions, NativeScmRepository, fsck_existing, init};
+use layrs_store_local::scm_v1::{NativeScmRepository, init};
+
+mod common;
+use common::{assert_clean, cleanup, unique_root};
 
 #[test]
 fn concurrent_identical_writers_publish_once_and_replay_once() {
-    let root = std::env::temp_dir().join(format!(
-        "layrs-concurrency-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = unique_root("identical");
     let store = StoreId::parse("store:concurrent").unwrap();
     drop(init(&root, store).unwrap());
     let t = Timestamp::parse("2026-07-20T00:00:00Z").unwrap();
@@ -107,19 +101,12 @@ fn concurrent_identical_writers_publish_once_and_replay_once() {
         1
     );
     assert_clean(&root);
-    fs::remove_dir_all(root).unwrap();
+    cleanup(&root);
 }
 
 #[test]
 fn distinct_writers_on_the_same_frontier_have_one_cas_winner() {
-    let root = std::env::temp_dir().join(format!(
-        "layrs-concurrency-distinct-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = unique_root("distinct");
     let store = StoreId::parse("store:race").unwrap();
     drop(init(&root, store).unwrap());
     let t = Timestamp::parse("2026-07-20T00:00:00Z").unwrap();
@@ -252,19 +239,12 @@ fn distinct_writers_on_the_same_frontier_have_one_cas_winner() {
         "{results:#?}"
     );
     assert_clean(&root);
-    fs::remove_dir_all(root).unwrap();
+    cleanup(&root);
 }
 
 #[test]
 fn concurrent_writers_in_distinct_spaces_both_apply_without_overwrite() {
-    let root = std::env::temp_dir().join(format!(
-        "layrs-concurrency-spaces-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = unique_root("spaces");
     drop(init(&root, StoreId::parse("store:spaces").unwrap()).unwrap());
     let make = |suffix: &str| {
         let timestamp = Timestamp::parse("2026-07-20T00:00:00Z").unwrap();
@@ -353,19 +333,12 @@ fn concurrent_writers_in_distinct_spaces_both_apply_without_overwrite() {
     }
     drop(repository);
     assert_clean(&root);
-    fs::remove_dir_all(root).unwrap();
+    cleanup(&root);
 }
 
 #[test]
 fn concurrent_same_transaction_id_different_digests_has_one_winner_receipt() {
-    let root = std::env::temp_dir().join(format!(
-        "layrs-concurrency-replay-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = unique_root("replay");
     drop(init(&root, StoreId::parse("store:replay-race").unwrap()).unwrap());
     let make = |suffix: &str| {
         let t = Timestamp::parse("2026-07-20T00:00:00Z").unwrap();
@@ -467,24 +440,5 @@ fn concurrent_same_transaction_id_different_digests_has_one_winner_receipt() {
     assert_eq!(spaces, 1);
     drop(connection);
     assert_clean(&root);
-    fs::remove_dir_all(root).unwrap();
-}
-
-fn assert_clean(root: &std::path::Path) {
-    let connection = rusqlite::Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    assert_eq!(
-        connection
-            .query_row::<String, _, _>("PRAGMA integrity_check", [], |r| r.get(0))
-            .unwrap(),
-        "ok"
-    );
-    let foreign_keys: i64 = connection
-        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(foreign_keys, 0);
-    drop(connection);
-    let report = fsck_existing(root, FsckOptions::default()).unwrap();
-    assert!(report.is_clean(), "{:#?}", report.findings);
+    cleanup(&root);
 }

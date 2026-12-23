@@ -5,7 +5,7 @@
 //! two colliding ids in one batch are refused, and a read of a refused id
 //! never answers the stored record. Its own test binary: the hook holds for
 //! the whole process.
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use layrs_core::scm::{
     CaptureReason, Layer, LayerHeadSet, LayerId, LayerKind, LayerSettings, LayerStatus, Metadata,
@@ -21,13 +21,8 @@ use layrs_store_local::scm_v1::{
     maintain_explicit, open, set_history_key_bytes,
 };
 
-struct TestRoot(PathBuf);
-
-impl Drop for TestRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+mod common;
+use common::TestRoot;
 
 fn timestamp() -> Timestamp {
     Timestamp::parse("2026-11-24T00:00:00Z").unwrap()
@@ -199,10 +194,7 @@ fn get(root: &Path, id: &str) -> Result<Option<StepObservation>, String> {
 #[test]
 fn colliding_history_keys_are_never_merged_nor_served_for_one_another() {
     set_history_key_bytes(Some(1));
-    let root = TestRoot(
-        std::env::temp_dir().join(format!("layrs-history-collision-{}", std::process::id())),
-    );
-    let _ = std::fs::remove_dir_all(&root.0);
+    let root = TestRoot::new("collision");
     // SAFETY: the only test of this binary.
     unsafe { std::env::set_var("LAYRS_STORE_FORMAT", "8") };
     init(&root.0, StoreId::parse("store:collision").unwrap()).unwrap();

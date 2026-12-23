@@ -60,7 +60,7 @@ fn guarded_accept_checks_before_cas_and_before_commit_with_rollback_and_replay()
     ));
     assert_eq!(replay_checks, 2);
     assert!(repository.get_operation(&operation).unwrap().is_some());
-    assert_clean_db(&root);
+    assert_clean(&root);
     cleanup(&root);
 }
 
@@ -238,7 +238,7 @@ fn faults_before_commit_rollback_and_fault_after_commit_recovers_by_replay() {
     let batch = initialize(&root, "c");
     let mut repository = NativeScmRepository::with_fault_injector(
         &root,
-        Arc::new(OneFault::new(
+        Arc::new(FailAt::once(
             RepositoryFaultPoint::AfterEntitiesAndProjections,
         )),
     );
@@ -254,7 +254,7 @@ fn faults_before_commit_rollback_and_fault_after_commit_recovers_by_replay() {
 
     let mut repository = NativeScmRepository::with_fault_injector(
         &root,
-        Arc::new(OneFault::new(RepositoryFaultPoint::AfterCommit)),
+        Arc::new(FailAt::once(RepositoryFaultPoint::AfterCommit)),
     );
     assert!(repository.apply_batch(&batch).is_err());
     let space = batch
@@ -315,7 +315,7 @@ fn faults_before_commit_rollback_and_fault_after_commit_recovers_by_replay() {
             .generation(),
         1
     );
-    assert_clean_db(&root);
+    assert_clean(&root);
     drop(retry);
     cleanup(&root);
 }
@@ -458,7 +458,7 @@ fn every_reachable_precommit_fault_boundary_leaves_no_logical_metadata() {
         let root = unique_root(&format!("matrix-{index}"));
         let batch = initialize(&root, &format!("matrix{index}"));
         let mut repository =
-            NativeScmRepository::with_fault_injector(&root, Arc::new(OneFault::new(point)));
+            NativeScmRepository::with_fault_injector(&root, Arc::new(FailAt::once(point)));
         assert!(repository.apply_batch(&batch).is_err(), "{point:?}");
         let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
         for table in [
