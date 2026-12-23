@@ -1,15 +1,14 @@
 use super::*;
 
 pub async fn run(
-    app: &Router,
     base: &str,
-    admin: &str,
-    author: &str,
+    admin: &Api,
+    author: &Api,
     review: &str,
     pool: &sqlx::PgPool,
 ) -> String {
     let detail_path = format!("{base}/reviews/{review}");
-    let before = ok(app, "GET", &detail_path, author, Value::Null).await;
+    let before = author.get(&detail_path).await.ok();
     assert_eq!(before["lifecycle"], "integrated");
     let original = before["actions"]
         .as_array()
@@ -21,7 +20,7 @@ pub async fn run(
     let path = format!("{detail_path}/actions/{action}/corrections");
     let first = json!({"idempotencyKey":"comment-correction-first-001","version":1,"expectedRevision":0,"body":"Corrected explanation of the original capture","reason":"Clarify an inaccurate phrase"});
     assert_eq!(
-        call(app, "POST", &path, admin, first.clone()).await.0,
+        admin.post(&path, first.clone()).await.status,
         StatusCode::FORBIDDEN,
         "administrator cannot impersonate author"
     );
@@ -39,30 +38,28 @@ pub async fn run(
             .as_object_mut()
             .unwrap()
             .extend(patch.as_object().unwrap().clone());
-        assert_eq!(
-            call(app, "POST", &path, author, invalid).await.0,
-            StatusCode::BAD_REQUEST
-        );
+        author
+            .post(&path, invalid)
+            .await
+            .expect(StatusCode::BAD_REQUEST);
     }
     let mut reanchor = first.clone();
     reanchor["anchor"] = json!({"path":"elsewhere","startLine":1,"endLine":1});
-    assert_eq!(
-        call(app, "POST", &path, author, reanchor).await.0,
-        StatusCode::UNPROCESSABLE_ENTITY
-    );
+    author
+        .post(&path, reanchor)
+        .await
+        .expect(StatusCode::UNPROCESSABLE_ENTITY);
     let mut wrong_version = first.clone();
     wrong_version["version"] = json!(2);
-    assert_eq!(
-        call(app, "POST", &path, author, wrong_version).await.0,
-        StatusCode::NOT_FOUND
-    );
+    author
+        .post(&path, wrong_version)
+        .await
+        .expect(StatusCode::NOT_FOUND);
     let other_review = format!("{base}/reviews/review:unrelated/actions/{action}/corrections");
-    assert_eq!(
-        call(app, "POST", &other_review, author, first.clone())
-            .await
-            .0,
-        StatusCode::NOT_FOUND
-    );
+    author
+        .post(&other_review, first.clone())
+        .await
+        .expect(StatusCode::NOT_FOUND);
     let author_decision = before["actions"]
         .as_array()
         .unwrap()
@@ -78,13 +75,11 @@ pub async fn run(
         author_decision["actionId"].as_str().unwrap()
     );
     assert_eq!(
-        call(app, "POST", &decision_path, author, first.clone())
-            .await
-            .0,
+        author.post(&decision_path, first.clone()).await.status,
         StatusCode::BAD_REQUEST,
         "decisions cannot be corrected as comments"
     );
-    let applied = ok(app, "POST", &path, author, first.clone()).await;
+    let applied = author.post(&path, first.clone()).await.ok();
     assert_eq!(applied["record"]["revision"], 1);
     assert_eq!(applied["record"]["version"], 1);
     assert_eq!(
@@ -93,32 +88,32 @@ pub async fn run(
     );
     assert!(applied["record"]["previousCorrectionObjectId"].is_null());
     Timestamp::parse(applied["record"]["correctedAt"].as_str().unwrap()).unwrap();
-    assert_eq!(ok(app, "POST", &path, author, first.clone()).await, applied);
+    assert_eq!(author.post(&path, first.clone()).await.ok(), applied);
     let mut changed = first.clone();
     changed["body"] = json!("Different request using the same key");
-    assert_eq!(
-        call(app, "POST", &path, author, changed).await.0,
-        StatusCode::BAD_REQUEST
-    );
+    author
+        .post(&path, changed)
+        .await
+        .expect(StatusCode::BAD_REQUEST);
     let mut stale = first.clone();
     stale["idempotencyKey"] = json!("comment-correction-stale-001");
-    assert_eq!(
-        call(app, "POST", &path, author, stale).await.0,
-        StatusCode::BAD_REQUEST
-    );
+    author
+        .post(&path, stale)
+        .await
+        .expect(StatusCode::BAD_REQUEST);
     let next = |suffix: &str| json!({"idempotencyKey":format!("comment-correction-race-{suffix}"),"version":1,"expectedRevision":1,"body":format!("Competing revision {suffix}"),"reason":"Concurrent editing"});
     let (left, right) = tokio::join!(
-        call(app, "POST", &path, author, next("left")),
-        call(app, "POST", &path, author, next("right"))
+        author.post(&path, next("left")),
+        author.post(&path, next("right"))
     );
     assert!(matches!(
-        (left.0, right.0),
+        (left.status, right.status),
         (StatusCode::OK, StatusCode::BAD_REQUEST) | (StatusCode::BAD_REQUEST, StatusCode::OK)
     ));
-    let winner = if left.0 == StatusCode::OK {
-        left.1
+    let winner = if left.status == StatusCode::OK {
+        left.body
     } else {
-        right.1
+        right.body
     };
     assert_eq!(winner["record"]["revision"], 2);
     assert_eq!(
@@ -126,19 +121,16 @@ pub async fn run(
         applied["evidenceObjectId"]
     );
     let third = json!({"idempotencyKey":"comment-correction-same-001","version":1,"expectedRevision":2,"body":"Final accurate explanation","reason":"Resolve the wording"});
-    let (left, right) = tokio::join!(
-        call(app, "POST", &path, author, third.clone()),
-        call(app, "POST", &path, author, third)
-    );
-    assert_eq!(left.0, StatusCode::OK);
-    assert_eq!(right.0, StatusCode::OK);
-    assert_eq!(left.1, right.1);
-    assert_eq!(left.1["record"]["revision"], 3);
+    let (left, right) = tokio::join!(author.post(&path, third.clone()), author.post(&path, third));
+    assert_eq!(left.status, StatusCode::OK);
+    assert_eq!(right.status, StatusCode::OK);
+    assert_eq!(left.body, right.body);
+    assert_eq!(left.body["record"]["revision"], 3);
     assert_eq!(
-        left.1["record"]["previousCorrectionObjectId"],
+        left.body["record"]["previousCorrectionObjectId"],
         winner["evidenceObjectId"]
     );
-    let after = ok(app, "GET", &detail_path, author, Value::Null).await;
+    let after = author.get(&detail_path).await.ok();
     assert_eq!(
         after["actions"], before["actions"],
         "all original text, authors, dates, replies and anchors remain unchanged"
@@ -169,14 +161,7 @@ pub async fn run(
             .await
             .is_err()
     );
-    let notifications = ok(
-        app,
-        "GET",
-        &format!("{base}/notifications"),
-        author,
-        Value::Null,
-    )
-    .await;
+    let notifications = author.get(&format!("{base}/notifications")).await.ok();
     let notices: Vec<_> = notifications["notifications"]
         .as_array()
         .unwrap()

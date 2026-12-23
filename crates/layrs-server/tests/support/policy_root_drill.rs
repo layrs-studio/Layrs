@@ -142,14 +142,11 @@ fn fetch(base: &SpaceBootstrap, seed: &Step, label: &str) -> FetchPlanRequest {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
-    app: &Router,
-    admin: &str,
-    identity: &PgIdentity,
+    server: &Installation,
+    admin: &Api,
     repository: &PgV3Repository,
     facade: &ProductionV3Facade,
     principal: &AuthenticatedPrincipal,
-    cas_root: &std::path::Path,
-    maintenance: &sqlx::PgPool,
 ) {
     let provision = facade
         .provision_space(
@@ -166,26 +163,15 @@ pub async fn run(
         .unwrap();
     let space = &provision.space_id;
     let base_url = format!("/v3/spaces/{space}");
-    let account=ok(app,"POST","/v3/auth/accounts",admin,json!({"login":"policy-reader@example.com","password":"policy reader strong password phrase","displayName":"Policy Reader"})).await;
-    let session = identity
-        .login(layrs_server::identity::Credentials {
-            login: "policy-reader@example.com".into(),
-            password: "policy reader strong password phrase".into(),
-        })
+    let reader = server.account(admin, "Reader").await;
+    let member = facade.authenticate_bearer(reader.token()).await.unwrap();
+    admin
+        .post(
+            &format!("{base_url}/members"),
+            json!({"principalId":reader.principal_id,"role":"member"}),
+        )
         .await
-        .unwrap();
-    let member = facade
-        .authenticate_bearer(&session.access_token)
-        .await
-        .unwrap();
-    ok(
-        app,
-        "POST",
-        &format!("{base_url}/members"),
-        admin,
-        json!({"principalId":account["principalId"],"role":"member"}),
-    )
-    .await;
+        .ok();
     let base = facade.bootstrap(principal, space).await.unwrap();
     let tree = Tree::new(vec![]).unwrap();
     upload(
@@ -213,27 +199,15 @@ pub async fn run(
     );
     let base = facade.bootstrap(principal, space).await.unwrap();
     let managed = base.current_policy_set.record.clone();
-    let management = ok(
-        app,
-        "GET",
-        &format!("{base_url}/policy-management"),
-        admin,
-        Value::Null,
-    )
-    .await;
-    assert_eq!(management["mode"], "managed");
-    assert_eq!(
-        call(
-            app,
-            "GET",
-            &format!("{base_url}/policy-management"),
-            &session.access_token,
-            Value::Null
-        )
+    let management = admin
+        .get(&format!("{base_url}/policy-management"))
         .await
-        .0,
-        StatusCode::FORBIDDEN
-    );
+        .ok();
+    assert_eq!(management["mode"], "managed");
+    reader
+        .get(&format!("{base_url}/policy-management"))
+        .await
+        .expect(StatusCode::FORBIDDEN);
     let forbidden_actions = vec![
         "object.fetch",
         "transaction.apply",
@@ -310,18 +284,10 @@ pub async fn run(
         .unwrap();
     assert_eq!(allowed.download_capabilities.len(), 1);
     let old_capability = allowed.download_capabilities[0].token.clone();
-    assert_eq!(
-        call(
-            app,
-            "GET",
-            &format!("{base_url}/reviews"),
-            &session.access_token,
-            Value::Null
-        )
+    reader
+        .get(&format!("{base_url}/reviews"))
         .await
-        .0,
-        StatusCode::OK
-    );
+        .expect(StatusCode::OK);
     // Two independent exact CAS requests: one winner, no rebase or second epoch increment.
     let advance = request(
         &base,
@@ -393,18 +359,10 @@ pub async fn run(
         .unwrap();
     assert!(denied_plan.download_capabilities.is_empty());
     assert_eq!(denied_plan.denied_claims.len(), 1);
-    assert_eq!(
-        call(
-            app,
-            "GET",
-            &format!("{base_url}/reviews"),
-            &session.access_token,
-            Value::Null
-        )
+    reader
+        .get(&format!("{base_url}/reviews"))
         .await
-        .0,
-        StatusCode::FORBIDDEN
-    );
+        .expect(StatusCode::FORBIDDEN);
     assert!(
         facade
             .step_history(
@@ -442,38 +400,36 @@ pub async fn run(
     );
     bind(&mut member_request, "policy-denied-transaction");
     denied(facade, &member, member_request).await;
-    let management = ok(
-        app,
-        "GET",
-        &format!("{base_url}/policy-management"),
-        admin,
-        Value::Null,
-    )
-    .await;
+    let management = admin
+        .get(&format!("{base_url}/policy-management"))
+        .await
+        .ok();
     assert_eq!(management["mode"], "custom");
     assert_eq!(
         management["managedPolicySetId"],
         managed.policy_set_id.as_str()
     );
-    let teams = ok(app, "GET", &format!("{base_url}/teams"), admin, Value::Null).await;
+    let teams = admin.get(&format!("{base_url}/teams")).await.ok();
     assert_eq!(teams["policyManagement"], management);
-    let grant = call(
-        app,
-        "POST",
-        &format!("{base_url}/members"),
-        admin,
-        json!({"principalId":member.principal_id,"role":"auditor"}),
-    )
-    .await;
-    assert_eq!(grant.0, StatusCode::CONFLICT);
-    assert_eq!(grant.1["error"]["code"], "custom_policy_root_active");
-    let team=call(app,"POST",&format!("{base_url}/teams"),admin,json!({"idempotencyKey":"policy-team-00000000","expectedVersion":0,"name":"Blocked team","role":"member","memberPrincipalIds":[member.principal_id]})).await;
-    assert_eq!(team.0, StatusCode::CONFLICT, "{:?}", team);
-    assert_eq!(team.1["error"]["code"], "custom_policy_root_active");
-    let invitation = call(app, "POST", &format!("{base_url}/invitations"), admin,
-        json!({"idempotencyKey":"policy-invitation-blocked-00000000", "recipientPrincipalId":member.principal_id, "role":"auditor", "expiresInSeconds":3600})).await;
-    assert_eq!(invitation.0, StatusCode::CONFLICT);
-    assert_eq!(invitation.1["error"]["code"], "custom_policy_root_active");
+    let grant = admin
+        .post(
+            &format!("{base_url}/members"),
+            json!({"principalId":member.principal_id,"role":"auditor"}),
+        )
+        .await;
+    assert_eq!(grant.status, StatusCode::CONFLICT);
+    assert_eq!(grant.body["error"]["code"], "custom_policy_root_active");
+    let team = admin.post(&format!("{base_url}/teams"), json!({"idempotencyKey":"policy-team-00000000","expectedVersion":0,"name":"Blocked team","role":"member","memberPrincipalIds":[member.principal_id]})).await;
+    assert_eq!(team.status, StatusCode::CONFLICT, "{}", team.body);
+    assert_eq!(team.body["error"]["code"], "custom_policy_root_active");
+    let invitation = admin
+        .post(&format!("{base_url}/invitations"), json!({"idempotencyKey":"policy-invitation-blocked-00000000", "recipientPrincipalId":member.principal_id, "role":"auditor", "expiresInSeconds":3600}))
+        .await;
+    assert_eq!(invitation.status, StatusCode::CONFLICT);
+    assert_eq!(
+        invitation.body["error"]["code"],
+        "custom_policy_root_active"
+    );
     let noop = mutation(&now, &seed, &set, "policy-noop");
     let noop = facade.transact(principal, noop).await.unwrap();
     assert_eq!(noop.receipt().status, ReceiptStatus::Applied);
@@ -504,36 +460,23 @@ pub async fn run(
         restored.receipt()
     );
     assert_eq!(
-        ok(
-            app,
-            "GET",
-            &format!("{base_url}/policy-management"),
-            admin,
-            Value::Null
-        )
-        .await["mode"],
+        admin
+            .get(&format!("{base_url}/policy-management"))
+            .await
+            .ok()["mode"],
         "managed"
     );
-    assert_eq!(
-        call(
-            app,
-            "GET",
-            &format!("{base_url}/reviews"),
-            &session.access_token,
-            Value::Null
+    reader
+        .get(&format!("{base_url}/reviews"))
+        .await
+        .expect(StatusCode::OK);
+    admin
+        .post(
+            &format!("{base_url}/members"),
+            json!({"principalId":member.principal_id,"role":"member"}),
         )
         .await
-        .0,
-        StatusCode::OK
-    );
-    ok(
-        app,
-        "POST",
-        &format!("{base_url}/members"),
-        admin,
-        json!({"principalId":member.principal_id,"role":"member"}),
-    )
-    .await;
+        .ok();
     let current = facade.bootstrap(principal, space).await.unwrap();
     let mut stale = mutation(&current, &seed, &set, "policy-stale-id");
     stale
@@ -598,7 +541,7 @@ pub async fn run(
         ),
     )
     .await;
-    sqlx::query("UPDATE workspace_memberships m SET role='member' FROM spaces s WHERE s.workspace_id=m.workspace_id AND s.space_id=$1 AND m.principal_id=$2").bind(space.as_str()).bind(principal.principal_id.as_str()).execute(maintenance).await.unwrap();
+    sqlx::query("UPDATE workspace_memberships m SET role='member' FROM spaces s WHERE s.workspace_id=m.workspace_id AND s.space_id=$1 AND m.principal_id=$2").bind(space.as_str()).bind(principal.principal_id.as_str()).execute(&server.maintenance).await.unwrap();
     // The creator remains a project administrator after company membership is
     // reduced to member. Reinstalling the same root proves the policy gate
     // admits that role; publication still advances the policy epoch.
@@ -610,7 +553,7 @@ pub async fn run(
         .await
         .unwrap();
     assert_eq!(creator_noop.receipt().status, ReceiptStatus::Applied);
-    sqlx::query("UPDATE workspace_memberships m SET role='owner' FROM spaces s WHERE s.workspace_id=m.workspace_id AND s.space_id=$1 AND m.principal_id=$2").bind(space.as_str()).bind(principal.principal_id.as_str()).execute(maintenance).await.unwrap();
+    sqlx::query("UPDATE workspace_memberships m SET role='owner' FROM spaces s WHERE s.workspace_id=m.workspace_id AND s.space_id=$1 AND m.principal_id=$2").bind(space.as_str()).bind(principal.principal_id.as_str()).execute(&server.maintenance).await.unwrap();
     let current = facade.bootstrap(principal, space).await.unwrap();
     // Unsupported rule schemas/actions/fields are not accepted as inert policy roots.
     for (index,rules) in [json!({"schemaVersion":"future","rules":[]}),json!({"schemaVersion":"layrs.space-policy-rules.v1","rules":[{"effect":"allow","principalIds":[member.principal_id],"actions":["*"]}]}),json!({"schemaVersion":"layrs.space-policy-rules.v1","rules":[],"paths":["private"]})].into_iter().enumerate() {
@@ -622,7 +565,11 @@ pub async fn run(
         unreachable!()
     };
     let hex = &record.rules_object_id.as_str()[7..];
-    let path = cas_root.join("objects/evidence").join(&hex[..2]).join(hex);
+    let path = server
+        .root
+        .join("objects/evidence")
+        .join(&hex[..2])
+        .join(hex);
     let bytes = std::fs::read(&path).unwrap();
     let mut corrupt = bytes.clone();
     corrupt[0] ^= 1;
@@ -657,70 +604,56 @@ pub async fn run(
     );
     let row: (i64,i64)=sqlx::query_as("SELECT authorization_epoch,resulting_authorization_epoch FROM sync_transactions WHERE space_id=$1 AND authorization_epoch<>resulting_authorization_epoch ORDER BY resulting_authorization_epoch DESC LIMIT 1").bind(space.as_str()).fetch_one(repository.pool()).await.unwrap();
     assert_eq!(row.1, row.0 + 1);
-    let saved:(String,String,String)=sqlx::query_as("SELECT transaction_id,receipt_canonical_jcs,receipt_digest FROM sync_transactions WHERE space_id=$1 AND resulting_authorization_epoch=$2").bind(space.as_str()).bind(row.1).fetch_one(maintenance).await.unwrap();
+    let saved:(String,String,String)=sqlx::query_as("SELECT transaction_id,receipt_canonical_jcs,receipt_digest FROM sync_transactions WHERE space_id=$1 AND resulting_authorization_epoch=$2").bind(space.as_str()).bind(row.1).fetch_one(&server.maintenance).await.unwrap();
     sqlx::query("UPDATE sync_transactions SET receipt_digest=$2 WHERE transaction_id=$1")
         .bind(&saved.0)
         .bind(format!("blake3:{}", "0".repeat(64)))
-        .execute(maintenance)
+        .execute(&server.maintenance)
         .await
         .unwrap();
     assert!(
-        !call(
-            app,
-            "GET",
-            &format!("{base_url}/policy-management"),
-            admin,
-            Value::Null
-        )
-        .await
-        .0
-        .is_success(),
+        !admin
+            .get(&format!("{base_url}/policy-management"))
+            .await
+            .status
+            .is_success(),
         "corrupt receipt cannot reclassify custom policy as managed"
     );
     sqlx::query("UPDATE sync_transactions SET receipt_digest=$2 WHERE transaction_id=$1")
         .bind(&saved.0)
         .bind(&saved.2)
-        .execute(maintenance)
+        .execute(&server.maintenance)
         .await
         .unwrap();
-    let event:(String,String)=sqlx::query_as("SELECT event_id,payload_canonical_jcs FROM space_events WHERE transaction_id=$1 AND event_kind='policy.root_changed'").bind(&saved.0).fetch_one(maintenance).await.unwrap();
+    let event:(String,String)=sqlx::query_as("SELECT event_id,payload_canonical_jcs FROM space_events WHERE transaction_id=$1 AND event_kind='policy.root_changed'").bind(&saved.0).fetch_one(&server.maintenance).await.unwrap();
     let mut wrong_event: Value = serde_json::from_str(&event.1).unwrap();
     wrong_event["payload"]["newPolicySetId"] = json!(managed.policy_set_id);
     let wrong_event = serde_jcs::to_string(&wrong_event).unwrap();
     sqlx::query("UPDATE space_events SET payload_canonical_jcs=$2 WHERE event_id=$1")
         .bind(&event.0)
         .bind(wrong_event)
-        .execute(maintenance)
+        .execute(&server.maintenance)
         .await
         .unwrap();
     assert!(
-        !call(
-            app,
-            "GET",
-            &format!("{base_url}/policy-management"),
-            admin,
-            Value::Null
-        )
-        .await
-        .0
-        .is_success(),
+        !admin
+            .get(&format!("{base_url}/policy-management"))
+            .await
+            .status
+            .is_success(),
         "mismatched canonical event cannot reclassify custom policy"
     );
     sqlx::query("UPDATE space_events SET payload_canonical_jcs=$2 WHERE event_id=$1")
         .bind(&event.0)
         .bind(event.1)
-        .execute(maintenance)
+        .execute(&server.maintenance)
         .await
         .unwrap();
     assert_eq!(
-        ok(
-            app,
-            "GET",
-            &format!("{base_url}/policy-management"),
-            admin,
-            Value::Null
-        )
-        .await["mode"],
+        admin
+            .get(&format!("{base_url}/policy-management"))
+            .await
+            .ok()["mode"],
         "custom"
     );
     eprintln!(

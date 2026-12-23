@@ -57,8 +57,8 @@ fn product_identity(mut product: ProductEnvelope) -> ProductEnvelope {
     product
 }
 
-async fn gate(app: &Router, path: &str, admin: &str, step: &Step, outcome: &str) -> Value {
-    let evaluation = ok(app, "POST", path, admin, json!({"stepId":step.id()})).await;
+async fn gate(path: &str, admin: &Api, step: &Step, outcome: &str) -> Value {
+    let evaluation = admin.post(path, json!({"stepId":step.id()})).await.ok();
     assert_eq!(evaluation["outcome"], outcome, "{evaluation}");
     evaluation
 }
@@ -79,10 +79,9 @@ async fn applied(
 }
 
 pub(super) async fn run(
-    app: &Router,
-    admin: &str,
-    reviewer: &str,
-    runner: &str,
+    admin: &Api,
+    reviewer: &Api,
+    runner: &Api,
     repository: &PgV3Repository,
     facade: &ProductionV3Facade,
     principal: &AuthenticatedPrincipal,
@@ -185,55 +184,51 @@ pub(super) async fn run(
         setup.request_digest = setup.computed_request_digest().unwrap();
         applied(facade, principal, setup).await;
         let reviewer_id = facade
-            .authenticate_bearer(reviewer)
+            .authenticate_bearer(reviewer.token())
             .await
             .unwrap()
             .principal_id;
         let runner_id = facade
-            .authenticate_bearer(runner)
+            .authenticate_bearer(runner.token())
             .await
             .unwrap()
             .principal_id;
         for (member, role) in [(&reviewer_id, "member"), (&runner_id, "automation")] {
-            ok(
-                app,
-                "POST",
-                &format!("{base}/members"),
-                admin,
-                json!({"principalId":member,"role":role}),
-            )
-            .await;
+            admin
+                .post(
+                    &format!("{base}/members"),
+                    json!({"principalId":member,"role":role}),
+                )
+                .await
+                .ok();
         }
-        let protection = ok(
-            app,
-            "PUT",
-            &format!("{base}/layers/{layer_a}/protection"),
-            admin,
-            json!({"minimumApprovals":1,"allowSelfApproval":false,"rejectConflicts":true,
+        let protection = admin
+            .put(
+                &format!("{base}/layers/{layer_a}/protection"),
+                json!({"minimumApprovals":1,"allowSelfApproval":false,"rejectConflicts":true,
                 "recipe":{"command":"cargo test --locked"},"trustedRunnerPrincipalIds":[runner_id],
                 "maximumProofAgeSeconds":3600}),
-        )
-        .await;
+            )
+            .await
+            .ok();
         let before = facade.bootstrap(principal, space).await.unwrap();
-        let old = ok(
-            app,
-            "POST",
-            &format!("{base}/reviews"),
-            admin,
-            json!({"idempotencyKey":"interference-review-original","layerId":layer_a,
+        let old = admin
+            .post(
+                &format!("{base}/reviews"),
+                json!({"idempotencyKey":"interference-review-original","layerId":layer_a,
                 "proposedStepId":proposed.id(),"title":"Unchanged Layer A proposal",
                 "participants":[],"expectedVersion":0}),
-        )
-        .await;
+            )
+            .await
+            .ok();
         let path = format!("{base}/reviews/{}", old["reviewId"].as_str().unwrap());
         let gate_path = format!("{base}/layers/{layer_a}/gates/evaluate");
-        approve(app, &path, reviewer, 1, "interference-approve-original").await;
+        approve(&path, reviewer, 1, "interference-approve-original").await;
         if case == "layer" {
             // Unlike the merge fixture's predecessors, B is a sibling of A.
             assert_eq!(proposed.parent_step_ids(), moved_b.parent_step_ids());
             assert_ne!(proposed.id(), moved_b.id());
             prove(
-                app,
                 &base,
                 runner,
                 &moved_b,
@@ -241,7 +236,7 @@ pub(super) async fn run(
                 "interference-proof-sibling",
             )
             .await;
-            let evaluation = gate(app, &gate_path, admin, &proposed, "failed").await;
+            let evaluation = gate(&gate_path, admin, &proposed, "failed").await;
             assert_eq!(
                 evaluation["rejection"]["message"],
                 "missing fresh passing Proof for exact Step, recipe and policy"
@@ -269,7 +264,6 @@ pub(super) async fn run(
             );
         }
         let proof = prove(
-            app,
             &base,
             runner,
             &proposed,
@@ -278,10 +272,10 @@ pub(super) async fn run(
         )
         .await;
         assert_eq!(
-            ok(app, "GET", &path, admin, Value::Null).await["decisionState"]["state"],
+            admin.get(&path).await.ok()["decisionState"]["state"],
             "approved"
         );
-        gate(app, &gate_path, admin, &proposed, "passed").await;
+        gate(&gate_path, admin, &proposed, "passed").await;
 
         if case == "layer" {
             applied(
@@ -388,12 +382,12 @@ pub(super) async fn run(
         )
         .bind(space.as_str()).bind(proposed.id().as_str()).fetch_one(repository.pool()).await.unwrap();
         assert_eq!(serde_json::from_str::<Step>(&stored).unwrap(), proposed);
-        let stale = ok(app, "GET", &path, admin, Value::Null).await;
+        let stale = admin.get(&path).await.ok();
         assert_eq!(stale["versions"], json!([old.clone()]));
         assert_eq!(stale["decisionState"]["state"], "stale");
         assert_eq!(stale["decisionState"]["allowsIntegration"], false);
         assert_eq!(stale["lifecycle"], "open");
-        let evaluation = gate(app, &gate_path, admin, &proposed, "failed").await;
+        let evaluation = gate(&gate_path, admin, &proposed, "failed").await;
         assert_eq!(
             evaluation["rejection"]["message"],
             "current Step, target View and policy require a review"
@@ -426,16 +420,15 @@ pub(super) async fn run(
             after.current_repository_view_generation
         );
 
-        let renewed = ok(
-            app,
-            "POST",
-            &format!("{path}/versions"),
-            admin,
-            json!({"idempotencyKey":"interference-review-renewed","layerId":layer_a,
+        let renewed = admin
+            .post(
+                &format!("{path}/versions"),
+                json!({"idempotencyKey":"interference-review-renewed","layerId":layer_a,
                 "proposedStepId":proposed.id(),"title":"Reapproved against current whole View",
                 "participants":[],"expectedVersion":1}),
-        )
-        .await;
+            )
+            .await
+            .ok();
         assert_eq!(renewed["version"], 2);
         assert_eq!(renewed["proposedStepId"], old["proposedStepId"]);
         assert_eq!(renewed["layerId"], old["layerId"]);
@@ -444,18 +437,18 @@ pub(super) async fn run(
             after.current_repository_view.repository_view_id.as_str()
         );
         assert_eq!(
-            ok(app, "GET", &path, admin, Value::Null).await["decisionState"]["state"],
+            admin.get(&path).await.ok()["decisionState"]["state"],
             "pending"
         );
-        let approval_required = gate(app, &gate_path, admin, &proposed, "failed").await;
+        let approval_required = gate(&gate_path, admin, &proposed, "failed").await;
         assert_eq!(
             approval_required["rejection"]["message"],
             "review has insufficient current approvals"
         );
-        approve(app, &path, reviewer, 2, "interference-approve-renewed").await;
+        approve(&path, reviewer, 2, "interference-approve-renewed").await;
         // No new CI run: the Step, recipe and policy have not changed. Only the
         // whole-View review authorization needed renewal.
-        let evaluation = gate(app, &gate_path, admin, &proposed, "passed").await;
+        let evaluation = gate(&gate_path, admin, &proposed, "passed").await;
         let ProductEnvelope::GateEvaluation { record, .. } =
             serde_json::from_value(evaluation["product"].clone()).unwrap()
         else {
@@ -479,7 +472,7 @@ pub(super) async fn run(
             ),
         )
         .await;
-        let integrated = ok(app, "GET", &path, admin, Value::Null).await;
+        let integrated = admin.get(&path).await.ok();
         assert_eq!(integrated["versions"][0], old);
         assert_eq!(integrated["lifecycle"], "integrated");
         assert_eq!(integrated["integration"]["record"]["version"], 2);

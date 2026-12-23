@@ -6,15 +6,14 @@ fn change(key: &str, version: u32, role: &str, members: Value) -> Value {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
-    app: &Router,
+    server: &Installation,
     base: &str,
-    admin: &str,
-    identity: &PgIdentity,
+    admin: &Api,
     repository: &PgV3Repository,
     facade: &ProductionV3Facade,
     principal: &AuthenticatedPrincipal,
     space: &SpaceId,
-) {
+) -> Account {
     let notice_start: i64 = sqlx::query_scalar(
         "SELECT COALESCE(max(sequence),0) FROM layrs_collaboration.notifications WHERE space_id=$1",
     )
@@ -22,186 +21,131 @@ pub async fn run(
     .fetch_one(repository.pool())
     .await
     .unwrap();
-    let eve=ok(app,"POST","/v3/auth/accounts",admin,json!({"login":"teams-eve@example.com","password":"teams eve strong password phrase","displayName":"Eve"})).await;
-    let outsider=ok(app,"POST","/v3/auth/accounts",admin,json!({"login":"teams-outsider@example.com","password":"teams outsider strong password phrase","displayName":"Outsider"})).await;
-    let session = identity
-        .login(layrs_server::identity::Credentials {
-            login: "teams-eve@example.com".into(),
-            password: "teams eve strong password phrase".into(),
-        })
-        .await
-        .unwrap();
-    let token = &session.access_token;
+    let eve = server.account(admin, "Eve").await;
+    let outsider = server.account(admin, "Outsider").await;
     let path = format!("{base}/teams");
     // Explicit fixture membership only: the production Teams endpoint must never
     // create or reactivate Workspace membership as a side effect.
-    sqlx::query("INSERT INTO workspace_memberships(workspace_id,principal_id,role,state) SELECT workspace_id,$2,'member','active' FROM spaces WHERE space_id=$1").bind(space.as_str()).bind(eve["principalId"].as_str().unwrap()).execute(repository.pool()).await.unwrap();
-    assert_eq!(
-        call(app, "GET", &path, token, Value::Null).await.0,
-        StatusCode::FORBIDDEN
-    );
-    let eligible = ok(
-        app,
-        "GET",
-        &format!("{path}/eligible-members"),
-        admin,
-        Value::Null,
-    )
-    .await;
+    sqlx::query("INSERT INTO workspace_memberships(workspace_id,principal_id,role,state) SELECT workspace_id,$2,'member','active' FROM spaces WHERE space_id=$1").bind(space.as_str()).bind(eve.principal_id.as_str()).execute(repository.pool()).await.unwrap();
+    eve.get(&path).await.expect(StatusCode::FORBIDDEN);
+    let eligible = admin.get(&format!("{path}/eligible-members")).await.ok();
     assert!(
         eligible["members"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["principalId"] == eve["principalId"])
+            .any(|p| p["principalId"] == eve.principal_id.as_str())
     );
     assert!(
         !eligible["members"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["principalId"] == outsider["principalId"])
+            .any(|p| p["principalId"] == outsider.principal_id.as_str())
     );
     let outside = change(
         "teams-outside-refused-001",
         0,
         "member",
-        json!([outsider["principalId"]]),
+        json!([outsider.principal_id]),
     );
-    assert_eq!(
-        call(app, "POST", &path, admin, outside).await.0,
-        StatusCode::BAD_REQUEST
-    );
+    admin
+        .post(&path, outside)
+        .await
+        .expect(StatusCode::BAD_REQUEST);
     let outside_memberships: i64 =
         sqlx::query_scalar("SELECT count(*) FROM workspace_memberships WHERE principal_id=$1")
-            .bind(outsider["principalId"].as_str().unwrap())
+            .bind(outsider.principal_id.as_str())
             .fetch_one(repository.pool())
             .await
             .unwrap();
     assert_eq!(outside_memberships, 0);
-    sqlx::query("INSERT INTO workspace_memberships(workspace_id,principal_id,role,state) SELECT workspace_id,$2,'member','revoked' FROM spaces WHERE space_id=$1").bind(space.as_str()).bind(outsider["principalId"].as_str().unwrap()).execute(repository.pool()).await.unwrap();
-    assert_eq!(
-        call(
-            app,
-            "POST",
+    sqlx::query("INSERT INTO workspace_memberships(workspace_id,principal_id,role,state) SELECT workspace_id,$2,'member','revoked' FROM spaces WHERE space_id=$1").bind(space.as_str()).bind(outsider.principal_id.as_str()).execute(repository.pool()).await.unwrap();
+    admin
+        .post(
             &path,
-            admin,
             change(
                 "teams-revoked-workspace-001",
                 0,
                 "member",
-                json!([outsider["principalId"]])
-            )
+                json!([outsider.principal_id]),
+            ),
         )
         .await
-        .0,
-        StatusCode::BAD_REQUEST
-    );
+        .expect(StatusCode::BAD_REQUEST);
     let outsider_state: String =
         sqlx::query_scalar("SELECT state FROM workspace_memberships WHERE principal_id=$1")
-            .bind(outsider["principalId"].as_str().unwrap())
+            .bind(outsider.principal_id.as_str())
             .fetch_one(repository.pool())
             .await
             .unwrap();
     assert_eq!(outsider_state, "revoked");
-    let service = ok(
-        app,
-        "POST",
-        "/v3/auth/service-accounts",
-        admin,
-        json!({"displayName":"Teams refusal fixture","label":"team-service-test","expiresIn":3600}),
-    )
-    .await;
+    let service = admin
+        .post("/v3/auth/service-accounts", json!({"displayName":"Teams refusal fixture","label":"team-service-test","expiresIn":3600}))
+        .await
+        .ok();
     sqlx::query("INSERT INTO workspace_memberships(workspace_id,principal_id,role,state) SELECT workspace_id,$2,'member','active' FROM spaces WHERE space_id=$1").bind(space.as_str()).bind(service["principal_id"].as_str().unwrap()).execute(repository.pool()).await.unwrap();
-    assert_eq!(
-        call(
-            app,
-            "POST",
+    admin
+        .post(
             &path,
-            admin,
             change(
                 "teams-service-refused-001",
                 0,
                 "member",
-                json!([service["principal_id"]])
-            )
+                json!([service["principal_id"]]),
+            ),
         )
         .await
-        .0,
-        StatusCode::BAD_REQUEST
-    );
+        .expect(StatusCode::BAD_REQUEST);
     let mut invalid_name = change("teams-long-name-refused-001", 0, "member", json!([]));
     invalid_name["name"] = json!("n".repeat(129));
-    assert_eq!(
-        call(app, "POST", &path, admin, invalid_name).await.0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        call(
-            app,
-            "POST",
+    admin
+        .post(&path, invalid_name)
+        .await
+        .expect(StatusCode::BAD_REQUEST);
+    admin
+        .post(
             &path,
-            admin,
             change(
                 "teams-admin-role-refused-001",
                 0,
                 "administrator",
-                json!([])
-            )
+                json!([]),
+            ),
         )
         .await
-        .0,
-        StatusCode::UNPROCESSABLE_ENTITY
-    );
+        .expect(StatusCode::UNPROCESSABLE_ENTITY);
     let create = change(
         "teams-create-engineering-001",
         0,
         "member",
-        json!([eve["principalId"]]),
+        json!([eve.principal_id]),
     );
-    let first = ok(app, "POST", &path, admin, create.clone()).await;
+    let first = admin.post(&path, create.clone()).await.ok();
     let team = first["team"]["teamId"].as_str().unwrap();
     let item = format!("{path}/{team}");
     assert_eq!(
-        ok(app, "POST", &path, admin, create.clone()).await,
+        admin.post(&path, create.clone()).await.ok(),
         first,
         "retry must retain original event/epoch"
     );
     let mut changed = create;
     changed["name"] = json!("Different payload");
-    assert_eq!(
-        call(app, "POST", &path, admin, changed).await.0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        ok(app, "GET", &path, token, Value::Null).await["teams"][0]["teamId"],
-        team
-    );
-    assert_eq!(
-        call(
-            app,
-            "GET",
-            &format!("{path}/eligible-members"),
-            token,
-            Value::Null
-        )
+    admin
+        .post(&path, changed)
         .await
-        .0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        call(
-            app,
-            "PUT",
-            &item,
-            token,
-            change("teams-member-cannot-admin-001", 1, "auditor", json!([]))
-        )
+        .expect(StatusCode::BAD_REQUEST);
+    assert_eq!(eve.get(&path).await.ok()["teams"][0]["teamId"], team);
+    eve.get(&format!("{path}/eligible-members"))
         .await
-        .0,
-        StatusCode::FORBIDDEN
-    );
-    let member = facade.authenticate_bearer(token).await.unwrap();
+        .expect(StatusCode::FORBIDDEN);
+    eve.put(
+        &item,
+        change("teams-member-cannot-admin-001", 1, "auditor", json!([])),
+    )
+    .await
+    .expect(StatusCode::FORBIDDEN);
+    let member = facade.authenticate_bearer(eve.token()).await.unwrap();
     let watermark = facade
         .bootstrap(&member, space)
         .await
@@ -224,19 +168,18 @@ pub async fn run(
         .object_plan(&member, plan_request.clone())
         .await
         .unwrap();
-    let second = ok(
-        app,
-        "PUT",
-        &item,
-        admin,
-        change(
-            "teams-downgrade-engineering-001",
-            1,
-            "auditor",
-            json!([eve["principalId"]]),
-        ),
-    )
-    .await;
+    let second = admin
+        .put(
+            &item,
+            change(
+                "teams-downgrade-engineering-001",
+                1,
+                "auditor",
+                json!([eve.principal_id]),
+            ),
+        )
+        .await
+        .ok();
     assert_eq!(second["team"]["version"], 2);
     assert_ne!(first["policySetId"], second["policySetId"]);
     assert!(
@@ -272,87 +215,63 @@ pub async fn run(
             .is_err(),
         "Team change invalidates previously issued capabilities"
     );
-    assert!(
-        call(app, "GET", &path, token, Value::Null)
-            .await
-            .0
-            .is_success()
-    );
-    let page = ok(
-        app,
-        "GET",
-        &format!("{item}/history?limit=1"),
-        admin,
-        Value::Null,
-    )
-    .await;
+    assert!(eve.get(&path).await.status.is_success());
+    let page = admin.get(&format!("{item}/history?limit=1")).await.ok();
     assert_eq!(page["anchorVersion"], 2);
     assert_eq!(page["hasMore"], true);
     let left = change(
         "teams-concurrent-left-001",
         2,
         "member",
-        json!([eve["principalId"]]),
+        json!([eve.principal_id]),
     );
     let right = change(
         "teams-concurrent-right-001",
         2,
         "release_manager",
-        json!([eve["principalId"]]),
+        json!([eve.principal_id]),
     );
-    let (a, b) = tokio::join!(
-        call(app, "PUT", &item, admin, left),
-        call(app, "PUT", &item, admin, right)
-    );
+    let (a, b) = tokio::join!(admin.put(&item, left), admin.put(&item, right));
     assert_ne!(
-        a.0.is_success(),
-        b.0.is_success(),
+        a.status.is_success(),
+        b.status.is_success(),
         "exactly one CAS update wins"
     );
     assert!(
-        [StatusCode::CONFLICT, StatusCode::BAD_REQUEST].contains(&if a.0.is_success() {
-            b.0
+        [StatusCode::CONFLICT, StatusCode::BAD_REQUEST].contains(&if a.status.is_success() {
+            b.status
         } else {
-            a.0
+            a.status
         })
     );
-    let anchored = ok(
-        app,
-        "GET",
-        &format!("{item}/history?limit=1&after=1&anchor=2"),
-        admin,
-        Value::Null,
-    )
-    .await;
+    let anchored = admin
+        .get(&format!("{item}/history?limit=1&after=1&anchor=2"))
+        .await
+        .ok();
     assert_eq!(anchored["events"].as_array().unwrap().len(), 1);
     assert_eq!(anchored["events"][0]["record"]["version"], 2);
     assert_eq!(anchored["hasMore"], false);
-    let extra = ok(
-        app,
-        "POST",
-        &path,
-        admin,
-        change(
-            "teams-independent-grant-001",
-            0,
-            "member",
-            json!([eve["principalId"]]),
-        ),
-    )
-    .await;
-    ok(
-        app,
-        "PUT",
-        &item,
-        admin,
-        change("teams-remove-member-001", 3, "member", json!([])),
-    )
-    .await;
+    let extra = admin
+        .post(
+            &path,
+            change(
+                "teams-independent-grant-001",
+                0,
+                "member",
+                json!([eve.principal_id]),
+            ),
+        )
+        .await
+        .ok();
+    admin
+        .put(
+            &item,
+            change("teams-remove-member-001", 3, "member", json!([])),
+        )
+        .await
+        .ok();
     assert!(
-        call(app, "GET", &path, token, Value::Null)
-            .await
-            .0
-            .is_success(),
+        eve.get(&path).await.status.is_success(),
         "independent Team grant survives removal"
     );
     let archive = format!(
@@ -360,94 +279,74 @@ pub async fn run(
         extra["team"]["teamId"].as_str().unwrap()
     );
     let archive_request = json!({"idempotencyKey":"teams-archive-extra-001","expectedVersion":1,"reason":"Project completed"});
-    let archived = ok(app, "POST", &archive, admin, archive_request.clone()).await;
+    let archived = admin.post(&archive, archive_request.clone()).await.ok();
     assert_eq!(archived["team"]["state"], "archived");
+    assert_eq!(admin.post(&archive, archive_request).await.ok(), archived);
+    eve.get(&path).await.expect(StatusCode::FORBIDDEN);
+    admin
+        .post(
+            &format!("{base}/members"),
+            json!({"principalId":eve.principal_id,"role":"member"}),
+        )
+        .await
+        .ok();
+    admin
+        .put(
+            &item,
+            change(
+                "teams-readd-member-001",
+                4,
+                "member",
+                json!([eve.principal_id]),
+            ),
+        )
+        .await
+        .ok();
+    admin
+        .post(
+            &format!("{base}/members"),
+            json!({"principalId":eve.principal_id,"role":"revoked"}),
+        )
+        .await
+        .ok();
     assert_eq!(
-        ok(app, "POST", &archive, admin, archive_request).await,
-        archived
-    );
-    assert_eq!(
-        call(app, "GET", &path, token, Value::Null).await.0,
-        StatusCode::FORBIDDEN
-    );
-    ok(
-        app,
-        "POST",
-        &format!("{base}/members"),
-        admin,
-        json!({"principalId":eve["principalId"],"role":"member"}),
-    )
-    .await;
-    ok(
-        app,
-        "PUT",
-        &item,
-        admin,
-        change(
-            "teams-readd-member-001",
-            4,
-            "member",
-            json!([eve["principalId"]]),
-        ),
-    )
-    .await;
-    ok(
-        app,
-        "POST",
-        &format!("{base}/members"),
-        admin,
-        json!({"principalId":eve["principalId"],"role":"revoked"}),
-    )
-    .await;
-    assert_eq!(
-        call(app, "GET", &path, token, Value::Null).await.0,
+        eve.get(&path).await.status,
         StatusCode::FORBIDDEN,
         "explicit individual deny overrides Team allow"
     );
-    ok(
-        app,
-        "POST",
-        &format!("{base}/members"),
-        admin,
-        json!({"principalId":eve["principalId"],"role":"member"}),
-    )
-    .await;
-    ok(app,"POST",&format!("{item}/archive"),admin,json!({"idempotencyKey":"teams-archive-main-001","expectedVersion":5,"reason":"Keep individual grant"})).await;
-    assert!(
-        call(app, "GET", &path, token, Value::Null)
-            .await
-            .0
-            .is_success(),
-        "archiving does not remove individual grants"
-    );
-    assert_eq!(
-        call(
-            app,
-            "PUT",
-            &item,
-            admin,
-            change("teams-no-unarchive-001", 6, "member", json!([]))
+    admin
+        .post(
+            &format!("{base}/members"),
+            json!({"principalId":eve.principal_id,"role":"member"}),
         )
         .await
-        .0,
-        StatusCode::BAD_REQUEST
+        .ok();
+    admin.post(&format!("{item}/archive"), json!({"idempotencyKey":"teams-archive-main-001","expectedVersion":5,"reason":"Keep individual grant"})).await.ok();
+    assert!(
+        eve.get(&path).await.status.is_success(),
+        "archiving does not remove individual grants"
     );
+    admin
+        .put(
+            &item,
+            change("teams-no-unarchive-001", 6, "member", json!([])),
+        )
+        .await
+        .expect(StatusCode::BAD_REQUEST);
     for (key, members) in [
         (
             "teams-duplicates-refused-001",
-            json!([eve["principalId"], eve["principalId"]]),
+            json!([eve.principal_id, eve.principal_id]),
         ),
         (
             "teams-too-many-refused-001",
-            Value::Array(vec![eve["principalId"].clone(); 65]),
+            json!(vec![&eve.principal_id; 65]),
         ),
     ] {
-        assert_eq!(
-            call(app, "POST", &path, admin, change(key, 0, "member", members))
-                .await
-                .0,
-            StatusCode::BAD_REQUEST
-        );
+        admin
+            .post(&path, change(key, 0, "member", members))
+            .await
+            .expect(StatusCode::BAD_REQUEST);
     }
     let other = facade
         .provision_space(
@@ -463,10 +362,7 @@ pub async fn run(
         .await
         .unwrap();
     let other_path = format!("/v3/spaces/{}/teams/{team}/history", other.space_id);
-    assert_eq!(
-        call(app, "GET", &other_path, admin, Value::Null).await.0,
-        StatusCode::NOT_FOUND
-    );
+    admin.get(&other_path).await.expect(StatusCode::NOT_FOUND);
     assert!(
         sqlx::query("UPDATE layrs_collaboration.team_versions SET version=version WHERE false")
             .execute(repository.pool())
@@ -479,8 +375,8 @@ pub async fn run(
             .await
             .is_err()
     );
-    limits(app, base, admin, repository, space, &eve["principalId"]).await;
-    let history = ok(app, "GET", &format!("{item}/history"), admin, Value::Null).await;
+    limits(base, admin, repository, space, &eve.principal_id).await;
+    let history = admin.get(&format!("{item}/history")).await.ok();
     let records = history["events"].as_array().unwrap();
     assert_eq!(records.len(), 6);
     for pair in records.windows(2) {
@@ -489,14 +385,10 @@ pub async fn run(
             pair[0]["eventObjectId"]
         );
     }
-    let notices = ok(
-        app,
-        "GET",
-        &format!("{base}/notifications?after={notice_start}"),
-        admin,
-        Value::Null,
-    )
-    .await;
+    let notices = admin
+        .get(&format!("{base}/notifications?after={notice_start}"))
+        .await
+        .ok();
     let team_notices: Vec<_> = notices["notifications"]
         .as_array()
         .unwrap()
@@ -510,15 +402,15 @@ pub async fn run(
     eprintln!(
         "Teams: exact rights, epoch revocation, idempotence, concurrent CAS, immutable audit and bounds passed"
     );
+    eve
 }
 
 async fn limits(
-    app: &Router,
     base: &str,
-    admin: &str,
+    admin: &Api,
     repository: &PgV3Repository,
     space: &SpaceId,
-    member: &Value,
+    member: &PrincipalId,
 ) {
     let path = format!("{base}/teams");
     let mut added = Vec::new();
@@ -535,24 +427,22 @@ async fn limits(
             .fetch_one(repository.pool())
             .await
             .unwrap();
-        let (status, result) = call(
-            app,
-            "POST",
-            &path,
-            admin,
-            change(
-                &format!("teams-policy-capacity-{index:03}"),
-                0,
-                "member",
-                json!([member]),
-            ),
-        )
-        .await;
-        if status.is_success() {
-            added.push(result);
+        let reply = admin
+            .post(
+                &path,
+                change(
+                    &format!("teams-policy-capacity-{index:03}"),
+                    0,
+                    "member",
+                    json!([member]),
+                ),
+            )
+            .await;
+        if reply.status.is_success() {
+            added.push(reply.body);
         } else {
-            assert_eq!(status, StatusCode::BAD_REQUEST);
-            assert_eq!(result["error"]["code"], "invalid_descriptor");
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+            assert_eq!(reply.body["error"]["code"], "invalid_descriptor");
             let policies:i64=sqlx::query_scalar("SELECT count(*) FROM policy_set_entries e JOIN spaces s ON s.space_id=e.space_id AND s.current_policy_set_id=e.policy_set_id WHERE s.space_id=$1").bind(space.as_str()).fetch_one(repository.pool()).await.unwrap();
             assert_eq!(policies, 32);
             let after: (String, i64) = sqlx::query_as(
@@ -574,46 +464,43 @@ async fn limits(
     }
     assert!(rejected);
     for (index, team) in added.iter().enumerate() {
-        ok(app,"POST",&format!("{path}/{}/archive",team["team"]["teamId"].as_str().unwrap()),admin,json!({"idempotencyKey":format!("teams-capacity-archive-{index:03}"),"expectedVersion":1,"reason":"Release policy capacity"})).await;
+        admin.post(&format!("{path}/{}/archive",team["team"]["teamId"].as_str().unwrap()), json!({"idempotencyKey":format!("teams-capacity-archive-{index:03}"),"expectedVersion":1,"reason":"Release policy capacity"})).await.ok();
     }
-    let count = ok(app, "GET", &path, admin, Value::Null).await["teams"]
+    let count = admin.get(&path).await.ok()["teams"]
         .as_array()
         .unwrap()
         .len();
     for index in count..32 {
-        ok(
-            app,
-            "POST",
+        admin
+            .post(
+                &path,
+                change(
+                    &format!("teams-empty-capacity-{index:03}"),
+                    0,
+                    "auditor",
+                    json!([]),
+                ),
+            )
+            .await
+            .ok();
+    }
+    let overflow = admin
+        .post(
             &path,
-            admin,
-            change(
-                &format!("teams-empty-capacity-{index:03}"),
-                0,
-                "auditor",
-                json!([]),
-            ),
+            change("teams-thirty-third-refused", 0, "member", json!([])),
         )
         .await;
-    }
-    let overflow = call(
-        app,
-        "POST",
-        &path,
-        admin,
-        change("teams-thirty-third-refused", 0, "member", json!([])),
-    )
-    .await;
-    assert_eq!(overflow.0, StatusCode::BAD_REQUEST);
-    assert_eq!(overflow.1["error"]["code"], "invalid_descriptor");
+    assert_eq!(overflow.status, StatusCode::BAD_REQUEST);
+    assert_eq!(overflow.body["error"]["code"], "invalid_descriptor");
     assert_eq!(
-        ok(app, "GET", &path, admin, Value::Null).await["teams"]
+        admin.get(&path).await.ok()["teams"]
             .as_array()
             .unwrap()
             .len(),
         32
     );
     // Leave a real active grant for the restoration drill, not only archives.
-    let teams = ok(app, "GET", &path, admin, Value::Null).await;
+    let teams = admin.get(&path).await.ok();
     let active = teams["teams"]
         .as_array()
         .unwrap()
@@ -621,20 +508,19 @@ async fn limits(
         .find(|t| t["state"] == "active")
         .unwrap();
     let item = format!("{path}/{}", active["teamId"].as_str().unwrap());
-    let active = ok(
-        app,
-        "PUT",
-        &item,
-        admin,
-        change(
-            "teams-retained-active-grant-001",
-            active["version"].as_u64().unwrap() as u32,
-            "member",
-            json!([member]),
-        ),
-    )
-    .await;
-    let before = ok(app, "GET", &path, admin, Value::Null).await;
+    let active = admin
+        .put(
+            &item,
+            change(
+                "teams-retained-active-grant-001",
+                active["version"].as_u64().unwrap() as u32,
+                "member",
+                json!([member]),
+            ),
+        )
+        .await
+        .ok();
+    let before = admin.get(&path).await.ok();
     let id = active["team"]["teamId"].as_str().unwrap();
     // Rebuild a deliberately stale projection from the immutable ordered ledger.
     sqlx::query("UPDATE layrs_collaboration.space_teams SET current_version=1 WHERE team_id=$1")
@@ -662,7 +548,7 @@ async fn limits(
     }
     tx.commit().await.unwrap();
     assert_eq!(
-        ok(app, "GET", &path, admin, Value::Null).await,
+        admin.get(&path).await.ok(),
         before,
         "reconstructible display projection; current PolicySet remains authority"
     );

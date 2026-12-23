@@ -47,41 +47,34 @@ async fn inputs(repository: &PgV3Repository, space: &SpaceId) -> MergeObjects {
     objects
 }
 
-async fn approve(app: &Router, path: &str, reviewer: &str, version: u64, key: &str) {
-    ok(app,"POST",&format!("{path}/actions"),reviewer,json!({"idempotencyKey":key,"version":version,"action":"approve","body":"Reviewed exact recomputed result","anchor":null,"replyTo":null})).await;
+async fn approve(path: &str, reviewer: &Api, version: u64, key: &str) {
+    reviewer.post(&format!("{path}/actions"), json!({"idempotencyKey":key,"version":version,"action":"approve","body":"Reviewed exact recomputed result","anchor":null,"replyTo":null})).await.ok();
 }
 async fn prove(
-    app: &Router,
     base: &str,
-    runner: &str,
+    runner: &Api,
     step: &Step,
     recipe: &Value,
     key: &str,
 ) -> ProductEnvelope {
-    let run = ok(
-        app,
-        "POST",
-        &format!("{base}/runs"),
-        runner,
-        json!({"idempotencyKey":key,"stepId":step.id(),"recipeObjectId":recipe}),
-    )
-    .await;
-    ok(
-        app,
-        "POST",
-        &format!("{base}/runs/{}/complete", run["runId"].as_str().unwrap()),
-        runner,
-        json!({"outcome":"passed","log":"review target advance exact Step fixture"}),
-    )
-    .await;
-    let detail = ok(
-        app,
-        "GET",
-        &format!("{base}/runs/{}", run["runId"].as_str().unwrap()),
-        runner,
-        Value::Null,
-    )
-    .await;
+    let run = runner
+        .post(
+            &format!("{base}/runs"),
+            json!({"idempotencyKey":key,"stepId":step.id(),"recipeObjectId":recipe}),
+        )
+        .await
+        .ok();
+    runner
+        .post(
+            &format!("{base}/runs/{}/complete", run["runId"].as_str().unwrap()),
+            json!({"outcome":"passed","log":"review target advance exact Step fixture"}),
+        )
+        .await
+        .ok();
+    let detail = runner
+        .get(&format!("{base}/runs/{}", run["runId"].as_str().unwrap()))
+        .await
+        .ok();
     assert_eq!(detail["stepId"], step.id().as_str());
     let product: ProductEnvelope = serde_json::from_value(detail["product"].clone()).unwrap();
     product.verify_identity().unwrap();
@@ -129,11 +122,10 @@ async fn admit(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
-    app: &Router,
     base: &str,
-    admin: &str,
-    reviewer: &str,
-    runner: &str,
+    admin: &Api,
+    reviewer: &Api,
+    runner: &Api,
     repository: &PgV3Repository,
     facade: &ProductionV3Facade,
     principal: &AuthenticatedPrincipal,
@@ -150,11 +142,11 @@ pub async fn run(
     )
     .unwrap();
     admit(facade, principal, &before, &proposed, "target-old-admit").await;
-    let old=ok(app,"POST",&format!("{base}/reviews"),admin,json!({"idempotencyKey":"target-old-proposal-001","layerId":layer,"proposedStepId":proposed.id(),"title":"Proposal before another integration","participants":[],"expectedVersion":0})).await;
+    let old = admin.post(&format!("{base}/reviews"), json!({"idempotencyKey":"target-old-proposal-001","layerId":layer,"proposedStepId":proposed.id(),"title":"Proposal before another integration","participants":[],"expectedVersion":0})).await.ok();
     let old_path = format!("{base}/reviews/{}", old["reviewId"].as_str().unwrap());
-    approve(app, &old_path, reviewer, 1, "target-old-approval-001").await;
-    prove(app, base, runner, &proposed, recipe, "target-old-proof-001").await;
-    let comment=ok(app,"POST",&format!("{old_path}/actions"),reviewer,json!({"idempotencyKey":"target-old-comment-001","version":1,"action":"comment","body":"Keep this original line anchor","anchor":{"path":"docs/readme.txt","startLine":1,"endLine":1},"replyTo":null})).await;
+    approve(&old_path, reviewer, 1, "target-old-approval-001").await;
+    prove(base, runner, &proposed, recipe, "target-old-proof-001").await;
+    let comment = reviewer.post(&format!("{old_path}/actions"), json!({"idempotencyKey":"target-old-comment-001","version":1,"action":"comment","body":"Keep this original line anchor","anchor":{"path":"docs/readme.txt","startLine":1,"endLine":1},"replyTo":null})).await.ok();
     // A separately reviewed integration deletes the file while the first review waits.
     let empty = Tree::new(vec![]).unwrap();
     if load_space_descriptor(repository.pool(), space, &object_id(empty.id().as_str()))
@@ -174,17 +166,10 @@ pub async fn run(
     }
     let moved = Step::new(vec![head.clone()], empty.id().clone()).unwrap();
     admit(facade, principal, &before, &moved, "target-moved-admit").await;
-    let competing=ok(app,"POST",&format!("{base}/reviews"),admin,json!({"idempotencyKey":"target-competing-proposal","layerId":layer,"proposedStepId":moved.id(),"title":"Independent deletion","participants":[],"expectedVersion":0})).await;
+    let competing = admin.post(&format!("{base}/reviews"), json!({"idempotencyKey":"target-competing-proposal","layerId":layer,"proposedStepId":moved.id(),"title":"Independent deletion","participants":[],"expectedVersion":0})).await.ok();
     let competing_path = format!("{base}/reviews/{}", competing["reviewId"].as_str().unwrap());
-    approve(
-        app,
-        &competing_path,
-        reviewer,
-        1,
-        "target-competing-approve",
-    )
-    .await;
-    prove(app, base, runner, &moved, recipe, "target-competing-proof").await;
+    approve(&competing_path, reviewer, 1, "target-competing-approve").await;
+    prove(base, runner, &moved, recipe, "target-competing-proof").await;
     assert_eq!(
         facade
             .transact(
@@ -202,7 +187,7 @@ pub async fn run(
             .status,
         ReceiptStatus::Applied
     );
-    let stale = ok(app, "GET", &old_path, admin, Value::Null).await;
+    let stale = admin.get(&old_path).await.ok();
     assert_eq!(stale["decisionState"]["state"], "stale");
     assert_eq!(stale["decisionState"]["allowsIntegration"], false);
     let refused = facade
@@ -252,48 +237,36 @@ pub async fn run(
     )
     .await;
     let gate_path = format!("{base}/layers/{layer}/gates/evaluate");
-    let review_required = ok(
-        app,
-        "POST",
-        &gate_path,
-        admin,
-        json!({"stepId":plan.step().id()}),
-    )
-    .await;
+    let review_required = admin
+        .post(&gate_path, json!({"stepId":plan.step().id()}))
+        .await
+        .ok();
     assert_eq!(review_required["outcome"], "failed");
     assert_eq!(
         review_required["rejection"]["message"],
         "current Step, target View and policy require a review"
     );
-    let newer=ok(app,"POST",&format!("{old_path}/versions"),admin,json!({"idempotencyKey":"target-recomputed-version","layerId":layer,"proposedStepId":plan.step().id(),"title":"Recomputed after target advanced","participants":[],"expectedVersion":1})).await;
+    let newer = admin.post(&format!("{old_path}/versions"), json!({"idempotencyKey":"target-recomputed-version","layerId":layer,"proposedStepId":plan.step().id(),"title":"Recomputed after target advanced","participants":[],"expectedVersion":1})).await.ok();
     assert_eq!(newer["version"], 2);
-    let detail = ok(app, "GET", &old_path, admin, Value::Null).await;
+    let detail = admin.get(&old_path).await.ok();
     assert_eq!(detail["versions"][0], old);
     assert_eq!(detail["decisionState"]["state"], "pending");
     assert!(detail["actions"].as_array().unwrap().contains(&comment));
-    let approval_required = ok(
-        app,
-        "POST",
-        &gate_path,
-        admin,
-        json!({"stepId":plan.step().id()}),
-    )
-    .await;
+    let approval_required = admin
+        .post(&gate_path, json!({"stepId":plan.step().id()}))
+        .await
+        .ok();
     assert_eq!(approval_required["outcome"], "failed");
     assert_eq!(
         approval_required["rejection"]["message"],
         "review has insufficient current approvals"
     );
-    approve(app, &old_path, reviewer, 2, "target-recomputed-approve").await;
+    approve(&old_path, reviewer, 2, "target-recomputed-approve").await;
     // The old Proof and the competing Proof still cannot cover the new result.
-    let missing_proof = ok(
-        app,
-        "POST",
-        &gate_path,
-        admin,
-        json!({"stepId":plan.step().id()}),
-    )
-    .await;
+    let missing_proof = admin
+        .post(&gate_path, json!({"stepId":plan.step().id()}))
+        .await
+        .ok();
     assert_eq!(missing_proof["outcome"], "failed");
     assert_eq!(
         missing_proof["rejection"]["message"],
@@ -320,23 +293,11 @@ pub async fn run(
         refused.receipt().rejections[0].message,
         "missing fresh passing Proof for exact Step, recipe and policy"
     );
-    let combined_proof = prove(
-        app,
-        base,
-        runner,
-        plan.step(),
-        recipe,
-        "target-recomputed-proof",
-    )
-    .await;
-    let evaluation = ok(
-        app,
-        "POST",
-        &gate_path,
-        admin,
-        json!({"stepId":plan.step().id()}),
-    )
-    .await;
+    let combined_proof = prove(base, runner, plan.step(), recipe, "target-recomputed-proof").await;
+    let evaluation = admin
+        .post(&gate_path, json!({"stepId":plan.step().id()}))
+        .await
+        .ok();
     assert_eq!(evaluation["outcome"], "passed");
     let ProductEnvelope::GateEvaluation { record, .. } =
         serde_json::from_value(evaluation["product"].clone()).unwrap()
@@ -366,7 +327,7 @@ pub async fn run(
         .await
         .unwrap();
     assert_eq!(accepted.receipt().status, ReceiptStatus::Applied);
-    let detail = ok(app, "GET", &old_path, admin, Value::Null).await;
+    let detail = admin.get(&old_path).await.ok();
     assert_eq!(detail["lifecycle"], "integrated");
     assert_eq!(detail["integration"]["record"]["version"], 2);
     assert_eq!(
@@ -378,5 +339,5 @@ pub async fn run(
         accepted.receipt().transaction_id.as_str()
     );
     assert!(detail["actions"].as_array().unwrap().contains(&comment));
-    review_interference::run(app, admin, reviewer, runner, repository, facade, principal).await;
+    review_interference::run(admin, reviewer, runner, repository, facade, principal).await;
 }

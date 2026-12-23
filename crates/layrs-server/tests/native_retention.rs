@@ -1,44 +1,26 @@
 //! Real PostgreSQL metadata audit: no business row or filesystem byte changes.
+#[path = "support/installation.rs"]
+mod installation;
 #[path = "support/retention_exclusion.rs"]
 mod retention_exclusion;
+use installation::{Database, variables};
 use layrs_server::{
     config::ServerConfig,
     identity::random_secret,
-    installation,
+    installation::initialize,
     retention::{AuditLimits, audit},
 };
-use sqlx::{
-    Executor, PgPool, Row,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::{ConnectOptions, Executor, PgPool, Row, postgres::PgPoolOptions};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    str::FromStr,
 };
 
 #[tokio::test]
 #[ignore = "requires explicitly isolated PostgreSQL administrator endpoint"]
 async fn retention_observes_catalogue_missing_and_prepared_files_without_mutation() {
-    let options =
-        PgConnectOptions::from_str(&std::env::var("LAYRS_TEST_DATABASE_URL").unwrap()).unwrap();
-    let admin = PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let suffix = uuid::Uuid::new_v4().simple().to_string();
-    let database = format!("layrs_retention_{suffix}");
-    let reader = format!("retention_reader_{suffix}");
-    admin
-        .execute(format!("CREATE DATABASE {database}").as_str())
-        .await
-        .unwrap();
-    let pool = PgPoolOptions::new()
-        .max_connections(3)
-        .connect_with(options.clone().database(&database))
-        .await
-        .unwrap();
+    let mut database = Database::create("retention").await;
+    let pool = database.connect(3).await;
     #[cfg(windows)]
     let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -47,30 +29,11 @@ async fn retention_observes_catalogue_missing_and_prepared_files_without_mutatio
         .join("tmp");
     #[cfg(not(windows))]
     let parent = std::env::temp_dir();
-    let root = parent.join(&database);
+    let root = parent.join(&database.name);
     std::fs::create_dir_all(root.join("staging")).unwrap();
-    let config = ServerConfig::parse(&BTreeMap::from([
-        (
-            "LAYRS_PUBLIC_URL".into(),
-            "https://retention.example".into(),
-        ),
-        ("LAYRS_DATABASE_URL".into(), "postgres://unused".into()),
-        ("LAYRS_CAS_ROOT".into(), root.display().to_string()),
-        (
-            "LAYRS_DEPLOYMENT_ID".into(),
-            "deployment:retention-test".into(),
-        ),
-        ("LAYRS_STORE_ID".into(), "store:retention-test".into()),
-        ("LAYRS_SIGNING_KEY".into(), random_secret()),
-        ("LAYRS_BOOTSTRAP_SECRET".into(), random_secret()),
-    ]))
-    .unwrap();
-    installation::initialize(&pool, &config).await.unwrap();
-    let writer: String =
-        sqlx::query_scalar("SELECT writer_role_name FROM schema_metadata WHERE singleton_id=1")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let config = ServerConfig::parse(&variables("retention", &root, &[])).unwrap();
+    initialize(&pool, &config).await.unwrap();
+    database.writer(&pool).await;
     for (hex, expected, contents) in [
         ('a', 4, Some(b"kept".as_slice())),
         ('b', 5, None),
@@ -90,32 +53,21 @@ async fn retention_observes_catalogue_missing_and_prepared_files_without_mutatio
     std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
     std::fs::write(pending, b"possibly-prepared-before-commit").unwrap();
     std::fs::write(root.join("staging/in-progress.upload"), b"pending-upload").unwrap();
-    let password = random_secret();
-    admin
-        .execute(format!("CREATE ROLE {reader} LOGIN PASSWORD '{password}'").as_str())
-        .await
-        .unwrap();
+    let reader = database.login("retention_reader").await;
     for schema in [
         "public",
         "layrs_identity",
         "layrs_collaboration",
         "layrs_migrations",
     ] {
-        pool.execute(format!("GRANT USAGE ON SCHEMA {schema} TO {reader}").as_str())
-            .await
-            .unwrap();
-        pool.execute(format!("GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {reader}").as_str())
-            .await
-            .unwrap();
+        for right in ["USAGE ON", "SELECT ON ALL TABLES IN"] {
+            let grant = format!("GRANT {right} SCHEMA {schema} TO {}", reader.get_username());
+            pool.execute(grant.as_str()).await.unwrap();
+        }
     }
     let read_pool = PgPoolOptions::new()
         .max_connections(2)
-        .connect_with(
-            options
-                .database(&database)
-                .username(&reader)
-                .password(&password),
-        )
+        .connect_with(reader.clone())
         .await
         .unwrap();
     let can_write: bool =
@@ -137,11 +89,7 @@ async fn retention_observes_catalogue_missing_and_prepared_files_without_mutatio
     assert_eq!(report.missing_files.len(), 1);
     assert_eq!(report.size_mismatches.len(), 1);
     assert_eq!(report.files_to_examine.len(), 2);
-    let mut command_url =
-        url::Url::parse(&std::env::var("LAYRS_TEST_DATABASE_URL").unwrap()).unwrap();
-    command_url.set_path(&database);
-    command_url.set_username(&reader).unwrap();
-    command_url.set_password(Some(&password)).unwrap();
+    let command_url = reader.to_url_lossy();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_layrs-server"))
         .arg("retention-audit")
         .env("LAYRS_DATABASE_URL", command_url.as_str())
@@ -188,7 +136,7 @@ async fn retention_observes_catalogue_missing_and_prepared_files_without_mutatio
         .await
         .is_err()
     );
-    let outside = parent.join(format!("layrs-retention-outside-{suffix}"));
+    let outside = parent.join(format!("{}-outside", database.name));
     std::fs::create_dir(&outside).unwrap();
     std::fs::write(outside.join("sentinel"), b"untouched").unwrap();
     let link = root.join("redirect");
@@ -260,19 +208,7 @@ async fn retention_observes_catalogue_missing_and_prepared_files_without_mutatio
     assert_eq!(table_fingerprints(&pool).await, before_preflight_tables);
     read_pool.close().await;
     pool.close().await;
-    admin
-        .execute(format!("DROP DATABASE {database}").as_str())
-        .await
-        .unwrap();
-    admin
-        .execute(format!("DROP ROLE {reader}").as_str())
-        .await
-        .unwrap();
-    admin
-        .execute(format!("DROP ROLE {writer}").as_str())
-        .await
-        .unwrap();
-    admin.close().await;
+    database.drop().await;
     std::fs::remove_dir_all(root).unwrap();
     std::fs::remove_dir_all(outside).unwrap();
 }

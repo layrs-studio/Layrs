@@ -19,6 +19,8 @@ mod destination_drill;
 mod durable_download_drill;
 #[path = "support/empty_project_clone_drill.rs"]
 mod empty_project_clone_drill;
+#[path = "support/installation.rs"]
+mod installation;
 #[path = "support/unchanged_drill.rs"]
 mod unchanged_drill;
 
@@ -71,23 +73,14 @@ async fn server_restart_child() {
 fn publication_restart_child() {
     publication_restart_drill::child();
 }
+use installation::Installation;
 use layrs_client_core::native_scm::{NativeDevicePoll, NativeRemote, NativeWorkspace};
 use layrs_core::scm::OperationKind;
-use layrs_server::{
-    config::ServerConfig,
-    identity::{BootstrapRequest, PgIdentity, random_secret},
-    installation,
-    v3::*,
-};
+use layrs_server::v3::*;
 use layrs_store_local::scm_v1::materialize::{MaterializationFaults, MaterializationPoint};
-use layrs_store_server::v3::{
-    CapabilityCodec, CasLimits, CatalogedFsCas, EventCursorCodec, FsServerCas, PgPolicyAuthorizer,
-    PgV3Repository,
-};
 use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
 use sqlx::ConnectOptions;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use std::{collections::BTreeMap, str::FromStr, sync::Arc};
+use std::sync::Arc;
 struct FailAt(MaterializationPoint);
 impl MaterializationFaults for FailAt {
     fn check(&self, point: MaterializationPoint) -> std::io::Result<()> {
@@ -102,25 +95,6 @@ impl MaterializationFaults for FailAt {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires LAYRS_TEST_DATABASE_URL disposable PostgreSQL administrator endpoint"]
 async fn two_native_clients_publish_clone_receive_divergence_and_local_operations() {
-    let options = PgConnectOptions::from_str(
-        &std::env::var("LAYRS_TEST_DATABASE_URL").expect("set disposable admin URL"),
-    )
-    .unwrap();
-    let admin = PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let db = format!("layrs_clients_test_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE DATABASE {db}"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let maintenance = PgPoolOptions::new()
-        .max_connections(12)
-        .connect_with(options.clone().database(&db))
-        .await
-        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let origin = format!("https://{address}");
@@ -132,137 +106,51 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
     )
     .await
     .unwrap();
-    let secret = random_secret();
-    let root = std::env::temp_dir().join(&db);
-    let config = ServerConfig::parse(&BTreeMap::from([
-        ("LAYRS_PUBLIC_URL".into(), origin.clone()),
-        ("LAYRS_ALLOW_LOOPBACK_HTTP".into(), "true".into()),
-        ("LAYRS_SERVER_ADDR".into(), address.to_string()),
-        ("LAYRS_DATABASE_URL".into(), "postgres://unused".into()),
-        ("LAYRS_CAS_ROOT".into(), root.display().to_string()),
-        ("LAYRS_DEPLOYMENT_ID".into(), "deployment:sync-test".into()),
-        ("LAYRS_STORE_ID".into(), "store:sync-test".into()),
-        ("LAYRS_SIGNING_KEY".into(), random_secret()),
-        ("LAYRS_BOOTSTRAP_SECRET".into(), secret.clone()),
-    ]))
-    .unwrap();
-    installation::initialize(&maintenance, &config)
-        .await
-        .unwrap();
-    let runtime = format!("layrs_runtime_{}", uuid::Uuid::new_v4().simple());
-    let runtime_password = random_secret();
-    sqlx::query(&format!(
-        "CREATE ROLE {runtime} LOGIN PASSWORD '{runtime_password}'"
-    ))
-    .execute(&admin)
-    .await
-    .unwrap();
-    let writer: String =
-        sqlx::query_scalar("SELECT writer_role_name FROM schema_metadata WHERE singleton_id=1")
-            .fetch_one(&maintenance)
-            .await
-            .unwrap();
-    sqlx::query(&format!("GRANT {writer} TO {runtime}"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let pool = PgPoolOptions::new()
-        .max_connections(12)
-        .connect_with(
-            options
-                .database(&db)
-                .username(&runtime)
-                .password(&runtime_password),
-        )
-        .await
-        .unwrap();
-    let identity = Arc::new(
-        PgIdentity::new(
-            pool.clone(),
-            config.deployment_id.clone(),
-            config.public_url.as_str().into(),
-        )
-        .await
-        .unwrap(),
-    );
-    let session = identity
-        .bootstrap(BootstrapRequest {
-            secret,
-            login: "alice@example.com".into(),
-            password: "correct horse battery staple".into(),
-            display_name: "Alice".into(),
-        })
-        .await
-        .unwrap();
+    let server = Installation::new(
+        "clients",
+        &[
+            ("LAYRS_PUBLIC_URL", &origin),
+            ("LAYRS_ALLOW_LOOPBACK_HTTP", "true"),
+            ("LAYRS_SERVER_ADDR", &address.to_string()),
+        ],
+    )
+    .await;
+    let session = server.bootstrap().await;
+    let clients = server.root.with_extension("clients");
     if std::env::var_os("LAYRS_TEST_SERVER_RESTART_ONLY").is_some() {
         // Release the fixture listener; each child binds the same pinned TLS origin.
         drop(listener);
         let settings = server_restart_drill::Settings {
-            database_url: pool.connect_options().to_url_lossy().to_string(),
+            database_url: server.pool.connect_options().to_url_lossy().to_string(),
             origin: origin.clone(),
             address: address.to_string(),
-            cas_root: root.clone(),
-            deployment: config.deployment_id.clone(),
-            store: config.store_id.clone(),
-            signing_key: config.signing_key.clone(),
+            cas_root: server.root.clone(),
+            deployment: server.config.deployment_id.clone(),
+            store: server.config.store_id.clone(),
+            signing_key: server.config.signing_key.clone(),
             ca: ca.clone(),
             tls_key: cert.key_pair.serialize_pem(),
             phase: 0,
         };
-        let clients = root.with_extension("clients");
         let child_root = clients.clone();
         let result = tokio::task::spawn_blocking(move || {
             server_restart_drill::run(settings, session.access_token, &child_root)
         })
         .await;
-        pool.close().await;
-        maintenance.close().await;
-        sqlx::query(&format!("DROP DATABASE {db} WITH (FORCE)"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        sqlx::query(&format!("DROP ROLE {runtime}"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        admin.close().await;
-        for path in [&root, &clients] {
-            assert_eq!(path.parent(), Some(std::env::temp_dir().as_path()));
-            if path.exists() {
-                std::fs::remove_dir_all(path).unwrap();
-            }
+        server.close().await;
+        if clients.exists() {
+            std::fs::remove_dir_all(clients).unwrap();
         }
         result.expect("server process restart fixture failed; child output withheld");
         return;
     }
-    let cas = Arc::new(CatalogedFsCas::new(
-        config.store_id.clone(),
-        FsServerCas::open(&root, CasLimits::default())
-            .await
-            .unwrap(),
-    ));
-    let repository = PgV3Repository::new(
-        pool.clone(),
-        cas.clone(),
-        CapabilityCodec::new(&config.signing_key).unwrap(),
-        Arc::new(PgPolicyAuthorizer::new(pool.clone(), cas)),
-    );
-    let facade = ProductionV3Facade::new(
-        repository.clone(),
-        identity.clone(),
-        EventCursorCodec::new(&config.signing_key).unwrap(),
-        config.public_url.clone(),
-    );
+    let repository = server.repository().await;
     let short_plans = router(V3HttpState::new(
         Arc::new(
-            ProductionV3Facade::new(
-                repository.clone(),
-                identity.clone(),
-                EventCursorCodec::new(&config.signing_key).unwrap(),
-                config.public_url.clone(),
-            )
-            .with_plan_lifetime_seconds(3)
-            .unwrap(),
+            server
+                .facade(&repository)
+                .with_plan_lifetime_seconds(3)
+                .unwrap(),
         ),
         V3HttpLimits::default(),
     ));
@@ -276,114 +164,103 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
     let minimum = interrupt_min_bytes.clone();
     let lose = lose_response.clone();
     let corrupt = corrupt_download.clone();
-    let app = router(V3HttpState::new(Arc::new(facade), V3HttpLimits::default()))
-        .merge(identity.as_ref().clone().router())
-        .merge(layrs_server::collaboration::router(
-            layrs_server::collaboration::CollaborationHttpState::new(repository, identity.clone()),
-        ))
-        .layer(axum::middleware::from_fn(
-            move |request: axum::extract::Request, next: axum::middleware::Next| {
-                let lose = lose.clone();
-                let corrupt = corrupt.clone();
-                let interrupted = interrupted.clone();
-                let resumed = resumed.clone();
-                let minimum = minimum.clone();
-                async move {
-                    let path = request.uri().path().to_owned();
-                    if path == "/v3/transfers/downloads"
-                        && request
-                            .headers()
-                            .get("range")
-                            .and_then(|v| v.to_str().ok())
-                            .is_some_and(|value| !value.starts_with("bytes=0-"))
-                    {
-                        resumed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    let response = next.run(request).await;
-                    if path == "/v3/transfers/downloads"
-                        && response
-                            .headers()
-                            .get("content-length")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|v| v.parse::<usize>().ok())
-                            .unwrap_or(0)
-                            >= minimum.load(std::sync::atomic::Ordering::SeqCst)
-                        && interrupted
-                            .fetch_update(
-                                std::sync::atomic::Ordering::SeqCst,
-                                std::sync::atomic::Ordering::SeqCst,
-                                |value| value.checked_sub(1),
-                            )
-                            .is_ok()
-                    {
-                        let (parts, body) = response.into_parts();
-                        let bytes = axum::body::to_bytes(body, 64 * 1024 * 1024).await.unwrap();
-                        let prefix = bytes.slice(..(bytes.len() / 2).max(1));
-                        let stream =
-                            futures_util::stream::unfold(Some(prefix), |value| async move {
-                                match value {
-                                    Some(bytes) => Some((Ok::<_, std::io::Error>(bytes), None)),
-                                    None => {
-                                        tokio::time::sleep(std::time::Duration::from_millis(20))
-                                            .await;
-                                        Some((
-                                            Err(std::io::Error::other("injected transport cut")),
-                                            None,
-                                        ))
-                                    }
-                                }
-                            });
-                        return axum::response::Response::from_parts(
-                            parts,
-                            axum::body::Body::from_stream(stream),
-                        );
-                    }
-                    if response.status().is_server_error() {
-                        eprintln!("Native test backend failure: {} {path}", response.status());
-                    }
-                    if (path.ends_with("/transactions")
-                        || path.ends_with("/path-patches")
-                        || (path.contains("/path-patches/scoped/") && path.ends_with("/finalize")))
-                        && lose.swap(false, std::sync::atomic::Ordering::SeqCst)
-                    {
-                        return axum::response::Response::builder()
-                            .status(502)
-                            .body(axum::body::Body::empty())
-                            .unwrap();
-                    }
-                    if path == "/v3/transfers/downloads"
-                        && corrupt.swap(false, std::sync::atomic::Ordering::SeqCst)
-                    {
-                        let (parts, body) = response.into_parts();
-                        let mut bytes = axum::body::to_bytes(body, 64 * 1024 * 1024)
-                            .await
-                            .unwrap()
-                            .to_vec();
-                        if !bytes.is_empty() {
-                            bytes[0] ^= 0x20;
-                        }
-                        return axum::response::Response::from_parts(
-                            parts,
-                            axum::body::Body::from(bytes),
-                        );
-                    }
-                    response
+    let app = server.router(&repository).layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let lose = lose.clone();
+            let corrupt = corrupt.clone();
+            let interrupted = interrupted.clone();
+            let resumed = resumed.clone();
+            let minimum = minimum.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                if path == "/v3/transfers/downloads"
+                    && request
+                        .headers()
+                        .get("range")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|value| !value.starts_with("bytes=0-"))
+                {
+                    resumed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
-            },
-        ));
+                let response = next.run(request).await;
+                if path == "/v3/transfers/downloads"
+                    && response
+                        .headers()
+                        .get("content-length")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0)
+                        >= minimum.load(std::sync::atomic::Ordering::SeqCst)
+                    && interrupted
+                        .fetch_update(
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                            |value| value.checked_sub(1),
+                        )
+                        .is_ok()
+                {
+                    let (parts, body) = response.into_parts();
+                    let bytes = axum::body::to_bytes(body, 64 * 1024 * 1024).await.unwrap();
+                    let prefix = bytes.slice(..(bytes.len() / 2).max(1));
+                    let stream = futures_util::stream::unfold(Some(prefix), |value| async move {
+                        match value {
+                            Some(bytes) => Some((Ok::<_, std::io::Error>(bytes), None)),
+                            None => {
+                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                Some((Err(std::io::Error::other("injected transport cut")), None))
+                            }
+                        }
+                    });
+                    return axum::response::Response::from_parts(
+                        parts,
+                        axum::body::Body::from_stream(stream),
+                    );
+                }
+                if response.status().is_server_error() {
+                    eprintln!("Native test backend failure: {} {path}", response.status());
+                }
+                if (path.ends_with("/transactions")
+                    || path.ends_with("/path-patches")
+                    || (path.contains("/path-patches/scoped/") && path.ends_with("/finalize")))
+                    && lose.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return axum::response::Response::builder()
+                        .status(502)
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                }
+                if path == "/v3/transfers/downloads"
+                    && corrupt.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let (parts, body) = response.into_parts();
+                    let mut bytes = axum::body::to_bytes(body, 64 * 1024 * 1024)
+                        .await
+                        .unwrap()
+                        .to_vec();
+                    if !bytes.is_empty() {
+                        bytes[0] ^= 0x20;
+                    }
+                    return axum::response::Response::from_parts(
+                        parts,
+                        axum::body::Body::from(bytes),
+                    );
+                }
+                response
+            }
+        },
+    ));
     let (app, cancellation_probe) = cancellation_drill::wrap(app);
     let (app, publication_probe) = publication_cancellation_drill::wrap(app);
     let (app, rewrite_probe) = rewrite_client_drill::wrap(app);
     let (app, unchanged_probe) = unchanged_drill::wrap(app);
     let (app, expiry_probe) = transfer_expiry_drill::wrap(app, short_plans);
     let (app, restart_probe) = publication_restart_drill::wrap(app);
-    let server = tokio::spawn(async move {
+    let serving = tokio::spawn(async move {
         axum_server::from_tcp_rustls(listener.into_std().unwrap(), tls)
             .serve(app.into_make_service())
             .await
             .unwrap()
     });
-    let clients = root.with_extension("clients");
     std::fs::create_dir_all(clients.join("alice")).unwrap();
     std::fs::create_dir_all(clients.join("bob")).unwrap();
     std::fs::create_dir_all(clients.join("corrupt")).unwrap();
@@ -413,7 +290,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         let logged = NativeRemote::login(
             &origin,
             "alice@example.com",
-            "correct horse battery staple",
+            installation::PASSWORD,
             Some(ca.as_bytes()),
         )
         .unwrap();
@@ -938,26 +815,13 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         Err(failure) => {
             // Release only this UUID fixture, even when a volume/adversarial
             // scenario panics. Never leave its database writer role behind.
-            server.abort();
-            pool.close().await;
-            maintenance.close().await;
-            sqlx::query(&format!("DROP DATABASE {db} WITH (FORCE)"))
-                .execute(&admin)
-                .await
-                .unwrap();
-            sqlx::query(&format!("DROP ROLE {runtime}"))
-                .execute(&admin)
-                .await
-                .unwrap();
-            admin.close().await;
-            assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
-            assert_eq!(clients, root.with_extension("clients"));
-            std::fs::remove_dir_all(&root).unwrap();
+            serving.abort();
+            server.close().await;
             std::fs::remove_dir_all(&clients).unwrap();
             panic!("native client fixture failed: {failure}");
         }
     };
-    let op_count:i64=sqlx::query_scalar("SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name='operations'").fetch_one(&pool).await.unwrap();
+    let op_count:i64=sqlx::query_scalar("SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name='operations'").fetch_one(&server.pool).await.unwrap();
     assert_eq!(
         op_count, 0,
         "local Operations must not be synchronization records"
@@ -965,7 +829,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
     let head_count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM current_layer_heads_projection WHERE space_id=$1")
             .bind(space.as_str())
-            .fetch_one(&pool)
+            .fetch_one(&server.pool)
             .await
             .unwrap();
     assert_eq!(
@@ -978,33 +842,22 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
     );
     assert!(
         sqlx::query("UPDATE layrs_collaboration.release_events SET sequence=sequence WHERE false")
-            .execute(&pool)
+            .execute(&server.pool)
             .await
             .is_err(),
         "runtime writer cannot rewrite release audit events"
     );
     assert!(
         sqlx::query("DELETE FROM layrs_collaboration.release_events WHERE false")
-            .execute(&pool)
+            .execute(&server.pool)
             .await
             .is_err(),
         "runtime writer cannot erase release audit events"
     );
     if std::env::var_os("LAYRS_TEST_PG_CONTAINER").is_some() {
-        backup_drill::run(&maintenance, &admin, &config, &db).await;
+        backup_drill::run(&server).await;
     }
-    server.abort();
-    pool.close().await;
-    maintenance.close().await;
-    sqlx::query(&format!("DROP DATABASE {db} WITH (FORCE)"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query(&format!("DROP ROLE {runtime}"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
-    std::fs::remove_dir_all(root).unwrap();
+    serving.abort();
+    server.close().await;
     std::fs::remove_dir_all(clients).unwrap();
 }

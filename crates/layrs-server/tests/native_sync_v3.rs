@@ -7,27 +7,23 @@ mod client_observations;
 mod collaboration_drill;
 #[path = "support/history_pages.rs"]
 mod history_pages;
+#[path = "support/installation.rs"]
+mod installation;
 #[path = "support/published_observations.rs"]
 mod published_observations;
 #[path = "support/webhook_drill.rs"]
 mod webhook_drill;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
+use installation::{Account, Installation, api::Api};
 use layrs_core::scm::*;
-use layrs_server::{
-    config::ServerConfig,
-    identity::{BootstrapRequest, PgIdentity, random_secret},
-    installation,
-    v3::*,
-};
+use layrs_server::v3::*;
 use layrs_store_server::v3::{
-    CapabilityCodec, CasLimits, CatalogedFsCas, CreateOrganisationRequest, EventCursorCodec,
-    FsServerCas, OrganisationModeSettings, PgPolicyAuthorizer, PgV3Repository,
-    ProvisionSpaceRequest, UpdateOrganisationModeRequest, load_principal_context,
+    CreateOrganisationRequest, OrganisationModeSettings, PgV3Repository, ProvisionSpaceRequest,
+    UpdateOrganisationModeRequest,
 };
 use layrs_sync::v3::*;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use std::{collections::BTreeMap, str::FromStr, sync::Arc};
+use std::sync::Arc;
 
 fn object_id(value: &str) -> ObjectId {
     ObjectId::parse(value).unwrap()
@@ -139,107 +135,12 @@ fn request(
 #[tokio::test]
 #[ignore = "requires LAYRS_TEST_DATABASE_URL disposable PostgreSQL administrator endpoint"]
 async fn real_service_provision_upload_advance_replay_concurrency_fetch_and_revoke() {
-    let options = PgConnectOptions::from_str(
-        &std::env::var("LAYRS_TEST_DATABASE_URL").expect("set disposable admin URL"),
-    )
-    .unwrap();
-    let admin = PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let db = format!("layrs_sync_test_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE DATABASE {db}"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let maintenance = PgPoolOptions::new()
-        .max_connections(12)
-        .connect_with(options.clone().database(&db))
-        .await
-        .unwrap();
-    let secret = random_secret();
-    let root = std::env::temp_dir().join(&db);
-    let config = ServerConfig::parse(&BTreeMap::from([
-        ("LAYRS_PUBLIC_URL".into(), "https://layrs.example".into()),
-        ("LAYRS_DATABASE_URL".into(), "postgres://unused".into()),
-        ("LAYRS_CAS_ROOT".into(), root.display().to_string()),
-        ("LAYRS_DEPLOYMENT_ID".into(), "deployment:sync-test".into()),
-        ("LAYRS_STORE_ID".into(), "store:sync-test".into()),
-        ("LAYRS_SIGNING_KEY".into(), random_secret()),
-        ("LAYRS_BOOTSTRAP_SECRET".into(), secret.clone()),
-    ]))
-    .unwrap();
-    installation::initialize(&maintenance, &config)
-        .await
-        .unwrap();
-    let runtime = format!("layrs_runtime_{}", uuid::Uuid::new_v4().simple());
-    let runtime_password = random_secret();
-    sqlx::query(&format!(
-        "CREATE ROLE {runtime} LOGIN PASSWORD '{runtime_password}'"
-    ))
-    .execute(&admin)
-    .await
-    .unwrap();
-    let writer: String =
-        sqlx::query_scalar("SELECT writer_role_name FROM schema_metadata WHERE singleton_id=1")
-            .fetch_one(&maintenance)
-            .await
-            .unwrap();
-    sqlx::query(&format!("GRANT {writer} TO {runtime}"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let pool = PgPoolOptions::new()
-        .max_connections(12)
-        .connect_with(
-            options
-                .database(&db)
-                .username(&runtime)
-                .password(&runtime_password),
-        )
-        .await
-        .unwrap();
-    let identity = Arc::new(
-        PgIdentity::new(
-            pool.clone(),
-            config.deployment_id.clone(),
-            config.public_url.as_str().into(),
-        )
-        .await
-        .unwrap(),
-    );
-    let session = identity
-        .bootstrap(BootstrapRequest {
-            secret,
-            login: "alice@example.com".into(),
-            password: "correct horse battery staple".into(),
-            display_name: "Alice".into(),
-        })
-        .await
-        .unwrap();
-    let cas = Arc::new(CatalogedFsCas::new(
-        config.store_id.clone(),
-        FsServerCas::open(&root, CasLimits::default())
-            .await
-            .unwrap(),
-    ));
-    let repository = PgV3Repository::new(
-        pool.clone(),
-        cas.clone(),
-        CapabilityCodec::new(&config.signing_key).unwrap(),
-        Arc::new(PgPolicyAuthorizer::new(pool.clone(), cas)),
-    );
-    let facade = ProductionV3Facade::new(
-        repository.clone(),
-        identity.clone(),
-        EventCursorCodec::new(&config.signing_key).unwrap(),
-        config.public_url.clone(),
-    );
-    let principal = facade
-        .authenticate_bearer(&session.access_token)
-        .await
-        .unwrap();
+    let server = Installation::new("sync", &[]).await;
+    let (pool, maintenance) = (&server.pool, &server.maintenance);
+    let repository = server.repository().await;
+    let facade = server.facade(&repository);
+    let alice = Account::new(&server.router(&repository), server.bootstrap().await);
+    let principal = facade.authenticate_bearer(alice.token()).await.unwrap();
     let create = || ProvisionSpaceRequest {
         context_id: None,
         workspace_slug: "team".into(),
@@ -462,9 +363,7 @@ async fn real_service_provision_upload_advance_replay_concurrency_fetch_and_revo
     // A previously issued download grant and a persisted transaction receipt
     // must stop working while their organisation is hidden, then resume when
     // the original mode is restored. The receipt is never rewritten.
-    let admin_context = load_principal_context(&pool, &principal.principal_id)
-        .await
-        .unwrap();
+    let admin_context = server.principal(&principal.principal_id).await;
     let settings = repository
         .organisation_mode_settings(&admin_context)
         .await
@@ -579,38 +478,28 @@ async fn real_service_provision_upload_advance_replay_concurrency_fetch_and_revo
         &initial.space_id,
         winner.id(),
         first.id(),
-        &maintenance,
+        maintenance,
     )
     .await;
-    client_observations::verify(&facade, &principal, &initial.space_id, winner, &maintenance).await;
-    collaboration_drill::run(
-        repository.clone(),
-        identity.clone(),
-        &session.access_token,
-        &facade,
-        &principal,
-        &first,
-        &root,
-        &maintenance,
-    )
-    .await;
+    client_observations::verify(&facade, &principal, &initial.space_id, winner, maintenance).await;
+    collaboration_drill::run(&server, &repository, &alice, &facade, &principal, &first).await;
     webhook_drill::run(
+        &server,
         repository,
-        identity.clone(),
-        &session.access_token,
+        &alice,
         &provisioned.space_id,
         &provisioned.layer_id,
         &first,
     )
     .await;
     if std::env::var_os("LAYRS_TEST_PG_CONTAINER").is_some() {
-        backup_drill::run(&maintenance, &admin, &config, &db).await;
+        backup_drill::run(&server).await;
     }
-    client_observations::epoch_race(&facade, &principal, &initial.space_id, winner, &maintenance)
+    client_observations::epoch_race(&facade, &principal, &initial.space_id, winner, maintenance)
         .await;
     sqlx::query("UPDATE workspace_memberships SET state='revoked' WHERE workspace_id=$1")
         .bind(&provisioned.workspace_id)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
     assert!(facade.transact(&principal, first_request).await.is_err());
@@ -636,16 +525,5 @@ async fn real_service_provision_upload_advance_replay_concurrency_fetch_and_revo
             .await
             .is_err()
     );
-    pool.close().await;
-    maintenance.close().await;
-    sqlx::query(&format!("DROP DATABASE {db} WITH (FORCE)"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query(&format!("DROP ROLE {runtime}"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
-    std::fs::remove_dir_all(root).unwrap();
+    server.close().await;
 }

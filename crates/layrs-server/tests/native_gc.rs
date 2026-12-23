@@ -1,6 +1,8 @@
 #![cfg(target_os = "linux")]
 #[path = "support/gc_fixture.rs"]
 mod gc_fixture;
+#[path = "support/installation.rs"]
+mod installation;
 use gc_fixture::*;
 use layrs_server::{
     backup::{self, LocalPgBackupTools},
