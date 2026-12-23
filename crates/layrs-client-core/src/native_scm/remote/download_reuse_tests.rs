@@ -1,15 +1,8 @@
 //! Counted HTTPS fixture: real plans, ranged responses and native admission.
 use super::*;
+use crate::native_scm::remote::test_server::*;
 use serde_json::json;
-use std::{
-    net::TcpListener,
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    thread,
-};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, Default)]
 struct Counts {
@@ -48,21 +41,17 @@ struct Server {
     receipt: Option<serde_json::Value>,
 }
 struct Fixture {
-    root: PathBuf,
     workspace: NativeWorkspace,
     remote: NativeRemote,
     binding: Binding,
     state: Arc<Mutex<Server>>,
-    stop: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<()>>,
+    _service: TestServer,
+    root: TempDir,
 }
 impl Fixture {
     fn new() -> Self {
-        let root =
-            std::env::temp_dir().join(format!("layrs-transfer-reuse-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
-        let checkout = root.join("checkout");
-        std::fs::create_dir(&checkout).unwrap();
+        let root = TempDir::new("transfer-reuse");
+        let checkout = root.directory("checkout");
         for (name, byte) in [("a.bin", 1), ("b.bin", 2), ("c.bin", 3)] {
             std::fs::write(checkout.join(name), vec![byte; 32 * 1024]).unwrap();
         }
@@ -94,21 +83,8 @@ impl Fixture {
             .unwrap();
         graph.insert(CanonicalObject::Tree(tree)).unwrap();
         graph.insert(CanonicalObject::Step(step.clone())).unwrap();
-        let view = RepositoryView::new(
-            source.space.id().clone(),
-            vec![
-                LayerHeadSet::new(source.layers[0].id().clone(), vec![step.id().clone()]).unwrap(),
-            ],
-            vec![],
-            vec![],
-            vec![],
-        )
-        .unwrap();
-        let mut bootstrap: serde_json::Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../docs/contracts/sync-v3/examples/bootstrap.json"
-        )))
-        .unwrap();
+        let view = view(source.space.id(), source.layers[0].id(), step.id());
+        let mut bootstrap = example_bootstrap();
         bootstrap["spaceId"] = json!(source.space.id());
         bootstrap["currentPolicySet"]["record"]["spaceId"] = json!(source.space.id());
         bootstrap["currentRepositoryView"] = json!({"repositoryViewId": view.id(), "record": view});
@@ -116,18 +92,14 @@ impl Fixture {
         bootstrap["graphRootStepIds"] = json!([step.id()]);
         let bootstrap: SpaceBootstrap = serde_json::from_value(bootstrap).unwrap();
         bootstrap.validate_v3().unwrap();
-        let mut objects = BTreeMap::new();
-        for object in graph
-            .objects
-            .values()
-            .cloned()
-            .chain(graph.chunk_objects().map(|object| object.unwrap()))
-        {
-            objects.insert(
-                ObjectId::parse(object.object_id().as_str()).unwrap(),
-                object,
-            );
-        }
+        let objects = by_id(
+            graph
+                .objects
+                .values()
+                .cloned()
+                .chain(graph.chunk_objects().map(|object| object.unwrap())),
+        )
+        .collect();
         let state = Arc::new(Mutex::new(Server {
             bootstrap,
             objects,
@@ -148,197 +120,16 @@ impl Fixture {
             renewal_drift: RenewalDrift::None,
             receipt: None,
         }));
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let origin = format!("https://{}/", listener.local_addr().unwrap());
-        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-        )
-        .unwrap();
-        let config = Arc::new(config);
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker = {
+        let service = {
             let state = state.clone();
-            let stop = stop.clone();
-            let origin = origin.clone();
-            thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let (socket, _) = match listener.accept() {
-                        Ok(value) => value,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(2));
-                            continue;
-                        }
-                        Err(e) => panic!("accept: {e}"),
-                    };
-                    // Windows accepted sockets inherit the listener's mode.
-                    socket.set_nonblocking(false).unwrap();
-                    socket
-                        .set_read_timeout(Some(Duration::from_secs(5)))
-                        .unwrap();
-                    socket
-                        .set_write_timeout(Some(Duration::from_secs(5)))
-                        .unwrap();
-                    let mut stream = rustls::StreamOwned::new(
-                        rustls::ServerConnection::new(config.clone()).unwrap(),
-                        socket,
-                    );
-                    let mut bytes = vec![];
-                    let mut buffer = [0; 8192];
-                    let end = loop {
-                        let n = stream.read(&mut buffer).unwrap();
-                        assert!(n > 0);
-                        bytes.extend_from_slice(&buffer[..n]);
-                        assert!(bytes.len() < 256 * 1024);
-                        if let Some(i) = bytes.windows(4).position(|v| v == b"\r\n\r\n") {
-                            break i + 4;
-                        }
-                    };
-                    let headers = String::from_utf8(bytes[..end].to_vec()).unwrap();
-                    let header = |name: &str| {
-                        headers
-                            .lines()
-                            .filter_map(|l| l.split_once(':'))
-                            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                            .map(|(_, v)| v.trim())
-                    };
-                    let length = header("content-length")
-                        .map(|v| v.parse::<usize>().unwrap())
-                        .unwrap_or(0);
-                    while bytes.len() < end + length {
-                        let n = stream.read(&mut buffer).unwrap();
-                        assert!(n > 0);
-                        bytes.extend_from_slice(&buffer[..n]);
-                    }
-                    let path = headers.split_whitespace().nth(1).unwrap();
-                    let mut state = state.lock().unwrap();
-                    let (status, extra, body) = if path.ends_with("/bootstrap") {
-                        (
-                            "200 OK",
-                            String::new(),
-                            serde_json::to_vec(&state.bootstrap).unwrap(),
-                        )
-                    } else if path == "/v3/auth/whoami" {
-                        (
-                            "200 OK",
-                            String::new(),
-                            serde_json::to_vec(
-                                &json!({"principal_id": state.bootstrap.principal_id}),
-                            )
-                            .unwrap(),
-                        )
-                    } else if path == format!("/v3/spaces/{}/lenses", state.bootstrap.space_id) {
-                        // Successful receive also refreshes the project Lens configuration.
-                        // These counters measure object transfers, not catalog requests.
-                        (
-                            "200 OK",
-                            String::new(),
-                            br#"{"revision":0,"pins":[],"associations":[],"availableCatalog":[]}"#
-                                .to_vec(),
-                        )
-                    } else if path.ends_with("/transactions") {
-                        let receipt = state.receipt.as_ref().unwrap();
-                        (
-                            "200 OK",
-                            String::new(),
-                            serde_json::to_vec(receipt).unwrap(),
-                        )
-                    } else if path.ends_with("/fetch-plans") {
-                        let request: FetchPlanRequest =
-                            serde_json::from_slice(&bytes[end..end + length]).unwrap();
-                        if request.claims.len() > state.snapshot_claims {
-                            (
-                                "413 Payload Too Large",
-                                String::new(),
-                                br#"{"error":{"code":"payload_too_large"}}"#.to_vec(),
-                            )
-                        } else {
-                            let plan = state.plan(request, &origin);
-                            ("200 OK", String::new(), serde_json::to_vec(&plan).unwrap())
-                        }
-                    } else {
-                        assert_eq!(path, "/v3/transfers/downloads");
-                        let cap = state.caps[header("authorization")
-                            .unwrap()
-                            .strip_prefix("Bearer ")
-                            .unwrap()]
-                        .clone();
-                        state.counts.gets += 1;
-                        if let Some(control) = state.cancel.take() {
-                            control.request_cancel();
-                        }
-                        if cap.expires_at.as_str() == "2000-01-01T00:00:00Z" {
-                            state.expiry_rejected = true;
-                            state.counts.download_events.push((404, cap.clone()));
-                            (
-                                "404 Not Found",
-                                String::new(),
-                                br#"{"error":{"code":"transfer_unavailable"}}"#.to_vec(),
-                            )
-                        } else if state.deny_download {
-                            state.counts.download_events.push((403, cap.clone()));
-                            (
-                                "403 Forbidden",
-                                String::new(),
-                                br#"{"error":{"code":"path_denied"}}"#.to_vec(),
-                            )
-                        } else {
-                            let bytes = state.encoded(&cap.descriptor.object_id);
-                            let (status, extra, mut body) = if let Some(range) = header("range") {
-                                let (start, end) = range
-                                    .strip_prefix("bytes=")
-                                    .unwrap()
-                                    .split_once('-')
-                                    .unwrap();
-                                let start: usize = start.parse().unwrap();
-                                let end: usize = end.parse().unwrap();
-                                state.counts.ranges.push((start, end));
-                                (
-                                    "206 Partial Content",
-                                    format!(
-                                        "Content-Range: bytes {start}-{end}/{}\r\n",
-                                        bytes.len()
-                                    ),
-                                    bytes[start..=end].to_vec(),
-                                )
-                            } else {
-                                ("200 OK", String::new(), bytes)
-                            };
-                            if state.corrupt_download {
-                                *body.last_mut().unwrap() ^= 1;
-                            }
-                            state.counts.bytes += body.len();
-                            state.counts.download_events.push((
-                                if status == "206 Partial Content" {
-                                    206
-                                } else {
-                                    200
-                                },
-                                cap.clone(),
-                            ));
-                            (status, extra, body)
-                        }
-                    };
-                    drop(state);
-                    // Cancellation can close the peer before its response arrives.
-                    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n", body.len()).and_then(|_| stream.write_all(&body)).and_then(|_| stream.flush());
-                }
-            })
+            // A cancelled client leaves before its response arrives.
+            TestServer::start(true, move |request| state.lock().unwrap().respond(request))
         };
-        let remote =
-            NativeRemote::with_trusted_ca(&origin, "fixture-bearer", &cert.cert.pem().into_bytes())
-                .unwrap()
-                .with_download_cache(root.join("cache"));
+        let remote = service
+            .remote("fixture-bearer")
+            .with_download_cache(root.join("cache"));
         let binding = Binding {
-            origin,
+            origin: service.origin.clone(),
             space_id: source.space.id().clone(),
             client_id: ClientId::parse("client:fixture").unwrap(),
             clone_pending: false,
@@ -347,13 +138,12 @@ impl Fixture {
             last_receipt: None,
         };
         Self {
-            root,
             workspace,
             remote,
             binding,
             state,
-            stop,
-            worker: Some(worker),
+            _service: service,
+            root,
         }
     }
     fn bootstrap(&self) -> SpaceBootstrap {
@@ -395,32 +185,11 @@ impl Fixture {
         ));
         let tree = Tree::new(entries).unwrap();
         let step = Step::new(parents, tree.id().clone()).unwrap();
-        state.bootstrap.graph_root_step_ids = vec![step.id().clone()];
-        state.bootstrap.layers[0].head_step_ids = vec![step.id().clone()];
-        let view = RepositoryView::new(
-            state.bootstrap.space_id.clone(),
-            vec![LayerHeadSet::new(
-                state.bootstrap.layers[0].record.id().clone(),
-                vec![step.id().clone()],
-            )
-            .unwrap()],
-            vec![],
-            vec![],
-            vec![],
-        )
-        .unwrap();
-        state.bootstrap.current_repository_view = RepositoryViewProjection {
-            repository_view_id: view.id().clone(),
-            record: view,
-        };
-        state.objects.insert(
-            ObjectId::parse(tree.id().as_str()).unwrap(),
+        move_head(&mut state.bootstrap, step.id());
+        state.objects.extend(by_id([
             CanonicalObject::Tree(tree),
-        );
-        state.objects.insert(
-            ObjectId::parse(step.id().as_str()).unwrap(),
             CanonicalObject::Step(step),
-        );
+        ]));
         state.expiry_path = Some("aa.bin".into());
     }
     /// Publishes a descendant of the current head that adds `remote.txt`.
@@ -448,36 +217,82 @@ impl Fixture {
         ));
         let tree = Tree::new(entries).unwrap();
         let step = Step::new(vec![head], tree.id().clone()).unwrap();
-        let layer = state.bootstrap.layers[0].record.id().clone();
-        let view = RepositoryView::new(
-            state.bootstrap.space_id.clone(),
-            vec![LayerHeadSet::new(layer, vec![step.id().clone()]).unwrap()],
-            vec![],
-            vec![],
-            vec![],
-        )
-        .unwrap();
-        state.bootstrap.graph_root_step_ids = vec![step.id().clone()];
-        state.bootstrap.layers[0].head_step_ids = vec![step.id().clone()];
+        move_head(&mut state.bootstrap, step.id());
         state.bootstrap.current_repository_view_generation += 1;
-        state.bootstrap.current_repository_view = RepositoryViewProjection {
-            repository_view_id: view.id().clone(),
-            record: view,
-        };
-        for object in [
+        state.objects.extend(by_id([
             CanonicalObject::ChunkRaw(chunk),
             CanonicalObject::FileManifest(manifest),
             CanonicalObject::Tree(tree),
             CanonicalObject::Step(step),
-        ] {
-            state.objects.insert(
-                ObjectId::parse(object.object_id().as_str()).unwrap(),
-                object,
-            );
-        }
+        ]));
     }
 }
 impl Server {
+    fn respond(&mut self, request: &Request) -> Answer {
+        let path = request.path.as_str();
+        if path.ends_with("/bootstrap") {
+            ok(serde_json::to_vec(&self.bootstrap).unwrap())
+        } else if path == "/v3/auth/whoami" {
+            let whoami = json!({"principal_id": self.bootstrap.principal_id});
+            ok(serde_json::to_vec(&whoami).unwrap())
+        } else if path == format!("/v3/spaces/{}/lenses", self.bootstrap.space_id) {
+            // Successful receive also refreshes the project Lens configuration.
+            // These counters measure object transfers, not catalog requests.
+            ok(br#"{"revision":0,"pins":[],"associations":[],"availableCatalog":[]}"#.to_vec())
+        } else if path.ends_with("/transactions") {
+            ok(serde_json::to_vec(self.receipt.as_ref().unwrap()).unwrap())
+        } else if path.ends_with("/fetch-plans") {
+            let plan: FetchPlanRequest = serde_json::from_slice(&request.body).unwrap();
+            if plan.claims.len() > self.snapshot_claims {
+                refused("413 Payload Too Large", "payload_too_large")
+            } else {
+                let plan = self.plan(plan, &request.origin);
+                ok(serde_json::to_vec(&plan).unwrap())
+            }
+        } else {
+            assert_eq!(path, "/v3/transfers/downloads");
+            self.download(request)
+        }
+    }
+    fn download(&mut self, request: &Request) -> Answer {
+        let bearer = request.header("authorization").unwrap();
+        let cap = self.caps[bearer.strip_prefix("Bearer ").unwrap()].clone();
+        self.counts.gets += 1;
+        if let Some(control) = self.cancel.take() {
+            control.request_cancel();
+        }
+        if cap.expires_at.as_str() == "2000-01-01T00:00:00Z" {
+            self.expiry_rejected = true;
+            self.counts.download_events.push((404, cap));
+            return refused("404 Not Found", "transfer_unavailable");
+        }
+        if self.deny_download {
+            self.counts.download_events.push((403, cap));
+            return refused("403 Forbidden", "path_denied");
+        }
+        let bytes = self.encoded(&cap.descriptor.object_id);
+        let (event, (status, extra, mut body)) = if let Some(range) = request.header("range") {
+            let (start, end) = range
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            let start: usize = start.parse().unwrap();
+            let end: usize = end.parse().unwrap();
+            self.counts.ranges.push((start, end));
+            let extra = format!("Content-Range: bytes {start}-{end}/{}\r\n", bytes.len());
+            let part = bytes[start..=end].to_vec();
+            (206, ("206 Partial Content", extra, part))
+        } else {
+            (200, ok(bytes))
+        };
+        if self.corrupt_download {
+            *body.last_mut().unwrap() ^= 1;
+        }
+        self.counts.bytes += body.len();
+        self.counts.download_events.push((event, cap));
+        (status, extra, body)
+    }
     fn encoded(&self, id: &ObjectId) -> Vec<u8> {
         let bytes = encode(&self.objects[id]).unwrap().1;
         match self.compression {
@@ -502,27 +317,11 @@ impl Server {
         self.counts
             .plan_claims
             .push((plan_id.clone(), request.claims.clone()));
-        let expiry = Timestamp::parse("2999-01-01T00:00:00Z").unwrap();
         if self.expired_plan.is_none() && request.claims.iter().any(|claim| matches!(claim,
             FetchClaim::File { repo_path, .. } if Some(repo_path.as_str()) == self.expiry_path.as_deref())) {
             self.expired_plan = Some(plan_id.clone());
         }
-        let mut plan = FetchPlanResponse {
-            protocol: SyncV3Protocol::V3,
-            message_type: FetchPlanResponseType::Response,
-            principal_id: self.bootstrap.principal_id.clone(),
-            authorization_epoch: self.bootstrap.authorization_epoch,
-            space_id: request.space_id.clone(),
-            client_id: request.client_id.clone(),
-            request_id: request.request_id.clone(),
-            plan_id: plan_id.clone(),
-            file_manifest_selections: vec![],
-            download_capabilities: vec![],
-            denied_claims: vec![],
-            next_page_cursor: Nullable::null(),
-            has_more: false,
-            expires_at: expiry.clone(),
-        };
+        let mut plan = empty_plan(&self.bootstrap, &request, plan_id.clone());
         for claim in request.claims.iter().take(self.page_claims) {
             if matches!(claim, FetchClaim::File { repo_path, .. } if self.deny_path.as_deref() == Some(repo_path.as_str()))
             {
@@ -535,14 +334,7 @@ impl Server {
             let descriptors = match claim {
                 FetchClaim::Object { object, .. } => vec![self.descriptor(&object.object_id)],
                 FetchClaim::File { file_id, .. } => {
-                    let manifest = self
-                        .objects
-                        .values()
-                        .find_map(|o| match o {
-                            CanonicalObject::FileManifest(m) if m.file_id() == file_id => Some(m),
-                            _ => None,
-                        })
-                        .unwrap();
+                    let manifest = manifest_of(&self.objects, file_id);
                     let descriptor =
                         self.descriptor(&ObjectId::parse(manifest.id().as_str()).unwrap());
                     let mut chunks: Vec<_> = manifest
@@ -564,34 +356,14 @@ impl Server {
             };
             for descriptor in descriptors {
                 let token = format!("fixture-download-capability-token-{}", self.caps.len());
-                let cap = DownloadCapability {
-                    principal_id: plan.principal_id.clone(),
-                    authorization_epoch: plan.authorization_epoch,
-                    space_id: request.space_id.clone(),
-                    client_id: request.client_id.clone(),
-                    request_id: request.request_id.clone(),
-                    plan_id: plan_id.clone(),
-                    claim: claim.clone(),
-                    claim_digest: ObjectId::parse(format!(
-                        "blake3:{}",
-                        blake3::hash(&serde_jcs::to_vec(claim).unwrap()).to_hex()
-                    ))
-                    .unwrap(),
-                    descriptor,
-                    method: DownloadMethod::Get,
-                    download_url: format!("{origin}v3/transfers/downloads"),
-                    token: token.clone(),
-                    expires_at: if self.expired_plan.as_ref() == Some(&plan_id)
-                        && matches!(claim,
-                        FetchClaim::File { repo_path, .. } if Some(repo_path.as_str()) == self.expiry_path.as_deref())
-                    {
-                        Timestamp::parse("2000-01-01T00:00:00Z").unwrap()
-                    } else {
-                        expiry.clone()
-                    },
-                    resume_token: "fixture-resume-token".into(),
-                    accept_ranges: self.accept_ranges,
-                };
+                let mut cap = capability(&plan, claim, descriptor, &token, origin);
+                cap.accept_ranges = self.accept_ranges;
+                if self.expired_plan.as_ref() == Some(&plan_id)
+                    && matches!(claim,
+                    FetchClaim::File { repo_path, .. } if Some(repo_path.as_str()) == self.expiry_path.as_deref())
+                {
+                    cap.expires_at = Timestamp::parse("2000-01-01T00:00:00Z").unwrap();
+                }
                 self.caps.insert(token, cap.clone());
                 plan.download_capabilities.push(cap);
             }
@@ -642,18 +414,6 @@ impl Server {
             }
         }
         plan
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let worker = self.worker.take().unwrap().join();
-        if !thread::panicking() {
-            worker.unwrap();
-        }
-        if !thread::panicking() && self.root.parent() == Some(std::env::temp_dir().as_path()) {
-            std::fs::remove_dir_all(&self.root).unwrap();
-        }
     }
 }
 

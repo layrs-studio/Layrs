@@ -739,6 +739,8 @@ fn conflict_references(
 }
 
 #[cfg(test)]
+mod test_server;
+#[cfg(test)]
 #[path = "remote/tests.rs"]
 mod tests;
 

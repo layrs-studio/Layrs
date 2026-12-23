@@ -1,21 +1,14 @@
 //! Isolated HTTP contract fixture: any unexpected content route fails the test.
 use super::*;
+use crate::native_scm::remote::test_server::*;
 use serde_json::{json, Value};
-use std::{
-    net::TcpListener,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    thread,
-};
+use std::sync::{Arc, Mutex};
 
 struct Fixture {
-    root: std::path::PathBuf,
     state: Arc<Mutex<(Value, Value, Vec<String>)>>,
-    stop: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<()>>,
     remote: NativeRemote,
+    _service: TestServer,
+    root: TempDir,
 }
 fn id(n: u8) -> String {
     format!("blake3:{n:064x}")
@@ -25,43 +18,9 @@ fn path(value: &str) -> RepoPath {
 }
 impl Fixture {
     fn new() -> Self {
-        let root =
-            std::env::temp_dir().join(format!("layrs-selection-http-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
         let space = SpaceId::parse("space:demo").unwrap();
         let view = RepositoryView::new(space, vec![], vec![], vec![], vec![]).unwrap();
-        let mut base: Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../docs/contracts/sync-v3/examples/bootstrap.json"
-        )))
-        .unwrap();
-        base["currentRepositoryView"] = json!({"repositoryViewId":view.id(),"record":view});
-        let layer = Layer::new(
-            LayerId::parse("layer:test").unwrap(),
-            SpaceId::parse("space:demo").unwrap(),
-            "Test",
-            LayerKind::Base,
-            LayerStatus::Active,
-            vec![],
-            LayerSettings::new(false, 0).unwrap(),
-            Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
-            Metadata::empty(),
-        )
-        .unwrap();
-        let product = ProductEnvelope::Layer {
-            product_id: layer.id().clone(),
-            product_object_id: ObjectId::parse(id(4)).unwrap(),
-            depends_on_step_ids: vec![],
-            depends_on_product_ids: vec![],
-            previous_product_object_id: Nullable::null(),
-            record: layer.clone(),
-        };
-        base["layers"] = serde_json::to_value([LayerProjection {
-            product_object_id: product.computed_object_id().unwrap(),
-            record: layer,
-            head_step_ids: vec![StepId::parse(id(1)).unwrap()],
-        }])
-        .unwrap();
+        let base = bootstrap(&view, &StepId::parse(id(1)).unwrap());
         let typed: SpaceBootstrap = serde_json::from_value(base.clone()).unwrap();
         typed.validate_v3().unwrap();
         let page = json!({"schemaVersion":"layrs.projection-page.v1","principalId":"principal:alexa",
@@ -71,90 +30,27 @@ impl Fixture {
             {"path":"private.txt","target":{"kind":"file","fileId":id(6)},"executable":false,"contentReadable":false,"writable":false}
         ]});
         let state = Arc::new(Mutex::new((base, page, vec![])));
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let origin = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker = {
+        let service = {
             let state = state.clone();
-            let stop = stop.clone();
-            thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let (mut stream, _) = match listener.accept() {
-                        Ok(value) => value,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
-                            continue;
-                        }
-                        Err(e) => panic!("fixture accept: {e}"),
-                    };
-                    stream.set_nonblocking(false).unwrap();
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(2)))
-                        .unwrap();
-                    let mut bytes = vec![];
-                    let mut buffer = [0u8; 4096];
-                    let header_end = loop {
-                        let count = stream.read(&mut buffer).unwrap();
-                        assert!(count > 0);
-                        bytes.extend_from_slice(&buffer[..count]);
-                        assert!(bytes.len() < 65536);
-                        if let Some(end) = bytes.windows(4).position(|p| p == b"\r\n\r\n") {
-                            break end + 4;
-                        }
-                    };
-                    let headers = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
-                    let count: usize = headers
-                        .lines()
-                        .filter_map(|l| l.split_once(':'))
-                        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                        .map(|(_, v)| v.trim().parse().unwrap())
-                        .unwrap_or(0);
-                    while bytes.len() < header_end + count {
-                        let n = stream.read(&mut buffer).unwrap();
-                        assert!(n > 0);
-                        bytes.extend_from_slice(&buffer[..n]);
-                    }
-                    let request_path = headers.split_whitespace().nth(1).unwrap().to_owned();
-                    let (status, value) = {
-                        let mut state = state.lock().unwrap();
-                        state.2.push(request_path.clone());
-                        if request_path.ends_with("/bootstrap") {
-                            ("200 OK", state.0.clone())
-                        } else if request_path.ends_with("/projection") {
-                            let request: Value =
-                                serde_json::from_slice(&bytes[header_end..header_end + count])
-                                    .unwrap();
-                            assert_eq!(request["stepId"], state.1["stepId"]);
-                            ("200 OK", state.1.clone())
-                        } else {
-                            (
-                                "403 Forbidden",
-                                json!({"error":{"code":"unexpected_content_fetch"}}),
-                            )
-                        }
-                    };
-                    let body = serde_json::to_vec(&value).unwrap();
-                    write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
-                    stream.write_all(&body).unwrap();
+            TestServer::start(false, move |request| {
+                let mut state = state.lock().unwrap();
+                state.2.push(request.path.clone());
+                if request.path.ends_with("/bootstrap") {
+                    ok(serde_json::to_vec(&state.0).unwrap())
+                } else if request.path.ends_with("/projection") {
+                    let page: Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(page["stepId"], state.1["stepId"]);
+                    ok(serde_json::to_vec(&state.1).unwrap())
+                } else {
+                    refused("403 Forbidden", "unexpected_content_fetch")
                 }
             })
         };
-        // Production construction remains HTTPS-only; this private test fixture
-        // owns its loopback listener and never uses a real service or credential.
-        let remote = NativeRemote {
-            http: Client::builder().no_proxy().build().unwrap(),
-            origin,
-            token: "fixture".into(),
-            transfer: None,
-            download_cache: None,
-        };
         Self {
-            root,
             state,
-            stop,
-            worker: Some(worker),
-            remote,
+            remote: service.remote("fixture"),
+            _service: service,
+            root: TempDir::new("selection-https"),
         }
     }
     fn clone_selected(&self) -> ProjectionStore {
@@ -184,16 +80,6 @@ impl Fixture {
             "{:?}",
             state.2
         );
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.worker.take().unwrap().join().unwrap();
-        assert_eq!(self.root.parent(), Some(std::env::temp_dir().as_path()));
-        if !std::thread::panicking() {
-            std::fs::remove_dir_all(&self.root).unwrap();
-        }
     }
 }
 
