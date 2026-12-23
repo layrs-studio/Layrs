@@ -1,4 +1,9 @@
-use crate::{args::Cli, error::CliError, render::Rendered};
+use crate::{
+    args::Cli,
+    error::{CliError, error},
+    input::read_bounded,
+    render::Rendered,
+};
 use layrs_client_core::native_scm::{
     NativeRemoteAction as Action, NativeRemoteRequest, execute_remote,
 };
@@ -66,13 +71,7 @@ fn prepare(cli: &Cli, arguments: &[String]) -> Result<PreparedRequest, CliError>
             Ok(pem)
         })
         .transpose()?;
-    let mut root = cli
-        .globals
-        .space
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(std::env::current_dir)
-        .map_err(error)?;
+    let mut root = cli.root()?;
     if offline {
         let (root, action) =
             crate::native_offline::remote_action(&root, args, expected_generation)?;
@@ -180,31 +179,9 @@ fn prepare(cli: &Cli, arguments: &[String]) -> Result<PreparedRequest, CliError>
                     .ok_or_else(|| CliError::usage("remote file requires --output NEW_FILE"))?,
             ),
         },
-        ["observe", file] => {
-            let mut request = json_file(file)?;
-            let fields = request
-                .as_object_mut()
-                .ok_or_else(|| CliError::usage("observation request must be a JSON object"))?;
-            if fields.contains_key("action") {
-                return Err(CliError::usage(
-                    "observation request must not supply an action",
-                ));
-            }
-            fields.insert("action".into(), serde_json::json!("observeStep"));
-            serde_json::from_value(request).map_err(error)?
-        }
+        ["observe", file] => action_file(file, "observation", "observeStep")?,
         ["logout"] => Action::Logout,
-        ["choose-preview", file] => {
-            let mut request = json_file(file)?;
-            let fields = request
-                .as_object_mut()
-                .ok_or_else(|| CliError::usage("choose request must be a JSON object"))?;
-            if fields.contains_key("action") {
-                return Err(CliError::usage("choose request must not supply an action"));
-            }
-            fields.insert("action".into(), serde_json::json!("previewChoose"));
-            serde_json::from_value(request).map_err(error)?
-        }
+        ["choose-preview", file] => action_file(file, "choose", "previewChoose")?,
         ["policy-preview", id] => Action::PreviewPolicy {
             policy_set_id: layrs_core::scm::ObjectId::parse(*id).map_err(error)?,
         },
@@ -279,18 +256,7 @@ fn prepare(cli: &Cli, arguments: &[String]) -> Result<PreparedRequest, CliError>
             destination: (*destination).to_owned(),
         },
         ["partial-restore-preview", file] => {
-            let mut request = json_file(file)?;
-            let fields = request
-                .as_object_mut()
-                .ok_or_else(|| CliError::usage("restore request must be a JSON object"))?;
-            if fields.contains_key("action") {
-                return Err(CliError::usage("restore request must not supply an action"));
-            }
-            fields.insert(
-                "action".into(),
-                serde_json::json!("previewProjectionRestore"),
-            );
-            serde_json::from_value(request).map_err(error)?
+            action_file(file, "restore", "previewProjectionRestore")?
         }
         ["partial-restore-apply", file] => {
             let document = json_file(file)?;
@@ -653,17 +619,22 @@ fn administration(value: serde_json::Value) -> Result<Action, CliError> {
     })
 }
 fn json_file(path: &str) -> Result<serde_json::Value, CliError> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .map_err(error)?
-        .take(256 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(error)?;
-    if bytes.len() > 256 * 1024 {
-        return Err(CliError::usage("review request exceeds 256 KiB"));
-    }
+    let bytes = read_bounded(path, 256 * 1024, "review request exceeds 256 KiB")?;
     serde_json::from_slice(&bytes).map_err(error)
+}
+/// `action` with the fields of a `kind` request, which never names its action.
+fn action_file(path: &str, kind: &str, action: &str) -> Result<Action, CliError> {
+    let mut request = json_file(path)?;
+    let fields = request
+        .as_object_mut()
+        .ok_or_else(|| CliError::usage(format!("{kind} request must be a JSON object")))?;
+    if fields.contains_key("action") {
+        return Err(CliError::usage(format!(
+            "{kind} request must not supply an action"
+        )));
+    }
+    fields.insert("action".into(), action.into());
+    serde_json::from_value(request).map_err(error)
 }
 fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, CliError> {
     let Some(at) = args.iter().position(|a| a == name) else {
@@ -678,9 +649,6 @@ fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, CliError
         return Err(CliError::usage(format!("duplicate {name}")));
     }
     Ok(Some(value))
-}
-fn error(e: impl std::fmt::Display) -> CliError {
-    CliError::runtime(e.to_string())
 }
 
 #[cfg(test)]

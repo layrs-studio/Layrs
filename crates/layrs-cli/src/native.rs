@@ -1,6 +1,7 @@
 use crate::{
     args::{Cli, CliCommand},
-    error::CliError,
+    error::{CliError, error},
+    input::{optional, read_bounded},
     render::Rendered,
 };
 use layrs_client_core::native_scm::{CapturePlan, NativeWorkspace};
@@ -151,15 +152,9 @@ pub fn try_run(cli: &Cli) -> Option<Result<Rendered, CliError>> {
     if matches!(cli.command, CliCommand::Help) {
         return None;
     }
-    let root = match cli
-        .globals
-        .space
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(std::env::current_dir)
-    {
+    let root = match cli.root() {
         Ok(root) => root,
-        Err(e) => return Some(Err(error(e))),
+        Err(e) => return Some(Err(e)),
     };
     if let CliCommand::Init { name, path } = &cli.command {
         return Some((|| {
@@ -399,16 +394,7 @@ pub fn try_run(cli: &Cli) -> Option<Result<Rendered, CliError>> {
                 executable,
                 preview,
             } => {
-                use std::io::Read;
-                let mut bytes = Vec::new();
-                std::fs::File::open(file)
-                    .map_err(error)?
-                    .take(64 * 1024 * 1024 + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(error)?;
-                if bytes.len() > 64 * 1024 * 1024 {
-                    return Err(CliError::usage("replacement exceeds 64 MiB"));
-                }
+                let bytes = read_bounded(file, 64 * 1024 * 1024, "replacement exceeds 64 MiB")?;
                 let choices = std::collections::BTreeMap::from([(
                     layrs_core::scm::ConflictId::parse(conflict).map_err(error)?,
                     layrs_client_core::native_scm::ConflictReplacement {
@@ -438,21 +424,9 @@ pub fn try_run(cli: &Cli) -> Option<Result<Rendered, CliError>> {
                 limit,
             } => {
                 let filter = layrs_client_core::native_scm::OperationHistoryFilter {
-                    actor: actor
-                        .as_ref()
-                        .map(layrs_core::scm::ActorId::parse)
-                        .transpose()
-                        .map_err(error)?,
-                    since: since
-                        .as_ref()
-                        .map(layrs_core::scm::Timestamp::parse)
-                        .transpose()
-                        .map_err(error)?,
-                    until: until
-                        .as_ref()
-                        .map(layrs_core::scm::Timestamp::parse)
-                        .transpose()
-                        .map_err(error)?,
+                    actor: optional(actor, layrs_core::scm::ActorId::parse)?,
+                    since: optional(since, layrs_core::scm::Timestamp::parse)?,
+                    until: optional(until, layrs_core::scm::Timestamp::parse)?,
                 };
                 let cursor = cursor
                     .as_ref()
@@ -480,11 +454,7 @@ pub fn try_run(cli: &Cli) -> Option<Result<Rendered, CliError>> {
                         workspace
                             .configure_identity(layrs_client_core::native_scm::LocalIdentity {
                                 actor_id: layrs_core::scm::ActorId::parse(actor).map_err(error)?,
-                                device_id: device
-                                    .as_ref()
-                                    .map(layrs_core::scm::DeviceId::parse)
-                                    .transpose()
-                                    .map_err(error)?,
+                                device_id: optional(device, layrs_core::scm::DeviceId::parse)?,
                                 display_name: name.clone(),
                             })
                             .map_err(error)?,
@@ -519,21 +489,9 @@ pub fn try_run(cli: &Cli) -> Option<Result<Rendered, CliError>> {
                             *limit as usize,
                             path.as_deref(),
                             &layrs_client_core::native_scm::StepHistoryFilter {
-                                actor: actor
-                                    .as_ref()
-                                    .map(layrs_core::scm::ActorId::parse)
-                                    .transpose()
-                                    .map_err(error)?,
-                                since: since
-                                    .as_ref()
-                                    .map(layrs_core::scm::Timestamp::parse)
-                                    .transpose()
-                                    .map_err(error)?,
-                                until: until
-                                    .as_ref()
-                                    .map(layrs_core::scm::Timestamp::parse)
-                                    .transpose()
-                                    .map_err(error)?,
+                                actor: optional(actor, layrs_core::scm::ActorId::parse)?,
+                                since: optional(since, layrs_core::scm::Timestamp::parse)?,
+                                until: optional(until, layrs_core::scm::Timestamp::parse)?,
                             }
                         )
                         .map_err(error)?
@@ -747,13 +705,7 @@ pub fn try_run(cli: &Cli) -> Option<Result<Rendered, CliError>> {
 fn partial_command(cli: &Cli, args: &[String]) -> Result<Rendered, CliError> {
     use layrs_client_core::native_scm::{ProjectionAction, execute_projection};
     use layrs_store_local::projection::ProjectionStore;
-    let root = cli
-        .globals
-        .space
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(std::env::current_dir)
-        .map_err(error)?;
+    let root = cli.root()?;
     // Only explicit recovery commands inspect this binding. No normal opener
     // may migrate or recover the checkout before the shared action receives it.
     let recovery_binding = || {
@@ -813,10 +765,6 @@ fn partial_command(cli: &Cli, args: &[String]) -> Result<Rendered, CliError> {
         human: serde_json::to_string_pretty(&data).map_err(error)?,
         data,
     })
-}
-
-fn error(e: impl std::fmt::Display) -> CliError {
-    CliError::runtime(e.to_string())
 }
 
 fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
@@ -912,18 +860,7 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
                     if change["executableChanged"] == true {
                         output.push_str("Executable mode changed.\n");
                     }
-                    for line in change["textDiff"].as_array().into_iter().flatten() {
-                        output.push(match line["op"].as_str() {
-                            Some("insert") => '+',
-                            Some("delete") => '-',
-                            _ => ' ',
-                        });
-                        let text = line["text"].as_str().unwrap_or("");
-                        output.push_str(text);
-                        if !text.ends_with('\n') {
-                            output.push_str("\n[No final newline]\n");
-                        }
-                    }
+                    preview_output::push_text_diff(&mut output, change);
                 }
                 output
             }

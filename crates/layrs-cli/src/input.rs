@@ -1,0 +1,29 @@
+//! What several commands read from their arguments and request files.
+use crate::error::{CliError, error};
+use std::{fmt::Display, fs::File, io::Read, path::Path};
+
+/// The bytes of `path`, refused as `too_large` past `limit`.
+pub(crate) fn read_bounded(
+    path: impl AsRef<Path>,
+    limit: u64,
+    too_large: &str,
+) -> Result<Vec<u8>, CliError> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(error)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(error)?;
+    if bytes.len() as u64 > limit {
+        return Err(CliError::usage(too_large));
+    }
+    Ok(bytes)
+}
+
+/// An optional argument through its own parser.
+pub(crate) fn optional<'a, T, E: Display>(
+    argument: &'a Option<String>,
+    parse: impl FnOnce(&'a str) -> Result<T, E>,
+) -> Result<Option<T>, CliError> {
+    argument.as_deref().map(parse).transpose().map_err(error)
+}

@@ -2,6 +2,7 @@ use super::{error, process};
 use crate::{
     args::{Cli, VfsCommand},
     error::CliError,
+    input::read_bounded,
     render::{self, Rendered},
 };
 use layrs_client_core::native_scm::{
@@ -11,20 +12,12 @@ use layrs_client_core::native_scm::{
 use layrs_core::scm::WorktreeId;
 use serde_json::{Value, json};
 use std::{
-    io::{Read, Write},
-    path::{Path, PathBuf},
+    io::Write,
+    path::Path,
     process::{Command, Stdio},
     time::Duration,
 };
 
-fn source_root(cli: &Cli) -> Result<PathBuf, CliError> {
-    cli.globals
-        .space
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(std::env::current_dir)
-        .map_err(error)
-}
 fn path_text(path: &Path) -> Result<String, CliError> {
     path.to_str()
         .map(str::to_owned)
@@ -57,7 +50,7 @@ pub(super) fn foreground(
     ready: &mut bool,
 ) -> Result<(), CliError> {
     let action = launch(command)?;
-    let host = prepare_vfs_host(source_root(cli)?, action).map_err(error)?;
+    let host = prepare_vfs_host(cli.root()?, action).map_err(error)?;
     layrs_store_local::perf::emit("vfs-host:ready");
     layrs_store_local::perf::reset();
     let path = host.checkout_root().to_path_buf();
@@ -128,15 +121,7 @@ pub(super) fn run(cli: &Cli, command: &VfsCommand) -> Result<Rendered, CliError>
 }
 
 fn read_ticket(path: &Path) -> Result<VfsHostTicket, CliError> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .map_err(error)?
-        .take(64 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(error)?;
-    if bytes.len() > 64 * 1024 {
-        return Err(CliError::usage("VFS ticket exceeds 64 KiB"));
-    }
+    let bytes = read_bounded(path, 64 * 1024, "VFS ticket exceeds 64 KiB")?;
     let document: Value =
         serde_json::from_slice(&bytes).map_err(|_| CliError::usage("invalid VFS ticket JSON"))?;
     let ticket = if document.get("ok").is_some() {

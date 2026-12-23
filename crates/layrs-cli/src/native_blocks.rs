@@ -24,16 +24,7 @@ pub(super) fn execute(
             term: ObjectId::parse(term).map_err(error)?,
         },
         BlockChoice::File { file, sources } => {
-            use std::io::Read;
-            let mut bytes = vec![];
-            std::fs::File::open(file)
-                .map_err(error)?
-                .take(1024 * 1024 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(error)?;
-            if bytes.len() > 1024 * 1024 {
-                return Err(CliError::usage("manual block exceeds 1 MiB"));
-            }
+            let bytes = read_bounded(file, 1024 * 1024, "manual block exceeds 1 MiB")?;
             let text = String::from_utf8(bytes).map_err(|_| {
                 CliError::usage(
                     "manual block requires exact UTF-8 text; use resolve-file for binary data",
@@ -51,16 +42,8 @@ pub(super) fn execute(
             }
         }
     };
-    let expected_operation = expected_operation
-        .as_ref()
-        .map(OperationId::parse)
-        .transpose()
-        .map_err(error)?;
-    let expected_step = expected_step
-        .as_ref()
-        .map(StepId::parse)
-        .transpose()
-        .map_err(error)?;
+    let expected_operation = optional(expected_operation, OperationId::parse)?;
+    let expected_step = optional(expected_step, StepId::parse)?;
     if let Some(id) = &expected_operation {
         if workspace.state().map_err(error)?.operation.id() != id {
             return Err(CliError::runtime("block preview is stale"));

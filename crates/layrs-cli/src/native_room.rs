@@ -2,7 +2,7 @@
 //! (`--virtual` for a virtual one, council s10).
 use crate::{
     args::{Cli, RoomCommand, RoomLocationAction},
-    error::CliError,
+    error::{CliError, error},
     render::Rendered,
 };
 use layrs_client_core::native_scm::{
@@ -27,13 +27,7 @@ struct Context {
 }
 
 fn context(cli: &Cli) -> Result<Context, CliError> {
-    let start = cli
-        .globals
-        .space
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(std::env::current_dir)
-        .map_err(error)?;
+    let start = cli.root()?;
     let start = std::path::absolute(&start).map_err(error)?;
     // A discovery's opening session is kept for the project only (see
     // `Context::project_session`); only the state it read is kept otherwise.
@@ -1452,8 +1446,4 @@ fn unix_millis() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_millis().to_string())
         .unwrap_or_default()
-}
-
-fn error(error: impl std::fmt::Display) -> CliError {
-    CliError::runtime(error.to_string())
 }

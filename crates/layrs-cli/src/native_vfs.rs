@@ -1,4 +1,6 @@
 //! User-process VFS lifecycle. Ordinary workspace commands never fall back to a scan.
+#[cfg(windows)]
+use crate::error::error;
 use crate::{
     args::{Cli, VfsCommand},
     error::{CliError, ExitCode},
@@ -153,10 +155,6 @@ pub(crate) fn refuse_ordinary_workspace(start: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-#[cfg(windows)]
-fn error(error: impl std::fmt::Display) -> CliError {
-    CliError::runtime(error.to_string())
-}
 #[cfg(not(windows))]
 fn unsupported() -> CliError {
     CliError::runtime(

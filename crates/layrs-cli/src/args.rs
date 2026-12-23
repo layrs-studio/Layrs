@@ -17,6 +17,15 @@ pub struct Cli {
     pub globals: GlobalFlags,
     pub command: CliCommand,
 }
+impl Cli {
+    /// Where the command runs: `--space`, else the current folder.
+    pub(crate) fn root(&self) -> Result<PathBuf, crate::error::CliError> {
+        match &self.globals.space {
+            Some(space) => Ok(space.clone()),
+            None => std::env::current_dir().map_err(crate::error::error),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GlobalFlags {

@@ -1,4 +1,8 @@
-use crate::{args::WorktreeCommand, error::CliError, render::Rendered};
+use crate::{
+    args::WorktreeCommand,
+    error::{CliError, error},
+    render::Rendered,
+};
 use layrs_client_core::native_scm::{NativeWorkspace, WorkspaceAction, execute_workspace};
 use std::path::Path;
 
@@ -68,8 +72,4 @@ pub(super) fn run(root: &Path, command: &WorktreeCommand) -> Result<Rendered, Cl
         )
     };
     Ok(Rendered { human, data })
-}
-
-fn error(error: impl std::fmt::Display) -> CliError {
-    CliError::runtime(error.to_string())
 }

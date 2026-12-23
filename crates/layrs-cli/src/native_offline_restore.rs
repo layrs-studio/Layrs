@@ -1,14 +1,10 @@
 //! Explicit local restore artifacts. Digest computation and mutation stay in the Store.
 use super::{absolute, error};
-use crate::{error::CliError, render::Rendered};
+use crate::{error::CliError, input::read_bounded, render::Rendered};
 use layrs_core::scm::ObjectId;
 use layrs_store_local::projection::{CapturedFile, RestoreDestination, RestorePreview};
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeSet,
-    io::{Read, Write},
-    path::Path,
-};
+use std::{collections::BTreeSet, io::Write, path::Path};
 
 const MAX_PREVIEW_BYTES: usize = 1024 * 1024;
 
@@ -25,15 +21,11 @@ pub(super) fn read_preview(
             "restore preview must be a regular file no larger than 1 MiB",
         ));
     }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .map_err(error)?
-        .take(MAX_PREVIEW_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(error)?;
-    if bytes.len() > MAX_PREVIEW_BYTES {
-        return Err(CliError::usage("restore preview exceeds 1 MiB"));
-    }
+    let bytes = read_bounded(
+        path,
+        MAX_PREVIEW_BYTES as u64,
+        "restore preview exceeds 1 MiB",
+    )?;
     // The artifact is the exact typed preview, not a request or an error envelope.
     let preview: RestorePreview = serde_json::from_slice(&bytes).map_err(error)?;
     require_destination(&preview)?;

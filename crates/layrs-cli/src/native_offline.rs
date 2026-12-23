@@ -4,7 +4,7 @@ use crate::{
         Cli, OfflineCommand,
         offline::{OfflineRequest, RemoteOfflineCommand},
     },
-    error::CliError,
+    error::{CliError, error},
     render::Rendered,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -48,13 +48,7 @@ pub fn run(cli: &Cli, command: &OfflineCommand) -> Result<Rendered, CliError> {
             data,
         });
     }
-    let start = cli
-        .globals
-        .space
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(std::env::current_dir)
-        .map_err(error)?;
+    let start = cli.root()?;
     if matches!(command, OfflineCommand::CancelReservation) {
         let (root, expected) = discover_validated_root(&start, |candidate| {
             ProjectionStore::inspect_recovery(candidate)
@@ -295,9 +289,6 @@ fn write_read_result(mut data: Value, output: &Path, max_bytes: u32) -> Result<R
 
 fn absolute(path: &Path) -> Result<PathBuf, CliError> {
     std::path::absolute(path).map_err(error)
-}
-fn error(value: impl std::fmt::Display) -> CliError {
-    CliError::runtime(value.to_string())
 }
 
 #[cfg(test)]

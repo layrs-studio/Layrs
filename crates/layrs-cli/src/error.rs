@@ -34,6 +34,11 @@ impl CliError {
     }
 }
 
+/// A failure of the engine or the system, in its own words.
+pub(crate) fn error(e: impl std::fmt::Display) -> CliError {
+    CliError::runtime(e.to_string())
+}
+
 impl std::fmt::Display for CliError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{}", self.message)
