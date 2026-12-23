@@ -97,9 +97,11 @@ Longer texts: ADR [0025](0025-rooms.md) (Rooms), [0026](0026-cas-packs.md)
   batch may reuse a pack whose batch never reached its barrier.
 - **s8 r1**: inline packs merge among themselves, from 8 of them. Small batches
   must not rewrite the pack files every few commands.
-- **s8 r2**: an inline image that cannot be read damages its own pack only, and
-  an inline merge has the same budgets as a merge of files. Each image is read
-  alone, in the snapshot that lists them.
+- **s8 r2**: an inline image that cannot be read damages its own pack only. Each
+  image is read alone, in the snapshot that lists them.
+- **s8 r2, s37**: an inline merge has the byte budgets of a merge of files,
+  stored and decompressed, but no record bound. Packs of many small records
+  would never merge.
 - **s8 r3**: a registered pack name keeps its file, whatever its damaged row
   declares. A wrong row must never cost the file.
 - **s9 r1, r3**: pack files stay open only during a bulk read, 16 per catalog

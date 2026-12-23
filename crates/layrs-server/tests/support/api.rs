@@ -77,17 +77,19 @@ pub async fn respond(router: &Router, request: Request<Body>) -> Reply {
     let response = router.clone().oneshot(request).await.unwrap();
     let (parts, body) = response.into_parts();
     let bytes = to_bytes(body, 2 * 1024 * 1024).await.unwrap();
-    let text = parts.headers.get("content-type").is_some_and(|kind| {
-        parts.status == StatusCode::UNPROCESSABLE_ENTITY
-            && kind.as_bytes().starts_with(b"text/plain")
-    });
-    let body = if bytes.is_empty() || text {
+    let text = parts.status == StatusCode::UNPROCESSABLE_ENTITY
+        && parts
+            .headers
+            .get("content-type")
+            .is_some_and(|kind| kind.as_bytes().starts_with(b"text/plain"));
+    let shown = String::from_utf8_lossy(&bytes);
+    let body = if bytes.is_empty() {
         Value::Null
+    } else if text {
+        Value::String(shown.into_owned())
     } else {
-        serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-            let text = String::from_utf8_lossy(&bytes);
-            panic!("{label}: {} {error}: {text}", parts.status)
-        })
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|error| panic!("{label}: {} {error}: {shown}", parts.status))
     };
     Reply {
         request: label,
