@@ -1,5 +1,6 @@
 #[path = "rename_conflict_adversarial.rs"]
 mod adversarial;
+use crate::endpoint::Endpoint;
 use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
 use layrs_core::scm::{ConflictId, ObjectId};
 use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
@@ -10,14 +11,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-pub fn run(
-    remote: &NativeRemote,
-    root: &Path,
-    origin: &str,
-    token: &str,
-    ca: &str,
-    lose_response: &AtomicBool,
-) {
+pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint, lose_response: &AtomicBool) {
     let aroot = root.join("rename-author");
     let broot = root.join("rename-reader");
     std::fs::create_dir(&aroot).unwrap();
@@ -93,7 +87,7 @@ pub fn run(
         "{:?}",
         published.rejections
     );
-    adversarial::run(remote, origin, token, ca, &seed, &doc);
+    adversarial::run(remote, server, &seed, &doc);
     let b = remote
         .clone_into(&broot, &provision.space_id, "rename clone")
         .unwrap();

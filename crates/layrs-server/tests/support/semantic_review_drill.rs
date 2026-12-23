@@ -1,13 +1,12 @@
 //! Actual rich Steps reviewed through HTTPS. No CI execution/proof is invented.
+use crate::endpoint::{Endpoint, ok};
 use layrs_client_core::native_scm::NativeRemote;
 use layrs_core::scm::{LayerHeadSet, LayerId, RepositoryView, StepId};
 use layrs_sync::v3::*;
 use serde_json::{Value, json};
 
 pub struct Review {
-    http: reqwest::blocking::Client,
-    origin: String,
-    token: String,
+    server: Endpoint,
     seed: SyncTransactionRequest,
     layer: LayerId,
     id: String,
@@ -15,21 +14,13 @@ pub struct Review {
 impl Review {
     pub fn start(
         remote: &NativeRemote,
-        origin: &str,
-        token: &str,
-        ca: &str,
+        server: &Endpoint,
         seed: &SyncTransactionRequest,
         layer: LayerId,
         step: &StepId,
     ) -> Self {
         let mut review = Self {
-            http: reqwest::blocking::Client::builder()
-                .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes()).unwrap())
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap(),
-            origin: origin.into(),
-            token: token.into(),
+            server: server.clone(),
             seed: seed.clone(),
             layer,
             id: String::new(),
@@ -41,22 +32,13 @@ impl Review {
         review
     }
     fn call(&self, method: &str, path: &str, body: Value) -> Value {
-        let response = self
-            .http
-            .request(
-                method.parse().unwrap(),
-                format!("{}/v3/spaces/{}/{path}", self.origin, self.seed.space_id),
-            )
-            .bearer_auth(&self.token)
+        let path = format!("/v3/spaces/{}/{path}", self.seed.space_id);
+        ok(self
+            .server
+            .request(method, &path)
             .json(&body)
             .send()
-            .unwrap();
-        assert!(
-            response.status().is_success(),
-            "review {method} {path}: {}",
-            response.status()
-        );
-        response.json().unwrap()
+            .unwrap())
     }
     fn propose(&mut self, step: &StepId, version: u32) {
         let path = if version == 1 {
@@ -148,12 +130,7 @@ impl Review {
             .unwrap(),
         });
         request.request_digest = request.computed_request_digest().unwrap();
-        let receipt: SyncTransactionReceipt = serde_json::from_value(self.call(
-            "POST",
-            "transactions",
-            serde_json::to_value(request).unwrap(),
-        ))
-        .unwrap();
+        let receipt: SyncTransactionReceipt = ok(self.server.transact(&request));
         assert_eq!(
             receipt.status,
             if accept {

@@ -1,4 +1,5 @@
 //! Authenticated unchanged receive: real TLS requests, immutable witness and races.
+use crate::endpoint::{Endpoint, ok};
 use axum::{
     Router,
     extract::Request,
@@ -94,9 +95,7 @@ pub fn wrap(app: Router) -> (Router, Arc<Probe>) {
 pub fn run(
     remote: &NativeRemote,
     root: &Path,
-    origin: &str,
-    token: &str,
-    ca: &str,
+    server: &Endpoint,
     probe: &Probe,
     original: &serde_json::Value,
 ) {
@@ -137,7 +136,7 @@ pub fn run(
         );
         assert_eq!(std::fs::read(&binding_path).unwrap(), binding);
     }
-    let invalid = NativeRemote::with_trusted_ca(origin, &"a".repeat(64), ca.as_bytes()).unwrap();
+    let invalid = server.with_token(&"a".repeat(64)).remote();
     assert!(
         invalid
             .receive_cancellable(&clone, &NativeTransferControl::new())
@@ -206,10 +205,6 @@ pub fn run(
     assert_eq!(clone.state().unwrap().operation.id(), &operation);
 
     // A mutable binding cannot forge the Operation witness for a new Product.
-    let http = reqwest::blocking::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes()).unwrap())
-        .build()
-        .unwrap();
     let old = remote.bootstrap(&project.space_id).unwrap();
     let template: SyncTransactionRequest = serde_json::from_value(original.clone()).unwrap();
     let mut product = serde_json::to_value(
@@ -245,21 +240,7 @@ pub fn run(
     request.products = vec![product];
     request.view_mutation = None;
     request.request_digest = request.computed_request_digest().unwrap();
-    let response = http
-        .post(format!(
-            "{origin}/v3/spaces/{}/transactions",
-            project.space_id
-        ))
-        .bearer_auth(token)
-        .json(&request)
-        .send()
-        .unwrap();
-    assert!(
-        response.status().is_success(),
-        "Product-only HTTP {}",
-        response.status()
-    );
-    let receipt: SyncTransactionReceipt = response.json().unwrap();
+    let receipt: SyncTransactionReceipt = ok(server.transact(&request));
     assert_eq!(
         receipt.status,
         ReceiptStatus::Applied,
@@ -362,16 +343,9 @@ pub fn run(
         .bootstrap(&project.space_id)
         .unwrap()
         .authorization_epoch;
-    let response=http.post(format!("{origin}/v3/auth/accounts")).bearer_auth(token).json(&serde_json::json!({"login":"unchanged@example.com","password":"unchanged correct horse battery staple","displayName":"Unchanged member"})).send().unwrap();
-    assert!(response.status().is_success());
-    let account: serde_json::Value = response.json().unwrap();
-    let response = http
-        .post(format!("{origin}/v3/spaces/{}/members", project.space_id))
-        .bearer_auth(token)
-        .json(&serde_json::json!({"principalId":account["principalId"],"role":"member"}))
-        .send()
-        .unwrap();
-    assert!(response.status().is_success());
+    let password = "unchanged correct horse battery staple";
+    let account = server.account("unchanged@example.com", password, "Unchanged member");
+    server.grant(&project.space_id, &account, "member");
     assert!(
         remote
             .bootstrap(&project.space_id)
@@ -385,15 +359,8 @@ pub fn run(
         probe.counts().1 > before.1,
         "epoch change cannot reuse witness"
     );
-    let session = NativeRemote::login(
-        origin,
-        "unchanged@example.com",
-        "unchanged correct horse battery staple",
-        Some(ca.as_bytes()),
-    )
-    .unwrap();
-    let member =
-        NativeRemote::with_trusted_ca(origin, &session.access_token, ca.as_bytes()).unwrap();
+    let session = server.login("unchanged@example.com", password);
+    let member = session.remote();
     let principal_root = root.join("unchanged-principal");
     std::fs::create_dir(&principal_root).unwrap();
     let principal_clone = remote
@@ -420,11 +387,7 @@ pub fn run(
         let worker =
             scope.spawn(|| member.receive_cancellable(&revoked, &NativeTransferControl::new()));
         probe.wait();
-        let response = http
-            .post(format!("{origin}/v3/auth/logout"))
-            .bearer_auth(&session.access_token)
-            .send()
-            .unwrap();
+        let response = session.request("POST", "/v3/auth/logout").send().unwrap();
         assert!(response.status().is_success());
         probe.resume();
         let result = worker.join().unwrap();

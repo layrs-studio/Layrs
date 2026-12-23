@@ -3,6 +3,7 @@ mod adversarial;
 #[path = "semantic_review_drill.rs"]
 mod review;
 // Real pinned WASM -> TLS -> independent Store -> partial/final resolution.
+use crate::endpoint::Endpoint;
 use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
 use layrs_core::scm::{ConflictId, ObjectId};
 use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
@@ -28,9 +29,7 @@ fn choices(
 pub fn run(
     remote: &NativeRemote,
     root: &Path,
-    origin: &str,
-    token: &str,
-    ca: &str,
+    server: &Endpoint,
     lose_response: &std::sync::atomic::AtomicBool,
 ) {
     let aroot = root.join("blocks-author");
@@ -133,16 +132,8 @@ pub fn run(
         "{:?}",
         publish.rejections
     );
-    adversarial::run(remote, origin, token, ca, &seed, &initial);
-    let mut review = review::Review::start(
-        remote,
-        origin,
-        token,
-        ca,
-        &seed,
-        review_layer,
-        &accepted.step_id,
-    );
+    adversarial::run(remote, server, &seed, &initial);
+    let mut review = review::Review::start(remote, server, &seed, review_layer, &accepted.step_id);
     let b = remote
         .clone_into(&broot, &provision.space_id, "Blocks clone")
         .unwrap();
@@ -160,14 +151,7 @@ pub fn run(
         "{:?}",
         published.rejections
     );
-    adversarial::reject_rollback(
-        remote,
-        origin,
-        token,
-        ca,
-        &seed,
-        partial_result.step_id.clone(),
-    );
+    adversarial::reject_rollback(remote, server, &seed, partial_result.step_id.clone());
     review.partial(remote, &partial_result.step_id);
     drop(b);
     let b = NativeWorkspace::open(&broot).unwrap();

@@ -29,7 +29,7 @@ fn selection(paths: &[&str]) -> ProjectionSelection {
     )
     .unwrap()
 }
-pub(super) fn clone_and_expand(read: &Http<'_>, remote: &NativeRemote, step: &StepId) {
+pub(super) fn clone_and_expand(read: &Http, remote: &NativeRemote, step: &StepId) {
     let selected = selection(&["public/allowed.txt"]);
     let root = Directory::new();
     let store = remote
@@ -119,11 +119,7 @@ pub(super) fn clone_and_expand(read: &Http<'_>, remote: &NativeRemote, step: &St
         .unwrap();
 }
 
-pub(super) fn publication(
-    remote: &NativeRemote,
-    read: &Http<'_>,
-    layer: &layrs_core::scm::LayerId,
-) {
+pub(super) fn publication(remote: &NativeRemote, read: &Http, layer: &layrs_core::scm::LayerId) {
     let base = remote.bootstrap(&read.space).unwrap();
     let step = &base
         .layers

@@ -1,7 +1,12 @@
 //! Actual HTTPS content ACLs, including aliases and no local checkout mutation.
+use crate::endpoint::{Endpoint, ok};
 use layrs_client_core::native_scm::{NativeRemote, NativeTransferControl, NativeWorkspace};
-use layrs_core::scm::{FileId, ObjectId, RepoPath, Step, StepId, Timestamp, Tree, TreeEntryTarget};
+use layrs_core::scm::{
+    FileId, ObjectId, RepoPath, SpaceId, Step, StepId, Timestamp, Tree, TreeEntryTarget,
+};
 use layrs_sync::v3::*;
+use reqwest::blocking::Response;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::Path;
 #[path = "path_patch_drill.rs"]
@@ -9,26 +14,23 @@ mod path_patch_drill;
 #[path = "projection_drill.rs"]
 mod projection_drill;
 
-struct Http<'a> {
-    client: &'a reqwest::blocking::Client,
-    origin: &'a str,
-    token: &'a str,
-    space: layrs_core::scm::SpaceId,
+/// The routes of one Space.
+struct Http {
+    server: Endpoint,
+    space: SpaceId,
 }
-impl Http<'_> {
-    fn call(&self, method: &str, path: &str, body: Value) -> reqwest::blocking::Response {
-        self.client
-            .request(method.parse().unwrap(), format!("{}{path}", self.origin))
-            .bearer_auth(self.token)
-            .json(&body)
-            .send()
-            .unwrap()
+impl Http {
+    fn path(&self, route: &str) -> String {
+        format!("/v3/spaces/{}/{route}", self.space)
     }
-    fn json(&self, method: &str, path: &str, body: Value) -> Value {
-        let response = self.call(method, path, body);
-        let status = response.status();
-        assert!(status.is_success(), "{method} {path}: {status}");
-        response.json().unwrap()
+    fn get(&self, route: &str) -> Response {
+        self.server.get(&self.path(route))
+    }
+    fn post(&self, route: &str, body: impl Serialize) -> Response {
+        self.server.post(&self.path(route), body)
+    }
+    fn put(&self, route: &str, body: impl Serialize) -> Response {
+        self.server.put(&self.path(route), body)
     }
     fn plan(&self, claim: FetchClaim) -> FetchPlanResponse {
         let request = FetchPlanRequest {
@@ -41,24 +43,12 @@ impl Http<'_> {
             page_cursor: Nullable::null(),
             max_objects: 10000,
         };
-        serde_json::from_value(self.json(
-            "POST",
-            &format!("/v3/spaces/{}/fetch-plans", self.space),
-            serde_json::to_value(request).unwrap(),
-        ))
-        .unwrap()
-    }
-    fn download(&self, cap: &DownloadCapability) -> reqwest::blocking::Response {
-        self.client
-            .get(&cap.download_url)
-            .bearer_auth(&cap.token)
-            .send()
-            .unwrap()
+        ok(self.post("fetch-plans", request))
     }
     fn object(&self, step: &StepId, id: &str, kind: ObjectKind) -> Vec<u8> {
         let plan = self.plan(object_claim(step, id, kind, None));
         assert!(plan.denied_claims.is_empty());
-        let response = self.download(&plan.download_capabilities[0]);
+        let response = self.server.download(&plan.download_capabilities[0]);
         assert!(response.status().is_success());
         response.bytes().unwrap().to_vec()
     }
@@ -98,38 +88,14 @@ impl Http<'_> {
         hash.update(b"layrs-evidence-v1\0");
         hash.update(&bytes);
         let evidence = ObjectId::parse(format!("blake3:{}", hash.finalize())).unwrap();
-        let request = ObjectPlanRequest {
-            protocol: SyncV3Protocol::V3,
-            message_type: ObjectPlanRequestType::Request,
-            space_id: self.space.clone(),
-            client_id: ClientId::parse("client:acl-admin").unwrap(),
-            request_id: RequestId::parse(format!("request:{}", uuid::Uuid::new_v4())).unwrap(),
-            objects: vec![ObjectDescriptor {
-                kind: ObjectKind::Evidence,
-                object_id: evidence.clone(),
-                canonical_byte_len: bytes.len() as u64,
-                encoded_byte_len: bytes.len() as u64,
-                compression: Compression::Identity,
-            }],
-        };
-        let plan: ObjectPlanResponse = serde_json::from_value(self.json(
-            "POST",
-            &format!("/v3/spaces/{}/object-plans", self.space),
-            serde_json::to_value(request).unwrap(),
-        ))
-        .unwrap();
-        if let Some(cap) = plan.upload_capabilities.first() {
-            assert!(
-                self.client
-                    .put(&cap.upload_url)
-                    .bearer_auth(&cap.token)
-                    .body(bytes)
-                    .send()
-                    .unwrap()
-                    .status()
-                    .is_success()
-            );
-        }
+        let client = ClientId::parse("client:acl-admin").unwrap();
+        self.server.upload(
+            &self.space,
+            &client,
+            ObjectKind::Evidence,
+            evidence.as_str(),
+            bytes,
+        );
         let suffix = uuid::Uuid::new_v4();
         let policy_id = PolicyId::parse(format!("policy:{suffix}")).unwrap();
         let version = PolicyVersionId::parse(format!("policy-version:{suffix}")).unwrap();
@@ -169,7 +135,7 @@ impl Http<'_> {
             protocol: SyncV3Protocol::V3,
             message_type: TransactionRequestType::Request,
             space_id: self.space.clone(),
-            client_id: ClientId::parse("client:acl-admin").unwrap(),
+            client_id: client,
             idempotency_key: IdempotencyKey::parse(format!("acl-{suffix}")).unwrap(),
             request_digest: set.policy_set_id.clone(),
             known_event_cursor: None,
@@ -187,12 +153,7 @@ impl Http<'_> {
             }),
         };
         request.request_digest = request.computed_request_digest().unwrap();
-        let receipt: SyncTransactionReceipt = serde_json::from_value(self.json(
-            "POST",
-            &format!("/v3/spaces/{}/transactions", self.space),
-            serde_json::to_value(request).unwrap(),
-        ))
-        .unwrap();
+        let receipt: SyncTransactionReceipt = ok(self.post("transactions", request));
         assert_eq!(
             receipt.status,
             ReceiptStatus::Applied,
@@ -235,9 +196,7 @@ fn denied(plan: FetchPlanResponse) {
 pub fn run(
     remote: &NativeRemote,
     root: &Path,
-    origin: &str,
-    token: &str,
-    ca: &str,
+    server: &Endpoint,
     lose_response: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     let aroot = root.join("content-acl-author");
@@ -260,39 +219,19 @@ pub fn run(
             .status,
         ReceiptStatus::Applied
     );
-    let http = reqwest::blocking::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes()).unwrap())
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .unwrap();
     let admin = Http {
-        client: &http,
-        origin,
-        token,
+        server: server.clone(),
         space: provision.space_id.clone(),
     };
-    let account=admin.json("POST","/v3/auth/accounts",json!({"login":"content-reader@example.com","password":"content reader long test password phrase","displayName":"Content Reader"}));
+    let password = "content reader long test password phrase";
+    let account = server.account("content-reader@example.com", password, "Content Reader");
     let principal: PrincipalId = serde_json::from_value(account["principalId"].clone()).unwrap();
-    admin.json(
-        "POST",
-        &format!("/v3/spaces/{}/members", provision.space_id),
-        json!({"principalId":principal,"role":"member"}),
-    );
-    let session = NativeRemote::login(
-        origin,
-        "content-reader@example.com",
-        "content reader long test password phrase",
-        Some(ca.as_bytes()),
-    )
-    .unwrap();
-    let reader =
-        NativeRemote::with_trusted_ca(origin, &session.access_token, ca.as_bytes()).unwrap();
+    server.grant(&provision.space_id, &account, "member");
     let read = Http {
-        client: &http,
-        origin,
-        token: &session.access_token,
+        server: server.login("content-reader@example.com", password),
         space: provision.space_id.clone(),
     };
+    let reader = read.server.remote();
     let broot = root.join("content-acl-reader");
     std::fs::create_dir(&broot).unwrap();
     let b = reader
@@ -367,12 +306,15 @@ pub fn run(
     // Old capabilities, including Range, cannot survive the changed epoch.
     assert!(
         !read
+            .server
             .download(&old.download_capabilities[0])
             .status()
             .is_success()
     );
     assert!(
-        !http
+        !read
+            .server
+            .http
             .get(&old.download_capabilities[0].download_url)
             .bearer_auth(&old.download_capabilities[0].token)
             .header("Range", "bytes=0-1")
@@ -385,7 +327,7 @@ pub fn run(
     assert!(allowed.denied_claims.is_empty());
     assert!(!allowed.download_capabilities.is_empty());
     for cap in &allowed.download_capabilities {
-        assert!(read.download(cap).status().is_success());
+        assert!(read.server.download(cap).status().is_success());
     }
     let (read_id, read_bytes) = reader
         .read_remote_file(&b, &step, &RepoPath::parse("public/allowed.txt").unwrap())
@@ -521,36 +463,19 @@ pub fn run(
         "teams",
         "policy-management",
     ] {
-        assert_eq!(
-            read.call(
-                "GET",
-                &format!("/v3/spaces/{}/{path}", provision.space_id),
-                Value::Null
-            )
-            .status()
-            .as_u16(),
-            403
-        );
+        assert_eq!(read.get(path).status().as_u16(), 403);
     }
     assert_eq!(
-        read.call(
-            "POST",
-            &format!("/v3/spaces/{}/compare", provision.space_id),
-            json!({"before":step,"after":step})
-        )
-        .status()
-        .as_u16(),
+        read.post("compare", json!({"before":step,"after":step}))
+            .status()
+            .as_u16(),
         403
     );
     // Structural history is visible and canonical despite byte restrictions.
     assert!(
-        read.call(
-            "POST",
-            &format!("/v3/spaces/{}/history", provision.space_id),
-            json!({"anchor":step,"limit":10,"cursor":null})
-        )
-        .status()
-        .is_success()
+        read.post("history", json!({"anchor":step,"limit":10,"cursor":null}))
+            .status()
+            .is_success()
     );
     let mut write = SyncTransactionRequest {
         protocol: SyncV3Protocol::V3,
@@ -574,19 +499,9 @@ pub fn run(
         }),
     };
     write.request_digest = write.computed_request_digest().unwrap();
-    let refusal: SyncTransactionReceipt = serde_json::from_value(read.json(
-        "POST",
-        &format!("/v3/spaces/{}/transactions", provision.space_id),
-        serde_json::to_value(&write).unwrap(),
-    ))
-    .unwrap();
+    let refusal: SyncTransactionReceipt = ok(read.post("transactions", &write));
     assert_eq!(refusal.status, ReceiptStatus::Rejected);
-    let replay: SyncTransactionReceipt = serde_json::from_value(read.json(
-        "POST",
-        &format!("/v3/spaces/{}/transactions", provision.space_id),
-        serde_json::to_value(&write).unwrap(),
-    ))
-    .unwrap();
+    let replay: SyncTransactionReceipt = ok(read.post("transactions", &write));
     assert_eq!(refusal, replay);
     // Ordinary candidate admission was granted to this member under v1; content
     // restriction must close it even without an administrative mutation.
@@ -597,12 +512,7 @@ pub fn run(
     write.policy_root_mutation = None;
     write.idempotency_key = IdempotencyKey::parse("acl-reader-candidate-attempt").unwrap();
     write.request_digest = write.computed_request_digest().unwrap();
-    let candidate_refusal: SyncTransactionReceipt = serde_json::from_value(read.json(
-        "POST",
-        &format!("/v3/spaces/{}/transactions", provision.space_id),
-        serde_json::to_value(&write).unwrap(),
-    ))
-    .unwrap();
+    let candidate_refusal: SyncTransactionReceipt = ok(read.post("transactions", &write));
     assert_eq!(candidate_refusal.status, ReceiptStatus::Rejected);
     assert!(candidate_refusal.accepted_step_ids.is_empty());
     denied(admin.plan(object_claim(
@@ -623,6 +533,7 @@ pub fn run(
     projection_drill::stale(&read, projection_cursor);
     assert!(
         !read
+            .server
             .download(&allowed.download_capabilities[0])
             .status()
             .is_success()

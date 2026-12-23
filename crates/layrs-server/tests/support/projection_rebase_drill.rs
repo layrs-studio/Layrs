@@ -2,12 +2,7 @@ use super::*;
 use layrs_client_core::native_scm::remote::ProjectionMergeChoice;
 use std::collections::BTreeMap;
 
-pub(super) fn run(
-    reader: &NativeRemote,
-    read: &Http<'_>,
-    layer: &LayerId,
-    store: &ProjectionStore,
-) {
+pub(super) fn run(reader: &NativeRemote, read: &Http, layer: &LayerId, store: &ProjectionStore) {
     let path = RepoPath::parse("public/allowed.txt").unwrap();
     let file = store.checkout_root().join(path.as_str());
     std::fs::write(&file, b"a\nb\nc\n").unwrap();

@@ -29,7 +29,7 @@ fn unchanged(before: &SpaceBootstrap, after: &SpaceBootstrap) {
     assert_eq!(after.watermark_sequence, before.watermark_sequence);
 }
 
-fn verify_access(read: &Http<'_>, base: &SpaceBootstrap, step: &StepId) -> ProjectionAccessRequest {
+fn verify_access(read: &Http, base: &SpaceBootstrap, step: &StepId) -> ProjectionAccessRequest {
     let request = ProjectionAccessRequest {
         step_id: step.clone(),
         expected_policy_set_id: base.current_policy_set_id.clone(),
@@ -45,13 +45,7 @@ fn verify_access(read: &Http<'_>, base: &SpaceBootstrap, step: &StepId) -> Proje
         .map(|p| RepoPath::parse(p).unwrap())
         .collect(),
     };
-    let endpoint = format!("/v3/spaces/{}/projection/access", read.space);
-    let access: ProjectionAccess = serde_json::from_value(read.json(
-        "POST",
-        &endpoint,
-        serde_json::to_value(&request).unwrap(),
-    ))
-    .unwrap();
+    let access: ProjectionAccess = ok(read.post("projection/access", &request));
     assert_eq!(access.principal_id, base.principal_id);
     assert_eq!(access.space_id, base.space_id);
     assert_eq!(access.step_id, *step);
@@ -76,28 +70,31 @@ fn verify_access(read: &Http<'_>, base: &SpaceBootstrap, step: &StepId) -> Proje
     let mut bad = request.clone();
     bad.paths = vec![RepoPath::parse("private.txt/child").unwrap()];
     assert!(
-        read.call("POST", &endpoint, serde_json::to_value(&bad).unwrap())
+        read.post("projection/access", &bad)
             .status()
             .is_client_error()
     );
     bad = request.clone();
     bad.paths.push(bad.paths[0].clone());
     assert_eq!(
-        read.call("POST", &endpoint, serde_json::to_value(&bad).unwrap())
-            .status(),
+        read.post("projection/access", &bad).status(),
         reqwest::StatusCode::BAD_REQUEST
     );
     bad.paths = (0..201)
         .map(|n| RepoPath::parse(format!("public/{n:03}")).unwrap())
         .collect();
     assert_eq!(
-        read.call("POST", &endpoint, serde_json::to_value(&bad).unwrap())
-            .status(),
+        read.post("projection/access", &bad).status(),
         reqwest::StatusCode::BAD_REQUEST
     );
     let unauthenticated = read
-        .client
-        .post(format!("{}{endpoint}", read.origin))
+        .server
+        .http
+        .post(format!(
+            "{}{}",
+            read.server.origin,
+            read.path("projection/access")
+        ))
         .json(&request)
         .send()
         .unwrap();
@@ -109,9 +106,9 @@ pub(super) fn run(
     admin: &NativeRemote,
     workspace: &NativeWorkspace,
     reader: &NativeRemote,
-    read: &Http<'_>,
+    read: &Http,
     layer: &LayerId,
-    admin_http: &Http<'_>,
+    admin_http: &Http,
     lose_response: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     let base = reader.bootstrap(&read.space).unwrap();
@@ -298,11 +295,7 @@ pub(super) fn run(
     );
     let revoked = reader.bootstrap(&read.space).unwrap();
     assert!(revoked.authorization_epoch > after.authorization_epoch);
-    let access_response = read.call(
-        "POST",
-        &format!("/v3/spaces/{}/projection/access", read.space),
-        serde_json::to_value(&access_request).unwrap(),
-    );
+    let access_response = read.post("projection/access", &access_request);
     assert_eq!(access_response.status(), reqwest::StatusCode::CONFLICT);
     // Previously applied intent remains replayable after content rights vanish.
     // Invalid transport bytes prove replay happens before decoding new content.
@@ -341,11 +334,7 @@ pub(super) fn run(
         "security-response-lost",
     );
     lose_response.store(true, std::sync::atomic::Ordering::SeqCst);
-    let response = read.call(
-        "POST",
-        &format!("/v3/spaces/{}/path-patches", read.space),
-        serde_json::to_value(&lost).unwrap(),
-    );
+    let response = read.post("path-patches", &lost);
     assert_eq!(response.status(), reqwest::StatusCode::BAD_GATEWAY);
     assert!(!lose_response.load(std::sync::atomic::Ordering::SeqCst));
     let committed = reader.bootstrap(&read.space).unwrap();
@@ -364,16 +353,12 @@ pub(super) fn run(
     );
     assert_eq!(read.file_id(&final_step, "private.txt"), private);
     // The restricted path endpoint must obey the same Layer protection gate.
-    let protection_path = format!("/v3/spaces/{}/layers/{layer}/protection", read.space);
-    assert!(
-        admin_http
-            .json("GET", &protection_path, Value::Null)
-            .is_null()
-    );
+    let protection_path = format!("layers/{layer}/protection");
+    assert!(ok::<Value>(admin_http.get(&protection_path)).is_null());
     let mut protection = json!({"minimumApprovals":1,"allowSelfApproval":false,
         "rejectConflicts":true,"recipe":null,"trustedRunnerPrincipalIds":[],
         "maximumProofAgeSeconds":3600});
-    admin_http.json("PUT", &protection_path, protection.clone());
+    ok::<Value>(admin_http.put(&protection_path, protection.clone()));
     let gated_base = reader.bootstrap(&read.space).unwrap();
     let gated = submission(
         &gated_base,
@@ -389,7 +374,7 @@ pub(super) fn run(
     unchanged(&gated_base, &reader.bootstrap(&read.space).unwrap());
     assert_eq!(reader.submit_path_patch(&gated).unwrap(), blocked);
     protection["minimumApprovals"] = json!(0);
-    admin_http.json("PUT", &protection_path, protection);
+    ok::<Value>(admin_http.put(&protection_path, protection));
 
     eprintln!(
         "HTTPS scoped patch security: atomic batch/rename, concurrent CAS, revocation/regrant, protected Layer and lost-response exact replay PASS"

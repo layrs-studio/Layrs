@@ -57,37 +57,30 @@ fn request(
     request
 }
 
-fn begin(read: &Http<'_>, request: &ScopedPathPatchRequest) -> ScopedPatchProgress {
-    serde_json::from_value(read.json(
-        "POST",
-        &format!("/v3/spaces/{}/path-patches/scoped", read.space),
-        serde_json::to_value(request).unwrap(),
-    ))
-    .unwrap()
+fn begin(read: &Http, request: &ScopedPathPatchRequest) -> ScopedPatchProgress {
+    ok(read.post("path-patches/scoped", request))
 }
 
-fn chunk_url(read: &Http<'_>, progress: &ScopedPatchProgress) -> String {
-    format!(
-        "{}/v3/spaces/{}/path-patches/scoped/{}/files/0/chunks/0",
-        read.origin, read.space, progress.session_id
-    )
+/// Sends the only chunk of a candidate.
+fn put_chunk(read: &Http, progress: &ScopedPatchProgress, bytes: &[u8]) -> Response {
+    let route = format!(
+        "path-patches/scoped/{}/files/0/chunks/0",
+        progress.session_id
+    );
+    let request = read.server.request("PUT", &read.path(&route));
+    request.body(bytes.to_vec()).send().unwrap()
 }
 
-fn finalize(read: &Http<'_>, progress: &ScopedPatchProgress) -> ScopedPathPatchReceipt {
-    serde_json::from_value(read.json(
-        "POST",
-        &format!(
-            "/v3/spaces/{}/path-patches/scoped/{}/finalize",
-            read.space, progress.session_id
-        ),
+fn finalize(read: &Http, progress: &ScopedPatchProgress) -> ScopedPathPatchReceipt {
+    ok(read.post(
+        &format!("path-patches/scoped/{}/finalize", progress.session_id),
         json!({}),
     ))
-    .unwrap()
 }
 
 pub(super) fn run(
     reader: &NativeRemote,
-    read: &Http<'_>,
+    read: &Http,
     base: &SpaceBootstrap,
     step: &StepId,
     old: &FileId,
@@ -109,28 +102,12 @@ pub(super) fn run(
     assert_eq!(progress.missing[0].file_index, 0);
     assert_eq!(progress.missing[0].ordinal, 0);
     assert_eq!(begin(read, &first), progress);
-    let url = chunk_url(read, &progress);
-    let wrong = read
-        .client
-        .put(&url)
-        .bearer_auth(read.token)
-        .body(vec![b'x'; bytes.len()])
-        .send()
-        .unwrap();
+    let wrong = put_chunk(read, &progress, &vec![b'x'; bytes.len()]);
     assert!(
         !wrong.status().is_success(),
         "wrong body must fail before CAS admission"
     );
-    assert!(
-        read.client
-            .put(&url)
-            .bearer_auth(read.token)
-            .body(bytes.to_vec())
-            .send()
-            .unwrap()
-            .status()
-            .is_success()
-    );
+    assert!(put_chunk(read, &progress, bytes).status().is_success());
     let complete = begin(read, &first);
     assert!(complete.missing.is_empty());
     let receipt = finalize(read, &complete);
@@ -165,25 +142,13 @@ pub(super) fn run(
     );
     let second_progress = begin(read, &second);
     assert_eq!(second_progress.missing.len(), 1);
-    let url = chunk_url(read, &second_progress);
-    let wrong = read
-        .client
-        .put(&url)
-        .bearer_auth(read.token)
-        .body(vec![b'x'; bytes.len()])
-        .send()
-        .unwrap();
+    let wrong = put_chunk(read, &second_progress, &vec![b'x'; bytes.len()]);
     assert!(
         !wrong.status().is_success(),
         "known ChunkId is not possession proof"
     );
     assert!(
-        read.client
-            .put(&url)
-            .bearer_auth(read.token)
-            .body(bytes.to_vec())
-            .send()
-            .unwrap()
+        put_chunk(read, &second_progress, bytes)
             .status()
             .is_success()
     );
@@ -204,8 +169,8 @@ pub(super) fn run(
 
 pub(super) fn review_integration(
     reader: &NativeRemote,
-    read: &Http<'_>,
-    admin: &Http<'_>,
+    read: &Http,
+    admin: &Http,
     layer: &LayerId,
 ) {
     let base = reader.bootstrap(&read.space).unwrap();
@@ -231,16 +196,7 @@ pub(super) fn review_integration(
     );
     let progress = begin(read, &source);
     assert_eq!(progress.missing.len(), 1);
-    assert!(
-        read.client
-            .put(chunk_url(read, &progress))
-            .bearer_auth(read.token)
-            .body(bytes.to_vec())
-            .send()
-            .unwrap()
-            .status()
-            .is_success()
-    );
+    assert!(put_chunk(read, &progress, bytes).status().is_success());
     let candidate = finalize(read, &progress);
     assert_eq!(
         candidate.receipt.status,
@@ -268,12 +224,7 @@ pub(super) fn review_integration(
     );
     let stale_progress = begin(read, &stale_source);
     assert!(
-        read.client
-            .put(chunk_url(read, &stale_progress))
-            .bearer_auth(read.token)
-            .body(stale_bytes.to_vec())
-            .send()
-            .unwrap()
+        put_chunk(read, &stale_progress, stale_bytes)
             .status()
             .is_success()
     );
@@ -286,47 +237,26 @@ pub(super) fn review_integration(
         "stale-candidate-0002",
         'f',
     );
-    let review: ScopedReview = serde_json::from_value(
-        read.json(
-            "POST",
-            &format!("/v3/spaces/{}/scoped-reviews", read.space),
-            serde_json::to_value(ScopedReviewProposalRequest {
-                candidate_id: candidate.candidate_id.clone().unwrap(),
-                idempotency_key: "reviewed-candidate-proposal-0001".into(),
-                title: "Scoped candidate review".into(),
-            })
-            .unwrap(),
-        ),
-    )
-    .unwrap();
-    let actions = format!(
-        "/v3/spaces/{}/scoped-reviews/{}/actions",
-        read.space, review.review_id
-    );
-    let comment: ScopedReviewAction = serde_json::from_value(
-        admin.json(
-            "POST",
-            &actions,
-            serde_json::to_value(ScopedReviewActionRequest {
-                idempotency_key: "scoped-admin-comment-0001".into(),
-                action: ScopedReviewActionKind::Comment,
-                body: "full-reader-only review detail".into(),
-                anchor_path: None,
-                reply_to: None,
-            })
-            .unwrap(),
-        ),
-    )
-    .unwrap();
-    let detail: ScopedReviewDetail = serde_json::from_value(read.json(
-        "GET",
-        &format!(
-            "/v3/spaces/{}/scoped-reviews/{}",
-            read.space, review.review_id
-        ),
-        Value::Null,
-    ))
-    .unwrap();
+    let review: ScopedReview = ok(read.post(
+        "scoped-reviews",
+        ScopedReviewProposalRequest {
+            candidate_id: candidate.candidate_id.clone().unwrap(),
+            idempotency_key: "reviewed-candidate-proposal-0001".into(),
+            title: "Scoped candidate review".into(),
+        },
+    ));
+    let actions = format!("scoped-reviews/{}/actions", review.review_id);
+    let comment: ScopedReviewAction = ok(admin.post(
+        &actions,
+        ScopedReviewActionRequest {
+            idempotency_key: "scoped-admin-comment-0001".into(),
+            action: ScopedReviewActionKind::Comment,
+            body: "full-reader-only review detail".into(),
+            anchor_path: None,
+            reply_to: None,
+        },
+    ));
+    let detail: ScopedReviewDetail = ok(read.get(&format!("scoped-reviews/{}", review.review_id)));
     let visible = detail
         .actions
         .iter()
@@ -336,35 +266,25 @@ pub(super) fn review_integration(
         visible.body_redacted && visible.body.is_none(),
         "restricted reader must not see full review comment"
     );
-    let _: ScopedReviewAction = serde_json::from_value(
-        admin.json(
-            "POST",
-            &actions,
-            serde_json::to_value(ScopedReviewActionRequest {
-                idempotency_key: "scoped-admin-approve-0001".into(),
-                action: ScopedReviewActionKind::Approve,
-                body: "approved exact candidate".into(),
-                anchor_path: None,
-                reply_to: None,
-            })
-            .unwrap(),
-        ),
-    )
-    .unwrap();
-    let path = format!(
-        "/v3/spaces/{}/scoped-reviews/{}/integrate",
-        read.space, review.review_id
-    );
-    let body = serde_json::to_value(ScopedReviewIntegrationRequest {
+    let _: ScopedReviewAction = ok(admin.post(
+        &actions,
+        ScopedReviewActionRequest {
+            idempotency_key: "scoped-admin-approve-0001".into(),
+            action: ScopedReviewActionKind::Approve,
+            body: "approved exact candidate".into(),
+            anchor_path: None,
+            reply_to: None,
+        },
+    ));
+    let path = format!("scoped-reviews/{}/integrate", review.review_id);
+    let body = ScopedReviewIntegrationRequest {
         idempotency_key: IdempotencyKey::parse("scoped-integration-0001").unwrap(),
-    })
-    .unwrap();
-    let conflicted: SyncTransactionReceipt =
-        serde_json::from_value(read.json("POST", &path, body.clone())).unwrap();
+    };
+    let conflicted: SyncTransactionReceipt = ok(read.post(&path, &body));
     assert_eq!(conflicted.status, ReceiptStatus::Rejected);
     assert_eq!(conflicted.rejections[0].code, RejectionCode::GateRejected);
     assert_eq!(
-        serde_json::from_value::<SyncTransactionReceipt>(read.json("POST", &path, body)).unwrap(),
+        ok::<SyncTransactionReceipt>(read.post(&path, &body)),
         conflicted
     );
     assert_eq!(
@@ -376,21 +296,18 @@ pub(super) fn review_integration(
     );
     // The protected Step inherited an unresolved conflict outside the edited
     // path. Disabling only that whole-Step rule permits this approved review.
-    let protection_path = format!("/v3/spaces/{}/layers/{layer}/protection", read.space);
-    admin.json(
-        "PUT",
+    let protection_path = format!("layers/{layer}/protection");
+    ok::<Value>(admin.put(
         &protection_path,
         json!({
             "minimumApprovals":0,"allowSelfApproval":false,"rejectConflicts":false,
             "recipe":null,"trustedRunnerPrincipalIds":[],"maximumProofAgeSeconds":3600
         }),
-    );
-    let body = serde_json::to_value(ScopedReviewIntegrationRequest {
+    ));
+    let body = ScopedReviewIntegrationRequest {
         idempotency_key: IdempotencyKey::parse("scoped-integration-0002").unwrap(),
-    })
-    .unwrap();
-    let integrated: SyncTransactionReceipt =
-        serde_json::from_value(read.json("POST", &path, body.clone())).unwrap();
+    };
+    let integrated: SyncTransactionReceipt = ok(read.post(&path, &body));
     assert_eq!(
         integrated.status,
         ReceiptStatus::Applied,
@@ -399,7 +316,7 @@ pub(super) fn review_integration(
     );
     assert!(integrated.view_result.0.is_some());
     assert_eq!(
-        serde_json::from_value::<SyncTransactionReceipt>(read.json("POST", &path, body)).unwrap(),
+        ok::<SyncTransactionReceipt>(read.post(&path, &body)),
         integrated
     );
     assert_ne!(
@@ -425,10 +342,5 @@ pub(super) fn review_integration(
     eprintln!(
         "HTTPS scoped review: candidate, redaction, integration and stale terminal replay PASS"
     );
-    crate::runner_drill::exact_result_runner::scoped_recipe(
-        read.client,
-        read.origin,
-        admin.token,
-        read.token,
-    );
+    crate::runner_drill::exact_result_runner::scoped_recipe(&admin.server, &read.server);
 }

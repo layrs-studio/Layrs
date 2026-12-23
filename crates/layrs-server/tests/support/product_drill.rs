@@ -1,11 +1,7 @@
+use crate::endpoint::{Endpoint, ok};
 use layrs_sync::v3::*;
 
-pub fn run(origin: &str, token: &str, ca: &str, original: &serde_json::Value) {
-    let client = reqwest::blocking::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes()).unwrap())
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
+pub fn run(server: &Endpoint, original: &serde_json::Value) {
     let original: SyncTransactionRequest = serde_json::from_value(original.clone()).unwrap();
     let marker = original
         .products
@@ -52,50 +48,21 @@ pub fn run(origin: &str, token: &str, ca: &str, original: &serde_json::Value) {
         request.steps.clear();
         request.products = vec![product];
         request.view_mutation = None;
-        request.request_digest = request.computed_request_digest().unwrap();
-        let post = || {
-            let response = client
-                .post(format!(
-                    "{origin}/v3/spaces/{}/transactions",
-                    request.space_id
-                ))
-                .bearer_auth(token)
-                .json(&request)
-                .send()
-                .unwrap();
-            assert!(
-                response.status().is_success(),
-                "case {case}: HTTP {}",
-                response.status()
-            );
-            response.bytes().unwrap()
-        };
-        let bytes = post();
-        let receipt: SyncTransactionReceipt = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(receipt.status, ReceiptStatus::Rejected);
+        let receipt = server.refused(&mut request, &format!("case {case}"));
         assert!(
             receipt.rejections.iter().any(|r| r.code == expected),
             "{:?}",
             receipt.rejections
         );
-        assert!(receipt.accepted_products.is_empty() && receipt.accepted_step_ids.is_empty());
-        assert_eq!(bytes, post(), "rejected receipt must replay byte for byte");
     }
 }
 
 pub fn protected_releases(
-    origin: &str,
-    token: &str,
-    ca: &str,
+    server: &Endpoint,
     original: &serde_json::Value,
     proved: &layrs_core::scm::StepId,
     unproved: &layrs_core::scm::StepId,
 ) {
-    let client = reqwest::blocking::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes()).unwrap())
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
     let original: SyncTransactionRequest = serde_json::from_value(original.clone()).unwrap();
     let release = original
         .products
@@ -128,21 +95,7 @@ pub fn protected_releases(
         request.view_mutation = None;
         request.known_event_cursor = None;
         request.request_digest = request.computed_request_digest().unwrap();
-        let response = client
-            .post(format!(
-                "{origin}/v3/spaces/{}/transactions",
-                request.space_id
-            ))
-            .bearer_auth(token)
-            .json(&request)
-            .send()
-            .unwrap();
-        assert!(
-            response.status().is_success(),
-            "Release HTTP {}",
-            response.status()
-        );
-        let receipt: SyncTransactionReceipt = response.json().unwrap();
+        let receipt: SyncTransactionReceipt = ok(server.transact(&request));
         assert_eq!(receipt.status, expected, "{:?}", receipt.rejections);
         if expected == ReceiptStatus::Rejected {
             assert!(

@@ -19,6 +19,8 @@ mod destination_drill;
 mod durable_download_drill;
 #[path = "support/empty_project_clone_drill.rs"]
 mod empty_project_clone_drill;
+#[path = "support/endpoint.rs"]
+mod endpoint;
 #[path = "support/installation.rs"]
 mod installation;
 #[path = "support/unchanged_drill.rs"]
@@ -73,6 +75,7 @@ async fn server_restart_child() {
 fn publication_restart_child() {
     publication_restart_drill::child();
 }
+use endpoint::Endpoint;
 use installation::Installation;
 use layrs_client_core::native_scm::{NativeDevicePoll, NativeRemote, NativeWorkspace};
 use layrs_core::scm::OperationKind;
@@ -266,18 +269,12 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
     std::fs::create_dir_all(clients.join("corrupt")).unwrap();
     let client_root = clients.clone();
     let space = tokio::task::spawn_blocking(move || {
+        let alice = Endpoint::new(&origin, &session.access_token, &ca);
         // This Web-created project path is part of the ordinary native suite.
         // The environment switch only skips the unrelated long-running drills.
         lose_response.store(false, std::sync::atomic::Ordering::SeqCst);
-        let empty_space =
-            empty_project_clone_drill::run(&origin, &session.access_token, &ca, &client_root);
-        destination_drill::run(
-            &origin,
-            &session.access_token,
-            &ca,
-            &client_root,
-            &empty_space,
-        );
+        let empty_space = empty_project_clone_drill::run(&alice, &client_root);
+        destination_drill::run(&alice, &client_root, &empty_space);
         if std::env::var_os("LAYRS_TEST_EMPTY_PROJECT_CLONE_ONLY").is_some() {
             return empty_space;
         }
@@ -295,8 +292,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         )
         .unwrap();
         assert_eq!(logged.principal_id, session.principal_id);
-        let authenticated =
-            NativeRemote::with_trusted_ca(&origin, &logged.access_token, ca.as_bytes()).unwrap();
+        let authenticated = alice.with_token(&logged.access_token).remote();
         assert_eq!(
             authenticated.whoami().unwrap()["principal_id"].as_str(),
             Some(session.principal_id.as_str())
@@ -318,8 +314,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
             authenticated.whoami().unwrap_err().code(),
             "remote_unauthorized"
         );
-        let remote =
-            NativeRemote::with_trusted_ca(&origin, &session.access_token, ca.as_bytes()).unwrap();
+        let remote = alice.remote();
         let provision = remote.provision(&a, "native-team", "project").unwrap();
         let feature = a.create_layer("feature").unwrap();
         let marker = a.create_marker("baseline", "initial publication").unwrap();
@@ -370,9 +365,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         if std::env::var_os("LAYRS_TEST_DURABLE_DOWNLOAD_ONLY").is_some() {
             durable_download_drill::run(
                 &client_root,
-                &origin,
-                &session.access_token,
-                &ca,
+                &alice,
                 &provision.space_id,
                 &interrupted_download,
                 &resumed_download,
@@ -380,33 +373,12 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
             return provision.space_id;
         }
         if std::env::var_os("LAYRS_TEST_CONTENT_ACL_ONLY").is_some() {
-            content_acl_drill::run(
-                &remote,
-                &client_root,
-                &origin,
-                &session.access_token,
-                &ca,
-                &lose_response,
-            );
+            content_acl_drill::run(&remote, &client_root, &alice, &lose_response);
             return provision.space_id;
         }
         if std::env::var_os("LAYRS_TEST_POLICY_ONLY").is_none() {
-            transfer_expiry_drill::run(
-                &remote,
-                &client_root,
-                &origin,
-                &session.access_token,
-                &ca,
-                &expiry_probe,
-            );
-            publication_restart_drill::run(
-                &remote,
-                &client_root,
-                &origin,
-                &session.access_token,
-                &ca,
-                &restart_probe,
-            );
+            transfer_expiry_drill::run(&remote, &client_root, &alice, &expiry_probe);
+            publication_restart_drill::run(&remote, &client_root, &alice, &restart_probe);
         }
         if std::env::var_os("LAYRS_TEST_TRANSFER_RESTART_ONLY").is_some() {
             return provision.space_id;
@@ -414,63 +386,26 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         unchanged_drill::run(
             &remote,
             &client_root,
-            &origin,
-            &session.access_token,
-            &ca,
+            &alice,
             &unchanged_probe,
             &pending["pending"],
         );
         if std::env::var_os("LAYRS_TEST_UNCHANGED_ONLY").is_some() {
             return provision.space_id;
         }
-        policy_client_drill::run(
-            &remote,
-            &client_root,
-            &origin,
-            &session.access_token,
-            &ca,
-            &lose_response,
-        );
+        policy_client_drill::run(&remote, &client_root, &alice, &lose_response);
         if std::env::var_os("LAYRS_TEST_POLICY_ONLY").is_some() {
             return provision.space_id;
         }
-        content_acl_drill::run(
-            &remote,
-            &client_root,
-            &origin,
-            &session.access_token,
-            &ca,
-            &lose_response,
-        );
-        fetch_pagination_drill::run(&remote, &client_root, &origin, &session.access_token, &ca);
+        content_acl_drill::run(&remote, &client_root, &alice, &lose_response);
+        fetch_pagination_drill::run(&remote, &client_root, &alice);
         if std::env::var_os("LAYRS_TEST_FETCH_PAGINATION_ONLY").is_some() {
             return provision.space_id;
         }
-        semantic_conflict_drill::run(
-            &remote,
-            &client_root,
-            &origin,
-            &session.access_token,
-            &ca,
-            &lose_response,
-        );
+        semantic_conflict_drill::run(&remote, &client_root, &alice, &lose_response);
         choose_client_drill::run(&remote, &client_root);
-        rename_conflict_drill::run(
-            &remote,
-            &client_root,
-            &origin,
-            &session.access_token,
-            &ca,
-            &lose_response,
-        );
-        rewrite_client_drill::run(
-            &remote,
-            &client_root,
-            &rewrite_probe,
-            &origin,
-            &session.access_token,
-            &ca,
-        );
+        rename_conflict_drill::run(&remote, &client_root, &alice, &lose_response);
+        rewrite_client_drill::run(&remote, &client_root, &rewrite_probe, &alice);
         cancellation_drill::run(&remote, &client_root, &cancellation_probe);
         publication_cancellation_drill::run(
             &remote,
@@ -498,7 +433,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
             &client_root,
         );
         concurrent_publications::run(&remote, &client_root, &lose_response);
-        product_drill::run(&origin, &session.access_token, &ca, &pending["pending"]);
+        product_drill::run(&alice, &pending["pending"]);
         corrupt_download.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(
             remote
@@ -705,9 +640,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         let other = NativeWorkspace::initialize(client_root.join("other"), "Other").unwrap();
         let other_provision = remote.provision(&other, "native-team", "other").unwrap();
         compare_drill::run(
-            &origin,
-            &session.access_token,
-            &ca,
+            &alice,
             &provision.space_id,
             &other_provision.space_id,
             &first.accepted_step_ids[0],
@@ -745,9 +678,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         assert!(b.releases().unwrap().contains(&later_release));
         release_drill::run(
             &remote,
-            &origin,
-            &session.access_token,
-            &ca,
+            &alice,
             &provision.space_id,
             &other_provision.space_id,
             &later_release,
@@ -756,9 +687,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         assert!(!journal.contains(&session.access_token));
         if std::env::var_os("LAYRS_TEST_RUNNER_IMAGE").is_some() {
             runner_drill::run(
-                &origin,
-                &session.access_token,
-                &ca,
+                &alice,
                 &provision.space_id,
                 &provision.layer_id,
                 &first.accepted_step_ids[0],
@@ -789,9 +718,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
                 ReceiptStatus::Applied
             );
             product_drill::protected_releases(
-                &origin,
-                &session.access_token,
-                &ca,
+                &alice,
                 &pending["pending"],
                 &first.accepted_step_ids[0],
                 &merged.step_id,
@@ -801,9 +728,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
                 &provision.space_id,
                 &later_release,
                 &release,
-                &origin,
-                &session.access_token,
-                &ca,
+                &alice,
                 &provision.layer_id,
             );
         }

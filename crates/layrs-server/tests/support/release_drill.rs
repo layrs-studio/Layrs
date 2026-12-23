@@ -1,3 +1,4 @@
+use crate::endpoint::{Endpoint, ok};
 use layrs_client_core::native_scm::{
     CollaborationCommand as Command, NativeRemote, PublishReleaseRequest, RevokeReleaseRequest,
 };
@@ -38,9 +39,7 @@ fn revoke(
 }
 pub fn run(
     remote: &NativeRemote,
-    origin: &str,
-    token: &str,
-    ca: &str,
+    server: &Endpoint,
     space: &SpaceId,
     other: &SpaceId,
     release: &Release,
@@ -107,36 +106,11 @@ pub fn run(
             )
             .is_err()
     );
-    let client = reqwest::blocking::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes()).unwrap())
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-    let post = |path: &str, body: Value| {
-        let response = client
-            .post(format!("{origin}{path}"))
-            .bearer_auth(token)
-            .json(&body)
-            .send()
-            .unwrap();
-        let status = response.status();
-        let value: Value = response.json().unwrap();
-        assert!(status.is_success(), "{path}: {status} {value}");
-        value
-    };
-    let account = post(
-        "/v3/auth/accounts",
-        json!({"login":"release-reader@example.invalid","password":"release reader temporary fixture password","displayName":"Release reader"}),
-    );
-    let session = NativeRemote::login(
-        origin,
-        "release-reader@example.invalid",
-        "release reader temporary fixture password",
-        Some(ca.as_bytes()),
-    )
-    .unwrap();
-    let reader =
-        NativeRemote::with_trusted_ca(origin, &session.access_token, ca.as_bytes()).unwrap();
+    let password = "release reader temporary fixture password";
+    let account = server.account("release-reader@example.invalid", password, "Release reader");
+    let reader = server
+        .login("release-reader@example.invalid", password)
+        .remote();
     assert!(
         reader
             .collaborate(
@@ -147,10 +121,7 @@ pub fn run(
             )
             .is_err()
     );
-    post(
-        &format!("/v3/spaces/{space}/members"),
-        json!({"principalId":account["principalId"],"role":"auditor"}),
-    );
+    server.grant(space, &account, "auditor");
     assert_eq!(
         reader
             .collaborate(
@@ -221,14 +192,9 @@ pub fn run(
         &original_manifest
     );
     let who = remote.whoami().unwrap();
-    post(
-        &format!("/v3/spaces/{space}/members"),
-        json!({"principalId":who["principal_id"],"role":"release_manager"}),
-    );
-    post(
-        &format!("/v3/spaces/{space}/members"),
-        json!({"principalId":account["principalId"],"role":"release_manager"}),
-    );
+    let owner = json!({"principalId":who["principal_id"]});
+    server.grant(space, &owner, "release_manager");
+    server.grant(space, &account, "release_manager");
     let delegated = reader
         .collaborate(
             space,
@@ -243,15 +209,12 @@ pub fn run(
     assert_eq!(history()["events"].as_array().unwrap().len(), 4);
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn protected(
     remote: &NativeRemote,
     space: &SpaceId,
     release: &Release,
     proved: &Release,
-    origin: &str,
-    token: &str,
-    ca: &str,
+    server: &Endpoint,
     layer: &layrs_core::scm::LayerId,
 ) {
     let history = remote
@@ -289,12 +252,11 @@ pub fn protected(
         published["event"]["kind"], "published",
         "fresh Proof covers this exact target Step"
     );
-    let client = reqwest::blocking::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes()).unwrap())
-        .build()
-        .unwrap();
-    let response=client.put(format!("{origin}/v3/spaces/{space}/layers/{layer}/protection")).bearer_auth(token).json(&json!({"minimumApprovals":1,"allowSelfApproval":false,"rejectConflicts":true,"recipe":null,"trustedRunnerPrincipalIds":[],"maximumProofAgeSeconds":3600})).send().unwrap();
-    assert!(response.status().is_success());
+    let protection = json!({"minimumApprovals":1,"allowSelfApproval":false,"rejectConflicts":true,"recipe":null,"trustedRunnerPrincipalIds":[],"maximumProofAgeSeconds":3600});
+    ok::<Value>(server.put(
+        &format!("/v3/spaces/{space}/layers/{layer}/protection"),
+        protection,
+    ));
     let revoked = remote
         .collaborate(
             space,

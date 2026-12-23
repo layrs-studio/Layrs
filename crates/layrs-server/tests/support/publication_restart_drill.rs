@@ -1,5 +1,6 @@
 //! Hard-kill client processes immediately before transaction dispatch and after
 //! the server commit, then replay the exact disk journal in a new process.
+use crate::endpoint::Endpoint;
 use axum::{
     Router,
     extract::Request,
@@ -70,7 +71,7 @@ async fn hold(probe: &Probe) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
-fn spawn(path: &Path, origin: &str, token: &str, ca: &str) -> Child {
+fn spawn(path: &Path, server: &Endpoint) -> Child {
     Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -79,9 +80,9 @@ fn spawn(path: &Path, origin: &str, token: &str, ca: &str) -> Child {
             "--nocapture",
         ])
         .env("LAYRS_PUBLICATION_CHILD_ROOT", path)
-        .env("LAYRS_PUBLICATION_CHILD_ORIGIN", origin)
-        .env("LAYRS_PUBLICATION_CHILD_TOKEN", token)
-        .env("LAYRS_PUBLICATION_CHILD_CA", ca)
+        .env("LAYRS_PUBLICATION_CHILD_ORIGIN", &server.origin)
+        .env("LAYRS_PUBLICATION_CHILD_TOKEN", &server.token)
+        .env("LAYRS_PUBLICATION_CHILD_CA", &server.ca)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -94,7 +95,7 @@ fn journal(workspace: &NativeWorkspace) -> serde_json::Value {
     )
     .unwrap()
 }
-pub fn run(remote: &NativeRemote, root: &Path, origin: &str, token: &str, ca: &str, probe: &Probe) {
+pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint, probe: &Probe) {
     let path = root.join("publication-process-restart");
     std::fs::create_dir(&path).unwrap();
     std::fs::write(path.join("content"), b"initial").unwrap();
@@ -117,7 +118,7 @@ pub fn run(remote: &NativeRemote, root: &Path, origin: &str, token: &str, ca: &s
         probe.release.store(false, Ordering::SeqCst);
         *probe.receipt.lock().unwrap() = None;
         probe.phase.store(phase, Ordering::SeqCst);
-        let mut child = spawn(&path, origin, token, ca);
+        let mut child = spawn(&path, server);
         let deadline = Instant::now() + Duration::from_secs(20);
         while !probe.hit.load(Ordering::Acquire) {
             if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
@@ -146,7 +147,7 @@ pub fn run(remote: &NativeRemote, root: &Path, origin: &str, token: &str, ca: &s
             before.current_repository_view_generation + u64::from(phase == 2)
         );
         assert_eq!(journal(&workspace)["pending"], pending);
-        let mut retry = spawn(&path, origin, token, ca);
+        let mut retry = spawn(&path, server);
         assert!(
             retry.wait().unwrap().success(),
             "new publication process failed; output withheld"

@@ -1,4 +1,5 @@
 //! A published squash is admitted separately, then selected by authorized Choose.
+use crate::endpoint::Endpoint;
 use axum::{
     Router,
     extract::Request,
@@ -57,14 +58,7 @@ fn contents(remote: &NativeRemote, space: &layrs_core::scm::SpaceId, step: &Step
         _ => panic!("expected file"),
     }
 }
-pub fn run(
-    remote: &NativeRemote,
-    root: &Path,
-    probe: &LostResponse,
-    origin: &str,
-    token: &str,
-    ca: &str,
-) {
+pub fn run(remote: &NativeRemote, root: &Path, probe: &LostResponse, server: &Endpoint) {
     let aroot = root.join("published-rewrite-a");
     let broot = root.join("published-rewrite-b");
     let croot = root.join("published-rewrite-c");
@@ -74,31 +68,13 @@ pub fn run(
     std::fs::write(aroot.join("history.txt"), b"baseline").unwrap();
     let a = NativeWorkspace::initialize(&aroot, "Published rewrite").unwrap();
     let project = remote.provision(&a, "published-rewrite", "main").unwrap();
-    let http = reqwest::blocking::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes()).unwrap())
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .unwrap();
-    let account:serde_json::Value=http.post(format!("{origin}/v3/auth/accounts"))
-        .bearer_auth(token).json(&serde_json::json!({"login":"rewrite-member@example.invalid","password":"rewrite member fixture password phrase","displayName":"Rewrite member"}))
-        .send().unwrap().error_for_status().unwrap().json().unwrap();
-    let member_session = NativeRemote::login(
-        origin,
-        "rewrite-member@example.invalid",
-        "rewrite member fixture password phrase",
-        Some(ca.as_bytes()),
-    )
-    .unwrap();
-    let member =
-        NativeRemote::with_trusted_ca(origin, &member_session.access_token, ca.as_bytes()).unwrap();
+    let password = "rewrite member fixture password phrase";
+    let account = server.account("rewrite-member@example.invalid", password, "Rewrite member");
+    let member = server
+        .login("rewrite-member@example.invalid", password)
+        .remote();
     assert!(member.bootstrap(&project.space_id).is_err());
-    http.post(format!("{origin}/v3/spaces/{}/members", project.space_id))
-        .bearer_auth(token)
-        .json(&serde_json::json!({"principalId":account["principalId"],"role":"member"}))
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    server.grant(&project.space_id, &account, "member");
     assert_eq!(
         remote
             .publish(&a, LayerMutationMode::Advance)
@@ -151,13 +127,7 @@ pub fn run(
     // Change authorization after the local binding was captured. A new
     // candidate-only intent must bootstrap fresh authority without reanchoring
     // any remote reference or replacing an already persisted pending intent.
-    http.post(format!("{origin}/v3/spaces/{}/members", project.space_id))
-        .bearer_auth(token)
-        .json(&serde_json::json!({"principalId":account["principalId"],"role":"member"}))
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    server.grant(&project.space_id, &account, "member");
     assert!(
         remote
             .bootstrap(&project.space_id)

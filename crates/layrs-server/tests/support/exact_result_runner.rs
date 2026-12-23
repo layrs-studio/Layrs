@@ -1,7 +1,8 @@
 //! L7 exact-result fixtures against the disposable native HTTPS/Postgres server.
 //! Only the combined-result success is a real container execution. Negative
 //! controls deliberately submit passing fixture verdicts for other exact Steps.
-use layrs_client_core::native_scm::{NativeRemote, NativeRemoteError};
+use crate::endpoint::{Endpoint, ok};
+use layrs_client_core::native_scm::NativeRemoteError;
 use layrs_core::scm::{
     Chunk, ChunkingDescriptor, FileId, FileManifest, LayerHeadSet, LayerId, ObjectId, RepoPath,
     RepoPathComponent, RepositoryView, SpaceId, Step, StepId, Tree, TreeEntry, TreeEntryTarget,
@@ -17,21 +18,14 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 struct Fixture<'a> {
-    client: &'a reqwest::blocking::Client,
-    origin: &'a str,
-    admin: &'a str,
+    server: &'a Endpoint,
     space: SpaceId,
     layer: LayerId,
 }
 
 impl<'a> Fixture<'a> {
-    fn new(
-        client: &'a reqwest::blocking::Client,
-        origin: &'a str,
-        admin: &'a str,
-        slug: &str,
-    ) -> Self {
-        let url = reqwest::Url::parse(origin).unwrap();
+    fn new(server: &'a Endpoint, slug: &str) -> Self {
+        let url = reqwest::Url::parse(&server.origin).unwrap();
         assert_eq!(url.scheme(), "https");
         assert!(matches!(
             url.host_str(),
@@ -39,29 +33,26 @@ impl<'a> Fixture<'a> {
         ));
         // A separate Workspace prevents grants/protection from invalidating the
         // outer native-client and restricted-author fixtures' authorization.
-        let provision: ProvisionSpaceResponse = serde_json::from_value(super::call(
-            client, "POST", &format!("{origin}/v3/workspaces/provision"), admin,
+        let provision: ProvisionSpaceResponse = ok(server.post(
+            "/v3/workspaces/provision",
             json!({"workspaceSlug":"l7-exact-result","spaceSlug":slug,"name":slug,"initialLayer":null}),
-        )).unwrap();
+        ));
         Self {
-            client,
-            origin,
-            admin,
+            server,
             space: provision.space_id,
             layer: provision.layer_id,
         }
     }
 
-    fn url(&self, suffix: &str) -> String {
-        format!("{}/v3/spaces/{}{}", self.origin, self.space, suffix)
-    }
-
     fn call(&self, method: &str, suffix: &str, token: &str, body: Value) -> Value {
-        super::call(self.client, method, &self.url(suffix), token, body)
+        let path = format!("/v3/spaces/{}{suffix}", self.space);
+        let request = self.server.with_token(token).request(method, &path);
+        ok(request.json(&body).send().unwrap())
     }
 
     fn bootstrap(&self) -> SpaceBootstrap {
-        serde_json::from_value(self.call("GET", "/bootstrap", self.admin, Value::Null)).unwrap()
+        serde_json::from_value(self.call("GET", "/bootstrap", &self.server.token, Value::Null))
+            .unwrap()
     }
 
     fn unchanged(&self, before: &SpaceBootstrap) {
@@ -79,48 +70,8 @@ impl<'a> Fixture<'a> {
     }
 
     fn upload(&self, kind: ObjectKind, id: &str, bytes: Vec<u8>) {
-        let plan: ObjectPlanResponse = serde_json::from_value(
-            self.call(
-                "POST",
-                "/object-plans",
-                self.admin,
-                serde_json::to_value(ObjectPlanRequest {
-                    protocol: SyncV3Protocol::V3,
-                    message_type: ObjectPlanRequestType::Request,
-                    space_id: self.space.clone(),
-                    client_id: client_id(),
-                    request_id: RequestId::parse(format!("request:{}", uuid::Uuid::new_v4()))
-                        .unwrap(),
-                    objects: vec![ObjectDescriptor {
-                        kind,
-                        object_id: ObjectId::parse(id).unwrap(),
-                        canonical_byte_len: bytes.len() as u64,
-                        encoded_byte_len: bytes.len() as u64,
-                        compression: Compression::Identity,
-                    }],
-                })
-                .unwrap(),
-            ),
-        )
-        .unwrap();
-        if plan.upload_capabilities.is_empty() {
-            assert!(plan.missing_objects.is_empty());
-            return;
-        }
-        assert_eq!(plan.upload_capabilities.len(), 1);
-        let cap = &plan.upload_capabilities[0];
-        let response = self
-            .client
-            .put(&cap.upload_url)
-            .bearer_auth(&cap.token)
-            .body(bytes)
-            .send()
-            .unwrap();
-        assert!(
-            response.status().is_success(),
-            "object upload: {}",
-            response.status()
-        );
+        self.server
+            .upload(&self.space, &client_id(), kind, id, bytes);
     }
 
     fn file(&self, bytes: &[u8]) -> FileId {
@@ -205,34 +156,25 @@ impl<'a> Fixture<'a> {
             policy_root_mutation: None,
         };
         request.request_digest = request.computed_request_digest().unwrap();
-        serde_json::from_value(self.call(
-            "POST",
-            "/transactions",
-            self.admin,
-            serde_json::to_value(request).unwrap(),
-        ))
-        .unwrap()
+        ok(self.server.transact(&request))
     }
 
     fn service(&self) -> Value {
-        let service = super::call(
-            self.client,
-            "POST",
-            &format!("{}/v3/auth/service-accounts", self.origin),
-            self.admin,
+        let service: Value = ok(self.server.post(
+            "/v3/auth/service-accounts",
             json!({"displayName":"L7 exact result fixture","label":"disposable test runner","expiresIn":3600}),
-        );
+        ));
         self.call(
             "POST",
             "/members",
-            self.admin,
+            &self.server.token,
             json!({"principalId":service["principal_id"],"role":"automation"}),
         );
         service
     }
 
     fn protection(&self, service: &Value, recipe: Value, approvals: u32) -> Value {
-        self.call("PUT", &format!("/layers/{}/protection", self.layer), self.admin,
+        self.call("PUT", &format!("/layers/{}/protection", self.layer), &self.server.token,
             json!({"minimumApprovals":approvals,"allowSelfApproval":false,"rejectConflicts":true,
                 "recipe":recipe,"trustedRunnerPrincipalIds":[service["principal_id"]],"maximumProofAgeSeconds":3600}))
     }
@@ -292,7 +234,7 @@ impl<'a> Fixture<'a> {
         self.call(
             "POST",
             &format!("/layers/{}/gates/evaluate", self.layer),
-            self.admin,
+            &self.server.token,
             json!({"stepId":step}),
         )
     }
@@ -322,14 +264,8 @@ fn applied(receipt: &SyncTransactionReceipt) {
     );
 }
 
-pub(super) fn combined(
-    client: &reqwest::blocking::Client,
-    origin: &str,
-    admin: &str,
-    ca: &str,
-    root: &Path,
-) {
-    let fixture = Fixture::new(client, origin, admin, "combined-runner");
+pub(super) fn combined(server: &Endpoint, root: &Path) {
+    let fixture = Fixture::new(server, "combined-runner");
     let dependency = fixture.file(b"unchanged dependency v1\n");
     let a_file = fixture.file(b"change A\n");
     let b_file = fixture.file(b"change B\n");
@@ -468,13 +404,13 @@ pub(super) fn combined(
     // unintegrated two-parent Step and all content, including the unchanged file.
     let result = layrs_runner::run(
         Job {
-            origin: origin.into(),
+            origin: server.origin.clone(),
             space: fixture.space.clone(),
             step: combined.id().clone(),
             layer: fixture.layer.clone(),
             recipe,
             directory: root.join("l7-combined-ci"),
-            ca_pem: Some(ca.as_bytes().to_vec()),
+            ca_pem: Some(server.ca.as_bytes().to_vec()),
         },
         token,
     )
@@ -487,7 +423,7 @@ pub(super) fn combined(
             .contains("combined A+B with unchanged dependency; network none")
     );
     assert!(!result.log.contains(token));
-    layrs_runner::submit(&result, token, Some(ca.as_bytes())).unwrap();
+    layrs_runner::submit(&result, token, Some(server.ca.as_bytes())).unwrap();
     let proof = fixture.proof(
         token,
         &result.run_id,
@@ -517,13 +453,8 @@ pub(super) fn combined(
     );
 }
 
-pub(crate) fn scoped_recipe(
-    client: &reqwest::blocking::Client,
-    origin: &str,
-    admin: &str,
-    author: &str,
-) {
-    let fixture = Fixture::new(client, origin, admin, "scoped-recipe");
+pub(crate) fn scoped_recipe(admin: &Endpoint, author: &Endpoint) {
+    let fixture = Fixture::new(admin, "scoped-recipe");
     let old = fixture.file(b"scoped base\n");
     let tree = fixture.tree(vec![entry("file.txt", &old)]);
     let seed = Step::new(vec![], tree.id().clone()).unwrap();
@@ -534,17 +465,11 @@ pub(crate) fn scoped_recipe(
         "scoped-seed",
     ));
     // Reuse the authenticated content-ACL author, granting only this new Space.
-    let who = super::call(
-        client,
-        "GET",
-        &format!("{origin}/v3/auth/whoami"),
-        author,
-        Value::Null,
-    );
+    let who: Value = ok(author.get("/v3/auth/whoami"));
     fixture.call(
         "POST",
         "/members",
-        admin,
+        &admin.token,
         json!({"principalId":who["principal_id"],"role":"member"}),
     );
     let service = fixture.service();
@@ -595,17 +520,17 @@ pub(crate) fn scoped_recipe(
     let progress: ScopedPatchProgress = serde_json::from_value(fixture.call(
         "POST",
         "/path-patches/scoped",
-        author,
+        &author.token,
         serde_json::to_value(&patch).unwrap(),
     ))
     .unwrap();
     assert_eq!(progress.missing.len(), 1);
-    let response = client
-        .put(fixture.url(&format!(
-            "/path-patches/scoped/{}/files/0/chunks/0",
-            progress.session_id
-        )))
-        .bearer_auth(author)
+    let chunk = format!(
+        "/v3/spaces/{}/path-patches/scoped/{}/files/0/chunks/0",
+        fixture.space, progress.session_id
+    );
+    let response = author
+        .request("PUT", &chunk)
         .body(bytes.to_vec())
         .send()
         .unwrap();
@@ -613,18 +538,18 @@ pub(crate) fn scoped_recipe(
     let admitted: ScopedPathPatchReceipt = serde_json::from_value(fixture.call(
         "POST",
         &format!("/path-patches/scoped/{}/finalize", progress.session_id),
-        author,
+        &author.token,
         json!({}),
     ))
     .unwrap();
     applied(&admitted.receipt);
     assert!(admitted.receipt.view_result.0.is_none());
     fixture.unchanged(&before);
-    let review: ScopedReview = serde_json::from_value(fixture.call("POST", "/scoped-reviews", author,
+    let review: ScopedReview = serde_json::from_value(fixture.call("POST", "/scoped-reviews", &author.token,
         json!({"candidateId":admitted.candidate_id.as_ref().unwrap(),"idempotencyKey":"l7-scoped-recipe-review","title":"Exact candidate recipe gate"}))).unwrap();
     assert_ne!(review.candidate_step_id, *seed.id());
     let review_path = format!("/scoped-reviews/{}", review.review_id);
-    fixture.call("POST", &format!("{review_path}/actions"), admin,
+    fixture.call("POST", &format!("{review_path}/actions"), &admin.token,
         json!({"idempotencyKey":"l7-scoped-recipe-approve","action":"approve","body":"Approved exact scoped candidate","anchorPath":null,"replyTo":null}));
     let integrate = json!({"idempotencyKey":"l7-scoped-recipe-integrate"});
     for wrong_proof in [false, true] {
@@ -637,15 +562,12 @@ pub(crate) fn scoped_recipe(
             );
         }
         let detail: ScopedReviewDetail =
-            serde_json::from_value(fixture.call("GET", &review_path, author, Value::Null)).unwrap();
+            serde_json::from_value(fixture.call("GET", &review_path, &author.token, Value::Null))
+                .unwrap();
         assert_eq!(detail.integration.state, "approved");
         assert_eq!(detail.integration.proof_status, "pending");
-        let response = client
-            .post(fixture.url(&format!("{review_path}/integrate")))
-            .bearer_auth(author)
-            .json(&integrate)
-            .send()
-            .unwrap();
+        let path = format!("/v3/spaces/{}{review_path}/integrate", fixture.space);
+        let response = author.post(&path, &integrate);
         assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
         // scoped_review_gate_pending is deliberately exposed as invalid_descriptor.
         assert_eq!(
@@ -664,14 +586,15 @@ pub(crate) fn scoped_recipe(
     );
     assert_eq!(proof.dependencies().0, &[review.candidate_step_id.clone()]);
     let detail: ScopedReviewDetail =
-        serde_json::from_value(fixture.call("GET", &review_path, author, Value::Null)).unwrap();
+        serde_json::from_value(fixture.call("GET", &review_path, &author.token, Value::Null))
+            .unwrap();
     assert_eq!(detail.integration.state, "approved");
     assert_eq!(detail.integration.proof_status, "passed");
     fixture.unchanged(&before);
     let receipt: SyncTransactionReceipt = serde_json::from_value(fixture.call(
         "POST",
         &format!("{review_path}/integrate"),
-        author,
+        &author.token,
         integrate.clone(),
     ))
     .unwrap();
@@ -683,7 +606,7 @@ pub(crate) fn scoped_recipe(
     let replay: SyncTransactionReceipt = serde_json::from_value(fixture.call(
         "POST",
         &format!("{review_path}/integrate"),
-        author,
+        &author.token,
         integrate,
     ))
     .unwrap();
@@ -695,13 +618,8 @@ pub(crate) fn scoped_recipe(
 
 /// Isolated opt-in regression while the graph owner assesses the export gap.
 /// The empty root is supported; a named empty directory must not silently vanish.
-pub(super) fn empty_tree_export(
-    client: &reqwest::blocking::Client,
-    origin: &str,
-    admin: &str,
-    ca: &str,
-) {
-    let fixture = Fixture::new(client, origin, admin, "empty-tree-export");
+pub(super) fn empty_tree_export(server: &Endpoint) {
+    let fixture = Fixture::new(server, "empty-tree-export");
     let empty = fixture.tree(vec![]);
     let nested = fixture.tree(vec![TreeEntry::new(
         RepoPathComponent::parse("empty-dir").unwrap(),
@@ -717,7 +635,7 @@ pub(super) fn empty_tree_export(
         "empty-tree-seed",
     ));
     let before = fixture.bootstrap();
-    let remote = NativeRemote::with_trusted_ca(origin, admin, ca.as_bytes()).unwrap();
+    let remote = server.remote();
     assert!(
         remote
             .fetch_step_files(&fixture.space, seed.id())

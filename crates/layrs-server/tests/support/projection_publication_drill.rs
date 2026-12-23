@@ -12,7 +12,7 @@ mod streaming;
 pub(super) fn run(
     workspace: &NativeWorkspace,
     reader: &NativeRemote,
-    read: &Http<'_>,
+    read: &Http,
     layer: &LayerId,
     lose_response: &Arc<AtomicBool>,
     admin: &NativeRemote,

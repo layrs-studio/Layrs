@@ -1,7 +1,6 @@
+use crate::endpoint::{Endpoint, ok};
 use layrs_client_core::native_scm::NativeRemote;
-use layrs_core::scm::{
-    ConflictId, ObjectId, RepoPathComponent, Step, Tree, TreeEntry, TreeEntryTarget,
-};
+use layrs_core::scm::{ConflictId, RepoPathComponent, Step, Tree, TreeEntry, TreeEntryTarget};
 use layrs_sync::v3::*;
 use serde_json::Value;
 
@@ -47,17 +46,10 @@ fn receipt_product(mut product: Value) -> ProductEnvelope {
 
 pub fn run(
     remote: &NativeRemote,
-    origin: &str,
-    token: &str,
-    ca: &str,
+    server: &Endpoint,
     seed: &SyncTransactionRequest,
     conflict: &Value,
 ) {
-    let http = reqwest::blocking::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes()).unwrap())
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
     let before = remote.bootstrap(&seed.space_id).unwrap();
     let original = seed
         .products
@@ -103,7 +95,7 @@ pub fn run(
         assert!(product.verify_identity().is_ok());
         let mut request = empty();
         request.products = vec![product];
-        rejected(&http, origin, token, &mut request);
+        server.refused(&mut request, &format!("case {case}"));
     }
     // Intrinsic IDs are all correct, including rehashed anchors; only byte
     // reconstruction can detect that this block was shifted in every original.
@@ -136,30 +128,26 @@ pub fn run(
     let bytes = serde_jcs::to_vec(&corrupt).unwrap();
     layrs_weave::graph_merge::PlannedConflict::from_canonical_bytes(&bytes).unwrap();
     let conflict_id = ConflictId::parse(corrupt["conflictId"].as_str().unwrap()).unwrap();
-    upload(
-        &http,
-        origin,
-        token,
-        seed,
+    assert!(server.upload(
+        &seed.space_id,
+        &seed.client_id,
         ObjectKind::Conflict,
-        ObjectId::parse(conflict_id.as_str()).unwrap(),
+        conflict_id.as_str(),
         bytes,
-    );
+    ));
     let tree = Tree::new(vec![TreeEntry::new(
         RepoPathComponent::parse("code.ts").unwrap(),
         TreeEntryTarget::conflict(conflict_id),
         false,
     )])
     .unwrap();
-    upload(
-        &http,
-        origin,
-        token,
-        seed,
+    assert!(server.upload(
+        &seed.space_id,
+        &seed.client_id,
         ObjectKind::Tree,
-        ObjectId::parse(tree.id().as_str()).unwrap(),
+        tree.id().as_str(),
         serde_jcs::to_vec(&tree).unwrap(),
-    );
+    ));
     let parent = match original {
         ProductEnvelope::Weave { record, .. } => record.result_step_id.clone(),
         _ => unreachable!(),
@@ -167,10 +155,14 @@ pub fn run(
     let step = Step::new(vec![parent], tree.id().clone()).unwrap();
     let mut request = empty();
     request.steps = vec![step];
-    rejected(&http, origin, token, &mut request);
+    server.refused(&mut request, "shifted block");
     // Missing authentication never reaches admission, even for known objects.
-    let response = http
-        .post(format!("{origin}/v3/spaces/{}/transactions", seed.space_id))
+    let response = server
+        .http
+        .post(format!(
+            "{}/v3/spaces/{}/transactions",
+            server.origin, seed.space_id
+        ))
         .json(&request)
         .send()
         .unwrap();
@@ -202,14 +194,8 @@ pub fn run(
         page_cursor: Nullable::null(),
         max_objects: 100,
     };
-    let response = http
-        .post(format!("{origin}/v3/spaces/{}/fetch-plans", seed.space_id))
-        .bearer_auth(token)
-        .json(&fetch)
-        .send()
-        .unwrap();
-    assert!(response.status().is_success());
-    let denied: FetchPlanResponse = response.json().unwrap();
+    let path = format!("/v3/spaces/{}/fetch-plans", seed.space_id);
+    let denied: FetchPlanResponse = ok(server.post(&path, &fetch));
     assert_eq!(denied.denied_claims.len(), 1);
     assert!(denied.download_capabilities.is_empty());
     let after = remote.bootstrap(&seed.space_id).unwrap();
@@ -221,49 +207,12 @@ pub fn run(
     assert_eq!(before.graph_root_step_ids, after.graph_root_step_ids);
 }
 
-fn rejected(
-    http: &reqwest::blocking::Client,
-    origin: &str,
-    token: &str,
-    request: &mut SyncTransactionRequest,
-) {
-    request.request_digest = request.computed_request_digest().unwrap();
-    let post = || {
-        http.post(format!(
-            "{origin}/v3/spaces/{}/transactions",
-            request.space_id
-        ))
-        .bearer_auth(token)
-        .json(request)
-        .send()
-        .unwrap()
-    };
-    let response = post();
-    assert!(response.status().is_success(), "HTTP {}", response.status());
-    let bytes = response.bytes().unwrap();
-    let receipt: SyncTransactionReceipt = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        receipt.status,
-        ReceiptStatus::Rejected,
-        "{:?}",
-        receipt.rejections
-    );
-    assert!(receipt.accepted_products.is_empty() && receipt.accepted_step_ids.is_empty());
-    assert_eq!(bytes, post().bytes().unwrap());
-}
-
 pub fn reject_rollback(
     remote: &NativeRemote,
-    origin: &str,
-    token: &str,
-    ca: &str,
+    server: &Endpoint,
     seed: &SyncTransactionRequest,
     parent: layrs_core::scm::StepId,
 ) {
-    let http = reqwest::blocking::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes()).unwrap())
-        .build()
-        .unwrap();
     let original = seed
         .products
         .iter()
@@ -286,59 +235,11 @@ pub fn reject_rollback(
     request.view_mutation = None;
     request.known_event_cursor = None;
     let before = remote.bootstrap(&seed.space_id).unwrap();
-    rejected(&http, origin, token, &mut request);
+    server.refused(&mut request, "rollback");
     let after = remote.bootstrap(&seed.space_id).unwrap();
     assert_eq!(
         before.current_repository_view,
         after.current_repository_view
     );
     assert_eq!(before.graph_root_step_ids, after.graph_root_step_ids);
-}
-fn upload(
-    http: &reqwest::blocking::Client,
-    origin: &str,
-    token: &str,
-    seed: &SyncTransactionRequest,
-    kind: ObjectKind,
-    id: ObjectId,
-    bytes: Vec<u8>,
-) {
-    let request = ObjectPlanRequest {
-        protocol: SyncV3Protocol::V3,
-        message_type: ObjectPlanRequestType::Request,
-        space_id: seed.space_id.clone(),
-        client_id: seed.client_id.clone(),
-        request_id: RequestId::parse(format!("request:{}", uuid::Uuid::new_v4())).unwrap(),
-        objects: vec![ObjectDescriptor {
-            kind,
-            object_id: id,
-            canonical_byte_len: bytes.len() as u64,
-            encoded_byte_len: bytes.len() as u64,
-            compression: Compression::Identity,
-        }],
-    };
-    let response = http
-        .post(format!("{origin}/v3/spaces/{}/object-plans", seed.space_id))
-        .bearer_auth(token)
-        .json(&request)
-        .send()
-        .unwrap();
-    assert!(
-        response.status().is_success(),
-        "plan HTTP {}",
-        response.status()
-    );
-    let plan: ObjectPlanResponse = response.json().unwrap();
-    let capability = &plan.upload_capabilities[0];
-    let response = http
-        .put(&capability.upload_url)
-        .bearer_auth(&capability.token)
-        .body(bytes)
-        .send()
-        .unwrap();
-    assert!(
-        response.status().is_success(),
-        "upload HTTP {}",
-        response.status()
-    );
 }

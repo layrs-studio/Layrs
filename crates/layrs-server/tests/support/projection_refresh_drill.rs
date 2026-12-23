@@ -6,7 +6,7 @@ pub(super) fn run(
     admin: &NativeRemote,
     workspace: &NativeWorkspace,
     reader: &NativeRemote,
-    read: &Http<'_>,
+    read: &Http,
     layer: &LayerId,
     principal: &PrincipalId,
 ) {

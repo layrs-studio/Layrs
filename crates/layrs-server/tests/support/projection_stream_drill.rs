@@ -3,7 +3,7 @@ use std::io::Write;
 
 pub(super) fn run(
     reader: &NativeRemote,
-    read: &Http<'_>,
+    read: &Http,
     layer: &LayerId,
     lose_response: &Arc<AtomicBool>,
     store: &ProjectionStore,

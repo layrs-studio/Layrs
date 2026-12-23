@@ -1,6 +1,7 @@
 //! Real TLS operator preview/apply, uncertain result recovery and exact managed restore.
 #[path = "policy_replacement_drill.rs"]
 mod replacement;
+use crate::endpoint::{Endpoint, ok};
 use layrs_client_core::native_scm::{NativePolicyPreview, NativeRemote, NativeWorkspace};
 use layrs_sync::v3::{LayerMutationMode, ReceiptStatus, RejectionCode};
 use serde_json::{Value, json};
@@ -9,33 +10,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-fn call(
-    http: &reqwest::blocking::Client,
-    method: &str,
-    origin: &str,
-    path: &str,
-    token: &str,
-    body: Value,
-) -> Value {
-    let response = http
-        .request(method.parse().unwrap(), format!("{origin}{path}"))
-        .bearer_auth(token)
-        .json(&body)
-        .send()
-        .unwrap();
-    let status = response.status();
-    let value: Value = response.json().unwrap();
-    assert!(status.is_success(), "HTTP policy fixture {path}: {status}");
-    value
-}
-pub fn run(
-    remote: &NativeRemote,
-    root: &Path,
-    origin: &str,
-    token: &str,
-    ca: &str,
-    lose: &AtomicBool,
-) {
+pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint, lose: &AtomicBool) {
     let aroot = root.join("policy-client-a");
     let broot = root.join("policy-client-b");
     std::fs::create_dir_all(&aroot).unwrap();
@@ -54,28 +29,14 @@ pub fn run(
     let b = remote
         .clone_into(&broot, &project.space_id, "Other checkout")
         .unwrap();
-    let http = reqwest::blocking::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes()).unwrap())
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .unwrap();
-    let account = call(
-        &http,
-        "POST",
-        origin,
-        "/v3/auth/accounts",
-        token,
-        json!({"login":"policy-client-reader@example.com","password":"policy client long password phrase","displayName":"Policy client reader"}),
+    let password = "policy client long password phrase";
+    let account = server.account(
+        "policy-client-reader@example.com",
+        password,
+        "Policy client reader",
     );
-    let base = format!("/v3/spaces/{}", project.space_id);
-    call(
-        &http,
-        "POST",
-        origin,
-        &format!("{base}/members"),
-        token,
-        json!({"principalId":account["principalId"],"role":"member"}),
-    );
+    server.grant(&project.space_id, &account, "member");
+    let management = format!("/v3/spaces/{}/policy-management", project.space_id);
     let managed = remote.bootstrap(&project.space_id).unwrap();
     assert_ne!(initial.current_policy_set_id, managed.current_policy_set_id);
     let before = a.state().unwrap();
@@ -95,7 +56,7 @@ pub fn run(
         managed.current_policy_set_id
     );
     let encoded = serde_json::to_vec(&preview).unwrap();
-    assert!(!String::from_utf8_lossy(&encoded).contains(token));
+    assert!(!String::from_utf8_lossy(&encoded).contains(&server.token));
     let preview: NativePolicyPreview = serde_json::from_slice(&encoded).unwrap();
     for index in 0..5 {
         let mut wrong = preview.clone();
@@ -136,17 +97,7 @@ pub fn run(
             .current_policy_set_id,
         initial.current_policy_set_id
     );
-    assert_eq!(
-        call(
-            &http,
-            "GET",
-            origin,
-            &format!("{base}/policy-management"),
-            token,
-            Value::Null
-        )["mode"],
-        "custom"
-    );
+    assert_eq!(ok::<Value>(server.get(&management))["mode"], "custom");
     assert!(remote.publish(&a, LayerMutationMode::Advance).is_err());
     assert!(remote.receive(&a).is_err());
     assert!(
@@ -162,15 +113,9 @@ pub fn run(
         serde_jcs::to_vec(&preview).unwrap(),
         "recovery retains original epoch and request"
     );
-    let account_session = NativeRemote::login(
-        origin,
-        "policy-client-reader@example.com",
-        "policy client long password phrase",
-        Some(ca.as_bytes()),
-    )
-    .unwrap();
-    let other = NativeRemote::with_trusted_ca(origin, &account_session.access_token, ca.as_bytes())
-        .unwrap();
+    let other = server
+        .login("policy-client-reader@example.com", password)
+        .remote();
     assert!(
         other.apply_policy_preview(&a, &preview).is_err(),
         "pending intent cannot move between accounts"
@@ -197,17 +142,7 @@ pub fn run(
         remote.apply_policy_preview(&a, &restore).unwrap().status,
         ReceiptStatus::Applied
     );
-    assert_eq!(
-        call(
-            &http,
-            "GET",
-            origin,
-            &format!("{base}/policy-management"),
-            token,
-            Value::Null
-        )["mode"],
-        "managed"
-    );
+    assert_eq!(ok::<Value>(server.get(&management))["mode"], "managed");
     let checkpoint = std::fs::read(a.store_root().join("native-remote.json")).unwrap();
     let rule_document = json!({"schemaVersion":"layrs.space-policy-rules.v1","rules":[{"effect":"deny","principalIds":[initial.principal_id],"actions":["object.plan_upload"]}]});
     let rule_bytes = serde_json::to_vec(&rule_document).unwrap();
@@ -309,14 +244,7 @@ pub fn run(
     let stale = remote
         .preview_stored_policy(&a, &initial.current_policy_set_id)
         .unwrap();
-    call(
-        &http,
-        "POST",
-        origin,
-        &format!("{base}/members"),
-        token,
-        json!({"principalId":account["principalId"],"role":"auditor"}),
-    );
+    server.grant(&project.space_id, &account, "auditor");
     let rejection = remote.apply_policy_preview(&a, &stale).unwrap();
     assert_eq!(rejection.status, ReceiptStatus::Rejected);
     assert!(

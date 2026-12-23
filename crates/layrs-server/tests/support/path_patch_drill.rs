@@ -63,11 +63,11 @@ pub(super) fn run(
     admin: &NativeRemote,
     workspace: &NativeWorkspace,
     reader: &NativeRemote,
-    read: &Http<'_>,
+    read: &Http,
     managed: &SpaceBootstrap,
     step: &StepId,
     principal: &PrincipalId,
-    admin_http: &Http<'_>,
+    admin_http: &Http,
     lose_response: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     let restore = admin
