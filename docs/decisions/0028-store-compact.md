@@ -112,8 +112,9 @@ Un nouveau format de Store **6**, avec un schéma SQLite **v3** et des packs **v
 - Le nouveau Store a `formatVersion = minReaderVersion = 6`.
 - Les formats 2 et 5 sont refusés sans être modifiés, avec une erreur
   explicite (ADR 0013). Cela remplace la promesse de lecture de l'ADR 0026.
-- Une commande temporaire `layrs store convert` rejouera l'historique en lots
-  validés.
+- Une commande `layrs store convert` convertira un ancien Store. Elle copiera
+  ses enregistrements sans rejouer l'historique
+  ([ADR 0029](0029-store-format-8.md)).
 - Les formats 3 et 4 de projection ne sont pas concernés.
 
 ### 6. Consolidation

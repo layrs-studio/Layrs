@@ -12,11 +12,15 @@ les sources actuelles ; les rapports datés décrivent uniquement leurs essais.
 | Entreprise, organisations optionnelles, projets personnels et équipes | [Contextes des projets](contracts/project-contexts.md) |
 | Utiliser captures, Layers, synchronisation, revues et Git | [Parcours natifs](native-workflows.md) |
 | Développer et vérifier une modification | [Développement et tests](development/testing.md), [matrice](development/test-matrix.md) |
+| Variables d'environnement | [Liste](development/environment-variables.md) |
 | Architecture du moteur | [SCM natif](architecture/scm-v1-target.md) |
+| Décisions d'architecture | [ADR](decisions/), dont [Store format 8](decisions/0029-store-format-8.md) ; [journal du conseil](decisions/council-log.md) cité par le code |
+| Projections partielles, familles partagées et placeholders | [Contrat](contracts/partial-projections.md) |
 | Identité visuelle et parcours attendus | [Refonte](design/redesign/README.md) |
 | Couverture réellement livrée de la refonte | [Registre de livraison](design/redesign/03-delivery.md) |
 | Preuves de la livraison L6, antérieures au chantier lenses | [Qualification L6](design/redesign/04-qualification-l6.md) |
-| Limites du moteur et qualification de distribution | [Travail restant](plans/pme/REMAINING.md) |
+| Limites du moteur et qualification de distribution | [Travail ouvert](plans/open-work.md) |
+| Documents et scripts retirés | [Archive](archive.md) |
 | Exploiter une instance | [Auto-hébergement](../deploy/selfhost/README.md) |
 
 Les fiches de conception sont des spécifications : une capacité décrite n’est
