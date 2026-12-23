@@ -1,5 +1,18 @@
 use super::*;
 
+fn resolve_blocks(
+    objects: &MergeObjects,
+    parent: &StepId,
+    blocks: &BTreeMap<ConflictId, BTreeMap<ObjectId, ConflictBlockResolution>>,
+    limits: GraphMergeLimits,
+) -> MergeResult<InstallationBundle> {
+    let choices = ConflictChoices {
+        blocks: blocks.clone(),
+        ..Default::default()
+    };
+    resolve_conflicts(objects, None, parent, &choices, limits)
+}
+
 fn fixture() -> (MergeObjects, GraphMergePlan) {
     let mut objects = MergeObjects::default();
     let base = file_step(&mut objects, b"prefix\r\nzero\r\nsame\r\nzero\r\nfin", &[]);
@@ -66,7 +79,7 @@ fn blocks_partial_reopen_final_preserves_originals_anchors_and_exact_bytes() {
             ConflictBlockResolution::SelectTerm(selected),
         )]),
     )]);
-    let partial = resolve_conflict_blocks(
+    let partial = resolve_blocks(
         &objects,
         merged.step.id(),
         &choices,
@@ -107,7 +120,7 @@ fn blocks_partial_reopen_final_preserves_originals_anchors_and_exact_bytes() {
             },
         )]),
     )]);
-    let final_bundle = resolve_conflict_blocks(
+    let final_bundle = resolve_blocks(
         &objects,
         partial.step.id(),
         &choices,
@@ -142,7 +155,7 @@ fn blocks_partial_reopen_final_preserves_originals_anchors_and_exact_bytes() {
     // No automatic re-merge may flatten retained semantic choices.
     let third = file_step(&mut objects, b"another\n", merged.merge_bases());
     assert!(matches!(
-        plan_graph_merge(
+        merge(
             &objects,
             &[partial.step.id().clone()],
             &[third],
@@ -167,7 +180,7 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
             ConflictBlockResolution::SelectTerm(term.clone()),
         )]),
     )]);
-    let partial = resolve_conflict_blocks(
+    let partial = resolve_blocks(
         &objects,
         merged.step.id(),
         &choices,
@@ -177,7 +190,7 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
     let mut changed = objects.clone();
     install_bundle(&mut changed, &partial);
     assert!(
-        resolve_conflict_blocks(
+        resolve_blocks(
             &changed,
             partial.step.id(),
             &choices,
@@ -187,7 +200,7 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
     );
     let again = BTreeMap::from([(partial.conflicts[0].id(), choices[&conflict.id()].clone())]);
     assert!(
-        resolve_conflict_blocks(
+        resolve_blocks(
             &changed,
             partial.step.id(),
             &again,
@@ -206,7 +219,7 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
         )]),
     )]);
     assert!(
-        resolve_conflict_blocks(
+        resolve_blocks(
             &objects,
             merged.step.id(),
             &unknown,
@@ -259,7 +272,7 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
         )]),
     )]);
     assert!(matches!(
-        resolve_conflict_blocks(
+        resolve_blocks(
             &objects,
             merged.step.id(),
             &choices,

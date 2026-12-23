@@ -58,7 +58,7 @@ instances, tables and table elements. Defaults: 256 MiB global committed memory,
 Errors, traps and quota violations reject without native fallback. The parent
 matches the canonical reply against the exact input, policy and module digest.
 
-`plan_sandboxed_merge` records its private completed host configuration;
+`plan_graph_merge` with `MergeMode::Sandboxed` records its private completed host configuration;
 `NativeWorkspace::preview_sandboxed_merge` exposes it to the native client.
 `accept_merge` persists its Step/View/Operation/Product in the same transaction.
 Receipts pin the actual WASM module and record enforced memory/deadline/fuel.

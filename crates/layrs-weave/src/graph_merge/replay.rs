@@ -2,53 +2,8 @@
 //! target history has a different merge base. No synthetic ancestry is created.
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub fn plan_replay(
-    objects: &MergeObjects,
-    source: &StepId,
-    selected_parent: Option<&StepId>,
-    target: &StepId,
-    inverse: bool,
-    file_policy: FileMergePolicy,
-    limits: GraphMergeLimits,
-) -> MergeResult<InstallationBundle> {
-    replay(
-        objects,
-        None,
-        source,
-        selected_parent,
-        target,
-        inverse,
-        file_policy,
-        limits,
-    )
-}
-
-/// [`plan_replay`] with a lazy File content source.
-#[allow(clippy::too_many_arguments)]
-pub fn plan_replay_with_source(
-    objects: &MergeObjects,
-    files: &dyn MergeFileSource,
-    source: &StepId,
-    selected_parent: Option<&StepId>,
-    target: &StepId,
-    inverse: bool,
-    file_policy: FileMergePolicy,
-    limits: GraphMergeLimits,
-) -> MergeResult<InstallationBundle> {
-    replay(
-        objects,
-        Some(files),
-        source,
-        selected_parent,
-        target,
-        inverse,
-        file_policy,
-        limits,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn replay(
     objects: &MergeObjects,
     file_source: Option<&dyn MergeFileSource>,
     source: &StepId,

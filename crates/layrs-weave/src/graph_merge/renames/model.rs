@@ -7,15 +7,6 @@ use super::*;
 #[serde(transparent)]
 pub struct PlannedRenameConflict(Value);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RenameTermResolution {
-    pub conflict_id: ConflictId,
-    pub term_id: ObjectId,
-    /// Exact replacement/deletion at EVERY affected path, applied as one unit.
-    /// This is not an accepted Step, checkout edit or independent path choices.
-    pub values: BTreeMap<RepoPath, Option<TreeEntry>>,
-}
-
 impl PlannedRenameConflict {
     pub(super) fn from_shape(value: Value) -> Self {
         Self(value)
@@ -58,85 +49,6 @@ impl PlannedRenameConflict {
     }
     pub fn canonical_bytes(&self) -> MergeResult<Vec<u8>> {
         canonical_json(&self.0).map_err(invalid)
-    }
-
-    /// No unchecked JSON constructor: reread the exact original Trees and
-    /// reproduce the complete policy result, including ambiguity components.
-    pub fn from_canonical_bytes(
-        bytes: &[u8],
-        objects: &MergeObjects,
-        limits: GraphMergeLimits,
-    ) -> MergeResult<Self> {
-        if bytes.len() > limits.max_input_bytes {
-            return Err(GraphMergeError::Limit("rename document"));
-        }
-        let value: Value = serde_json::from_slice(bytes).map_err(invalid)?;
-        if canonical_json(&value).map_err(invalid)? != bytes {
-            return Err(invalid("noncanonical rename document"));
-        }
-        let bases = value["bases"]
-            .as_array()
-            .filter(|v| v.len() == 1)
-            .ok_or_else(|| invalid("rename base"))?;
-        let sides = value["sides"]
-            .as_array()
-            .filter(|v| v.len() == 2)
-            .ok_or_else(|| invalid("rename sides"))?;
-        let step = |term: &Value| {
-            StepId::parse(
-                term["provenance"]["stepId"]
-                    .as_str()
-                    .ok_or_else(|| invalid("rename provenance"))?,
-            )
-            .map_err(invalid)
-        };
-        let analysis = analyze_renames(
-            objects,
-            &step(&bases[0])?,
-            &sides.iter().map(step).collect::<MergeResult<Vec<_>>>()?,
-            limits,
-        )?;
-        analysis
-            .conflicts
-            .into_iter()
-            .find(|candidate| candidate.0 == value)
-            .ok_or_else(|| invalid("rename document does not match exact original Trees/policy"))
-    }
-
-    /// Select a complete base/side snapshot. Never allow independent choices to
-    /// accidentally materialize two destinations for one coupled rename.
-    pub fn select_term(&self, term_id: &ObjectId) -> MergeResult<RenameTermResolution> {
-        let term = self.0["bases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .chain(self.0["sides"].as_array().unwrap())
-            .find(|term| term["termId"].as_str() == Some(term_id.as_str()))
-            .ok_or_else(|| invalid("term does not belong to rename conflict"))?;
-        let placements: BTreeMap<_, _> = self.0["placements"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|p| {
-                (
-                    p["placementId"].as_str().unwrap(),
-                    p["path"].as_str().unwrap(),
-                )
-            })
-            .collect();
-        let mut values = BTreeMap::new();
-        for placed in term["values"].as_array().unwrap() {
-            let path = placements[placed["placementId"].as_str().unwrap()];
-            let name =
-                RepoPathComponent::parse(path.rsplit('/').next().unwrap()).map_err(invalid)?;
-            let entry = structural::value_entry(&placed["value"], &name)?;
-            values.insert(RepoPath::parse(path).map_err(invalid)?, entry);
-        }
-        Ok(RenameTermResolution {
-            conflict_id: self.id(),
-            term_id: term_id.clone(),
-            values,
-        })
     }
 }
 

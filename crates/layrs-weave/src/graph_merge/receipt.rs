@@ -98,7 +98,6 @@ impl GraphMergePlan {
     /// Only a completed sandboxed planner can populate the private enforcement
     /// profile. Unsupervised native previews still reject semantic acceptance.
     pub fn accepted_receipt(&self, context: ReceiptContext) -> MergeResult<WeaveReceiptRecord> {
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(value) = &self.enforced_host {
             let host: crate::wasm_host::EnforcedProfile =
                 serde_json::from_value(value.clone()).map_err(invalid)?;

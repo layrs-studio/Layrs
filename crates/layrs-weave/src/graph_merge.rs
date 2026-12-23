@@ -25,12 +25,8 @@ mod resolution;
 mod semantic_blocks;
 mod structural;
 pub use receipt::{ReceiptContext, ReceiptHostAttestation};
-pub use replay::{plan_replay, plan_replay_with_source};
-pub use resolution::{
-    ConflictReplacement, resolve_conflict_blocks, resolve_conflict_blocks_with_source,
-    resolve_conflict_replacements, resolve_conflict_replacements_with_source,
-    resolve_conflict_terms, resolve_conflict_terms_with_source,
-};
+pub use replay::plan_replay;
+pub use resolution::{ConflictChoices, ConflictReplacement, resolve_conflicts};
 pub use semantic_blocks::ConflictBlockResolution;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,155 +219,16 @@ pub(crate) struct PendingExecution {
     conflict: Option<ConflictId>,
 }
 
-pub fn plan_graph_merge(
-    objects: &MergeObjects,
-    source_heads: &[StepId],
-    target_heads: &[StepId],
-    file_policy: FileMergePolicy,
-    limits: GraphMergeLimits,
-) -> MergeResult<GraphMergePlan> {
-    plan_graph_merge_mode(
-        objects,
-        None,
-        source_heads,
-        target_heads,
-        file_policy,
-        limits,
-        true,
-        None,
-    )
-}
-
-/// [`plan_graph_merge`] where File content absent from `objects.files` is
-/// proven present by `files` and loaded only when planning reads it (verified
-/// against its FileId, cached once per plan, charged to `max_input_bytes`).
-pub fn plan_graph_merge_with_source(
-    objects: &MergeObjects,
-    files: &dyn MergeFileSource,
-    source_heads: &[StepId],
-    target_heads: &[StepId],
-    file_policy: FileMergePolicy,
-    limits: GraphMergeLimits,
-) -> MergeResult<GraphMergePlan> {
-    plan_graph_merge_mode(
-        objects,
-        Some(files),
-        source_heads,
-        target_heads,
-        file_policy,
-        limits,
-        true,
-        None,
-    )
-}
-
-/// Explicit structural-only policy: no Lens is invoked, including for text.
-pub fn plan_structural_merge(
-    objects: &MergeObjects,
-    source_heads: &[StepId],
-    target_heads: &[StepId],
-    file_policy: FileMergePolicy,
-    limits: GraphMergeLimits,
-) -> MergeResult<GraphMergePlan> {
-    plan_graph_merge_mode(
-        objects,
-        None,
-        source_heads,
-        target_heads,
-        file_policy,
-        limits,
-        false,
-        None,
-    )
-}
-
-/// [`plan_structural_merge`] with a lazy File content source.
-pub fn plan_structural_merge_with_source(
-    objects: &MergeObjects,
-    files: &dyn MergeFileSource,
-    source_heads: &[StepId],
-    target_heads: &[StepId],
-    file_policy: FileMergePolicy,
-    limits: GraphMergeLimits,
-) -> MergeResult<GraphMergePlan> {
-    plan_graph_merge_mode(
-        objects,
-        Some(files),
-        source_heads,
-        target_heads,
-        file_policy,
-        limits,
-        false,
-        None,
-    )
-}
-
-/// Every semantic call is performed by the same capability-constrained host.
-/// The private recorded profile is added only after all calls succeeded.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn plan_sandboxed_merge(
-    objects: &MergeObjects,
-    source_heads: &[StepId],
-    target_heads: &[StepId],
-    file_policy: FileMergePolicy,
-    limits: GraphMergeLimits,
-    host: &crate::wasm_host::WasmHost,
-) -> MergeResult<GraphMergePlan> {
-    sandboxed_merge(
-        objects,
-        None,
-        source_heads,
-        target_heads,
-        file_policy,
-        limits,
-        host,
-    )
-}
-
-/// [`plan_sandboxed_merge`] with a lazy File content source.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn plan_sandboxed_merge_with_source(
-    objects: &MergeObjects,
-    files: &dyn MergeFileSource,
-    source_heads: &[StepId],
-    target_heads: &[StepId],
-    file_policy: FileMergePolicy,
-    limits: GraphMergeLimits,
-    host: &crate::wasm_host::WasmHost,
-) -> MergeResult<GraphMergePlan> {
-    sandboxed_merge(
-        objects,
-        Some(files),
-        source_heads,
-        target_heads,
-        file_policy,
-        limits,
-        host,
-    )
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn sandboxed_merge(
-    objects: &MergeObjects,
-    files: Option<&dyn MergeFileSource>,
-    source_heads: &[StepId],
-    target_heads: &[StepId],
-    file_policy: FileMergePolicy,
-    limits: GraphMergeLimits,
-    host: &crate::wasm_host::WasmHost,
-) -> MergeResult<GraphMergePlan> {
-    let mut plan = plan_graph_merge_mode(
-        objects,
-        files,
-        source_heads,
-        target_heads,
-        file_policy,
-        limits,
-        true,
-        Some(host),
-    )?;
-    plan.enforced_host = Some(serde_json::to_value(host.profile()).map_err(invalid)?);
-    Ok(plan)
+/// How differing File contents are reconciled.
+#[derive(Clone, Copy)]
+pub enum MergeMode<'a> {
+    /// No Lens is invoked, including for text.
+    Structural,
+    /// In-process Lens engine, never eligible for a semantic receipt.
+    Native,
+    /// Every semantic call runs in this capability-constrained host; its
+    /// profile is recorded only after all calls succeeded.
+    Sandboxed(&'a crate::wasm_host::WasmHost),
 }
 
 trait FileExecutor {
@@ -391,7 +248,6 @@ trait FileExecutor {
         policy: FileMergePolicy,
     ) -> MergeResult<reconciliation::FileMergePlan>;
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl FileExecutor for crate::wasm_host::WasmHost {
     fn pin(&self, lens: NativeLens) -> layrs_lens_sdk::LensPin {
         crate::wasm_host::manifest(lens).pin().unwrap()
@@ -415,17 +271,25 @@ impl FileExecutor for crate::wasm_host::WasmHost {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn plan_graph_merge_mode(
+/// File content absent from `objects.files` must be proven present by `source`;
+/// it is loaded only when planning reads it (verified against its FileId,
+/// cached once per plan, charged to `max_input_bytes`).
+pub fn plan_graph_merge(
     objects: &MergeObjects,
     source: Option<&dyn MergeFileSource>,
     source_heads: &[StepId],
     target_heads: &[StepId],
     file_policy: FileMergePolicy,
     limits: GraphMergeLimits,
-    semantic_execution: bool,
-    executor: Option<&dyn FileExecutor>,
+    mode: MergeMode<'_>,
 ) -> MergeResult<GraphMergePlan> {
+    let (executor, enforced_host) = match mode {
+        MergeMode::Sandboxed(host) => (
+            Some(host as &dyn FileExecutor),
+            Some(serde_json::to_value(host.profile()).map_err(invalid)?),
+        ),
+        _ => (None, None),
+    };
     if objects.steps.len() > limits.max_steps {
         return Err(GraphMergeError::Limit("steps"));
     }
@@ -510,8 +374,8 @@ fn plan_graph_merge_mode(
             executions: vec![],
             file_policy,
             limits,
-            semantic_execution,
-            enforced_host: None,
+            semantic_execution: !matches!(mode, MergeMode::Structural),
+            enforced_host,
         },
         paths: 0,
         output_bytes: 0,

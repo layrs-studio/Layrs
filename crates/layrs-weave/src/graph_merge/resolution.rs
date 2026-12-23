@@ -7,129 +7,31 @@ pub struct ConflictReplacement {
     pub executable: bool,
 }
 
-pub fn resolve_conflict_replacements(
-    objects: &MergeObjects,
-    parent: &StepId,
-    replacements: &BTreeMap<ConflictId, ConflictReplacement>,
-    limits: GraphMergeLimits,
-) -> MergeResult<InstallationBundle> {
-    resolve(
-        objects,
-        None,
-        parent,
-        &BTreeMap::new(),
-        replacements,
-        &BTreeMap::new(),
-        limits,
-    )
+/// Explicit choices per conflict; a conflict without one is retained.
+#[derive(Debug, Clone, Default)]
+pub struct ConflictChoices {
+    /// Exact canonical terms, applied to every anchor of the conflict at once.
+    pub terms: BTreeMap<ConflictId, ObjectId>,
+    pub replacements: BTreeMap<ConflictId, ConflictReplacement>,
+    /// A subset of immutable text blocks. Partial output remains canonical
+    /// Conflict data; the last block produces an ordinary File entry.
+    pub blocks: BTreeMap<ConflictId, BTreeMap<ObjectId, ConflictBlockResolution>>,
 }
 
-/// [`resolve_conflict_replacements`] with a lazy File content source.
-pub fn resolve_conflict_replacements_with_source(
-    objects: &MergeObjects,
-    files: &dyn MergeFileSource,
-    parent: &StepId,
-    replacements: &BTreeMap<ConflictId, ConflictReplacement>,
-    limits: GraphMergeLimits,
-) -> MergeResult<InstallationBundle> {
-    resolve(
-        objects,
-        Some(files),
-        parent,
-        &BTreeMap::new(),
-        replacements,
-        &BTreeMap::new(),
-        limits,
-    )
-}
-
-/// Resolve exact canonical terms in an immutable conflicted Step. Resolving a
-/// subset of paths creates a descendant Step retaining every other conflict.
-/// No input object is changed. A multi-placement term applies to every anchor
-/// atomically; block and manual choices use their separate resolution APIs.
-pub fn resolve_conflict_terms(
-    objects: &MergeObjects,
-    parent: &StepId,
-    choices: &BTreeMap<ConflictId, ObjectId>,
-    limits: GraphMergeLimits,
-) -> MergeResult<InstallationBundle> {
-    resolve(
-        objects,
-        None,
-        parent,
-        choices,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        limits,
-    )
-}
-
-/// [`resolve_conflict_terms`] with a lazy File content source.
-pub fn resolve_conflict_terms_with_source(
-    objects: &MergeObjects,
-    files: &dyn MergeFileSource,
-    parent: &StepId,
-    choices: &BTreeMap<ConflictId, ObjectId>,
-    limits: GraphMergeLimits,
-) -> MergeResult<InstallationBundle> {
-    resolve(
-        objects,
-        Some(files),
-        parent,
-        choices,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        limits,
-    )
-}
-
-/// Resolve a subset of immutable text blocks. Partial output remains canonical
-/// Conflict data; completing the last block produces an ordinary File entry.
-pub fn resolve_conflict_blocks(
-    objects: &MergeObjects,
-    parent: &StepId,
-    choices: &BTreeMap<ConflictId, BTreeMap<ObjectId, ConflictBlockResolution>>,
-    limits: GraphMergeLimits,
-) -> MergeResult<InstallationBundle> {
-    resolve(
-        objects,
-        None,
-        parent,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        choices,
-        limits,
-    )
-}
-
-/// [`resolve_conflict_blocks`] with a lazy File content source.
-pub fn resolve_conflict_blocks_with_source(
-    objects: &MergeObjects,
-    files: &dyn MergeFileSource,
-    parent: &StepId,
-    choices: &BTreeMap<ConflictId, BTreeMap<ObjectId, ConflictBlockResolution>>,
-    limits: GraphMergeLimits,
-) -> MergeResult<InstallationBundle> {
-    resolve(
-        objects,
-        Some(files),
-        parent,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        choices,
-        limits,
-    )
-}
-
-fn resolve(
+/// Creates a descendant Step of an immutable conflicted Step. No input object
+/// is changed.
+pub fn resolve_conflicts(
     objects: &MergeObjects,
     source: Option<&dyn MergeFileSource>,
     parent: &StepId,
-    choices: &BTreeMap<ConflictId, ObjectId>,
-    replacements: &BTreeMap<ConflictId, ConflictReplacement>,
-    block_choices: &BTreeMap<ConflictId, BTreeMap<ObjectId, ConflictBlockResolution>>,
+    choices: &ConflictChoices,
     limits: GraphMergeLimits,
 ) -> MergeResult<InstallationBundle> {
+    let ConflictChoices {
+        terms: choices,
+        replacements,
+        blocks: block_choices,
+    } = choices;
     if choices.is_empty() && replacements.is_empty() && block_choices.is_empty() {
         return Err(GraphMergeError::NoChanges);
     }

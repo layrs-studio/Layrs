@@ -146,9 +146,9 @@ impl NativeWorkspace {
             merge::TreeScope::HeadsAndParents,
             limits,
         )?;
-        let bundle = graph_merge::plan_replay_with_source(
+        let bundle = graph_merge::plan_replay(
             &input.objects,
-            &input.files,
+            Some(&input.files),
             selected,
             mainline,
             &target,

@@ -108,13 +108,14 @@ fn disjoint_changes_never_load_unchanged_file_content() {
 
     let eager = plan(&objects, std::slice::from_ref(&a), std::slice::from_ref(&b));
     let (without, source) = lazy(&objects);
-    let merged = plan_graph_merge_with_source(
+    let merged = plan_graph_merge(
         &without,
-        &source,
+        Some(&source),
         std::slice::from_ref(&a),
         std::slice::from_ref(&b),
         policy(),
         GraphMergeLimits::default(),
+        MergeMode::Native,
     )
     .unwrap();
     assert_eq!(source.total_loads(), 0, "no File content may be read");
@@ -126,13 +127,14 @@ fn disjoint_changes_never_load_unchanged_file_content() {
         eager.installation_bundle().unwrap().canonical_bytes()
     );
 
-    let structural = plan_structural_merge_with_source(
+    let structural = plan_graph_merge(
         &without,
-        &source,
+        Some(&source),
         &[a],
         &[b],
         policy(),
         GraphMergeLimits::default(),
+        MergeMode::Structural,
     )
     .unwrap();
     assert_eq!(structural.step(), eager.step());
@@ -154,13 +156,14 @@ fn multi_side_content_leaf_loads_each_original_exactly_once() {
 
     let eager = plan(&objects, std::slice::from_ref(&a), std::slice::from_ref(&b));
     let (without, source) = lazy(&objects);
-    let merged = plan_graph_merge_with_source(
+    let merged = plan_graph_merge(
         &without,
-        &source,
+        Some(&source),
         &[a],
         &[b],
         policy(),
         GraphMergeLimits::default(),
+        MergeMode::Native,
     )
     .unwrap();
     assert!(merged.conflicts().is_empty());
@@ -195,7 +198,7 @@ fn input_byte_limit_counts_resident_bytes_not_unread_closure_files() {
     };
     // In-memory callers keep the historical accounting: the closure is resident.
     assert_eq!(
-        plan_graph_merge(
+        merge(
             &objects,
             std::slice::from_ref(&a),
             std::slice::from_ref(&b),
@@ -206,13 +209,14 @@ fn input_byte_limit_counts_resident_bytes_not_unread_closure_files() {
         GraphMergeError::Limit("input bytes")
     );
     let (without, source) = lazy(&objects);
-    let merged = plan_graph_merge_with_source(
+    let merged = plan_graph_merge(
         &without,
-        &source,
+        Some(&source),
         std::slice::from_ref(&a),
         std::slice::from_ref(&b),
         policy(),
         limits,
+        MergeMode::Native,
     )
     .unwrap();
     assert!(merged.conflicts().is_empty());
@@ -227,13 +231,14 @@ fn input_byte_limit_counts_resident_bytes_not_unread_closure_files() {
     let d = snapshot(&mut objects, &big_right, std::slice::from_ref(&base));
     let (without, source) = lazy(&objects);
     // A binary leaf has no Lens, so it becomes a structural conflict unread.
-    let conflict = plan_graph_merge_with_source(
+    let conflict = plan_graph_merge(
         &without,
-        &source,
+        Some(&source),
         std::slice::from_ref(&c),
         std::slice::from_ref(&d),
         policy(),
         limits,
+        MergeMode::Native,
     )
     .unwrap();
     assert_eq!(conflict.conflicts().len(), 1);
@@ -249,7 +254,16 @@ fn input_byte_limit_counts_resident_bytes_not_unread_closure_files() {
     let f = snapshot(&mut objects, &text_right, std::slice::from_ref(&base2));
     let (without, source) = lazy(&objects);
     assert_eq!(
-        plan_graph_merge_with_source(&without, &source, &[e], &[f], policy(), limits).unwrap_err(),
+        plan_graph_merge(
+            &without,
+            Some(&source),
+            &[e],
+            &[f],
+            policy(),
+            limits,
+            MergeMode::Native
+        )
+        .unwrap_err(),
         GraphMergeError::Limit("input bytes")
     );
     assert_eq!(
@@ -265,13 +279,14 @@ fn lazy_content_is_verified_and_presence_is_required_before_planning() {
     let (without, mut source) = lazy(&objects);
     source.corrupt = source.files.keys().cloned().collect();
     assert_eq!(
-        plan_graph_merge_with_source(
+        plan_graph_merge(
             &without,
-            &source,
+            Some(&source),
             std::slice::from_ref(&a),
             std::slice::from_ref(&b),
             policy(),
-            GraphMergeLimits::default()
+            GraphMergeLimits::default(),
+            MergeMode::Native
         )
         .unwrap_err(),
         GraphMergeError::Invalid("File content ID mismatch".into())
@@ -280,13 +295,14 @@ fn lazy_content_is_verified_and_presence_is_required_before_planning() {
     let base_file = FileId::from_bytes(b"a\nb\nc\n");
     source.files.remove(&base_file);
     assert_eq!(
-        plan_graph_merge_with_source(
+        plan_graph_merge(
             &without,
-            &source,
+            Some(&source),
             &[a],
             &[b],
             policy(),
-            GraphMergeLimits::default()
+            GraphMergeLimits::default(),
+            MergeMode::Native
         )
         .unwrap_err(),
         GraphMergeError::Missing(base_file.to_string())
@@ -307,6 +323,7 @@ fn replay_and_resolution_with_source_read_no_unchanged_content() {
     let b = snapshot(&mut objects, &right, std::slice::from_ref(&base));
     let eager = plan_replay(
         &objects,
+        None,
         &a,
         None,
         &b,
@@ -316,9 +333,9 @@ fn replay_and_resolution_with_source_read_no_unchanged_content() {
     )
     .unwrap();
     let (without, source) = lazy(&objects);
-    let replayed = plan_replay_with_source(
+    let replayed = plan_replay(
         &without,
-        &source,
+        Some(&source),
         &a,
         None,
         &b,
@@ -344,7 +361,7 @@ fn replay_and_resolution_with_source_read_no_unchanged_content() {
     let term =
         ObjectId::parse(conflict.document()["sides"][0]["termId"].as_str().unwrap()).unwrap();
     let choices = BTreeMap::from([(conflict.id(), term)]);
-    let eager = resolve_conflict_terms(
+    let eager = resolve_terms(
         &objects,
         merged.step().id(),
         &choices,
@@ -352,11 +369,14 @@ fn replay_and_resolution_with_source_read_no_unchanged_content() {
     )
     .unwrap();
     let (without, source) = lazy(&objects);
-    let resolved = resolve_conflict_terms_with_source(
+    let resolved = resolve_conflicts(
         &without,
-        &source,
+        Some(&source),
         merged.step().id(),
-        &choices,
+        &ConflictChoices {
+            terms: choices,
+            ..Default::default()
+        },
         GraphMergeLimits::default(),
     )
     .unwrap();

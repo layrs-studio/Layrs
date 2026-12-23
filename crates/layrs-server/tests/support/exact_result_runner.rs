@@ -10,7 +10,7 @@ use layrs_runner::{Job, Recipe};
 use layrs_store_server::v3::ProvisionSpaceResponse;
 use layrs_sync::v3::*;
 use layrs_weave::{
-    graph_merge::{GraphMergeLimits, MergeObjects, plan_structural_merge},
+    graph_merge::{GraphMergeLimits, MergeMode, MergeObjects, plan_graph_merge},
     reconciliation::{FailureAction, FileMergeLimits, FileMergePolicy},
 };
 use serde_json::{Value, json};
@@ -357,8 +357,9 @@ pub(super) fn combined(
         (a_file.clone(), b"change A\n".to_vec()),
         (b_file.clone(), b"change B\n".to_vec()),
     ]);
-    let plan = plan_structural_merge(
+    let plan = plan_graph_merge(
         &objects,
+        None,
         std::slice::from_ref(a.id()),
         std::slice::from_ref(b.id()),
         FileMergePolicy {
@@ -367,6 +368,7 @@ pub(super) fn combined(
             limits: FileMergeLimits::default(),
         },
         GraphMergeLimits::default(),
+        MergeMode::Structural,
     )
     .unwrap();
     assert!(plan.conflicts().is_empty());

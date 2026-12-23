@@ -4,7 +4,7 @@ use super::*;
 
 mod model;
 mod shape;
-pub use model::{PlannedRenameConflict, RenameTermResolution};
+pub use model::PlannedRenameConflict;
 pub(super) use shape::parse as parse_shape;
 
 pub const POLICY_ID: &str = "layrs.exact-value-rename.v1";
@@ -39,68 +39,6 @@ pub struct RenameAnalysis {
     /// Coupled paths whose side snapshots differ. These must never be resolved
     /// independently by a path-only planner.
     pub conflicts: Vec<PlannedRenameConflict>,
-}
-
-/// One real base and two exact side Steps. The whole input closure is validated
-/// and charged before deriving movements. Other base strategies stay explicit.
-pub fn analyze_renames(
-    objects: &MergeObjects,
-    base: &StepId,
-    sides: &[StepId],
-    limits: GraphMergeLimits,
-) -> MergeResult<RenameAnalysis> {
-    analyze(objects, None, base, sides, limits)
-}
-
-/// [`analyze_renames`] with a lazy File content source. Movement analysis is
-/// exact-value (FileId equality), so no File content is read.
-pub fn analyze_renames_with_source(
-    objects: &MergeObjects,
-    files: &dyn MergeFileSource,
-    base: &StepId,
-    sides: &[StepId],
-    limits: GraphMergeLimits,
-) -> MergeResult<RenameAnalysis> {
-    analyze(objects, Some(files), base, sides, limits)
-}
-
-fn analyze(
-    objects: &MergeObjects,
-    source: Option<&dyn MergeFileSource>,
-    base: &StepId,
-    sides: &[StepId],
-    limits: GraphMergeLimits,
-) -> MergeResult<RenameAnalysis> {
-    if objects.steps.len() > limits.max_steps {
-        return Err(GraphMergeError::Limit("rename Steps"));
-    }
-    if sides.len() != 2 || sides[0] == sides[1] {
-        return Err(invalid("rename analysis requires two distinct sides"));
-    }
-    let mut input_bytes = 0usize;
-    for (id, step) in &objects.steps {
-        if step.id() != id {
-            return Err(invalid("rename Step identity"));
-        }
-        input_bytes = input_bytes
-            .checked_add(step.identity_bytes().len())
-            .ok_or(GraphMergeError::Limit("rename input"))?;
-    }
-    if input_bytes > limits.max_input_bytes {
-        return Err(GraphMergeError::Limit("rename input"));
-    }
-    StepDag::from_steps(objects.steps.values()).map_err(invalid)?;
-    let files = Files::new(&objects.files, source, limits.max_input_bytes);
-    files.charge(input_bytes)?;
-    let mut validator = InputValidator::new(objects, &files, limits);
-    for id in std::iter::once(base).chain(sides) {
-        let step = objects
-            .steps
-            .get(id)
-            .ok_or_else(|| GraphMergeError::Missing(id.to_string()))?;
-        validator.tree(step.root_tree_id(), "", 0)?;
-    }
-    analyze_validated(objects, base, sides, limits)
 }
 
 impl Planner<'_> {

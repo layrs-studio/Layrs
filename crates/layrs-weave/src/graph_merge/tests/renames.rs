@@ -1,5 +1,5 @@
 use super::*;
-use crate::graph_merge::renames::{PlannedRenameConflict, analyze_renames};
+use crate::graph_merge::renames::analyze_validated as analyze_renames;
 
 fn snapshot(objects: &mut MergeObjects, files: &[(&str, &[u8])], parents: &[StepId]) -> StepId {
     let entries = files
@@ -99,20 +99,6 @@ fn concurrent_move_modify_delete_and_destination_divergence_are_one_complete_con
             .chain(doc["sides"].as_array().unwrap())
         {
             assert_eq!(term["values"].as_array().unwrap().len(), expected_paths);
-            let selected = conflict
-                .select_term(&ObjectId::parse(term["termId"].as_str().unwrap()).unwrap())
-                .unwrap();
-            assert_eq!(selected.values.len(), expected_paths);
-            let provenance = StepId::parse(term["provenance"]["stepId"].as_str().unwrap()).unwrap();
-            let tree = &objects.trees[objects.steps[&provenance].root_tree_id()];
-            for (path, value) in &selected.values {
-                assert_eq!(
-                    value.as_ref(),
-                    tree.entries()
-                        .iter()
-                        .find(|e| e.name().as_str() == path.as_str())
-                );
-            }
         }
         let reversed = analyze_renames(
             &objects,
@@ -122,15 +108,6 @@ fn concurrent_move_modify_delete_and_destination_divergence_are_one_complete_con
         )
         .unwrap();
         assert_eq!(analysis, reversed);
-        assert_eq!(
-            PlannedRenameConflict::from_canonical_bytes(
-                &conflict.canonical_bytes().unwrap(),
-                &objects,
-                GraphMergeLimits::default()
-            )
-            .unwrap(),
-            *conflict
-        );
         let merged = plan(&objects, &[left], &[right]);
         assert_eq!(merged.conflicts.len(), 1);
         let parsed =
@@ -156,7 +133,7 @@ fn concurrent_move_modify_delete_and_destination_divergence_are_one_complete_con
         {
             let origin = StepId::parse(term["provenance"]["stepId"].as_str().unwrap()).unwrap();
             let chosen = ObjectId::parse(term["termId"].as_str().unwrap()).unwrap();
-            let resolved = resolve_conflict_terms(
+            let resolved = resolve_terms(
                 &installed,
                 merged.step.id(),
                 &BTreeMap::from([(parsed.id(), chosen)]),
@@ -171,7 +148,7 @@ fn concurrent_move_modify_delete_and_destination_divergence_are_one_complete_con
             assert_eq!(resolved.step.parent_step_ids(), [merged.step.id().clone()]);
         }
         assert!(
-            resolve_conflict_replacements(
+            resolve_replacements(
                 &installed,
                 merged.step.id(),
                 &BTreeMap::from([(
@@ -190,7 +167,7 @@ fn concurrent_move_modify_delete_and_destination_divergence_are_one_complete_con
         let incomplete = step(&mut installed, entries, &[merged.step.id().clone()]);
         let chosen = ObjectId::parse(doc["bases"][0]["termId"].as_str().unwrap()).unwrap();
         assert!(
-            resolve_conflict_terms(
+            resolve_terms(
                 &installed,
                 &incomplete,
                 &BTreeMap::from([(parsed.id(), chosen)]),
@@ -353,29 +330,11 @@ fn nested_move_preserves_created_and_removed_ancestor_values() {
         .map(|v| v["path"].as_str().unwrap())
         .collect();
     assert_eq!(paths, BTreeSet::from(["old", "old/a", "new", "new/a"]));
-    let term = conflict.document()["sides"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["provenance"]["stepId"] == left.as_str())
-        .unwrap();
-    let resolved = conflict
-        .select_term(&ObjectId::parse(term["termId"].as_str().unwrap()).unwrap())
-        .unwrap();
-    assert!(resolved.values[&RepoPath::parse("old").unwrap()].is_none());
-    assert!(
-        resolved.values[&RepoPath::parse("new").unwrap()]
-            .as_ref()
-            .unwrap()
-            .target()
-            .tree_id()
-            .is_some()
-    );
 }
 
 #[test]
 fn proposed_rename_rejects_tampered_or_missing_context_and_bounded_output() {
-    let (mut objects, base, left, right) =
+    let (objects, base, left, right) =
         fixture(&[("b.txt", b"exact\0\xff")], &[("a.txt", b"changed")]);
     let analysis = analyze_renames(
         &objects,
@@ -408,19 +367,7 @@ fn proposed_rename_rejects_tampered_or_missing_context_and_bounded_output() {
     );
     let mut tampered = conflict.document().clone();
     tampered["sides"][0]["values"].as_array_mut().unwrap().pop();
-    assert!(
-        PlannedRenameConflict::from_canonical_bytes(
-            &canonical_json(&tampered).unwrap(),
-            &objects,
-            GraphMergeLimits::default()
-        )
-        .is_err()
-    );
-    assert!(
-        conflict
-            .select_term(&ObjectId::parse(base.as_str()).unwrap())
-            .is_err()
-    );
+    assert!(PlannedConflict::from_canonical_bytes(&canonical_json(&tampered).unwrap()).is_err());
     assert!(matches!(
         analyze_renames(
             &objects,
@@ -433,8 +380,6 @@ fn proposed_rename_rejects_tampered_or_missing_context_and_bounded_output() {
         ),
         Err(GraphMergeError::Limit(_))
     ));
-    objects.files.remove(&FileId::from_bytes(b"exact\0\xff"));
-    assert!(analyze_renames(&objects, &base, &[left, right], GraphMergeLimits::default()).is_err());
 }
 
 #[test]

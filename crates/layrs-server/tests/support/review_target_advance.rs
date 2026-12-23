@@ -1,7 +1,7 @@
 use super::*;
 use layrs_store_server::v3::{load_space_descriptor, read_canonical_object};
 use layrs_weave::{
-    graph_merge::{GraphMergeLimits, MergeObjects, plan_structural_merge},
+    graph_merge::{GraphMergeLimits, MergeMode, MergeObjects, plan_graph_merge},
     reconciliation::{FailureAction, FileMergeLimits, FileMergePolicy},
 };
 use sqlx::Row;
@@ -220,8 +220,9 @@ pub async fn run(
     assert_eq!(refused.receipt().status, ReceiptStatus::Rejected);
     // Invoke the real structural planner on admitted content; no hand-written merge Step.
     let objects = inputs(repository, space).await;
-    let plan = plan_structural_merge(
+    let plan = plan_graph_merge(
         &objects,
+        None,
         std::slice::from_ref(proposed.id()),
         std::slice::from_ref(moved.id()),
         FileMergePolicy {
@@ -230,6 +231,7 @@ pub async fn run(
             limits: FileMergeLimits::default(),
         },
         GraphMergeLimits::default(),
+        MergeMode::Structural,
     )
     .unwrap();
     assert!(plan.conflicts().is_empty());

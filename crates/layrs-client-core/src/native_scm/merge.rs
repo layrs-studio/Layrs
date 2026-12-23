@@ -8,7 +8,8 @@ use layrs_store::scm::*;
 use layrs_store_local::scm_v1::open;
 use layrs_store_local::scm_v1::NativeScmReader;
 use layrs_weave::graph_merge::{
-    self, GraphMergeLimits, GraphMergePlan, InstallationBundle, MergeObjects, PlannedConflict,
+    self, ConflictChoices, GraphMergeLimits, GraphMergePlan, InstallationBundle, MergeMode,
+    MergeObjects, PlannedConflict,
 };
 use layrs_weave::reconciliation::FileMergePolicy;
 use std::collections::{BTreeMap, BTreeSet};
@@ -124,11 +125,14 @@ impl NativeWorkspace {
             TreeScope::Heads,
             limits,
         )?;
-        let bundle = graph_merge::resolve_conflict_blocks_with_source(
+        let bundle = graph_merge::resolve_conflicts(
             &input.objects,
-            &input.files,
+            Some(&input.files),
             parent,
-            choices,
+            &ConflictChoices {
+                blocks: choices.clone(),
+                ..Default::default()
+            },
             limits,
         )
         .map_err(merge_error)?;
@@ -183,11 +187,14 @@ impl NativeWorkspace {
             TreeScope::Heads,
             limits,
         )?;
-        let bundle = graph_merge::resolve_conflict_replacements_with_source(
+        let bundle = graph_merge::resolve_conflicts(
             &input.objects,
-            &input.files,
+            Some(&input.files),
             parent,
-            replacements,
+            &ConflictChoices {
+                replacements: replacements.clone(),
+                ..Default::default()
+            },
             limits,
         )
         .map_err(merge_error)?;
@@ -226,14 +233,14 @@ impl NativeWorkspace {
             TreeScope::HeadsAndMergeBases,
             limits,
         )?;
-        let plan = graph_merge::plan_sandboxed_merge_with_source(
+        let plan = graph_merge::plan_graph_merge(
             &input.objects,
-            &input.files,
+            Some(&input.files),
             source_heads,
             targets,
             file_policy,
             limits,
-            host,
+            MergeMode::Sandboxed(host),
         )
         .map_err(merge_error)?;
         Ok(NativeMergePreview {
@@ -293,26 +300,20 @@ impl NativeWorkspace {
             TreeScope::HeadsAndMergeBases,
             limits,
         )?;
-        let (objects, files) = (&input.objects, &input.files);
-        let plan = if structural_only {
-            graph_merge::plan_structural_merge_with_source(
-                objects,
-                files,
-                source_heads,
-                targets,
-                file_policy,
-                limits,
-            )
+        let mode = if structural_only {
+            MergeMode::Structural
         } else {
-            graph_merge::plan_graph_merge_with_source(
-                objects,
-                files,
-                source_heads,
-                targets,
-                file_policy,
-                limits,
-            )
-        }
+            MergeMode::Native
+        };
+        let plan = graph_merge::plan_graph_merge(
+            &input.objects,
+            Some(&input.files),
+            source_heads,
+            targets,
+            file_policy,
+            limits,
+            mode,
+        )
         .map_err(merge_error)?;
         Ok(NativeMergePreview {
             state,
@@ -350,11 +351,14 @@ impl NativeWorkspace {
             TreeScope::Heads,
             limits,
         )?;
-        let bundle = graph_merge::resolve_conflict_terms_with_source(
+        let bundle = graph_merge::resolve_conflicts(
             &input.objects,
-            &input.files,
+            Some(&input.files),
             parent,
-            choices,
+            &ConflictChoices {
+                terms: choices.clone(),
+                ..Default::default()
+            },
             limits,
         )
         .map_err(merge_error)?;
@@ -913,11 +917,14 @@ mod tests {
         let conflict = input.objects.conflicts.values().next().unwrap();
         let choice =
             ObjectId::parse(conflict.document()["sides"][0]["termId"].as_str().unwrap()).unwrap();
-        let result = graph_merge::resolve_conflict_terms_with_source(
+        let result = graph_merge::resolve_conflicts(
             &input.objects,
-            &input.files,
+            Some(&input.files),
             preview.plan().step().id(),
-            &BTreeMap::from([(conflict.id(), choice)]),
+            &ConflictChoices {
+                terms: BTreeMap::from([(conflict.id(), choice)]),
+                ..Default::default()
+            },
             GraphMergeLimits::default(),
         )
         .unwrap();
