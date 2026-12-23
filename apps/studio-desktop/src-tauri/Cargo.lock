@@ -1785,6 +1785,7 @@ name = "layrs-lens-sdk"
 version = "0.0.0"
 dependencies = [
  "serde",
+ "sha2",
 ]
 
 [[package]]
