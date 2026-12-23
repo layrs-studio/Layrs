@@ -18,7 +18,9 @@
 //! so the answer never differs from it. Every fact a view records stays
 //! true for its base: a stale view only answers `Unknown` more often.
 use super::change_index::StatKey;
-use super::checkout::{CheckoutProjectionContent, CheckoutProjectionEntry, CheckoutReader};
+use super::checkout::{
+    CheckoutProjectionContent, CheckoutProjectionEntry, CheckoutReader, executable,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -1004,19 +1006,6 @@ fn read_regular(path: &Path, length: u64) -> io::Result<Option<Vec<u8>>> {
     file.take(length.saturating_add(1))
         .read_to_end(&mut bytes)?;
     Ok((bytes.len() as u64 == length).then_some(bytes))
-}
-
-fn executable(metadata: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        false
-    }
 }
 
 fn reparse(metadata: &fs::Metadata) -> bool {

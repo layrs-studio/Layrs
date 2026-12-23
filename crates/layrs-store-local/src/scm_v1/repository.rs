@@ -105,32 +105,14 @@ impl NativeScmRepository {
     }
 
     pub fn new(root: impl AsRef<Path>) -> Self {
-        Self {
-            root: root.as_ref().to_path_buf(),
-            faults: no_faults(),
-            cas_faults: Arc::new(NoCasFaults),
-            materialization_permit: None,
-            expected_identity: None,
-            expected_metadata_identity: None,
-            expected_store_id: None,
-            acquisition_budget: super::acquisition::ordinary_wait(),
-        }
+        Self::with_fault_injectors(root, no_faults(), Arc::new(NoCasFaults))
     }
 
     pub fn with_fault_injector(
         root: impl AsRef<Path>,
         faults: Arc<dyn RepositoryFaultInjector>,
     ) -> Self {
-        Self {
-            root: root.as_ref().to_path_buf(),
-            faults,
-            cas_faults: Arc::new(NoCasFaults),
-            materialization_permit: None,
-            expected_identity: None,
-            expected_metadata_identity: None,
-            expected_store_id: None,
-            acquisition_budget: super::acquisition::ordinary_wait(),
-        }
+        Self::with_fault_injectors(root, faults, Arc::new(NoCasFaults))
     }
 
     pub fn with_fault_injectors(
@@ -154,16 +136,7 @@ impl NativeScmRepository {
         root: impl AsRef<Path>,
         cas_faults: Arc<dyn CasFaultInjector>,
     ) -> Self {
-        Self {
-            root: root.as_ref().to_path_buf(),
-            faults: no_faults(),
-            cas_faults,
-            materialization_permit: None,
-            expected_identity: None,
-            expected_metadata_identity: None,
-            expected_store_id: None,
-            acquisition_budget: super::acquisition::ordinary_wait(),
-        }
+        Self::with_fault_injectors(root, no_faults(), cas_faults)
     }
 
     pub fn root(&self) -> &Path {

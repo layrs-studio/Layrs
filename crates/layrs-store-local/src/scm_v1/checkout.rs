@@ -532,7 +532,7 @@ fn invalid(message: &str) -> io::Error {
 fn unstable() -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, "checkout changed during capture")
 }
-fn executable(metadata: &fs::Metadata) -> bool {
+pub(super) fn executable(metadata: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
