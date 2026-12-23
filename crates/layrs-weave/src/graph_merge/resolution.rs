@@ -8,14 +8,15 @@ pub struct ConflictReplacement {
 }
 
 /// Explicit choices per conflict; a conflict without one is retained.
-#[derive(Debug, Clone, Default)]
-pub struct ConflictChoices {
+/// The payloads stay the caller's: replacement bytes can be large.
+#[derive(Debug, Clone, Copy)]
+pub enum ConflictChoices<'a> {
     /// Exact canonical terms, applied to every anchor of the conflict at once.
-    pub terms: BTreeMap<ConflictId, ObjectId>,
-    pub replacements: BTreeMap<ConflictId, ConflictReplacement>,
+    Terms(&'a BTreeMap<ConflictId, ObjectId>),
+    Replacements(&'a BTreeMap<ConflictId, ConflictReplacement>),
     /// A subset of immutable text blocks. Partial output remains canonical
     /// Conflict data; the last block produces an ordinary File entry.
-    pub blocks: BTreeMap<ConflictId, BTreeMap<ObjectId, ConflictBlockResolution>>,
+    Blocks(&'a BTreeMap<ConflictId, BTreeMap<ObjectId, ConflictBlockResolution>>),
 }
 
 /// Creates a descendant Step of an immutable conflicted Step. No input object
@@ -24,14 +25,15 @@ pub fn resolve_conflicts(
     objects: &MergeObjects,
     source: Option<&dyn MergeFileSource>,
     parent: &StepId,
-    choices: &ConflictChoices,
+    choices: ConflictChoices<'_>,
     limits: GraphMergeLimits,
 ) -> MergeResult<InstallationBundle> {
-    let ConflictChoices {
-        terms: choices,
-        replacements,
-        blocks: block_choices,
-    } = choices;
+    let (no_terms, no_replacements, no_blocks) = Default::default();
+    let (choices, replacements, block_choices) = match choices {
+        ConflictChoices::Terms(terms) => (terms, &no_replacements, &no_blocks),
+        ConflictChoices::Replacements(replacements) => (&no_terms, replacements, &no_blocks),
+        ConflictChoices::Blocks(blocks) => (&no_terms, &no_replacements, blocks),
+    };
     if choices.is_empty() && replacements.is_empty() && block_choices.is_empty() {
         return Err(GraphMergeError::NoChanges);
     }

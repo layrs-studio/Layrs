@@ -761,6 +761,14 @@ impl ChangeIndex {
         self.status_sections = None;
         self.entries.clear();
     }
+    /// An index read as empty (damaged, or in a former encoding) holds the
+    /// conservative margin, which every later save would keep: a capture
+    /// about to fill it asks the volume of `checkout_root` again.
+    pub fn restore_margin(&mut self, checkout_root: &Path) {
+        if self.entries.is_empty() && !self.unreadable {
+            self.margin_nanos = margin_nanos(checkout_root);
+        }
+    }
     /// This index without its entries (same Worktree, margin and binding),
     /// without copying them.
     pub fn emptied(&self) -> Self {
@@ -1408,6 +1416,14 @@ mod tests {
         let index = ChangeIndex::load(&store, &id).unwrap();
         assert!(index.is_empty());
         assert_eq!(index.margin_nanos, COARSE_MARGIN_NANOS);
+        // The capture that fills it again keeps the volume's own margin.
+        let mut refilled = ChangeIndex::load(&store, &id).unwrap();
+        refilled.restore_margin(&store);
+        refilled.insert("a".into(), entry(stat(0), i64::MAX));
+        refilled.save(&store).unwrap();
+        let reloaded = ChangeIndex::load(&store, &id).unwrap();
+        assert_eq!(reloaded.margin_nanos, margin_nanos(&store));
+        assert_eq!(reloaded.len(), 1);
         let other =
             WorktreeId::parse("worktree:00000000-0000-4000-8000-000000000002".to_owned()).unwrap();
         let mut foreign = ChangeIndex::load(&store, &id).unwrap();

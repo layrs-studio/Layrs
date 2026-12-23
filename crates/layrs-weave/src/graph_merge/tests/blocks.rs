@@ -6,11 +6,8 @@ fn resolve_blocks(
     blocks: &BTreeMap<ConflictId, BTreeMap<ObjectId, ConflictBlockResolution>>,
     limits: GraphMergeLimits,
 ) -> MergeResult<InstallationBundle> {
-    let choices = ConflictChoices {
-        blocks: blocks.clone(),
-        ..Default::default()
-    };
-    resolve_conflicts(objects, None, parent, &choices, limits)
+    let choices = ConflictChoices::Blocks(blocks);
+    resolve_conflicts(objects, None, parent, choices, limits)
 }
 
 fn fixture() -> (MergeObjects, GraphMergePlan) {

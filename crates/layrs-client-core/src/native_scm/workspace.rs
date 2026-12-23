@@ -727,6 +727,9 @@ impl NativeWorkspace {
                         }
                         match index.as_mut() {
                             Some(index) => {
+                                if index.is_empty() {
+                                    index.restore_margin(&self.checkout_root()?);
+                                }
                                 let (snapshot, next, pending) = self
                                     .capture_projection_indexed_from(
                                         &state,

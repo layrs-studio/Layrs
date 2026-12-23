@@ -55,11 +55,8 @@ fn resolve_terms(
     terms: &BTreeMap<ConflictId, ObjectId>,
     limits: GraphMergeLimits,
 ) -> MergeResult<InstallationBundle> {
-    let choices = ConflictChoices {
-        terms: terms.clone(),
-        ..Default::default()
-    };
-    resolve_conflicts(objects, None, parent, &choices, limits)
+    let choices = ConflictChoices::Terms(terms);
+    resolve_conflicts(objects, None, parent, choices, limits)
 }
 fn resolve_replacements(
     objects: &MergeObjects,
@@ -67,11 +64,8 @@ fn resolve_replacements(
     replacements: &BTreeMap<ConflictId, ConflictReplacement>,
     limits: GraphMergeLimits,
 ) -> MergeResult<InstallationBundle> {
-    let choices = ConflictChoices {
-        replacements: replacements.clone(),
-        ..Default::default()
-    };
-    resolve_conflicts(objects, None, parent, &choices, limits)
+    let choices = ConflictChoices::Replacements(replacements);
+    resolve_conflicts(objects, None, parent, choices, limits)
 }
 fn plan(objects: &MergeObjects, source: &[StepId], target: &[StepId]) -> GraphMergePlan {
     merge(

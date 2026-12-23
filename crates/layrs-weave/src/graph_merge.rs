@@ -227,7 +227,7 @@ pub enum MergeMode<'a> {
     /// In-process Lens engine, never eligible for a semantic receipt.
     Native,
     /// Every semantic call runs in this capability-constrained host; its
-    /// profile is recorded only after all calls succeeded.
+    /// profile enters the plan, which exists only if all calls succeeded.
     Sandboxed(&'a crate::wasm_host::WasmHost),
 }
 

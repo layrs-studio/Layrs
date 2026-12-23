@@ -303,6 +303,113 @@ fn rust_contract_matches_the_shared_golden_fixture() {
     assert_eq!(conflicted.blocks[0].theirs, "theirs\n");
 }
 
+/// The constructors build the shared documents: a swapped side, label or
+/// default differs from the fixture, which a round trip would not show.
+#[test]
+fn constructors_build_the_shared_golden_documents() {
+    use ResolutionMethod::{Both, Existing, Incoming, Manual};
+    fn text(value: &str) -> MetadataValue {
+        MetadataValue::String(value.to_string())
+    }
+    let golden = golden_fixture();
+    let expected = golden_manifest();
+
+    let mut viewer = ViewerContract::new(
+        "layrs.viewer.example.markdown",
+        "MarkdownViewer",
+        vec![PreviewKind::Text],
+        vec![DiffKind::TextLines],
+    );
+    viewer.inspector_fields.push(InspectorField {
+        key: "wordCount".to_string(),
+        label: "Word count".to_string(),
+        value_type: InspectorValueType::Number,
+    });
+    let mut manifest = LensManifest::new(
+        "layrs.example.markdown",
+        "Markdown",
+        "1.2.3",
+        expected.analyzer.clone(),
+        viewer,
+    )
+    .with_digest(format!("sha256:{}", "a".repeat(64)));
+    manifest.bundle = expected.bundle.clone();
+    manifest.resolution_methods = ResolutionMethods {
+        file: vec![Existing, Incoming],
+        block: vec![Existing, Incoming, Both, Manual],
+    };
+    assert_eq!(serde_json::to_value(&manifest).unwrap(), golden["manifest"]);
+
+    let side = |bytes: &str, digit: &str| {
+        let hash = format!("sha256:{}", digit.repeat(64));
+        LensReconcileSideContract::present(bytes.as_bytes().to_vec(), Some(hash))
+    };
+    let request = LensReconcileRequest::new(
+        manifest.pin().expect("pinned manifest"),
+        "docs/readme.md",
+        Some("text/markdown".to_string()),
+        side("base\n", "e"),
+        side("ours\n", "f"),
+        side("theirs\n", "1"),
+        LensReconcileLabelsContract {
+            existing: "Current layer".to_string(),
+            incoming: "Incoming layer".to_string(),
+        },
+    );
+    assert_eq!(
+        serde_json::to_value(&request).unwrap(),
+        golden["reconcileInput"]
+    );
+
+    let mut auto_resolved = LensReconcileResult::auto_resolved(
+        "Existing and incoming content converge",
+        LensReconcileContent::present(b"merged\n".to_vec()),
+    );
+    auto_resolved
+        .fields
+        .insert("strategy".to_string(), text("threeWay"));
+    let segment = |kind, text: Option<&str>, block_id: Option<&str>| LensConflictSegment {
+        kind,
+        text: text.map(str::to_string),
+        block_id: block_id.map(str::to_string),
+    };
+    let mut conflicted = LensReconcileResult::conflicted(
+        "One text block requires resolution",
+        LensReconcileContent::present(b"ours\n".to_vec()),
+        vec![LensConflictBlock::new(
+            "block-1",
+            "base\n",
+            "ours\n",
+            "theirs\n",
+            vec![Existing, Incoming, Both, Manual],
+        )],
+        vec![
+            segment(LensConflictSegmentKind::Text, Some("before\n"), None),
+            segment(LensConflictSegmentKind::Block, None, Some("block-1")),
+            segment(LensConflictSegmentKind::Text, Some("after\n"), None),
+        ],
+    );
+    conflicted.file_methods = vec![Existing, Incoming];
+    conflicted
+        .fields
+        .insert("strategy".to_string(), text("textBlocks"));
+    let mut unsupported = LensReconcileResult::unsupported("Lens cannot reconcile this media type");
+    unsupported
+        .fields
+        .insert("reasonCode".to_string(), text("mediaType"));
+    for (state, result) in [
+        ("autoResolved", auto_resolved),
+        ("conflicted", conflicted),
+        ("unsupported", unsupported),
+    ] {
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            golden["reconcileResults"][state]["result"],
+            "{state}"
+        );
+    }
+}
+
 #[test]
 fn canonical_schema_is_valid_json_with_expected_definitions() {
     let schema: Value = serde_json::from_str(include_str!(

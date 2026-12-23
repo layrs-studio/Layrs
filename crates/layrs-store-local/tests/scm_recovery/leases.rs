@@ -63,6 +63,52 @@ fn clock_rollback_preserves_lease_order_and_generation_fencing() {
 }
 
 #[test]
+fn failed_retry_requires_explicit_durable_authorization() {
+    let root = initialize("retry", &["worktree:one"]);
+    let candidate = plan(
+        "recovery:retry",
+        "idem:retry",
+        "worktree:one",
+        "retry.txt",
+        RecoveryType::Restore,
+    );
+    let mut store = open_exclusive(&root.0).unwrap();
+    NativeRecovery::new(&mut store)
+        .unwrap()
+        .create(&candidate)
+        .unwrap();
+    drop(store);
+    // No shipped path records a failure today; the state is part of the
+    // schema, so a stored one must stay refused without authorization.
+    let connection = Connection::open(root.0.join("metadata/layrs.sqlite3")).unwrap();
+    let changed = connection
+        .execute(
+            "UPDATE recovery_operations SET state='failed', last_error='mismatch'
+             WHERE recovery_operation_id='recovery:retry'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(connection);
+    let mut store = open_exclusive(&root.0).unwrap();
+    let mut recovery = NativeRecovery::new(&mut store).unwrap();
+    assert_eq!(
+        recovery
+            .prepare(candidate.id(), &preparation(Some("retry.txt"), false), 14)
+            .unwrap_err()
+            .code(),
+        "recovery_missing_evidence"
+    );
+    recovery
+        .prepare(candidate.id(), &preparation(Some("retry.txt"), true), 14)
+        .unwrap();
+    assert_eq!(
+        recovery.list_pending().unwrap()[0].state,
+        RecoveryState::Prepared
+    );
+}
+
+#[test]
 fn terminal_requires_live_generation_even_when_owner_token_is_reused() {
     let root = initialize("terminal-aba", &["worktree:one"]);
     let mut store = open_exclusive(&root.0).unwrap();

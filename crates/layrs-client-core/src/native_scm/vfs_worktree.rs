@@ -835,8 +835,9 @@ impl VfsWorktree {
         if !ChangeIndex::is_enabled(self.store_root(), self.worktree_id()) {
             ChangeIndex::enable(self.store_root(), self.worktree_id(), self.checkout_root())?;
         }
-        let index = ChangeIndex::load(self.store_root(), self.worktree_id())
+        let mut index = ChangeIndex::load(self.store_root(), self.worktree_id())
             .ok_or(NativeClientError::Missing("change index"))?;
+        index.restore_margin(self.checkout_root());
         let verified_at = scm_v1::change_index::now();
         let mut trust = |path: &RepoPath, listed: &layrs_vfs::ListedFile| {
             let entry = index.entry(path.as_str())?;

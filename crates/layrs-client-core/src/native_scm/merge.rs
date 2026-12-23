@@ -129,10 +129,7 @@ impl NativeWorkspace {
             &input.objects,
             Some(&input.files),
             parent,
-            &ConflictChoices {
-                blocks: choices.clone(),
-                ..Default::default()
-            },
+            ConflictChoices::Blocks(choices),
             limits,
         )
         .map_err(merge_error)?;
@@ -191,10 +188,7 @@ impl NativeWorkspace {
             &input.objects,
             Some(&input.files),
             parent,
-            &ConflictChoices {
-                replacements: replacements.clone(),
-                ..Default::default()
-            },
+            ConflictChoices::Replacements(replacements),
             limits,
         )
         .map_err(merge_error)?;
@@ -355,10 +349,7 @@ impl NativeWorkspace {
             &input.objects,
             Some(&input.files),
             parent,
-            &ConflictChoices {
-                terms: choices.clone(),
-                ..Default::default()
-            },
+            ConflictChoices::Terms(choices),
             limits,
         )
         .map_err(merge_error)?;
@@ -921,10 +912,7 @@ mod tests {
             &input.objects,
             Some(&input.files),
             preview.plan().step().id(),
-            &ConflictChoices {
-                terms: BTreeMap::from([(conflict.id(), choice)]),
-                ..Default::default()
-            },
+            ConflictChoices::Terms(&BTreeMap::from([(conflict.id(), choice)])),
             GraphMergeLimits::default(),
         )
         .unwrap();

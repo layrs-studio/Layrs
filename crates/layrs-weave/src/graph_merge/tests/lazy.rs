@@ -373,10 +373,7 @@ fn replay_and_resolution_with_source_read_no_unchanged_content() {
         &without,
         Some(&source),
         merged.step().id(),
-        &ConflictChoices {
-            terms: choices,
-            ..Default::default()
-        },
+        ConflictChoices::Terms(&choices),
         GraphMergeLimits::default(),
     )
     .unwrap();

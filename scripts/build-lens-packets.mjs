@@ -2,6 +2,8 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 const canonical = value => value === null || typeof value !== 'object' ? JSON.stringify(value) : Array.isArray(value) ? `[${value.map(canonical).join(',')}]` : `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;
 const digest = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+// The tracked packets are also the source of the base manifest fields: edit
+// those there. Every derived field below is computed again.
 const manifests = JSON.parse(readFileSync(new URL('../deploy/lenses/builtin-packets.json', import.meta.url), 'utf8')).map(packet => packet.manifest);
 const wasm = readFileSync(new URL('../crates/layrs-weave/wasm/native-lenses-v1.wasm', import.meta.url));
 const source = `export function render(input) {
