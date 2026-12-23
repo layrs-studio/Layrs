@@ -13,7 +13,7 @@ impl PgPathPatchService {
         source: Option<&ScopedPathPatchRequest>,
     ) -> V3StoreResult<(SyncTransactionRequest, ScopedPatch, Vec<Tree>)> {
         let bytes: String = sqlx::query_scalar("SELECT s.canonical_record_jcs FROM steps s JOIN space_steps ss ON ss.step_id=s.step_id WHERE ss.space_id=$1 AND s.step_id=$2")
-            .bind(patch.space_id.as_str()).bind(patch.base_step_id.as_str()).fetch_optional(self.repository.pool()).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
+            .bind(patch.space_id.as_str()).bind(patch.base_step_id.as_str()).fetch_optional(self.repository.pool()).await?.ok_or(V3StoreError::NotFound)?;
         let step: Step = serde_json::from_str(&bytes).map_err(invalid)?;
         if step.id() != &patch.base_step_id {
             return Err(V3StoreError::IdentityMismatch);
@@ -22,7 +22,7 @@ impl PgPathPatchService {
             return Err(V3StoreError::IdentityMismatch);
         }
         let bytes: String = sqlx::query_scalar("SELECT canonical_record_jcs FROM repository_views WHERE space_id=$1 AND repository_view_id=$2")
-            .bind(patch.space_id.as_str()).bind(patch.expected_repository_view_id.as_str()).fetch_optional(self.repository.pool()).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
+            .bind(patch.space_id.as_str()).bind(patch.expected_repository_view_id.as_str()).fetch_optional(self.repository.pool()).await?.ok_or(V3StoreError::NotFound)?;
         let before: RepositoryView = serde_json::from_str(&bytes).map_err(invalid)?;
         if before.id() != &patch.expected_repository_view_id
             || before.space_id() != &patch.space_id
@@ -42,8 +42,7 @@ impl PgPathPatchService {
         .bind(patch.space_id.as_str())
         .bind(patch.expected_policy_set_id.as_str())
         .fetch_optional(self.repository.pool())
-        .await
-        .map_err(pg_error)?
+        .await?
         .ok_or(V3StoreError::NotFound)?;
         let policy: PolicySet = serde_json::from_str(&bytes).map_err(invalid)?;
         policy.validate_v3().map_err(invalid)?;

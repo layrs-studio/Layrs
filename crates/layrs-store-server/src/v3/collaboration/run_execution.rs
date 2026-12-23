@@ -12,9 +12,9 @@ impl PgCollaborationStore {
         let mut tx = self.locked(principal, &authority).await?;
         let row = sqlx::query("SELECT policy_set_id,authorization_epoch,execution_requested,execution_started_at IS NOT NULL AS started,to_char(execution_started_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS started_at,proof_object_id,expires_at>clock_timestamp() AS current FROM layrs_collaboration.runs WHERE run_id=$1 AND space_id=$2 AND runner_principal_id=$3 FOR UPDATE")
             .bind(run).bind(space.as_str()).bind(principal.principal_id.as_str())
-            .fetch_optional(&mut *tx).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
+            .fetch_optional(&mut *tx).await?.ok_or(V3StoreError::NotFound)?;
         let cancelled: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM layrs_collaboration.run_cancellations WHERE space_id=$1 AND run_id=$2)")
-            .bind(space.as_str()).bind(run).fetch_one(&mut *tx).await.map_err(pg_error)?;
+            .bind(space.as_str()).bind(run).fetch_one(&mut *tx).await?;
         if cancelled {
             return Err(types::invalid("run_cancelled"));
         }
@@ -34,9 +34,9 @@ impl PgCollaborationStore {
             row.get("started_at")
         } else {
             sqlx::query_scalar("UPDATE layrs_collaboration.runs SET execution_started_at=GREATEST(created_at,clock_timestamp()) WHERE run_id=$1 AND execution_started_at IS NULL RETURNING to_char(execution_started_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")
-                .bind(run).fetch_one(&mut *tx).await.map_err(pg_error)?
+                .bind(run).fetch_one(&mut *tx).await?
         };
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(serde_json::json!({"runId":run,"executionStartedAt":started}))
     }
 }

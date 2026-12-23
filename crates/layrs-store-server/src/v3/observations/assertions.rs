@@ -67,7 +67,7 @@ pub(crate) async fn recheck(
         .map(|a| a.observation.id().as_str())
         .collect();
     let rows=sqlx::query("SELECT o.observation_id,o.space_id,CASE WHEN octet_length(o.canonical_record_jcs)<=4096 THEN o.canonical_record_jcs ELSE NULL END AS canonical_record_jcs,p.principal_id,p.provenance,p.record_digest FROM step_observations o LEFT JOIN layrs_collaboration.published_step_observations p ON p.observation_id=o.observation_id WHERE o.observation_id=ANY($1)")
-        .bind(&ids).fetch_all(&mut **tx).await.map_err(pg_error)?;
+        .bind(&ids).fetch_all(&mut **tx).await?;
     let existing: BTreeMap<String, _> = rows
         .into_iter()
         .map(|r| (r.get("observation_id"), r))
@@ -105,7 +105,7 @@ pub(crate) async fn recheck(
     }
     let step_ids: Vec<_> = added_by_step.keys().map(StepId::as_str).collect();
     let rows=sqlx::query("SELECT step_id,count(*) AS n FROM layrs_collaboration.published_step_observations WHERE space_id=$1 AND provenance='client_assertion' AND step_id=ANY($2) GROUP BY step_id")
-        .bind(space.as_str()).bind(&step_ids).fetch_all(&mut **tx).await.map_err(pg_error)?;
+        .bind(space.as_str()).bind(&step_ids).fetch_all(&mut **tx).await?;
     for row in rows {
         let step = StepId::parse(row.get::<String, _>("step_id")).map_err(|_| corrupt())?;
         let total = added_by_step.entry(step).or_default();
@@ -120,7 +120,7 @@ pub(crate) async fn recheck(
         )));
     }
     let budget=sqlx::query("SELECT count(*) AS total,count(*) FILTER (WHERE p.principal_id=$2) AS actor,COALESCE(sum(octet_length(o.canonical_record_jcs)),0)::bigint AS bytes FROM layrs_collaboration.published_step_observations p JOIN step_observations o ON o.observation_id=p.observation_id WHERE p.space_id=$1 AND p.provenance='client_assertion'")
-        .bind(space.as_str()).bind(principal.principal_id.as_str()).fetch_one(&mut **tx).await.map_err(pg_error)?;
+        .bind(space.as_str()).bind(principal.principal_id.as_str()).fetch_one(&mut **tx).await?;
     if budget
         .get::<i64, _>("total")
         .checked_add(count)
@@ -155,7 +155,7 @@ pub(crate) async fn insert(
     }
     let received_at = server_timestamp(received_at)?;
     let mut ordinal:i64=sqlx::query_scalar("SELECT COALESCE(max(ordinal),0) FROM layrs_collaboration.published_step_observations WHERE space_id=$1")
-        .bind(space.as_str()).fetch_one(&mut **tx).await.map_err(pg_error)?;
+        .bind(space.as_str()).fetch_one(&mut **tx).await?;
     let mut accepted = Vec::with_capacity(assertions.len());
     let mut inserted = Vec::new();
     for entry in assertions {
@@ -166,9 +166,9 @@ pub(crate) async fn insert(
         }
         ordinal = ordinal.checked_add(1).ok_or_else(corrupt)?;
         sqlx::query("INSERT INTO step_observations(observation_id,space_id,step_id,canonical_record_jcs,observed_at) VALUES($1,$2,$3,$4,$5::timestamptz)")
-            .bind(observation.id().as_str()).bind(space.as_str()).bind(observation.step_id().as_str()).bind(&entry.canonical).bind(observation.observed_at().as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+            .bind(observation.id().as_str()).bind(space.as_str()).bind(observation.step_id().as_str()).bind(&entry.canonical).bind(observation.observed_at().as_str()).execute(&mut **tx).await?;
         sqlx::query("INSERT INTO layrs_collaboration.published_step_observations(observation_id,space_id,step_id,principal_id,request_digest,record_digest,received_at,ordinal,provenance) VALUES($1,$2,$3,$4,$5,$6,$7::timestamptz,$8,'client_assertion')")
-            .bind(observation.id().as_str()).bind(space.as_str()).bind(observation.step_id().as_str()).bind(principal.principal_id.as_str()).bind(request_digest.as_str()).bind(digest(entry.canonical.as_bytes()).as_str()).bind(received_at.as_str()).bind(ordinal).execute(&mut **tx).await.map_err(pg_error)?;
+            .bind(observation.id().as_str()).bind(space.as_str()).bind(observation.step_id().as_str()).bind(principal.principal_id.as_str()).bind(request_digest.as_str()).bind(digest(entry.canonical.as_bytes()).as_str()).bind(received_at.as_str()).bind(ordinal).execute(&mut **tx).await?;
         inserted.push(observation.id().clone());
     }
     accepted.sort();

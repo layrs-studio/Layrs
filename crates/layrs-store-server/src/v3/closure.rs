@@ -2,8 +2,7 @@ pub(crate) mod conflicts;
 pub(crate) mod lineage;
 mod renames;
 use super::{
-    PgV3Repository, V3StoreError, V3StoreResult, load_space_descriptor, pg_error,
-    read_canonical_object,
+    PgV3Repository, V3StoreError, V3StoreResult, load_space_descriptor, read_canonical_object,
 };
 use layrs_core::scm::{
     ConflictId, FileId, FileManifest, ObjectId, SpaceId, StepId, Tombstone, Tree, TreeEntryTarget,
@@ -95,12 +94,12 @@ pub(crate) async fn insert_manifest(
     let chunking = serde_jcs::to_string(manifest.chunking())
         .map_err(|e| V3StoreError::Backend(e.to_string()))?;
     sqlx::query("INSERT INTO file_manifests(file_manifest_id,file_id,file_byte_length,chunker_name,chunker_version,chunker_parameters_jcs,reconstruction_verified_at) VALUES($1,$2,$3,$4,'1',$5,transaction_timestamp()) ON CONFLICT(file_manifest_id) DO NOTHING")
-        .bind(manifest.id().as_str()).bind(manifest.file_id().as_str()).bind(super::i64_from_u64(manifest.byte_length())?).bind(manifest.chunking().strategy()).bind(chunking).execute(&mut **tx).await.map_err(pg_error)?;
+        .bind(manifest.id().as_str()).bind(manifest.file_id().as_str()).bind(super::i64_from_u64(manifest.byte_length())?).bind(manifest.chunking().strategy()).bind(chunking).execute(&mut **tx).await?;
     for (ordinal, chunk) in manifest.chunks().iter().enumerate() {
         sqlx::query("INSERT INTO file_manifest_chunks(file_manifest_id,ordinal,chunk_id,byte_offset,byte_length) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
-            .bind(manifest.id().as_str()).bind(ordinal as i32).bind(chunk.chunk_id().as_str()).bind(super::i64_from_u64(chunk.offset())?).bind(super::i64_from_u64(chunk.byte_length())?).execute(&mut **tx).await.map_err(pg_error)?;
+            .bind(manifest.id().as_str()).bind(ordinal as i32).bind(chunk.chunk_id().as_str()).bind(super::i64_from_u64(chunk.offset())?).bind(super::i64_from_u64(chunk.byte_length())?).execute(&mut **tx).await?;
         sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,$2,'manifest_chunk',$3) ON CONFLICT DO NOTHING")
-            .bind(manifest.id().as_str()).bind(ordinal as i32).bind(chunk.chunk_id().as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+            .bind(manifest.id().as_str()).bind(ordinal as i32).bind(chunk.chunk_id().as_str()).execute(&mut **tx).await?;
     }
     Ok(())
 }
@@ -294,7 +293,7 @@ pub(crate) async fn verify_tree_closure(
     }
     for file in files {
         let ids: Vec<String> = sqlx::query_scalar("SELECT m.file_manifest_id FROM file_manifests m JOIN space_object_availability a ON a.object_id=m.file_manifest_id WHERE a.space_id=$1 AND m.file_id=$2 AND a.availability_state='available' ORDER BY m.file_manifest_id LIMIT 129")
-            .bind(space.as_str()).bind(file.as_str()).fetch_all(repo.pool()).await.map_err(pg_error)?;
+            .bind(space.as_str()).bind(file.as_str()).fetch_all(repo.pool()).await?;
         if ids.len() > 128 {
             return Err(V3StoreError::LimitExceeded {
                 resource: "manifests per File",
@@ -436,13 +435,13 @@ pub(crate) async fn insert_tree_edges(
                 TreeEntryTarget::File { file_id } => (None, Some(file_id.as_str())),
             };
             sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id,target_file_id,repo_path) VALUES($1,$2,'tree_entry',$3,$4,$5) ON CONFLICT DO NOTHING")
-            .bind(tree.id().as_str()).bind(ordinal as i32).bind(object).bind(file).bind(entry.name().as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+            .bind(tree.id().as_str()).bind(ordinal as i32).bind(object).bind(file).bind(entry.name().as_str()).execute(&mut **tx).await?;
         }
     }
     for (source, edges) in &closure.conflict_edges {
         for (ordinal, (object, file)) in edges.iter().enumerate() {
             sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id,target_file_id) VALUES($1,$2,'conflict_side',$3,$4) ON CONFLICT DO NOTHING")
-                .bind(source.as_str()).bind(ordinal as i32).bind(object.as_ref().map(ObjectId::as_str)).bind(file.as_ref().map(FileId::as_str)).execute(&mut **tx).await.map_err(pg_error)?;
+                .bind(source.as_str()).bind(ordinal as i32).bind(object.as_ref().map(ObjectId::as_str)).bind(file.as_ref().map(FileId::as_str)).execute(&mut **tx).await?;
         }
     }
     Ok(())

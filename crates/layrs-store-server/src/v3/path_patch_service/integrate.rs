@@ -31,7 +31,7 @@ impl PgPathPatchService {
         );
         let row = sqlx::query("SELECT principal_id,request_jcs FROM layrs_collaboration.scoped_patch_sessions WHERE session_id=$1 AND space_id=$2 AND request_digest=$3")
             .bind(&id).bind(candidate.space_id.as_str()).bind(candidate.source_request_digest.as_str())
-            .fetch_optional(self.repository.pool()).await.map_err(pg_error)?.ok_or(V3StoreError::IdentityMismatch)?;
+            .fetch_optional(self.repository.pool()).await?.ok_or(V3StoreError::IdentityMismatch)?;
         let canonical: String = row.get("request_jcs");
         if canonical.len() > 4 * 1024 * 1024 {
             return Err(V3StoreError::IdentityMismatch);
@@ -72,7 +72,7 @@ impl PgPathPatchService {
     ) -> Result<SyncTransactionReceipt, TransactionServiceError> {
         let key = integration_key(principal, review_id, user_key)?;
         let candidate_id: String = sqlx::query_scalar("SELECT candidate_id FROM layrs_collaboration.scoped_reviews WHERE space_id=$1 AND review_id=$2")
-            .bind(space.as_str()).bind(review_id).fetch_optional(self.repository.pool()).await.map_err(pg_error)?
+            .bind(space.as_str()).bind(review_id).fetch_optional(self.repository.pool()).await?
             .ok_or(V3StoreError::NotFound)?;
         let candidate = load_candidate(&self.repository, space, &candidate_id)
             .await?
@@ -147,7 +147,7 @@ impl PgPathPatchService {
         key: &IdempotencyKey,
     ) -> Result<Option<SyncTransactionReceipt>, TransactionServiceError> {
         let row = sqlx::query("SELECT t.principal_id,t.receipt_canonical_jcs,t.receipt_digest,t.request_digest,a.canonical_record_jcs AS snapshot_jcs FROM sync_transactions t JOIN authorization_snapshots a ON a.space_id=t.space_id AND a.authorization_snapshot_id=t.authorization_snapshot_id WHERE t.space_id=$1 AND t.client_id='client:scoped-integration' AND t.idempotency_key=$2")
-            .bind(space.as_str()).bind(key.as_str()).fetch_optional(self.repository.pool()).await.map_err(pg_error)?;
+            .bind(space.as_str()).bind(key.as_str()).fetch_optional(self.repository.pool()).await?;
         let Some(row) = row else { return Ok(None) };
         if row.get::<String, _>("principal_id") != principal.principal_id.as_str() {
             return Err(V3StoreError::InvalidCapability.into());
@@ -180,7 +180,7 @@ impl PgPathPatchService {
         if receipt.status == ReceiptStatus::Applied {
             let linked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM layrs_collaboration.scoped_review_integrations WHERE space_id=$1 AND review_id=$2 AND candidate_id=$3 AND transaction_id=$4)")
                 .bind(space.as_str()).bind(review_id).bind(&candidate.candidate_id).bind(receipt.transaction_id.as_str())
-                .fetch_one(self.repository.pool()).await.map_err(pg_error)?;
+                .fetch_one(self.repository.pool()).await?;
             if !linked {
                 return Err(V3StoreError::IdentityMismatch.into());
             }

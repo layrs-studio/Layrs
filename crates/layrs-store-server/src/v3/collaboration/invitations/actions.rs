@@ -9,7 +9,7 @@ impl PgCollaborationStore {
         valid_id(id)?;
         // Only the named parties may even observe a receipt. No Space membership
         // is required to reject an invitation to a project not yet accessible.
-        let row=sqlx::query("SELECT i.space_id,i.inviter_principal_id,i.recipient_principal_id,i.member_role,i.authorization_epoch,i.state FROM layrs_collaboration.space_invitations i JOIN spaces s USING(space_id) JOIN workspaces w USING(workspace_id) WHERE i.invitation_id=$1 AND w.deployment_id=$2 AND (i.recipient_principal_id=$3 OR i.inviter_principal_id=$3)").bind(id).bind(&principal.deployment_id).bind(principal.principal_id.as_str()).fetch_optional(self.repository.pool()).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
+        let row=sqlx::query("SELECT i.space_id,i.inviter_principal_id,i.recipient_principal_id,i.member_role,i.authorization_epoch,i.state FROM layrs_collaboration.space_invitations i JOIN spaces s USING(space_id) JOIN workspaces w USING(workspace_id) WHERE i.invitation_id=$1 AND w.deployment_id=$2 AND (i.recipient_principal_id=$3 OR i.inviter_principal_id=$3)").bind(id).bind(&principal.deployment_id).bind(principal.principal_id.as_str()).fetch_optional(self.repository.pool()).await?.ok_or(V3StoreError::NotFound)?;
         let recipient: String = row.get("recipient_principal_id");
         let inviter: String = row.get("inviter_principal_id");
         if match action {
@@ -19,10 +19,10 @@ impl PgCollaborationStore {
             return Err(V3StoreError::InvalidCapability);
         }
         let space: SpaceId = parse(row.get("space_id"))?;
-        let mut visibility = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut visibility = self.repository.pool().begin().await?;
         super::super::super::contexts::require_visible_space(&mut visibility, principal, &space)
             .await?;
-        visibility.commit().await.map_err(pg_error)?;
+        visibility.commit().await?;
         let desired = match action {
             InvitationAction::Accept => "accepted",
             InvitationAction::Reject => "rejected",
@@ -30,7 +30,7 @@ impl PgCollaborationStore {
         };
         // Replays never regrant access after a subsequent explicit revocation.
         if row.get::<String, _>("state") == desired {
-            let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+            let mut tx = self.repository.pool().begin().await?;
             super::super::super::contexts::require_visible_space(&mut tx, principal, &space)
                 .await?;
             self.lock_invitation_principal(&mut tx, principal).await?;
@@ -67,7 +67,7 @@ impl PgCollaborationStore {
                 .await?;
             self.locked(principal, &authority).await?
         } else {
-            let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+            let mut tx = self.repository.pool().begin().await?;
             self.repository.lock_cas_budget(&mut tx).await?;
             super::super::super::contexts::require_visible_space(&mut tx, principal, &space)
                 .await?;
@@ -75,8 +75,7 @@ impl PgCollaborationStore {
             sqlx::query("SELECT space_id FROM spaces WHERE space_id=$1 FOR UPDATE")
                 .bind(space.as_str())
                 .fetch_one(&mut *tx)
-                .await
-                .map_err(pg_error)?;
+                .await?;
             tx
         };
         super::super::super::contexts::require_visible_space(&mut tx, principal, &space).await?;
@@ -102,8 +101,8 @@ impl PgCollaborationStore {
         };
         self.install(&mut tx, &space, &evidence).await?;
         sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,0,'evidence',$2)")
-            .bind(evidence.descriptor.object_id.as_str()).bind(current.get::<String,_>("proposal_object_id")).execute(&mut *tx).await.map_err(pg_error)?;
-        sqlx::query("UPDATE layrs_collaboration.space_invitations SET state=$2,decided_at=transaction_timestamp(),decision_object_id=$3,grant_result_jcs=$4 WHERE invitation_id=$1").bind(id).bind(desired).bind(evidence.descriptor.object_id.as_str()).bind(grant).execute(&mut *tx).await.map_err(pg_error)?;
+            .bind(evidence.descriptor.object_id.as_str()).bind(current.get::<String,_>("proposal_object_id")).execute(&mut *tx).await?;
+        sqlx::query("UPDATE layrs_collaboration.space_invitations SET state=$2,decided_at=transaction_timestamp(),decision_object_id=$3,grant_result_jcs=$4 WHERE invitation_id=$1").bind(id).bind(desired).bind(evidence.descriptor.object_id.as_str()).bind(grant).execute(&mut *tx).await?;
         self.notify(
             &mut tx,
             principal,
@@ -114,7 +113,7 @@ impl PgCollaborationStore {
         )
         .await?;
         let result = document(&self.invitation_row(&mut tx, id, false).await?);
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(result)
     }
 }

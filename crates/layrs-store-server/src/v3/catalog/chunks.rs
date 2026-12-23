@@ -21,8 +21,7 @@ pub(super) async fn descriptors(
     .bind(space.as_str())
     .bind(manifest.as_str())
     .fetch_all(pool)
-    .await
-    .map_err(pg_error)?;
+    .await?;
     if rows.len() > 100_000 {
         return Err(V3StoreError::LimitExceeded {
             resource: "manifest chunk descriptors",

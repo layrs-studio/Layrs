@@ -117,7 +117,7 @@ impl PgRootedFetchResolver {
                 if matches!(object.kind, ObjectKind::FileManifest | ObjectKind::Chunk) =>
             {
                 // Membership in a verified manifest of this exact FileId, never generic CAS reachability.
-                let manifests:Vec<String>=sqlx::query_scalar("SELECT DISTINCT m.file_manifest_id FROM file_manifests m LEFT JOIN file_manifest_chunks c ON c.file_manifest_id=m.file_manifest_id JOIN space_object_availability a ON a.object_id=m.file_manifest_id AND a.space_id=$1 AND a.availability_state='available' WHERE m.file_id=$2 AND m.reconstruction_verified_at IS NOT NULL AND (m.file_manifest_id=$3 OR c.chunk_id=$3) ORDER BY m.file_manifest_id LIMIT 2").bind(space.as_str()).bind(file_id.as_str()).bind(object.object_id.as_str()).fetch_all(self.repository.pool()).await.map_err(pg_error)?;
+                let manifests:Vec<String>=sqlx::query_scalar("SELECT DISTINCT m.file_manifest_id FROM file_manifests m LEFT JOIN file_manifest_chunks c ON c.file_manifest_id=m.file_manifest_id JOIN space_object_availability a ON a.object_id=m.file_manifest_id AND a.space_id=$1 AND a.availability_state='available' WHERE m.file_id=$2 AND m.reconstruction_verified_at IS NOT NULL AND (m.file_manifest_id=$3 OR c.chunk_id=$3) ORDER BY m.file_manifest_id LIMIT 2").bind(space.as_str()).bind(file_id.as_str()).bind(object.object_id.as_str()).fetch_all(self.repository.pool()).await?;
                 let mut found = false;
                 for id in manifests {
                     let manifest: FileManifest = serde_json::from_slice(

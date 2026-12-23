@@ -42,7 +42,7 @@ async fn require_instance_admin(
     let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principals p JOIN deployments d USING(deployment_id) WHERE p.principal_id=$1 AND p.actor_id=$2 AND p.subject_digest=$3 AND p.deployment_id=$4 AND p.status='active' AND p.principal_kind='bootstrap_admin' AND d.status='ready')")
         .bind(principal.principal_id.as_str()).bind(principal.actor_id.as_str())
         .bind(&principal.subject_digest).bind(&principal.deployment_id)
-        .fetch_one(&mut **tx).await.map_err(pg_error)?;
+        .fetch_one(&mut **tx).await?;
     if allowed {
         Ok(())
     } else {
@@ -55,13 +55,13 @@ async fn snapshot(
     deployment_id: &str,
 ) -> V3StoreResult<OrganisationModeSettings> {
     let config = sqlx::query("SELECT multi_organisation_enabled,personal_projects_enabled,primary_workspace_id,mode_revision FROM layrs_collaboration.deployment_project_contexts WHERE deployment_id=$1")
-        .bind(deployment_id).fetch_one(&mut **tx).await.map_err(pg_error)?;
+        .bind(deployment_id).fetch_one(&mut **tx).await?;
     let revision: i64 = config.get("mode_revision");
     let multi: bool = config.get("multi_organisation_enabled");
     let personal: bool = config.get("personal_projects_enabled");
     let primary: Option<String> = config.get("primary_workspace_id");
     let rows = sqlx::query("SELECT w.workspace_id,w.display_name,w.slug,COALESCE(c.kind,'organisation') AS kind,(SELECT count(*) FROM spaces s WHERE s.workspace_id=w.workspace_id) AS project_count,(SELECT count(*) FROM workspace_memberships m WHERE m.workspace_id=w.workspace_id AND m.state='active') AS member_count FROM workspaces w LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id WHERE w.deployment_id=$1 AND COALESCE(c.kind,'organisation')<>'personal' ORDER BY lower(w.display_name),w.workspace_id")
-        .bind(deployment_id).fetch_all(&mut **tx).await.map_err(pg_error)?;
+        .bind(deployment_id).fetch_all(&mut **tx).await?;
     let primary = primary
         .or_else(|| {
             rows.iter()
@@ -108,16 +108,16 @@ impl PgV3Repository {
         &self,
         principal: &PrincipalContext,
     ) -> V3StoreResult<OrganisationModeSettings> {
-        let mut auth = self.pool().begin().await.map_err(pg_error)?;
+        let mut auth = self.pool().begin().await?;
         require_instance_admin(&mut auth, principal).await?;
-        auth.commit().await.map_err(pg_error)?;
+        auth.commit().await?;
         // Ensure the default company exists before presenting a primary choice.
         // This creates no membership in a selected legacy organisation.
         self.project_contexts(principal).await?;
-        let mut tx = self.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.pool().begin().await?;
         require_instance_admin(&mut tx, principal).await?;
         let settings = snapshot(&mut tx, &principal.deployment_id).await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(settings)
     }
 
@@ -144,12 +144,11 @@ impl PgV3Repository {
                 "disabling organisations requires danger confirmation".into(),
             ));
         }
-        let mut tx = self.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.pool().begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,18))")
             .bind(&principal.deployment_id)
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         require_instance_admin(&mut tx, principal).await?;
         let before = snapshot(&mut tx, &principal.deployment_id).await?;
         if before.revision != request.expected_revision
@@ -168,9 +167,9 @@ impl PgV3Repository {
         }
         sqlx::query("UPDATE layrs_collaboration.deployment_project_contexts SET multi_organisation_enabled=$2,primary_workspace_id=$3,mode_revision=mode_revision+1,multi_organisation_managed=TRUE WHERE deployment_id=$1")
             .bind(&principal.deployment_id).bind(request.multi_organisation_enabled).bind(&request.primary_organisation_id)
-            .execute(&mut *tx).await.map_err(pg_error)?;
+            .execute(&mut *tx).await?;
         let updated = snapshot(&mut tx, &principal.deployment_id).await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(updated)
     }
 }

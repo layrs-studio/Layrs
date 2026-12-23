@@ -25,7 +25,7 @@ impl PgCollaborationStore {
         let result = self
             .install_member_grant(&mut tx, principal, space, &prepared)
             .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(result)
     }
     pub(super) async fn prepare_member_grant(
@@ -104,8 +104,7 @@ impl PgCollaborationStore {
         )
         .bind(authority.policy_set_id.as_str())
         .fetch_one(self.repository.pool())
-        .await
-        .map_err(pg_error)?;
+        .await?;
         let mut policy: PolicySet = serde_json::from_str(&original).map_err(bad)?;
         policy
             .policy_versions
@@ -153,9 +152,9 @@ impl PgCollaborationStore {
         } = prepared;
         // Match transaction lock order: Principal/membership before Space.
         let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         self.repository.lock_cas_budget(&mut tx).await?;
-        let kind:Option<String>=sqlx::query_scalar("SELECT principal_kind FROM principals WHERE principal_id=$1 AND deployment_id=$2 AND status='active' FOR SHARE").bind(request.principal_id.as_str()).bind(&principal.deployment_id).fetch_optional(&mut *tx).await.map_err(pg_error)?;
+        let kind:Option<String>=sqlx::query_scalar("SELECT principal_kind FROM principals WHERE principal_id=$1 AND deployment_id=$2 AND status='active' FOR SHARE").bind(request.principal_id.as_str()).bind(&principal.deployment_id).fetch_optional(&mut *tx).await?;
         let kind = kind.ok_or(V3StoreError::NotFound)?;
         if matches!(request.role, MemberRole::Automation) && kind != "service"
             || matches!(request.role, MemberRole::Member) && kind == "service"
@@ -163,8 +162,8 @@ impl PgCollaborationStore {
             return Err(invalid("membership_role_kind_mismatch"));
         }
         super::super::transaction_store::lock_identity(&mut tx, principal, space).await?;
-        sqlx::query("SELECT m.principal_id FROM workspace_memberships m JOIN spaces s USING(workspace_id) WHERE s.space_id=$1 AND m.principal_id=$2 FOR UPDATE OF m").bind(space.as_str()).bind(request.principal_id.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)?;
-        let row=sqlx::query("SELECT workspace_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR UPDATE").bind(space.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
+        sqlx::query("SELECT m.principal_id FROM workspace_memberships m JOIN spaces s USING(workspace_id) WHERE s.space_id=$1 AND m.principal_id=$2 FOR UPDATE OF m").bind(space.as_str()).bind(request.principal_id.as_str()).fetch_optional(&mut *tx).await?;
+        let row=sqlx::query("SELECT workspace_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR UPDATE").bind(space.as_str()).fetch_one(&mut *tx).await?;
         if row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
             || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
         {
@@ -181,7 +180,7 @@ impl PgCollaborationStore {
             &authority.policy_set_id,
         )
         .await?;
-        let owner:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspace_memberships WHERE workspace_id=$1 AND principal_id=$2 AND role='owner')").bind(&workspace).bind(request.principal_id.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
+        let owner:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspace_memberships WHERE workspace_id=$1 AND principal_id=$2 AND role='owner')").bind(&workspace).bind(request.principal_id.as_str()).fetch_one(&mut *tx).await?;
         if owner
             && !(request.principal_id == principal.principal_id
                 && matches!(request.role, MemberRole::ReleaseManager))
@@ -196,15 +195,14 @@ impl PgCollaborationStore {
         .bind(&workspace)
         .bind(request.principal_id.as_str())
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         if membership.as_deref().is_some_and(|state| state != "active")
             && !matches!(request.role, MemberRole::Revoked)
         {
             return Err(invalid("workspace_membership_not_active"));
         }
         if membership.is_none() && !matches!(request.role, MemberRole::Revoked) {
-            sqlx::query("INSERT INTO workspace_memberships(workspace_id,principal_id,role,state) VALUES($1,$2,'member','active')").bind(&workspace).bind(request.principal_id.as_str()).execute(&mut *tx).await.map_err(pg_error)?;
+            sqlx::query("INSERT INTO workspace_memberships(workspace_id,principal_id,role,state) VALUES($1,$2,'member','active')").bind(&workspace).bind(request.principal_id.as_str()).execute(&mut *tx).await?;
         }
         Ok(tx)
     }
@@ -236,8 +234,8 @@ impl PgCollaborationStore {
         for object in [rules_object, product_object, set_object] {
             self.install(tx, space, object).await?;
         }
-        sqlx::query("INSERT INTO products(product_object_id,space_id,product_kind,logical_id,canonical_envelope_jcs) VALUES($1,$2,'policy',$3,$4)").bind(product_id.as_str()).bind(space.as_str()).bind(policy_id.as_str()).bind(jcs(product)?).execute(&mut **tx).await.map_err(pg_error)?;
-        sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,0,'policy_dependency',$2)").bind(product_id.as_str()).bind(rules_object.descriptor.object_id.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+        sqlx::query("INSERT INTO products(product_object_id,space_id,product_kind,logical_id,canonical_envelope_jcs) VALUES($1,$2,'policy',$3,$4)").bind(product_id.as_str()).bind(space.as_str()).bind(policy_id.as_str()).bind(jcs(product)?).execute(&mut **tx).await?;
+        sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,0,'policy_dependency',$2)").bind(product_id.as_str()).bind(rules_object.descriptor.object_id.as_str()).execute(&mut **tx).await?;
         sqlx::query(
             "INSERT INTO policy_sets(policy_set_id,space_id,canonical_record_jcs) VALUES($1,$2,$3)",
         )
@@ -245,13 +243,12 @@ impl PgCollaborationStore {
         .bind(space.as_str())
         .bind(jcs(policy)?)
         .execute(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         for (ordinal, entry) in policy.policy_versions.iter().enumerate() {
-            sqlx::query("INSERT INTO policy_set_entries(space_id,policy_set_id,ordinal,policy_id,policy_version_id,policy_product_object_id,dependency_object_ids_jcs) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(space.as_str()).bind(policy.policy_set_id.as_str()).bind(ordinal as i32).bind(entry.policy_id.as_str()).bind(entry.policy_version_id.as_str()).bind(entry.policy_product_object_id.as_str()).bind(jcs(&entry.dependency_object_ids)?).execute(&mut **tx).await.map_err(pg_error)?;
+            sqlx::query("INSERT INTO policy_set_entries(space_id,policy_set_id,ordinal,policy_id,policy_version_id,policy_product_object_id,dependency_object_ids_jcs) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(space.as_str()).bind(policy.policy_set_id.as_str()).bind(ordinal as i32).bind(entry.policy_id.as_str()).bind(entry.policy_version_id.as_str()).bind(entry.policy_product_object_id.as_str()).bind(jcs(&entry.dependency_object_ids)?).execute(&mut **tx).await?;
         }
         let epoch = authority.authorization_epoch + 1;
-        sqlx::query("INSERT INTO policy_root_history(space_id,authorization_epoch,policy_set_id) VALUES($1,$2,$3)").bind(space.as_str()).bind(epoch as i64).bind(policy.policy_set_id.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+        sqlx::query("INSERT INTO policy_root_history(space_id,authorization_epoch,policy_set_id) VALUES($1,$2,$3)").bind(space.as_str()).bind(epoch as i64).bind(policy.policy_set_id.as_str()).execute(&mut **tx).await?;
         sqlx::query(
             "UPDATE spaces SET current_policy_set_id=$2,authorization_epoch=$3 WHERE space_id=$1",
         )
@@ -259,8 +256,7 @@ impl PgCollaborationStore {
         .bind(policy.policy_set_id.as_str())
         .bind(epoch as i64)
         .execute(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         self.notify(
             tx,
             principal,

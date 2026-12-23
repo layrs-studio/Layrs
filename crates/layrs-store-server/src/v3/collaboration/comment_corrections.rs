@@ -47,7 +47,7 @@ impl PgCollaborationStore {
         let request_digest = digest(&(review, action, &request))?;
         let mut tx = self.locked(principal, &authority).await?;
         let original=sqlx::query("SELECT a.actor_principal_id,a.action_kind,a.evidence_object_id,a.canonical_document_jcs FROM layrs_collaboration.review_actions a JOIN layrs_collaboration.reviews r ON r.review_id=a.review_id WHERE r.space_id=$1 AND a.review_id=$2 AND a.action_id=$3 AND a.version=$4")
-            .bind(space.as_str()).bind(review).bind(action).bind(request.version as i32).fetch_optional(&mut *tx).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
+            .bind(space.as_str()).bind(review).bind(action).bind(request.version as i32).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::NotFound)?;
         // Even policy administrators cannot impersonate another comment author.
         if original.get::<String, _>("actor_principal_id") != principal.principal_id.as_str() {
             return Err(V3StoreError::InvalidCapability);
@@ -56,12 +56,12 @@ impl PgCollaborationStore {
             return Err(types::invalid("correction_requires_comment"));
         }
         if let Some(row)=sqlx::query("SELECT request_digest,evidence_object_id,canonical_document_jcs FROM layrs_collaboration.comment_corrections WHERE correction_id=$1")
-            .bind(&correction).fetch_optional(&mut *tx).await.map_err(pg_error)? {
+            .bind(&correction).fetch_optional(&mut *tx).await? {
             if row.get::<String,_>("request_digest") != request_digest { return Err(types::invalid("idempotency_digest_mismatch")); }
             return correction_document(&row);
         }
         let previous=sqlx::query("SELECT revision,evidence_object_id FROM layrs_collaboration.comment_corrections WHERE action_id=$1 ORDER BY revision DESC LIMIT 1")
-            .bind(action).fetch_optional(&mut *tx).await.map_err(pg_error)?;
+            .bind(action).fetch_optional(&mut *tx).await?;
         let revision = previous
             .as_ref()
             .map(|row| row.get::<i32, _>("revision"))
@@ -89,7 +89,7 @@ impl PgCollaborationStore {
             });
         }
         let (count,bytes): (i64,i64)=sqlx::query_as("SELECT count(*),coalesce(sum(octet_length(canonical_document_jcs)),0)::bigint FROM layrs_collaboration.comment_corrections WHERE review_id=$1")
-            .bind(review).fetch_one(&mut *tx).await.map_err(pg_error)?;
+            .bind(review).fetch_one(&mut *tx).await?;
         if count >= MAX_REVIEW_CORRECTIONS
             || bytes + encoded.len() as i64 > MAX_REVIEW_CORRECTION_BYTES
         {
@@ -110,10 +110,10 @@ impl PgCollaborationStore {
         references.dedup();
         for (ordinal, reference) in references.iter().enumerate() {
             sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,$2,'evidence',$3)")
-                .bind(object.descriptor.object_id.as_str()).bind(ordinal as i32).bind(reference).execute(&mut *tx).await.map_err(pg_error)?;
+                .bind(object.descriptor.object_id.as_str()).bind(ordinal as i32).bind(reference).execute(&mut *tx).await?;
         }
         sqlx::query("INSERT INTO layrs_collaboration.comment_corrections(correction_id,action_id,review_id,version,revision,actor_principal_id,request_digest,evidence_object_id,canonical_document_jcs) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
-            .bind(&correction).bind(action).bind(review).bind(request.version as i32).bind(revision+1).bind(principal.principal_id.as_str()).bind(request_digest).bind(object.descriptor.object_id.as_str()).bind(encoded).execute(&mut *tx).await.map_err(pg_error)?;
+            .bind(&correction).bind(action).bind(review).bind(request.version as i32).bind(revision+1).bind(principal.principal_id.as_str()).bind(request_digest).bind(object.descriptor.object_id.as_str()).bind(encoded).execute(&mut *tx).await?;
         self.notify(
             &mut tx,
             principal,
@@ -123,7 +123,7 @@ impl PgCollaborationStore {
             &object.descriptor.object_id,
         )
         .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(serde_json::json!({"evidenceObjectId":object.descriptor.object_id,"record":record}))
     }
     pub(super) async fn comment_corrections(
@@ -134,7 +134,7 @@ impl PgCollaborationStore {
         // Preflight before loading text. Projection is bounded even if an
         // operator bypassed the ordinary writer's append budgets.
         let (count,bytes):(i64,i64)=sqlx::query_as("SELECT count(*),coalesce(sum(octet_length(canonical_document_jcs)),0)::bigint FROM layrs_collaboration.comment_corrections WHERE review_id=$1")
-            .bind(review).fetch_one(&mut **tx).await.map_err(pg_error)?;
+            .bind(review).fetch_one(&mut **tx).await?;
         if count > MAX_REVIEW_CORRECTIONS || bytes > MAX_REVIEW_CORRECTION_BYTES {
             return Err(V3StoreError::LimitExceeded {
                 resource: "review_comment_corrections",
@@ -142,7 +142,7 @@ impl PgCollaborationStore {
             });
         }
         let rows=sqlx::query("SELECT evidence_object_id,canonical_document_jcs FROM layrs_collaboration.comment_corrections WHERE review_id=$1 ORDER BY version,action_id,revision LIMIT 1000")
-            .bind(review).fetch_all(&mut **tx).await.map_err(pg_error)?;
+            .bind(review).fetch_all(&mut **tx).await?;
         rows.iter().map(correction_document).collect()
     }
 }

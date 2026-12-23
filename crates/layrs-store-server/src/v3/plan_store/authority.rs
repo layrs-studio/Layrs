@@ -29,8 +29,7 @@ pub(super) async fn revalidate_plan_authority(
     .bind(principal.actor_id.as_str())
     .bind(&principal.subject_digest)
     .fetch_one(&mut **tx)
-    .await
-    .map_err(pg_error)?;
+    .await?;
     if valid {
         Ok(())
     } else {

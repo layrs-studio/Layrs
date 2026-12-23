@@ -10,7 +10,7 @@ use types::{response, team_id};
 impl PgCollaborationStore {
     pub(super) async fn require_shared_team_context(&self, space: &SpaceId) -> V3StoreResult<()> {
         let kind: String = sqlx::query_scalar("SELECT COALESCE(c.kind,'organisation') FROM spaces s JOIN workspaces w USING(workspace_id) LEFT JOIN layrs_collaboration.workspace_contexts c USING(workspace_id) WHERE s.space_id=$1")
-            .bind(space.as_str()).fetch_one(self.repository.pool()).await.map_err(pg_error)?;
+            .bind(space.as_str()).fetch_one(self.repository.pool()).await?;
         if kind == "personal" {
             return Err(V3StoreError::InvalidCapability);
         }
@@ -87,7 +87,7 @@ impl PgCollaborationStore {
             .await?;
         self.require_shared_team_context(space).await?;
         let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         self.repository.lock_cas_budget(&mut tx).await?;
         // Shared identity locks match Gate and transaction order; teams never add
         // or reactivate Workspace memberships. All requested members must exist.
@@ -98,7 +98,7 @@ impl PgCollaborationStore {
                 .map(PrincipalId::as_str)
                 .collect();
             let rows=sqlx::query("SELECT p.principal_id,p.status,p.principal_kind,m.state FROM principals p JOIN workspace_memberships m USING(principal_id) JOIN spaces s ON s.workspace_id=m.workspace_id WHERE s.space_id=$1 AND p.deployment_id=$2 AND p.principal_id=ANY($3) ORDER BY p.principal_id FOR SHARE OF p,m")
-                .bind(space.as_str()).bind(&principal.deployment_id).bind(ids).fetch_all(&mut *tx).await.map_err(pg_error)?;
+                .bind(space.as_str()).bind(&principal.deployment_id).bind(ids).fetch_all(&mut *tx).await?;
             if rows.len() != request.member_principal_ids.len()
                 || rows.iter().any(|r| {
                     r.get::<String, _>("status") != "active"
@@ -114,7 +114,7 @@ impl PgCollaborationStore {
         }
         super::super::transaction_store::lock_identity(&mut tx, principal, space).await?;
         let current=sqlx::query("SELECT s.current_policy_set_id,s.authorization_epoch,s.created_by_principal_id,m.role FROM spaces s JOIN workspace_memberships m ON m.workspace_id=s.workspace_id AND m.principal_id=$2 WHERE s.space_id=$1 FOR UPDATE OF s")
-            .bind(space.as_str()).bind(principal.principal_id.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
+            .bind(space.as_str()).bind(principal.principal_id.as_str()).fetch_one(&mut *tx).await?;
         if !super::super::space_access::administers_workspace(&current.get::<String, _>("role"))
             && current.get::<String, _>("created_by_principal_id")
                 != principal.principal_id.as_str()
@@ -127,12 +127,12 @@ impl PgCollaborationStore {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
         let mutation = key_id("team-mutation", principal, space, key);
-        if let Some(row)=sqlx::query("SELECT request_digest,evidence_object_id,canonical_document_jcs FROM layrs_collaboration.team_versions WHERE mutation_id=$1 AND space_id=$2").bind(&mutation).bind(space.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)? {
+        if let Some(row)=sqlx::query("SELECT request_digest,evidence_object_id,canonical_document_jcs FROM layrs_collaboration.team_versions WHERE mutation_id=$1 AND space_id=$2").bind(&mutation).bind(space.as_str()).fetch_optional(&mut *tx).await? {
             if row.get::<String,_>("request_digest")!=request_digest {return Err(invalid("idempotency_digest_mismatch"));}
             return Ok(response(&serde_json::from_str(&row.get::<String,_>("canonical_document_jcs")).map_err(bad)?,&parse(row.get("evidence_object_id"))?));
         }
         let previous=sqlx::query("SELECT v.evidence_object_id,v.canonical_document_jcs FROM layrs_collaboration.space_teams t JOIN layrs_collaboration.team_versions v ON v.team_id=t.team_id AND v.version=t.current_version WHERE t.team_id=$1 AND t.space_id=$2 FOR UPDATE OF t")
-            .bind(id).bind(space.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)?;
+            .bind(id).bind(space.as_str()).fetch_optional(&mut *tx).await?;
         let old: Option<TeamRecord> = previous
             .as_ref()
             .map(|r| {
@@ -158,8 +158,7 @@ impl PgCollaborationStore {
             )
             .bind(space.as_str())
             .fetch_one(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
             if count >= 32 {
                 return Err(invalid("space_team_limit"));
             }
@@ -218,10 +217,10 @@ impl PgCollaborationStore {
         refs.sort();
         refs.dedup();
         for (ordinal, id) in refs.iter().enumerate() {
-            sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,$2,'evidence',$3)").bind(evidence.descriptor.object_id.as_str()).bind(ordinal as i32).bind(id.as_str()).execute(&mut *tx).await.map_err(pg_error)?;
+            sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,$2,'evidence',$3)").bind(evidence.descriptor.object_id.as_str()).bind(ordinal as i32).bind(id.as_str()).execute(&mut *tx).await?;
         }
         if old.is_none() {
-            sqlx::query("INSERT INTO layrs_collaboration.space_teams(team_id,space_id,current_version) VALUES($1,$2,$3)").bind(id).bind(space.as_str()).bind(record.version as i32).execute(&mut *tx).await.map_err(pg_error)?;
+            sqlx::query("INSERT INTO layrs_collaboration.space_teams(team_id,space_id,current_version) VALUES($1,$2,$3)").bind(id).bind(space.as_str()).bind(record.version as i32).execute(&mut *tx).await?;
         } else {
             sqlx::query(
                 "UPDATE layrs_collaboration.space_teams SET current_version=$2 WHERE team_id=$1",
@@ -229,17 +228,15 @@ impl PgCollaborationStore {
             .bind(id)
             .bind(record.version as i32)
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         }
-        sqlx::query("INSERT INTO layrs_collaboration.team_versions(team_id,space_id,version,mutation_id,actor_principal_id,request_digest,evidence_object_id,canonical_document_jcs) VALUES($1,$2,$3,$4,$5,$6,$7,$8)").bind(id).bind(space.as_str()).bind(record.version as i32).bind(mutation).bind(principal.principal_id.as_str()).bind(request_digest).bind(evidence.descriptor.object_id.as_str()).bind(jcs(&record)?).execute(&mut *tx).await.map_err(pg_error)?;
+        sqlx::query("INSERT INTO layrs_collaboration.team_versions(team_id,space_id,version,mutation_id,actor_principal_id,request_digest,evidence_object_id,canonical_document_jcs) VALUES($1,$2,$3,$4,$5,$6,$7,$8)").bind(id).bind(space.as_str()).bind(record.version as i32).bind(mutation).bind(principal.principal_id.as_str()).bind(request_digest).bind(evidence.descriptor.object_id.as_str()).bind(jcs(&record)?).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM layrs_collaboration.team_members WHERE team_id=$1")
             .bind(id)
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         for member in &record.member_principal_ids {
-            sqlx::query("INSERT INTO layrs_collaboration.team_members(team_id,space_id,principal_id) VALUES($1,$2,$3)").bind(id).bind(space.as_str()).bind(member.as_str()).execute(&mut *tx).await.map_err(pg_error)?;
+            sqlx::query("INSERT INTO layrs_collaboration.team_members(team_id,space_id,principal_id) VALUES($1,$2,$3)").bind(id).bind(space.as_str()).bind(member.as_str()).execute(&mut *tx).await?;
         }
         self.notify(
             &mut tx,
@@ -250,7 +247,7 @@ impl PgCollaborationStore {
             &evidence.descriptor.object_id,
         )
         .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(response(&record, &evidence.descriptor.object_id))
     }
 }

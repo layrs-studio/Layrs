@@ -222,10 +222,10 @@ impl PgV3Repository {
         let after = reader.step(&request.after).await?;
         let changes = diff_entries(&entries(&before), &entries(&after));
         // Recheck active identity/membership and policy epoch under the same lock order as writes.
-        let mut tx = self.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.pool().begin().await?;
         super::transaction_store::lock_identity(&mut tx, principal, &authority.space_id).await?;
         let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR SHARE")
-            .bind(authority.space_id.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
+            .bind(authority.space_id.as_str()).fetch_one(&mut *tx).await?;
         if row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
             || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
         {
@@ -234,7 +234,7 @@ impl PgV3Repository {
         reader
             .allowed(AuthorizationTarget::Space(authority.space_id.clone()))
             .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(CompareStepsResponse {
             before: request.before,
             after: request.after,

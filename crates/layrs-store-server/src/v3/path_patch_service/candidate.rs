@@ -37,7 +37,7 @@ pub async fn load_candidate(
         return Err(V3StoreError::InvalidCapability);
     }
     let row = sqlx::query("SELECT c.*,s.root_tree_id AS stored_root FROM layrs_collaboration.scoped_patch_candidates c JOIN steps s ON s.step_id=c.candidate_step_id JOIN sync_transactions t ON t.space_id=c.space_id AND t.transaction_id=c.transaction_id WHERE c.space_id=$1 AND c.candidate_id=$2")
-        .bind(space.as_str()).bind(candidate_id).fetch_optional(repo.pool()).await.map_err(pg_error)?;
+        .bind(space.as_str()).bind(candidate_id).fetch_optional(repo.pool()).await?;
     let Some(row) = row else { return Ok(None) };
     let source_request_digest =
         ObjectId::parse(row.get::<String, _>("source_request_digest")).map_err(invalid)?;

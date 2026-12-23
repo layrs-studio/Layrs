@@ -95,7 +95,7 @@ async fn validate_product(
             // A byte upload alone is insufficient: predecessor must be an already
             // admitted immutable Policy in this Space, never a same-batch claim.
             let admitted: Option<String> = sqlx::query_scalar("SELECT canonical_envelope_jcs FROM products WHERE space_id=$1 AND product_object_id=$2 AND product_kind='policy'")
-                .bind(space.as_str()).bind(previous.as_str()).fetch_optional(repository.pool()).await.map_err(pg_error)?;
+                .bind(space.as_str()).bind(previous.as_str()).fetch_optional(repository.pool()).await?;
             let admitted = admitted.ok_or_else(invalid)?;
             let bytes = object(repository, space, previous, ObjectKind::Product).await?;
             if admitted.as_bytes() != bytes {
@@ -315,9 +315,8 @@ pub(crate) async fn recheck(
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,5))")
             .bind(format!("product:{id}"))
             .execute(&mut **tx)
-            .await
-            .map_err(pg_error)?;
-        let wrong: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM products WHERE logical_id=$1 AND (space_id<>$2 OR product_kind<>'policy'))").bind(id).bind(space.as_str()).fetch_one(&mut **tx).await.map_err(pg_error)?;
+            .await?;
+        let wrong: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM products WHERE logical_id=$1 AND (space_id<>$2 OR product_kind<>'policy'))").bind(id).bind(space.as_str()).fetch_one(&mut **tx).await?;
         if wrong {
             return Ok(Some(super::transaction_plan::reject(
                 RejectionCode::DuplicateIdentity,
@@ -326,7 +325,7 @@ pub(crate) async fn recheck(
         }
     }
     for id in &prepared.availability {
-        let found: Option<String> = sqlx::query_scalar("SELECT a.object_id FROM space_object_availability a JOIN canonical_objects o USING(object_id) WHERE a.space_id=$1 AND a.object_id=$2 AND a.availability_state='available' AND o.verification_state='verified' FOR SHARE OF a,o").bind(space.as_str()).bind(id.as_str()).fetch_optional(&mut **tx).await.map_err(pg_error)?;
+        let found: Option<String> = sqlx::query_scalar("SELECT a.object_id FROM space_object_availability a JOIN canonical_objects o USING(object_id) WHERE a.space_id=$1 AND a.object_id=$2 AND a.availability_state='available' AND o.verification_state='verified' FOR SHARE OF a,o").bind(space.as_str()).bind(id.as_str()).fetch_optional(&mut **tx).await?;
         if found.is_none() {
             return Ok(Some(super::transaction_plan::reject(
                 RejectionCode::MissingObject,
@@ -339,7 +338,7 @@ pub(crate) async fn recheck(
         // lock excludes GC, and the dependency FK protects insertion atomically.
         // FOR SHARE would require granting UPDATE on immutable Product rows.
         let found: Option<String> = sqlx::query_scalar("SELECT product_object_id FROM products WHERE space_id=$1 AND product_object_id=$2 AND product_kind='policy'")
-            .bind(space.as_str()).bind(id.as_str()).fetch_optional(&mut **tx).await.map_err(pg_error)?;
+            .bind(space.as_str()).bind(id.as_str()).fetch_optional(&mut **tx).await?;
         if found.is_none() {
             return Ok(Some(super::transaction_plan::reject(
                 RejectionCode::MissingObject,
@@ -362,7 +361,7 @@ pub(crate) async fn recheck(
                 "Policy version is bound to two immutable Products",
             )));
         }
-        let conflict: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM products WHERE space_id=$1 AND product_kind='policy' AND logical_id=$2 AND product_object_id<>$3 AND canonical_envelope_jcs::jsonb->'record'->>'versionId'=$4)").bind(space.as_str()).bind(record.policy_id.as_str()).bind(product.object_id().as_str()).bind(record.version_id.as_str()).fetch_one(&mut **tx).await.map_err(pg_error)?;
+        let conflict: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM products WHERE space_id=$1 AND product_kind='policy' AND logical_id=$2 AND product_object_id<>$3 AND canonical_envelope_jcs::jsonb->'record'->>'versionId'=$4)").bind(space.as_str()).bind(record.policy_id.as_str()).bind(product.object_id().as_str()).bind(record.version_id.as_str()).fetch_one(&mut **tx).await?;
         if conflict {
             return Ok(Some(super::transaction_plan::reject(
                 RejectionCode::DuplicateIdentity,
@@ -385,7 +384,7 @@ pub(crate) async fn install(
         catalog
             .make_available(tx, space, product.object_id())
             .await?;
-        let inserted = sqlx::query("INSERT INTO products(product_object_id,space_id,product_kind,logical_id,canonical_envelope_jcs) VALUES($1,$2,'policy',$3,$4) ON CONFLICT DO NOTHING").bind(product.object_id().as_str()).bind(space.as_str()).bind(product.logical_id()).bind(serde_jcs::to_string(product).map_err(bad)?).execute(&mut **tx).await.map_err(pg_error)?.rows_affected() == 1;
+        let inserted = sqlx::query("INSERT INTO products(product_object_id,space_id,product_kind,logical_id,canonical_envelope_jcs) VALUES($1,$2,'policy',$3,$4) ON CONFLICT DO NOTHING").bind(product.object_id().as_str()).bind(space.as_str()).bind(product.logical_id()).bind(serde_jcs::to_string(product).map_err(bad)?).execute(&mut **tx).await?.rows_affected() == 1;
         let ProductEnvelope::Policy {
             product_id,
             record,
@@ -395,12 +394,12 @@ pub(crate) async fn install(
         else {
             return Err(invalid());
         };
-        sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,0,'policy_dependency',$2) ON CONFLICT DO NOTHING").bind(product.object_id().as_str()).bind(record.rules_object_id.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+        sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,0,'policy_dependency',$2) ON CONFLICT DO NOTHING").bind(product.object_id().as_str()).bind(record.rules_object_id.as_str()).execute(&mut **tx).await?;
         if let Some(previous) = previous_product_object_id.as_ref() {
             sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,1,'policy_dependency',$2) ON CONFLICT DO NOTHING")
-                .bind(product.object_id().as_str()).bind(previous.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+                .bind(product.object_id().as_str()).bind(previous.as_str()).execute(&mut **tx).await?;
             sqlx::query("INSERT INTO product_dependencies(space_id,product_object_id,ordinal,dependency_product_object_id) VALUES($1,$2,0,$3) ON CONFLICT DO NOTHING")
-                .bind(space.as_str()).bind(product.object_id().as_str()).bind(previous.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+                .bind(space.as_str()).bind(product.object_id().as_str()).bind(previous.as_str()).execute(&mut **tx).await?;
         }
         if inserted {
             accepted.push(ProductRoot::Policy {
@@ -414,9 +413,9 @@ pub(crate) async fn install(
         catalog
             .make_available(tx, space, &set.policy_set_id)
             .await?;
-        sqlx::query("INSERT INTO policy_sets(policy_set_id,space_id,canonical_record_jcs) VALUES($1,$2,$3) ON CONFLICT DO NOTHING").bind(set.policy_set_id.as_str()).bind(space.as_str()).bind(serde_jcs::to_string(set).map_err(bad)?).execute(&mut **tx).await.map_err(pg_error)?;
+        sqlx::query("INSERT INTO policy_sets(policy_set_id,space_id,canonical_record_jcs) VALUES($1,$2,$3) ON CONFLICT DO NOTHING").bind(set.policy_set_id.as_str()).bind(space.as_str()).bind(serde_jcs::to_string(set).map_err(bad)?).execute(&mut **tx).await?;
         for (ordinal, entry) in set.policy_versions.iter().enumerate() {
-            sqlx::query("INSERT INTO policy_set_entries(space_id,policy_set_id,ordinal,policy_id,policy_version_id,policy_product_object_id,dependency_object_ids_jcs) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING").bind(space.as_str()).bind(set.policy_set_id.as_str()).bind(ordinal as i32).bind(entry.policy_id.as_str()).bind(entry.policy_version_id.as_str()).bind(entry.policy_product_object_id.as_str()).bind(serde_jcs::to_string(&entry.dependency_object_ids).map_err(bad)?).execute(&mut **tx).await.map_err(pg_error)?;
+            sqlx::query("INSERT INTO policy_set_entries(space_id,policy_set_id,ordinal,policy_id,policy_version_id,policy_product_object_id,dependency_object_ids_jcs) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING").bind(space.as_str()).bind(set.policy_set_id.as_str()).bind(ordinal as i32).bind(entry.policy_id.as_str()).bind(entry.policy_version_id.as_str()).bind(entry.policy_product_object_id.as_str()).bind(serde_jcs::to_string(&entry.dependency_object_ids).map_err(bad)?).execute(&mut **tx).await?;
         }
     }
     accepted.sort();

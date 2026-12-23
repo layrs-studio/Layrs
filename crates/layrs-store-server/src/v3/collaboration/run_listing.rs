@@ -65,11 +65,11 @@ impl PgCollaborationStore {
         let anchor = match &cursor {
             Some(c) => c.anchor,
             None => sqlx::query_scalar("SELECT coalesce(max(list_sequence),0) FROM layrs_collaboration.runs WHERE space_id=$1")
-                .bind(space.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?,
+                .bind(space.as_str()).fetch_one(&mut *tx).await?,
         };
         let rows = sqlx::query("SELECT r.list_sequence,r.run_id,r.step_id,r.recipe_object_id,r.runner_principal_id,r.proof_object_id,r.outcome,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at,to_char(r.expires_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS expires_at,to_char(r.completed_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS completed_at,c.evidence_object_id AS cancellation_object_id,c.canonical_document_jcs AS cancellation_document,CASE WHEN c.run_id IS NOT NULL THEN 'cancelled' WHEN r.proof_object_id IS NOT NULL THEN 'completed' WHEN r.expires_at<=clock_timestamp() THEN 'expired' WHEN r.execution_requested AND r.execution_started_at IS NULL THEN 'queued' ELSE 'running' END AS status FROM layrs_collaboration.runs r LEFT JOIN layrs_collaboration.run_cancellations c ON c.run_id=r.run_id AND c.space_id=r.space_id WHERE r.space_id=$1 AND r.list_sequence<=$2 AND ($3::bigint IS NULL OR r.list_sequence<$3) ORDER BY r.list_sequence DESC LIMIT $4")
             .bind(space.as_str()).bind(anchor).bind(cursor.as_ref().map(|c| c.before)).bind(i64::from(limit)+1)
-            .fetch_all(&mut *tx).await.map_err(pg_error)?;
+            .fetch_all(&mut *tx).await?;
         let has_more = rows.len() > usize::from(limit);
         let mut runs = vec![];
         let mut last = 0;

@@ -10,11 +10,11 @@ impl PgPathPatchService {
         principal: &PrincipalContext,
         patch: &PathPatchRequest,
     ) -> Result<Option<PathPatchReceipt>, TransactionServiceError> {
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         transaction_store::lock_identity(&mut tx, principal, &patch.space_id).await?;
         let row = sqlx::query("SELECT t.request_digest,t.principal_id,t.authorization_snapshot_id,t.receipt_canonical_jcs,t.receipt_digest,a.canonical_record_jcs AS snapshot_jcs FROM sync_transactions t JOIN authorization_snapshots a ON a.space_id=t.space_id AND a.authorization_snapshot_id=t.authorization_snapshot_id WHERE t.space_id=$1 AND t.client_id=$2 AND t.idempotency_key=$3")
             .bind(patch.space_id.as_str()).bind(patch.client_id.as_str()).bind(patch.idempotency_key.as_str())
-            .fetch_optional(&mut *tx).await.map_err(pg_error)?;
+            .fetch_optional(&mut *tx).await?;
         let Some(row) = row else { return Ok(None) };
         if row.get::<String, _>("principal_id") != principal.principal_id.as_str() {
             return Err(V3StoreError::InvalidCapability.into());
@@ -91,7 +91,7 @@ impl PgPathPatchService {
                 false,
             )
             .map_err(|_| V3StoreError::InvalidCapability)?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(Some(PathPatchReceipt {
             request_digest: patch.request_digest.clone(),
             receipt,

@@ -1,7 +1,7 @@
 //! Bounded, explicit whole-Space authorization for native self-hosting.
 use super::{
     AuthorizationCheck, AuthorizationDecision, AuthorizationTarget, CatalogedCas, PolicyAuthorizer,
-    V3Action, V3StoreError, V3StoreResult, load_space_descriptor, pg_error, read_canonical_object,
+    V3Action, V3StoreError, V3StoreResult, load_space_descriptor, read_canonical_object,
 };
 use async_trait::async_trait;
 use layrs_sync::v3::{NativePolicyRules, RuleEffect};
@@ -85,7 +85,7 @@ impl PgPolicyAuthorizer {
 impl PolicyAuthorizer for PgPolicyAuthorizer {
     async fn authorize(&self, check: &AuthorizationCheck) -> V3StoreResult<AuthorizationDecision> {
         let row=sqlx::query("SELECT s.authorization_epoch,s.current_policy_set_id,p.status AS principal_status,wm.state AS membership_state,s.lifecycle_state,d.status AS deployment_status,c.kind AS context_kind,c.owner_principal_id AS context_owner,w.workspace_id,dc.multi_organisation_enabled,dc.personal_projects_enabled,dc.primary_workspace_id FROM principals p JOIN spaces s ON s.space_id=$2 JOIN workspaces w ON w.workspace_id=s.workspace_id AND w.deployment_id=p.deployment_id LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id JOIN deployments d ON d.deployment_id=p.deployment_id JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=d.deployment_id JOIN workspace_memberships wm ON wm.workspace_id=w.workspace_id AND wm.principal_id=p.principal_id WHERE p.principal_id=$1 AND p.actor_id=$3 AND p.deployment_id=$4 AND p.subject_digest=$5")
-            .bind(check.principal.principal_id.as_str()).bind(check.target.space_id().as_str()).bind(check.principal.actor_id.as_str()).bind(&check.principal.deployment_id).bind(&check.principal.subject_digest).fetch_optional(&self.pool).await.map_err(pg_error)?;
+            .bind(check.principal.principal_id.as_str()).bind(check.target.space_id().as_str()).bind(check.principal.actor_id.as_str()).bind(&check.principal.deployment_id).bind(&check.principal.subject_digest).fetch_optional(&self.pool).await?;
         let Some(row) = row else {
             return Ok(AuthorizationDecision::deny("membership_not_active"));
         };

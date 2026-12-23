@@ -62,8 +62,7 @@ impl PgV3Repository {
         .bind(authority.space_id.as_str())
         .bind(request.step_id.as_str())
         .fetch_one(self.pool())
-        .await
-        .map_err(pg_error)?;
+        .await?;
         if !admitted {
             return Err(V3StoreError::NotFound);
         }
@@ -177,7 +176,7 @@ impl PgV3Repository {
         }
         // A policy or membership change during traversal invalidates the page.
         let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready'")
-            .bind(authority.space_id.as_str()).fetch_optional(self.pool()).await.map_err(pg_error)?
+            .bind(authority.space_id.as_str()).fetch_optional(self.pool()).await?
             .ok_or(V3StoreError::NotFound)?;
         if row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
             || row.get::<i64, _>("authorization_epoch")

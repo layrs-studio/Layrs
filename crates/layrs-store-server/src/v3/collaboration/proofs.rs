@@ -16,11 +16,11 @@ impl PgCollaborationStore {
             .await?;
         let policies = self.policy_products(&authority).await?;
         let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         self.repository.lock_cas_budget(&mut tx).await?;
         let locked = super::gates::lock_reviewers(&mut tx, space).await?;
         super::super::transaction_store::lock_identity(&mut tx, principal, space).await?;
-        let row=sqlx::query("SELECT current_repository_view_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR UPDATE").bind(space.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
+        let row=sqlx::query("SELECT current_repository_view_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR UPDATE").bind(space.as_str()).fetch_one(&mut *tx).await?;
         if row.get::<String, _>("current_repository_view_id")
             != authority.repository_view_id.as_str()
             || row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
@@ -28,7 +28,7 @@ impl PgCollaborationStore {
         {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
-        let raw:Option<String>=sqlx::query_scalar("SELECT canonical_document_jcs FROM layrs_collaboration.layer_protections WHERE space_id=$1 AND layer_id=$2").bind(space.as_str()).bind(layer.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)?;
+        let raw:Option<String>=sqlx::query_scalar("SELECT canonical_document_jcs FROM layrs_collaboration.layer_protections WHERE space_id=$1 AND layer_id=$2").bind(space.as_str()).bind(layer.as_str()).fetch_optional(&mut *tx).await?;
         let protection: LayerProtection =
             serde_json::from_str(&raw.ok_or(V3StoreError::NotFound)?).map_err(bad)?;
         let gate = protection
@@ -51,7 +51,7 @@ impl PgCollaborationStore {
             &locked,
         )
         .await?;
-        let proof_rows=sqlx::query("SELECT r.proof_object_id,p.logical_id FROM layrs_collaboration.runs r JOIN products p ON p.product_object_id=r.proof_object_id WHERE r.space_id=$1 AND r.step_id=$2 AND r.policy_set_id=$3 AND r.authorization_epoch=$4 ORDER BY p.logical_id LIMIT 100").bind(space.as_str()).bind(step.as_str()).bind(authority.policy_set_id.as_str()).bind(authority.authorization_epoch as i64).fetch_all(&mut *tx).await.map_err(pg_error)?;
+        let proof_rows=sqlx::query("SELECT r.proof_object_id,p.logical_id FROM layrs_collaboration.runs r JOIN products p ON p.product_object_id=r.proof_object_id WHERE r.space_id=$1 AND r.step_id=$2 AND r.policy_set_id=$3 AND r.authorization_epoch=$4 ORDER BY p.logical_id LIMIT 100").bind(space.as_str()).bind(step.as_str()).bind(authority.policy_set_id.as_str()).bind(authority.authorization_epoch as i64).fetch_all(&mut *tx).await?;
         let proofs: Vec<ObjectId> = proof_rows
             .iter()
             .map(|r| parse(r.get("proof_object_id")))
@@ -60,8 +60,7 @@ impl PgCollaborationStore {
             sqlx::query_scalar("SELECT logical_id FROM products WHERE product_object_id=$1")
                 .bind(gate.as_str())
                 .fetch_one(&mut *tx)
-                .await
-                .map_err(pg_error)?;
+                .await?;
         let mut dependencies: Vec<ProductLogicalId> =
             policies.iter().map(|(_, id)| id.clone()).collect();
         dependencies.push(parse(gate_logical)?);
@@ -108,7 +107,7 @@ impl PgCollaborationStore {
             .collect();
         self.install_product(&mut tx, space, &product, &object, &references)
             .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(
             serde_json::json!({"outcome":outcome,"gateEvaluationObjectId":object.descriptor.object_id,"rejection":rejection,"product":product}),
         )
@@ -123,7 +122,7 @@ impl PgCollaborationStore {
             .authority(principal, space, V3Action::Bootstrap)
             .await?;
         let mut tx = self.locked(principal, &authority).await?;
-        let row=sqlx::query("SELECT r.run_id,r.step_id,r.recipe_object_id,r.runner_principal_id,r.proof_object_id,r.outcome,to_char(r.expires_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS expires_at,to_char(r.completed_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS completed_at,p.canonical_envelope_jcs,c.evidence_object_id AS cancellation_object_id,c.canonical_document_jcs AS cancellation_document,CASE WHEN c.run_id IS NOT NULL THEN 'cancelled' WHEN r.proof_object_id IS NOT NULL THEN 'completed' WHEN r.expires_at<=clock_timestamp() THEN 'expired' WHEN r.execution_requested AND r.execution_started_at IS NULL THEN 'queued' ELSE 'running' END AS status FROM layrs_collaboration.runs r LEFT JOIN products p ON p.product_object_id=r.proof_object_id LEFT JOIN layrs_collaboration.run_cancellations c ON c.run_id=r.run_id AND c.space_id=r.space_id WHERE r.space_id=$1 AND r.run_id=$2").bind(space.as_str()).bind(run).fetch_optional(&mut *tx).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
+        let row=sqlx::query("SELECT r.run_id,r.step_id,r.recipe_object_id,r.runner_principal_id,r.proof_object_id,r.outcome,to_char(r.expires_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS expires_at,to_char(r.completed_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS completed_at,p.canonical_envelope_jcs,c.evidence_object_id AS cancellation_object_id,c.canonical_document_jcs AS cancellation_document,CASE WHEN c.run_id IS NOT NULL THEN 'cancelled' WHEN r.proof_object_id IS NOT NULL THEN 'completed' WHEN r.expires_at<=clock_timestamp() THEN 'expired' WHEN r.execution_requested AND r.execution_started_at IS NULL THEN 'queued' ELSE 'running' END AS status FROM layrs_collaboration.runs r LEFT JOIN products p ON p.product_object_id=r.proof_object_id LEFT JOIN layrs_collaboration.run_cancellations c ON c.run_id=r.run_id AND c.space_id=r.space_id WHERE r.space_id=$1 AND r.run_id=$2").bind(space.as_str()).bind(run).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::NotFound)?;
         let cancellation = super::run_cancellation::cancellation_from_row(&row)?;
         let raw: Option<String> = row.get("canonical_envelope_jcs");
         let product = raw
@@ -147,7 +146,7 @@ impl PgCollaborationStore {
         &self,
         authority: &SpaceAuthority,
     ) -> V3StoreResult<Vec<(ObjectId, ProductLogicalId)>> {
-        let rows=sqlx::query("SELECT e.policy_product_object_id,p.logical_id FROM policy_set_entries e JOIN products p ON p.product_object_id=e.policy_product_object_id WHERE e.policy_set_id=$1 ORDER BY p.logical_id").bind(authority.policy_set_id.as_str()).fetch_all(self.repository.pool()).await.map_err(pg_error)?;
+        let rows=sqlx::query("SELECT e.policy_product_object_id,p.logical_id FROM policy_set_entries e JOIN products p ON p.product_object_id=e.policy_product_object_id WHERE e.policy_set_id=$1 ORDER BY p.logical_id").bind(authority.policy_set_id.as_str()).fetch_all(self.repository.pool()).await?;
         rows.into_iter()
             .map(|r| {
                 Ok((
@@ -203,26 +202,25 @@ impl PgCollaborationStore {
             _ => return Err(invalid("unsupported_collaboration_product")),
         };
         let id = object.descriptor.object_id.as_str();
-        sqlx::query("INSERT INTO products(product_object_id,space_id,product_kind,logical_id,canonical_envelope_jcs) VALUES($1,$2,$3,$4,$5)").bind(id).bind(space.as_str()).bind(kind).bind(logical).bind(jcs(product)?).execute(&mut **tx).await.map_err(pg_error)?;
+        sqlx::query("INSERT INTO products(product_object_id,space_id,product_kind,logical_id,canonical_envelope_jcs) VALUES($1,$2,$3,$4,$5)").bind(id).bind(space.as_str()).bind(kind).bind(logical).bind(jcs(product)?).execute(&mut **tx).await?;
         for (ordinal, step) in product.dependencies().0.iter().enumerate() {
-            sqlx::query("INSERT INTO product_step_dependencies(space_id,product_object_id,ordinal,step_id) VALUES($1,$2,$3,$4)").bind(space.as_str()).bind(id).bind(ordinal as i32).bind(step.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+            sqlx::query("INSERT INTO product_step_dependencies(space_id,product_object_id,ordinal,step_id) VALUES($1,$2,$3,$4)").bind(space.as_str()).bind(id).bind(ordinal as i32).bind(step.as_str()).execute(&mut **tx).await?;
         }
         let mut unique = references.to_vec();
         unique.sort();
         unique.dedup();
         let mut dependency_ordinal = 0;
         for (ordinal, reference) in unique.iter().enumerate() {
-            sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,$2,'product_dependency',$3)").bind(id).bind(ordinal as i32).bind(reference.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+            sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,$2,'product_dependency',$3)").bind(id).bind(ordinal as i32).bind(reference.as_str()).execute(&mut **tx).await?;
             let product_exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM products WHERE space_id=$1 AND product_object_id=$2)",
             )
             .bind(space.as_str())
             .bind(reference.as_str())
             .fetch_one(&mut **tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
             if product_exists {
-                sqlx::query("INSERT INTO product_dependencies(space_id,product_object_id,ordinal,dependency_product_object_id) VALUES($1,$2,$3,$4)").bind(space.as_str()).bind(id).bind(dependency_ordinal).bind(reference.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+                sqlx::query("INSERT INTO product_dependencies(space_id,product_object_id,ordinal,dependency_product_object_id) VALUES($1,$2,$3,$4)").bind(space.as_str()).bind(id).bind(dependency_ordinal).bind(reference.as_str()).execute(&mut **tx).await?;
                 dependency_ordinal += 1;
             }
         }
@@ -293,7 +291,7 @@ impl PgCollaborationStore {
         let evidence = self.evidence(&protection).await?;
         let mut tx = self.locked(principal, &authority).await?;
         for runner in &protection.trusted_runner_principal_ids {
-            let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM spaces s JOIN workspace_memberships m USING(workspace_id) JOIN principals p USING(principal_id) WHERE s.space_id=$1 AND p.principal_id=$2 AND p.principal_kind='service' AND p.status='active' AND m.state='active')").bind(space.as_str()).bind(runner.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
+            let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM spaces s JOIN workspace_memberships m USING(workspace_id) JOIN principals p USING(principal_id) WHERE s.space_id=$1 AND p.principal_id=$2 AND p.principal_kind='service' AND p.status='active' AND m.state='active')").bind(space.as_str()).bind(runner.as_str()).fetch_one(&mut *tx).await?;
             if !active {
                 return Err(invalid("trusted_runner_not_active_service"));
             }
@@ -308,7 +306,7 @@ impl PgCollaborationStore {
         self.install_product(&mut tx, space, &gate, &gate_object, &references)
             .await?;
         self.install(&mut tx, space, &evidence).await?;
-        sqlx::query("INSERT INTO layrs_collaboration.layer_protections(space_id,layer_id,protection_object_id,gate_definition_object_id,canonical_document_jcs) VALUES($1,$2,$3,$4,$5) ON CONFLICT(space_id,layer_id) DO UPDATE SET protection_object_id=EXCLUDED.protection_object_id,gate_definition_object_id=EXCLUDED.gate_definition_object_id,canonical_document_jcs=EXCLUDED.canonical_document_jcs").bind(space.as_str()).bind(layer.as_str()).bind(evidence.descriptor.object_id.as_str()).bind(gate_object.descriptor.object_id.as_str()).bind(jcs(&protection)?).execute(&mut *tx).await.map_err(pg_error)?;
+        sqlx::query("INSERT INTO layrs_collaboration.layer_protections(space_id,layer_id,protection_object_id,gate_definition_object_id,canonical_document_jcs) VALUES($1,$2,$3,$4,$5) ON CONFLICT(space_id,layer_id) DO UPDATE SET protection_object_id=EXCLUDED.protection_object_id,gate_definition_object_id=EXCLUDED.gate_definition_object_id,canonical_document_jcs=EXCLUDED.canonical_document_jcs").bind(space.as_str()).bind(layer.as_str()).bind(evidence.descriptor.object_id.as_str()).bind(gate_object.descriptor.object_id.as_str()).bind(jcs(&protection)?).execute(&mut *tx).await?;
         self.notify(
             &mut tx,
             principal,
@@ -318,7 +316,7 @@ impl PgCollaborationStore {
             &evidence.descriptor.object_id,
         )
         .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(protection)
     }
     pub async fn get_protection(
@@ -331,7 +329,7 @@ impl PgCollaborationStore {
             .authority(principal, space, V3Action::Bootstrap)
             .await?;
         let mut tx = self.locked(principal, &authority).await?;
-        let raw:Option<String>=sqlx::query_scalar("SELECT canonical_document_jcs FROM layrs_collaboration.layer_protections WHERE space_id=$1 AND layer_id=$2").bind(space.as_str()).bind(layer.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)?;
+        let raw:Option<String>=sqlx::query_scalar("SELECT canonical_document_jcs FROM layrs_collaboration.layer_protections WHERE space_id=$1 AND layer_id=$2").bind(space.as_str()).bind(layer.as_str()).fetch_optional(&mut *tx).await?;
         match raw {
             Some(raw) => serde_json::from_str(&raw).map_err(bad),
             None => Ok(serde_json::Value::Null),
@@ -377,8 +375,7 @@ impl PgCollaborationStore {
         )
         .bind(&run_id)
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(pg_error)?
+        .await?
         {
             if row.get::<String, _>("start_digest") != digest {
                 return Err(invalid("idempotency_digest_mismatch"));
@@ -387,7 +384,7 @@ impl PgCollaborationStore {
                 serde_json::json!({"runId":run_id,"expiresAt":row.get::<String,_>("expires_at")}),
             );
         }
-        let protections:Vec<String>=sqlx::query_scalar("SELECT canonical_document_jcs FROM layrs_collaboration.layer_protections WHERE space_id=$1").bind(space.as_str()).fetch_all(&mut *tx).await.map_err(pg_error)?;
+        let protections:Vec<String>=sqlx::query_scalar("SELECT canonical_document_jcs FROM layrs_collaboration.layer_protections WHERE space_id=$1").bind(space.as_str()).fetch_all(&mut *tx).await?;
         let trusted = protections
             .iter()
             .map(|raw| serde_json::from_str::<LayerProtection>(raw).map_err(bad))
@@ -401,8 +398,8 @@ impl PgCollaborationStore {
         if !trusted {
             return Err(invalid("runner_or_recipe_not_trusted"));
         }
-        let expiry:String=sqlx::query_scalar("INSERT INTO layrs_collaboration.runs(run_id,space_id,step_id,recipe_object_id,runner_principal_id,policy_set_id,authorization_epoch,start_digest,execution_requested) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING expires_at::text").bind(&run_id).bind(space.as_str()).bind(request.step_id.as_str()).bind(request.recipe_object_id.as_str()).bind(principal.principal_id.as_str()).bind(authority.policy_set_id.as_str()).bind(authority.authorization_epoch as i64).bind(digest).bind(awaiting_execution).fetch_one(&mut *tx).await.map_err(pg_error)?;
-        tx.commit().await.map_err(pg_error)?;
+        let expiry:String=sqlx::query_scalar("INSERT INTO layrs_collaboration.runs(run_id,space_id,step_id,recipe_object_id,runner_principal_id,policy_set_id,authorization_epoch,start_digest,execution_requested) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING expires_at::text").bind(&run_id).bind(space.as_str()).bind(request.step_id.as_str()).bind(request.recipe_object_id.as_str()).bind(principal.principal_id.as_str()).bind(authority.policy_set_id.as_str()).bind(authority.authorization_epoch as i64).bind(digest).bind(awaiting_execution).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
         Ok(serde_json::json!({"runId":run_id,"expiresAt":expiry}))
     }
     pub async fn complete_run(
@@ -419,8 +416,8 @@ impl PgCollaborationStore {
         let completion_digest = digest(&request)?;
         let policies = self.policy_products(&authority).await?;
         let mut tx = self.locked(principal, &authority).await?;
-        let row=sqlx::query("SELECT step_id,recipe_object_id,policy_set_id,authorization_epoch,completion_digest,proof_object_id,execution_requested AND execution_started_at IS NULL AS awaiting_execution,expires_at>clock_timestamp() AS current FROM layrs_collaboration.runs WHERE run_id=$1 AND space_id=$2 AND runner_principal_id=$3 FOR UPDATE").bind(run).bind(space.as_str()).bind(principal.principal_id.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
-        let cancelled:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM layrs_collaboration.run_cancellations WHERE space_id=$1 AND run_id=$2)").bind(space.as_str()).bind(run).fetch_one(&mut *tx).await.map_err(pg_error)?;
+        let row=sqlx::query("SELECT step_id,recipe_object_id,policy_set_id,authorization_epoch,completion_digest,proof_object_id,execution_requested AND execution_started_at IS NULL AS awaiting_execution,expires_at>clock_timestamp() AS current FROM layrs_collaboration.runs WHERE run_id=$1 AND space_id=$2 AND runner_principal_id=$3 FOR UPDATE").bind(run).bind(space.as_str()).bind(principal.principal_id.as_str()).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::NotFound)?;
+        let cancelled:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM layrs_collaboration.run_cancellations WHERE space_id=$1 AND run_id=$2)").bind(space.as_str()).bind(run).fetch_one(&mut *tx).await?;
         if cancelled {
             return Err(invalid("run_cancelled"));
         }
@@ -477,7 +474,7 @@ impl PgCollaborationStore {
         .collect();
         self.install_product(&mut tx, space, &proof, &object, &references)
             .await?;
-        sqlx::query("UPDATE layrs_collaboration.runs SET completion_digest=$2,proof_object_id=$3,outcome=$4,completed_at=clock_timestamp() WHERE run_id=$1").bind(run).bind(completion_digest).bind(object.descriptor.object_id.as_str()).bind(request.outcome.as_str()).execute(&mut *tx).await.map_err(pg_error)?;
+        sqlx::query("UPDATE layrs_collaboration.runs SET completion_digest=$2,proof_object_id=$3,outcome=$4,completed_at=clock_timestamp() WHERE run_id=$1").bind(run).bind(completion_digest).bind(object.descriptor.object_id.as_str()).bind(request.outcome.as_str()).execute(&mut *tx).await?;
         self.notify(
             &mut tx,
             principal,
@@ -487,7 +484,7 @@ impl PgCollaborationStore {
             &object.descriptor.object_id,
         )
         .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(
             serde_json::json!({"runId":run,"proofObjectId":object.descriptor.object_id,"outcome":request.outcome}),
         )

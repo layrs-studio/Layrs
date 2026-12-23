@@ -122,7 +122,7 @@ pub(crate) async fn prepare_products(
             let previously_admitted: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM products WHERE space_id=$1 AND logical_id=$2 AND product_object_id=$3)",
             ).bind(space.as_str()).bind(product.logical_id()).bind(product.object_id().as_str())
-                .fetch_one(repository.pool()).await.map_err(pg_error)?;
+                .fetch_one(repository.pool()).await?;
             let result = steps
                 .get(&record.result_step_id)
                 .ok_or(V3StoreError::NotFound)?;
@@ -203,8 +203,7 @@ pub(crate) async fn prepare_products(
         )
         .bind(product.logical_id())
         .fetch_all(repository.pool())
-        .await
-        .map_err(pg_error)?;
+        .await?;
         if rows.iter().any(|r| {
             r.get::<String, _>("space_id") != space.as_str()
                 || r.get::<String, _>("product_object_id") != product.object_id().as_str()
@@ -243,7 +242,7 @@ pub(crate) async fn prepare_products(
                 Some(id.clone())
             } else {
                 let found:Option<String>=sqlx::query_scalar("SELECT p.product_object_id FROM products p LEFT JOIN current_layer_definitions d ON d.space_id=p.space_id AND d.layer_id=p.logical_id WHERE p.space_id=$1 AND p.logical_id=$2 AND (p.product_kind='proof' OR (p.product_kind='layer' AND d.current_product_object_id=p.product_object_id))")
-                    .bind(space.as_str()).bind(logical.as_str()).fetch_optional(repository.pool()).await.map_err(pg_error)?;
+                    .bind(space.as_str()).bind(logical.as_str()).fetch_optional(repository.pool()).await?;
                 found
                     .map(ObjectId::parse)
                     .transpose()
@@ -328,8 +327,7 @@ pub(crate) async fn recheck_products(
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,5))")
             .bind(format!("product:{id}"))
             .execute(&mut **tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
     }
     for product in products {
         let rows = sqlx::query(
@@ -337,8 +335,7 @@ pub(crate) async fn recheck_products(
         )
         .bind(product.envelope.logical_id())
         .fetch_all(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         if rows.iter().any(|r| {
             r.get::<String, _>("space_id") != space.as_str()
                 || r.get::<String, _>("product_object_id") != product.envelope.object_id().as_str()
@@ -414,7 +411,7 @@ pub(crate) async fn recheck_products(
         }
         for id in &product.availability {
             let exists:Option<String>=sqlx::query_scalar("SELECT a.object_id FROM space_object_availability a JOIN canonical_objects o ON o.object_id=a.object_id WHERE a.space_id=$1 AND a.object_id=$2 AND a.availability_state='available' AND o.verification_state='verified' FOR SHARE OF a,o")
-                .bind(space.as_str()).bind(id.as_str()).fetch_optional(&mut **tx).await.map_err(pg_error)?;
+                .bind(space.as_str()).bind(id.as_str()).fetch_optional(&mut **tx).await?;
             if exists.is_none() {
                 return Ok(Some(reject(
                     RejectionCode::MissingObject,
@@ -443,12 +440,12 @@ pub(crate) async fn insert_products(
             .await?;
         let (kind, _) = kind_and_space(&product.envelope).expect("prepared supported kind");
         sqlx::query("INSERT INTO products(product_object_id,space_id,product_kind,logical_id,canonical_envelope_jcs) VALUES($1,$2,$3,$4,$5)")
-            .bind(product.envelope.object_id().as_str()).bind(space.as_str()).bind(kind).bind(product.envelope.logical_id()).bind(serde_jcs::to_string(&product.envelope).map_err(|e|V3StoreError::Backend(e.to_string()))?).execute(&mut **tx).await.map_err(pg_error)?;
+            .bind(product.envelope.object_id().as_str()).bind(space.as_str()).bind(kind).bind(product.envelope.logical_id()).bind(serde_jcs::to_string(&product.envelope).map_err(|e|V3StoreError::Backend(e.to_string()))?).execute(&mut **tx).await?;
         for (ordinal, step) in product.envelope.dependencies().0.iter().enumerate() {
-            sqlx::query("INSERT INTO product_step_dependencies(space_id,product_object_id,ordinal,step_id) VALUES($1,$2,$3,$4)").bind(space.as_str()).bind(product.envelope.object_id().as_str()).bind(ordinal as i32).bind(step.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+            sqlx::query("INSERT INTO product_step_dependencies(space_id,product_object_id,ordinal,step_id) VALUES($1,$2,$3,$4)").bind(space.as_str()).bind(product.envelope.object_id().as_str()).bind(ordinal as i32).bind(step.as_str()).execute(&mut **tx).await?;
         }
         for (ordinal, id) in product.dependencies.iter().enumerate() {
-            sqlx::query("INSERT INTO product_dependencies(space_id,product_object_id,ordinal,dependency_product_object_id) VALUES($1,$2,$3,$4)").bind(space.as_str()).bind(product.envelope.object_id().as_str()).bind(ordinal as i32).bind(id.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+            sqlx::query("INSERT INTO product_dependencies(space_id,product_object_id,ordinal,dependency_product_object_id) VALUES($1,$2,$3,$4)").bind(space.as_str()).bind(product.envelope.object_id().as_str()).bind(ordinal as i32).bind(id.as_str()).execute(&mut **tx).await?;
         }
         accepted.push(product.root.clone());
     }
@@ -470,8 +467,7 @@ pub(crate) async fn install_layer_definitions(
                     .bind(product.envelope.object_id().as_str())
                     .bind(transaction.as_str())
                     .execute(&mut **tx)
-                    .await
-                    .map_err(pg_error)?;
+                    .await?;
             }
         }
     }

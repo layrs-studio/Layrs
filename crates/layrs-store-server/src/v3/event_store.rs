@@ -13,7 +13,7 @@ use sqlx::Row;
 
 use super::{
     AuthorizationCheck, AuthorizationTarget, PgV3Repository, PrincipalContext, V3Action,
-    V3StoreError, V3StoreResult, pg_error, require_allowed,
+    V3StoreError, V3StoreResult, require_allowed,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -207,8 +207,7 @@ impl PgEventStore {
             )
             .bind(i64::try_from(batch).map_err(|_| V3StoreError::InvalidCursor)?)
             .fetch_all(self.repository.pool())
-            .await
-            .map_err(pg_error)?;
+            .await?;
             if rows.is_empty() {
                 // Sequence allocation is authoritative and append-only; a gap
                 // up to the watermark indicates corruption, never EOF.
@@ -327,8 +326,7 @@ async fn load_event_authority(
     )
     .bind(space_id.as_str())
     .fetch_optional(pool)
-    .await
-    .map_err(pg_error)?
+    .await?
     .ok_or(V3StoreError::InvalidCapability)?;
     Ok(EventAuthority {
         policy_set_id: ObjectId::parse(row.get::<String, _>("current_policy_set_id"))

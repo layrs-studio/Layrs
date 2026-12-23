@@ -31,7 +31,7 @@ async fn read(
     limit: u64,
 ) -> V3StoreResult<Vec<u8>> {
     let row = sqlx::query("SELECT o.object_id,o.object_kind,o.canonical_byte_length,o.encoded_byte_length,o.compression FROM canonical_objects o JOIN space_object_availability a ON a.object_id=o.object_id WHERE a.space_id=$1 AND a.object_id=$2 AND a.availability_state='available' AND o.verification_state='verified'")
-        .bind(space.as_str()).bind(id.as_str()).fetch_optional(&mut **tx).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
+        .bind(space.as_str()).bind(id.as_str()).fetch_optional(&mut **tx).await?.ok_or(V3StoreError::NotFound)?;
     let descriptor = super::super::plan_store::descriptor_from_row(&row)?;
     if descriptor.kind != kind {
         return Err(types::invalid("proof_reference_kind_mismatch"));
@@ -85,7 +85,7 @@ pub(super) async fn verify(
         return Err(fail());
     }
     let policies = sqlx::query("SELECT e.policy_product_object_id,p.logical_id FROM policy_set_entries e JOIN products p ON p.product_object_id=e.policy_product_object_id WHERE e.policy_set_id=$1 ORDER BY p.logical_id LIMIT 1025")
-        .bind(authority.policy_set_id.as_str()).fetch_all(&mut **tx).await.map_err(pg_error)?;
+        .bind(authority.policy_set_id.as_str()).fetch_all(&mut **tx).await?;
     if policies.len() > 1024 {
         return Err(fail());
     }

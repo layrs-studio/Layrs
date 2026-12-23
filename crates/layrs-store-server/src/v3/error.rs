@@ -110,6 +110,12 @@ impl std::error::Error for V3StoreError {
     }
 }
 
+impl From<sqlx::Error> for V3StoreError {
+    fn from(value: sqlx::Error) -> Self {
+        Self::Backend(value.to_string())
+    }
+}
+
 impl From<io::Error> for V3StoreError {
     fn from(value: io::Error) -> Self {
         Self::Io(value)

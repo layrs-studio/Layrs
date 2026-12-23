@@ -4,7 +4,7 @@ use super::closure::{VerifiedClosure, insert_tree_edges, verify_tree_closure};
 use super::transaction_plan::{PlannedView, plan_view_with_decisions, reject};
 use super::{
     EventCursorCodec, PgBootstrapStore, PgCatalogStore, PgV3Repository, PreparedCasObject,
-    PrincipalContext, V3StoreError, V3StoreResult, i64_from_u64, pg_error,
+    PrincipalContext, V3StoreError, V3StoreResult, i64_from_u64,
 };
 use bytes::Bytes;
 use futures_util::stream;
@@ -21,6 +21,11 @@ pub enum TransactionServiceError {
     RequestDigestMismatch,
     IdempotencyDigestMismatch,
     Busy,
+}
+impl From<sqlx::Error> for TransactionServiceError {
+    fn from(error: sqlx::Error) -> Self {
+        V3StoreError::from(error).into()
+    }
 }
 impl From<V3StoreError> for TransactionServiceError {
     fn from(e: V3StoreError) -> Self {
@@ -99,15 +104,15 @@ impl PgTransactionStore {
             }
             let mut prepared = self.prepare(principal, request, scope).await?;
             let _budget_writer = self.repository.cas_budget_writer().await;
-            let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+            let mut tx = self.repository.pool().begin().await?;
             self.repository.lock_cas_budget(&mut tx).await?;
             let gate_principals =
                 super::collaboration::gates::lock_reviewers(&mut tx, &request.space_id).await?;
             lock_identity(&mut tx, principal, &request.space_id).await?;
             let row = sqlx::query("SELECT current_repository_view_id,current_repository_view_generation,current_policy_set_id,authorization_epoch,next_event_sequence FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR UPDATE")
-                .bind(request.space_id.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)?.ok_or(V3StoreError::InvalidCapability)?;
+                .bind(request.space_id.as_str()).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::InvalidCapability)?;
             if let Some(stored) = replay_in(&mut tx, principal, request).await? {
-                tx.commit().await.map_err(pg_error)?;
+                tx.commit().await?;
                 return Ok(stored);
             }
             let same = row.get::<String, _>("current_repository_view_id")
@@ -119,7 +124,7 @@ impl PgTransactionStore {
                 && row.get::<i64, _>("authorization_epoch")
                     == i64_from_u64(prepared.authority.authorization_epoch)?;
             if !same {
-                tx.rollback().await.map_err(pg_error)?;
+                tx.rollback().await?;
                 continue;
             }
             if prepared.rejection.is_none() {
@@ -240,7 +245,7 @@ impl PgTransactionStore {
             }
             for id in policy_objects {
                 let valid: Option<String> = sqlx::query_scalar("SELECT a.object_id FROM space_object_availability a JOIN canonical_objects o ON o.object_id=a.object_id WHERE a.space_id=$1 AND a.object_id=$2 AND a.availability_state='available' AND o.verification_state='verified' FOR SHARE OF a,o")
-                    .bind(request.space_id.as_str()).bind(id.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)?;
+                    .bind(request.space_id.as_str()).bind(id.as_str()).fetch_optional(&mut *tx).await?;
                 if valid.is_none() {
                     return Err(V3StoreError::AuthorizationEpochChanged.into());
                 }
@@ -249,7 +254,7 @@ impl PgTransactionStore {
             if let Some(closure) = &prepared.closure {
                 for descriptor in closure.objects.values() {
                     let valid: Option<String> = sqlx::query_scalar("SELECT a.object_id FROM space_object_availability a JOIN canonical_objects o ON o.object_id=a.object_id WHERE a.space_id=$1 AND a.object_id=$2 AND a.availability_state='available' AND o.verification_state='verified' FOR SHARE OF a,o")
-                    .bind(request.space_id.as_str()).bind(descriptor.object_id.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)?;
+                    .bind(request.space_id.as_str()).bind(descriptor.object_id.as_str()).fetch_optional(&mut *tx).await?;
                     if valid.is_none() {
                         return Err(V3StoreError::NotFound.into());
                     }
@@ -265,7 +270,7 @@ impl PgTransactionStore {
                     scope,
                 )
                 .await?;
-            tx.commit().await.map_err(pg_error)?;
+            tx.commit().await?;
             return Ok(result);
         }
         Err(TransactionServiceError::Busy)
@@ -276,10 +281,10 @@ impl PgTransactionStore {
         principal: &PrincipalContext,
         request: &SyncTransactionRequest,
     ) -> Result<Option<PersistedReceipt>, TransactionServiceError> {
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         lock_identity(&mut tx, principal, &request.space_id).await?;
         let result = replay_in(&mut tx, principal, request).await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(result)
     }
 
@@ -457,7 +462,7 @@ impl PgTransactionStore {
             }
         }
         let rows: Vec<String> = sqlx::query_scalar("SELECT s.canonical_record_jcs FROM steps s JOIN space_steps ss ON ss.step_id=s.step_id WHERE ss.space_id=$1 ORDER BY s.step_id LIMIT 100001")
-            .bind(request.space_id.as_str()).fetch_all(self.repository.pool()).await.map_err(pg_error)?;
+            .bind(request.space_id.as_str()).fetch_all(self.repository.pool()).await?;
         if rows.len() > 100_000 {
             return Err(V3StoreError::LimitExceeded {
                 resource: "Space graph",
@@ -606,7 +611,7 @@ impl PgTransactionStore {
         if let Some(mutation) = &request.view_mutation {
             let current: RepositoryView = read_json(self.repository.pool(),"SELECT canonical_record_jcs FROM repository_views WHERE space_id=$1 AND repository_view_id=$2",&request.space_id,prepared.authority.repository_view_id.as_str()).await?;
             let historical: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM repository_view_history WHERE space_id=$1 AND generation=$2 AND repository_view_id=$3)")
-                .bind(request.space_id.as_str()).bind(i64_from_u64(mutation.expected_generation)?).bind(mutation.expected_current_view_id.as_str()).fetch_one(self.repository.pool()).await.map_err(pg_error)?;
+                .bind(request.space_id.as_str()).bind(i64_from_u64(mutation.expected_generation)?).bind(mutation.expected_current_view_id.as_str()).fetch_one(self.repository.pool()).await?;
             if !historical {
                 prepared.rejection = Some(reject(
                     RejectionCode::ViewGenerationConflict,
@@ -646,7 +651,7 @@ impl PgTransactionStore {
                 }
             };
             for heads in proposed.layer_heads() {
-                let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM current_layer_definitions WHERE space_id=$1 AND layer_id=$2)").bind(request.space_id.as_str()).bind(heads.layer_id().as_str()).fetch_one(self.repository.pool()).await.map_err(pg_error)?;
+                let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM current_layer_definitions WHERE space_id=$1 AND layer_id=$2)").bind(request.space_id.as_str()).bind(heads.layer_id().as_str()).fetch_one(self.repository.pool()).await?;
                 if !exists && !prepared.products.iter().any(|p|matches!(&p.envelope,ProductEnvelope::Layer{product_id,..} if product_id==heads.layer_id())) {
                     prepared.rejection = Some(reject(
                         RejectionCode::MissingObject,
@@ -674,7 +679,7 @@ impl PgTransactionStore {
                 ),
             ] {
                 for id in ids {
-                    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM products WHERE space_id=$1 AND product_kind=$2 AND logical_id=$3)").bind(request.space_id.as_str()).bind(kind).bind(id).fetch_one(self.repository.pool()).await.map_err(pg_error)?;
+                    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM products WHERE space_id=$1 AND product_kind=$2 AND logical_id=$3)").bind(request.space_id.as_str()).bind(kind).bind(id).fetch_one(self.repository.pool()).await?;
                     if !exists
                         && !prepared
                             .products
@@ -751,15 +756,14 @@ pub(crate) async fn lock_identity(
     sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,18))")
         .bind(&principal.deployment_id)
         .execute(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
     let active:Option<String>=sqlx::query_scalar("SELECT p.principal_id FROM principals p JOIN deployments d ON d.deployment_id=p.deployment_id WHERE p.principal_id=$1 AND p.actor_id=$2 AND p.deployment_id=$3 AND p.subject_digest=$4 AND p.status='active' AND d.status='ready' FOR SHARE OF p,d")
-        .bind(principal.principal_id.as_str()).bind(principal.actor_id.as_str()).bind(&principal.deployment_id).bind(&principal.subject_digest).fetch_optional(&mut **tx).await.map_err(pg_error)?;
+        .bind(principal.principal_id.as_str()).bind(principal.actor_id.as_str()).bind(&principal.deployment_id).bind(&principal.subject_digest).fetch_optional(&mut **tx).await?;
     if active.is_none() {
         return Err(V3StoreError::InvalidCapability);
     }
     let member:Option<String>=sqlx::query_scalar("SELECT wm.principal_id FROM workspace_memberships wm JOIN spaces s ON s.workspace_id=wm.workspace_id JOIN workspaces w ON w.workspace_id=s.workspace_id LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=w.deployment_id JOIN principals p ON p.principal_id=wm.principal_id AND p.deployment_id=w.deployment_id WHERE s.space_id=$1 AND wm.principal_id=$2 AND wm.state='active' AND s.lifecycle_state='ready' AND ((c.kind='personal' AND dc.personal_projects_enabled AND c.owner_principal_id=$2) OR (COALESCE(c.kind,'organisation')<>'personal' AND (dc.multi_organisation_enabled OR dc.primary_workspace_id=w.workspace_id))) FOR SHARE OF wm")
-        .bind(space.as_str()).bind(principal.principal_id.as_str()).fetch_optional(&mut **tx).await.map_err(pg_error)?;
+        .bind(space.as_str()).bind(principal.principal_id.as_str()).fetch_optional(&mut **tx).await?;
     if member.is_none() {
         return Err(V3StoreError::InvalidCapability);
     }
@@ -772,7 +776,7 @@ async fn replay_in(
     request: &SyncTransactionRequest,
 ) -> Result<Option<PersistedReceipt>, TransactionServiceError> {
     let row=sqlx::query("SELECT request_digest,principal_id,receipt_canonical_jcs,receipt_digest FROM sync_transactions WHERE space_id=$1 AND client_id=$2 AND idempotency_key=$3")
-        .bind(request.space_id.as_str()).bind(request.client_id.as_str()).bind(request.idempotency_key.as_str()).fetch_optional(&mut **tx).await.map_err(pg_error)?;
+        .bind(request.space_id.as_str()).bind(request.client_id.as_str()).bind(request.idempotency_key.as_str()).fetch_optional(&mut **tx).await?;
     let Some(row) = row else { return Ok(None) };
     if row.get::<String, _>("principal_id") != principal.principal_id.as_str() {
         return Err(V3StoreError::InvalidCapability.into());
@@ -813,20 +817,20 @@ async fn insert_view(
     object: &PreparedCasObject,
 ) -> V3StoreResult<()> {
     catalog.install_prepared(tx, object).await?;
-    sqlx::query("INSERT INTO repository_views(repository_view_id,space_id,canonical_record_jcs) VALUES($1,$2,$3) ON CONFLICT DO NOTHING").bind(view.id().as_str()).bind(view.space_id().as_str()).bind(jcs(view)?).execute(&mut **tx).await.map_err(pg_error)?;
+    sqlx::query("INSERT INTO repository_views(repository_view_id,space_id,canonical_record_jcs) VALUES($1,$2,$3) ON CONFLICT DO NOTHING").bind(view.id().as_str()).bind(view.space_id().as_str()).bind(jcs(view)?).execute(&mut **tx).await?;
     catalog
         .make_available(tx, view.space_id(), &object.descriptor.object_id)
         .await?;
     for heads in view.layer_heads() {
         for step in heads.step_ids() {
-            sqlx::query("INSERT INTO repository_view_layer_heads(space_id,repository_view_id,layer_id,step_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING").bind(view.space_id().as_str()).bind(view.id().as_str()).bind(heads.layer_id().as_str()).bind(step.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+            sqlx::query("INSERT INTO repository_view_layer_heads(space_id,repository_view_id,layer_id,step_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING").bind(view.space_id().as_str()).bind(view.id().as_str()).bind(heads.layer_id().as_str()).bind(step.as_str()).execute(&mut **tx).await?;
         }
     }
     for marker in view.marker_ids() {
-        sqlx::query("INSERT INTO repository_view_markers(space_id,repository_view_id,marker_id,marker_product_object_id) SELECT $1,$2,$3,product_object_id FROM products WHERE space_id=$1 AND product_kind='marker' AND logical_id=$3 ON CONFLICT DO NOTHING").bind(view.space_id().as_str()).bind(view.id().as_str()).bind(marker.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+        sqlx::query("INSERT INTO repository_view_markers(space_id,repository_view_id,marker_id,marker_product_object_id) SELECT $1,$2,$3,product_object_id FROM products WHERE space_id=$1 AND product_kind='marker' AND logical_id=$3 ON CONFLICT DO NOTHING").bind(view.space_id().as_str()).bind(view.id().as_str()).bind(marker.as_str()).execute(&mut **tx).await?;
     }
     for release in view.release_ids() {
-        sqlx::query("INSERT INTO repository_view_releases(space_id,repository_view_id,release_id,release_product_object_id) SELECT $1,$2,$3,product_object_id FROM products WHERE space_id=$1 AND product_kind='release' AND logical_id=$3 ON CONFLICT DO NOTHING").bind(view.space_id().as_str()).bind(view.id().as_str()).bind(release.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+        sqlx::query("INSERT INTO repository_view_releases(space_id,repository_view_id,release_id,release_product_object_id) SELECT $1,$2,$3,product_object_id FROM products WHERE space_id=$1 AND product_kind='release' AND logical_id=$3 ON CONFLICT DO NOTHING").bind(view.space_id().as_str()).bind(view.id().as_str()).bind(release.as_str()).execute(&mut **tx).await?;
     }
     Ok(())
 }
@@ -847,7 +851,6 @@ async fn read_json<T: serde::de::DeserializeOwned>(
         .bind(space.as_str())
         .bind(id)
         .fetch_optional(pool)
-        .await
-        .map_err(pg_error)?;
+        .await?;
     serde_json::from_str(&value.ok_or(V3StoreError::NotFound)?).map_err(json_error)
 }

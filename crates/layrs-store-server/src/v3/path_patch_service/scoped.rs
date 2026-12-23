@@ -204,7 +204,7 @@ impl PgPathPatchService {
         id: &str,
     ) -> V3StoreResult<ScopedPathPatchRequest> {
         let row = sqlx::query("SELECT principal_id,request_digest,request_jcs FROM layrs_collaboration.scoped_patch_sessions WHERE session_id=$1 AND space_id=$2")
-            .bind(id).bind(space.as_str()).fetch_optional(self.repository.pool()).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
+            .bind(id).bind(space.as_str()).fetch_optional(self.repository.pool()).await?.ok_or(V3StoreError::NotFound)?;
         if row.get::<String, _>("principal_id") != principal.principal_id.as_str() {
             return Err(V3StoreError::InvalidCapability);
         }
@@ -272,11 +272,11 @@ impl PgPathPatchService {
             }
         }
         let _writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         self.repository.lock_cas_budget(&mut tx).await?;
         transaction_store::lock_identity(&mut tx, principal, &request.space_id).await?;
         let row = sqlx::query("SELECT current_repository_view_id,current_repository_view_generation,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR UPDATE")
-            .bind(request.space_id.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)?.ok_or(V3StoreError::InvalidCapability)?;
+            .bind(request.space_id.as_str()).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::InvalidCapability)?;
         let stale_locked = row.get::<String, _>("current_repository_view_id")
             != request.expected_repository_view_id.as_str()
             || row.get::<i64, _>("current_repository_view_generation")
@@ -286,7 +286,7 @@ impl PgPathPatchService {
             || row.get::<i64, _>("authorization_epoch")
                 != i64_from_u64(request.expected_authorization_epoch)?;
         if let Some(row) = sqlx::query("SELECT session_id,principal_id,request_digest,request_jcs FROM layrs_collaboration.scoped_patch_sessions WHERE space_id=$1 AND client_id=$2 AND idempotency_key=$3")
-            .bind(request.space_id.as_str()).bind(request.client_id.as_str()).bind(request.idempotency_key.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)? {
+            .bind(request.space_id.as_str()).bind(request.client_id.as_str()).bind(request.idempotency_key.as_str()).fetch_optional(&mut *tx).await? {
             if row.get::<String,_>("session_id") != id || row.get::<String,_>("principal_id") != principal.principal_id.as_str()
                 || row.get::<String,_>("request_digest") != request.request_digest.as_str() || row.get::<String,_>("request_jcs") != canonical {
                 return Err(V3StoreError::InvalidCapability);
@@ -301,19 +301,19 @@ impl PgPathPatchService {
                 .bind(&id).bind(request.space_id.as_str()).bind(principal.principal_id.as_str()).bind(request.client_id.as_str()).bind(request.idempotency_key.as_str()).bind(request.request_digest.as_str()).bind(request.capture_digest.as_str())
                 .bind(match request.intent { ScopedPathPatchIntent::Advance => "advance", ScopedPathPatchIntent::Candidate => "candidate" })
                 .bind(&canonical).bind(request.base_step_id.as_str()).bind(request.base_root_tree_id.as_str()).bind(request.expected_repository_view_id.as_str()).bind(request.expected_policy_set_id.as_str()).bind(i64_from_u64(request.expected_authorization_epoch)?)
-                .execute(&mut *tx).await.map_err(pg_error)?;
+                .execute(&mut *tx).await?;
             for descriptor in additions.iter().filter(|_| !stale_locked) {
                 sqlx::query("INSERT INTO layrs_collaboration.scoped_patch_reserved_objects(space_id,object_id,object_kind,canonical_byte_length,encoded_byte_length,compression) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
                     .bind(request.space_id.as_str()).bind(descriptor.object_id.as_str()).bind(super::super::object_kind(descriptor.kind)).bind(i64_from_u64(descriptor.canonical_byte_len)?).bind(i64_from_u64(descriptor.encoded_byte_len)?).bind(super::super::compression(descriptor.compression))
-                    .execute(&mut *tx).await.map_err(pg_error)?;
+                    .execute(&mut *tx).await?;
             }
             for file in &request.files { for (ordinal, chunk) in file.manifest.chunks().iter().enumerate() {
                 sqlx::query("INSERT INTO layrs_collaboration.scoped_patch_chunks(session_id,repo_path,ordinal,object_id,byte_length) VALUES($1,$2,$3,$4,$5)")
                     .bind(&id).bind(file.path.as_str()).bind(ordinal as i32).bind(chunk.chunk_id().as_str()).bind(i64_from_u64(chunk.byte_length())?)
-                    .execute(&mut *tx).await.map_err(pg_error)?;
+                    .execute(&mut *tx).await?;
             }}
         }
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         self.scoped_progress(principal, &request.space_id, &id)
             .await
     }
@@ -346,7 +346,7 @@ impl PgPathPatchService {
             });
         }
         let rows = sqlx::query("SELECT repo_path,ordinal FROM layrs_collaboration.scoped_patch_chunks WHERE session_id=$1 AND supplied_at IS NULL ORDER BY repo_path,ordinal")
-            .bind(id).fetch_all(self.repository.pool()).await.map_err(pg_error)?;
+            .bind(id).fetch_all(self.repository.pool()).await?;
         let missing = rows
             .into_iter()
             .map(|row| {
@@ -414,11 +414,11 @@ impl PgPathPatchService {
             .await?;
         let object = self.repository.cas().verify_existing(&descriptor).await?;
         let _writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         self.repository.lock_cas_budget(&mut tx).await?;
         transaction_store::lock_identity(&mut tx, principal, space).await?;
         let row = sqlx::query("SELECT current_repository_view_id,current_repository_view_generation,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR UPDATE")
-            .bind(space.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)?.ok_or(V3StoreError::InvalidCapability)?;
+            .bind(space.as_str()).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::InvalidCapability)?;
         if row.get::<String, _>("current_repository_view_id")
             != request.expected_repository_view_id.as_str()
             || row.get::<i64, _>("current_repository_view_generation")
@@ -431,7 +431,7 @@ impl PgPathPatchService {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
         let row = sqlx::query("SELECT object_id,byte_length FROM layrs_collaboration.scoped_patch_chunks WHERE session_id=$1 AND repo_path=$2 AND ordinal=$3 FOR UPDATE")
-            .bind(id).bind(path.as_str()).bind(ordinal as i32).fetch_optional(&mut *tx).await.map_err(pg_error)?.ok_or(V3StoreError::InvalidCapability)?;
+            .bind(id).bind(path.as_str()).bind(ordinal as i32).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::InvalidCapability)?;
         if row.get::<String, _>("object_id") != descriptor.object_id.as_str()
             || row.get::<i64, _>("byte_length") != i64_from_u64(descriptor.canonical_byte_len)?
         {
@@ -443,10 +443,10 @@ impl PgPathPatchService {
             .make_available(&mut tx, space, &descriptor.object_id)
             .await?;
         sqlx::query("INSERT INTO chunks(chunk_id,raw_byte_length,backend_etag) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
-            .bind(descriptor.object_id.as_str()).bind(i64_from_u64(descriptor.canonical_byte_len)?).bind(&object.backend_etag).execute(&mut *tx).await.map_err(pg_error)?;
+            .bind(descriptor.object_id.as_str()).bind(i64_from_u64(descriptor.canonical_byte_len)?).bind(&object.backend_etag).execute(&mut *tx).await?;
         sqlx::query("UPDATE layrs_collaboration.scoped_patch_chunks SET supplied_at=COALESCE(supplied_at,transaction_timestamp()) WHERE session_id=$1 AND repo_path=$2 AND ordinal=$3")
-            .bind(id).bind(path.as_str()).bind(ordinal as i32).execute(&mut *tx).await.map_err(pg_error)?;
-        tx.commit().await.map_err(pg_error)?;
+            .bind(id).bind(path.as_str()).bind(ordinal as i32).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -472,8 +472,7 @@ impl PgPathPatchService {
             )
             .bind(id)
             .fetch_one(self.repository.pool())
-            .await
-            .map_err(pg_error)?;
+            .await?;
             if missing != 0 {
                 if !self.scoped_is_stale(&source).await? {
                     return Err(invalid("scoped patch has missing chunks").into());
@@ -529,7 +528,7 @@ impl PgPathPatchService {
     ) -> Result<Option<ScopedPathPatchReceipt>, TransactionServiceError> {
         let patch = sync_patch(source)?;
         let row = sqlx::query("SELECT t.principal_id,t.receipt_canonical_jcs,t.request_digest,t.receipt_digest,a.canonical_record_jcs AS snapshot_jcs FROM sync_transactions t JOIN authorization_snapshots a ON a.space_id=t.space_id AND a.authorization_snapshot_id=t.authorization_snapshot_id WHERE t.space_id=$1 AND t.client_id=$2 AND t.idempotency_key=$3")
-            .bind(source.space_id.as_str()).bind(source.client_id.as_str()).bind(patch.idempotency_key.as_str()).fetch_optional(self.repository.pool()).await.map_err(pg_error)?;
+            .bind(source.space_id.as_str()).bind(source.client_id.as_str()).bind(patch.idempotency_key.as_str()).fetch_optional(self.repository.pool()).await?;
         let Some(row) = row else { return Ok(None) };
         if row.get::<String, _>("principal_id") != principal.principal_id.as_str() {
             return Err(V3StoreError::InvalidCapability.into());
@@ -615,7 +614,7 @@ impl PgPathPatchService {
         // Reserve generated Trees before their CAS writes. Manifests were reserved at session start.
         {
             let _writer = self.repository.cas_budget_writer().await;
-            let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+            let mut tx = self.repository.pool().begin().await?;
             self.repository.lock_cas_budget(&mut tx).await?;
             transaction_store::lock_identity(&mut tx, principal, &source.space_id).await?;
             self.repository
@@ -627,9 +626,9 @@ impl PgPathPatchService {
             for descriptor in &descriptors {
                 sqlx::query("INSERT INTO layrs_collaboration.scoped_patch_reserved_objects(space_id,object_id,object_kind,canonical_byte_length,encoded_byte_length,compression) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
                     .bind(source.space_id.as_str()).bind(descriptor.object_id.as_str()).bind(super::super::object_kind(descriptor.kind)).bind(i64_from_u64(descriptor.canonical_byte_len)?).bind(i64_from_u64(descriptor.encoded_byte_len)?).bind(super::super::compression(descriptor.compression))
-                    .execute(&mut *tx).await.map_err(pg_error)?;
+                    .execute(&mut *tx).await?;
             }
-            tx.commit().await.map_err(pg_error)?;
+            tx.commit().await?;
         }
         let mut prepared = Vec::new();
         for (descriptor, bytes) in objects.into_values() {
@@ -643,11 +642,11 @@ impl PgPathPatchService {
             prepared.push(self.repository.cas().verify_existing(&descriptor).await?);
         }
         let _writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         self.repository.lock_cas_budget(&mut tx).await?;
         transaction_store::lock_identity(&mut tx, principal, &source.space_id).await?;
         let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR UPDATE")
-            .bind(source.space_id.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
+            .bind(source.space_id.as_str()).fetch_one(&mut *tx).await?;
         if row.get::<String, _>("current_policy_set_id") != source.expected_policy_set_id.as_str()
             || row.get::<i64, _>("authorization_epoch")
                 != i64_from_u64(source.expected_authorization_epoch)?
@@ -664,7 +663,7 @@ impl PgPathPatchService {
         for file in &source.files {
             super::super::closure::insert_manifest(&mut tx, &file.manifest).await?;
         }
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(())
     }
 }

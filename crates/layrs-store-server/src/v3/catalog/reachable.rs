@@ -39,5 +39,5 @@ pub(super) async fn rooted_reachable(
             SELECT 1 FROM reachable r JOIN canonical_object_edges e ON e.source_object_id=r.object_id
             WHERE e.target_file_id=$3 AND CASE WHEN e.repo_path IS NULL THEN r.repo_path WHEN r.repo_path='' THEN e.repo_path ELSE r.repo_path || '/' || e.repo_path END=$4
         ) ELSE EXISTS (SELECT 1 FROM reachable WHERE object_id=$3 AND ($4::TEXT IS NULL OR repo_path=$4)) END
-    "#).bind(space.as_str()).bind(root.as_str()).bind(target).bind(path).bind(file).fetch_one(pool).await.map_err(pg_error)
+    "#).bind(space.as_str()).bind(root.as_str()).bind(target).bind(path).bind(file).fetch_one(pool).await.map_err(V3StoreError::from)
 }

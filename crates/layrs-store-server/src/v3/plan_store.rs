@@ -17,7 +17,7 @@ use super::{
     AuthorizationCheck, AuthorizationTarget, CapabilityActor, DeniedCode, FetchClaim, FetchPlan,
     ObjectPlan, ObjectPlanBuilder, PgCatalogStore, PgV3Repository, PlanContext, PlanLimits,
     PrincipalContext, UploadCapability, V3Action, V3StoreError, V3StoreResult, compression,
-    i64_from_u64, object_kind, pg_error, require_allowed,
+    i64_from_u64, object_kind, require_allowed,
 };
 
 #[derive(Clone)]
@@ -126,7 +126,7 @@ impl PgPlanStore {
                 .build(context, requested)
                 .await?;
         let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         self.repository.lock_cas_budget(&mut tx).await?;
         let lock_key = format!(
             "object-plan/{}/{}/{}",
@@ -135,8 +135,7 @@ impl PgPlanStore {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(lock_key)
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         revalidate_plan_authority(&mut tx, principal, context).await?;
 
         if let Some(row) = sqlx::query(
@@ -151,8 +150,7 @@ impl PgPlanStore {
         .bind(context.actor.client_id.as_str())
         .bind(context.actor.request_id.as_str())
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(pg_error)?
+        .await?
         {
             if row.get::<String, _>("request_descriptors_digest") != request_digest.as_str() {
                 return Err(V3StoreError::InvalidCapability);
@@ -172,7 +170,7 @@ impl PgPlanStore {
                     &mut tx,
                 )
                 .await?;
-            tx.commit().await.map_err(pg_error)?;
+            tx.commit().await?;
             return Ok(plan);
         }
 
@@ -192,7 +190,7 @@ impl PgPlanStore {
             .await?;
         self.insert_object_plan(&mut tx, context, &request_digest, &plan)
             .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(plan)
     }
 
@@ -279,7 +277,7 @@ impl PgPlanStore {
         )?;
         let request_digest =
             super::capability::digest_json("layrs.sync.v3/fetch-claims", &request_claims)?;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         let lock_key = format!(
             "fetch-plan/{}/{}/{}",
             context.actor.space_id, context.actor.client_id, context.actor.request_id
@@ -287,8 +285,7 @@ impl PgPlanStore {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(lock_key)
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         revalidate_plan_authority(&mut tx, principal, context).await?;
         if let Some(row) = sqlx::query(
             r#"
@@ -302,8 +299,7 @@ impl PgPlanStore {
         .bind(context.actor.client_id.as_str())
         .bind(context.actor.request_id.as_str())
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(pg_error)?
+        .await?
         {
             let exact = row.get::<String, _>("plan_id") == context.actor.plan_id.as_str()
                 && row.get::<String, _>("request_claims_digest") == request_digest.as_str()
@@ -316,12 +312,12 @@ impl PgPlanStore {
             }
             self.verify_persisted_fetch_plan(&mut tx, context, request_claims, plan)
                 .await?;
-            tx.commit().await.map_err(pg_error)?;
+            tx.commit().await?;
             return Ok(());
         }
         self.insert_fetch_plan(&mut tx, context, &request_digest, request_claims, plan)
             .await?;
-        tx.commit().await.map_err(pg_error)
+        tx.commit().await.map_err(V3StoreError::from)
     }
 
     pub fn fetch_plan_response(
@@ -400,8 +396,7 @@ impl PgPlanStore {
         )
         .bind(actor.space_id.as_str())
         .fetch_optional(self.repository.pool())
-        .await
-        .map_err(pg_error)?
+        .await?
         .ok_or(V3StoreError::InvalidCapability)?;
         let policy = ObjectId::parse(row.get::<String, _>("current_policy_set_id"))
             .map_err(|_| V3StoreError::CorruptObject("invalid PolicySet ID".into()))?;
@@ -434,8 +429,7 @@ impl PgPlanStore {
         .bind(request_digest.as_str())
         .bind(i64_from_u64(context.expires_at_unix_seconds)?)
         .execute(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
 
         let mut all = Vec::with_capacity(plan.present_objects.len() + plan.missing_objects.len());
         all.extend(plan.present_objects.iter().cloned().map(|d| (d, "present")));
@@ -462,8 +456,7 @@ impl PgPlanStore {
             .bind(digest.as_str())
             .bind(*disposition)
             .execute(&mut **tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
             if *disposition == "missing" {
                 let capability = plan
                     .upload_capabilities
@@ -495,8 +488,7 @@ impl PgPlanStore {
                 .bind(token_digest(&capability.token))
                 .bind(i64_from_u64(context.expires_at_unix_seconds)?)
                 .execute(&mut **tx)
-                .await
-                .map_err(pg_error)?;
+                .await?;
             }
         }
         sqlx::query(
@@ -504,8 +496,7 @@ impl PgPlanStore {
         )
         .bind(context.actor.plan_id.as_str())
         .execute(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         Ok(())
     }
 
@@ -530,8 +521,7 @@ impl PgPlanStore {
         )
         .bind(actor.plan_id.as_str())
         .fetch_all(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         let mut present_objects = Vec::new();
         let mut missing_objects = Vec::new();
         let mut upload_capabilities = Vec::new();
@@ -615,8 +605,7 @@ impl PgPlanStore {
         .bind(i32::try_from(last_scanned).map_err(|_| V3StoreError::InvalidCapability)?)
         .bind(i64_from_u64(context.expires_at_unix_seconds)?)
         .execute(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
 
         for (claim_ordinal, claim, decision) in processed {
             let claim_jcs = serde_jcs::to_string(claim)
@@ -649,8 +638,7 @@ impl PgPlanStore {
             .bind(denied_code)
             .bind(selected_manifest)
             .execute(&mut **tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
 
             if decision == ProcessedDecision::Allowed {
                 let capabilities = plan
@@ -687,8 +675,7 @@ impl PgPlanStore {
                     .bind(capability.descriptor.object_id.as_str())
                     .bind(descriptor_digest.as_str())
                     .execute(&mut **tx)
-                    .await
-                    .map_err(pg_error)?;
+                    .await?;
                     sqlx::query(
                         r#"
                         INSERT INTO fetch_capabilities (
@@ -720,8 +707,7 @@ impl PgPlanStore {
                     .bind(token_digest(&capability.resume_token))
                     .bind(i64_from_u64(context.expires_at_unix_seconds)?)
                     .execute(&mut **tx)
-                    .await
-                    .map_err(pg_error)?;
+                    .await?;
                 }
             }
         }
@@ -730,8 +716,7 @@ impl PgPlanStore {
         )
         .bind(context.actor.plan_id.as_str())
         .execute(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         Ok(())
     }
 
@@ -754,8 +739,7 @@ impl PgPlanStore {
         )
         .bind(context.actor.plan_id.as_str())
         .fetch_one(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         if counts.get::<i64, _>("claim_count")
             != i64::try_from(processed.len()).map_err(|_| V3StoreError::InvalidCapability)?
             || counts.get::<i64, _>("object_count")
@@ -777,8 +761,7 @@ impl PgPlanStore {
             .bind(context.actor.plan_id.as_str())
             .bind(i32::try_from(claim_ordinal).map_err(|_| V3StoreError::InvalidCapability)?)
             .fetch_optional(&mut **tx)
-            .await
-            .map_err(pg_error)?
+            .await?
             .ok_or_else(|| V3StoreError::CorruptObject("missing fetch claim".into()))?;
             let expected_jcs = serde_jcs::to_string(claim)
                 .map_err(|error| V3StoreError::Backend(error.to_string()))?;
@@ -838,8 +821,7 @@ impl PgPlanStore {
                 .bind(token_digest(&capability.resume_token))
                 .bind(i64_from_u64(context.expires_at_unix_seconds)?)
                 .fetch_one(&mut **tx)
-                .await
-                .map_err(pg_error)?;
+                .await?;
                 if !matches {
                     return Err(V3StoreError::CorruptObject(
                         "persisted fetch capability mismatch".into(),

@@ -119,7 +119,7 @@ pub(crate) async fn record_admissions(
 ) -> V3StoreResult<Vec<ObservationId>> {
     let received_at = server_timestamp(received_at)?;
     let mut ordinal:i64=sqlx::query_scalar("SELECT COALESCE(max(ordinal),0) FROM layrs_collaboration.published_step_observations WHERE space_id=$1")
-        .bind(space.as_str()).fetch_one(&mut **tx).await.map_err(pg_error)?;
+        .bind(space.as_str()).fetch_one(&mut **tx).await?;
     let mut ids = Vec::with_capacity(steps.len());
     for step in steps {
         ordinal = ordinal.checked_add(1).ok_or_else(corrupt)?;
@@ -153,9 +153,9 @@ pub(crate) async fn record_admissions(
         );
         let canonical = serde_jcs::to_string(&observation).map_err(|_| corrupt())?;
         sqlx::query("INSERT INTO step_observations(observation_id,space_id,step_id,canonical_record_jcs,observed_at) VALUES($1,$2,$3,$4,$5::timestamptz)")
-            .bind(id.as_str()).bind(space.as_str()).bind(step.as_str()).bind(&canonical).bind(received_at.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+            .bind(id.as_str()).bind(space.as_str()).bind(step.as_str()).bind(&canonical).bind(received_at.as_str()).execute(&mut **tx).await?;
         sqlx::query("INSERT INTO layrs_collaboration.published_step_observations(observation_id,space_id,step_id,principal_id,request_digest,record_digest,received_at,ordinal) VALUES($1,$2,$3,$4,$5,$6,$7::timestamptz,$8)")
-            .bind(id.as_str()).bind(space.as_str()).bind(step.as_str()).bind(principal.principal_id.as_str()).bind(request_digest.as_str()).bind(digest(canonical.as_bytes()).as_str()).bind(received_at.as_str()).bind(ordinal).execute(&mut **tx).await.map_err(pg_error)?;
+            .bind(id.as_str()).bind(space.as_str()).bind(step.as_str()).bind(principal.principal_id.as_str()).bind(request_digest.as_str()).bind(digest(canonical.as_bytes()).as_str()).bind(received_at.as_str()).bind(ordinal).execute(&mut **tx).await?;
         ids.push(id);
     }
     ids.sort();
@@ -193,20 +193,19 @@ impl PgV3Repository {
         }) {
             return Err(invalid());
         }
-        let mut read = self.pool().begin().await.map_err(pg_error)?;
+        let mut read = self.pool().begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *read)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         let current:i64=sqlx::query_scalar("SELECT COALESCE(max(ordinal),0) FROM layrs_collaboration.published_step_observations WHERE space_id=$1")
-            .bind(authority.space_id.as_str()).fetch_one(&mut *read).await.map_err(pg_error)?;
+            .bind(authority.space_id.as_str()).fetch_one(&mut *read).await?;
         let max = pinned.map_or(current as u64, |s| s.max_ordinal);
         if max > current as u64 {
             return Err(invalid());
         }
         // Bound both row allocation and aggregate records before fetching payloads.
         let population=sqlx::query("SELECT count(*) AS n,COALESCE(sum(octet_length(o.canonical_record_jcs)),0)::bigint AS bytes FROM layrs_collaboration.published_step_observations p LEFT JOIN step_observations o ON o.observation_id=p.observation_id WHERE p.space_id=$1 AND p.ordinal<=$2")
-            .bind(authority.space_id.as_str()).bind(max as i64).fetch_one(&mut *read).await.map_err(pg_error)?;
+            .bind(authority.space_id.as_str()).bind(max as i64).fetch_one(&mut *read).await?;
         if population.get::<i64, _>("n") as u64 > MAX_ROWS
             || population.get::<i64, _>("bytes") as u64 > MAX_BYTES
         {
@@ -216,7 +215,7 @@ impl PgV3Repository {
             });
         }
         let rows=sqlx::query("SELECT p.ordinal,p.observation_id,p.step_id,p.principal_id,p.request_digest,p.record_digest,p.provenance,to_char(p.received_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS received_at,o.canonical_record_jcs,o.space_id AS observation_space,a.actor_id FROM layrs_collaboration.published_step_observations p LEFT JOIN step_observations o ON o.observation_id=p.observation_id JOIN principals a ON a.principal_id=p.principal_id WHERE p.space_id=$1 AND p.ordinal<=$2 ORDER BY p.ordinal LIMIT 100001")
-            .bind(authority.space_id.as_str()).bind(max as i64).fetch_all(&mut *read).await.map_err(pg_error)?;
+            .bind(authority.space_id.as_str()).bind(max as i64).fetch_all(&mut *read).await?;
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"layrs.published-observation-snapshot.v2\0");
         let mut by_step: BTreeMap<StepId, Vec<PublishedStepObservation>> = BTreeMap::new();
@@ -322,7 +321,7 @@ impl PgV3Repository {
         if pinned.is_some_and(|old| old != &snapshot) {
             return Err(invalid());
         }
-        read.commit().await.map_err(pg_error)?;
+        read.commit().await?;
         Ok(PublishedObservationIndex { snapshot, by_step })
     }
 }

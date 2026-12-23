@@ -1,6 +1,6 @@
 //! Conservative logical CAS quotas. Reservations survive plan expiry until a
 //! future verified GC can prove their possible durable CAS orphans are gone.
-use super::{PgV3Repository, V3StoreError, V3StoreResult, pg_error};
+use super::{PgV3Repository, V3StoreError, V3StoreResult};
 use layrs_core::scm::SpaceId;
 use layrs_sync::v3::ObjectDescriptor;
 use serde::Serialize;
@@ -52,9 +52,9 @@ pub async fn read_cas_budget(
     pool: &PgPool,
     space: Option<&SpaceId>,
 ) -> V3StoreResult<CasBudgetUsage> {
-    let mut tx = pool.begin().await.map_err(pg_error)?;
+    let mut tx = pool.begin().await?;
     let result = usage(&mut tx, space, &[]).await?;
-    tx.commit().await.map_err(pg_error)?;
+    tx.commit().await?;
     Ok(result)
 }
 
@@ -78,8 +78,7 @@ impl PgV3Repository {
     ) -> V3StoreResult<()> {
         sqlx::query("SELECT pg_advisory_xact_lock(1818327410, 1903521652)")
             .execute(&mut **tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         Ok(())
     }
 
@@ -174,7 +173,7 @@ async fn usage(
             COALESCE(BOOL_OR(variants<>1),false) AS inconsistent
         FROM objects
     "#).bind(space.map(SpaceId::as_str)).bind(ids).bind(canonical).bind(encoded)
-        .bind(kinds).bind(compressions).fetch_one(&mut **tx).await.map_err(pg_error)?;
+        .bind(kinds).bind(compressions).fetch_one(&mut **tx).await?;
     if row.get::<bool, _>("inconsistent") {
         return Err(V3StoreError::CorruptObject(
             "inconsistent CAS reservation metadata".into(),

@@ -144,8 +144,7 @@ impl PgV3Repository {
             .bind(authority.space_id.as_str())
             .bind(id.as_str())
             .fetch_one(self.pool())
-            .await
-            .map_err(pg_error)?;
+            .await?;
             if !admitted {
                 return Err(V3StoreError::NotFound);
             }
@@ -223,10 +222,10 @@ impl PgV3Repository {
             steps.push(step);
         }
         // Revocation cannot race a successful response under the writer lock order.
-        let mut tx = self.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.pool().begin().await?;
         super::transaction_store::lock_identity(&mut tx, principal, &authority.space_id).await?;
         let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR SHARE")
-            .bind(authority.space_id.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
+            .bind(authority.space_id.as_str()).fetch_one(&mut *tx).await?;
         if row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
             || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
         {
@@ -238,7 +237,7 @@ impl PgV3Repository {
             AuthorizationTarget::Space(authority.space_id.clone()),
         )
         .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         let next = if has_next {
             Some(
                 URL_SAFE_NO_PAD.encode(

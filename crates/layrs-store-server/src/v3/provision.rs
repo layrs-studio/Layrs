@@ -131,20 +131,18 @@ impl PgV3Repository {
         principal: &PrincipalContext,
         request: &CheckLocalProjectRequest,
     ) -> V3StoreResult<CheckLocalProjectResponse> {
-        let mut tx = self.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.pool().begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,18))")
             .bind(&principal.deployment_id)
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         let live_human: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principals p JOIN deployments d USING(deployment_id) WHERE p.principal_id=$1 AND p.actor_id=$2 AND p.subject_digest=$3 AND p.deployment_id=$4 AND p.status='active' AND p.principal_kind IN ('account','bootstrap_admin') AND d.status='ready' FOR SHARE OF p,d)")
             .bind(principal.principal_id.as_str())
             .bind(principal.actor_id.as_str())
             .bind(&principal.subject_digest)
             .bind(&principal.deployment_id)
             .fetch_one(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         if !live_human {
             return Err(V3StoreError::InvalidCapability);
         }
@@ -152,8 +150,7 @@ impl PgV3Repository {
             sqlx::query_scalar::<_, Option<String>>("SELECT primary_workspace_id FROM layrs_collaboration.deployment_project_contexts WHERE deployment_id=$1")
                 .bind(&principal.deployment_id)
                 .fetch_optional(&mut *tx)
-                .await
-                .map_err(pg_error)?
+                .await?
                 .flatten()
         } else {
             None
@@ -171,8 +168,7 @@ impl PgV3Repository {
             .bind(&principal.deployment_id)
             .bind(principal.principal_id.as_str())
             .fetch_one(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         if !allowed {
             return Err(V3StoreError::InvalidCapability);
         }
@@ -180,12 +176,11 @@ impl PgV3Repository {
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM spaces WHERE space_id=$1)")
                 .bind(request.space_id.as_str())
                 .fetch_one(&mut *tx)
-                .await
-                .map_err(pg_error)?;
+                .await?;
         if occupied {
             return Err(V3StoreError::InvalidCapability);
         }
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(CheckLocalProjectResponse {
             can_publish: true,
             context_id,
@@ -201,17 +196,16 @@ impl PgV3Repository {
             return Err(V3StoreError::InvalidCursor);
         }
         let contexts = self.project_contexts(principal).await?;
-        let mut tx = self.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.pool().begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,18))")
             .bind(&principal.deployment_id)
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         let live_multi: bool = sqlx::query_scalar("SELECT multi_organisation_enabled FROM layrs_collaboration.deployment_project_contexts WHERE deployment_id=$1")
-            .bind(&principal.deployment_id).fetch_one(&mut *tx).await.map_err(pg_error)?;
+            .bind(&principal.deployment_id).fetch_one(&mut *tx).await?;
         let rows = sqlx::query("SELECT w.workspace_id,w.slug,w.display_name,m.role FROM workspaces w LEFT JOIN layrs_collaboration.workspace_contexts c USING(workspace_id) JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=w.deployment_id JOIN workspace_memberships m ON m.workspace_id=w.workspace_id WHERE w.deployment_id=$1 AND m.principal_id=$2 AND m.state='active' AND ($3::text IS NULL OR w.workspace_id>$3) AND ((c.kind='personal' AND dc.personal_projects_enabled AND c.owner_principal_id=$2 AND m.role='owner') OR (COALESCE(c.kind,'organisation')<>'personal' AND (dc.multi_organisation_enabled OR dc.primary_workspace_id=w.workspace_id) AND (c.kind='company' AND m.role IN ('owner','administrator','member') OR COALESCE(c.kind,'organisation')='organisation' AND m.role IN ('owner','administrator')))) ORDER BY w.workspace_id LIMIT 101")
-            .bind(&principal.deployment_id).bind(principal.principal_id.as_str()).bind(cursor).fetch_all(&mut *tx).await.map_err(pg_error)?;
-        tx.commit().await.map_err(pg_error)?;
+            .bind(&principal.deployment_id).bind(principal.principal_id.as_str()).bind(cursor).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
         let next_cursor = if rows.len() > 100 {
             Some(rows[99].get("workspace_id"))
         } else {
@@ -468,15 +462,14 @@ impl PgV3Repository {
                 .await?,
         );
         let _budget_writer = self.cas_budget_writer().await;
-        let mut tx = self.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.pool().begin().await?;
         self.lock_cas_budget(&mut tx).await?;
         sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,18))")
             .bind(&principal.deployment_id)
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         let expected_store:Option<String>=sqlx::query_scalar("SELECT d.store_id FROM principals p JOIN deployments d ON d.deployment_id=p.deployment_id WHERE p.principal_id=$1 AND p.actor_id=$2 AND p.subject_digest=$3 AND p.deployment_id=$4 AND p.status='active' AND p.principal_kind IN ('account','bootstrap_admin') AND d.status='ready' FOR SHARE OF p,d")
-            .bind(principal.principal_id.as_str()).bind(principal.actor_id.as_str()).bind(&principal.subject_digest).bind(&principal.deployment_id).fetch_optional(&mut *tx).await.map_err(pg_error)?;
+            .bind(principal.principal_id.as_str()).bind(principal.actor_id.as_str()).bind(&principal.subject_digest).bind(&principal.deployment_id).fetch_optional(&mut *tx).await?;
         let expected_store = expected_store.ok_or(V3StoreError::InvalidCapability)?;
         if prepared
             .iter()
@@ -488,21 +481,18 @@ impl PgV3Repository {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
             .bind(&workspace_id)
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,5))")
             .bind(format!("product:{layer_id}"))
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         let used_elsewhere: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM products WHERE logical_id=$1 AND space_id<>$2)",
         )
         .bind(layer_id.as_str())
         .bind(space_id.as_str())
         .fetch_one(&mut *tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         if used_elsewhere {
             return Err(V3StoreError::InvalidDescriptor(
                 "Layer ID already belongs to another Space".into(),
@@ -512,11 +502,10 @@ impl PgV3Repository {
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspaces WHERE workspace_id=$1)")
                 .bind(&workspace_id)
                 .fetch_one(&mut *tx)
-                .await
-                .map_err(pg_error)?;
+                .await?;
         if workspace_exists {
             let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspaces w LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id JOIN workspace_memberships m ON m.workspace_id=w.workspace_id JOIN deployments d ON d.deployment_id=w.deployment_id JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=d.deployment_id WHERE w.workspace_id=$1 AND w.deployment_id=$2 AND m.principal_id=$3 AND m.state='active' AND ((c.kind='personal' AND dc.personal_projects_enabled AND c.owner_principal_id=$3 AND m.role='owner') OR (COALESCE(c.kind,'organisation')<>'personal' AND (dc.multi_organisation_enabled OR dc.primary_workspace_id=w.workspace_id) AND (c.kind='company' AND m.role IN ('owner','administrator','member') OR COALESCE(c.kind,'organisation')='organisation' AND m.role IN ('owner','administrator')))) FOR SHARE OF m,d)")
-                .bind(&workspace_id).bind(&principal.deployment_id).bind(principal.principal_id.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
+                .bind(&workspace_id).bind(&principal.deployment_id).bind(principal.principal_id.as_str()).fetch_one(&mut *tx).await?;
             if !allowed {
                 return Err(V3StoreError::InvalidCapability);
             }
@@ -528,8 +517,7 @@ impl PgV3Repository {
         )
         .bind(space_id.as_str())
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         if let Some(existing) = existing {
             if existing.get::<String, _>("display_name") != request.name
                 || existing.get::<String, _>("workspace_id") != workspace_id
@@ -542,7 +530,7 @@ impl PgV3Repository {
                 ));
             }
             let actual: String = sqlx::query_scalar("SELECT current_product_object_id FROM current_layer_definitions WHERE space_id=$1 AND layer_id=$2")
-                .bind(space_id.as_str()).bind(layer_id.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
+                .bind(space_id.as_str()).bind(layer_id.as_str()).fetch_one(&mut *tx).await?;
             if request.initial_layer.is_some() && actual != layer_object_id.as_str() {
                 return Err(V3StoreError::InvalidDescriptor(
                     "Space exists with different Layer definition".into(),
@@ -555,17 +543,17 @@ impl PgV3Repository {
                     ));
                 }
             }
-            tx.commit().await.map_err(pg_error)?;
+            tx.commit().await?;
             return Ok(response);
         }
         let occupied_slug: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM spaces WHERE workspace_id=$1 AND slug=$2 AND space_id<>$3)")
-            .bind(&workspace_id).bind(&request.space_slug).bind(space_id.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
+            .bind(&workspace_id).bind(&request.space_slug).bind(space_id.as_str()).fetch_one(&mut *tx).await?;
         if occupied_slug {
             return Err(V3StoreError::InvalidDescriptor(
                 "project slug already exists".into(),
             ));
         }
-        sqlx::query("INSERT INTO spaces(space_id,workspace_id,slug,display_name,lifecycle_state,current_repository_view_id,current_policy_set_id,created_by_principal_id) VALUES($1,$2,$3,$4,'provisioning',$5,$6,$7)").bind(space_id.as_str()).bind(&workspace_id).bind(&request.space_slug).bind(&request.name).bind(view.id().as_str()).bind(policy_set.policy_set_id.as_str()).bind(principal.principal_id.as_str()).execute(&mut *tx).await.map_err(pg_error)?;
+        sqlx::query("INSERT INTO spaces(space_id,workspace_id,slug,display_name,lifecycle_state,current_repository_view_id,current_policy_set_id,created_by_principal_id) VALUES($1,$2,$3,$4,'provisioning',$5,$6,$7)").bind(space_id.as_str()).bind(&workspace_id).bind(&request.space_slug).bind(&request.name).bind(view.id().as_str()).bind(policy_set.policy_set_id.as_str()).bind(principal.principal_id.as_str()).execute(&mut *tx).await?;
         if let Some(config) = lens_configuration {
             validate_and_insert_initial_lens_config(&mut tx, &space_id, config).await?;
         }
@@ -585,17 +573,16 @@ impl PgV3Repository {
                 &policy_product,
             ),
         ] {
-            sqlx::query("INSERT INTO products(product_object_id,space_id,product_kind,logical_id,canonical_envelope_jcs) VALUES($1,$2,$3,$4,$5)").bind(id.as_str()).bind(space_id.as_str()).bind(kind).bind(logical).bind(serde_jcs::to_string(product).map_err(bad)?).execute(&mut *tx).await.map_err(pg_error)?;
+            sqlx::query("INSERT INTO products(product_object_id,space_id,product_kind,logical_id,canonical_envelope_jcs) VALUES($1,$2,$3,$4,$5)").bind(id.as_str()).bind(space_id.as_str()).bind(kind).bind(logical).bind(serde_jcs::to_string(product).map_err(bad)?).execute(&mut *tx).await?;
         }
-        sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,0,'policy_dependency',$2)").bind(policy_product_id.as_str()).bind(rules_id.as_str()).execute(&mut *tx).await.map_err(pg_error)?;
+        sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,0,'policy_dependency',$2)").bind(policy_product_id.as_str()).bind(rules_id.as_str()).execute(&mut *tx).await?;
         sqlx::query("SELECT layrs_cas_layer_definition($1,$2,NULL,0,$3,NULL)")
             .bind(space_id.as_str())
             .bind(layer_id.as_str())
             .bind(layer_object_id.as_str())
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
-        sqlx::query("INSERT INTO repository_views(repository_view_id,space_id,canonical_record_jcs) VALUES($1,$2,$3)").bind(view.id().as_str()).bind(space_id.as_str()).bind(serde_jcs::to_string(&view).map_err(bad)?).execute(&mut *tx).await.map_err(pg_error)?;
+            .await?;
+        sqlx::query("INSERT INTO repository_views(repository_view_id,space_id,canonical_record_jcs) VALUES($1,$2,$3)").bind(view.id().as_str()).bind(space_id.as_str()).bind(serde_jcs::to_string(&view).map_err(bad)?).execute(&mut *tx).await?;
         sqlx::query(
             "INSERT INTO policy_sets(policy_set_id,space_id,canonical_record_jcs) VALUES($1,$2,$3)",
         )
@@ -603,17 +590,15 @@ impl PgV3Repository {
         .bind(space_id.as_str())
         .bind(serde_jcs::to_string(&policy_set).map_err(bad)?)
         .execute(&mut *tx)
-        .await
-        .map_err(pg_error)?;
-        sqlx::query("INSERT INTO policy_set_entries(space_id,policy_set_id,ordinal,policy_id,policy_version_id,policy_product_object_id,dependency_object_ids_jcs) VALUES($1,$2,0,$3,$4,$5,$6)").bind(space_id.as_str()).bind(policy_set.policy_set_id.as_str()).bind(policy_id.as_str()).bind(policy_version_id.as_str()).bind(policy_product_id.as_str()).bind(serde_jcs::to_string(&vec![rules_id]).map_err(bad)?).execute(&mut *tx).await.map_err(pg_error)?;
-        sqlx::query("INSERT INTO repository_view_history(space_id,generation,repository_view_id) VALUES($1,0,$2)").bind(space_id.as_str()).bind(view.id().as_str()).execute(&mut *tx).await.map_err(pg_error)?;
-        sqlx::query("INSERT INTO policy_root_history(space_id,authorization_epoch,policy_set_id) VALUES($1,1,$2)").bind(space_id.as_str()).bind(policy_set.policy_set_id.as_str()).execute(&mut *tx).await.map_err(pg_error)?;
+        .await?;
+        sqlx::query("INSERT INTO policy_set_entries(space_id,policy_set_id,ordinal,policy_id,policy_version_id,policy_product_object_id,dependency_object_ids_jcs) VALUES($1,$2,0,$3,$4,$5,$6)").bind(space_id.as_str()).bind(policy_set.policy_set_id.as_str()).bind(policy_id.as_str()).bind(policy_version_id.as_str()).bind(policy_product_id.as_str()).bind(serde_jcs::to_string(&vec![rules_id]).map_err(bad)?).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO repository_view_history(space_id,generation,repository_view_id) VALUES($1,0,$2)").bind(space_id.as_str()).bind(view.id().as_str()).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO policy_root_history(space_id,authorization_epoch,policy_set_id) VALUES($1,1,$2)").bind(space_id.as_str()).bind(policy_set.policy_set_id.as_str()).execute(&mut *tx).await?;
         sqlx::query("UPDATE spaces SET lifecycle_state='ready' WHERE space_id=$1")
             .bind(space_id.as_str())
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
-        tx.commit().await.map_err(pg_error)?;
+            .await?;
+        tx.commit().await?;
         Ok(response)
     }
 }

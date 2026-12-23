@@ -1,5 +1,5 @@
 //! Shared bounded reads for the native service and policy evaluator.
-use super::{CatalogedCas, PrincipalContext, V3StoreError, V3StoreResult, pg_error};
+use super::{CatalogedCas, PrincipalContext, V3StoreError, V3StoreResult};
 use futures_util::StreamExt;
 use layrs_core::scm::{ActorId, ObjectId, SpaceId};
 use layrs_sync::v3::{Compression, ObjectDescriptor, PrincipalId};
@@ -11,7 +11,7 @@ pub async fn load_principal_context(
     id: &PrincipalId,
 ) -> V3StoreResult<PrincipalContext> {
     let row = sqlx::query("SELECT actor_id, deployment_id, subject_digest FROM principals WHERE principal_id=$1 AND status='active'")
-        .bind(id.as_str()).fetch_optional(pool).await.map_err(pg_error)?.ok_or(V3StoreError::InvalidCapability)?;
+        .bind(id.as_str()).fetch_optional(pool).await?.ok_or(V3StoreError::InvalidCapability)?;
     PrincipalContext::new(
         id.clone(),
         ActorId::parse(row.get::<String, _>("actor_id"))
@@ -27,7 +27,7 @@ pub async fn load_space_descriptor(
     id: &ObjectId,
 ) -> V3StoreResult<ObjectDescriptor> {
     let row = sqlx::query("SELECT o.object_id, o.object_kind, o.canonical_byte_length, o.encoded_byte_length, o.compression FROM canonical_objects o JOIN space_object_availability a ON a.object_id=o.object_id WHERE a.space_id=$1 AND a.object_id=$2 AND a.availability_state='available' AND o.verification_state='verified'")
-        .bind(space.as_str()).bind(id.as_str()).fetch_optional(pool).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
+        .bind(space.as_str()).bind(id.as_str()).fetch_optional(pool).await?.ok_or(V3StoreError::NotFound)?;
     super::plan_store::descriptor_from_row(&row)
 }
 

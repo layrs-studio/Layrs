@@ -93,7 +93,7 @@ impl PgCollaborationStore {
     }
     /// Current authority tuple of a ready Space; no authorization is implied.
     async fn current_authority(&self, space: &SpaceId) -> V3StoreResult<SpaceAuthority> {
-        let row=sqlx::query("SELECT current_repository_view_id,current_repository_view_generation,current_policy_set_id,authorization_epoch,next_event_sequence FROM spaces WHERE space_id=$1 AND lifecycle_state='ready'").bind(space.as_str()).fetch_optional(self.repository.pool()).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
+        let row=sqlx::query("SELECT current_repository_view_id,current_repository_view_generation,current_policy_set_id,authorization_epoch,next_event_sequence FROM spaces WHERE space_id=$1 AND lifecycle_state='ready'").bind(space.as_str()).fetch_optional(self.repository.pool()).await?.ok_or(V3StoreError::NotFound)?;
         Ok(SpaceAuthority {
             space_id: space.clone(),
             repository_view_id: parse(row.get::<String, _>("current_repository_view_id"))?,
@@ -128,10 +128,10 @@ impl PgCollaborationStore {
         authority: &SpaceAuthority,
     ) -> V3StoreResult<Transaction<'a, Postgres>> {
         let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         self.repository.lock_cas_budget(&mut tx).await?;
         super::transaction_store::lock_identity(&mut tx, principal, &authority.space_id).await?;
-        let row=sqlx::query("SELECT current_repository_view_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR UPDATE").bind(authority.space_id.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)?.ok_or(V3StoreError::InvalidCapability)?;
+        let row=sqlx::query("SELECT current_repository_view_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR UPDATE").bind(authority.space_id.as_str()).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::InvalidCapability)?;
         if row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
             || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
             || row.get::<String, _>("current_repository_view_id")
@@ -197,7 +197,7 @@ impl PgCollaborationStore {
         subject: &str,
         id: &ObjectId,
     ) -> V3StoreResult<()> {
-        sqlx::query("INSERT INTO layrs_collaboration.notifications(space_id,actor_principal_id,event_kind,subject_id,evidence_object_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING").bind(space.as_str()).bind(principal.principal_id.as_str()).bind(kind).bind(subject).bind(id.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+        sqlx::query("INSERT INTO layrs_collaboration.notifications(space_id,actor_principal_id,event_kind,subject_id,evidence_object_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING").bind(space.as_str()).bind(principal.principal_id.as_str()).bind(kind).bind(subject).bind(id.as_str()).execute(&mut **tx).await?;
         Ok(())
     }
 }

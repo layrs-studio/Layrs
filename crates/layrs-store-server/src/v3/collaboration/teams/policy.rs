@@ -23,8 +23,7 @@ impl PgCollaborationStore {
         .bind(authority.policy_set_id.as_str())
         .bind(space.as_str())
         .fetch_one(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         let mut set: PolicySet = serde_json::from_str(&raw).map_err(bad)?;
         if set.policy_set_id != authority.policy_set_id
             || set.computed_id().map_err(bad)? != authority.policy_set_id
@@ -82,8 +81,8 @@ impl PgCollaborationStore {
                 .await?;
             self.install(tx, space, &rules_object).await?;
             self.install(tx, space, &object).await?;
-            sqlx::query("INSERT INTO products(product_object_id,space_id,product_kind,logical_id,canonical_envelope_jcs) VALUES($1,$2,'policy',$3,$4)").bind(id.as_str()).bind(space.as_str()).bind(logical.as_str()).bind(jcs(&product)?).execute(&mut **tx).await.map_err(pg_error)?;
-            sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,0,'policy_dependency',$2)").bind(id.as_str()).bind(rules_object.descriptor.object_id.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+            sqlx::query("INSERT INTO products(product_object_id,space_id,product_kind,logical_id,canonical_envelope_jcs) VALUES($1,$2,'policy',$3,$4)").bind(id.as_str()).bind(space.as_str()).bind(logical.as_str()).bind(jcs(&product)?).execute(&mut **tx).await?;
+            sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,0,'policy_dependency',$2)").bind(id.as_str()).bind(rules_object.descriptor.object_id.as_str()).execute(&mut **tx).await?;
             set.policy_versions.push(PolicyVersionEntry {
                 policy_id: logical,
                 policy_version_id: version,
@@ -106,12 +105,12 @@ impl PgCollaborationStore {
             )
             .await?;
         self.install(tx, space, &object).await?;
-        sqlx::query("INSERT INTO policy_sets(policy_set_id,space_id,canonical_record_jcs) VALUES($1,$2,$3) ON CONFLICT DO NOTHING").bind(set.policy_set_id.as_str()).bind(space.as_str()).bind(jcs(&set)?).execute(&mut **tx).await.map_err(pg_error)?;
+        sqlx::query("INSERT INTO policy_sets(policy_set_id,space_id,canonical_record_jcs) VALUES($1,$2,$3) ON CONFLICT DO NOTHING").bind(set.policy_set_id.as_str()).bind(space.as_str()).bind(jcs(&set)?).execute(&mut **tx).await?;
         for (ordinal, entry) in set.policy_versions.iter().enumerate() {
-            sqlx::query("INSERT INTO policy_set_entries(space_id,policy_set_id,ordinal,policy_id,policy_version_id,policy_product_object_id,dependency_object_ids_jcs) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING").bind(space.as_str()).bind(set.policy_set_id.as_str()).bind(ordinal as i32).bind(entry.policy_id.as_str()).bind(entry.policy_version_id.as_str()).bind(entry.policy_product_object_id.as_str()).bind(jcs(&entry.dependency_object_ids)?).execute(&mut **tx).await.map_err(pg_error)?;
+            sqlx::query("INSERT INTO policy_set_entries(space_id,policy_set_id,ordinal,policy_id,policy_version_id,policy_product_object_id,dependency_object_ids_jcs) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING").bind(space.as_str()).bind(set.policy_set_id.as_str()).bind(ordinal as i32).bind(entry.policy_id.as_str()).bind(entry.policy_version_id.as_str()).bind(entry.policy_product_object_id.as_str()).bind(jcs(&entry.dependency_object_ids)?).execute(&mut **tx).await?;
         }
         let epoch = authority.authorization_epoch + 1;
-        sqlx::query("INSERT INTO policy_root_history(space_id,authorization_epoch,policy_set_id) VALUES($1,$2,$3)").bind(space.as_str()).bind(epoch as i64).bind(set.policy_set_id.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+        sqlx::query("INSERT INTO policy_root_history(space_id,authorization_epoch,policy_set_id) VALUES($1,$2,$3)").bind(space.as_str()).bind(epoch as i64).bind(set.policy_set_id.as_str()).execute(&mut **tx).await?;
         sqlx::query(
             "UPDATE spaces SET current_policy_set_id=$2,authorization_epoch=$3 WHERE space_id=$1",
         )
@@ -119,8 +118,7 @@ impl PgCollaborationStore {
         .bind(set.policy_set_id.as_str())
         .bind(epoch as i64)
         .execute(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         Ok((set.policy_set_id, policy_product))
     }
 }

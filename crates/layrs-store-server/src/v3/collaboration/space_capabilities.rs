@@ -105,15 +105,14 @@ impl PgCollaborationStore {
         };
         let apply_changes = whole(V3Action::ApplyTransaction).await?;
         let administer = whole(V3Action::AdministerPolicy).await?;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         let human = human_principal(&mut *tx, principal).await?;
         let service = service_principal(&mut *tx, principal).await?;
         let context = sqlx::query("SELECT w.workspace_id,COALESCE(c.kind,'organisation') AS kind FROM spaces s JOIN workspaces w USING(workspace_id) LEFT JOIN layrs_collaboration.workspace_contexts c USING(workspace_id) WHERE s.space_id=$1")
-            .bind(space.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
+            .bind(space.as_str()).fetch_one(&mut *tx).await?;
         let context_id: String = context.get("workspace_id");
         let context_kind: String = context.get("kind");
         let administrator =
@@ -126,7 +125,7 @@ impl PgCollaborationStore {
                 &authority.policy_set_id,
             )
             .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         let capabilities = SpaceCapabilityFlags {
             open: true,
             browse_files: granted(V3Action::ReadProjection).await?,

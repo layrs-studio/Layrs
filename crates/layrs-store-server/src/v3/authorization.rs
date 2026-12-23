@@ -198,7 +198,3 @@ pub(crate) fn require_allowed(decision: AuthorizationDecision) -> V3StoreResult<
         Err(V3StoreError::InvalidCapability)
     }
 }
-
-pub(crate) fn pg_error(error: sqlx::Error) -> V3StoreError {
-    V3StoreError::Backend(error.to_string())
-}

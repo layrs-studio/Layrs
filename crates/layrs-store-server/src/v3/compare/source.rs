@@ -42,8 +42,7 @@ impl Source for PgSource<'_> {
         .bind(self.authority.space_id.as_str())
         .bind(id.as_str())
         .fetch_one(self.repo.pool())
-        .await
-        .map_err(pg_error)?;
+        .await?;
         if admitted {
             Ok(())
         } else {
@@ -54,7 +53,7 @@ impl Source for PgSource<'_> {
     async fn manifest(&self, id: &FileId) -> V3StoreResult<String> {
         sqlx::query_scalar("SELECT m.file_manifest_id FROM file_manifests m JOIN space_object_availability a ON a.object_id=m.file_manifest_id WHERE a.space_id=$1 AND m.file_id=$2 AND a.availability_state='available' AND m.reconstruction_verified_at IS NOT NULL ORDER BY m.file_manifest_id LIMIT 1")
             .bind(self.authority.space_id.as_str()).bind(id.as_str())
-            .fetch_optional(self.repo.pool()).await.map_err(pg_error)?
+            .fetch_optional(self.repo.pool()).await?
             .ok_or(V3StoreError::NotFound)
     }
 

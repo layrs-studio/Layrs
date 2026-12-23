@@ -174,11 +174,11 @@ impl PgPathPatchService {
             prepared.insert(descriptor.object_id.clone(), object);
         }
         let _writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         self.repository.lock_cas_budget(&mut tx).await?;
         transaction_store::lock_identity(&mut tx, principal, &patch.space_id).await?;
         let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR UPDATE")
-            .bind(patch.space_id.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
+            .bind(patch.space_id.as_str()).fetch_one(&mut *tx).await?;
         if row.get::<String, _>("current_policy_set_id") != patch.expected_policy_set_id.as_str()
             || row.get::<i64, _>("authorization_epoch")
                 != i64_from_u64(patch.expected_authorization_epoch)?
@@ -198,14 +198,14 @@ impl PgPathPatchService {
         {
             sqlx::query("INSERT INTO chunks(chunk_id,raw_byte_length,backend_etag) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
                 .bind(object.descriptor.object_id.as_str()).bind(i64_from_u64(object.descriptor.canonical_byte_len)?).bind(&object.backend_etag)
-                .execute(&mut *tx).await.map_err(pg_error)?;
+                .execute(&mut *tx).await?;
         }
         // Manifests were built and hashed from the supplied bytes, rather than
         // borrowing an existing manifest as evidence of content possession.
         for manifest in &content.manifests {
             super::super::closure::insert_manifest(&mut tx, manifest).await?;
         }
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(())
     }
 }

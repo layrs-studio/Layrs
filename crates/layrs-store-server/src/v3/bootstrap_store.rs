@@ -10,7 +10,7 @@ use sqlx::Row;
 
 use super::{
     AuthorizationCheck, AuthorizationTarget, BootstrapCursorIssuer, PgV3Repository,
-    PrincipalContext, V3Action, V3StoreError, V3StoreResult, pg_error, require_allowed,
+    PrincipalContext, V3Action, V3StoreError, V3StoreResult, require_allowed,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,11 +66,10 @@ where
                 });
         require_allowed(bootstrap_decision)?;
 
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         let authority = load_authority_in(&mut tx, space_id).await?;
         if authority.authorization_epoch != initial.authorization_epoch
             || authority.policy_set_id != initial.policy_set_id
@@ -88,8 +87,7 @@ where
         .bind(space_id.as_str())
         .bind(authority.repository_view_id.as_str())
         .fetch_one(&mut *tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         let view: RepositoryView = parse_jcs(&view_jcs, "RepositoryView")?;
         if view.id() != &authority.repository_view_id || view.space_id() != space_id {
             return Err(V3StoreError::CorruptObject(
@@ -107,8 +105,7 @@ where
         .bind(space_id.as_str())
         .bind(authority.policy_set_id.as_str())
         .fetch_one(&mut *tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         let policy_set: PolicySet = parse_jcs(&policy_jcs, "PolicySet")?;
         if policy_set.policy_set_id != authority.policy_set_id
             || policy_set.space_id != *space_id
@@ -142,7 +139,7 @@ where
             authority.authorization_epoch,
             authority.watermark_sequence,
         )?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(SpaceBootstrap {
             protocol: SyncV3Protocol::V3,
             message_type: BootstrapType::Bootstrap,
@@ -172,9 +169,9 @@ where
     }
 
     pub async fn load_authority(&self, space_id: &SpaceId) -> V3StoreResult<SpaceAuthority> {
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         let authority = load_authority_in(&mut tx, space_id).await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(authority)
     }
 }
@@ -193,8 +190,7 @@ async fn load_authority_in(
     )
     .bind(space_id.as_str())
     .fetch_optional(&mut **tx)
-    .await
-    .map_err(pg_error)?
+    .await?
     .ok_or(V3StoreError::InvalidCapability)?;
     Ok(SpaceAuthority {
         space_id: space_id.clone(),
@@ -230,8 +226,7 @@ async fn load_layers(
     )
     .bind(authority.space_id.as_str())
     .fetch_all(&mut **tx)
-    .await
-    .map_err(pg_error)?;
+    .await?;
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
         let object_id = parse_object_id(&row, "product_object_id")?;
@@ -261,8 +256,7 @@ async fn load_layers(
         .bind(authority.repository_view_id.as_str())
         .bind(record.id().as_str())
         .fetch_all(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         let head_step_ids = head_rows
             .into_iter()
             .map(|value| {
@@ -295,8 +289,7 @@ async fn load_markers(
     .bind(authority.space_id.as_str())
     .bind(authority.repository_view_id.as_str())
     .fetch_all(&mut **tx)
-    .await
-    .map_err(pg_error)?;
+    .await?;
     rows.into_iter()
         .map(|row| {
             let object_id = parse_object_id(&row, "product_object_id")?;
@@ -337,8 +330,7 @@ async fn load_releases(
     .bind(authority.space_id.as_str())
     .bind(authority.repository_view_id.as_str())
     .fetch_all(&mut **tx)
-    .await
-    .map_err(pg_error)?;
+    .await?;
     rows.into_iter()
         .map(|row| {
             let object_id = parse_object_id(&row, "product_object_id")?;
@@ -378,8 +370,7 @@ async fn load_policy_roots(
     .bind(authority.space_id.as_str())
     .bind(authority.policy_set_id.as_str())
     .fetch_all(&mut **tx)
-    .await
-    .map_err(pg_error)?;
+    .await?;
     rows.into_iter()
         .map(|row| {
             Ok(ProductRoot::Policy {
@@ -406,8 +397,7 @@ async fn load_product_roots(
     )
     .bind(authority.space_id.as_str())
     .fetch_all(&mut **tx)
-    .await
-    .map_err(pg_error)?;
+    .await?;
     rows.into_iter()
         .map(|row| {
             let kind: String = row.get("product_kind");

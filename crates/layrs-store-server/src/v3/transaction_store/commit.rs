@@ -15,7 +15,7 @@ impl PgTransactionStore {
             .await?;
         let snapshot = &prepared.snapshot;
         sqlx::query("INSERT INTO authorization_snapshots(authorization_snapshot_id,space_id,principal_id,policy_set_id,authorization_epoch,request_binding_jcs,decisions_jcs,canonical_record_jcs,evaluated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::timestamptz) ON CONFLICT DO NOTHING")
-            .bind(snapshot.authorization_snapshot_id.as_str()).bind(request.space_id.as_str()).bind(principal.principal_id.as_str()).bind(snapshot.policy_set_id.as_str()).bind(i64_from_u64(snapshot.authorization_epoch)?).bind(jcs(&snapshot.request_binding)?).bind(jcs(&snapshot.decisions)?).bind(jcs(snapshot)?).bind(snapshot.evaluated_at.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+            .bind(snapshot.authorization_snapshot_id.as_str()).bind(request.space_id.as_str()).bind(principal.principal_id.as_str()).bind(snapshot.policy_set_id.as_str()).bind(i64_from_u64(snapshot.authorization_epoch)?).bind(jcs(&snapshot.request_binding)?).bind(jcs(&snapshot.decisions)?).bind(jcs(snapshot)?).bind(snapshot.evaluated_at.as_str()).execute(&mut **tx).await?;
         catalog
             .make_available(tx, &request.space_id, &snapshot.authorization_snapshot_id)
             .await?;
@@ -75,11 +75,11 @@ impl PgTransactionStore {
             let mut first_admitted_steps = Vec::new();
             for (step, object) in &prepared.steps {
                 catalog.install_prepared(tx, object).await?;
-                sqlx::query("INSERT INTO steps(step_id,root_tree_id,canonical_record_jcs) VALUES($1,$2,$3) ON CONFLICT DO NOTHING").bind(step.id().as_str()).bind(step.root_tree_id().as_str()).bind(jcs(step)?).execute(&mut **tx).await.map_err(pg_error)?;
+                sqlx::query("INSERT INTO steps(step_id,root_tree_id,canonical_record_jcs) VALUES($1,$2,$3) ON CONFLICT DO NOTHING").bind(step.id().as_str()).bind(step.root_tree_id().as_str()).bind(jcs(step)?).execute(&mut **tx).await?;
                 for (ordinal, parent) in step.parent_step_ids().iter().enumerate() {
-                    sqlx::query("INSERT INTO step_parents(step_id,ordinal,parent_step_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING").bind(step.id().as_str()).bind(ordinal as i32).bind(parent.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+                    sqlx::query("INSERT INTO step_parents(step_id,ordinal,parent_step_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING").bind(step.id().as_str()).bind(ordinal as i32).bind(parent.as_str()).execute(&mut **tx).await?;
                 }
-                let newly_admitted = sqlx::query("INSERT INTO space_steps(space_id,step_id) VALUES($1,$2) ON CONFLICT DO NOTHING").bind(request.space_id.as_str()).bind(step.id().as_str()).execute(&mut **tx).await.map_err(pg_error)?.rows_affected() == 1;
+                let newly_admitted = sqlx::query("INSERT INTO space_steps(space_id,step_id) VALUES($1,$2) ON CONFLICT DO NOTHING").bind(request.space_id.as_str()).bind(step.id().as_str()).execute(&mut **tx).await?.rows_affected() == 1;
                 if newly_admitted {
                     first_admitted_steps.push(step.id().clone());
                 }
@@ -267,8 +267,8 @@ impl PgTransactionStore {
                 receipt.current_policy_set_id = set.policy_set_id.clone();
                 receipt.resulting_authorization_epoch = epoch;
                 if changed {
-                    sqlx::query("INSERT INTO policy_root_history(space_id,authorization_epoch,policy_set_id) VALUES($1,$2,$3)").bind(request.space_id.as_str()).bind(i64_from_u64(epoch)?).bind(set.policy_set_id.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
-                    sqlx::query("UPDATE spaces SET current_policy_set_id=$2,authorization_epoch=$3 WHERE space_id=$1").bind(request.space_id.as_str()).bind(set.policy_set_id.as_str()).bind(i64_from_u64(epoch)?).execute(&mut **tx).await.map_err(pg_error)?;
+                    sqlx::query("INSERT INTO policy_root_history(space_id,authorization_epoch,policy_set_id) VALUES($1,$2,$3)").bind(request.space_id.as_str()).bind(i64_from_u64(epoch)?).bind(set.policy_set_id.as_str()).execute(&mut **tx).await?;
+                    sqlx::query("UPDATE spaces SET current_policy_set_id=$2,authorization_epoch=$3 WHERE space_id=$1").bind(request.space_id.as_str()).bind(set.policy_set_id.as_str()).bind(i64_from_u64(epoch)?).execute(&mut **tx).await?;
                     events.push(SpaceEvent::PolicyRootChanged {
                         sequence,
                         event_id: event_id(sequence),
@@ -312,7 +312,7 @@ impl PgTransactionStore {
             .map_err(|e| V3StoreError::CorruptObject(e.to_string()))?;
         let canonical_jcs = receipt.canonical_storage_bytes().map_err(json_error)?;
         sqlx::query("INSERT INTO sync_transactions(transaction_id,space_id,client_id,idempotency_key,request_digest,principal_id,authorization_snapshot_id,authorization_epoch,resulting_authorization_epoch,receipt_canonical_jcs,receipt_digest,first_event_sequence,last_event_sequence) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$13,$9,$10,$11,$12)")
-            .bind(transaction_id.as_str()).bind(request.space_id.as_str()).bind(request.client_id.as_str()).bind(request.idempotency_key.as_str()).bind(request.request_digest.as_str()).bind(principal.principal_id.as_str()).bind(snapshot.authorization_snapshot_id.as_str()).bind(i64_from_u64(snapshot.authorization_epoch)?).bind(std::str::from_utf8(&canonical_jcs).map_err(|e|V3StoreError::Backend(e.to_string()))?).bind(receipt.computed_storage_digest().map_err(json_error)?.as_str()).bind(receipt.first_event_sequence.0.map(|v|v as i64)).bind(receipt.last_event_sequence.0.map(|v|v as i64)).bind(i64_from_u64(receipt.resulting_authorization_epoch)?).execute(&mut **tx).await.map_err(pg_error)?;
+            .bind(transaction_id.as_str()).bind(request.space_id.as_str()).bind(request.client_id.as_str()).bind(request.idempotency_key.as_str()).bind(request.request_digest.as_str()).bind(principal.principal_id.as_str()).bind(snapshot.authorization_snapshot_id.as_str()).bind(i64_from_u64(snapshot.authorization_epoch)?).bind(std::str::from_utf8(&canonical_jcs).map_err(|e|V3StoreError::Backend(e.to_string()))?).bind(receipt.computed_storage_digest().map_err(json_error)?.as_str()).bind(receipt.first_event_sequence.0.map(|v|v as i64)).bind(receipt.last_event_sequence.0.map(|v|v as i64)).bind(i64_from_u64(receipt.resulting_authorization_epoch)?).execute(&mut **tx).await?;
         if receipt.status == ReceiptStatus::Applied {
             if let Some(candidate) = scope.and_then(|scope| scope.candidate.as_ref()) {
                 let source = &candidate.source_request;
@@ -330,7 +330,7 @@ impl PgTransactionStore {
                     source.changes.iter().map(|change| &change.path).collect();
                 sqlx::query("INSERT INTO layrs_collaboration.scoped_patch_candidates(space_id,candidate_id,candidate_step_id,candidate_root_tree_id,source_request_digest,capture_digest,author_principal_id,layer_id,base_step_id,base_root_tree_id,expected_view_id,expected_policy_set_id,expected_authorization_epoch,changed_paths_jcs,transaction_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)")
                     .bind(source.space_id.as_str()).bind(&candidate.candidate_id).bind(step.id().as_str()).bind(step.root_tree_id().as_str()).bind(source.request_digest.as_str()).bind(source.capture_digest.as_str()).bind(principal.principal_id.as_str()).bind(source.layer_id.as_str()).bind(source.base_step_id.as_str()).bind(source.base_root_tree_id.as_str()).bind(source.expected_repository_view_id.as_str()).bind(source.expected_policy_set_id.as_str()).bind(i64_from_u64(source.expected_authorization_epoch)?).bind(jcs(&changed_paths)?).bind(transaction_id.as_str())
-                    .execute(&mut **tx).await.map_err(pg_error)?;
+                    .execute(&mut **tx).await?;
             }
         }
         if receipt.status == ReceiptStatus::Applied {
@@ -364,14 +364,13 @@ impl PgTransactionStore {
             .as_ref()
             .filter(|r| r.new_generation != r.old_generation)
         {
-            sqlx::query("UPDATE spaces SET current_repository_view_id=$2,current_repository_view_generation=$3 WHERE space_id=$1").bind(request.space_id.as_str()).bind(result.new_repository_view_id.as_str()).bind(i64_from_u64(result.new_generation)?).execute(&mut **tx).await.map_err(pg_error)?;
-            sqlx::query("INSERT INTO repository_view_history(space_id,generation,repository_view_id,transaction_id) VALUES($1,$2,$3,$4)").bind(request.space_id.as_str()).bind(i64_from_u64(result.new_generation)?).bind(result.new_repository_view_id.as_str()).bind(transaction_id.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+            sqlx::query("UPDATE spaces SET current_repository_view_id=$2,current_repository_view_generation=$3 WHERE space_id=$1").bind(request.space_id.as_str()).bind(result.new_repository_view_id.as_str()).bind(i64_from_u64(result.new_generation)?).execute(&mut **tx).await?;
+            sqlx::query("INSERT INTO repository_view_history(space_id,generation,repository_view_id,transaction_id) VALUES($1,$2,$3,$4)").bind(request.space_id.as_str()).bind(i64_from_u64(result.new_generation)?).bind(result.new_repository_view_id.as_str()).bind(transaction_id.as_str()).execute(&mut **tx).await?;
             sqlx::query("DELETE FROM current_layer_heads_projection WHERE space_id=$1")
                 .bind(request.space_id.as_str())
                 .execute(&mut **tx)
-                .await
-                .map_err(pg_error)?;
-            sqlx::query("INSERT INTO current_layer_heads_projection(space_id,repository_view_id,repository_view_generation,layer_id,step_id) SELECT space_id,repository_view_id,$3,layer_id,step_id FROM repository_view_layer_heads WHERE space_id=$1 AND repository_view_id=$2").bind(request.space_id.as_str()).bind(result.new_repository_view_id.as_str()).bind(i64_from_u64(result.new_generation)?).execute(&mut **tx).await.map_err(pg_error)?;
+                .await?;
+            sqlx::query("INSERT INTO current_layer_heads_projection(space_id,repository_view_id,repository_view_generation,layer_id,step_id) SELECT space_id,repository_view_id,$3,layer_id,step_id FROM repository_view_layer_heads WHERE space_id=$1 AND repository_view_id=$2").bind(request.space_id.as_str()).bind(result.new_repository_view_id.as_str()).bind(i64_from_u64(result.new_generation)?).execute(&mut **tx).await?;
         }
         for event in &events {
             let (id, kind) = match event {
@@ -385,15 +384,14 @@ impl PgTransactionStore {
                 }
                 SpaceEvent::PolicyRootChanged { event_id, .. } => (event_id, "policy.root_changed"),
             };
-            sqlx::query("INSERT INTO space_events(space_id,sequence,event_id,transaction_id,event_kind,actor_kind,actor_id,payload_canonical_jcs,created_at) VALUES($1,$2,$3,$4,$5,'account',$6,$7,$8::timestamptz)").bind(request.space_id.as_str()).bind(i64_from_u64(event.sequence())?).bind(id.as_str()).bind(transaction_id.as_str()).bind(kind).bind(principal.actor_id.as_str()).bind(jcs(event)?).bind(prepared.timestamp.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+            sqlx::query("INSERT INTO space_events(space_id,sequence,event_id,transaction_id,event_kind,actor_kind,actor_id,payload_canonical_jcs,created_at) VALUES($1,$2,$3,$4,$5,'account',$6,$7,$8::timestamptz)").bind(request.space_id.as_str()).bind(i64_from_u64(event.sequence())?).bind(id.as_str()).bind(transaction_id.as_str()).bind(kind).bind(principal.actor_id.as_str()).bind(jcs(event)?).bind(prepared.timestamp.as_str()).execute(&mut **tx).await?;
         }
         if !events.is_empty() {
             sqlx::query("UPDATE spaces SET next_event_sequence=$2 WHERE space_id=$1")
                 .bind(request.space_id.as_str())
                 .bind(i64_from_u64(sequence)?)
                 .execute(&mut **tx)
-                .await
-                .map_err(pg_error)?;
+                .await?;
         }
         Ok(PersistedReceipt {
             receipt,

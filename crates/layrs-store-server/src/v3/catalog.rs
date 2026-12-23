@@ -13,7 +13,7 @@ use super::{
     AuditPurpose, AuthorizationCheck, AuthorizationTarget, CapabilityActor, ClaimResolution,
     DeniedCode, FetchClaim, FileManifestSelection, PgV3Repository, PreparedCasObject,
     PrincipalContext, RootedFetchAvailability, SpaceObjectAvailability, V3Action, V3StoreError,
-    V3StoreResult, pg_error, require_allowed,
+    V3StoreResult, require_allowed,
 };
 
 #[derive(Debug, Clone)]
@@ -86,8 +86,7 @@ impl PgCatalogStore {
         .bind(compression(descriptor.compression))
         .bind(&prepared.storage_key)
         .execute(&mut **tx)
-        .await
-        .map_err(pg_error)?
+        .await?
         .rows_affected()
             == 1;
         let exact: bool = sqlx::query_scalar(
@@ -108,8 +107,7 @@ impl PgCatalogStore {
         .bind(compression(descriptor.compression))
         .bind(&prepared.storage_key)
         .fetch_one(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         if !exact {
             return Err(V3StoreError::CorruptObject(
                 "ObjectId is already catalogued with different metadata".into(),
@@ -126,8 +124,7 @@ impl PgCatalogStore {
             .bind(i64_from_u64(descriptor.canonical_byte_len)?)
             .bind(&prepared.backend_etag)
             .execute(&mut **tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
             let exact_chunk: bool = sqlx::query_scalar(
                 r#"
                 SELECT EXISTS (
@@ -141,8 +138,7 @@ impl PgCatalogStore {
             .bind(i64_from_u64(descriptor.canonical_byte_len)?)
             .bind(&prepared.backend_etag)
             .fetch_one(&mut **tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
             if !exact_chunk {
                 return Err(V3StoreError::CorruptObject(
                     "Chunk is already catalogued with different metadata".into(),
@@ -166,7 +162,7 @@ impl PgCatalogStore {
             || self.repository.quotas().max_space_objects.is_some()
         {
             let row = sqlx::query("SELECT object_id, object_kind, canonical_byte_length, encoded_byte_length, compression FROM canonical_objects WHERE object_id=$1")
-                .bind(object_id.as_str()).fetch_one(&mut **tx).await.map_err(pg_error)?;
+                .bind(object_id.as_str()).fetch_one(&mut **tx).await?;
             let descriptor = super::plan_store::descriptor_from_row(&row)?;
             self.repository
                 .check_cas_budget(tx, Some(space_id), &[descriptor])
@@ -182,8 +178,7 @@ impl PgCatalogStore {
         .bind(space_id.as_str())
         .bind(object_id.as_str())
         .execute(&mut **tx)
-        .await
-        .map_err(pg_error)?
+        .await?
         .rows_affected()
             == 1)
     }
@@ -202,7 +197,7 @@ impl PgCatalogStore {
             super::capability::digest_json("layrs.sync.v3/descriptor", &request.descriptor)?;
         let token_digest = token_digest(&request.capability_token);
         let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         self.repository.lock_cas_budget(&mut tx).await?;
         super::transaction_store::lock_identity(
             &mut tx,
@@ -213,8 +208,7 @@ impl PgCatalogStore {
         sqlx::query("SELECT space_id FROM spaces WHERE space_id=$1 FOR UPDATE")
             .bind(request.actor.space_id.as_str())
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
 
         let binding = sqlx::query(
             r#"
@@ -276,8 +270,7 @@ impl PgCatalogStore {
         .bind(&token_digest)
         .bind(i64_from_u64(request.now_unix_seconds)?)
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
 
         let Some(binding) = binding else {
             return Err(V3StoreError::InvalidCapability);
@@ -366,8 +359,7 @@ impl PgCatalogStore {
         .bind(compression(request.descriptor.compression))
         .bind(&storage_key)
         .execute(&mut *tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
 
         let exact: bool = sqlx::query_scalar(
             r#"
@@ -388,8 +380,7 @@ impl PgCatalogStore {
         .bind(compression(request.descriptor.compression))
         .bind(&storage_key)
         .fetch_one(&mut *tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         if !exact {
             return Err(V3StoreError::InvalidCapability);
         }
@@ -406,8 +397,7 @@ impl PgCatalogStore {
             .bind(i64_from_u64(request.descriptor.canonical_byte_len)?)
             .bind(&prepared.backend_etag)
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
             let exact_chunk: bool = sqlx::query_scalar(
                 r#"
                 SELECT EXISTS (
@@ -421,8 +411,7 @@ impl PgCatalogStore {
             .bind(i64_from_u64(request.descriptor.canonical_byte_len)?)
             .bind(&prepared.backend_etag)
             .fetch_one(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
             if !exact_chunk {
                 return Err(V3StoreError::InvalidCapability);
             }
@@ -448,8 +437,7 @@ impl PgCatalogStore {
         .bind(request.actor.space_id.as_str())
         .bind(request.descriptor.object_id.as_str())
         .execute(&mut *tx)
-        .await
-        .map_err(pg_error)?
+        .await?
         .rows_affected()
             == 1;
         let orphan_promoted = if availability_inserted {
@@ -464,8 +452,7 @@ impl PgCatalogStore {
             .bind(request.actor.space_id.as_str())
             .bind(request.descriptor.object_id.as_str())
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?
+            .await?
             .rows_affected()
                 == 1
         };
@@ -475,12 +462,11 @@ impl PgCatalogStore {
         .bind(request.actor.space_id.as_str())
         .bind(request.descriptor.object_id.as_str())
         .fetch_one(&mut *tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         if !is_available {
             return Err(V3StoreError::InvalidCapability);
         }
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
 
         Ok(if availability_inserted || orphan_promoted {
             CompleteUploadOutcome::Admitted
@@ -522,7 +508,7 @@ impl SpaceObjectAvailability for PgCatalogStore {
         .bind(compression(descriptor.compression))
         .fetch_one(self.repository.pool())
         .await
-        .map_err(pg_error)
+        .map_err(V3StoreError::from)
     }
 }
 
@@ -656,8 +642,7 @@ impl PgRootedFetchResolver {
             .bind(space_id.as_str())
             .bind(step_id.as_str())
             .fetch_optional(self.repository.pool())
-            .await
-            .map_err(pg_error)?,
+            .await?,
             AuthorizationRoot::LayerHead {
                 layer_id,
                 generation,
@@ -678,8 +663,7 @@ impl PgRootedFetchResolver {
             .bind(layer_id.as_str())
             .bind(head_step_id.as_str())
             .fetch_optional(self.repository.pool())
-            .await
-            .map_err(pg_error)?,
+            .await?,
             AuthorizationRoot::Product { product } => sqlx::query_scalar::<_, String>(
                 "SELECT product_object_id FROM products WHERE space_id=$1 AND product_object_id=$2 AND logical_id=$3",
             )
@@ -687,8 +671,7 @@ impl PgRootedFetchResolver {
             .bind(product.object_id().as_str())
             .bind(product.logical_id().as_str())
             .fetch_optional(self.repository.pool())
-            .await
-            .map_err(pg_error)?,
+            .await?,
             AuthorizationRoot::RepositoryView { repository_view_id } => {
                 sqlx::query_scalar::<_, String>(
                     "SELECT repository_view_id FROM repository_views WHERE space_id=$1 AND repository_view_id=$2",
@@ -696,8 +679,7 @@ impl PgRootedFetchResolver {
                 .bind(space_id.as_str())
                 .bind(repository_view_id.as_str())
                 .fetch_optional(self.repository.pool())
-                .await
-                .map_err(pg_error)?
+                .await?
             }
             AuthorizationRoot::PolicySet { policy_set_id } => sqlx::query_scalar::<_, String>(
                 "SELECT policy_set_id FROM policy_sets WHERE space_id=$1 AND policy_set_id=$2",
@@ -705,8 +687,7 @@ impl PgRootedFetchResolver {
             .bind(space_id.as_str())
             .bind(policy_set_id.as_str())
             .fetch_optional(self.repository.pool())
-            .await
-            .map_err(pg_error)?,
+            .await?,
         };
         value
             .map(|value| {
@@ -751,8 +732,7 @@ impl PgRootedFetchResolver {
         .bind(space_id.as_str())
         .bind(object_id.as_str())
         .fetch_optional(self.repository.pool())
-        .await
-        .map_err(pg_error)?;
+        .await?;
         row.map(|row| {
             Ok(ObjectDescriptor {
                 kind: super::plan_store::parse_kind(&row.get::<String, _>("object_kind"))?,
@@ -878,8 +858,7 @@ impl RootedFetchAvailability for PgRootedFetchResolver {
                 .bind(file_id.as_str())
                 .bind(&preferred)
                 .fetch_optional(self.repository.pool())
-                .await
-                .map_err(pg_error)?;
+                .await?;
                 let Some(row) = row else {
                     return Ok(ClaimResolution::Denied(DeniedCode::NoVerifiedManifest));
                 };

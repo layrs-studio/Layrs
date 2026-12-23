@@ -15,7 +15,7 @@ impl PgCollaborationStore {
         {
             return Err(V3StoreError::InvalidCapability);
         }
-        let rows=sqlx::query("SELECT p.principal_id,p.display_name FROM principals p JOIN workspace_memberships m USING(principal_id) JOIN spaces s USING(workspace_id) WHERE s.space_id=$1 AND p.deployment_id=$2 AND p.status='active' AND m.state='active' AND p.principal_kind IN ('account','bootstrap_admin') ORDER BY p.principal_id LIMIT 257").bind(space.as_str()).bind(&principal.deployment_id).fetch_all(&mut *tx).await.map_err(pg_error)?;
+        let rows=sqlx::query("SELECT p.principal_id,p.display_name FROM principals p JOIN workspace_memberships m USING(principal_id) JOIN spaces s USING(workspace_id) WHERE s.space_id=$1 AND p.deployment_id=$2 AND p.status='active' AND m.state='active' AND p.principal_kind IN ('account','bootstrap_admin') ORDER BY p.principal_id LIMIT 257").bind(space.as_str()).bind(&principal.deployment_id).fetch_all(&mut *tx).await?;
         if rows.len() > 256 {
             return Err(invalid("team_eligible_member_limit"));
         }
@@ -33,7 +33,7 @@ impl PgCollaborationStore {
             .await?;
         self.require_shared_team_context(space).await?;
         let mut tx = self.locked(principal, &authority).await?;
-        let rows=sqlx::query("SELECT v.evidence_object_id,v.canonical_document_jcs FROM layrs_collaboration.space_teams t JOIN layrs_collaboration.team_versions v ON v.team_id=t.team_id AND v.version=t.current_version WHERE t.space_id=$1 ORDER BY t.team_id LIMIT 33").bind(space.as_str()).fetch_all(&mut *tx).await.map_err(pg_error)?;
+        let rows=sqlx::query("SELECT v.evidence_object_id,v.canonical_document_jcs FROM layrs_collaboration.space_teams t JOIN layrs_collaboration.team_versions v ON v.team_id=t.team_id AND v.version=t.current_version WHERE t.space_id=$1 ORDER BY t.team_id LIMIT 33").bind(space.as_str()).fetch_all(&mut *tx).await?;
         if rows.len() > 32 {
             return Err(invalid("space_team_limit"));
         }
@@ -77,14 +77,14 @@ impl PgCollaborationStore {
             .await?;
         self.require_shared_team_context(space).await?;
         let mut tx = self.locked(principal, &authority).await?;
-        let current:Option<i32>=sqlx::query_scalar("SELECT current_version FROM layrs_collaboration.space_teams WHERE team_id=$1 AND space_id=$2").bind(id).bind(space.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)?;
+        let current:Option<i32>=sqlx::query_scalar("SELECT current_version FROM layrs_collaboration.space_teams WHERE team_id=$1 AND space_id=$2").bind(id).bind(space.as_str()).fetch_optional(&mut *tx).await?;
         let current = current.ok_or(V3StoreError::NotFound)? as u32;
         let anchor = query.anchor.unwrap_or(current);
         if anchor == 0 || anchor > current || after > anchor {
             return Err(invalid("invalid_team_history_anchor"));
         }
         let rows=sqlx::query("SELECT evidence_object_id,canonical_document_jcs,version FROM layrs_collaboration.team_versions WHERE team_id=$1 AND space_id=$2 AND version>$3 AND version<=$4 ORDER BY version LIMIT $5")
-            .bind(id).bind(space.as_str()).bind(after as i32).bind(anchor as i32).bind(i64::from(limit)+1).fetch_all(&mut *tx).await.map_err(pg_error)?;
+            .bind(id).bind(space.as_str()).bind(after as i32).bind(anchor as i32).bind(i64::from(limit)+1).fetch_all(&mut *tx).await?;
         let more = rows.len() > usize::from(limit);
         let rows = &rows[..rows.len().min(usize::from(limit))];
         if rows

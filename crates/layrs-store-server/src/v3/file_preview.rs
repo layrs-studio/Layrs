@@ -53,11 +53,11 @@ impl PgV3Repository {
             Err(error) => return Err(error),
         };
         // Recheck account, membership and policy while holding the same locks as writes.
-        let mut tx = self.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.pool().begin().await?;
         super::super::transaction_store::lock_identity(&mut tx, principal, &authority.space_id)
             .await?;
         let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR SHARE")
-            .bind(authority.space_id.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
+            .bind(authority.space_id.as_str()).fetch_one(&mut *tx).await?;
         if row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
             || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
         {
@@ -73,7 +73,7 @@ impl PgV3Repository {
         {
             return Err(V3StoreError::InvalidCapability);
         }
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         let text = bytes.and_then(|bytes| {
             if bytes.contains(&0) {
                 None

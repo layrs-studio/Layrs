@@ -3,7 +3,7 @@
 //! definition of its rule: handlers call it to guard a mutation and the
 //! capability summary calls the same function, so a hint cannot drift from the
 //! check that actually protects the server.
-use super::{AuthorizationDecision, PrincipalContext, V3StoreResult, pg_error};
+use super::{AuthorizationDecision, PrincipalContext, V3StoreError, V3StoreResult};
 use layrs_core::scm::SpaceId;
 use sqlx::PgExecutor;
 
@@ -38,7 +38,7 @@ where
         .bind(WORKSPACE_ADMINISTRATOR_ROLES.as_slice())
         .fetch_one(executor)
         .await
-        .map_err(pg_error)
+        .map_err(V3StoreError::from)
 }
 
 /// Only human identities may record review approvals or change requests.
@@ -55,7 +55,7 @@ where
     .bind(principal.principal_id.as_str())
     .fetch_one(executor)
     .await
-    .map_err(pg_error)
+    .map_err(V3StoreError::from)
 }
 
 /// Only service identities may register or execute proof runs.
@@ -70,7 +70,7 @@ where
         .bind(principal.principal_id.as_str())
         .fetch_one(executor)
         .await
-        .map_err(pg_error)
+        .map_err(V3StoreError::from)
 }
 
 #[cfg(test)]
