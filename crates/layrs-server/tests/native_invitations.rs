@@ -113,7 +113,12 @@ async fn invitations_are_nominative_atomic_expiring_and_never_regrant_on_replay(
     assert_eq!(accepted.body["state"], "accepted");
     let context = server.principal(&bob.principal_id).await;
     let collaboration = PgCollaborationStore::new(repo.clone());
-    assert!(collaboration.list_reviews(&context, &space).await.is_ok());
+    assert!(
+        collaboration
+            .list_reviews_page(&context, &space, ReviewListQuery::default())
+            .await
+            .is_ok()
+    );
     collaboration
         .grant_member(
             &alice_context,
@@ -129,7 +134,10 @@ async fn invitations_are_nominative_atomic_expiring_and_never_regrant_on_replay(
         .await
         .expect(StatusCode::OK);
     assert!(
-        collaboration.list_reviews(&context, &space).await.is_err(),
+        collaboration
+            .list_reviews_page(&context, &space, ReviewListQuery::default())
+            .await
+            .is_err(),
         "replay must not grant again"
     );
     let rejected = alice

@@ -59,10 +59,6 @@ impl CatalogedFsCas {
     pub fn store_id(&self) -> &StoreId {
         &self.store_id
     }
-
-    pub fn inner(&self) -> &FsServerCas {
-        &self.inner
-    }
 }
 
 #[derive(Clone)]

@@ -248,14 +248,6 @@ impl PgCollaborationStore {
         tx.commit().await?;
         Ok(document)
     }
-    pub async fn list_reviews(
-        &self,
-        principal: &PrincipalContext,
-        space: &SpaceId,
-    ) -> V3StoreResult<serde_json::Value> {
-        self.list_reviews_page(principal, space, ReviewListQuery::default())
-            .await
-    }
     pub async fn get_review(
         &self,
         principal: &PrincipalContext,

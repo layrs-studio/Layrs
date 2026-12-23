@@ -329,27 +329,8 @@ async fn conflict_cas_rejects_arbitrary_canonical_json_with_a_valid_hash() {
     ));
 }
 
-struct TestProductVerifier;
-impl TypedObjectVerifier for TestProductVerifier {
-    fn verify(
-        &self,
-        descriptor: &ObjectDescriptor,
-        canonical: &mut dyn std::io::Read,
-    ) -> V3StoreResult<()> {
-        let mut bytes = Vec::new();
-        canonical.read_to_end(&mut bytes)?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"test-product-v1\0");
-        hasher.update(&bytes);
-        if format!("blake3:{}", hasher.finalize().to_hex()) != descriptor.object_id.as_str() {
-            return Err(V3StoreError::IdentityMismatch);
-        }
-        Ok(())
-    }
-}
-
 #[tokio::test]
-async fn typed_extension_cannot_bypass_builtin_product_verification() {
+async fn product_cas_rejects_a_record_that_is_not_a_typed_product() {
     let bytes = br#"{"kind":"test"}"#;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"test-product-v1\0");
@@ -361,31 +342,11 @@ async fn typed_extension_cannot_bypass_builtin_product_verification() {
         encoded_byte_len: bytes.len() as u64,
         compression: Compression::Identity,
     };
-    let closed_root = TestDir::new();
-    let closed = FsServerCas::open(&closed_root.0, CasLimits::default())
+    let root = TestDir::new();
+    let cas = FsServerCas::open(&root.0, CasLimits::default())
         .await
         .unwrap();
-    assert!(
-        closed
-            .put_if_absent(&descriptor, body(bytes))
-            .await
-            .is_err()
-    );
-
-    let open_root = TestDir::new();
-    let extended = FsServerCas::open_with_typed_verifier(
-        &open_root.0,
-        CasLimits::default(),
-        std::sync::Arc::new(TestProductVerifier),
-    )
-    .await
-    .unwrap();
-    assert!(
-        extended
-            .put_if_absent(&descriptor, body(bytes))
-            .await
-            .is_err()
-    );
+    assert!(cas.put_if_absent(&descriptor, body(bytes)).await.is_err());
 }
 
 #[tokio::test]

@@ -7,10 +7,8 @@ use layrs_sync::v3::{AuthorizationSnapshot, PolicySet, ProductEnvelope, Validate
 use layrs_sync::v3::{Compression, ObjectDescriptor, ObjectKind};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::Read,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -94,27 +92,6 @@ pub trait ServerCas: Send + Sync {
     async fn scrub(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<ScrubOutcome>;
 }
 
-/// Extension point for versioned Product and Evidence encoders. The base V3
-/// contract fails closed until each encoder can recompute its typed ObjectId.
-pub trait TypedObjectVerifier: Send + Sync {
-    fn verify(&self, descriptor: &ObjectDescriptor, canonical: &mut dyn Read) -> V3StoreResult<()>;
-}
-
-#[derive(Debug, Default)]
-pub struct FailClosedTypedObjectVerifier;
-
-impl TypedObjectVerifier for FailClosedTypedObjectVerifier {
-    fn verify(
-        &self,
-        _descriptor: &ObjectDescriptor,
-        _canonical: &mut dyn Read,
-    ) -> V3StoreResult<()> {
-        Err(V3StoreError::InvalidDescriptor(
-            "the V3 contract does not yet define this typed identity encoder".into(),
-        ))
-    }
-}
-
 pub(crate) fn validate_descriptor(
     descriptor: &ObjectDescriptor,
     limits: CasLimits,
@@ -195,21 +172,17 @@ pub(crate) async fn verify_file(
     path: PathBuf,
     descriptor: ObjectDescriptor,
     limits: CasLimits,
-    typed_verifier: Arc<dyn TypedObjectVerifier>,
 ) -> V3StoreResult<()> {
     validate_descriptor(&descriptor, limits)?;
-    tokio::task::spawn_blocking(move || {
-        verify_file_blocking(&path, &descriptor, limits, typed_verifier.as_ref())
-    })
-    .await
-    .map_err(|error| V3StoreError::Backend(error.to_string()))?
+    tokio::task::spawn_blocking(move || verify_file_blocking(&path, &descriptor, limits))
+        .await
+        .map_err(|error| V3StoreError::Backend(error.to_string()))?
 }
 
 fn verify_file_blocking(
     path: &Path,
     descriptor: &ObjectDescriptor,
     limits: CasLimits,
-    typed_verifier: &dyn TypedObjectVerifier,
 ) -> V3StoreResult<()> {
     use std::io::Read;
     let file_len = std::fs::metadata(path)?.len();
@@ -263,14 +236,10 @@ fn verify_file_blocking(
             actual: decoded,
         });
     }
-    verify_canonical_record(descriptor, &canonical, typed_verifier)
+    verify_canonical_record(descriptor, &canonical)
 }
 
-fn verify_canonical_record(
-    descriptor: &ObjectDescriptor,
-    canonical: &[u8],
-    _typed_verifier: &dyn TypedObjectVerifier,
-) -> V3StoreResult<()> {
+fn verify_canonical_record(descriptor: &ObjectDescriptor, canonical: &[u8]) -> V3StoreResult<()> {
     match descriptor.kind {
         ObjectKind::Chunk => verify_domain_bytes(b"layrs-chunk-v1", canonical, descriptor),
         ObjectKind::Step => {

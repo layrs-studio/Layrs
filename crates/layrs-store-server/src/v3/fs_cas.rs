@@ -1,7 +1,6 @@
 use super::{
-    BackendObjectBinding, ByteRange, CasByteStream, CasHead, CasLimits,
-    FailClosedTypedObjectVerifier, PutOutcome, ScrubOutcome, ServerCas, TypedObjectVerifier,
-    V3StoreError, V3StoreResult,
+    BackendObjectBinding, ByteRange, CasByteStream, CasHead, CasLimits, PutOutcome, ScrubOutcome,
+    ServerCas, V3StoreError, V3StoreResult,
 };
 use crate::v3::cas::{file_stream, spool_encoded, validate_descriptor, verify_file};
 use async_trait::async_trait;
@@ -20,26 +19,12 @@ pub use maintenance::FsCasMaintenance;
 pub struct FsServerCas {
     root: PathBuf,
     limits: CasLimits,
-    typed_verifier: std::sync::Arc<dyn TypedObjectVerifier>,
     // Every clone keeps the shared process-lifetime maintenance fence alive.
     _maintenance: std::sync::Arc<std::fs::File>,
 }
 
 impl FsServerCas {
     pub async fn open(root: impl Into<PathBuf>, limits: CasLimits) -> V3StoreResult<Self> {
-        Self::open_with_typed_verifier(
-            root,
-            limits,
-            std::sync::Arc::new(FailClosedTypedObjectVerifier),
-        )
-        .await
-    }
-
-    pub async fn open_with_typed_verifier(
-        root: impl Into<PathBuf>,
-        limits: CasLimits,
-        typed_verifier: std::sync::Arc<dyn TypedObjectVerifier>,
-    ) -> V3StoreResult<Self> {
         let root = root.into();
         tokio::fs::create_dir_all(&root).await?;
         let maintenance = maintenance::shared(&root)?;
@@ -59,7 +44,6 @@ impl FsServerCas {
         Ok(Self {
             root,
             limits,
-            typed_verifier,
             _maintenance: std::sync::Arc::new(maintenance),
         })
     }
@@ -135,13 +119,7 @@ impl ServerCas for FsServerCas {
             self.limits.max_encoded_bytes,
         )
         .await?;
-        verify_file(
-            temp.clone(),
-            descriptor.clone(),
-            self.limits,
-            self.typed_verifier.clone(),
-        )
-        .await?;
+        verify_file(temp.clone(), descriptor.clone(), self.limits).await?;
         let parent = destination
             .parent()
             .ok_or_else(|| V3StoreError::Backend("object path has no parent".into()))?;
@@ -154,13 +132,7 @@ impl ServerCas for FsServerCas {
                 Ok(PutOutcome::Installed)
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                verify_file(
-                    destination,
-                    descriptor.clone(),
-                    self.limits,
-                    self.typed_verifier.clone(),
-                )
-                .await?;
+                verify_file(destination, descriptor.clone(), self.limits).await?;
                 drop(cleanup);
                 Ok(PutOutcome::AlreadyPresent)
             }
@@ -174,13 +146,7 @@ impl ServerCas for FsServerCas {
         if !tokio::fs::try_exists(&path).await? {
             return Ok(None);
         }
-        verify_file(
-            path,
-            descriptor.clone(),
-            self.limits,
-            self.typed_verifier.clone(),
-        )
-        .await?;
+        verify_file(path, descriptor.clone(), self.limits).await?;
         Ok(Some(CasHead {
             descriptor: descriptor.clone(),
         }))
@@ -191,13 +157,7 @@ impl ServerCas for FsServerCas {
         if !tokio::fs::try_exists(&path).await? {
             return Err(V3StoreError::NotFound);
         }
-        verify_file(
-            path.clone(),
-            descriptor.clone(),
-            self.limits,
-            self.typed_verifier.clone(),
-        )
-        .await?;
+        verify_file(path.clone(), descriptor.clone(), self.limits).await?;
         let range = if descriptor.encoded_byte_len == 0 {
             return Ok(Box::pin(futures_util::stream::empty()));
         } else {
@@ -218,13 +178,7 @@ impl ServerCas for FsServerCas {
         if !tokio::fs::try_exists(&path).await? {
             return Err(V3StoreError::NotFound);
         }
-        verify_file(
-            path.clone(),
-            descriptor.clone(),
-            self.limits,
-            self.typed_verifier.clone(),
-        )
-        .await?;
+        verify_file(path.clone(), descriptor.clone(), self.limits).await?;
         Ok(self.retain_fence(file_stream(path, range).await?))
     }
 
@@ -233,14 +187,7 @@ impl ServerCas for FsServerCas {
         if !tokio::fs::try_exists(&path).await? {
             return Err(V3StoreError::NotFound);
         }
-        match verify_file(
-            path,
-            descriptor.clone(),
-            self.limits,
-            self.typed_verifier.clone(),
-        )
-        .await
-        {
+        match verify_file(path, descriptor.clone(), self.limits).await {
             Ok(()) => Ok(ScrubOutcome::Healthy),
             Err(error) => Ok(ScrubOutcome::Corrupt(error.to_string())),
         }

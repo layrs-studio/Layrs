@@ -1,7 +1,6 @@
 use super::{
-    BackendObjectBinding, ByteRange, CasByteStream, CasHead, CasLimits,
-    FailClosedTypedObjectVerifier, PutOutcome, ScrubOutcome, ServerCas, TypedObjectVerifier,
-    V3StoreError, V3StoreResult,
+    BackendObjectBinding, ByteRange, CasByteStream, CasHead, CasLimits, PutOutcome, ScrubOutcome,
+    ServerCas, V3StoreError, V3StoreResult,
 };
 use crate::v3::cas::{spool_encoded, validate_descriptor, verify_file};
 use async_trait::async_trait;
@@ -68,7 +67,6 @@ pub struct S3ServerCas {
     staging: PathBuf,
     limits: CasLimits,
     part_bytes: usize,
-    typed_verifier: Arc<dyn TypedObjectVerifier>,
 }
 
 impl S3ServerCas {
@@ -78,23 +76,6 @@ impl S3ServerCas {
         staging: impl Into<PathBuf>,
         limits: CasLimits,
     ) -> V3StoreResult<Self> {
-        Self::open_with_typed_verifier(
-            client,
-            prefix,
-            staging,
-            limits,
-            Arc::new(FailClosedTypedObjectVerifier),
-        )
-        .await
-    }
-
-    pub async fn open_with_typed_verifier(
-        client: Arc<dyn S3CompatibleClient>,
-        prefix: impl Into<String>,
-        staging: impl Into<PathBuf>,
-        limits: CasLimits,
-        typed_verifier: Arc<dyn TypedObjectVerifier>,
-    ) -> V3StoreResult<Self> {
         let staging = staging.into();
         tokio::fs::create_dir_all(&staging).await?;
         Ok(Self {
@@ -103,7 +84,6 @@ impl S3ServerCas {
             staging,
             limits,
             part_bytes: 8 * 1024 * 1024,
-            typed_verifier,
         })
     }
 
@@ -178,14 +158,7 @@ impl S3ServerCas {
                 return Err(error);
             }
         }
-        if let Err(error) = verify_file(
-            temp.clone(),
-            descriptor.clone(),
-            self.limits,
-            self.typed_verifier.clone(),
-        )
-        .await
-        {
+        if let Err(error) = verify_file(temp.clone(), descriptor.clone(), self.limits).await {
             let _ = tokio::fs::remove_file(&temp).await;
             return Err(error);
         }
@@ -233,13 +206,7 @@ impl ServerCas for S3ServerCas {
             self.limits.max_encoded_bytes,
         )
         .await?;
-        verify_file(
-            temp.clone(),
-            descriptor.clone(),
-            self.limits,
-            self.typed_verifier.clone(),
-        )
-        .await?;
+        verify_file(temp.clone(), descriptor.clone(), self.limits).await?;
 
         if let Some(metadata) = self.client.head_object(&self.key(descriptor)).await? {
             if metadata.encoded_byte_len != descriptor.encoded_byte_len {
