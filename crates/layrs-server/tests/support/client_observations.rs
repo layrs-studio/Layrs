@@ -252,13 +252,7 @@ async fn cross_space(
     let other = facade
         .provision_space(
             principal,
-            ProvisionSpaceRequest {
-                context_id: None,
-                workspace_slug: "team".into(),
-                space_slug: "assertions-other".into(),
-                name: "Other assertions".into(),
-                initial_layer: None,
-            },
+            new_space("team", "assertions-other", "Other assertions"),
         )
         .await
         .unwrap();

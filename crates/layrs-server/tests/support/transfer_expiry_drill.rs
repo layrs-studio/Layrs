@@ -1,6 +1,6 @@
 //! Real chronological expiry, using the production signer and SQL grants.
 //! Only this isolated fixture shortens a plan; production lifetime is unchanged.
-use crate::endpoint::Endpoint;
+use crate::endpoint::{Endpoint, applied};
 use axum::{
     Router,
     extract::Request,
@@ -9,7 +9,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
-use layrs_sync::v3::{FetchPlanResponse, LayerMutationMode, ReceiptStatus};
+use layrs_sync::v3::{FetchPlanResponse, LayerMutationMode};
 use sha2::{Digest, Sha256};
 use std::{
     path::Path,
@@ -168,13 +168,7 @@ pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint, probe: &Probe)
     std::fs::write(source.join("asset.bin"), &expected).unwrap();
     let workspace = NativeWorkspace::initialize(&source, "Expiry").unwrap();
     let provision = remote.provision(&workspace, "expiry", "expiry").unwrap();
-    assert_eq!(
-        remote
-            .publish(&workspace, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&workspace, LayerMutationMode::Advance));
     let target = root.join("expiry-clone");
     std::fs::create_dir(&target).unwrap();
     let client = server

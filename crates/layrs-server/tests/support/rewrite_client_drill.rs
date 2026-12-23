@@ -1,5 +1,5 @@
 //! A published squash is admitted separately, then selected by authorized Choose.
-use crate::endpoint::Endpoint;
+use crate::endpoint::{Endpoint, applied};
 use axum::{
     Router,
     extract::Request,
@@ -75,13 +75,7 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &LostResponse, server: &En
         .remote();
     assert!(member.bootstrap(&project.space_id).is_err());
     server.grant(&project.space_id, &account, "member");
-    assert_eq!(
-        remote
-            .publish(&a, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&a, LayerMutationMode::Advance));
     std::fs::write(aroot.join("history.txt"), b"first historical state").unwrap();
     a.capture().unwrap();
     let first = head(&a);
@@ -92,13 +86,7 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &LostResponse, server: &En
     std::fs::write(aroot.join("history.txt"), b"second historical state").unwrap();
     a.capture().unwrap();
     let second = head(&a);
-    assert_eq!(
-        remote
-            .publish(&a, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&a, LayerMutationMode::Advance));
     let b = remote
         .clone_into(&broot, &project.space_id, "Before published rewrite")
         .unwrap();
@@ -199,8 +187,7 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &LostResponse, server: &En
     assert_eq!(preview.discarded_heads, vec![second.clone()]);
     let preview: NativeChoosePreview =
         serde_json::from_slice(&serde_json::to_vec(&preview).unwrap()).unwrap();
-    let selected = remote.apply_choose(&preview).unwrap();
-    assert_eq!(selected.status, ReceiptStatus::Applied);
+    let selected = applied(remote.apply_choose(&preview));
     assert_eq!(remote.apply_choose(&preview).unwrap(), selected);
     let after = remote.bootstrap(&project.space_id).unwrap();
     assert_eq!(after.markers, before.markers);

@@ -1,4 +1,5 @@
 //! Real TLS contention: independent Stores sharing one observed Layer head.
+use crate::endpoint::applied;
 use layrs_client_core::native_scm::{NativeRemote, NativeRemoteError, NativeWorkspace};
 use layrs_store_local::scm_v1::checkout::CheckoutContent;
 use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
@@ -22,13 +23,7 @@ pub fn run(remote: &NativeRemote, root: &Path, lose_response: &AtomicBool) {
         let provision = remote
             .provision(&seed, "writer-tests", &format!("writers-{count}"))
             .unwrap();
-        assert_eq!(
-            remote
-                .publish(&seed, LayerMutationMode::Advance)
-                .unwrap()
-                .status,
-            ReceiptStatus::Applied
-        );
+        applied(remote.publish(&seed, LayerMutationMode::Advance));
         let mut clients = vec![];
         let mut expected_steps = BTreeSet::new();
         for index in 0..count {
@@ -134,13 +129,7 @@ pub fn run(remote: &NativeRemote, root: &Path, lose_response: &AtomicBool) {
             assert_eq!(&std::fs::read(directory.join(path)).unwrap(), content);
             assert!(workspace.working_diff().unwrap().is_empty());
             if receipt.status == ReceiptStatus::Rejected {
-                assert_eq!(
-                    remote
-                        .publish(workspace, LayerMutationMode::Integrate)
-                        .unwrap()
-                        .status,
-                    ReceiptStatus::Applied
-                );
+                applied(remote.publish(workspace, LayerMutationMode::Integrate));
             }
         }
         let state = remote.bootstrap(&provision.space_id).unwrap();

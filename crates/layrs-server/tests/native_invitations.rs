@@ -2,7 +2,7 @@
 #[path = "support/installation.rs"]
 mod installation;
 use axum::http::StatusCode;
-use installation::{Account, Installation};
+use installation::{Account, Installation, new_space};
 use layrs_store_server::v3::*;
 use layrs_sync::v3::PrincipalId;
 use serde_json::json;
@@ -20,13 +20,7 @@ async fn invitations_are_nominative_atomic_expiring_and_never_regrant_on_replay(
     let space = repo
         .provision_space(
             &alice_context,
-            &ProvisionSpaceRequest {
-                context_id: None,
-                workspace_slug: "invites".into(),
-                space_slug: "project".into(),
-                name: "Invitations".into(),
-                initial_layer: None,
-            },
+            &new_space("invites", "project", "Invitations"),
         )
         .await
         .unwrap()

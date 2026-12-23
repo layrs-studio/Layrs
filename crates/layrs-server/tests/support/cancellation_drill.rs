@@ -1,4 +1,5 @@
 //! Deterministic cancellation while a real authenticated TLS download is in flight.
+use crate::endpoint::applied;
 use axum::{
     Router,
     extract::Request,
@@ -8,7 +9,7 @@ use layrs_client_core::native_scm::{
     NativeRemote, NativeRemoteError, NativeTransferCancelStatus, NativeTransferControl,
     NativeWorkspace,
 };
-use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
+use layrs_sync::v3::LayerMutationMode;
 use std::{
     path::Path,
     sync::{
@@ -79,13 +80,7 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &Probe) {
     let project = remote
         .provision(&source, "cancellation", "cancellation")
         .unwrap();
-    assert_eq!(
-        remote
-            .publish(&source, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&source, LayerMutationMode::Advance));
     let control = NativeTransferControl::new();
     probe.arm();
     std::thread::scope(|scope| {
@@ -118,13 +113,7 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &Probe) {
         .unwrap();
     std::fs::write(source_root.join("contents.txt"), b"after cancellation").unwrap();
     source.capture().unwrap();
-    assert_eq!(
-        remote
-            .publish(&source, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&source, LayerMutationMode::Advance));
     let before = destination.state().unwrap();
     let control = NativeTransferControl::new();
     probe.arm();
@@ -192,13 +181,7 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &Probe) {
     // to replace that new user Operation after regaining its journal lock.
     std::fs::write(source_root.join("contents.txt"), b"third server revision").unwrap();
     source.capture().unwrap();
-    assert_eq!(
-        remote
-            .publish(&source, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&source, LayerMutationMode::Advance));
     let control = NativeTransferControl::new();
     probe.arm();
     std::thread::scope(|scope| {

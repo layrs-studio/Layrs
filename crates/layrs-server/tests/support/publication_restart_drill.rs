@@ -1,6 +1,6 @@
 //! Hard-kill client processes immediately before transaction dispatch and after
 //! the server commit, then replay the exact disk journal in a new process.
-use crate::endpoint::Endpoint;
+use crate::endpoint::{Endpoint, applied};
 use axum::{
     Router,
     extract::Request,
@@ -8,7 +8,7 @@ use axum::{
     response::Response,
 };
 use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
-use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
+use layrs_sync::v3::LayerMutationMode;
 use std::{
     path::Path,
     process::{Child, Command, Stdio},
@@ -101,13 +101,7 @@ pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint, probe: &Probe)
     std::fs::write(path.join("content"), b"initial").unwrap();
     let workspace = NativeWorkspace::initialize(&path, "Restart").unwrap();
     let provision = remote.provision(&workspace, "restart", "restart").unwrap();
-    assert_eq!(
-        remote
-            .publish(&workspace, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&workspace, LayerMutationMode::Advance));
     for phase in [1, 2] {
         let bytes = format!("phase {phase}: exact saved work");
         std::fs::write(path.join("content"), bytes.as_bytes()).unwrap();
@@ -192,11 +186,5 @@ pub fn child() {
     )
     .unwrap();
     let workspace = NativeWorkspace::open(root).unwrap();
-    assert_eq!(
-        remote
-            .publish(&workspace, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&workspace, LayerMutationMode::Advance));
 }

@@ -73,25 +73,13 @@ pub(super) fn run(
     let restore = admin
         .preview_stored_policy(workspace, &managed.current_policy_set_id)
         .unwrap();
-    assert_eq!(
-        admin
-            .apply_policy_preview(workspace, &restore)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(admin.apply_policy_preview(workspace, &restore));
     let permission = json!({"default":"deny","rules":[{"effect":"allow","selector":{"kind":"subtree","path":"public"}},{"effect":"deny","selector":{"kind":"exact","path":"public/blocked.txt"}}]});
     let rules = json!({"schemaVersion":"layrs.space-policy-rules.v3","rules":[],"pathPolicies":[{"principalIds":[principal],"read":permission,"write":permission}]});
     let preview = admin
         .preview_policy_rules(workspace, &serde_json::to_vec(&rules).unwrap())
         .unwrap();
-    assert_eq!(
-        admin
-            .apply_policy_preview(workspace, &preview)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(admin.apply_policy_preview(workspace, &preview));
     let base = reader.bootstrap(&read.space).unwrap();
     let clone_root = workspace
         .checkout_root()

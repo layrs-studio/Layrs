@@ -15,11 +15,11 @@ mod published_observations;
 mod webhook_drill;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
-use installation::{Account, Installation, api::Api};
+use installation::{Account, Installation, api::Api, new_space};
 use layrs_core::scm::*;
 use layrs_server::v3::*;
 use layrs_store_server::v3::{
-    CreateOrganisationRequest, OrganisationModeSettings, PgV3Repository, ProvisionSpaceRequest,
+    CreateOrganisationRequest, OrganisationModeSettings, PgV3Repository,
     UpdateOrganisationModeRequest,
 };
 use layrs_sync::v3::*;
@@ -141,13 +141,7 @@ async fn real_service_provision_upload_advance_replay_concurrency_fetch_and_revo
     let facade = server.facade(&repository);
     let alice = Account::new(&server.router(&repository), server.bootstrap().await);
     let principal = facade.authenticate_bearer(alice.token()).await.unwrap();
-    let create = || ProvisionSpaceRequest {
-        context_id: None,
-        workspace_slug: "team".into(),
-        space_slug: "project".into(),
-        name: "Project".into(),
-        initial_layer: None,
-    };
+    let create = || new_space("team", "project", "Project");
     let provisioned = facade.provision_space(&principal, create()).await.unwrap();
     assert_eq!(
         facade

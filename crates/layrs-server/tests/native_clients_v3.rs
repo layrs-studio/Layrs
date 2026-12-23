@@ -75,7 +75,7 @@ async fn server_restart_child() {
 fn publication_restart_child() {
     publication_restart_drill::child();
 }
-use endpoint::Endpoint;
+use endpoint::{Endpoint, applied};
 use installation::Installation;
 use layrs_client_core::native_scm::{NativeDevicePoll, NativeRemote, NativeWorkspace};
 use layrs_core::scm::OperationKind;
@@ -484,13 +484,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
                 .all(|op| !a_ops.contains(op.id()))
         );
         std::fs::write(aroot.join("docs/readme.txt"), b"alice update").unwrap();
-        assert_eq!(
-            remote
-                .publish(&a, LayerMutationMode::Advance)
-                .unwrap()
-                .status,
-            ReceiptStatus::Applied
-        );
+        applied(remote.publish(&a, LayerMutationMode::Advance));
         assert!(
             remote
                 .receive_with_faults(&b, &FailAt(MaterializationPoint::AfterPath))
@@ -510,13 +504,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
             b"alice update"
         );
         std::fs::write(aroot.join("docs/readme.txt"), b"alice committed receive").unwrap();
-        assert_eq!(
-            remote
-                .publish(&a, LayerMutationMode::Advance)
-                .unwrap()
-                .status,
-            ReceiptStatus::Applied
-        );
+        applied(remote.publish(&a, LayerMutationMode::Advance));
         assert!(
             remote
                 .receive_with_faults(&b, &FailAt(MaterializationPoint::AfterMetadata))
@@ -541,22 +529,10 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         std::fs::write(broot.join("bob.txt"), b"bob concurrent").unwrap();
         a.capture().unwrap();
         b.capture().unwrap();
-        assert_eq!(
-            remote
-                .publish(&a, LayerMutationMode::Advance)
-                .unwrap()
-                .status,
-            ReceiptStatus::Applied
-        );
+        applied(remote.publish(&a, LayerMutationMode::Advance));
         let rejected = remote.publish(&b, LayerMutationMode::Advance).unwrap();
         assert_eq!(rejected.status, ReceiptStatus::Rejected);
-        let integrated = remote.publish(&b, LayerMutationMode::Integrate).unwrap();
-        assert_eq!(
-            integrated.status,
-            ReceiptStatus::Applied,
-            "{:?}",
-            integrated.rejections
-        );
+        applied(remote.publish(&b, LayerMutationMode::Integrate));
         let received = remote.receive(&b).unwrap();
         assert!(received.divergent && !received.materialized);
         assert_eq!(
@@ -611,13 +587,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
             .unwrap();
         let merged = a.accept_merge(&preview).unwrap();
         assert!(merged.materialized && merged.conflict_ids.is_empty());
-        let published = remote.publish(&a, LayerMutationMode::Advance).unwrap();
-        assert_eq!(
-            published.status,
-            ReceiptStatus::Applied,
-            "{:?}",
-            published.rejections
-        );
+        let published = applied(remote.publish(&a, LayerMutationMode::Advance));
         assert!(
             published
                 .accepted_products
@@ -655,13 +625,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         let later_release = a
             .create_release("2.0.0", "reference-only publication")
             .unwrap();
-        let references = remote.publish(&a, LayerMutationMode::Advance).unwrap();
-        assert_eq!(
-            references.status,
-            ReceiptStatus::Applied,
-            "{:?}",
-            references.rejections
-        );
+        let references = applied(remote.publish(&a, LayerMutationMode::Advance));
         assert_eq!(references.accepted_products.len(), 2);
         assert!(references.accepted_step_ids.is_empty());
         assert!(
@@ -710,13 +674,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
                 "terminal epoch rejection must release pending publication"
             );
             remote.receive(&a).unwrap();
-            assert_eq!(
-                remote
-                    .publish(&a, LayerMutationMode::Advance)
-                    .unwrap()
-                    .status,
-                ReceiptStatus::Applied
-            );
+            applied(remote.publish(&a, LayerMutationMode::Advance));
             product_drill::protected_releases(
                 &alice,
                 &pending["pending"],

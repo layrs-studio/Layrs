@@ -286,13 +286,7 @@ pub(super) fn run(
     let revoke = admin
         .preview_policy_rules(workspace, &serde_json::to_vec(&rules).unwrap())
         .unwrap();
-    assert_eq!(
-        admin
-            .apply_policy_preview(workspace, &revoke)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(admin.apply_policy_preview(workspace, &revoke));
     let revoked = reader.bootstrap(&read.space).unwrap();
     assert!(revoked.authorization_epoch > after.authorization_epoch);
     let access_response = read.post("projection/access", &access_request);
@@ -310,13 +304,7 @@ pub(super) fn run(
     let restore = admin
         .preview_stored_policy(workspace, &active_policy)
         .unwrap();
-    assert_eq!(
-        admin
-            .apply_policy_preview(workspace, &restore)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(admin.apply_policy_preview(workspace, &restore));
     // Regrant does not turn a durable rejected intent into a new publication.
     assert_eq!(reader.submit_path_patch(&prepared).unwrap(), rejected);
     let restored = reader.bootstrap(&read.space).unwrap();

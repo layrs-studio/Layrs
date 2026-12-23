@@ -1,3 +1,4 @@
+use crate::endpoint::applied;
 use layrs_client_core::native_scm::NativeRemote;
 use layrs_core::scm::{SpaceId, StepId};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -40,7 +41,7 @@ pub fn large_file(
 ) {
     use layrs_client_core::native_scm::NativeWorkspace;
     use layrs_store_local::scm_v1::checkout::CheckoutContent;
-    use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
+    use layrs_sync::v3::LayerMutationMode;
     let directory = root.join("transfer-large-file");
     std::fs::create_dir(&directory).unwrap();
     let mut file = std::fs::File::create(directory.join("asset.bin")).unwrap();
@@ -55,10 +56,7 @@ pub fn large_file(
     let provision = remote
         .provision(&workspace, "transfer-tests", "asset")
         .unwrap();
-    let receipt = remote
-        .publish(&workspace, LayerMutationMode::Advance)
-        .unwrap();
-    assert_eq!(receipt.status, ReceiptStatus::Applied);
+    applied(remote.publish(&workspace, LayerMutationMode::Advance));
     let step = workspace.state().unwrap().view.layer_heads()[0].step_ids()[0].clone();
     // Native capture currently chunks files at 64 KiB. Select a chunk rather
     // than the small Step/Tree/manifest that precedes it in this fetch.

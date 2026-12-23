@@ -1,4 +1,4 @@
-use crate::endpoint::{Endpoint, ok};
+use crate::endpoint::{Endpoint, applied, ok};
 use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
 use layrs_core::scm::StepId;
 use layrs_sync::v3::*;
@@ -29,13 +29,7 @@ pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint) {
     let project = remote
         .provision(&workspace, "fetch-pagination", "fetch-pagination")
         .unwrap();
-    assert_eq!(
-        remote
-            .publish(&workspace, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&workspace, LayerMutationMode::Advance));
     let url = format!("/v3/spaces/{}/fetch-plans", project.space_id);
     let claims= [&second,&first].map(|id|json!({"kind":"object","object":{"kind":"step","objectId":id},"root":{"kind":"step","stepId":second},"repoPath":null}));
     let mut request = json!({"protocol":"layrs.sync.v3","type":"fetchPlanRequest","spaceId":project.space_id,"clientId":"client:pagination-fixture","requestId":format!("request:{}",uuid::Uuid::new_v4()),"claims":claims,"pageCursor":null,"maxObjects":1});

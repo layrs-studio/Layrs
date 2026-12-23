@@ -3,7 +3,7 @@
 #[path = "support/installation.rs"]
 mod installation;
 use axum::http::StatusCode;
-use installation::{Account, Installation, api::Api};
+use installation::{Account, Installation, api::Api, new_space};
 use layrs_core::scm::SpaceId;
 use layrs_server::identity::random_secret;
 use layrs_store_server::v3::*;
@@ -93,13 +93,7 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
 
     let provision = |context: PrincipalContext, workspace: &str, slug: &str, name: &str| {
         let repo = repo.clone();
-        let request = ProvisionSpaceRequest {
-            context_id: None,
-            workspace_slug: workspace.into(),
-            space_slug: slug.into(),
-            name: name.into(),
-            initial_layer: None,
-        };
+        let request = new_space(workspace, slug, name);
         async move {
             repo.provision_space(&context, &request)
                 .await

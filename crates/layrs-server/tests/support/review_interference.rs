@@ -93,13 +93,11 @@ pub(super) async fn run(
         let provision = facade
             .provision_space(
                 principal,
-                ProvisionSpaceRequest {
-                    workspace_slug: "team".into(),
-                    space_slug: format!("review-interference-{case}"),
-                    name: format!("Review interference: {case}"),
-                    initial_layer: None,
-                    context_id: None,
-                },
+                new_space(
+                    "team",
+                    &format!("review-interference-{case}"),
+                    &format!("Review interference: {case}"),
+                ),
             )
             .await
             .unwrap();

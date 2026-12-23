@@ -1,6 +1,7 @@
+use crate::endpoint::applied;
 use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
 use layrs_core::scm::{ConflictId, FileId, LayerId, ObjectId, WorktreeStatus};
-use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
+use layrs_sync::v3::LayerMutationMode;
 use std::{collections::BTreeMap, path::Path};
 
 pub fn shared_revert(
@@ -16,26 +17,14 @@ pub fn shared_revert(
     let original = a
         .create_marker("before-shared-revert", "retain original published change")
         .unwrap();
-    assert_eq!(
-        remote
-            .publish(a, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(a, LayerMutationMode::Advance));
     assert!(remote.receive(b).unwrap().materialized);
     assert_eq!(std::fs::read(broot.join(name)).unwrap(), [0, 255, 10]);
     let inverse = b.preview_revert(original.target_step_id(), None).unwrap();
     assert!(inverse.conflicts().is_empty());
     b.apply_rewrite(&inverse).unwrap();
     assert!(!broot.join(name).exists());
-    assert_eq!(
-        remote
-            .publish(b, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(b, LayerMutationMode::Advance));
     assert!(remote.receive(a).unwrap().materialized);
     assert!(!aroot.join(name).exists());
     assert_eq!(
@@ -66,20 +55,8 @@ pub fn run(
     std::fs::write(broot.join("docs/readme.txt"), b"bob conflict").unwrap();
     a.capture().unwrap();
     b.capture().unwrap();
-    assert_eq!(
-        remote
-            .publish(a, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
-    assert_eq!(
-        remote
-            .publish(b, LayerMutationMode::Integrate)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(a, LayerMutationMode::Advance));
+    applied(remote.publish(b, LayerMutationMode::Integrate));
     assert!(remote.receive(a).unwrap().divergent);
     let heads = a
         .state()
@@ -106,13 +83,7 @@ pub fn run(
     assert_eq!(preview.plan().conflicts().len(), 1);
     let accepted = a.accept_merge(&preview).unwrap();
     assert!(!accepted.materialized);
-    let published = remote.publish(a, LayerMutationMode::Advance).unwrap();
-    assert_eq!(
-        published.status,
-        ReceiptStatus::Applied,
-        "{:?}",
-        published.rejections
-    );
+    let published = applied(remote.publish(a, LayerMutationMode::Advance));
     assert!(
         published
             .accepted_products
@@ -155,13 +126,7 @@ pub fn run(
         .unwrap();
     let result = b.accept_conflict_resolution(&resolution).unwrap();
     assert!(result.materialized && result.conflict_ids.is_empty());
-    let published = remote.publish(b, LayerMutationMode::Advance).unwrap();
-    assert_eq!(
-        published.status,
-        ReceiptStatus::Applied,
-        "{:?}",
-        published.rejections
-    );
+    applied(remote.publish(b, LayerMutationMode::Advance));
     assert!(remote.receive(a).unwrap().materialized);
     assert_eq!(
         std::fs::read(aroot.join("docs/readme.txt")).unwrap(),

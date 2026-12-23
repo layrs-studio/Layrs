@@ -125,6 +125,17 @@ pub fn variables(name: &str, root: &Path, extra: &[(&str, &str)]) -> BTreeMap<St
     variables
 }
 
+/// A Space without its first Layer. A missing Workspace is created with it.
+pub fn new_space(workspace: &str, slug: &str, name: &str) -> ProvisionSpaceRequest {
+    ProvisionSpaceRequest {
+        context_id: None,
+        workspace_slug: workspace.into(),
+        space_slug: slug.into(),
+        name: name.into(),
+        initial_layer: None,
+    }
+}
+
 /// The repository the server binary opens for `config`.
 pub async fn repository(pool: &PgPool, config: &ServerConfig) -> PgV3Repository {
     let cas = Arc::new(CatalogedFsCas::new(

@@ -3,10 +3,10 @@ mod adversarial;
 #[path = "semantic_review_drill.rs"]
 mod review;
 // Real pinned WASM -> TLS -> independent Store -> partial/final resolution.
-use crate::endpoint::Endpoint;
+use crate::endpoint::{Endpoint, applied};
 use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
 use layrs_core::scm::{ConflictId, ObjectId};
-use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
+use layrs_sync::v3::LayerMutationMode;
 use layrs_weave::{graph_merge::ConflictBlockResolution, reconciliation::*, wasm_host::*};
 use std::{collections::BTreeMap, path::Path};
 
@@ -125,13 +125,7 @@ pub fn run(
         serde_json::from_slice(&std::fs::read(a.store_root().join("native-remote.json")).unwrap())
             .unwrap();
     let seed = serde_json::from_value(binding["pending"].clone()).unwrap();
-    let publish = remote.publish(&a, LayerMutationMode::Advance).unwrap();
-    assert_eq!(
-        publish.status,
-        ReceiptStatus::Applied,
-        "{:?}",
-        publish.rejections
-    );
+    applied(remote.publish(&a, LayerMutationMode::Advance));
     adversarial::run(remote, server, &seed, &initial);
     let mut review = review::Review::start(remote, server, &seed, review_layer, &accepted.step_id);
     let b = remote
@@ -144,13 +138,7 @@ pub fn run(
         .unwrap();
     let partial_result = b.accept_conflict_resolution(&preview).unwrap();
     assert!(!partial_result.materialized);
-    let published = remote.publish(&b, LayerMutationMode::Advance).unwrap();
-    assert_eq!(
-        published.status,
-        ReceiptStatus::Applied,
-        "{:?}",
-        published.rejections
-    );
+    applied(remote.publish(&b, LayerMutationMode::Advance));
     adversarial::reject_rollback(remote, server, &seed, partial_result.step_id.clone());
     review.partial(remote, &partial_result.step_id);
     drop(b);
@@ -167,13 +155,7 @@ pub fn run(
     let final_result = b.accept_conflict_resolution(&preview).unwrap();
     assert!(final_result.materialized);
     assert_eq!(std::fs::read(broot.join("code.ts")).unwrap(), original);
-    let published = remote.publish(&b, LayerMutationMode::Advance).unwrap();
-    assert_eq!(
-        published.status,
-        ReceiptStatus::Applied,
-        "{:?}",
-        published.rejections
-    );
+    applied(remote.publish(&b, LayerMutationMode::Advance));
     assert!(remote.receive(&a).unwrap().materialized);
     assert_eq!(std::fs::read(aroot.join("code.ts")).unwrap(), original);
     assert!(a.layer_conflicts(&layer).unwrap().is_empty());

@@ -149,16 +149,7 @@ pub async fn run(
     principal: &AuthenticatedPrincipal,
 ) {
     let provision = facade
-        .provision_space(
-            principal,
-            ProvisionSpaceRequest {
-                context_id: None,
-                workspace_slug: "team".into(),
-                space_slug: "policy-roots".into(),
-                name: "Policy roots".into(),
-                initial_layer: None,
-            },
-        )
+        .provision_space(principal, new_space("team", "policy-roots", "Policy roots"))
         .await
         .unwrap();
     let space = &provision.space_id;

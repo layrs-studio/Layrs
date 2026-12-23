@@ -1,5 +1,6 @@
 //! Real server process death, with persistent PostgreSQL/CAS and exact receipt replay.
 //! Gates belong only to this fixture; production transaction code is unchanged.
+use crate::endpoint::applied;
 use axum::{
     extract::Request,
     middleware::{self, Next},
@@ -10,7 +11,7 @@ use layrs_store_server::v3::{
     CapabilityCodec, CasLimits, CatalogedFsCas, EventCursorCodec, FsServerCas, PgPolicyAuthorizer,
     PgV3Repository,
 };
-use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
+use layrs_sync::v3::LayerMutationMode;
 use serde::{Deserialize, Serialize};
 use std::{
     io::{BufRead, Read, Write},
@@ -253,13 +254,7 @@ pub fn run(mut settings: Settings, token: String, root: &Path) {
     let provision = remote
         .provision(&workspace, "server-restart", "server-restart")
         .unwrap();
-    assert_eq!(
-        remote
-            .publish(&workspace, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&workspace, LayerMutationMode::Advance));
     let mut baseline = remote
         .bootstrap(&provision.space_id)
         .unwrap()
@@ -328,10 +323,7 @@ pub fn run(mut settings: Settings, token: String, root: &Path) {
             baseline + u64::from(phase == 2)
         );
         let reopened = NativeWorkspace::open(root).unwrap();
-        let receipt = remote
-            .publish(&reopened, LayerMutationMode::Advance)
-            .unwrap();
-        assert_eq!(receipt.status, ReceiptStatus::Applied);
+        applied(remote.publish(&reopened, LayerMutationMode::Advance));
         let persisted = journal(&reopened);
         assert!(persisted["pending"].is_null());
         assert_eq!(
@@ -441,13 +433,7 @@ fn download_restart(
     let server = Server::start(settings);
     let remote =
         NativeRemote::with_trusted_ca(&settings.origin, token, settings.ca.as_bytes()).unwrap();
-    assert_eq!(
-        remote
-            .publish(workspace, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(workspace, LayerMutationMode::Advance));
     drop(server);
     let target = root.with_extension("download-target");
     let cache = root.with_extension("download-cache");

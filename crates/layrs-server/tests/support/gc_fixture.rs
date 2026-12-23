@@ -1,4 +1,4 @@
-use crate::installation::{Database, PASSWORD, facade, identity, repository, variables};
+use crate::installation::{Database, PASSWORD, facade, identity, new_space, repository, variables};
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use layrs_core::scm::*;
@@ -73,16 +73,7 @@ impl Fixture {
             .await
             .unwrap();
         let provision = facade
-            .provision_space(
-                &principal,
-                ProvisionSpaceRequest {
-                    context_id: None,
-                    workspace_slug: "gc".into(),
-                    space_slug: "project".into(),
-                    name: "GC roots".into(),
-                    initial_layer: None,
-                },
-            )
+            .provision_space(&principal, new_space("gc", "project", "GC roots"))
             .await
             .unwrap();
         let initial = facade

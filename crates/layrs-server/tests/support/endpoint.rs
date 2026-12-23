@@ -1,5 +1,5 @@
 //! The HTTPS server under test, as one signed-in account reaches it.
-use layrs_client_core::native_scm::NativeRemote;
+use layrs_client_core::native_scm::{NativeRemote, NativeRemoteError};
 use layrs_core::scm::{ObjectId, SpaceId};
 use layrs_sync::v3::*;
 use reqwest::blocking::{Client, RequestBuilder, Response};
@@ -149,6 +149,17 @@ impl Endpoint {
         assert_eq!(bytes, replay, "{context}: exact replay of the receipt");
         receipt
     }
+}
+
+/// The receipt of a transaction the server applied.
+#[track_caller]
+pub fn applied(
+    receipt: Result<SyncTransactionReceipt, NativeRemoteError>,
+) -> SyncTransactionReceipt {
+    let receipt = receipt.unwrap();
+    let rejections = &receipt.rejections;
+    assert_eq!(receipt.status, ReceiptStatus::Applied, "{rejections:?}");
+    receipt
 }
 
 /// The JSON body of a success.

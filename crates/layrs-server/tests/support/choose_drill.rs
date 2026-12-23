@@ -137,13 +137,7 @@ pub async fn run(
     let provision = facade
         .provision_space(
             principal,
-            ProvisionSpaceRequest {
-                context_id: None,
-                workspace_slug: "team".into(),
-                space_slug: "choose-heads".into(),
-                name: "Choose exact heads".into(),
-                initial_layer: None,
-            },
+            new_space("team", "choose-heads", "Choose exact heads"),
         )
         .await
         .unwrap();

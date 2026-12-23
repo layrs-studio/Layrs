@@ -1,7 +1,7 @@
 //! Real TLS operator preview/apply, uncertain result recovery and exact managed restore.
 #[path = "policy_replacement_drill.rs"]
 mod replacement;
-use crate::endpoint::{Endpoint, ok};
+use crate::endpoint::{Endpoint, applied, ok};
 use layrs_client_core::native_scm::{NativePolicyPreview, NativeRemote, NativeWorkspace};
 use layrs_sync::v3::{LayerMutationMode, ReceiptStatus, RejectionCode};
 use serde_json::{Value, json};
@@ -19,13 +19,7 @@ pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint, lose: &AtomicB
     let a = NativeWorkspace::initialize(&aroot, "Policy operator").unwrap();
     let project = remote.provision(&a, "policy-client", "operator").unwrap();
     let initial = remote.bootstrap(&project.space_id).unwrap();
-    assert_eq!(
-        remote
-            .publish(&a, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&a, LayerMutationMode::Advance));
     let b = remote
         .clone_into(&broot, &project.space_id, "Other checkout")
         .unwrap();
@@ -120,8 +114,7 @@ pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint, lose: &AtomicB
         other.apply_policy_preview(&a, &preview).is_err(),
         "pending intent cannot move between accounts"
     );
-    let receipt = remote.apply_policy_preview(&a, &recovered).unwrap();
-    assert_eq!(receipt.status, ReceiptStatus::Applied);
+    let receipt = applied(remote.apply_policy_preview(&a, &recovered));
     assert_eq!(
         remote.apply_policy_preview(&a, &preview).unwrap(),
         receipt,
@@ -138,10 +131,7 @@ pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint, lose: &AtomicB
     let restore = remote
         .preview_stored_policy(&a, &managed.current_policy_set_id)
         .unwrap();
-    assert_eq!(
-        remote.apply_policy_preview(&a, &restore).unwrap().status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.apply_policy_preview(&a, &restore));
     assert_eq!(ok::<Value>(server.get(&management))["mode"], "managed");
     let checkpoint = std::fs::read(a.store_root().join("native-remote.json")).unwrap();
     let rule_document = json!({"schemaVersion":"layrs.space-policy-rules.v1","rules":[{"effect":"deny","principalIds":[initial.principal_id],"actions":["object.plan_upload"]}]});
@@ -190,8 +180,7 @@ pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint, lose: &AtomicB
         serde_jcs::to_vec(&recovered).unwrap(),
         serde_jcs::to_vec(&inline).unwrap()
     );
-    let receipt = remote.apply_policy_preview(&a, &recovered).unwrap();
-    assert_eq!(receipt.status, ReceiptStatus::Applied);
+    let receipt = applied(remote.apply_policy_preview(&a, &recovered));
     assert_eq!(
         remote.apply_policy_preview(&a, &inline).unwrap(),
         receipt,
@@ -200,21 +189,12 @@ pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint, lose: &AtomicB
     let restore_rules = remote
         .preview_stored_policy(&a, &managed.current_policy_set_id)
         .unwrap();
-    assert_eq!(
-        remote
-            .apply_policy_preview(&a, &restore_rules)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.apply_policy_preview(&a, &restore_rules));
     let v2 = json!({"schemaVersion":"layrs.space-policy-rules.v2","rules":[],"contentPolicies":[{"principalIds":[account["principalId"]],"default":"deny","rules":[{"effect":"allow","selector":{"kind":"exact","path":"retained.txt"}}]}]});
     let preview_v2 = remote
         .preview_policy_rules(&a, &serde_json::to_vec(&v2).unwrap())
         .unwrap();
-    assert_eq!(
-        remote.apply_policy_preview(&a, &preview_v2).unwrap().status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.apply_policy_preview(&a, &preview_v2));
     assert!(
         other
             .bootstrap(&project.space_id)
@@ -225,13 +205,7 @@ pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint, lose: &AtomicB
     let restore_rules = remote
         .preview_stored_policy(&a, &managed.current_policy_set_id)
         .unwrap();
-    assert_eq!(
-        remote
-            .apply_policy_preview(&a, &restore_rules)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.apply_policy_preview(&a, &restore_rules));
     assert!(
         other
             .bootstrap(&project.space_id)

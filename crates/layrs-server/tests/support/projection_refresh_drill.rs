@@ -135,13 +135,7 @@ pub(super) fn run(
     let preview = admin
         .preview_policy_rules(workspace, &serde_json::to_vec(&rules).unwrap())
         .unwrap();
-    assert_eq!(
-        admin
-            .apply_policy_preview(workspace, &preview)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(admin.apply_policy_preview(workspace, &preview));
     assert!(
         reader
             .apply_projection_restore(&store, &stale_restore)
@@ -166,13 +160,7 @@ pub(super) fn run(
     let restore = admin
         .preview_stored_policy(workspace, &before_revoke.current_policy_set_id)
         .unwrap();
-    assert_eq!(
-        admin
-            .apply_policy_preview(workspace, &restore)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(admin.apply_policy_preview(workspace, &restore));
     let restored = reader.receive_projection(&store, layer).unwrap();
     assert_eq!(
         restored

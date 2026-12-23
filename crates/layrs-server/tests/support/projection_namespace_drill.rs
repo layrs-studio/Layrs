@@ -242,13 +242,7 @@ pub(super) fn run(
     let policy = admin
         .preview_policy_rules(workspace, &serde_json::to_vec(&rules).unwrap())
         .unwrap();
-    assert_eq!(
-        admin
-            .apply_policy_preview(workspace, &policy)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(admin.apply_policy_preview(workspace, &policy));
     let before = store.state().unwrap();
     assert!(
         reader.apply_projection_namespace(store, &preview).is_err(),
@@ -259,13 +253,7 @@ pub(super) fn run(
     let restore = admin
         .preview_stored_policy(workspace, &before_policy.current_policy_set_id)
         .unwrap();
-    assert_eq!(
-        admin
-            .apply_policy_preview(workspace, &restore)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(admin.apply_policy_preview(workspace, &restore));
     eprintln!(
         "HTTPS partial namespace: empty create/capture/publication, journaled move/publication, reserved paths/aliases, external collision preservation and stale policy refusal PASS"
     );

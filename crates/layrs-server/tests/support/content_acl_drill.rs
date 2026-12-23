@@ -1,5 +1,5 @@
 //! Actual HTTPS content ACLs, including aliases and no local checkout mutation.
-use crate::endpoint::{Endpoint, ok};
+use crate::endpoint::{Endpoint, applied, ok};
 use layrs_client_core::native_scm::{NativeRemote, NativeTransferControl, NativeWorkspace};
 use layrs_core::scm::{
     FileId, ObjectId, RepoPath, SpaceId, Step, StepId, Timestamp, Tree, TreeEntryTarget,
@@ -212,13 +212,7 @@ pub fn run(
     std::fs::write(aroot.join("public/conflict.bin"), [0, 255, 0]).unwrap();
     let a = NativeWorkspace::initialize(&aroot, "Content ACL fixture").unwrap();
     let provision = remote.provision(&a, "content-acl", "acl").unwrap();
-    assert_eq!(
-        remote
-            .publish(&a, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&a, LayerMutationMode::Advance));
     let admin = Http {
         server: server.clone(),
         space: provision.space_id.clone(),
@@ -273,13 +267,7 @@ pub fn run(
         .unwrap();
     let merge = a.accept_merge(&preview).unwrap();
     assert_eq!(merge.conflict_ids.len(), 1);
-    assert_eq!(
-        remote
-            .publish(&a, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&a, LayerMutationMode::Advance));
     let bootstrap = remote.bootstrap(&provision.space_id).unwrap();
     assert!(
         serde_json::to_value(&bootstrap)

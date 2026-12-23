@@ -1,8 +1,8 @@
 //! An HTTPS project created by the Web API has no published Step yet.
-use crate::endpoint::{Endpoint, ok};
+use crate::endpoint::{Endpoint, applied, ok};
 use layrs_client_core::native_scm::NativeTransferControl;
 use layrs_core::scm::{LayerKind, SpaceId};
-use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
+use layrs_sync::v3::LayerMutationMode;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -126,13 +126,7 @@ pub(super) fn run(server: &Endpoint, root: &Path) -> SpaceId {
     std::fs::write(first_root.join("hello.txt"), b"created after Web clone").unwrap();
     first.capture().unwrap();
     let captured = first.state().unwrap().view.layer_heads()[0].step_ids()[0].clone();
-    let published = remote.publish(&first, LayerMutationMode::Advance).unwrap();
-    assert_eq!(
-        published.status,
-        ReceiptStatus::Applied,
-        "{:?}",
-        published.rejections
-    );
+    let published = applied(remote.publish(&first, LayerMutationMode::Advance));
     assert!(
         published
             .accepted_step_ids
@@ -187,15 +181,7 @@ pub(super) fn run(server: &Endpoint, root: &Path) -> SpaceId {
         .clone_into(&publish_root, &empty_space, "Empty publish only")
         .unwrap();
     let genesis = publish_checkout.state().unwrap().view.layer_heads()[0].step_ids()[0].clone();
-    let empty_publish = remote
-        .publish(&publish_checkout, LayerMutationMode::Advance)
-        .unwrap();
-    assert_eq!(
-        empty_publish.status,
-        ReceiptStatus::Applied,
-        "{:?}",
-        empty_publish.rejections
-    );
+    let empty_publish = applied(remote.publish(&publish_checkout, LayerMutationMode::Advance));
     assert!(empty_publish.accepted_step_ids.contains(&genesis));
     assert_eq!(
         remote.bootstrap(&empty_space).unwrap().layers[0].head_step_ids,

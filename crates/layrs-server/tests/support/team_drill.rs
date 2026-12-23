@@ -351,13 +351,7 @@ pub async fn run(
     let other = facade
         .provision_space(
             principal,
-            ProvisionSpaceRequest {
-                context_id: None,
-                workspace_slug: "team".into(),
-                space_slug: "teams-isolated".into(),
-                name: "Isolated Teams".into(),
-                initial_layer: None,
-            },
+            new_space("team", "teams-isolated", "Isolated Teams"),
         )
         .await
         .unwrap();

@@ -1,5 +1,5 @@
 //! Authenticated unchanged receive: real TLS requests, immutable witness and races.
-use crate::endpoint::{Endpoint, ok};
+use crate::endpoint::{Endpoint, applied, ok};
 use axum::{
     Router,
     extract::Request,
@@ -106,13 +106,7 @@ pub fn run(
     std::fs::write(source_root.join("contents.txt"), b"unchanged bytes").unwrap();
     let source = NativeWorkspace::initialize(&source_root, "Unchanged source").unwrap();
     let project = remote.provision(&source, "unchanged", "unchanged").unwrap();
-    assert_eq!(
-        remote
-            .publish(&source, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&source, LayerMutationMode::Advance));
     let clone = remote
         .clone_into(&dest, &project.space_id, "Unchanged clone")
         .unwrap();
@@ -265,13 +259,7 @@ pub fn run(
     // Obtain a new witnessed receive by publishing an actual change.
     std::fs::write(source_root.join("contents.txt"), b"new remote bytes").unwrap();
     source.capture().unwrap();
-    assert_eq!(
-        remote
-            .publish(&source, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&source, LayerMutationMode::Advance));
     remote.receive(&clone).unwrap();
     probe.hold_second();
     std::thread::scope(|scope| {
