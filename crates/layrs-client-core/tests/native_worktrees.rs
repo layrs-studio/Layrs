@@ -1,6 +1,6 @@
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::*;
-use layrs_store::scm::ScmReader;
+use layrs_store::scm::{ScmReader, StoreObjectId};
 use layrs_store_local::scm_v1::{self, NativeScmRepository};
 use std::{fs, io, path::PathBuf, sync::Barrier};
 
@@ -150,6 +150,7 @@ fn concurrent_different_worktrees_preserve_both_operation_histories() {
     let fixture = Fixture::new();
     let primary = fixture.primary();
     let state = own_state(&primary);
+    let initial = primary.state().unwrap().operation.id().clone();
     let secondary = primary
         .create_worktree(
             fixture.directory("secondary"),
@@ -157,6 +158,11 @@ fn concurrent_different_worktrees_preserve_both_operation_histories() {
             state.base_step_id().unwrap(),
         )
         .unwrap();
+    // The View from before this Worktree existed is never restored over it.
+    let created = secondary.state().unwrap().operation.id().clone();
+    let refusal = secondary.preview_restore_operation(&initial).err().unwrap();
+    assert!(refusal.to_string().contains("affect another Worktree"));
+    assert_eq!(secondary.state().unwrap().operation.id(), &created);
     let root_a = primary.checkout_root().unwrap();
     let root_b = secondary.checkout_root().unwrap();
     fs::write(root_a.join("same.txt"), b"concurrent left").unwrap();
@@ -194,17 +200,44 @@ fn concurrent_different_worktrees_preserve_both_operation_histories() {
         (a_job.join().unwrap(), b_job.join().unwrap())
     });
     assert_ne!(outcomes.0.is_ok(), outcomes.1.is_ok());
-    let error = if let Err(e) = &outcomes.0 {
-        e
-    } else {
-        outcomes.1.as_ref().unwrap_err()
+    let (error, winner, loser, refused) = match &outcomes {
+        (Err(e), _) => (e, &secondary, &primary, &a),
+        (_, Err(e)) => (e, &primary, &secondary, &b),
+        _ => unreachable!(),
     };
     assert_eq!(error.code(), "cas_mismatch");
+    let repository = NativeScmRepository::new(primary.store_root());
+    let won = winner.state().unwrap();
+    assert_ne!(won.operation.id(), loser.state().unwrap().operation.id());
+    // The refused capture adds no head. The secondary's creation is one until
+    // its own capture replaces it.
+    let mut expected = vec![won.operation.id().clone()];
+    if outcomes.0.is_ok() {
+        expected.push(created);
+    }
+    expected.sort();
+    assert_eq!(
+        repository.operation_heads(won.space.id()).unwrap(),
+        expected
+    );
+    assert!(!repository
+        .object_admitted_to_space(
+            &StoreObjectId::Step(refused.step_id().clone()),
+            won.space.id()
+        )
+        .unwrap());
+    assert_eq!(
+        fs::read(root_a.join("same.txt")).unwrap(),
+        b"concurrent left"
+    );
+    assert_eq!(
+        fs::read(root_b.join("same.txt")).unwrap(),
+        b"concurrent right"
+    );
     // Re-read and recapture the rejected Worktree, preserving the accepted one.
     let left = captured(&primary);
     let right = captured(&secondary);
     assert_ne!(left, right);
-    let repository = NativeScmRepository::new(primary.store_root());
     let heads = repository
         .operation_heads(primary.state().unwrap().space.id())
         .unwrap();
