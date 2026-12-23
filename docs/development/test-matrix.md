@@ -2,7 +2,7 @@
 
 Revue le 6 octobre 2026 à partir de `package.json`, des scripts et des suites.
 Cette matrice indique les contrôles disponibles, pas leur dernier résultat.
-Les preuves sont dans [l’état courant](../STATUS.md) et le
+Le périmètre livré est dans [l’état courant](../STATUS.md) et le
 [registre UI](../design/redesign/03-delivery.md).
 
 | Périmètre | Commande | Portée |

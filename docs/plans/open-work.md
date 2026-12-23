@@ -1,8 +1,7 @@
 # Travail ouvert
 
-Seule liste des travaux et qualifications ouverts. Un point terminé est retiré
-de cette page, et le document qui décrit le comportement est mis à jour dans le
-même commit. Le Store et le moteur sont décrits en anglais, comme leur code.
+Liste des travaux et des qualifications ouverts. Un point terminé est retiré de
+cette page. Le Store et le moteur sont décrits en anglais, comme leur code.
 
 ## Qualification et distribution
 

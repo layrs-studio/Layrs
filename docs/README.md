@@ -1,11 +1,10 @@
 # Documentation Layrs
 
-Point d’entrée mis à jour le 5 octobre 2026. Les documents ci-dessous décrivent
-les sources actuelles ; les rapports datés décrivent uniquement leurs essais.
+Ces documents décrivent les sources actuelles.
 
 | Besoin | Document de référence |
 | --- | --- |
-| État du projet, prochaine étape, validations et limites | [État courant](STATUS.md) |
+| État du projet, prochaine étape et limites | [État courant](STATUS.md) |
 | Démarrer le serveur et le Web | [Serveur local](development/local-server.md) |
 | Créer un projet, installer et choisir des lenses | [Guide projets et lenses](guides/projects-and-lenses.md) |
 | Paquets, signatures, routes et limites des lenses | [Contrat de distribution](contracts/lens-distribution-v1.md) |
@@ -18,7 +17,6 @@ les sources actuelles ; les rapports datés décrivent uniquement leurs essais.
 | Projections partielles, familles partagées et placeholders | [Contrat](contracts/partial-projections.md) |
 | Identité visuelle et parcours attendus | [Refonte](design/redesign/README.md) |
 | Couverture réellement livrée de la refonte | [Registre de livraison](design/redesign/03-delivery.md) |
-| Preuves de la livraison L6, antérieures au chantier lenses | [Qualification L6](design/redesign/04-qualification-l6.md) |
 | Limites du moteur et qualification de distribution | [Travail ouvert](plans/open-work.md) |
 | Documents et scripts retirés | [Archive](archive.md) |
 | Exploiter une instance | [Auto-hébergement](../deploy/selfhost/README.md) |
@@ -28,8 +26,6 @@ livrée que si le registre de livraison le confirme. Les ADR et contrats
 versionnés conservent leur rôle technique ; leur numéro de version n’est pas
 le statut de la livraison.
 
-Les journaux de `plans/pme/journal/`, les mesures datées et les anciens points
-de reprise sont des **archives de preuves**. Leurs réussites et leurs échecs
-restent datés ; ils ne qualifient pas automatiquement les sources actuelles.
-Un nouvel état doit modifier `STATUS.md` et le registre concerné, sans ajouter
-une deuxième « tâche courante » sous un ancien checkpoint.
+Un nouvel état modifie `STATUS.md`, le registre concerné ou le travail ouvert. Une
+décision qui engage le code va dans un ADR ou dans le journal du conseil. Les
+anciens journaux, mesures et points de reprise sont dans l'[archive](archive.md).

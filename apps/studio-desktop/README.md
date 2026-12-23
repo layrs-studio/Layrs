@@ -50,6 +50,3 @@ disposable PostgreSQL; credentials must stay outside screenshots and traces.
 
 `pnpm test:tauri` runs shell and adapter tests. A renderer build alone does not
 qualify native operations or produce an installed/signed Desktop package.
-
-The [L6 qualification](../../docs/design/redesign/04-qualification-l6.md) records
-the current local test results and identifies the rebuilt test executable.

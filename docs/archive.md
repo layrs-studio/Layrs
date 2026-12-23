@@ -13,6 +13,7 @@ git grep <mot> archive/before-size-reduction -- docs
 Sans ce tag dans un clone, chercher le commit qui a retiré le fichier :
 `git log --diff-filter=D --oneline -- <chemin>`, puis `git show <commit>^:<chemin>`.
 
+Les versions longues de `docs/STATUS.md` et du registre de livraison y sont aussi.
 Ces documents décrivent leur date, pas les sources actuelles. Un résultat ancien
 ne qualifie pas une nouvelle version.
 
