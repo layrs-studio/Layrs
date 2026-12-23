@@ -1,16 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
-import vm from "node:vm";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const ts = createRequire(path.join(root, "packages/ui/package.json"))("typescript");
-const code = ts.transpileModule(fs.readFileSync(path.join(root, "packages/ui/src/native-review-context.ts"), "utf8"), { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
-const module = { exports: {} };
-vm.runInNewContext(code, { module, exports: module.exports });
-const { validReviewContext, exactReviewVersion } = module.exports;
+import { loadUiTypeScript } from "./lib/load-ui-typescript.mjs";
+const { validReviewContext, exactReviewVersion } = loadUiTypeScript("native-review-context.ts");
 test("an old notification selects its immutable version even after newer proposals", () => {
   const initial = { reviewId: "review:one", version: 1, proposedStepId: "step:first" };
   const latest = { ...initial, version: 2, proposedStepId: "step:second" };
