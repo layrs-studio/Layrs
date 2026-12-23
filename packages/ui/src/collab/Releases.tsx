@@ -197,7 +197,7 @@ function ReleaseList({
           <ul className="collab-rows" aria-label="Versions du projet">
             {releases.map(({ record }) => (
               <li key={record.releaseId}>
-                <button type="button" className="collab-row" aria-current={record.releaseId === selected ? "true" : undefined} onClick={() => setSelected(record.releaseId)}>
+                <button type="button" className="collab-row layrs-row-mark" aria-current={record.releaseId === selected ? "true" : undefined} onClick={() => setSelected(record.releaseId)}>
                   <span className="collab-row__icon" aria-hidden>
                     <Tag size={18} />
                   </span>

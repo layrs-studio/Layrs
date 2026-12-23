@@ -87,7 +87,7 @@ export function ComparePanel({
             const stats = item.textDiff ? diffStats(diffLines(item)) : null;
             return (
               <li key={item.path}>
-                <button type="button" className="collab-row" aria-current={item.path === selected ? "true" : undefined} onClick={() => setSelected(item.path)}>
+                <button type="button" className="collab-row layrs-row-mark" aria-current={item.path === selected ? "true" : undefined} onClick={() => setSelected(item.path)}>
                   <span className={`collab-row__icon collab-status--${item.status}`} aria-hidden>
                     {item.status === "added" ? <FilePlus size={18} /> : item.status === "deleted" ? <FileMinus size={18} /> : <FilePen size={18} />}
                   </span>

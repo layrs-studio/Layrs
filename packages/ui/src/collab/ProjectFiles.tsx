@@ -254,7 +254,7 @@ export function ProjectFiles({
                 const access = accessLabel(row);
                 return (
                   <li key={row.path}>
-                    <button type="button" className="collab-row" aria-current={row.path === selected ? "true" : undefined} onClick={() => open(row)}>
+                    <button type="button" className="collab-row layrs-row-mark" aria-current={row.path === selected ? "true" : undefined} onClick={() => open(row)}>
                       <span className="collab-row__icon" aria-hidden>
                         {!row.readable ? <Lock size={18} /> : row.kind === "tree" ? <Folder size={18} /> : row.kind === "symlink" ? <Link2 size={18} /> : row.kind === "file" ? <File size={18} /> : <FileWarning size={18} />}
                       </span>

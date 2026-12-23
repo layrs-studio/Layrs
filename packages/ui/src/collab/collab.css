@@ -268,17 +268,6 @@
   background: var(--surface-3);
 }
 
-.collab-row[aria-current="true"]::before {
-  content: "";
-  position: absolute;
-  top: 8px;
-  bottom: 8px;
-  left: 0;
-  width: 3px;
-  border-radius: 3px;
-  background: var(--layrs-gradient);
-}
-
 .collab-row__icon {
   display: inline-flex;
   flex: none;

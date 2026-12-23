@@ -330,7 +330,7 @@ function FileRow({ change, selected, onSelect }: { change: FileChange; selected:
   const status = statusLabel[change.status];
   return (
     <li>
-      <button type="button" data-path={change.path} className="changes__file" aria-current={selected ? "true" : undefined} onClick={onSelect}>
+      <button type="button" data-path={change.path} className="changes__file layrs-row-mark" aria-current={selected ? "true" : undefined} onClick={onSelect}>
         <span className={`changes__file-icon changes__file-icon--${change.status}`}>
           <FileIcon path={change.path} />
         </span>

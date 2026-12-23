@@ -140,7 +140,7 @@ function CompleteMerge({ conflictId }: { conflictId?: string }) {
                     <Link
                       to={`/projects/${key}/merge/${segment(conflict.conflictId)}`}
                       replace
-                      className="merge__item"
+                      className="merge__item layrs-row-mark"
                       aria-current={conflict.conflictId === selected?.conflictId ? "true" : undefined}
                     >
                       <FileWarning aria-hidden size={18} />

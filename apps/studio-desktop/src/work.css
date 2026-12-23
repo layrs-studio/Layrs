@@ -66,17 +66,6 @@
   background: var(--surface-3);
 }
 
-.merge__item[aria-current="true"]::before {
-  content: "";
-  position: absolute;
-  top: 8px;
-  bottom: 8px;
-  left: 0;
-  width: 3px;
-  border-radius: 3px;
-  background: var(--layrs-gradient);
-}
-
 .merge__item-text {
   display: flex;
   flex-direction: column;

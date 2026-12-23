@@ -61,7 +61,7 @@ export function LimitedHistory() {
             <ol aria-label="Captures locales">
               {history.map((item) => (
                 <li key={item.sequence}>
-                  <button type="button" className="merge__item" aria-current={item.sequence === selected ? "true" : undefined} onClick={() => select(item)}>
+                  <button type="button" className="merge__item layrs-row-mark" aria-current={item.sequence === selected ? "true" : undefined} onClick={() => select(item)}>
                     <span className="merge__item-text">
                       <span className="merge__item-path">Capture {item.sequence}</span>
                       <span className="merge__item-meta">
