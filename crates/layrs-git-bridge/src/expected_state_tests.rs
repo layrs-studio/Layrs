@@ -81,12 +81,13 @@ fn reviewed_export_refuses_source_content_changes_before_any_destination_write()
     workspace.capture().unwrap();
     let destination = temp.0.join("export.git");
     assert!(
-        export_workspace_expected(
+        export_workspace_reviewed(
             &workspace,
             &expected,
-            &destination,
+            &review_export_destination(&destination, GitBridgeLimits::default()).unwrap(),
             ExportMode::History,
             GitBridgeLimits::default(),
+            false,
             &mut |_| true
         )
         .is_err()
@@ -125,12 +126,13 @@ fn prepared_import_refuses_replaced_store_at_same_path() {
     let replacement = NativeWorkspace::open(&checkout).unwrap();
     let destination = temp.0.join("replacement-export.git");
     assert!(
-        export_workspace_expected(
+        export_workspace_reviewed(
             &replacement,
             &expected,
-            &destination,
+            &review_export_destination(&destination, GitBridgeLimits::default()).unwrap(),
             ExportMode::History,
             GitBridgeLimits::default(),
+            false,
             &mut |_| true
         )
         .is_err()
@@ -144,12 +146,13 @@ fn export_rechecks_after_planning_and_never_substitutes_a_fresh_view() {
     let (workspace, _, expected) = reviewed_import(&temp);
     let destination = temp.0.join("export.git");
     let mut changed = false;
-    let result = export_workspace_expected(
+    let result = export_workspace_reviewed(
         &workspace,
         &expected,
-        &destination,
+        &review_export_destination(&destination, GitBridgeLimits::default()).unwrap(),
         ExportMode::History,
         GitBridgeLimits::default(),
+        false,
         &mut |progress| {
             if progress.phase == BridgePhase::ExportPlan && !changed {
                 changed = true;
@@ -181,12 +184,13 @@ fn reviewed_resume_refuses_changed_source_and_preserves_incomplete_export() {
     let (workspace, _, expected) = reviewed_import(&temp);
     let destination = temp.0.join("export.git");
     assert!(
-        export_workspace_expected(
+        export_workspace_reviewed(
             &workspace,
             &expected,
-            &destination,
+            &review_export_destination(&destination, GitBridgeLimits::default()).unwrap(),
             ExportMode::History,
             GitBridgeLimits::default(),
+            false,
             &mut |event| event.phase != BridgePhase::ExportCommits
         )
         .is_err()
@@ -197,12 +201,13 @@ fn reviewed_resume_refuses_changed_source_and_preserves_incomplete_export() {
         .create_marker("changed-after-interruption", "")
         .unwrap();
     assert!(
-        resume_export_workspace_expected(
+        export_workspace_reviewed(
             &workspace,
             &expected,
-            &destination,
+            &review_export_destination(&destination, GitBridgeLimits::default()).unwrap(),
             ExportMode::History,
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .is_err()
@@ -210,12 +215,13 @@ fn reviewed_resume_refuses_changed_source_and_preserves_incomplete_export() {
     assert_eq!(contents(&destination), before);
     let fresh = ExpectedBridgeState::capture(&workspace).unwrap();
     assert!(
-        resume_export_workspace_expected(
+        export_workspace_reviewed(
             &workspace,
             &fresh,
-            &destination,
+            &review_export_destination(&destination, GitBridgeLimits::default()).unwrap(),
             ExportMode::History,
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .is_err()

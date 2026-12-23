@@ -17,6 +17,14 @@ mod pack_exports;
 mod review_boundary;
 #[path = "scan_checkpoint_tests.rs"]
 mod scan_checkpoint;
+fn export(
+    workspace: &NativeWorkspace,
+    destination: impl AsRef<Path>,
+    mode: ExportMode,
+    limits: GitBridgeLimits,
+) -> Result<ExportReport> {
+    export_workspace(workspace, destination, mode, limits, false, &mut |_| true)
+}
 impl Temp {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!("layrs-git-bridge-{}", uuid::Uuid::new_v4()));
@@ -81,11 +89,12 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
     plan.install(&native).unwrap();
     let output = temp.0.join("cancelled-export");
     assert!(matches!(
-        export_workspace_with_progress(
+        export_workspace(
             &native,
             &output,
             ExportMode::History,
             GitBridgeLimits::default(),
+            false,
             &mut |e| e.phase != BridgePhase::ExportCommits || e.completed < 1
         ),
         Err(BridgeError::Cancelled)
@@ -93,7 +102,7 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
     assert!(output.join("layrs-export.incomplete").is_file());
     let checkpoint = std::fs::read(output.join("layrs-export.incomplete")).unwrap();
     assert!(
-        resume_export_workspace(
+        export_workspace(
             &native,
             &output,
             ExportMode::Snapshot {
@@ -101,6 +110,7 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
                 reference: "refs/heads/snapshot".into()
             },
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .is_err()
@@ -111,11 +121,12 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
     );
     std::fs::write(output.join("foreign-file"), b"must not alter").unwrap();
     assert!(
-        resume_export_workspace(
+        export_workspace(
             &native,
             &output,
             ExportMode::History,
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .is_err()
@@ -130,11 +141,12 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
     let foreign = commit(&partial, &empty, &[], "foreign");
     reference(&partial, "refs/heads/foreign", &foreign);
     assert!(
-        resume_export_workspace(
+        export_workspace(
             &native,
             &output,
             ExportMode::History,
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .unwrap_err()
@@ -150,11 +162,12 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
         .unwrap();
     reference(&partial, "refs/heads/main", &foreign);
     assert!(
-        resume_export_workspace(
+        export_workspace(
             &native,
             &output,
             ExportMode::History,
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .unwrap_err()
@@ -168,11 +181,12 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
             128,
         )
         .unwrap();
-    let resumed = resume_export_workspace(
+    let resumed = export_workspace(
         &native,
         &output,
         ExportMode::History,
         GitBridgeLimits::default(),
+        true,
         &mut |_| true,
     )
     .unwrap();
@@ -180,22 +194,24 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
     assert!(!output.join("layrs-export.incomplete").exists());
     // Simulate interruption after atomic ref publication but before marker removal.
     std::fs::write(output.join("layrs-export.incomplete"), &checkpoint).unwrap();
-    let replay = resume_export_workspace(
+    let replay = export_workspace(
         &native,
         &output,
         ExportMode::History,
         GitBridgeLimits::default(),
+        true,
         &mut |_| true,
     )
     .unwrap();
     assert_eq!(replay.references, resumed.references);
     let stale = temp.0.join("stale-export");
     assert!(matches!(
-        export_workspace_with_progress(
+        export_workspace(
             &native,
             &stale,
             ExportMode::History,
             GitBridgeLimits::default(),
+            false,
             &mut |event| event.phase != BridgePhase::ExportCommits || event.completed < 1
         ),
         Err(BridgeError::Cancelled)
@@ -204,11 +220,12 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
     std::fs::write(temp.0.join("native/later.txt"), b"new capture").unwrap();
     native.capture().unwrap();
     assert!(
-        resume_export_workspace(
+        export_workspace(
             &native,
             &stale,
             ExportMode::History,
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .unwrap_err()
@@ -220,11 +237,12 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
         original_checkpoint
     );
     assert!(
-        resume_export_workspace(
+        export_workspace(
             &native,
             &output,
             ExportMode::History,
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .is_err()
@@ -290,11 +308,12 @@ fn volume_and_read_only_pilot_measurements() {
     let mut export_metrics = None;
     let start = std::time::Instant::now();
     let destination = temp.0.join("scale-export");
-    let exported = export_workspace_with_progress(
+    let exported = export_workspace(
         &native,
         &destination,
         ExportMode::History,
         limits,
+        false,
         &mut |e| {
             if e.completed % 250 == 0 {
                 eprintln!("export {:?}: {}/{:?}", e.phase, e.completed, e.total);
@@ -503,7 +522,7 @@ fn git_native_git_roundtrip_preserves_content_modes_parents_refs_and_provenance(
     assert!(!checkout.join("code.ts").exists());
     let reopened = NativeWorkspace::open(&checkout).unwrap();
     let destination = temp.0.join("exported");
-    let exported = export_workspace(
+    let exported = export(
         &reopened,
         &destination,
         ExportMode::History,
@@ -550,7 +569,7 @@ fn git_native_git_roundtrip_preserves_content_modes_parents_refs_and_provenance(
     );
     assert!(!destination.join("layrs-export.incomplete").exists());
     assert!(
-        export_workspace(
+        export(
             &reopened,
             &destination,
             ExportMode::History,
@@ -583,7 +602,7 @@ fn duplicate_git_commits_keep_distinct_provenance_without_duplicate_native_steps
     let checkout = temp.directory("native");
     let workspace = NativeWorkspace::initialize(&checkout, "collapsed identities").unwrap();
     plan.install(&workspace).unwrap();
-    let report = export_workspace(
+    let report = export(
         &workspace,
         temp.0.join("export"),
         ExportMode::History,
@@ -635,7 +654,7 @@ fn separate_imports_of_a_shared_commit_and_derived_native_heads_keep_attribution
         ),
     ] {
         let destination = temp.0.join(format!("export-{}", refs.len()));
-        export_workspace(&native, &destination, mode, GitBridgeLimits::default()).unwrap();
+        export(&native, &destination, mode, GitBridgeLimits::default()).unwrap();
         // Exact original ids prove author, message and parents were rebuilt.
         let output = process::Git::new(&destination, GitBridgeLimits::default()).unwrap();
         for name in refs {
@@ -710,7 +729,7 @@ fn snapshot_export_is_explicitly_parentless_and_budgets_reject_work() {
     let state = workspace.state().unwrap();
     let step = state.view.layer_heads()[0].step_ids()[0].clone();
     let out = temp.0.join("snapshot");
-    let report = export_workspace(
+    let report = export(
         &workspace,
         &out,
         ExportMode::Snapshot {
@@ -790,7 +809,7 @@ fn signatures_remain_provenance_and_import_ids_are_scoped_to_space() {
     assert_ne!(a.marker_ids, b.marker_ids);
     assert!(plan.install(&first).unwrap().already_imported);
     let destination = temp.0.join("export");
-    let report = export_workspace(
+    let report = export(
         &first,
         &destination,
         ExportMode::History,
@@ -974,7 +993,7 @@ fn divergent_heads_are_all_exported_and_conflicted_history_requires_clean_snapsh
         .step_id
         .clone();
     publish_heads(&native, layer.clone(), vec![a.clone(), b.clone()], vec![]);
-    let report = export_workspace(
+    let report = export(
         &native,
         temp.0.join("multihead"),
         ExportMode::History,
@@ -1015,7 +1034,7 @@ fn divergent_heads_are_all_exported_and_conflicted_history_requires_clean_snapsh
     let objects = preview.canonical_objects().unwrap();
     publish_heads(&native, layer, vec![conflict.clone()], objects);
     let destination = temp.0.join("conflicted");
-    let error = export_workspace(
+    let error = export(
         &native,
         &destination,
         ExportMode::History,
@@ -1024,7 +1043,7 @@ fn divergent_heads_are_all_exported_and_conflicted_history_requires_clean_snapsh
     .unwrap_err();
     assert!(error.to_string().contains(conflict.as_str()));
     assert!(!destination.exists());
-    export_workspace(
+    export(
         &native,
         temp.0.join("clean-snapshot"),
         ExportMode::Snapshot {

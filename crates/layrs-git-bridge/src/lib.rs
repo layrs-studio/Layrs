@@ -15,11 +15,8 @@ mod process;
 mod scan_checkpoint;
 pub use expected_state::ExpectedBridgeState;
 pub use export::{
-    ExportMode, ExportReport, export_workspace, export_workspace_expected,
-    export_workspace_with_progress, resume_export_workspace, resume_export_workspace_expected,
-};
-pub use export::{
-    export_workspace_reviewed, resume_export_workspace_reviewed, review_export_destination,
+    ExportMode, ExportReport, export_workspace, export_workspace_reviewed,
+    review_export_destination,
 };
 pub use import::{
     scan_git, scan_git_selected, scan_git_selected_with_progress, scan_git_with_progress,

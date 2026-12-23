@@ -65,7 +65,7 @@ fn exact_snapshot_can_select_another_worktrees_admitted_step_but_not_a_foreign_s
             .any(|heads| heads.step_ids().contains(&step))
     );
     let destination = temp.0.join("explicit-foreign-worktree.git");
-    let report = export_workspace(
+    let report = export(
         &first,
         &destination,
         ExportMode::Snapshot {
@@ -102,7 +102,7 @@ fn exact_snapshot_can_select_another_worktrees_admitted_step_but_not_a_foreign_s
         .unwrap()
         .clone();
     let refused = temp.0.join("foreign-space.git");
-    let error = export_workspace(
+    let error = export(
         &first,
         &refused,
         ExportMode::Snapshot {
@@ -127,11 +127,12 @@ fn corrupt_bare_resume_inside_another_repo_never_mutates_the_enclosing_repo() {
     let native = NativeWorkspace::initialize(temp.directory("native"), "native").unwrap();
     let destination = outer.join("export.git");
     assert!(matches!(
-        export_workspace_with_progress(
+        export_workspace(
             &native,
             &destination,
             ExportMode::History,
             GitBridgeLimits::default(),
+            false,
             &mut |e| e.phase != BridgePhase::ExportCommits || e.completed < 1
         ),
         Err(BridgeError::Cancelled)
@@ -141,11 +142,12 @@ fn corrupt_bare_resume_inside_another_repo_never_mutates_the_enclosing_repo() {
     let refs = outer_git.run(&["show-ref"], None, 4096).unwrap();
     let objects = outer_git.run(&["count-objects", "-v"], None, 4096).unwrap();
     assert!(
-        resume_export_workspace(
+        export_workspace(
             &native,
             &destination,
             ExportMode::History,
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .is_err()
@@ -316,11 +318,12 @@ fn marker_only_export_resumes_initialization_in_the_exact_destination() {
     }))
     .unwrap();
     std::fs::write(destination.join("layrs-export.incomplete"), checkpoint).unwrap();
-    let report = resume_export_workspace(
+    let report = export_workspace(
         &native,
         &destination,
         ExportMode::History,
         GitBridgeLimits::default(),
+        true,
         &mut |_| true,
     )
     .unwrap();
@@ -400,12 +403,13 @@ fn authority_creation_change_and_removal_invalidate_review_without_operation_cha
         assert!(plan.install_expected(&workspace, &expected).is_err());
         let destination = temp.0.join(format!("export-{index}"));
         assert!(
-            export_workspace_expected(
+            export_workspace_reviewed(
                 &workspace,
                 &expected,
-                &destination,
+                &review_export_destination(&destination, GitBridgeLimits::default()).unwrap(),
                 ExportMode::History,
                 GitBridgeLimits::default(),
+                false,
                 &mut |_| true
             )
             .is_err()
@@ -489,6 +493,7 @@ fn export_parent_replacement_and_copied_resume_directory_write_nothing() {
             &reviewed,
             ExportMode::History,
             GitBridgeLimits::default(),
+            false,
             &mut |_| true
         )
         .is_err()
@@ -497,7 +502,7 @@ fn export_parent_replacement_and_copied_resume_directory_write_nothing() {
     assert!(!temp.0.join("original-parent/out.git").exists());
 
     assert!(
-        export_workspace(
+        export(
             &workspace,
             &destination,
             ExportMode::History,
@@ -519,12 +524,13 @@ fn export_parent_replacement_and_copied_resume_directory_write_nothing() {
     }
     let before = super::expected_state::contents(&destination);
     assert!(
-        resume_export_workspace_reviewed(
+        export_workspace_reviewed(
             &workspace,
             &expected,
             &reviewed,
             ExportMode::History,
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .is_err()

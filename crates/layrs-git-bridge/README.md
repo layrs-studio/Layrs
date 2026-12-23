@@ -60,15 +60,15 @@ Les collisions de références Git, y compris préfixes, sont refusées.
 L'export exige une destination inexistante et crée un dépôt **bare**. Le marqueur
 `layrs-export.incomplete` reste présent jusqu'à réussite de `git fsck --strict
 --full` et écriture de `layrs-export-report.json`. Un échec laisse le dossier pour
-diagnostic. `resume_export_workspace` reprend explicitement ce dossier si son
-checkpoint correspond exactement au Space, à l'Operation, à la vue et au mode
+diagnostic. `resume` (dernier argument avant le callback) reprend explicitement ce
+dossier si son checkpoint correspond exactement au Space, à l'Operation, à la vue et au mode
 actuels. Les liens/reparse points, fichiers racine étrangers et références
 inattendues ou différentes sont refusés. Les objets sont recalculés et vérifiés ;
 les références sont publiées ensemble par transaction Git avec attentes CAS.
 Cette reprise ne protège pas contre un autre processus local hostile remplaçant
 des chemins après vérification. Les hashes Git identiques ne sont pas une garantie.
 
-`scan_git_with_progress` et `export_workspace_with_progress` prennent en dernier
+`scan_git_with_progress` et `export_workspace` prennent en dernier
 argument `&mut FnMut(&BridgeProgress) -> bool`. Le callback reçoit phase, nombres
 traité/total, objets, octets, durée et processus Git lancés. Retourner `false`
 annule à la prochaine frontière de progression ; cela n'interrompt pas une

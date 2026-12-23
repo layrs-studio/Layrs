@@ -616,23 +616,14 @@ pub fn try_run(cli: &Cli) -> Option<Result<Rendered, CliError>> {
                         references: references.clone(),
                     },
                 };
-                let report = if *resume {
-                    layrs_git_bridge::resume_export_workspace(
-                        &workspace,
-                        destination,
-                        mode,
-                        bridge_limits(*timeout_seconds),
-                        &mut bridge_progress(),
-                    )
-                } else {
-                    layrs_git_bridge::export_workspace_with_progress(
-                        &workspace,
-                        destination,
-                        mode,
-                        bridge_limits(*timeout_seconds),
-                        &mut bridge_progress(),
-                    )
-                }
+                let report = layrs_git_bridge::export_workspace(
+                    &workspace,
+                    destination,
+                    mode,
+                    bridge_limits(*timeout_seconds),
+                    *resume,
+                    &mut bridge_progress(),
+                )
                 .map_err(error)?;
                 json!({"export":report})
             }

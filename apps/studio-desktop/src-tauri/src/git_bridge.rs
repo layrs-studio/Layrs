@@ -2,9 +2,9 @@
 //! session objects; a renderer cannot assert that a different target was reviewed.
 use layrs_client_core::native_scm::NativeWorkspace;
 use layrs_git_bridge::{
-    export_workspace_reviewed, prepare_git_scan_checkpoint, resume_export_workspace_reviewed,
-    resume_git_scan_checkpoint, review_export_destination, ExpectedBridgeState, ExportDestination,
-    ExportMode, GitBridgeLimits, ImportPlan, ImportSelection,
+    export_workspace_reviewed, prepare_git_scan_checkpoint, resume_git_scan_checkpoint,
+    review_export_destination, ExpectedBridgeState, ExportDestination, ExportMode, GitBridgeLimits,
+    ImportPlan, ImportSelection,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -260,25 +260,15 @@ fn export(
     if absolute(destination)? != reviewed.path() || mode != *reviewed_mode {
         return Err("git_review_mismatch: export destination or references changed".into());
     }
-    let result = if resume {
-        resume_export_workspace_reviewed(
-            workspace,
-            &review.expected,
-            reviewed,
-            mode,
-            GitBridgeLimits::default(),
-            &mut |_| true,
-        )
-    } else {
-        export_workspace_reviewed(
-            workspace,
-            &review.expected,
-            reviewed,
-            mode,
-            GitBridgeLimits::default(),
-            &mut |_| true,
-        )
-    }
+    let result = export_workspace_reviewed(
+        workspace,
+        &review.expected,
+        reviewed,
+        mode,
+        GitBridgeLimits::default(),
+        resume,
+        &mut |_| true,
+    )
     .map_err(error)?;
     Ok(json!({"export":result,"target":target(&review.expected),"destination":reviewed.path()}))
 }

@@ -312,6 +312,7 @@ fn execute(root: String, request: GitAction) -> Result<Value, String> {
                 &reviewed,
                 export_mode(mode)?,
                 limits(),
+                false,
                 &mut |_| true,
             )
             .map_err(message)?;
@@ -500,12 +501,13 @@ mod tests {
         .unwrap_err();
         assert!(stale.contains("changed since the Git preview"), "{stale}");
         assert!(!target.exists());
-        assert!(layrs_git_bridge::export_workspace_expected(
+        assert!(export_workspace_reviewed(
             &NativeWorkspace::open(&project_root).unwrap(),
             &before_export,
-            &target,
+            &review_export_destination(&target, limits()).unwrap(),
             ExportMode::History,
             limits(),
+            false,
             &mut |_| true,
         )
         .is_err());

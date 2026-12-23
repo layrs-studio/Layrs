@@ -48,43 +48,27 @@ struct Reference {
     annotation: Option<String>,
 }
 
+/// Exports the current native state to `destination`, both observed now.
+/// See `export_workspace_reviewed` for `resume`.
 pub fn export_workspace(
     workspace: &NativeWorkspace,
     destination: impl AsRef<Path>,
     mode: ExportMode,
     limits: GitBridgeLimits,
-) -> Result<ExportReport> {
-    export_workspace_with_progress(workspace, destination, mode, limits, &mut |_| true)
-}
-pub fn export_workspace_with_progress(
-    workspace: &NativeWorkspace,
-    destination: impl AsRef<Path>,
-    mode: ExportMode,
-    limits: GitBridgeLimits,
+    resume: bool,
     callback: &mut ProgressCallback<'_>,
 ) -> Result<ExportReport> {
-    export_workspace_expected(
+    let expected = ExpectedBridgeState::capture(workspace)?;
+    let destination = review_export_destination(destination, limits)?;
+    export_workspace_reviewed(
         workspace,
-        &ExpectedBridgeState::capture(workspace)?,
-        destination,
+        &expected,
+        &destination,
         mode,
         limits,
+        resume,
         callback,
     )
-}
-
-/// History follows the reviewed View; Snapshot uses its explicitly selected,
-/// admitted same-Space Step. Both bind the reviewed native state and content.
-pub fn export_workspace_expected(
-    workspace: &NativeWorkspace,
-    expected: &ExpectedBridgeState,
-    destination: impl AsRef<Path>,
-    mode: ExportMode,
-    limits: GitBridgeLimits,
-    callback: &mut ProgressCallback<'_>,
-) -> Result<ExportReport> {
-    let destination = review_export_destination(destination, limits)?;
-    export_workspace_reviewed(workspace, expected, &destination, mode, limits, callback)
 }
 pub fn review_export_destination(
     destination: impl AsRef<Path>,
@@ -97,82 +81,19 @@ pub fn review_export_destination(
     )
     .map_err(invalid)
 }
+
+/// History follows the reviewed View; Snapshot uses its explicitly selected,
+/// admitted same-Space Step. Both bind the reviewed native state and content.
+/// `resume` explicitly continues only an incomplete export for the exact same
+/// native Operation/View/mode. Existing unexpected refs or reparse entries refuse.
 pub fn export_workspace_reviewed(
-    workspace: &NativeWorkspace,
-    expected: &ExpectedBridgeState,
-    destination: &ExportDestination,
-    mode: ExportMode,
-    limits: GitBridgeLimits,
-    callback: &mut ProgressCallback<'_>,
-) -> Result<ExportReport> {
-    export_impl(
-        workspace,
-        expected,
-        destination,
-        mode,
-        limits,
-        callback,
-        false,
-    )
-}
-/// Explicitly resumes only an incomplete export for the exact same native
-/// Operation/View/mode. Existing unexpected refs or reparse entries refuse.
-pub fn resume_export_workspace(
-    workspace: &NativeWorkspace,
-    destination: impl AsRef<Path>,
-    mode: ExportMode,
-    limits: GitBridgeLimits,
-    callback: &mut ProgressCallback<'_>,
-) -> Result<ExportReport> {
-    resume_export_workspace_expected(
-        workspace,
-        &ExpectedBridgeState::capture(workspace)?,
-        destination,
-        mode,
-        limits,
-        callback,
-    )
-}
-
-pub fn resume_export_workspace_expected(
-    workspace: &NativeWorkspace,
-    expected: &ExpectedBridgeState,
-    destination: impl AsRef<Path>,
-    mode: ExportMode,
-    limits: GitBridgeLimits,
-    callback: &mut ProgressCallback<'_>,
-) -> Result<ExportReport> {
-    let destination = review_export_destination(destination, limits)?;
-    resume_export_workspace_reviewed(workspace, expected, &destination, mode, limits, callback)
-}
-pub fn resume_export_workspace_reviewed(
-    workspace: &NativeWorkspace,
-    expected: &ExpectedBridgeState,
-    destination: &ExportDestination,
-    mode: ExportMode,
-    limits: GitBridgeLimits,
-    callback: &mut ProgressCallback<'_>,
-) -> Result<ExportReport> {
-    export_impl(
-        workspace,
-        expected,
-        destination,
-        mode,
-        limits,
-        callback,
-        true,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn export_impl(
     workspace: &NativeWorkspace,
     expected: &ExpectedBridgeState,
     reviewed_destination: &ExportDestination,
     mode: ExportMode,
     limits: GitBridgeLimits,
-    callback: &mut ProgressCallback<'_>,
     resume: bool,
+    callback: &mut ProgressCallback<'_>,
 ) -> Result<ExportReport> {
     expected.validate(workspace)?;
     reviewed_destination.verify_review().map_err(invalid)?;

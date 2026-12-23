@@ -34,11 +34,12 @@ fn packed_export_preserves_exact_git_ids_tree_order_modes_and_binary_names() {
     plan.install(&native).unwrap();
     let destination = temp.0.join("pack-export");
     let mut count = 0;
-    let exported = export_workspace_with_progress(
+    let exported = export_workspace(
         &native,
         &destination,
         ExportMode::History,
         limits,
+        false,
         &mut |event| {
             count = event.git_processes;
             true
