@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
+import { run } from "./lib/run.mjs";
 
 const scope = process.argv.includes("--server") ? "server" : "workspace";
 const externalDatabaseUrl = process.env.LAYRS_TEST_DATABASE_URL;
@@ -35,8 +36,8 @@ try {
     LAYRS_REQUIRE_TEST_DATABASE: "1",
     RUST_TEST_THREADS: "1"
   };
-  await run("cargo", cargoArgs, environment);
-  await run(process.execPath, ["scripts/test-native-postgres.mjs"], environment);
+  await run("cargo", cargoArgs, { env: environment, windowsHide: true });
+  await run(process.execPath, ["scripts/test-native-postgres.mjs"], { env: environment, windowsHide: true });
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error);
   console.error(`Layrs PostgreSQL test failed: ${message}`);
@@ -95,27 +96,6 @@ function waitForPostgres() {
     sleep(500);
   }
   throw new Error("disposable PostgreSQL did not become ready within 60 seconds");
-}
-
-function run(command, args, env) {
-  return new Promise((resolveCommand, rejectCommand) => {
-    const child = spawn(command, args, {
-      cwd: process.cwd(),
-      env,
-      shell: false,
-      stdio: "inherit",
-      windowsHide: true
-    });
-
-    child.on("error", rejectCommand);
-    child.on("exit", (code, signal) => {
-      if (code === 0) {
-        resolveCommand();
-        return;
-      }
-      rejectCommand(new Error(`${command} ${args.join(" ")} exited with ${signal ?? code}`));
-    });
-  });
 }
 
 function requireSuccessful(command, args, options = {}) {

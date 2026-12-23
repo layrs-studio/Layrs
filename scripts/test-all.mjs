@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { run } from "./lib/run.mjs";
 
 const steps = [
   {
@@ -59,28 +59,3 @@ for (const step of steps) {
 }
 
 console.log("\nLayrs test: all suites passed.");
-
-function run(command, args) {
-  return new Promise((resolveCommand, rejectCommand) => {
-    const child = spawn(
-      process.platform === "win32" ? "cmd.exe" : command,
-      process.platform === "win32" ? ["/d", "/s", "/c", command, ...args] : args,
-      {
-        cwd: process.cwd(),
-        env: process.env,
-        shell: false,
-        stdio: "inherit"
-      }
-    );
-
-    child.on("error", rejectCommand);
-    child.on("exit", (code, signal) => {
-      if (code === 0) {
-        resolveCommand();
-        return;
-      }
-
-      rejectCommand(new Error(`${command} ${args.join(" ")} exited with ${signal ?? code}`));
-    });
-  });
-}
