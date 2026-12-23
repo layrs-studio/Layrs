@@ -145,24 +145,6 @@ pub fn retire_worktree(
     Ok(())
 }
 
-pub fn write_locator_bound(
-    root: &Path,
-    store_root: &Path,
-    store_identity: &str,
-    creation: &WorktreeCreation,
-    faults: &dyn LocatorPublicationFaults,
-) -> io::Result<()> {
-    let metadata_identity = PinnedDirectory::open(&store_root.join("metadata"))?.identity_token();
-    write_locator_bound_metadata(
-        root,
-        store_root,
-        store_identity,
-        &metadata_identity,
-        creation,
-        faults,
-    )
-}
-
 pub fn write_locator_bound_metadata(
     root: &Path,
     store_root: &Path,

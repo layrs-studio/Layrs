@@ -22,8 +22,8 @@ never published metadata pointing to missing bytes. All admitted Products are
 retained as GC roots independently of Operations.
 
 This requires native FORMAT version 2, minimum reader version 2 and SQLite
-baseline `native_scm_v2_products_baseline` (schema version 2). The published
-`scm-v1.sql` fixture stays unchanged. New stores use `scm-v2.sql`; older native
+baseline `native_scm_v2_products_baseline` (schema version 2). New
+stores use `scm-v2.sql`; older native
 stores are explicitly refused without modification. There is no automatic
 upgrade, no legacy compatibility and no converter in this change. Opening an
 existing user project must never initialize or replace it after this refusal.

@@ -7,7 +7,7 @@ flows use the typed CAS and single-writer transaction boundary; format conversio
 is deliberately separate from opening or initializing a store.
 
 The native SCM API in `scm_v1` now initializes **FORMAT 2 / SQLite baseline 2**,
-including canonical Product CAS. `tests/fixtures/scm-v1.sql` is preserved;
+including canonical Product CAS.
 `scm-v2.sql` is the new checksummed baseline. Previous native versions are refused
 without mutation, with no automatic conversion. See
 [ADR 0014](../../docs/decisions/0014-native-product-cas-and-structural-host.md).
@@ -36,8 +36,8 @@ exclusive OS lock at `.layrs/metadata/layrs.lock`. Shared sessions are SQLite
 read-only; writes and migrations require an exclusive session. Incompatible
 re-entry fails instead of silently reusing a lock.
 
-Journal recovery exposes durable state and paths to a caller-provided handler;
-it does not guess whether external work happened. `fsck_existing` opens only an
+The recovery journal exposes durable state and paths; it does not guess whether
+external work happened. `fsck_existing` opens only an
 existing database and lock file, never creates or migrates them, and uses an
 immutable SQLite URI so no WAL/SHM sidecar is created. It refuses a non-empty,
 uncheckpointed WAL rather than reading a stale main database.

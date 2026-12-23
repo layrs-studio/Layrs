@@ -209,12 +209,7 @@ fn recovery_itself_can_be_interrupted_and_restarted_in_both_directions() {
                     &Stop::at(MaterializationPoint::BeforeMetadata)
                 )
                 .is_err());
-            assert!(scm_v1::materialize::recover_checkout_with_faults(
-                w.store_root(),
-                w.worktree_id(),
-                &Stop::at(point)
-            )
-            .is_err());
+            assert!(w.recover_with_faults(&Stop::at(point)).is_err());
             assert_eq!(NativeWorkspace::open(&f.0).unwrap().recover().unwrap(), 1);
             f.assert_shape(!target_directory);
             assert!(!w.is_dirty().unwrap());

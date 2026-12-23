@@ -77,11 +77,10 @@ pub use read::{
     ObservationProjection, ObservationSnapshot,
 };
 pub use recovery::{
-    ClaimOutcome, MutationOutcome, NativeRecovery, PathEvidence, RecoveryDecision, RecoveryError,
-    RecoveryFaultInjector, RecoveryFaultPoint, RecoveryFinding, RecoveryFindingCode,
-    RecoveryHandler, RecoveryId, RecoveryPathPlan, RecoveryPathRecord, RecoveryPathResult,
-    RecoveryPathRole, RecoveryPathState, RecoveryPlan, RecoveryPreparation, RecoveryRecord,
-    RecoveryReport, RecoveryResult, RecoveryState, RecoveryTransition, RecoveryType, ResourceLease,
+    ClaimOutcome, MutationOutcome, NativeRecovery, PathEvidence, RecoveryError,
+    RecoveryFaultInjector, RecoveryFaultPoint, RecoveryId, RecoveryPathPlan, RecoveryPathRecord,
+    RecoveryPathResult, RecoveryPathRole, RecoveryPathState, RecoveryPlan, RecoveryPreparation,
+    RecoveryRecord, RecoveryResult, RecoveryState, RecoveryType, ResourceLease,
 };
 pub use repository::NativeScmRepository;
 pub use schema::{

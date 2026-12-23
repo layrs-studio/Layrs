@@ -145,9 +145,11 @@ impl CheckoutReader {
     }
 
     /// As `capture_streaming`, given the projection the checkout is expected
-    /// to hold (e.g. its base Step). A first pass exactly equal to `expected`
-    /// is accepted alone, by the argument of `matches_projection`; any other
-    /// result needs two equal passes as before.
+    /// to hold (e.g. its base Step). Two equal passes are what make a capture
+    /// with no expectation meaningful; here every file read is itself checked
+    /// stable (same inode, metadata and listing before/after), so a first pass
+    /// exactly equal to `expected` proves the match and is accepted alone. Any
+    /// other result needs two equal passes as before.
     pub fn capture_streaming_expecting(
         &self,
         limits: CheckoutLimits,
@@ -328,58 +330,6 @@ impl CheckoutReader {
         Err(unstable())
     }
 
-    /// Verification against a known projection. Two equal passes are what
-    /// make a capture with no expectation meaningful; here the expectation is
-    /// given, every file read is itself checked stable (same inode, metadata
-    /// and listing before/after), so one pass equal to `expected` proves the
-    /// match at that point. Any mismatch or instability falls back to the
-    /// full two-pass capture, so a refusal decides exactly as before.
-    pub fn matches_projection(
-        &self,
-        limits: CheckoutLimits,
-        tracked: &dyn Tracked,
-        expected: &[CheckoutProjectionEntry],
-        progress: &mut dyn FnMut() -> io::Result<()>,
-    ) -> io::Result<bool> {
-        self.matches_projection_trusting(limits, tracked, expected, None, progress)
-    }
-
-    /// As `matches_projection`, where `trust` may vouch for a regular file
-    /// without it being opened by path: the caller wrote that file itself
-    /// (bytes proven while written) and still holds it, and answers only if
-    /// its own handle shows the file unchanged and reachable at exactly that
-    /// path. Every other entry, the listings and the identities are checked
-    /// as before; a mismatch falls back to the untrusting two-pass capture.
-    #[allow(clippy::type_complexity)]
-    pub fn matches_projection_trusting(
-        &self,
-        limits: CheckoutLimits,
-        tracked: &dyn Tracked,
-        expected: &[CheckoutProjectionEntry],
-        trust: Option<&Trust<'_>>,
-        progress: &mut dyn FnMut() -> io::Result<()>,
-    ) -> io::Result<bool> {
-        let _span = crate::perf::span("checkout.matches_projection");
-        progress()?;
-        match self.scan_streaming(
-            limits,
-            tracked,
-            &mut |_| Ok(()),
-            trust,
-            Some(expected),
-            progress,
-        ) {
-            Ok((entries, _)) if entries == expected => return Ok(true),
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e),
-        }
-        Ok(self
-            .capture_streaming(limits, tracked, &mut |_| Ok(()), progress)?
-            .0
-            == expected)
-    }
-
     #[allow(clippy::type_complexity)]
     fn scan_streaming(
         &self,
@@ -558,7 +508,7 @@ struct ScannedDirectory {
 const FLUSH_FILES: usize = 2_048;
 const FLUSH_DIRECTORIES: usize = 32;
 
-/// A regular file vouched for by `matches_projection_trusting`'s caller.
+/// A regular file the caller vouches for (`Trust`).
 pub struct TrustedFile {
     pub file_id: layrs_core::scm::FileId,
     pub length: u64,

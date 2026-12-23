@@ -1,19 +1,17 @@
-use layrs_core::scm::{Chunk, OperationId, StoreId, WorktreeId};
-use layrs_store::scm::CanonicalObject;
-use layrs_store_local::scm_v1::recovery::MAX_FINDING_MESSAGE_BYTES;
+use layrs_core::scm::{OperationId, StoreId, WorktreeId};
 use layrs_store_local::scm_v1::{
-    MutationOutcome, NativeCas, NativeRecovery, PathEvidence, RecoveryDecision, RecoveryError,
-    RecoveryFaultInjector, RecoveryFaultPoint, RecoveryFindingCode, RecoveryHandler, RecoveryId,
-    RecoveryPathPlan, RecoveryPathResult, RecoveryPathRole, RecoveryPathState, RecoveryPlan,
-    RecoveryPreparation, RecoveryRecord, RecoveryState, RecoveryType, open_exclusive,
+    MutationOutcome, NativeRecovery, PathEvidence, RecoveryError, RecoveryFaultInjector,
+    RecoveryFaultPoint, RecoveryId, RecoveryPathPlan, RecoveryPathResult, RecoveryPathRole,
+    RecoveryPathState, RecoveryPlan, RecoveryPreparation, RecoveryState, RecoveryType,
+    open_exclusive,
 };
 use rusqlite::Connection;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -203,36 +201,6 @@ fn operation_snapshot(root: &Path) -> Vec<Vec<String>> {
         .collect()
 }
 
-#[derive(Default)]
-struct CompleteHandler {
-    calls: u64,
-}
-
-impl RecoveryHandler for CompleteHandler {
-    fn recover(
-        &mut self,
-        record: &RecoveryRecord,
-    ) -> layrs_store_local::scm_v1::RecoveryResult<RecoveryDecision> {
-        self.calls += 1;
-        Ok(RecoveryDecision::Complete {
-            evidence: json!({"resultVerified": true}),
-            path_results: record
-                .paths
-                .iter()
-                .map(|path| {
-                    RecoveryPathResult::new(
-                        path.path.clone(),
-                        path.role,
-                        RecoveryPathState::Applied,
-                        json!({"resultVerified": true}),
-                    )
-                    .unwrap()
-                })
-                .collect(),
-        })
-    }
-}
-
 struct FailOnce {
     point: RecoveryFaultPoint,
     fired: AtomicBool,
@@ -257,8 +225,6 @@ impl RecoveryFaultInjector for FailOnce {
     }
 }
 
-#[path = "scm_recovery/handlers.rs"]
-mod handlers;
 #[path = "scm_recovery/journal.rs"]
 mod journal;
 #[path = "scm_recovery/leases.rs"]

@@ -271,18 +271,6 @@ pub(super) fn release_leases(
     Ok(())
 }
 
-pub(super) fn bounded_finding_message(mut message: String) -> String {
-    if message.len() <= MAX_FINDING_MESSAGE_BYTES {
-        return message;
-    }
-    let mut boundary = MAX_FINDING_MESSAGE_BYTES;
-    while !message.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    message.truncate(boundary);
-    message
-}
-
 pub(super) fn require_exact_path_results(
     paths: &[RecoveryPathRecord],
     results: &[RecoveryPathResult],

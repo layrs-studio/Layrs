@@ -12,12 +12,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 impl NativeWorkspace {
     pub fn recover(&self) -> Result<usize> {
+        self.recover_with_faults(&NoMaterializationFaults)
+    }
+
+    /// Fault boundaries stay available during recovery, so a second
+    /// interruption can be tested against the same durable journal.
+    pub fn recover_with_faults(&self, faults: &dyn MaterializationFaults) -> Result<usize> {
         Ok(scm_v1::materialize::recover_checkout_bound_metadata(
             self.store_root(),
             self.store_identity(),
             self.metadata_identity(),
             self.worktree_id(),
-            &NoMaterializationFaults,
+            faults,
         )?)
     }
 

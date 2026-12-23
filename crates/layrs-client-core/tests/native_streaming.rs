@@ -173,8 +173,10 @@ fn exercise(count: usize) {
     };
     // Interrupt after replacing the real large file; recovery must stream its
     // fingerprint and restore the exact old original without changing heads.
-    assert!(materialize::apply_checkout_with_sources(
+    assert!(materialize::apply_checkout_with_sources_bound_metadata(
         workspace.store_root(),
+        workspace.store_identity(),
+        workspace.metadata_identity(),
         original.worktree.id(),
         &before,
         &after,
@@ -183,10 +185,12 @@ fn exercise(count: usize) {
         &mut sources
     )
     .is_err());
-    materialize::recover_checkout(workspace.store_root(), original.worktree.id()).unwrap();
+    workspace.recover().unwrap();
     assert_eq!(fs::read(fixture.0.join("large.bin")).unwrap(), b"original");
-    let applied = materialize::apply_checkout_with_sources(
+    let applied = materialize::apply_checkout_with_sources_bound_metadata(
         workspace.store_root(),
+        workspace.store_identity(),
+        workspace.metadata_identity(),
         original.worktree.id(),
         &before,
         &after,

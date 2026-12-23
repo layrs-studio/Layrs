@@ -119,7 +119,6 @@ fn a_completion_inside_a_batch_transaction_refuses_expired_leases_and_rolls_back
     let claim = {
         let mut store = super::super::open_exclusive(&root.0).unwrap();
         let mut recovery = NativeRecovery::new(&mut store).unwrap();
-        recovery.create(&plan).unwrap();
         let preparation = RecoveryPreparation::new(
             json!({"backupDurable": true, "retryable": false}),
             vec![
@@ -133,7 +132,7 @@ fn a_completion_inside_a_batch_transaction_refuses_expired_leases_and_rolls_back
         )
         .unwrap();
         recovery
-            .prepare_and_claim(&id, &preparation, "owner:cb", 100, 50)
+            .create_and_claim(&plan, &preparation, "owner:cb", 100, 50)
             .unwrap()
     };
     let applied = || {

@@ -4,10 +4,7 @@
 //! pending journal and restores the originals (council s11 r1).
 use layrs_client_core::native_scm::NativeWorkspace;
 use layrs_core::scm::StepId;
-use layrs_store_local::scm_v1::{
-    self,
-    materialize::{MaterializationFaults, MaterializationPoint},
-};
+use layrs_store_local::scm_v1::materialize::{MaterializationFaults, MaterializationPoint};
 use std::{fs, path::PathBuf, process::Command};
 
 const CHILD: &str = "LAYRS_HELD_CRASH_CHILD";
@@ -111,12 +108,7 @@ fn a_held_session_killed_mid_phase_is_recovered_from_its_wal() {
         // A new process: the journal is pending; recovery restores the
         // originals, and the Store opens with an empty WAL.
         assert!(workspace.needs_repair().unwrap(), "{at}");
-        assert_eq!(
-            scm_v1::materialize::recover_checkout(workspace.store_root(), workspace.worktree_id())
-                .unwrap(),
-            1,
-            "{at}"
-        );
+        assert_eq!(workspace.recover().unwrap(), 1, "{at}");
         assert!(!workspace.needs_repair().unwrap(), "{at}");
         assert_files(&root, false);
         assert!(!workspace.is_dirty().unwrap(), "{at}");

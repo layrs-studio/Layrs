@@ -123,12 +123,7 @@ fn checkout_and_both_recovery_directions_renew_over_multiple_lease_periods() {
             let committed = point == MaterializationPoint::AfterMetadata;
             assert_eq!(w.needs_repair().unwrap(), !committed);
             assert_eq!(
-                scm_v1::materialize::recover_checkout_with_faults(
-                    w.store_root(),
-                    w.worktree_id(),
-                    &clock
-                )
-                .unwrap(),
+                w.recover_with_faults(&clock).unwrap(),
                 usize::from(!committed)
             );
             f.assert_files(point == MaterializationPoint::AfterMetadata);
@@ -211,15 +206,7 @@ fn expired_or_reclaimed_lease_stops_before_next_filesystem_mutation() {
                 "no later path may be mutated after lease loss"
             );
         }
-        assert_eq!(
-            scm_v1::materialize::recover_checkout_with_faults(
-                w.store_root(),
-                w.worktree_id(),
-                &faults.clock
-            )
-            .unwrap(),
-            1
-        );
+        assert_eq!(w.recover_with_faults(&faults.clock).unwrap(), 1);
         f.assert_files(false);
         assert_eq!(w.state().unwrap().operation.id(), &old);
         assert_renewed(&w);
@@ -273,15 +260,7 @@ fn a_lease_expiring_during_the_metadata_transaction_cannot_complete() {
     // still Applying, and recovery restores the old files.
     assert_eq!(w.state().unwrap().operation.id(), &old);
     assert!(w.needs_repair().unwrap());
-    assert_eq!(
-        scm_v1::materialize::recover_checkout_with_faults(
-            w.store_root(),
-            w.worktree_id(),
-            &Clock::new(None)
-        )
-        .unwrap(),
-        1
-    );
+    assert_eq!(w.recover_with_faults(&Clock::new(None)).unwrap(), 1);
     f.assert_files(false);
     assert!(!w.needs_repair().unwrap());
 }

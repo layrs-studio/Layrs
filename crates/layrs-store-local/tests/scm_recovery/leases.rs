@@ -63,56 +63,6 @@ fn clock_rollback_preserves_lease_order_and_generation_fencing() {
 }
 
 #[test]
-fn failed_retry_requires_explicit_durable_authorization() {
-    let root = initialize("retry", &["worktree:one"]);
-    let mut store = open_exclusive(&root.0).unwrap();
-    let mut recovery = NativeRecovery::new(&mut store).unwrap();
-    let candidate = plan(
-        "recovery:retry",
-        "idem:retry",
-        "worktree:one",
-        "retry.txt",
-        RecoveryType::Restore,
-    );
-    recovery.create(&candidate).unwrap();
-    recovery
-        .prepare(candidate.id(), &preparation(Some("retry.txt"), false), 11)
-        .unwrap();
-    let claim = recovery.claim(candidate.id(), "owner", 12, 100).unwrap();
-    recovery
-        .fail(
-            candidate.id(),
-            "owner",
-            &claim.leases,
-            json!({"retryable": false, "observed": "mismatch"}),
-            "verification failed",
-            &[RecoveryPathResult::new(
-                "retry.txt",
-                RecoveryPathRole::Destination,
-                RecoveryPathState::RolledBack,
-                json!({"restored": true}),
-            )
-            .unwrap()],
-            13,
-        )
-        .unwrap();
-    assert_eq!(
-        recovery
-            .prepare(candidate.id(), &preparation(Some("retry.txt"), false), 14,)
-            .unwrap_err()
-            .code(),
-        "recovery_missing_evidence"
-    );
-    recovery
-        .prepare(candidate.id(), &preparation(Some("retry.txt"), true), 14)
-        .unwrap();
-    assert_eq!(
-        recovery.list_pending().unwrap()[0].state,
-        RecoveryState::Prepared
-    );
-}
-
-#[test]
 fn terminal_requires_live_generation_even_when_owner_token_is_reused() {
     let root = initialize("terminal-aba", &["worktree:one"]);
     let mut store = open_exclusive(&root.0).unwrap();
@@ -305,18 +255,6 @@ fn recovery_id_fences_same_token_across_expiry_takeover_and_terminal_rollback() 
                 "owner:reused",
                 &first_claim.leases,
                 json!({"done": true}),
-                &[applied("shared.txt")],
-                24,
-            ),
-            Err(RecoveryError::LeaseFenced { .. })
-        ));
-        assert!(matches!(
-            recovery.fail(
-                first.id(),
-                "owner:reused",
-                &first_claim.leases,
-                json!({"retryable": true}),
-                "stale claimant",
                 &[applied("shared.txt")],
                 24,
             ),
@@ -530,7 +468,7 @@ fn terminal_path_results_are_exact_and_persisted() {
 }
 
 #[test]
-fn prepare_and_claim_records_evidence_and_leases_together_from_pending_only() {
+fn create_and_claim_records_evidence_and_leases_together_and_only_once() {
     let root = initialize("prepare-claim", &["worktree:one"]);
     let mut store = open_exclusive(&root.0).unwrap();
     let mut recovery = NativeRecovery::new(&mut store).unwrap();
@@ -541,10 +479,9 @@ fn prepare_and_claim_records_evidence_and_leases_together_from_pending_only() {
         "pc.txt",
         RecoveryType::Restore,
     );
-    recovery.create(&candidate).unwrap();
     let claim = recovery
-        .prepare_and_claim(
-            candidate.id(),
+        .create_and_claim(
+            &candidate,
             &preparation(Some("pc.txt"), false),
             "owner:pc",
             100,
@@ -561,14 +498,14 @@ fn prepare_and_claim_records_evidence_and_leases_together_from_pending_only() {
     assert!(record.paths.iter().all(|path| !path.evidence.is_null()));
     // Only a Pending record can be prepared and claimed at once.
     assert!(matches!(
-        recovery.prepare_and_claim(
-            candidate.id(),
+        recovery.create_and_claim(
+            &candidate,
             &preparation(Some("pc.txt"), false),
             "owner:other",
             120,
             50,
         ),
-        Err(RecoveryError::InvalidTransition { .. })
+        Err(RecoveryError::ReplayMismatch { .. })
     ));
     // Its leases fence like a claim's: an expired one cannot complete.
     assert!(matches!(

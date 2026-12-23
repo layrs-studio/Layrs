@@ -482,7 +482,7 @@ fn crash_around_atomic_metadata_recovers_and_retries_once() {
         let preview = clean(&f, &w);
         let old = w.state().unwrap().operation.id().clone();
         assert!(w.accept_merge_with_faults(&preview, &Fail(point)).is_err());
-        recover_checkout(w.store_root(), w.worktree_id()).unwrap();
+        w.recover().unwrap();
         if point == MaterializationPoint::BeforeMetadata {
             assert_eq!(w.state().unwrap().operation.id(), &old);
         }

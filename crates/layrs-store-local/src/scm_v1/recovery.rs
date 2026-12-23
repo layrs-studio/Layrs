@@ -450,25 +450,6 @@ pub enum MutationOutcome {
     Replayed,
 }
 
-/// Typed convenience boundary for the non-claim state transitions.
-#[derive(Debug, Clone, PartialEq)]
-pub enum RecoveryTransition {
-    Prepare(RecoveryPreparation),
-    Complete {
-        owner_token: String,
-        expected_leases: Vec<ResourceLease>,
-        evidence: Value,
-        path_results: Vec<RecoveryPathResult>,
-    },
-    Fail {
-        owner_token: String,
-        expected_leases: Vec<ResourceLease>,
-        evidence: Value,
-        error: String,
-        path_results: Vec<RecoveryPathResult>,
-    },
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceLease {
     pub resource_key: String,
@@ -487,12 +468,8 @@ pub enum RecoveryFaultPoint {
     AfterCreateCommit,
     AfterPrepareCommit,
     AfterClaimCommit,
-    BeforeHandler,
-    AfterHandler,
     BeforeTerminalCommit,
     AfterTerminalCommit,
-    BeforeCasStagingRecovery,
-    AfterCasStagingRecovery,
 }
 
 pub trait RecoveryFaultInjector: Send + Sync {
@@ -505,73 +482,6 @@ struct NoFaults;
 impl RecoveryFaultInjector for NoFaults {
     fn check(&self, _: RecoveryFaultPoint) -> std::result::Result<(), String> {
         Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum RecoveryDecision {
-    Complete {
-        evidence: Value,
-        path_results: Vec<RecoveryPathResult>,
-    },
-    Fail {
-        evidence: Value,
-        error: String,
-        path_results: Vec<RecoveryPathResult>,
-    },
-    RecoverCasStaging {
-        evidence: Value,
-    },
-}
-
-pub trait RecoveryHandler {
-    fn recover(&mut self, record: &RecoveryRecord) -> RecoveryResult<RecoveryDecision>;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecoveryFindingCode {
-    MissingEvidence,
-    LeaseFenced,
-    FailedNotRetryable,
-    HandlerFailed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoveryFinding {
-    pub recovery_id: RecoveryId,
-    pub code: RecoveryFindingCode,
-    pub message: String,
-}
-
-/// Maximum encoded UTF-8 size of any finding message emitted by recovery.
-///
-/// Handler errors are untrusted application text, so reports retain a bounded
-/// prefix without ever splitting a UTF-8 code point.
-pub const MAX_FINDING_MESSAGE_BYTES: usize = 4 * 1024;
-
-/// Maximum number of individual findings retained in one recovery report.
-pub const MAX_RECOVERY_FINDINGS: usize = 1024;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RecoveryReport {
-    pub completed: u64,
-    pub failed: u64,
-    pub skipped: u64,
-    pub findings: Vec<RecoveryFinding>,
-    pub truncated_findings: u64,
-}
-
-impl RecoveryReport {
-    pub fn is_clean(&self) -> bool {
-        self.failed == 0 && self.findings.is_empty()
-    }
-
-    fn finding(&mut self, finding: RecoveryFinding) {
-        if self.findings.len() < MAX_RECOVERY_FINDINGS {
-            self.findings.push(finding);
-        } else {
-            self.truncated_findings = self.truncated_findings.saturating_add(1);
-        }
     }
 }
 
@@ -603,7 +513,6 @@ pub enum RecoveryError {
         point: RecoveryFaultPoint,
         message: String,
     },
-    Handler(String),
 }
 
 impl RecoveryError {
@@ -621,7 +530,6 @@ impl RecoveryError {
             Self::OwnerMismatch(_) => "recovery_owner_mismatch",
             Self::Corruption(_) => "recovery_corruption",
             Self::InjectedFault { .. } => "recovery_injected_fault",
-            Self::Handler(_) => "recovery_handler_error",
         }
     }
 }
@@ -660,7 +568,6 @@ impl fmt::Display for RecoveryError {
             Self::InjectedFault { point, message } => {
                 write!(formatter, "injected recovery fault at {point:?}: {message}")
             }
-            Self::Handler(message) => write!(formatter, "recovery handler failed: {message}"),
         }
     }
 }
@@ -708,29 +615,3 @@ use records::*;
 pub(crate) use writer::complete_in_transaction;
 #[cfg(test)]
 mod batch_completion_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finding_collection_has_a_hard_count_cap() {
-        let mut report = RecoveryReport::default();
-        for index in 0..(MAX_RECOVERY_FINDINGS + 7) {
-            report.finding(RecoveryFinding {
-                recovery_id: RecoveryId::parse(format!("recovery:finding-{index}")).unwrap(),
-                code: RecoveryFindingCode::HandlerFailed,
-                message: "bounded".into(),
-            });
-        }
-        assert_eq!(report.findings.len(), MAX_RECOVERY_FINDINGS);
-        assert_eq!(report.truncated_findings, 7);
-    }
-
-    #[test]
-    fn finding_message_truncation_preserves_utf8() {
-        let message = bounded_finding_message("界".repeat(MAX_FINDING_MESSAGE_BYTES));
-        assert!(message.len() <= MAX_FINDING_MESSAGE_BYTES);
-        assert!(message.is_char_boundary(message.len()));
-    }
-}

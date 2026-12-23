@@ -34,15 +34,6 @@ fn transitions_replays_and_missing_evidence_are_strict() {
     );
     assert!(RecoveryPreparation::new(json!({}), vec![]).is_err());
 
-    let mut handler = CompleteHandler::default();
-    let report = recovery.recover("owner", 11, 100, &mut handler).unwrap();
-    assert_eq!(report.skipped, 1);
-    assert_eq!(
-        report.findings[0].code,
-        RecoveryFindingCode::MissingEvidence
-    );
-    assert_eq!(handler.calls, 0);
-
     let prepared = preparation(Some("src/main.rs"), false);
     assert_eq!(
         recovery.prepare(candidate.id(), &prepared, 11).unwrap(),

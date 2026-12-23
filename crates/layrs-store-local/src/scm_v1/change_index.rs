@@ -130,15 +130,6 @@ pub struct IndexEntry {
     pub native: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Document {
-    schema: String,
-    worktree_id: WorktreeId,
-    margin_nanos: i64,
-    entries: BTreeMap<String, IndexEntry>,
-}
-
 #[derive(Clone, Debug)]
 pub struct ChangeIndex {
     worktree_id: WorktreeId,
@@ -439,21 +430,7 @@ impl ChangeIndex {
         drop(read);
         let _decode = crate::perf::span("change_index.decode");
         let parsed = bytes
-            .and_then(|bytes| {
-                if bytes.starts_with(BOUND_MAGIC) {
-                    decode_bound(&bytes)
-                } else {
-                    let document = if bytes.starts_with(COMPACT_MAGIC) {
-                        decode_compact(&bytes)
-                    } else if bytes.starts_with(BINARY_MAGIC) {
-                        decode_binary(&bytes)
-                    } else {
-                        // An index written before the binary format (a cache).
-                        serde_json::from_slice::<Document>(&bytes).ok()
-                    }?;
-                    Some(Decoded::from(document))
-                }
-            })
+            .and_then(|bytes| decode_bound(&bytes))
             .filter(|document| {
                 document.schema == SCHEMA
                     && &document.worktree_id == worktree_id
@@ -808,14 +785,6 @@ impl ChangeIndex {
     }
 }
 
-/// Compact encoding (ADR 0028, about 3 times smaller than `LYRSIDX1`): the
-/// same document with 32-byte FileIds, each path stored as the length it
-/// shares with the previous path plus its own suffix, unsigned and zigzag
-/// varints, and times as differences (modification from the previous
-/// entry's, the others from the entry's own). Every field is kept. A blake3
-/// trailer covers it; a damaged file decodes to nothing (treated as empty).
-const COMPACT_MAGIC: &[u8; 8] = b"LYRSIDX2";
-
 fn put_varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         out.push((value as u8) | 0x80);
@@ -828,81 +797,15 @@ fn put_signed(out: &mut Vec<u8>, value: i64) {
     put_varint(out, ((value << 1) ^ (value >> 63)) as u64);
 }
 
-#[cfg(test)]
-fn file_digest(id: &FileId) -> Option<[u8; 32]> {
-    Some(id.digest_bytes())
-}
-
-#[cfg(test)]
-fn encode_compact(document: &Document) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64 + document.entries.len() * 64);
-    out.extend_from_slice(COMPACT_MAGIC);
-    for text in [document.schema.as_str(), document.worktree_id.as_str()] {
-        put_varint(&mut out, text.len() as u64);
-        out.extend_from_slice(text.as_bytes());
-    }
-    out.extend_from_slice(&document.margin_nanos.to_le_bytes());
-    put_varint(&mut out, document.entries.len() as u64);
-    let mut previous_path: &[u8] = &[];
-    let mut previous_modified = 0_i64;
-    for (path, entry) in &document.entries {
-        let Some(digest) = file_digest(&entry.file_id) else {
-            // Not representable compactly: write the former encoding.
-            return encode_binary(document);
-        };
-        let path = path.as_bytes();
-        let shared = path
-            .iter()
-            .zip(previous_path)
-            .take_while(|(a, b)| a == b)
-            .count();
-        put_varint(&mut out, shared as u64);
-        put_varint(&mut out, (path.len() - shared) as u64);
-        out.extend_from_slice(&path[shared..]);
-        previous_path = path;
-        out.extend_from_slice(&digest);
-        put_varint(&mut out, entry.length);
-        let stat = &entry.stat;
-        let flags = u8::from(entry.executable)
-            | (u8::from(stat.created.is_some()) << 1)
-            | (u8::from(stat.inode.is_some()) << 2)
-            | (u8::from(stat.changed.is_some()) << 3)
-            | (u8::from(stat.mode.is_some()) << 4)
-            | (u8::from(entry.native.is_some()) << 5)
-            | (u8::from(stat.length != entry.length) << 6);
-        out.push(flags);
-        if stat.length != entry.length {
-            put_varint(&mut out, stat.length);
-        }
-        put_signed(&mut out, stat.modified.wrapping_sub(previous_modified));
-        previous_modified = stat.modified;
-        if let Some(created) = stat.created {
-            put_signed(&mut out, created.wrapping_sub(stat.modified));
-        }
-        if let Some(inode) = stat.inode {
-            put_varint(&mut out, inode);
-        }
-        if let Some(changed) = stat.changed {
-            put_signed(&mut out, changed.wrapping_sub(stat.modified));
-        }
-        if let Some(mode) = stat.mode {
-            put_varint(&mut out, u64::from(mode));
-        }
-        put_signed(&mut out, entry.verified_at.wrapping_sub(stat.modified));
-        if let Some(native) = entry.native {
-            put_varint(&mut out, native);
-        }
-    }
-    let checksum = blake3::hash(&out);
-    out.extend_from_slice(checksum.as_bytes());
-    out
-}
-
-/// Bound encoding (council s3, D1): `LYRSIDX2`'s fields, the index's
-/// binding (root Tree and projection digest) in the header, and per entry a
-/// flag (0x80) for an entry written without its FileId, length and
-/// executable bit, which come from the bound projection. The flags byte
-/// precedes the FileId.
+/// Stored encoding (ADR 0028; council s3, D1): the index's binding (root
+/// Tree and projection digest) in the header, then the entries, with 32-byte
+/// FileIds, each path stored as the length it shares with the previous path
+/// plus its own suffix, unsigned and zigzag varints, and times as
+/// differences (modification from the previous entry's, the others from the
+/// entry's own). A flag (0x80) marks an entry written without its FileId,
+/// length and executable bit, which come from the bound projection; the
+/// flags byte precedes the FileId. A blake3 trailer covers it; a damaged
+/// file, or one in a former encoding, decodes to nothing (read as empty).
 const BOUND_MAGIC: &[u8; 8] = b"LYRSIDX3";
 const FLAG_BOUND: u8 = 0x80;
 
@@ -913,30 +816,6 @@ struct Decoded {
     margin_nanos: i64,
     binding: Option<Binding>,
     entries: BTreeMap<String, Slot>,
-}
-
-impl From<Document> for Decoded {
-    fn from(document: Document) -> Self {
-        Self {
-            schema: document.schema,
-            worktree_id: document.worktree_id,
-            margin_nanos: document.margin_nanos,
-            binding: None,
-            entries: document
-                .entries
-                .into_iter()
-                .map(|(path, entry)| {
-                    (
-                        path,
-                        Slot::Known {
-                            entry,
-                            bound: false,
-                        },
-                    )
-                })
-                .collect(),
-        }
-    }
 }
 
 fn encode_bound(index: &ChangeIndex) -> Vec<u8> {
@@ -1047,7 +926,7 @@ fn encode_bound(index: &ChangeIndex) -> Vec<u8> {
 }
 
 fn decode_bound(bytes: &[u8]) -> Option<Decoded> {
-    if bytes.len() < BOUND_MAGIC.len() + 32 {
+    if bytes.len() < BOUND_MAGIC.len() + 32 || !bytes.starts_with(BOUND_MAGIC) {
         return None;
     }
     let (body, trailer) = bytes.split_at(bytes.len() - 32);
@@ -1204,229 +1083,6 @@ impl<'a> CompactReader<'a> {
             Some(None)
         }
     }
-}
-
-fn decode_compact(bytes: &[u8]) -> Option<Document> {
-    if bytes.len() < COMPACT_MAGIC.len() + 32 {
-        return None;
-    }
-    let (body, trailer) = bytes.split_at(bytes.len() - 32);
-    if blake3::hash(body).as_bytes() != trailer {
-        return None;
-    }
-    let mut reader = CompactReader(&body[COMPACT_MAGIC.len()..]);
-    let schema = reader.text()?.to_owned();
-    let worktree_id = WorktreeId::parse(reader.text()?).ok()?;
-    let margin_nanos = i64::from_le_bytes(reader.take(8)?.try_into().ok()?);
-    let count = usize::try_from(reader.varint()?).ok()?;
-    // Written in strictly increasing path order (from a map): checked while
-    // decoding, then the map is built in one pass.
-    let mut entries: Vec<(String, IndexEntry)> = Vec::with_capacity(count.min(1 << 20));
-    let mut previous_path: Vec<u8> = Vec::new();
-    let mut previous_modified = 0_i64;
-    for index in 0..count {
-        let shared = usize::try_from(reader.varint()?).ok()?;
-        let suffix = usize::try_from(reader.varint()?).ok()?;
-        if shared > previous_path.len() {
-            return None;
-        }
-        let tail = reader.take(suffix)?;
-        // Strictly greater than the previous path: at the first differing
-        // byte (or, with the previous path as a prefix, by being longer).
-        if index > 0 {
-            let previous_tail = &previous_path[shared..];
-            if tail <= previous_tail {
-                return None;
-            }
-        }
-        previous_path.truncate(shared);
-        previous_path.extend_from_slice(tail);
-        let path = std::str::from_utf8(&previous_path).ok()?.to_owned();
-        let digest: [u8; 32] = reader.take(32)?.try_into().ok()?;
-        let file_id = FileId::from_digest_bytes(&digest);
-        let length = reader.varint()?;
-        let flags = reader.take(1)?[0];
-        if flags & 0x80 != 0 {
-            return None;
-        }
-        let stat_length = reader.when(flags & 0x40 != 0)?.unwrap_or(length);
-        let modified = previous_modified.wrapping_add(reader.signed()?);
-        previous_modified = modified;
-        let created = if flags & 0x02 != 0 {
-            Some(modified.wrapping_add(reader.signed()?))
-        } else {
-            None
-        };
-        let inode = reader.when(flags & 0x04 != 0)?;
-        let changed = if flags & 0x08 != 0 {
-            Some(modified.wrapping_add(reader.signed()?))
-        } else {
-            None
-        };
-        let mode = match reader.when(flags & 0x10 != 0)? {
-            Some(mode) => Some(u32::try_from(mode).ok()?),
-            None => None,
-        };
-        let verified_at = modified.wrapping_add(reader.signed()?);
-        let native = reader.when(flags & 0x20 != 0)?;
-        let entry = IndexEntry {
-            file_id,
-            length,
-            executable: flags & 0x01 != 0,
-            stat: StatKey {
-                length: stat_length,
-                modified,
-                created,
-                inode,
-                changed,
-                mode,
-            },
-            verified_at,
-            native,
-        };
-        entries.push((path, entry));
-    }
-    reader.0.is_empty().then(|| Document {
-        schema,
-        worktree_id,
-        margin_nanos,
-        entries: entries.into_iter().collect(),
-    })
-}
-
-/// Former binary encoding (`LYRSIDX1`): still read, no longer written.
-const BINARY_MAGIC: &[u8; 8] = b"LYRSIDX1";
-
-#[cfg(test)]
-fn encode_binary(document: &Document) -> Vec<u8> {
-    fn string(out: &mut Vec<u8>, value: &str) {
-        out.extend_from_slice(&(value.len() as u32).to_le_bytes());
-        out.extend_from_slice(value.as_bytes());
-    }
-    fn optional(out: &mut Vec<u8>, value: Option<[u8; 8]>) {
-        match value {
-            Some(bytes) => {
-                out.push(1);
-                out.extend_from_slice(&bytes);
-            }
-            None => out.push(0),
-        }
-    }
-    let mut out = Vec::with_capacity(64 + document.entries.len() * 160);
-    out.extend_from_slice(BINARY_MAGIC);
-    string(&mut out, &document.schema);
-    string(&mut out, document.worktree_id.as_str());
-    out.extend_from_slice(&document.margin_nanos.to_le_bytes());
-    out.extend_from_slice(&(document.entries.len() as u32).to_le_bytes());
-    for (path, entry) in &document.entries {
-        string(&mut out, path);
-        string(&mut out, entry.file_id.as_str());
-        out.extend_from_slice(&entry.length.to_le_bytes());
-        out.push(u8::from(entry.executable));
-        out.extend_from_slice(&entry.stat.length.to_le_bytes());
-        out.extend_from_slice(&entry.stat.modified.to_le_bytes());
-        optional(&mut out, entry.stat.created.map(i64::to_le_bytes));
-        optional(&mut out, entry.stat.inode.map(u64::to_le_bytes));
-        optional(&mut out, entry.stat.changed.map(i64::to_le_bytes));
-        optional(
-            &mut out,
-            entry.stat.mode.map(|mode| u64::from(mode).to_le_bytes()),
-        );
-        out.extend_from_slice(&entry.verified_at.to_le_bytes());
-        optional(&mut out, entry.native.map(u64::to_le_bytes));
-    }
-    let checksum = blake3::hash(&out);
-    out.extend_from_slice(checksum.as_bytes());
-    out
-}
-
-fn decode_binary(bytes: &[u8]) -> Option<Document> {
-    struct Reader<'a>(&'a [u8]);
-    impl<'a> Reader<'a> {
-        fn take(&mut self, count: usize) -> Option<&'a [u8]> {
-            if self.0.len() < count {
-                return None;
-            }
-            let (head, tail) = self.0.split_at(count);
-            self.0 = tail;
-            Some(head)
-        }
-        fn eight(&mut self) -> Option<[u8; 8]> {
-            self.take(8)?.try_into().ok()
-        }
-        fn u32(&mut self) -> Option<u32> {
-            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-        }
-        fn string(&mut self) -> Option<&'a str> {
-            let length = usize::try_from(self.u32()?).ok()?;
-            std::str::from_utf8(self.take(length)?).ok()
-        }
-        fn optional(&mut self) -> Option<Option<[u8; 8]>> {
-            match self.take(1)?[0] {
-                0 => Some(None),
-                1 => Some(Some(self.eight()?)),
-                _ => None,
-            }
-        }
-    }
-    if bytes.len() < BINARY_MAGIC.len() + 32 {
-        return None;
-    }
-    let (body, trailer) = bytes.split_at(bytes.len() - 32);
-    if blake3::hash(body).as_bytes() != trailer {
-        return None;
-    }
-    let mut reader = Reader(&body[BINARY_MAGIC.len()..]);
-    let schema = reader.string()?.to_owned();
-    let worktree_id = WorktreeId::parse(reader.string()?).ok()?;
-    let margin_nanos = i64::from_le_bytes(reader.eight()?);
-    let count = reader.u32()? as usize;
-    let mut entries = BTreeMap::new();
-    for _ in 0..count {
-        let path = reader.string()?.to_owned();
-        let file_id = FileId::parse(reader.string()?).ok()?;
-        let length = u64::from_le_bytes(reader.eight()?);
-        let executable = match reader.take(1)?[0] {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
-        let stat = StatKey {
-            length: u64::from_le_bytes(reader.eight()?),
-            modified: i64::from_le_bytes(reader.eight()?),
-            created: reader.optional()?.map(i64::from_le_bytes),
-            inode: reader.optional()?.map(u64::from_le_bytes),
-            changed: reader.optional()?.map(i64::from_le_bytes),
-            mode: match reader.optional()? {
-                Some(bytes) => Some(u32::try_from(u64::from_le_bytes(bytes)).ok()?),
-                None => None,
-            },
-        };
-        let verified_at = i64::from_le_bytes(reader.eight()?);
-        let native = reader.optional()?.map(u64::from_le_bytes);
-        if entries
-            .insert(
-                path,
-                IndexEntry {
-                    file_id,
-                    length,
-                    executable,
-                    stat,
-                    verified_at,
-                    native,
-                },
-            )
-            .is_some()
-        {
-            return None;
-        }
-    }
-    reader.0.is_empty().then_some(Document {
-        schema,
-        worktree_id,
-        margin_nanos,
-        entries,
-    })
 }
 
 /// Nanoseconds since the Unix epoch (negative before it); `None` on overflow.
@@ -1605,14 +1261,6 @@ mod tests {
             mode: None,
         }
     }
-    /// The proven entries, as the former encodings hold them.
-    fn known(index: &ChangeIndex) -> BTreeMap<String, IndexEntry> {
-        index
-            .entries
-            .iter()
-            .filter_map(|(path, slot)| Some((path.clone(), slot.known()?.clone())))
-            .collect()
-    }
     fn file(path: &str, content: &[u8], length: u64) -> CheckoutProjectionEntry {
         CheckoutProjectionEntry {
             path: path.into(),
@@ -1628,7 +1276,7 @@ mod tests {
     }
 
     #[test]
-    fn binary_round_trips_every_field_reads_legacy_json_and_rejects_damage() {
+    fn binary_round_trips_every_field_and_rejects_damage() {
         let store = temp();
         let id = worktree();
         ChangeIndex::enable(&store, &id, &store).unwrap();
@@ -1656,45 +1304,18 @@ mod tests {
         assert!(bound.starts_with(BOUND_MAGIC));
         let reloaded = ChangeIndex::load(&store, &id).unwrap();
         assert!(reloaded.same_entries(&index));
-        let document = Document {
-            schema: SCHEMA.into(),
-            worktree_id: id.clone(),
-            margin_nanos: index.margin_nanos,
-            entries: known(&index),
-        };
-        // The former encodings are still read, and are larger.
-        let compact = encode_compact(&document);
-        let former = encode_binary(&document);
-        assert!(bound.len() <= compact.len() + 1);
-        assert!(compact.len() < former.len());
-        for bytes in [&compact, &former] {
-            ChangeIndex::store_bytes(&store, &id, bytes);
-            assert!(ChangeIndex::load(&store, &id).unwrap().same_entries(&index));
-        }
         // Truncated or extended documents are refused.
-        for (encoded, decode) in [
-            (
-                &compact,
-                (|b: &[u8]| decode_compact(b).is_some()) as fn(&[u8]) -> bool,
-            ),
-            (&bound, |b: &[u8]| decode_bound(b).is_some()),
-        ] {
-            let body = &encoded[..encoded.len() - 32];
-            for damaged in [&body[..body.len() - 1], &[body, &[0][..]].concat()[..]] {
-                let mut bytes = damaged.to_vec();
-                bytes.extend_from_slice(blake3::hash(damaged).as_bytes());
-                assert!(!decode(&bytes));
-            }
+        let body = &bound[..bound.len() - 32];
+        for damaged in [&body[..body.len() - 1], &[body, &[0][..]].concat()[..]] {
+            let mut bytes = damaged.to_vec();
+            bytes.extend_from_slice(blake3::hash(damaged).as_bytes());
+            assert!(decode_bound(&bytes).is_none());
         }
-        // A legacy JSON document is still read.
-        let document = Document {
-            schema: SCHEMA.into(),
-            worktree_id: id.clone(),
-            margin_nanos: index.margin_nanos,
-            entries: known(&index),
-        };
-        ChangeIndex::store_bytes(&store, &id, &serde_json::to_vec(&document).unwrap());
-        assert!(ChangeIndex::load(&store, &id).unwrap().same_entries(&index));
+        // So is an intact document in a former encoding.
+        let mut former = body.to_vec();
+        former[..BOUND_MAGIC.len()].copy_from_slice(b"LYRSIDX2");
+        former.extend_from_slice(blake3::hash(&former).as_bytes());
+        assert!(decode_bound(&former).is_none());
         // A damaged binary index loads empty: every file is read.
         index.save(&store).unwrap();
         let mut bytes = ChangeIndex::stored_bytes(&store, &id);
@@ -1792,13 +1413,7 @@ mod tests {
         let mut foreign = ChangeIndex::load(&store, &id).unwrap();
         foreign.worktree_id = other;
         foreign.insert("a".into(), entry(stat(0), i64::MAX));
-        let bytes = serde_json::to_vec(&Document {
-            schema: SCHEMA.into(),
-            worktree_id: foreign.worktree_id.clone(),
-            margin_nanos: FINE_MARGIN_NANOS,
-            entries: known(&foreign),
-        })
-        .unwrap();
+        let bytes = encode_bound(&foreign);
         ChangeIndex::store_bytes(&store, &id, &bytes);
         assert!(ChangeIndex::load(&store, &id).unwrap().is_empty());
         let _ = fs::remove_dir_all(store);

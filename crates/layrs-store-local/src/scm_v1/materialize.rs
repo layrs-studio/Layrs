@@ -224,28 +224,6 @@ pub fn recovery_pending(store: &NativeStoreOpen, worktree: &WorktreeId) -> io::R
     store.connection().map_err(error)?.query_row("SELECT EXISTS(SELECT 1 FROM recovery_operations WHERE worktree_id=?1 AND recovery_type IN ('materialize','restore') AND state <> 'completed')",[worktree.as_str()],|r|r.get(0)).map_err(error)
 }
 
-pub fn apply_checkout_bound(
-    store_root: &Path,
-    store_identity: &str,
-    worktree_id: &WorktreeId,
-    before: &[CheckoutEntry],
-    after: &[CheckoutEntry],
-    batch: &WriteBatch,
-    faults: &dyn MaterializationFaults,
-) -> io::Result<ApplyBatchOutcome> {
-    let metadata_identity = PinnedDirectory::open(&store_root.join("metadata"))?.identity_token();
-    apply_checkout_bound_metadata(
-        store_root,
-        store_identity,
-        &metadata_identity,
-        worktree_id,
-        before,
-        after,
-        batch,
-        faults,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn apply_checkout_bound_metadata(
     store_root: &Path,
@@ -298,55 +276,6 @@ pub fn apply_checkout_bound_metadata(
             write_file_shared: None,
             session: None,
         },
-    )
-}
-
-/// Recoverable streaming materialization; callbacks supply local prepared data.
-pub fn apply_checkout_with_sources(
-    store_root: &Path,
-    worktree_id: &WorktreeId,
-    before: &[CheckoutProjectionEntry],
-    after: &[CheckoutProjectionEntry],
-    batch: &WriteBatch,
-    faults: &dyn MaterializationFaults,
-    sources: &mut CheckoutSources<'_>,
-) -> io::Result<ApplyBatchOutcome> {
-    let identity = PinnedDirectory::open(store_root)?.identity_token();
-    apply_checkout_with_sources_bound(
-        store_root,
-        &identity,
-        worktree_id,
-        before,
-        after,
-        batch,
-        faults,
-        sources,
-    )
-}
-
-/// Bind every journal, lease and publication capability to the caller's Store.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_checkout_with_sources_bound(
-    store_root: &Path,
-    store_identity: &str,
-    worktree_id: &WorktreeId,
-    before: &[CheckoutProjectionEntry],
-    after: &[CheckoutProjectionEntry],
-    batch: &WriteBatch,
-    faults: &dyn MaterializationFaults,
-    sources: &mut CheckoutSources<'_>,
-) -> io::Result<ApplyBatchOutcome> {
-    let metadata_identity = PinnedDirectory::open(&store_root.join("metadata"))?.identity_token();
-    apply_checkout_with_sources_bound_metadata(
-        store_root,
-        store_identity,
-        &metadata_identity,
-        worktree_id,
-        before,
-        after,
-        batch,
-        faults,
-        sources,
     )
 }
 
@@ -1940,40 +1869,6 @@ fn lock_checkout_in(
     };
     fs2::FileExt::try_lock_exclusive(file.file())?;
     Ok(file)
-}
-
-/// Restores originals after an interrupted pre-commit write, or finalizes an
-/// already committed result. Unexpected editor changes are preserved and cause
-/// an explicit repair error; backups are retained after successful recovery.
-pub fn recover_checkout(store_root: &Path, worktree_id: &WorktreeId) -> io::Result<usize> {
-    recover_checkout_with_faults(store_root, worktree_id, &NoMaterializationFaults)
-}
-
-/// Fault boundaries are also available during quarantine/restoration so a
-/// second interruption can be tested against the same durable journal.
-pub fn recover_checkout_with_faults(
-    store_root: &Path,
-    worktree_id: &WorktreeId,
-    faults: &dyn MaterializationFaults,
-) -> io::Result<usize> {
-    let identity = PinnedDirectory::open(store_root)?.identity_token();
-    recover_checkout_bound(store_root, &identity, worktree_id, faults)
-}
-
-pub fn recover_checkout_bound(
-    store_root: &Path,
-    store_identity: &str,
-    worktree_id: &WorktreeId,
-    faults: &dyn MaterializationFaults,
-) -> io::Result<usize> {
-    let metadata_identity = PinnedDirectory::open(&store_root.join("metadata"))?.identity_token();
-    recover_checkout_bound_metadata(
-        store_root,
-        store_identity,
-        &metadata_identity,
-        worktree_id,
-        faults,
-    )
 }
 
 pub fn recover_checkout_bound_metadata(

@@ -61,7 +61,7 @@ impl<'store> NativeRecovery<'store> {
         Ok(outcome)
     }
 
-    /// `create` then `prepare_and_claim` in one transaction: the journal is
+    /// `create`, `prepare` and `claim` in one transaction: the journal is
     /// written directly `applying`, with the evidence of what was staged
     /// before it and the leases of its paths. For a materialization that
     /// stages first (council s4, Q1): the record is exactly what the two
@@ -100,45 +100,6 @@ impl<'store> NativeRecovery<'store> {
             outcome: MutationOutcome::Applied,
             leases,
         })
-    }
-
-    pub fn transition(
-        &mut self,
-        id: &RecoveryId,
-        transition: RecoveryTransition,
-        now_ms: i64,
-    ) -> RecoveryResult<MutationOutcome> {
-        match transition {
-            RecoveryTransition::Prepare(preparation) => self.prepare(id, &preparation, now_ms),
-            RecoveryTransition::Complete {
-                owner_token,
-                expected_leases,
-                evidence,
-                path_results,
-            } => self.complete(
-                id,
-                &owner_token,
-                &expected_leases,
-                evidence,
-                &path_results,
-                now_ms,
-            ),
-            RecoveryTransition::Fail {
-                owner_token,
-                expected_leases,
-                evidence,
-                error,
-                path_results,
-            } => self.fail(
-                id,
-                &owner_token,
-                &expected_leases,
-                evidence,
-                error,
-                &path_results,
-                now_ms,
-            ),
-        }
     }
 
     pub fn prepare(
@@ -269,39 +230,6 @@ impl<'store> NativeRecovery<'store> {
         })
     }
 
-    /// `prepare` then `claim` of a Pending record in one transaction: the
-    /// path evidence and the leases become durable together, so a crash
-    /// leaves the record either Pending (untouched) or Applying with its
-    /// evidence; never Prepared without an owner.
-    pub fn prepare_and_claim(
-        &mut self,
-        id: &RecoveryId,
-        preparation: &RecoveryPreparation,
-        owner_token: impl Into<String>,
-        now_ms: i64,
-        lease_duration_ms: i64,
-    ) -> RecoveryResult<ClaimOutcome> {
-        let _span = crate::perf::span("journal.prepare_claim");
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let leases = prepare_claim_in(
-            &transaction,
-            id,
-            preparation,
-            owner_token.into(),
-            now_ms,
-            lease_duration_ms,
-        )?;
-        transaction.commit()?;
-        self.hit(RecoveryFaultPoint::AfterPrepareCommit)?;
-        self.hit(RecoveryFaultPoint::AfterClaimCommit)?;
-        Ok(ClaimOutcome {
-            outcome: MutationOutcome::Applied,
-            leases,
-        })
-    }
-
     pub fn complete(
         &mut self,
         id: &RecoveryId,
@@ -406,35 +334,6 @@ impl<'store> NativeRecovery<'store> {
         Ok(renewed)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn fail(
-        &mut self,
-        id: &RecoveryId,
-        owner_token: &str,
-        expected_leases: &[ResourceLease],
-        evidence: Value,
-        error: impl Into<String>,
-        path_results: &[RecoveryPathResult],
-        now_ms: i64,
-    ) -> RecoveryResult<MutationOutcome> {
-        let error = error.into();
-        if error.is_empty() {
-            return Err(RecoveryError::InvalidInput {
-                field: "error",
-                reason: "must not be empty".into(),
-            });
-        }
-        self.terminal(
-            id,
-            owner_token,
-            expected_leases,
-            evidence,
-            Some(error),
-            path_results,
-            now_ms,
-        )
-    }
-
     pub fn list_pending(&self) -> RecoveryResult<Vec<RecoveryRecord>> {
         let connection = &self.connection;
         let mut statement = connection.prepare(
@@ -447,133 +346,6 @@ impl<'store> NativeRecovery<'store> {
         ids.into_iter()
             .map(|id| load_record(connection, &RecoveryId(id)))
             .collect()
-    }
-
-    pub fn recover(
-        &mut self,
-        owner_prefix: &str,
-        now_ms: i64,
-        lease_duration_ms: i64,
-        handler: &mut dyn RecoveryHandler,
-    ) -> RecoveryResult<RecoveryReport> {
-        let owner_prefix = validated_token("owner_prefix", owner_prefix.to_owned())?;
-        let records = self.list_pending()?;
-        let mut report = RecoveryReport::default();
-        for mut record in records {
-            if record.state == RecoveryState::Pending {
-                report.skipped += 1;
-                report.finding(RecoveryFinding {
-                    recovery_id: record.id,
-                    code: RecoveryFindingCode::MissingEvidence,
-                    message: "pending record has not been prepared with durable evidence".into(),
-                });
-                continue;
-            }
-            if record.state == RecoveryState::Failed
-                && record.evidence.get("retryable").and_then(Value::as_bool) != Some(true)
-            {
-                report.skipped += 1;
-                report.finding(RecoveryFinding {
-                    recovery_id: record.id,
-                    code: RecoveryFindingCode::FailedNotRetryable,
-                    message: "failed record lacks retryable=true evidence".into(),
-                });
-                continue;
-            }
-            if record.state == RecoveryState::Failed {
-                let path_evidence = record
-                    .paths
-                    .iter()
-                    .map(|path| {
-                        PathEvidence::new(path.path.clone(), path.role, path.evidence.clone())
-                    })
-                    .collect::<RecoveryResult<Vec<_>>>()?;
-                let preparation = RecoveryPreparation::new(record.evidence.clone(), path_evidence)?;
-                self.prepare(&record.id, &preparation, now_ms)?;
-            }
-            let owner = format!("{owner_prefix}:{}", record.id.as_str());
-            let claim = match self.claim(&record.id, &owner, now_ms, lease_duration_ms) {
-                Ok(claim) => claim,
-                Err(RecoveryError::LeaseFenced { .. }) => {
-                    report.skipped += 1;
-                    report.finding(RecoveryFinding {
-                        recovery_id: record.id,
-                        code: RecoveryFindingCode::LeaseFenced,
-                        message: "another live claimant owns a required resource".into(),
-                    });
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            record = load_record(&self.connection, &record.id)?;
-            self.hit(RecoveryFaultPoint::BeforeHandler)?;
-            let decision = handler.recover(&record);
-            self.hit(RecoveryFaultPoint::AfterHandler)?;
-            match decision {
-                Ok(RecoveryDecision::Complete {
-                    evidence,
-                    path_results,
-                }) => {
-                    self.complete(
-                        &record.id,
-                        &owner,
-                        &claim.leases,
-                        evidence,
-                        &path_results,
-                        now_ms,
-                    )?;
-                    report.completed += 1;
-                }
-                Ok(RecoveryDecision::Fail {
-                    evidence,
-                    error,
-                    path_results,
-                }) => {
-                    self.fail(
-                        &record.id,
-                        &owner,
-                        &claim.leases,
-                        evidence,
-                        error,
-                        &path_results,
-                        now_ms,
-                    )?;
-                    report.failed += 1;
-                }
-                Ok(RecoveryDecision::RecoverCasStaging { mut evidence }) => {
-                    if record.recovery_type != RecoveryType::CasStagingCleanup {
-                        return Err(RecoveryError::Handler(
-                            "CAS staging action requested for another recovery type".into(),
-                        ));
-                    }
-                    self.hit(RecoveryFaultPoint::BeforeCasStagingRecovery)?;
-                    let removed = self.cas.recover_staging()?;
-                    self.hit(RecoveryFaultPoint::AfterCasStagingRecovery)?;
-                    let object =
-                        evidence
-                            .as_object_mut()
-                            .ok_or_else(|| RecoveryError::InvalidInput {
-                                field: "evidence",
-                                reason: "CAS recovery evidence must be an object".into(),
-                            })?;
-                    object.insert("removedStagingObjects".into(), removed.into());
-                    self.complete(&record.id, &owner, &claim.leases, evidence, &[], now_ms)?;
-                    report.completed += 1;
-                }
-                Err(error) => {
-                    // An error is not evidence of a per-path terminal outcome.
-                    // Leave the journal Applying and fenced until expiry so a
-                    // later claimant must inspect durable state before retrying.
-                    report.failed = report.failed.saturating_add(1);
-                    report.finding(RecoveryFinding {
-                        recovery_id: record.id,
-                        code: RecoveryFindingCode::HandlerFailed,
-                        message: bounded_finding_message(error.to_string()),
-                    });
-                }
-            }
-        }
-        Ok(report)
     }
 
     #[allow(clippy::too_many_arguments)]

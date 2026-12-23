@@ -3,7 +3,7 @@ use layrs_client_core::native_scm::*;
 use layrs_core::scm::StepId;
 use layrs_store_local::scm_v1::{
     self,
-    materialize::{self, MaterializationFaults, MaterializationPoint},
+    materialize::{MaterializationFaults, MaterializationPoint},
 };
 use std::{
     fs,
@@ -206,12 +206,7 @@ fn interrupted_link_recovery_itself_can_resume() {
                     &Stop::at(MaterializationPoint::BeforeMetadata)
                 )
                 .is_err());
-            assert!(materialize::recover_checkout_with_faults(
-                w.store_root(),
-                w.worktree_id(),
-                &Stop::at(point)
-            )
-            .is_err());
+            assert!(w.recover_with_faults(&Stop::at(point)).is_err());
             assert_eq!(w.recover().unwrap(), 1);
             f.assert_shape(from);
             assert!(!w.is_dirty().unwrap());
