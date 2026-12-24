@@ -1,5 +1,6 @@
 //! Composite admission view over durable state and one immutable WriteBatch.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -58,10 +59,11 @@ pub struct CompositeAdmissionResolver<'a> {
     /// batch's (`files_of_durable_bases`); not in the complete resolver debug
     /// builds compare with, which asks for every File.
     trusts_bases: bool,
-    objects: BTreeMap<StoreObjectId, &'a CanonicalObject>,
+    objects: HashMap<StoreObjectId, &'a CanonicalObject>,
     entities: BTreeMap<(&'static str, String), &'a EntityRecord>,
-    admissions: BTreeSet<(SpaceId, StoreObjectId)>,
-    manifests_by_file: BTreeMap<FileId, BTreeSet<FileManifestId>>,
+    /// Per Space, as the sets of ids below: asked without cloning a key.
+    admissions: HashMap<&'a SpaceId, HashSet<&'a StoreObjectId>>,
+    manifests_by_file: HashMap<FileId, BTreeSet<FileManifestId>>,
     step_dag: StepDag,
     step_ranks: BTreeMap<StepId, usize>,
     operation_dag: OperationDag,
@@ -69,10 +71,10 @@ pub struct CompositeAdmissionResolver<'a> {
     durable_operation_heads: BTreeMap<SpaceId, Vec<OperationId>>,
     new_operations: BTreeMap<OperationId, Operation>,
     published_by_space: BTreeMap<SpaceId, OperationId>,
-    object_cache: Mutex<BTreeMap<StoreObjectId, Option<CanonicalObject>>>,
-    admitted_cache: Mutex<BTreeMap<(SpaceId, StoreObjectId), bool>>,
-    closed_admissions: Mutex<BTreeSet<(SpaceId, StoreObjectId)>>,
-    file_manifest_cache: Mutex<BTreeMap<(SpaceId, FileId), Option<FileManifestId>>>,
+    object_cache: Mutex<HashMap<StoreObjectId, Option<CanonicalObject>>>,
+    admitted_cache: Mutex<HashMap<SpaceId, HashMap<StoreObjectId, bool>>>,
+    closed_admissions: Mutex<HashMap<SpaceId, HashSet<StoreObjectId>>>,
+    file_manifest_cache: Mutex<HashMap<SpaceId, HashMap<FileId, Option<FileManifestId>>>>,
     /// Files proven closed in a Space by a durably admitted manifest, from
     /// the admission bitmaps (council s13 Q2), and those whose closure a
     /// finished walk already charged.
@@ -188,12 +190,14 @@ impl<'a> CompositeAdmissionResolver<'a> {
             .iter()
             .map(|record| ((entity_kind(record), record.id_str().to_owned()), record))
             .collect();
-        let admissions = batch
-            .admissions()
-            .iter()
-            .map(|value| (value.space_id().clone(), value.object_id().clone()))
-            .collect();
-        let mut manifests_by_file = BTreeMap::<FileId, BTreeSet<FileManifestId>>::new();
+        let mut admissions = HashMap::<&SpaceId, HashSet<&StoreObjectId>>::new();
+        for admission in batch.admissions() {
+            admissions
+                .entry(admission.space_id())
+                .or_default()
+                .insert(admission.object_id());
+        }
+        let mut manifests_by_file = HashMap::<FileId, BTreeSet<FileManifestId>>::new();
         for object in batch.canonical_objects() {
             if let CanonicalObject::FileManifest(manifest) = object {
                 manifests_by_file
@@ -326,10 +330,10 @@ impl<'a> CompositeAdmissionResolver<'a> {
             durable_operation_heads,
             new_operations,
             published_by_space,
-            object_cache: Mutex::new(BTreeMap::new()),
-            admitted_cache: Mutex::new(BTreeMap::new()),
-            closed_admissions: Mutex::new(BTreeSet::new()),
-            file_manifest_cache: Mutex::new(BTreeMap::new()),
+            object_cache: Mutex::new(HashMap::new()),
+            admitted_cache: Mutex::new(HashMap::new()),
+            closed_admissions: Mutex::new(HashMap::new()),
+            file_manifest_cache: Mutex::new(HashMap::new()),
             durably_closed_files: Mutex::new(HashMap::new()),
             charged_files: Mutex::new(HashMap::new()),
             verified_files: Mutex::new(HashMap::new()),
@@ -776,15 +780,12 @@ impl<'a> CompositeAdmissionResolver<'a> {
         }
         let unknown: Vec<&FileId> = {
             let cache = self.file_manifest_cache.lock().ok();
+            let known = cache.as_ref().and_then(|cache| cache.get(space));
             files
                 .iter()
                 .copied()
                 .filter(|file| !self.manifests_by_file.contains_key(*file))
-                .filter(|file| {
-                    cache
-                        .as_ref()
-                        .is_none_or(|cache| !cache.contains_key(&(space.clone(), (*file).clone())))
-                })
+                .filter(|file| known.is_none_or(|known| !known.contains_key(*file)))
                 .collect()
         };
         if unknown.is_empty() {
@@ -792,9 +793,11 @@ impl<'a> CompositeAdmissionResolver<'a> {
         }
         let admitted = self.reader.admitted_manifests_metadata(&unknown, space)?;
         if let Ok(mut cache) = self.file_manifest_cache.lock() {
-            for (file, manifest) in admitted {
-                cache.insert((space.clone(), file), Some(manifest));
-            }
+            cache.entry(space.clone()).or_default().extend(
+                admitted
+                    .into_iter()
+                    .map(|(file, manifest)| (file, Some(manifest))),
+            );
         }
         Ok(())
     }
@@ -966,6 +969,20 @@ impl<'a> CompositeAdmissionResolver<'a> {
         self.objects.get(id).copied()
     }
 
+    /// `object`, without copying one the batch carries.
+    fn borrowed_object(&self, id: &StoreObjectId) -> Result<Option<Cow<'_, CanonicalObject>>> {
+        match self.overlay_object(id) {
+            Some(object) => Ok(Some(Cow::Borrowed(object))),
+            None => Ok(self.object(id)?.map(Cow::Owned)),
+        }
+    }
+
+    fn admitted_by_batch(&self, object: &StoreObjectId, space: &SpaceId) -> bool {
+        self.admissions
+            .get(space)
+            .is_some_and(|admitted| admitted.contains(object))
+    }
+
     fn overlay_entity(&self, kind: &'static str, id: &str) -> Option<&EntityRecord> {
         self.entities.get(&(kind, id.to_owned())).copied()
     }
@@ -1058,7 +1075,7 @@ impl<'a> CompositeAdmissionResolver<'a> {
             return Err(admission_rejected(root));
         }
         let mut pending = vec![root.clone()];
-        let mut visited = BTreeSet::new();
+        let mut visited = HashSet::new();
         // Files closed from the bitmaps, charged one object visit each as
         // their manifest would have been (council s13 Q2).
         let mut visited_files: HashSet<FileId> = HashSet::new();
@@ -1067,11 +1084,11 @@ impl<'a> CompositeAdmissionResolver<'a> {
         // its dependencies are walked (council s18 r2).
         let durable_proves = self.reader.durable_admission_proves_closure()?;
         while let Some(object_id) = pending.pop() {
-            if self
-                .closed_admissions
-                .lock()
-                .is_ok_and(|closed| closed.contains(&(space.clone(), object_id.clone())))
-            {
+            if self.closed_admissions.lock().is_ok_and(|closed| {
+                closed
+                    .get(space)
+                    .is_some_and(|closed| closed.contains(&object_id))
+            }) {
                 continue;
             }
             if !visited.insert(object_id.clone()) {
@@ -1113,9 +1130,9 @@ impl<'a> CompositeAdmissionResolver<'a> {
                 continue;
             }
             let object = self
-                .object(&object_id)?
+                .borrowed_object(&object_id)?
                 .ok_or_else(|| admission_rejected(&object_id))?;
-            if let CanonicalObject::Product(product) = &object {
+            if let CanonicalObject::Product(product) = &*object {
                 self.validate_product_context(space, product)?;
             }
             if !self.object_admitted_result(&object_id, space)? {
@@ -1132,7 +1149,7 @@ impl<'a> CompositeAdmissionResolver<'a> {
                 MAX_ADMISSION_EDGE_VISITS,
             )?;
             pending.extend(dependencies);
-            if let CanonicalObject::Tree(tree) = &object {
+            if let CanonicalObject::Tree(tree) = &*object {
                 let file_ids: Vec<_> = tree
                     .entries()
                     .iter()
@@ -1184,7 +1201,7 @@ impl<'a> CompositeAdmissionResolver<'a> {
             }
         }
         if let Ok(mut closed) = self.closed_admissions.lock() {
-            closed.extend(visited.into_iter().map(|object| (space.clone(), object)));
+            closed.entry(space.clone()).or_default().extend(visited);
         }
         if let Ok(mut charged) = self.charged_files.lock() {
             charged
@@ -1203,12 +1220,11 @@ impl<'a> CompositeAdmissionResolver<'a> {
         file_id: &FileId,
         space: &SpaceId,
     ) -> Result<Option<FileManifestId>> {
-        let key = (space.clone(), file_id.clone());
         if let Some(cached) = self
             .file_manifest_cache
             .lock()
             .ok()
-            .and_then(|cache| cache.get(&key).cloned())
+            .and_then(|cache| cache.get(space)?.get(file_id).cloned())
         {
             return Ok(cached);
         }
@@ -1236,11 +1252,12 @@ impl<'a> CompositeAdmissionResolver<'a> {
             if !self.object_admitted_result(&object_id, space)? {
                 continue;
             }
-            let Some(CanonicalObject::FileManifest(manifest)) = self.object(&object_id)? else {
+            let object = self.borrowed_object(&object_id)?;
+            let Some(CanonicalObject::FileManifest(manifest)) = object.as_deref() else {
                 continue;
             };
             if manifest.file_id() != file_id
-                || validate_file_manifest_admission(&manifest, self).is_err()
+                || validate_file_manifest_admission(manifest, self).is_err()
             {
                 if let Some(error) = self.take_failure() {
                     return Err(error);
@@ -1263,7 +1280,10 @@ impl<'a> CompositeAdmissionResolver<'a> {
             }
         }
         if let Ok(mut cache) = self.file_manifest_cache.lock() {
-            cache.insert(key, selected.clone());
+            cache
+                .entry(space.clone())
+                .or_default()
+                .insert(file_id.clone(), selected.clone());
         }
         Ok(selected)
     }
@@ -1778,12 +1798,11 @@ impl CompositeAdmissionResolver<'_> {
     }
 
     fn object_admitted_result(&self, object: &StoreObjectId, space: &SpaceId) -> Result<bool> {
-        let key = (space.clone(), object.clone());
         if let Some(value) = self
             .admitted_cache
             .lock()
             .ok()
-            .and_then(|cache| cache.get(&key).copied())
+            .and_then(|cache| cache.get(space)?.get(object).copied())
         {
             return Ok(value);
         }
@@ -1800,21 +1819,24 @@ impl CompositeAdmissionResolver<'_> {
             StoreObjectId::Tree(tree) if self.overlay_object(object).is_none() => {
                 self.reader.tree_present_metadata(tree)? || self.object(object)?.is_some()
             }
-            _ => self.object(object)?.is_some(),
+            _ => self.borrowed_object(object)?.is_some(),
         };
         if !present {
             return Ok(false);
         }
         let durable_tree =
             matches!(object, StoreObjectId::Tree(_)) && self.overlay_object(object).is_none();
-        let value = self.admissions.contains(&key)
+        let value = self.admitted_by_batch(object, space)
             || if durable_tree {
                 self.reader.object_admitted_metadata(object, space)?
             } else {
                 self.reader.object_admitted_to_space(object, space)?
             };
         if let Ok(mut cache) = self.admitted_cache.lock() {
-            cache.insert(key, value);
+            cache
+                .entry(space.clone())
+                .or_default()
+                .insert(object.clone(), value);
         }
         Ok(value)
     }

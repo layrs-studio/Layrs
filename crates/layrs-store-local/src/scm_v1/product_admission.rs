@@ -296,10 +296,10 @@ impl CompositeAdmissionResolver<'_> {
                 let _span = crate::perf::span("validate.weave_product_context");
                 self.validate_product_context(operation.space_id(), product)?;
             }
-            if !self.admissions.contains(&(
-                operation.space_id().clone(),
-                StoreObjectId::Product(product.id().clone()),
-            )) {
+            if !self.admitted_by_batch(
+                &StoreObjectId::Product(product.id().clone()),
+                operation.space_id(),
+            ) {
                 return Err(rejected(
                     "Weave receipt requires same-batch Space admission",
                 ));
