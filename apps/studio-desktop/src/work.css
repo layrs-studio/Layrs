@@ -489,6 +489,11 @@
   margin-top: var(--space-3);
 }
 
+.history-list-wrap,
+.history-rows {
+  --row-height: 87.5px;
+}
+
 .history-rows {
   margin: 0;
   padding: 0;
