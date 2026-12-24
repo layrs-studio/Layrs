@@ -11,7 +11,7 @@ const TRANSFERS: usize = 16;
 /// object goes alone.
 const IN_FLIGHT: u64 = 1024 * 1024;
 /// Bytes they carry together once the link has shown it is quick.
-const MOST_IN_FLIGHT: u64 = 6 * 1024 * 1024;
+const MOST_IN_FLIGHT: u64 = 16 * 1024 * 1024;
 
 /// What a link carries. Jobs start in their order.
 struct Link {
