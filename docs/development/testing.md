@@ -70,9 +70,9 @@ pnpm test:tauri
 ```
 
 `test:rust` starts an isolated `postgres:16.14-alpine3.23` container when no
-database URL is supplied, then runs the whole Rust workspace with database
-tests required. `test:postgres` runs only `layrs-server` against the same kind
-of disposable database.
+database URL is supplied, then runs the whole Rust workspace and the ignored
+PostgreSQL tests that `scripts/test-native-postgres.mjs` lists. `test:postgres`
+runs only `layrs-server` and that list.
 
 To provide a database instead, it must be disposable and explicit:
 
@@ -183,9 +183,9 @@ container to recover, that would destroy them.
 in parallel.
 
 - `Linux / static gates`: static checks, Node script tests, Rust doctests.
-- `Linux / Rust workspace and PostgreSQL`: all workspace Rust tests on PostgreSQL.
-- `Linux / native PostgreSQL`: native install, identity, maintenance and
-  concurrent TLS clients.
+- `Linux / Rust workspace`: all workspace Rust tests that need no database.
+- `Linux / native PostgreSQL`: native install, then the server tests of
+  `scripts/test-native-postgres.mjs`, the two TLS clients in a job of their own.
 - `Linux / disk-full and GC drills`: real disk-full refusal and GC recovery.
 - `Linux / Studio Web`: renderer suites and real native Studio Web tests.
 - `Windows / Tauri shell`: Desktop typecheck, Tauri shell tests, packaged WASM

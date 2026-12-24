@@ -30,10 +30,8 @@ try {
 
   const environment = {
     ...process.env,
-    DATABASE_URL: databaseUrl,
     LAYRS_TEST_DATABASE_URL: databaseUrl,
     LAYRS_TEST_DATABASE_ISOLATED: "1",
-    LAYRS_REQUIRE_TEST_DATABASE: "1",
     RUST_TEST_THREADS: "1"
   };
   await run("cargo", cargoArgs, { env: environment, windowsHide: true });

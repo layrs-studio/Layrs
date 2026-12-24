@@ -1,11 +1,14 @@
 //! Explicit PostgreSQL + real filesystem CAS recipe. Creates its own database.
+#[path = "support/database.rs"]
+mod database;
 use async_trait::async_trait;
 use bytes::Bytes;
+use database::Database;
 use futures_util::stream;
 use layrs_core::scm::{ActorId, ObjectId, SpaceId, StoreId};
 use layrs_store_server::v3::*;
 use layrs_sync::v3::{ClientId, Compression, ObjectDescriptor, ObjectKind, PrincipalId, RequestId};
-use sqlx::{Executor, PgPool, postgres::PgPoolOptions};
+use sqlx::{Executor, PgPool};
 use std::sync::Arc;
 
 struct Allow;
@@ -19,45 +22,10 @@ impl PolicyAuthorizer for Allow {
 #[tokio::test]
 #[ignore = "requires LAYRS_TEST_DATABASE_URL with CREATE DATABASE; isolated PG + real CAS"]
 async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() {
-    let admin_url = std::env::var("LAYRS_TEST_DATABASE_URL").expect("explicit PostgreSQL recipe");
-    let admin = PgPool::connect(&admin_url).await.unwrap();
-    let suffix = format!(
-        "{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let database = format!("layrs_quota_{suffix}");
-    admin
-        .execute(format!("CREATE DATABASE {database}").as_str())
-        .await
-        .unwrap();
-    let mut url = url::Url::parse(&admin_url).unwrap();
-    url.set_path(&database);
-    let pool = PgPoolOptions::new()
-        .max_connections(8)
-        .connect(url.as_str())
-        .await
-        .unwrap();
-    sqlx::raw_sql(schema::BASELINE_SQL)
-        .execute(&pool)
-        .await
-        .unwrap();
-    let mut later: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    later.sort();
-    for path in &later[1..] {
-        sqlx::raw_sql(&std::fs::read_to_string(path).unwrap())
-            .execute(&pool)
-            .await
-            .unwrap_or_else(|e| panic!("{path:?}: {e}"));
-    }
+    let database = Database::create("quota").await;
+    let pool = database.pool.clone();
     let principal = seed(&pool).await;
-    let root = std::env::temp_dir().join(format!("layrs-quota-{suffix}"));
+    let root = std::env::temp_dir().join(&database.name);
     let cas = Arc::new(CatalogedFsCas::new(
         StoreId::parse("store:quota").unwrap(),
         FsServerCas::open(&root, CasLimits::default())
@@ -344,12 +312,7 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
         read_cas_budget(&pool, Some(&space)).await.unwrap(),
         admitted
     );
-    pool.close().await;
-    admin
-        .execute(format!("DROP DATABASE {database} WITH (FORCE)").as_str())
-        .await
-        .unwrap();
-    admin.close().await;
+    database.drop().await;
     std::fs::remove_dir_all(root).unwrap();
 }
 

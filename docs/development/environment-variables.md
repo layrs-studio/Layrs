@@ -62,7 +62,6 @@ Database and containers:
 | Variable | Use |
 | --- | --- |
 | `LAYRS_TEST_DATABASE_URL`, `LAYRS_TEST_DATABASE_ISOLATED=1` | A disposable database, and the statement that it is one |
-| `LAYRS_V3_TEST_DATABASE_URL` | Database of `v3_pg_services` |
 | `LAYRS_TEST_POSTGRES_IMAGE`, `LAYRS_TEST_RUNNER_IMAGE` | Other images |
 | `LAYRS_TEST_DOCKER_CONFIG`, `LAYRS_TEST_DOCKER_HOST` | Docker of the drills |
 | `LAYRS_TEST_PG_CONTAINER` | Container of the backup drill |
@@ -79,11 +78,11 @@ Volumes and limits:
 | `LAYRS_TEST_TMPFS_ROOT` | Small volume, set by `test-linux-disk-full.mjs` |
 | `LAYRS_TEST_ACQUISITION_MS`, `LAYRS_TEST_HISTORY_LIMIT` | Shorter wait and history bound, debug builds only |
 
-`native_clients_v3` runs only one recipe when one of these is set:
+The main test of `native_clients_v3` runs only one recipe when one of these is set:
 `LAYRS_TEST_CONTENT_ACL_ONLY`, `_DURABLE_DOWNLOAD_ONLY`,
 `_EMPTY_PROJECT_CLONE_ONLY`, `_FETCH_PAGINATION_ONLY`, `_POLICY_ONLY`,
-`_SERVER_RESTART_ONLY`, `_STREAMING_VOLUME_ONLY`, `_SYNC_VOLUMES_ONLY`,
-`_TRANSFER_RESTART_ONLY`, `_UNCHANGED_ONLY`. Its reports and sizes:
+`_STREAMING_VOLUME_ONLY`, `_SYNC_VOLUMES_ONLY`, `_TRANSFER_RESTART_ONLY`,
+`_UNCHANGED_ONLY`. Its reports and sizes:
 `LAYRS_TEST_SCOPED_MIB` (`100` or `1024`),
 `LAYRS_TEST_PUBLICATION_MEASUREMENT_FILE`,
 `LAYRS_TEST_CLIENT_MEASUREMENT_FILE`, `LAYRS_TEST_SYNC_VOLUME_COUNTS`,

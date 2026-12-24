@@ -1,5 +1,8 @@
+#[path = "support/database.rs"]
+mod database;
 use async_trait::async_trait;
 use bytes::Bytes;
+use database::Database;
 use futures_util::stream;
 use layrs_core::scm::{ActorId, ObjectId, SpaceId};
 use layrs_store_server::v3::{
@@ -10,7 +13,7 @@ use layrs_store_server::v3::{
 };
 use layrs_store_server::v3::{ByteRange, CasByteStream, CasHead, PutOutcome, ScrubOutcome};
 use layrs_sync::v3::{ClientId, Compression, ObjectDescriptor, ObjectKind, PrincipalId, RequestId};
-use sqlx::{Executor, PgPool, postgres::PgPoolOptions};
+use sqlx::{Executor, PgPool};
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -87,18 +90,11 @@ impl CatalogedCas for BoundTestCas {
     }
 }
 
-/// Runs against a fresh baseline installed by the PG sentinel/CI harness.
-/// It is a no-op for ordinary unit-test runs with no PostgreSQL configured.
 #[tokio::test]
+#[ignore = "requires LAYRS_TEST_DATABASE_URL with CREATE DATABASE"]
 async fn postgres_plan_upload_is_idempotent_epoch_bound_and_non_oracular() {
-    let Some(database_url) = std::env::var("LAYRS_V3_TEST_DATABASE_URL").ok() else {
-        return;
-    };
-    let pool = PgPoolOptions::new()
-        .max_connections(8)
-        .connect(&database_url)
-        .await
-        .unwrap();
+    let database = Database::create("services").await;
+    let pool = database.pool.clone();
     let fixture = seed(&pool).await;
     let repository = PgV3Repository::new(
         pool.clone(),
@@ -249,6 +245,7 @@ async fn postgres_plan_upload_is_idempotent_epoch_bound_and_non_oracular() {
     ));
 
     let _ = EventCursorCodec::new([13_u8; 32]).unwrap();
+    database.drop().await;
 }
 
 fn left_token(_outcomes: &[CompleteUploadOutcome]) -> String {
@@ -307,6 +304,16 @@ async fn seed(pool: &PgPool) -> Fixture {
     .execute(&mut *tx)
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO layrs_collaboration.workspace_contexts VALUES($1,$2,'organisation',NULL)",
+    )
+    .bind(&workspace_id)
+    .bind(&deployment_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO layrs_collaboration.deployment_project_contexts(deployment_id,primary_workspace_id,multi_organisation_enabled,personal_projects_enabled) VALUES($1,$2,true,false) ON CONFLICT (deployment_id) DO UPDATE SET multi_organisation_enabled=true")
+        .bind(&deployment_id).bind(&workspace_id).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO spaces(space_id,workspace_id,slug,display_name,lifecycle_state,current_repository_view_id,current_policy_set_id,created_by_principal_id) VALUES($1,$2,$3,'test','ready',$4,$5,$6)")
         .bind(&space_id).bind(&workspace_id).bind(&suffix).bind(&view_id).bind(&policy_id).bind(&principal_id).execute(&mut *tx).await.unwrap();
     for (object, kind) in [(&view_id, "repository_view"), (&policy_id, "policy_set")] {
