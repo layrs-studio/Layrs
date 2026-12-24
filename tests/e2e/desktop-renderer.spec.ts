@@ -116,6 +116,18 @@ test("a long list and a long diff are complete, scroll, and keep the focus when 
   await expect(rows.nth(50).getByRole("button")).toBeFocused();
 });
 
+test("warnings leave the changes readable in the smallest window", async ({ page }) => {
+  await page.setViewportSize({ width: 960, height: 640 });
+  await installWorkStub(page, { conflicted: true, needsRepair: true });
+  await page.goto(projectPath("changes"));
+  await expect(page.getByText("Une écriture a été interrompue")).toBeVisible();
+  const files = page.getByRole("region", { name: "Fichiers modifiés" });
+  expect((await files.boundingBox())!.height).toBeGreaterThan(200);
+  await files.hover();
+  await page.mouse.wheel(0, 10_000);
+  await expect(page.getByRole("button", { name: "Créer une capture", exact: true })).toBeInViewport({ ratio: 1 });
+});
+
 test("a page whose code cannot be loaded says so and opens once reloaded", async ({ page }) => {
   let offline = true;
   await page.route("**/src/pages/GitPage.tsx*", (route) => (offline ? route.abort() : route.continue()));

@@ -9,6 +9,7 @@ export type Invocation = { command: string; args?: Record<string, unknown> };
 export type Scenario = {
   kind?: "complete" | "projection";
   conflicted?: boolean;
+  needsRepair?: boolean;
   /** Remembered server of the project. */
   origin?: string;
   lastOrigin?: string;
@@ -88,7 +89,7 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
           ],
           view: { worktrees: [{ worktreeId: "worktree:demo", activeLayerId: "layer:main", status: conflicted ? "conflicted" : "clean" }] },
         },
-        needsRepair: false,
+        needsRepair: scenario.needsRepair === true,
         changes: [],
         operations: [operation],
         markers: [],
