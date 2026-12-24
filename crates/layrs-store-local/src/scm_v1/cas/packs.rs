@@ -297,17 +297,17 @@ fn parse_entries(index: &[u8], records_end: u64, path: &Path) -> CasResult<Vec<P
         }
         entries.push(entry);
     }
-    let mut ranges: Vec<(u64, u64)> = entries
+    // Offset and length in one integer: both are bounded above.
+    const LENGTH_BITS: u32 = (PACK_MAX_OBJECT_BYTES as u64).ilog2() + 1;
+    let mut ranges: Vec<u64> = entries
         .iter()
-        .map(|entry| {
-            (
-                entry.offset,
-                entry.offset + RECORD_HEADER_LEN + u64::from(entry.length),
-            )
-        })
+        .map(|entry| entry.offset << LENGTH_BITS | u64::from(entry.length))
         .collect();
     ranges.sort_unstable();
-    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+    if ranges.windows(2).any(|pair| {
+        let length = pair[0] & ((1 << LENGTH_BITS) - 1);
+        (pair[0] >> LENGTH_BITS) + RECORD_HEADER_LEN + length > pair[1] >> LENGTH_BITS
+    }) {
         return Err(invalid_pack(path, "pack index records overlap"));
     }
     Ok(entries)
@@ -1051,6 +1051,10 @@ impl NativeCas {
         const MAX_GAP: u64 = 16 * 1024;
         const MAX_RUN: u64 = 1024 * 1024;
         let mut found: Vec<_> = wanted.iter().map(|_| None).collect();
+        // `read` looks for a separate file before it lists the packs.
+        if wanted.len() == 1 && !self.packs_listed() {
+            return Ok(found);
+        }
         let mut copies = Vec::with_capacity(wanted.len());
         for (position, (id, length)) in wanted.iter().enumerate() {
             let first = self.pack_candidates(id, None)?.into_iter().next();
@@ -1119,11 +1123,20 @@ impl NativeCas {
         Ok(None)
     }
 
+    /// Whether this process has listed the packs of this Store.
+    fn packs_listed(&self) -> bool {
+        self.packs
+            .as_ref()
+            .is_some_and(|catalog| catalog.read().is_ok_and(|catalog| catalog.listed))
+    }
+
     /// Tries every copy of `object_id`: loaded packs, the separate file
     /// (`loose`), then packs published since the last listing. The first copy
     /// that verifies wins; an error is returned only if none does. With
     /// `loose_is_final`, a separate file that fails is the answer (its
-    /// consumer may already have seen some of its bytes).
+    /// consumer may already have seen some of its bytes); otherwise it is
+    /// tried first while the packs are not listed, so a command that reads
+    /// only separate files loads no pack index.
     pub(super) fn with_copy<T>(
         &self,
         object_id: &StoreObjectId,
@@ -1134,15 +1147,24 @@ impl NativeCas {
             return loose().map(Found::Loose);
         }
         let mut first_error = None;
-        if let Some((bytes, object)) = self.verified_pack_copy(object_id, None, &mut first_error)? {
-            return Ok(Found::Packed(bytes, object));
-        }
-        match loose() {
-            Ok(value) => return Ok(Found::Loose(value)),
-            Err(CasError::NotFound { .. }) => {}
-            Err(error) if loose_is_final => return Err(error),
-            Err(error) => {
-                first_error.get_or_insert(error);
+        let mut loose = Some(loose);
+        let packs_first = loose_is_final || self.packs_listed();
+        for packs in [packs_first, !packs_first] {
+            if packs {
+                if let Some((bytes, object)) =
+                    self.verified_pack_copy(object_id, None, &mut first_error)?
+                {
+                    return Ok(Found::Packed(bytes, object));
+                }
+            } else if let Some(loose) = loose.take() {
+                match loose() {
+                    Ok(value) => return Ok(Found::Loose(value)),
+                    Err(CasError::NotFound { .. }) => {}
+                    Err(error) if loose_is_final => return Err(error),
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
             }
         }
         let fresh = self.refresh_packs().unwrap_or_else(|error| {
