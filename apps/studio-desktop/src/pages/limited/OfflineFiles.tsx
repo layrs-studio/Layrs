@@ -33,7 +33,7 @@ function OfflineQuery() {
   const [preparation, setPreparation] = useState<offline.Preparation | null>(null);
   const [refreshPreparations, setRefreshPreparations] = useState(0);
   let versions: offline.Version[] = [], historyError: string | undefined;
-  try { versions = [...offline.historyVersions(data, projection.history), ...observations]; }
+  try { versions = [...offline.historyVersions(data, projection.history ?? []), ...observations]; }
   catch (cause) { historyError = String(cause); }
   versions = [...new Map(versions.map(v => [offline.versionKey(v), v])).values()];
   let requestPaths: string[] = [], inputError: string | undefined;

@@ -34,6 +34,8 @@ export type Scenario = {
   target?: { layerId: string; name?: string };
   /** Scoped reviews: rereading a review fails once an action was recorded. */
   reviewRereadFails?: boolean;
+  /** The local captures of the limited-access folder cannot be read. */
+  limitedHistoryFails?: boolean;
 };
 
 declare global {
@@ -162,7 +164,10 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
           if (command === "native_projection") {
             if (request.action === "status") return reply(projectionStatus);
             if (request.action === "capture") return reply(capture);
-            if (request.action === "history") return reply({ captures: [] });
+            if (request.action === "history") {
+              if (scenario.limitedHistoryFails) throw new Error("io_error: history unavailable");
+              return reply({ captures: [] });
+            }
             // A draft saved on this computer for another Layer than any test target.
             if (request.action === "rebaseDraft")
               return reply({ layerId: "layer:draft", historical: null, files: [{ path: "docs/allowed.txt", conflict: false, automatic: { fileId: hash("6"), executable: false } }], local: { captureSequence: 3, target: { baseStepId: hash("1") } } });

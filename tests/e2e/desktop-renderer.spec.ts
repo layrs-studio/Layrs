@@ -471,6 +471,14 @@ test("opens a limited-access folder in the same shell with its real capabilities
   }
 });
 
+test("a limited-access history that cannot be read is not presented as empty", async ({ page }) => {
+  await installWorkStub(page, { kind: "projection", limitedHistoryFails: true });
+  await page.goto(projectPath("history"));
+  await expect(page.getByRole("alert")).toContainText("history unavailable");
+  await expect(page.getByRole("heading", { name: "Captures locales" })).toBeVisible();
+  await expect(page.getByText("Aucune capture locale")).toHaveCount(0);
+});
+
 test("a limited-access file created outside Studio is a file in Files right after its capture", async ({ page }) => {
   await installWorkStub(page, { kind: "projection" });
   await page.goto(projectPath("changes"));

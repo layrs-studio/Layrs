@@ -39,7 +39,8 @@ type ProjectionApi = {
   target: RemoteTarget | null;
   setTarget: (target: RemoteTarget | null) => void;
   candidateId: string;
-  history: NativeCapturedProjectionPatch[];
+  /** Null until it was read. */
+  history: NativeCapturedProjectionPatch[] | null;
   namespacePreview: NamespacePreview | null;
   directoryPreview: DirectoryPreview | null;
   restorePreview: RestorePreview | null;
@@ -83,7 +84,7 @@ export function ProjectionProvider({ children, mode = "ordinary" }: { children: 
   const [notice, setNotice] = useState<ProjectionNotice | null>(null);
   const [target, setTargetState] = useState<RemoteTarget | null>(() => rememberedTarget(root));
   const [candidateId, setCandidateId] = useState("");
-  const [history, setHistory] = useState<NativeCapturedProjectionPatch[]>([]);
+  const [history, setHistory] = useState<NativeCapturedProjectionPatch[] | null>(null);
   const [namespacePreview, setNamespacePreview] = useState<NamespacePreview | null>(null);
   const [directoryPreview, setDirectoryPreview] = useState<DirectoryPreview | null>(null);
   const [restorePreview, setRestorePreview] = useState<RestorePreview | null>(null);
@@ -182,7 +183,7 @@ export function ProjectionProvider({ children, mode = "ordinary" }: { children: 
     setData(null);
     setPatch(null);
     clearPreviews();
-    setHistory([]);
+    setHistory(null);
     setLastRestore("");
     setNotice(null);
     setTargetState(rememberedTarget(root));
