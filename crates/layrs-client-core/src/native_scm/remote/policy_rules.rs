@@ -237,55 +237,17 @@ pub(super) fn upload(
 ) -> RemoteResult<()> {
     let inline = preview.inline_rules.as_ref().ok_or_else(invalid)?;
     let bytes = serde_jcs::to_vec(&inline.rules)?;
-    let descriptor = ObjectDescriptor {
-        kind: ObjectKind::Evidence,
-        object_id: inline.object_id.clone(),
-        canonical_byte_len: bytes.len() as u64,
-        encoded_byte_len: bytes.len() as u64,
-        compression: Compression::Identity,
-    };
-    let request = ObjectPlanRequest {
-        protocol: SyncV3Protocol::V3,
-        message_type: ObjectPlanRequestType::Request,
-        space_id: binding.space_id.clone(),
-        client_id: binding.client_id.clone(),
-        request_id: new_request_id(),
-        objects: vec![descriptor.clone()],
-    };
-    let plan: ObjectPlanResponse = remote.post(
-        &format!("v3/spaces/{}/object-plans", binding.space_id),
-        &request,
+    let descriptor = identity_descriptor(
+        ObjectKind::Evidence,
+        inline.object_id.as_str(),
+        bytes.len() as u64,
     )?;
-    plan.validate_v3().map_err(|_| invalid())?;
-    if plan.space_id != binding.space_id
-        || plan.client_id != binding.client_id
-        || plan.request_id != request.request_id
-        || plan.principal_id != preview.principal_id
-    {
+    let plan = remote.object_plan(binding, vec![descriptor])?;
+    if plan.principal_id != preview.principal_id {
         return Err(invalid());
     }
-    if plan.present_objects == [descriptor.clone()] && plan.missing_objects.is_empty() {
-        return Ok(());
+    match plan.upload_capabilities.first() {
+        Some(capability) => remote.upload(capability, bytes),
+        None => Ok(()),
     }
-    if plan.missing_objects != [descriptor.clone()]
-        || !plan.present_objects.is_empty()
-        || plan.upload_capabilities.len() != 1
-    {
-        return Err(invalid());
-    }
-    let cap = &plan.upload_capabilities[0];
-    if cap.descriptor != descriptor {
-        return Err(invalid());
-    }
-    checked(
-        remote
-            .http
-            .put(remote.transfer_url(&cap.upload_url)?)
-            .timeout(remote.transfer_timeout())
-            .bearer_auth(&cap.token)
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(bytes)
-            .send()?,
-    )?;
-    Ok(())
 }

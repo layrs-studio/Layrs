@@ -1,5 +1,10 @@
 //! Durable publication and object transfer.
+use super::overlap::overlapped;
 use super::*;
+
+/// Objects of one plan.
+const UPLOAD_BATCH: usize = 256;
+
 impl NativeRemote {
     pub(crate) fn choose_bound_space(&self, workspace: &NativeWorkspace) -> RemoteResult<SpaceId> {
         let binding = self.binding(workspace)?;
@@ -144,23 +149,40 @@ impl NativeRemote {
         }
         self.finish_publication(workspace, &mut binding)
     }
-    pub(super) fn upload(&self, binding: &Binding, object: &CanonicalObject) -> RemoteResult<()> {
+    /// Uploads those of `objects` which the server does not hold yet.
+    pub(super) fn upload_missing(
+        &self,
+        binding: &Binding,
+        graph: &GraphObjects,
+        objects: &BTreeMap<ObjectDescriptor, StoreObjectId>,
+    ) -> RemoteResult<()> {
+        let descriptors: Vec<_> = objects.keys().cloned().collect();
+        for descriptors in descriptors.chunks(UPLOAD_BATCH) {
+            let plan = self.object_plan(binding, descriptors.to_vec())?;
+            overlapped(
+                &plan.upload_capabilities,
+                |capability| {
+                    self.upload(capability, graph.encoded(&objects[&capability.descriptor])?)
+                },
+                Ok,
+            )?;
+        }
+        Ok(())
+    }
+    /// Asks which of `objects`, sorted and distinct, the server lacks.
+    pub(super) fn object_plan(
+        &self,
+        binding: &Binding,
+        objects: Vec<ObjectDescriptor>,
+    ) -> RemoteResult<ObjectPlanResponse> {
         self.transfer_check()?;
-        let (kind, bytes) = encode(object)?;
-        let descriptor = ObjectDescriptor {
-            kind,
-            object_id: ObjectId::parse(object.object_id().as_str())?,
-            canonical_byte_len: bytes.len() as u64,
-            encoded_byte_len: bytes.len() as u64,
-            compression: Compression::Identity,
-        };
         let request = ObjectPlanRequest {
             protocol: SyncV3Protocol::V3,
             message_type: ObjectPlanRequestType::Request,
             space_id: binding.space_id.clone(),
             client_id: binding.client_id.clone(),
             request_id: new_request_id(),
-            objects: vec![descriptor.clone()],
+            objects,
         };
         let plan: ObjectPlanResponse = self.post(
             &format!("v3/spaces/{}/object-plans", binding.space_id),
@@ -174,21 +196,20 @@ impl NativeRemote {
         {
             return Err(NativeRemoteError::Invalid("object plan binding mismatch"));
         }
-        if plan.present_objects == [descriptor.clone()] && plan.missing_objects.is_empty() {
-            return Ok(());
-        }
-        if plan.missing_objects != [descriptor.clone()]
-            || !plan.present_objects.is_empty()
-            || plan.upload_capabilities.len() != 1
-        {
+        // A valid plan is a partition whose missing part has one capability each.
+        let planned: BTreeSet<_> = plan
+            .present_objects
+            .iter()
+            .chain(&plan.missing_objects)
+            .collect();
+        if planned != request.objects.iter().collect() {
             return Err(NativeRemoteError::Invalid(
                 "object plan descriptor mismatch",
             ));
         }
-        let capability = &plan.upload_capabilities[0];
-        if capability.descriptor != descriptor {
-            return Err(NativeRemoteError::Invalid("upload descriptor mismatch"));
-        }
+        Ok(plan)
+    }
+    pub(super) fn upload(&self, capability: &UploadCapability, bytes: Vec<u8>) -> RemoteResult<()> {
         self.transfer_check()?;
         let length = bytes.len() as u64;
         let body = match &self.transfer {

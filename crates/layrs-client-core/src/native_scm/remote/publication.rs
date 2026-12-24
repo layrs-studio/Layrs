@@ -86,21 +86,8 @@ impl NativeRemote {
         };
         let products = super::remote_products::prepare(workspace, state, &remote)?;
         let graph = GraphObjects::local(workspace, state)?;
-        for object in graph.chunk_objects() {
-            self.upload(binding, &object?)?;
-        }
-        let mut objects: Vec<_> = graph
-            .objects
-            .values()
-            .filter(|o| !matches!(o, CanonicalObject::Step(_) | CanonicalObject::Product(_)))
-            .collect();
-        objects.sort_by_key(|o| match o {
-            CanonicalObject::ChunkRaw(_) => 0,
-            CanonicalObject::FileManifest(_) => 1,
-            _ => 2,
-        });
-        for object in objects {
-            self.upload(binding, object)?;
+        for objects in graph.uploads()? {
+            self.upload_missing(binding, &graph, &objects)?;
         }
         let dag = graph.dag()?;
         let steps = dag

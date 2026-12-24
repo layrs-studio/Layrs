@@ -1,11 +1,11 @@
 //! Private temporary chunk storage; every read verifies its immutable identity.
 use super::*;
-use std::cell::RefCell;
 use std::io::{Seek, SeekFrom};
+use std::sync::Mutex;
 
 #[derive(Default)]
 pub(super) struct ChunkSpool {
-    file: RefCell<Option<std::fs::File>>,
+    file: Mutex<Option<std::fs::File>>,
     entries: BTreeMap<ChunkId, (u64, usize)>,
     length: u64,
 }
@@ -34,7 +34,7 @@ impl ChunkSpool {
             .length
             .checked_add(length as u64)
             .ok_or(NativeRemoteError::Invalid("chunk spool length overflow"))?;
-        let file = self.file.get_mut();
+        let file = self.file.get_mut().map_err(interrupted)?;
         if file.is_none() {
             *file = Some(download::temporary_file()?);
         }
@@ -55,13 +55,15 @@ impl ChunkSpool {
         if length as u64 > MAX_OBJECT {
             return Err(NativeRemoteError::Invalid("spooled chunk exceeds limit"));
         }
-        let mut file = self.file.borrow_mut();
-        let file = file
-            .as_mut()
-            .ok_or(NativeRemoteError::Invalid("missing chunk spool"))?;
-        file.seek(SeekFrom::Start(offset))?;
         let mut bytes = vec![0; length];
-        file.read_exact(&mut bytes)?;
+        {
+            let mut file = self.file.lock().map_err(interrupted)?;
+            let file = file
+                .as_mut()
+                .ok_or(NativeRemoteError::Invalid("missing chunk spool"))?;
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut bytes)?;
+        }
         let chunk = Chunk::new(bytes)?;
         if chunk.id() != id {
             return Err(NativeRemoteError::Invalid("chunk spool identity mismatch"));
@@ -74,6 +76,10 @@ impl ChunkSpool {
             .keys()
             .map(|id| self.get(id).map(CanonicalObject::ChunkRaw))
     }
+}
+
+fn interrupted<T>(_: std::sync::PoisonError<T>) -> NativeRemoteError {
+    NativeRemoteError::Invalid("chunk spool interrupted")
 }
 
 #[cfg(test)]
@@ -92,12 +98,13 @@ mod tests {
         assert_eq!(spool.length, 11);
         assert_eq!(spool.get(second.id()).unwrap(), second);
         assert_eq!(spool.get(first.id()).unwrap(), first);
-        let file = spool.file.get_mut().as_mut().unwrap();
+        let file = spool.file.get_mut().unwrap().as_mut().unwrap();
         file.seek(SeekFrom::Start(0)).unwrap();
         file.write_all(b"wrong").unwrap();
         assert!(spool.get(first.id()).is_err());
         assert_eq!(spool.get(second.id()).unwrap(), second);
-        spool.file.get_mut().as_mut().unwrap().set_len(6).unwrap();
+        let file = spool.file.get_mut().unwrap().as_mut().unwrap();
+        file.set_len(6).unwrap();
         assert!(spool.get(second.id()).is_err());
     }
 }

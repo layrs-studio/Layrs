@@ -339,6 +339,39 @@ impl GraphObjects {
             _ => self.objects.contains_key(id),
         }
     }
+    /// What a publication uploads, phase by phase: an object only names
+    /// objects of earlier phases or of its own. Steps and Products travel in
+    /// the transaction.
+    pub(super) fn uploads(&self) -> RemoteResult<[BTreeMap<ObjectDescriptor, StoreObjectId>; 3]> {
+        let mut phases = <[BTreeMap<_, _>; 3]>::default();
+        for (id, length) in self.chunks.descriptors() {
+            let descriptor = identity_descriptor(ObjectKind::Chunk, id.as_str(), length)?;
+            phases[0].insert(descriptor, StoreObjectId::ChunkRaw(id));
+        }
+        for (id, object) in &self.objects {
+            let phase = match object {
+                CanonicalObject::Step(_) | CanonicalObject::Product(_) => continue,
+                CanonicalObject::FileManifest(_) => 1,
+                _ => 2,
+            };
+            let (kind, bytes) = encode(object)?;
+            let descriptor = identity_descriptor(kind, id.as_str(), bytes.len() as u64)?;
+            phases[phase].insert(descriptor, id.clone());
+        }
+        Ok(phases)
+    }
+    /// The canonical bytes of one object of this closure.
+    pub(super) fn encoded(&self, id: &StoreObjectId) -> RemoteResult<Vec<u8>> {
+        Ok(match id {
+            StoreObjectId::ChunkRaw(id) => {
+                encode(&CanonicalObject::ChunkRaw(self.chunks.get(id)?))?.1
+            }
+            _ => {
+                let object = self.objects.get(id);
+                encode(object.ok_or(NativeRemoteError::Invalid("missing upload object"))?)?.1
+            }
+        })
+    }
     pub(super) fn chunk_objects(&self) -> impl Iterator<Item = RemoteResult<CanonicalObject>> + '_ {
         self.chunks.iter()
     }

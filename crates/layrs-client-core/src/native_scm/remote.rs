@@ -600,6 +600,16 @@ fn encode(object: &CanonicalObject) -> RemoteResult<(ObjectKind, Vec<u8>)> {
         CanonicalObject::Conflict(o) => (ObjectKind::Conflict, o.canonical_json().to_vec()),
     })
 }
+/// An object that travels as its canonical bytes.
+fn identity_descriptor(kind: ObjectKind, id: &str, length: u64) -> RemoteResult<ObjectDescriptor> {
+    Ok(ObjectDescriptor {
+        kind,
+        object_id: ObjectId::parse(id)?,
+        canonical_byte_len: length,
+        encoded_byte_len: length,
+        compression: Compression::Identity,
+    })
+}
 /// The wire carries v1 files only (council s13 Q5, s16 r2): a `whole` chunk
 /// or manifest never leaves or enters through it, whatever a peer sends.
 fn refuse_whole(object: &CanonicalObject) -> RemoteResult<()> {
