@@ -12,10 +12,10 @@ pub(super) async fn descriptors(
     let rows = sqlx::query(
         r#"
         SELECT DISTINCT c.file_manifest_id,c.chunk_id AS object_id,o.object_kind,o.canonical_byte_length,
-            o.encoded_byte_length,o.compression,o.verification_state,a.availability_state
+            o.encoded_byte_length,o.compression,o.verification_state,
+            (SELECT availability_state FROM space_object_availability WHERE space_id=$1 AND object_id=c.chunk_id) AS availability_state
         FROM file_manifest_chunks c
         LEFT JOIN canonical_objects o ON o.object_id=c.chunk_id
-        LEFT JOIN space_object_availability a ON a.object_id=c.chunk_id AND a.space_id=$1
         WHERE c.file_manifest_id=ANY($2) ORDER BY object_id LIMIT 100001
     "#,
     )

@@ -38,7 +38,7 @@ pub(crate) async fn load_space_descriptors(
     space: &SpaceId,
     ids: &[&str],
 ) -> V3StoreResult<BTreeMap<String, ObjectDescriptor>> {
-    sqlx::query("SELECT o.object_id, o.object_kind, o.canonical_byte_length, o.encoded_byte_length, o.compression FROM canonical_objects o JOIN space_object_availability a ON a.object_id=o.object_id WHERE a.space_id=$1 AND a.object_id=ANY($2) AND a.availability_state='available' AND o.verification_state='verified'")
+    sqlx::query("SELECT o.* FROM UNNEST($2::TEXT[]) AS wanted(id) CROSS JOIN LATERAL (SELECT object_id, object_kind, canonical_byte_length, encoded_byte_length, compression FROM canonical_objects WHERE object_id=wanted.id AND verification_state='verified' AND (SELECT availability_state FROM space_object_availability WHERE space_id=$1 AND object_id=wanted.id)='available' LIMIT 1) o")
         .bind(space.as_str()).bind(ids).fetch_all(db).await?
         .iter()
         .map(|row| Ok((row.get("object_id"), super::plan_store::descriptor_from_row(row)?)))

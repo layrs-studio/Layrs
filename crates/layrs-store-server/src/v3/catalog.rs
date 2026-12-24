@@ -687,16 +687,14 @@ impl PgRootedFetchResolver {
             CROSS JOIN LATERAL (
                 SELECT m.file_manifest_id
                 FROM file_manifests m
-                JOIN space_object_availability a
-                  ON a.space_id=$1 AND a.object_id=m.file_manifest_id
-                 AND a.availability_state='available'
                 WHERE m.file_id=f.file_id
+                  AND (SELECT availability_state FROM space_object_availability
+                       WHERE space_id=$1 AND object_id=m.file_manifest_id)='available'
                   AND NOT EXISTS (
                       SELECT 1 FROM file_manifest_chunks mc
-                      LEFT JOIN space_object_availability ca
-                        ON ca.space_id=$1 AND ca.object_id=mc.chunk_id
-                       AND ca.availability_state='available'
-                      WHERE mc.file_manifest_id=m.file_manifest_id AND ca.object_id IS NULL
+                      WHERE mc.file_manifest_id=m.file_manifest_id
+                        AND (SELECT availability_state FROM space_object_availability
+                             WHERE space_id=$1 AND object_id=mc.chunk_id) IS DISTINCT FROM 'available'
                   )
                 ORDER BY CASE WHEN f.preferred='' THEN 0
                               ELSE array_position(string_to_array(f.preferred,','), m.file_manifest_id) END NULLS LAST,
@@ -760,6 +758,7 @@ impl RootedFetchAvailability for PgRootedFetchResolver {
 
         let mut roots = BTreeMap::new();
         let mut paths = BTreeMap::<ObjectId, Vec<(usize, PathClaim)>>::new();
+        let mut anywhere = BTreeMap::<ObjectId, Vec<(usize, &str)>>::new();
         for (index, claim) in claims.iter().enumerate() {
             let (FetchClaim::Object { root, .. } | FetchClaim::File { root, .. }) = claim else {
                 continue;
@@ -793,9 +792,10 @@ impl RootedFetchAvailability for PgRootedFetchResolver {
                     file: true,
                 },
                 FetchClaim::Object { object, .. } => {
-                    if !rooted_reachable(pool, space_id, root, object.object_id.as_str()).await? {
-                        refused[index] = Some(DeniedCode::NotReachable);
-                    }
+                    anywhere
+                        .entry(root.clone())
+                        .or_default()
+                        .push((index, object.object_id.as_str()));
                     continue;
                 }
                 FetchClaim::AuthorizationSnapshot { .. } => continue,
@@ -804,6 +804,15 @@ impl RootedFetchAvailability for PgRootedFetchResolver {
                 .entry(root.clone())
                 .or_default()
                 .push((index, claimed));
+        }
+        for (root, claimed) in anywhere {
+            let targets: Vec<_> = claimed.iter().map(|(_, target)| *target).collect();
+            let found = rooted_reachable(pool, space_id, &root, &targets).await?;
+            for (index, target) in claimed {
+                if !found.contains(target) {
+                    refused[index] = Some(DeniedCode::NotReachable);
+                }
+            }
         }
         for (root, claimed) in paths {
             let (indexes, claimed): (Vec<_>, Vec<_>) = claimed.into_iter().unzip();
