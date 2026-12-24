@@ -132,8 +132,11 @@ pub(super) fn write(
     // (council s11 r1): no other process can change it meanwhile, and any
     // later write stamps another modification time. Its proof is then not
     // "racy", so the first capture reads none of the files just written,
-    // while every rewrite stays visible to the stat comparison. A coarse
-    // margin would cost seconds: its first capture rereads instead.
+    // while every rewrite stays visible to the stat comparison. Waiting for
+    // a coarse margin would cost seconds, and on Unix no handle keeps other
+    // writers out: there each file is dated before the margin, then read
+    // back. Any write since that date stamps another one, so the bytes read
+    // back are proven as those of the metadata taken before reading them.
     let indexed =
         super::super::change_index::ChangeIndex::is_enabled(fresh.store_root, fresh.worktree_id);
     let margin = super::super::change_index::margin_nanos(root);
@@ -142,8 +145,16 @@ pub(super) fn write(
             u64::try_from(margin).unwrap_or(0),
         ))
     });
+    let started = super::super::change_index::now();
+    #[cfg(unix)]
+    let dated = (indexed && settling.is_none())
+        .then(|| u64::try_from(started.saturating_sub(margin.saturating_mul(2))).ok())
+        .flatten()
+        .map(|nanos| std::time::UNIX_EPOCH + std::time::Duration::from_nanos(nanos));
+    #[cfg(not(unix))]
+    let dated = None;
     let span = crate::perf::span("fresh.write");
-    let written = write_tree(&checkout, paths, next, sources, settling.as_ref());
+    let written = write_tree(&checkout, paths, next, sources, settling.as_ref(), dated);
     if let Some(end_staging) = sources.end_staging.as_mut() {
         end_staging();
     }
@@ -204,24 +215,23 @@ pub(super) fn write(
     )?;
     // Every handle held until its margin passed (monotonic waits, at most
     // the margin after the last write): the proof below is dated after it.
-    // Otherwise (a coarse margin, or a handle that could not be held) each
-    // entry is dated by its own write: it stays racy and the first capture
-    // reads the file again (council s11 r2).
+    // Otherwise (a coarse margin on Windows, or a handle that could not be
+    // held) each entry is dated by its own write: it stays racy and the first
+    // capture reads the file again (council s11 r2).
     let settled = settling.is_some_and(|settling| {
         let _span = crate::perf::span("fresh.settle");
         settling.end(true)
     });
-    let proven_at = super::super::change_index::now();
+    let proven_at = if dated.is_some() {
+        Some(started)
+    } else {
+        settled.then(super::super::change_index::now)
+    };
     let proven = {
         let _span = crate::perf::span("fresh.verify");
-        verify(
-            &checkout,
-            root,
-            &written,
-            next,
-            settled.then_some(proven_at),
-            &mut || lease.tick(),
-        )?
+        verify(&checkout, root, &written, next, proven_at, &mut || {
+            lease.tick()
+        })?
     };
     drop(written);
     fresh.faults.check(MaterializationPoint::BeforeMetadata)?;
@@ -276,6 +286,7 @@ fn write_tree<'a>(
     next: &ByPath<'a>,
     sources: &mut CheckoutSources<'_>,
     settling: Option<&SettlingClose>,
+    dated: Option<std::time::SystemTime>,
 ) -> io::Result<Written<'a>> {
     let mut children: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     children
@@ -364,9 +375,15 @@ fn write_tree<'a>(
         };
         #[cfg(not(windows))]
         let stat = {
+            if let Some(dated) = dated {
+                file.set_modified(dated)?;
+            }
             let metadata = file.metadata()?;
             if metadata.len() != job.length {
                 return Err(error("fresh checkout file length changed"));
+            }
+            if dated.is_some() {
+                read_back(&file, job)?;
             }
             super::super::change_index::StatKey::of(&metadata)
         };
@@ -401,6 +418,24 @@ fn write_tree<'a>(
         files,
         children,
     })
+}
+
+/// Proves again, from the file, the bytes its writer proved.
+#[cfg(not(windows))]
+fn read_back(file: &fs::File, job: &sources::StageJob<'_>) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let _span = crate::perf::span("fresh.read_back");
+    let mut sink = io::sink();
+    let mut verified = sources::VerifiedWriter::new(&mut sink, job.file_id, job.length);
+    let mut buffer = vec![0; job.length.min(256 * 1024) as usize];
+    let mut offset = 0;
+    while offset < job.length {
+        let part = buffer.len().min((job.length - offset) as usize);
+        file.read_exact_at(&mut buffer[..part], offset)?;
+        verified.write_all(&buffer[..part])?;
+        offset += part as u64;
+    }
+    verified.finish()
 }
 
 /// Final check before the commit, by enumeration: every directory holds

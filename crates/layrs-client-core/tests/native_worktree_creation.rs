@@ -477,3 +477,33 @@ fn fresh_checkout_interrupted_after_commit_is_kept() {
     assert_eq!(fs::read(root.join("top.txt")).unwrap(), b"top");
     assert!(secondary.working_diff_with(false).unwrap().is_empty());
 }
+
+/// ADR 0025: the files a new Room wrote are proven at creation, so its first
+/// capture reads none of them, and an edit right after it, of the same
+/// length, is still seen.
+#[test]
+fn a_new_room_trusts_its_files_at_once_and_sees_the_next_edit() {
+    use layrs_store_local::scm_v1::change_index::{ChangeIndex, StatKey};
+    let fixture = Fixture::new();
+    let primary = nested_primary(&fixture);
+    let base = own(&primary);
+    let root = fixture.directory("proven-room");
+    let room = primary
+        .create_room_worktree(
+            &root,
+            base.active_layer_id().unwrap(),
+            base.base_step_id().unwrap(),
+        )
+        .unwrap();
+    let index = ChangeIndex::load(room.store_root(), room.worktree_id()).unwrap();
+    let trusted = |path: &str| {
+        let stat = StatKey::of(&fs::metadata(root.join(path)).unwrap()).unwrap();
+        index.trusted(path, &stat).is_some()
+    };
+    for path in ["top.txt", "src/a.txt", "src/deep/b.txt"] {
+        assert!(trusted(path), "{path}");
+    }
+    fs::write(root.join("top.txt"), b"TOP").unwrap();
+    assert!(!trusted("top.txt"));
+    assert!(matches!(room.capture().unwrap(), CapturePlan::Change(_)));
+}

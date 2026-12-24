@@ -6,8 +6,9 @@
 //! (recorded while it is accepted, every entry bound to the projection of
 //! the Tree it builds, so trusted only once that Tree is admitted and its
 //! projection supplied again; council s23 review r3), or written by a
-//! materialization while it held the file with exclusive write sharing. It is trusted again only when the listed stat key
-//! is identical and the file's modification time precedes the moment of proof
+//! materialization, which held the file with exclusive write sharing or, on
+//! Unix, dated it and then read it back. It is trusted again only when the
+//! listed stat key is identical and the file's modification time precedes the moment of proof
 //! by at least the volume's timestamp margin (otherwise the entry is "racy",
 //! as in git, and the file is read again). A missing index disables the
 //! mechanism; an unreadable one is treated as empty (everything is read).

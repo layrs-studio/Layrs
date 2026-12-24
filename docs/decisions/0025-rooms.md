@@ -192,7 +192,11 @@ L'index est un cache :
   exclusive. Une création à neuf (Room physique) tient chaque fichier écrit
   jusqu'à ce que la marge de dates du volume soit passée, puis compare
   l'énumération aux métadonnées prises par le handle d'écriture : la preuve,
-  datée de ce moment, n'est pas « racy » (conseil s11).
+  datée de ce moment, n'est pas « racy » (conseil s11). Sous Unix, où aucun
+  handle n'exclut les autres écrivains, elle donne à chaque fichier une date de
+  modification antérieure de deux marges au début de l'écriture, prend ses
+  métadonnées, puis relit et hache le fichier : toute écriture ultérieure porte
+  une autre date, et la preuve n'est pas « racy » non plus.
 
 Limites assumées, comme git :
 
