@@ -10,7 +10,7 @@
 //! registered pack whose metadata digest differs from the registered one is
 //! corruption, never absence: a lookup that does not find an object while a
 //! registered pack is unreadable fails instead of answering "absent".
-use super::pack2::{self, FILE_KIND, FileIdentity, Location, Pack2Builder, Pack2Index, Recipe};
+use super::pack::{self, FILE_KIND, FileIdentity, Location, PackBuilder, PackIndex, Recipe};
 use super::*;
 use layrs_core::scm::FileId;
 use rusqlite::Connection;
@@ -43,7 +43,7 @@ const RECENT_TREE_BLOCK_MAX: usize = TREE_CLUSTER_BLOCK + 64;
 /// is known by its first record: a group starts a block, so it holds Trees
 /// only.
 fn kept_in_recent(raw: &[u8]) -> bool {
-    let limit = if raw.first() == Some(&pack2::kind_code(StoreObjectKind::Tree)) {
+    let limit = if raw.first() == Some(&pack::kind_code(StoreObjectKind::Tree)) {
         RECENT_TREE_BLOCK_MAX
     } else {
         RECENT_BLOCK_MAX
@@ -76,7 +76,7 @@ fn held_packs() -> &'static std::sync::atomic::AtomicUsize {
 pub(crate) struct LoadedPack {
     name: OsString,
     path: PathBuf,
-    index: Pack2Index,
+    index: PackIndex,
     /// The whole pack when it is registered inline in SQLite (council s7
     /// Q1); `None` for a pack file.
     image: Option<Arc<[u8]>>,
@@ -172,19 +172,19 @@ type ClusterKey = (u8, Vec<u8>, Vec<u8>);
 /// StepObservations together, in the order they were written, so the ids
 /// they share compress against each other.
 fn in_batch_group(code: u8) -> bool {
-    code == pack2::kind_code(StoreObjectKind::Step)
-        || code == pack2::kind_code(StoreObjectKind::RepositoryView)
-        || pack2::is_history_code(code)
+    code == pack::kind_code(StoreObjectKind::Step)
+        || code == pack::kind_code(StoreObjectKind::RepositoryView)
+        || pack::is_history_code(code)
 }
 
 /// Where a record sits in its block: copies keep the order records were
 /// written in.
-fn record_offset(index: &pack2::Pack2Index, record: pack2::RecordRef) -> u32 {
+fn record_offset(index: &pack::PackIndex, record: pack::RecordRef) -> u32 {
     match record {
-        pack2::RecordRef::Explicit(ordinal) => index
+        pack::RecordRef::Explicit(ordinal) => index
             .explicit(ordinal)
             .map_or(0, |(_, _, location)| location.offset),
-        pack2::RecordRef::File(file) => index
+        pack::RecordRef::File(file) => index
             .files
             .get(file)
             .map_or(0, |record| record.location.offset),
@@ -193,25 +193,25 @@ fn record_offset(index: &pack2::Pack2Index, record: pack2::RecordRef) -> u32 {
 
 /// A record of a clustered copy: (lineage key, block read, offset in it,
 /// candidate, record).
-type ClusterRecord = (ClusterKey, usize, u32, usize, pack2::RecordRef);
+type ClusterRecord = (ClusterKey, usize, u32, usize, pack::RecordRef);
 
-fn cluster_key(loaded: &LoadedPack, raw: &[u8], record: pack2::RecordRef) -> ClusterKey {
-    let pack2::RecordRef::Explicit(ordinal) = record else {
+fn cluster_key(loaded: &LoadedPack, raw: &[u8], record: pack::RecordRef) -> ClusterKey {
+    let pack::RecordRef::Explicit(ordinal) = record else {
         return (FILE_KIND, Vec::new(), Vec::new());
     };
     let Some((code, _, location)) = loaded.index.explicit(ordinal) else {
         return (0, Vec::new(), Vec::new());
     };
     if in_batch_group(code) {
-        let step = pack2::kind_code(StoreObjectKind::Step);
+        let step = pack::kind_code(StoreObjectKind::Step);
         return (step, Vec::new(), Vec::new());
     }
-    if code != pack2::kind_code(StoreObjectKind::Tree) {
+    if code != pack::kind_code(StoreObjectKind::Tree) {
         return (code, Vec::new(), Vec::new());
     }
     // A key only orders records: a malformed body gets an empty one (the
     // copy validates it).
-    let (first, last) = pack2::record_body(raw, location, code, &loaded.path)
+    let (first, last) = pack::record_body(raw, location, code, &loaded.path)
         .ok()
         .and_then(tree_binary_bounds)
         .unwrap_or_default();
@@ -219,7 +219,7 @@ fn cluster_key(loaded: &LoadedPack, raw: &[u8], record: pack2::RecordRef) -> Clu
 }
 
 fn alias_corruption(path: &Path, error: impl fmt::Display) -> CasError {
-    pack2::pack2_corruption(
+    pack::pack_corruption(
         path,
         format!("file record does not rebuild its manifest: {error}"),
     )
@@ -248,7 +248,7 @@ impl LoadedPack {
             .map_err(|error| io_error("stat CAS pack", &self.path, error))?
             .len();
         if length != self.index.file_len {
-            return Err(pack2::pack2_corruption(
+            return Err(pack::pack_corruption(
                 &self.path,
                 "pack length changed since its metadata was read",
             ));
@@ -258,15 +258,15 @@ impl LoadedPack {
 
     fn read_block(&self, cas: &NativeCas, block: u32) -> CasResult<Vec<u8>> {
         if let Some(image) = &self.image {
-            return pack2::read_block_from(
-                pack2::PackSource::Image(image),
+            return pack::read_block_from(
+                pack::PackSource::Image(image),
                 &self.path,
                 &self.index,
                 block,
             );
         }
         let file = self.open(cas)?;
-        pack2::read_block(file.file(), &self.path, &self.index, block)
+        pack::read_block(file.file(), &self.path, &self.index, block)
     }
 
     /// Whether this pack is registered inline (it has no file).
@@ -276,9 +276,9 @@ impl LoadedPack {
 
     fn alias_ids(&self, file: usize) -> CasResult<(FileId, ChunkId)> {
         let record = &self.index.files[file];
-        let file_id = FileId::parse(pack2::digest_text(&record.file_id))
+        let file_id = FileId::parse(pack::digest_text(&record.file_id))
             .map_err(|error| alias_corruption(&self.path, error))?;
-        let chunk_id = ChunkId::parse(pack2::digest_text(&record.chunk_id))
+        let chunk_id = ChunkId::parse(pack::digest_text(&record.chunk_id))
             .map_err(|error| alias_corruption(&self.path, error))?;
         Ok((file_id, chunk_id))
     }
@@ -287,7 +287,7 @@ impl LoadedPack {
     fn alias_manifest(&self, file: usize) -> CasResult<FileManifest> {
         let record = &self.index.files[file];
         let (file_id, chunk_id) = self.alias_ids(file)?;
-        pack2::synthesize_manifest(
+        pack::synthesize_manifest(
             &file_id,
             &chunk_id,
             u64::from(record.location.length),
@@ -304,9 +304,9 @@ impl LoadedPack {
             return Ok(*digest);
         }
         let manifest = self.alias_manifest(file)?;
-        let digest = pack2::raw_digest(&StoreObjectId::FileManifest(manifest.id().clone()))?;
+        let digest = pack::raw_digest(&StoreObjectId::FileManifest(manifest.id().clone()))?;
         if digest[..4] != self.index.files[file].manifest_prefix {
-            return Err(pack2::pack2_corruption(
+            return Err(pack::pack_corruption(
                 &self.path,
                 "file record manifest prefix differs from its rebuilt manifest",
             ));
@@ -353,7 +353,7 @@ impl NativeCas {
             }
         }
         let path = self.inline_label(name);
-        let index = pack2::load_from(pack2::PackSource::Image(&image), &path)?;
+        let index = pack::load_from(pack::PackSource::Image(&image), &path)?;
         let pack = Arc::new(LoadedPack {
             name: name.to_os_string(),
             path,
@@ -465,7 +465,7 @@ impl NativeCas {
         // Taken before the index is read: a write meanwhile changes it.
         let stamp = file.file().metadata().ok().map(|m| FileStamp::of(&m));
         let parse = crate::perf::span("cas.pack_index");
-        let index = pack2::load(file.file(), &path)?;
+        let index = pack::load(file.file(), &path)?;
         drop(parse);
         drop(file);
         Ok(LoadedPack {
@@ -509,7 +509,7 @@ impl NativeCas {
         }
         let orphans: Vec<OsString> = names
             .into_iter()
-            .filter(|name| pack2::valid_pack2_name(name) && !registered.contains(name.as_os_str()))
+            .filter(|name| pack::valid_pack_name(name) && !registered.contains(name.as_os_str()))
             .collect();
         if orphans.is_empty() {
             return 0;
@@ -845,8 +845,8 @@ impl RegisteredCatalog {
 /// that may stand for it (a whole chunk is named by its FileId).
 fn object_keys(id: &StoreObjectId) -> CasResult<Vec<super::keys::Key>> {
     use super::keys::{self, key};
-    let raw = pack2::raw_digest(id)?;
-    let mut asked = vec![keys::explicit_key(pack2::kind_code(id.kind()), &raw)];
+    let raw = pack::raw_digest(id)?;
+    let mut asked = vec![keys::explicit_key(pack::kind_code(id.kind()), &raw)];
     match id.kind() {
         StoreObjectKind::ChunkRaw => {
             asked.push(key(keys::CHUNK_ALIAS_TAG, &raw));
@@ -923,7 +923,7 @@ fn damaged_filters(
 /// consolidation budgets count.
 pub(crate) type PackStats = (u64, u64, u64, u64);
 
-pub(super) fn pack_stats(index: &pack2::Pack2Index) -> PackStats {
+pub(super) fn pack_stats(index: &pack::PackIndex) -> PackStats {
     (
         index.file_len,
         (index.explicit_count() + index.files.len()) as u64,
@@ -1042,8 +1042,8 @@ fn bounded_group(
         // pack so the new pack always loads.
         let fits = total.saturating_add(size) <= budget.bytes
             && raw.saturating_add(pack_raw) <= budget.raw
-            && records + pack_records <= (pack2::MAX_PACK_ENTRIES / 2).min(budget.records)
-            && blocks + pack_blocks <= pack2::MAX_PACK_BLOCKS / 2;
+            && records + pack_records <= (pack::MAX_PACK_ENTRIES / 2).min(budget.records)
+            && blocks + pack_blocks <= pack::MAX_PACK_BLOCKS / 2;
         if !fits {
             if geometric {
                 break;
@@ -1063,7 +1063,7 @@ fn bounded_group(
 
 impl LoadedPack {
     /// The keys row this pack's index gives: what its builder wrote when it
-    /// sealed it (`Pack2Builder::keys`), rebuilt from the index (each file
+    /// sealed it (`PackBuilder::keys`), rebuilt from the index (each file
     /// record's alias manifest rebuilt and hashed) and, for history records
     /// (packs v4), from their bodies, read from blocks checked against their
     /// registered hashes (council s30: the logical digests are not in the
@@ -1076,7 +1076,7 @@ impl LoadedPack {
     ) -> CasResult<RebuiltKeys> {
         use super::keys::{self, Ordinal, SectionEntry};
         let index = &self.index;
-        let vanished = || pack2::pack2_corruption(&self.path, "pack record vanished");
+        let vanished = || pack::pack_corruption(&self.path, "pack record vanished");
         let explicit: Vec<(u8, [u8; 32])> = (0..index.explicit_count())
             .map(|ordinal| {
                 index
@@ -1090,7 +1090,7 @@ impl LoadedPack {
             .collect::<CasResult<_>>()?;
         let mut ordinals = Vec::with_capacity(explicit.len() + 2 * index.files.len());
         let mut tagged = Vec::with_capacity(explicit.len() + 3 * index.files.len());
-        let history: std::collections::HashMap<u32, &pack2::HistoryEntry> = index
+        let history: std::collections::HashMap<u32, &pack::HistoryEntry> = index
             .history
             .iter()
             .map(|entry| (entry.ordinal, entry))
@@ -1100,7 +1100,7 @@ impl LoadedPack {
         // of its history records only (a block may hold content too, which
         // the audit charges elsewhere; council s31 r2) and checked against
         // its registered hash.
-        let mut by_block: Vec<(u32, u32, u8, pack2::Location)> = index
+        let mut by_block: Vec<(u32, u32, u8, pack::Location)> = index
             .history
             .iter()
             .map(|entry| {
@@ -1130,16 +1130,13 @@ impl LoadedPack {
                 return Ok(RebuiltKeys::Incomplete);
             }
             let read = match (&self.image, &file) {
-                (Some(image), _) => pack2::read_block_from(
-                    pack2::PackSource::Image(image),
-                    &self.path,
-                    index,
-                    block,
-                ),
-                (None, Some(file)) => pack2::read_block(file.file(), &self.path, index, block),
+                (Some(image), _) => {
+                    pack::read_block_from(pack::PackSource::Image(image), &self.path, index, block)
+                }
+                (None, Some(file)) => pack::read_block(file.file(), &self.path, index, block),
                 (None, None) => Err(vanished()),
             }
-            .and_then(|raw| pack2::check_block_hash(index, block, &raw, &self.path).map(|()| raw));
+            .and_then(|raw| pack::check_block_hash(index, block, &raw, &self.path).map(|()| raw));
             #[cfg(any(test, feature = "test-support"))]
             BLOCKS_READ.with(|count| count.set(count.get() + 1));
             let raw = match read {
@@ -1153,12 +1150,12 @@ impl LoadedPack {
             for (_, ordinal, code, location) in group {
                 // A sound block whose record disagrees with its index is
                 // damage, not a keys row problem.
-                let body = match pack2::record_body(&raw, *location, *code, &self.path) {
+                let body = match pack::record_body(&raw, *location, *code, &self.path) {
                     Ok(body) => body,
                     Err(error) => return Ok(RebuiltKeys::HistoryUnreadable(error)),
                 };
                 let Some(expanded) = binary_expanded_len(*code, None, body) else {
-                    return Ok(RebuiltKeys::HistoryUnreadable(pack2::pack2_corruption(
+                    return Ok(RebuiltKeys::HistoryUnreadable(pack::pack_corruption(
                         &self.path,
                         "binary history record does not walk",
                     )));
@@ -1174,7 +1171,7 @@ impl LoadedPack {
                     Ok(canonical) => canonical,
                     Err(error) => return Ok(RebuiltKeys::HistoryUnreadable(error)),
                 };
-                digests.insert(ordinal, pack2::history_digest(&canonical));
+                digests.insert(ordinal, pack::history_digest(&canonical));
             }
         }
         for (ordinal, (code, id)) in explicit.iter().enumerate() {
@@ -1208,7 +1205,7 @@ impl LoadedPack {
                 manifest_id,
             });
             tagged.push(keys::key(keys::FILE_RECORD_TAG, &record.file_id));
-            if record.recipe != pack2::Recipe::Whole {
+            if record.recipe != pack::Recipe::Whole {
                 tagged.push(keys::key(keys::CHUNK_ALIAS_TAG, &record.chunk_id));
             }
             tagged.push(keys::key(keys::MANIFEST_ALIAS_TAG, manifest_id));
@@ -1227,19 +1224,19 @@ impl LoadedPack {
         }
         keys::PackKeys::build(&ordinals, &section, tagged, rice_bits)
             .map(RebuiltKeys::Keys)
-            .map_err(|error| pack2::pack2_corruption(&self.path, error.to_string()))
+            .map_err(|error| pack::pack_corruption(&self.path, error.to_string()))
     }
 
     /// The identity and form of each logical ordinal of this pack.
     fn logical_keys(&self) -> CasResult<Vec<(LogicalKey, Identity)>> {
         let index = &self.index;
-        let chunk = pack2::kind_code(StoreObjectKind::ChunkRaw);
-        let manifest = pack2::kind_code(StoreObjectKind::FileManifest);
+        let chunk = pack::kind_code(StoreObjectKind::ChunkRaw);
+        let manifest = pack::kind_code(StoreObjectKind::FileManifest);
         let mut keys = Vec::with_capacity(usize::try_from(index.logical_count()).unwrap_or(0));
         for ordinal in 0..index.explicit_count() {
             let (code, id, _) = index
                 .explicit(ordinal)
-                .ok_or_else(|| pack2::pack2_corruption(&self.path, "pack record vanished"))?;
+                .ok_or_else(|| pack::pack_corruption(&self.path, "pack record vanished"))?;
             keys.push((LogicalKey::Explicit(code, *id), (code, *id)));
         }
         for file in 0..index.files.len() {
@@ -1277,7 +1274,7 @@ impl NativeCas {
             .open_new_pack(self.inline_pack_limit().min(MERGED_INLINE_MAX))
             .map_err(general)?;
         let (packs, keys_of) = self.copy_candidates(catalog, candidates, &mut open)?;
-        let (pack, inline, _, pack_keys) = self.publish_pack2(open).map_err(general)?;
+        let (pack, inline, _, pack_keys) = self.publish_pack(open).map_err(general)?;
         self.finish_consolidation(pack, inline, pack_keys, packs, keys_of)
     }
 
@@ -1462,7 +1459,7 @@ impl NativeCas {
         let _write_span = crate::perf::span("cas.cluster_write");
         let mut explicit_written: HashSet<(u8, [u8; 32])> = HashSet::new();
         let mut files_written: HashMap<[u8; 32], FileIdentity> = HashMap::new();
-        let tree = pack2::kind_code(StoreObjectKind::Tree);
+        let tree = pack::kind_code(StoreObjectKind::Tree);
         let mut group = None;
         for ((code, _, _), at, _, candidate, record) in records {
             // Each group starts a block.
@@ -1539,7 +1536,7 @@ impl NativeCas {
         let general = |error| ConsolidationFailure { pack: None, error };
         let index = &new.index;
         let missing = || {
-            general(pack2::pack2_corruption(
+            general(pack::pack_corruption(
                 &new.path,
                 "consolidated pack lacks a record",
             ))
@@ -1639,7 +1636,7 @@ impl NativeCas {
         }
         {
             let _span = crate::perf::span("cas.maintenance_verify");
-            pack2::verify_written(open.file().map_err(general)?.file(), &open.path, &sealed)
+            pack::verify_written(open.file().map_err(general)?.file(), &open.path, &sealed)
                 .map_err(general)?;
         }
         // The remap too, from the verified file under its temporary name and
@@ -1649,14 +1646,14 @@ impl NativeCas {
             .path
             .file_name()
             .map(OsStr::to_os_string)
-            .ok_or_else(|| general(pack2::pack2_corruption(&open.path, "no file name")))?;
+            .ok_or_else(|| general(pack::pack_corruption(&open.path, "no file name")))?;
         let new = self
             .load_pack_from_disk(&PacksDirectory::default(), &temporary)
             .map_err(general)?;
         // The file read back is the one written and verified (council s19
         // r2): its index digest is the sealed one.
         if new.index.digest != sealed.digest {
-            return Err(general(pack2::pack2_corruption(
+            return Err(general(pack::pack_corruption(
                 &open.path,
                 "maintenance pack changed after it was verified",
             )));
@@ -1664,7 +1661,7 @@ impl NativeCas {
         let _span = crate::perf::span("cas.maintenance_remap");
         let consolidation = Self::remap_consolidation(
             &new,
-            (pack2::new_pack2_name(), sealed.digest, sealed.logical),
+            (pack::new_pack_name(), sealed.digest, sealed.logical),
             None,
             sealed.keys,
             packs,
@@ -1710,7 +1707,7 @@ impl NativeCas {
             .open_file(&name)
             .map_err(|error| general(io_error("reread published CAS pack", &target, error)))?;
         if !open.file().map_err(general)?.same_file(&installed) {
-            return Err(general(pack2::pack2_corruption(
+            return Err(general(pack::pack_corruption(
                 &target,
                 "published pack is not the file written",
             )));
@@ -1747,7 +1744,7 @@ impl NativeCas {
                 Ok(file) => {
                     let path = packs_path.join(&name);
                     let mut sink = PackSink::File { file, _lease: None };
-                    let builder = Pack2Builder::start(&mut sink)
+                    let builder = PackBuilder::start(&mut sink)
                         .map_err(|error| io_error("write CAS pack", &path, error))?;
                     return Ok(OpenPack {
                         sink,
@@ -1806,7 +1803,7 @@ impl NativeCas {
         open: &mut OpenPack,
         loaded: &LoadedPack,
         raw: &[u8],
-        record: pack2::RecordRef,
+        record: pack::RecordRef,
         whole_files: &HashSet<[u8; 32]>,
         explicit_written: &mut HashSet<(u8, [u8; 32])>,
         files_written: &mut HashMap<[u8; 32], FileIdentity>,
@@ -1816,26 +1813,26 @@ impl NativeCas {
         let write = |error| CopyFailure::Target(io_error("write CAS pack", &path, error));
         let sink = &mut open.sink;
         match record {
-            pack2::RecordRef::Explicit(ordinal) => {
+            pack::RecordRef::Explicit(ordinal) => {
                 let (code, id, location) = index
                     .explicit(ordinal)
-                    .ok_or_else(|| pack2::pack2_corruption(&loaded.path, "pack record vanished"))?;
+                    .ok_or_else(|| pack::pack_corruption(&loaded.path, "pack record vanished"))?;
                 let id = *id;
                 // A history record keeps its sequence and Space; a duplicate
                 // must be equal, bytes and sequence.
-                if pack2::is_history_code(code) {
+                if pack::is_history_code(code) {
                     let entry = index.history_entry(ordinal).ok_or_else(|| {
-                        pack2::pack2_corruption(&loaded.path, "history record has no entry")
+                        pack::pack_corruption(&loaded.path, "history record has no entry")
                     })?;
                     // Its block was checked against its registered hash
                     // (`checked_block`).
-                    let stored = pack2::record_body(raw, location, code, &loaded.path)?;
+                    let stored = pack::record_body(raw, location, code, &loaded.path)?;
                     let body = history_canonical(stored, &loaded.path)?;
                     // Consolidation retires the sources: a copied history
                     // record must decode to the id its key names, in
                     // canonical bytes, in the Space its entry names.
                     decode_history_record(code, &id, &body, index.space_of(entry))
-                        .map_err(|reason| pack2::pack2_corruption(&loaded.path, reason))?;
+                        .map_err(|reason| pack::pack_corruption(&loaded.path, reason))?;
                     open.builder
                         .add_history_record(
                             sink,
@@ -1847,7 +1844,7 @@ impl NativeCas {
                         )
                         .map_err(|error| {
                             if error.kind() == io::ErrorKind::InvalidData {
-                                CopyFailure::Source(pack2::pack2_corruption(
+                                CopyFailure::Source(pack::pack_corruption(
                                     &loaded.path,
                                     error.to_string(),
                                 ))
@@ -1861,16 +1858,16 @@ impl NativeCas {
                 if explicit_written.contains(&(code, id)) {
                     return Ok(());
                 }
-                let kind = pack2::kind_of_code(code)
-                    .ok_or_else(|| pack2::pack2_corruption(&loaded.path, "unknown record kind"))?;
-                let object_id = pack2::object_id_of(kind, &id)?;
-                let body = pack2::record_body(raw, location, code, &loaded.path)?;
+                let kind = pack::kind_of_code(code)
+                    .ok_or_else(|| pack::pack_corruption(&loaded.path, "unknown record kind"))?;
+                let object_id = pack::object_id_of(kind, &id)?;
+                let body = pack::record_body(raw, location, code, &loaded.path)?;
                 let object = validate_pack_record(&object_id, body)?;
                 open.builder
                     .add_record(sink, kind, id, body, None)
                     .map_err(write)?;
                 if let CanonicalObject::FileManifest(manifest) = &object {
-                    let file_raw = pack2::hex_digest(
+                    let file_raw = pack::hex_digest(
                         manifest
                             .file_id()
                             .as_str()
@@ -1883,7 +1880,7 @@ impl NativeCas {
                 }
                 explicit_written.insert((code, id));
             }
-            pack2::RecordRef::File(file) => {
+            pack::RecordRef::File(file) => {
                 let record = index.files[file];
                 let identity = FileIdentity {
                     file_id: record.file_id,
@@ -1900,7 +1897,7 @@ impl NativeCas {
                     match files_written.get(&record.file_id) {
                         Some(written) if *written == identity => return Ok(()),
                         Some(_) => {
-                            return Err(CopyFailure::Source(pack2::pack2_corruption(
+                            return Err(CopyFailure::Source(pack::pack_corruption(
                                 &loaded.path,
                                 "one FileId has two different file records",
                             )));
@@ -1909,12 +1906,12 @@ impl NativeCas {
                     }
                 }
                 let (_, chunk_id) = loaded.alias_ids(file)?;
-                let body = pack2::record_body(raw, record.location, FILE_KIND, &loaded.path)?;
+                let body = pack::record_body(raw, record.location, FILE_KIND, &loaded.path)?;
                 validate_file_record_chunk(chunk_id, body, record.recipe)?;
                 if explicit {
                     // Its File is kept whole too: this v1 chunk and manifest
                     // become explicit records.
-                    let chunk_code = pack2::kind_code(StoreObjectKind::ChunkRaw);
+                    let chunk_code = pack::kind_code(StoreObjectKind::ChunkRaw);
                     if explicit_written.insert((chunk_code, record.chunk_id)) {
                         open.builder
                             .add_record(
@@ -1926,7 +1923,7 @@ impl NativeCas {
                             )
                             .map_err(write)?;
                     }
-                    let manifest_code = pack2::kind_code(StoreObjectKind::FileManifest);
+                    let manifest_code = pack::kind_code(StoreObjectKind::FileManifest);
                     if explicit_written.insert((manifest_code, identity.manifest_id)) {
                         let manifest = loaded.alias_manifest(file)?;
                         let encoded = encode_object(&CanonicalObject::FileManifest(manifest))?;
@@ -1969,7 +1966,7 @@ impl NativeCas {
 /// A registered pack missing on disk is corruption; other I/O stays I/O.
 fn missing_or_io(operation: &'static str, path: &Path, error: io::Error) -> CasError {
     if error.kind() == io::ErrorKind::NotFound {
-        pack2::pack2_corruption(path, "registered pack is missing")
+        pack::pack_corruption(path, "registered pack is missing")
     } else {
         io_error(operation, path, error)
     }
@@ -2178,8 +2175,8 @@ impl RegisteredRow {
         packs: &PacksDirectory,
         fresh: bool,
     ) -> CasResult<Arc<LoadedPack>> {
-        let corrupt = |reason: &str| pack2::pack2_corruption(&self.location(cas), reason);
-        if !pack2::valid_pack2_name(&self.name)
+        let corrupt = |reason: &str| pack::pack_corruption(&self.location(cas), reason);
+        if !pack::valid_pack_name(&self.name)
             || self.digest.len() != 32
             || self.entries < 0
             || !(0..=1).contains(&self.form)
@@ -2345,7 +2342,7 @@ impl RegisteredCatalog {
     ) -> CasResult<Arc<Vec<u8>>> {
         let loaded = &self.packs[pack].pack;
         let failed = || {
-            pack2::pack2_corruption(
+            pack::pack_corruption(
                 &loaded.path,
                 format!("pack block {block} differs from its registered hash"),
             )
@@ -2362,7 +2359,7 @@ impl RegisteredCatalog {
                 (true, None) => {
                     // Hashed outside the lock: other readers keep using it.
                     let passed =
-                        pack2::check_block_hash(&loaded.index, block, &raw, &loaded.path).is_ok();
+                        pack::check_block_hash(&loaded.index, block, &raw, &loaded.path).is_ok();
                     if let Ok(mut recent) = self.recent.lock() {
                         recent.mark_checked((pack, block), &raw, passed);
                     }
@@ -2376,8 +2373,8 @@ impl RegisteredCatalog {
         BLOCKS_READ.with(|count| count.set(count.get() + 1));
         // A failed check is kept too, so a damaged block is not decompressed
         // again for each of its records.
-        let checked = check
-            .then(|| pack2::check_block_hash(&loaded.index, block, &raw, &loaded.path).is_ok());
+        let checked =
+            check.then(|| pack::check_block_hash(&loaded.index, block, &raw, &loaded.path).is_ok());
         if kept_in_recent(&raw) {
             if let Ok(mut recent) = self.recent.lock() {
                 recent.insert((pack, block), Arc::clone(&raw), checked);
@@ -2446,7 +2443,7 @@ impl RegisteredCatalog {
                 file
             }
         };
-        pack2::read_block(file.file(), &loaded.path, &loaded.index, block)
+        pack::read_block(file.file(), &loaded.path, &loaded.index, block)
     }
 
     fn body(
@@ -2458,7 +2455,7 @@ impl RegisteredCatalog {
     ) -> CasResult<Vec<u8>> {
         let block = self.block(cas, pack, location.block)?;
         let loaded = &self.packs[pack].pack;
-        Ok(pack2::record_body(&block, location, kind, &loaded.path)?.to_vec())
+        Ok(pack::record_body(&block, location, kind, &loaded.path)?.to_vec())
     }
 
     /// A history record's body, from a block checked against its registered
@@ -2486,7 +2483,7 @@ impl RegisteredCatalog {
     ) -> CasResult<Vec<u8>> {
         let block = self.checked_block(cas, pack, location.block)?;
         let loaded = &self.packs[pack].pack;
-        Ok(pack2::record_body(&block, location, kind, &loaded.path)?.to_vec())
+        Ok(pack::record_body(&block, location, kind, &loaded.path)?.to_vec())
     }
 
     /// Reads `cas_packs` and `loose_objects` from `connection` (one SQLite
@@ -2620,7 +2617,7 @@ impl RegisteredCatalog {
             .map_err(sql_error)?;
         let mut loose = BTreeMap::new();
         let mut loose_by_file: BTreeMap<[u8; 32], Vec<([u8; 32], u64)>> = BTreeMap::new();
-        let invalid = || pack2::pack2_corruption(&cas.objects_dir, "invalid loose_objects row");
+        let invalid = || pack::pack_corruption(&cas.objects_dir, "invalid loose_objects row");
         for (id, kind, byte_length, file_id, file_length) in rows {
             let id: [u8; 32] = id.try_into().map_err(|_| invalid())?;
             let kind = u8::try_from(kind).map_err(|_| invalid())?;
@@ -2680,8 +2677,8 @@ impl RegisteredCatalog {
         limit: usize,
     ) -> Option<CanonicalObject> {
         let _span = crate::perf::span("cas.read_recent");
-        let raw = pack2::raw_digest(id).ok()?;
-        let code = pack2::kind_code(id.kind());
+        let raw = pack::raw_digest(id).ok()?;
+        let code = pack::kind_code(id.kind());
         let mut rows = connection
             .prepare_cached(
                 "SELECT pack_seq, name, index_digest, entries, stored_inline FROM cas_packs \
@@ -2730,7 +2727,7 @@ impl RegisteredCatalog {
             };
             let (kind, _, location) = loaded.index.explicit(ordinal)?;
             let block = loaded.read_block(cas, location.block).ok()?;
-            let body = pack2::record_body(&block, location, kind, &loaded.path).ok()?;
+            let body = pack::record_body(&block, location, kind, &loaded.path).ok()?;
             let object = validate_pack_record(id, body).ok()?;
             crate::perf::count("cas.read_recent_hit", 1);
             return Some(object);
@@ -2800,8 +2797,8 @@ impl RegisteredCatalog {
     /// Every copy of `id` in this catalog, packs in registration order then
     /// a loose file.
     pub(crate) fn placements(&self, id: &StoreObjectId) -> CasResult<Vec<Placement>> {
-        let digest = pack2::raw_digest(id)?;
-        let code = pack2::kind_code(id.kind());
+        let digest = pack::raw_digest(id)?;
+        let code = pack::kind_code(id.kind());
         let mut found = Vec::new();
         for (pack, registered) in self.packs.iter().enumerate() {
             let loaded = &registered.pack;
@@ -2862,7 +2859,7 @@ impl RegisteredCatalog {
             let Some(ordinal) = index.find(code, key) else {
                 continue;
             };
-            let vanished = || pack2::pack2_corruption(&self_path(), "history record vanished");
+            let vanished = || pack::pack_corruption(&self_path(), "history record vanished");
             let entry = index.history_entry(ordinal).ok_or_else(vanished)?;
             let sequence = entry.sequence;
             let (_, _, location) = index.explicit(ordinal).ok_or_else(vanished)?;
@@ -2871,7 +2868,7 @@ impl RegisteredCatalog {
                 None => found = Some((body, sequence)),
                 Some((other, other_sequence)) => {
                     if *other != body || *other_sequence != sequence {
-                        return Err(pack2::pack2_corruption(
+                        return Err(pack::pack_corruption(
                             &self_path(),
                             "two registered copies of a history record differ",
                         ));
@@ -2900,7 +2897,7 @@ impl RegisteredCatalog {
         // The section and the locations bound what is read before any body
         // is: records at or below the watermark, their count and stored
         // lengths.
-        let vanished = || pack2::pack2_corruption(&self_path(), "history record vanished");
+        let vanished = || pack::pack_corruption(&self_path(), "history record vanished");
         let mut wanted: Vec<(usize, u64, [u8; 32], Location)> = Vec::new();
         let mut bytes = 0_u64;
         for (position, registered) in self.packs.iter().enumerate() {
@@ -2947,7 +2944,7 @@ impl RegisteredCatalog {
             let path = &self.packs[position].pack.path;
             let raw = self.history_raw_body(cas, position, code, location)?;
             let expanded = binary_expanded_len(code, None, &raw).ok_or_else(|| {
-                pack2::pack2_corruption(path, "binary history record does not walk")
+                pack::pack_corruption(path, "binary history record does not walk")
             })?;
             decoded = decoded.saturating_add(expanded);
             if decoded > bounds.max_bytes {
@@ -2956,7 +2953,7 @@ impl RegisteredCatalog {
             let body = history_canonical(&raw, path)?;
             if let Some(other) = sequences_of.insert(key, sequence) {
                 if other != sequence {
-                    return Err(pack2::pack2_corruption(
+                    return Err(pack::pack_corruption(
                         &self_path(),
                         "a history record is registered at two sequences",
                     ));
@@ -2968,7 +2965,7 @@ impl RegisteredCatalog {
                 }
                 Some((other_key, other)) if *other_key == key && *other == body => {}
                 Some(_) => {
-                    return Err(pack2::pack2_corruption(
+                    return Err(pack::pack_corruption(
                         &self_path(),
                         "two history records share a sequence",
                     ));
@@ -3138,7 +3135,7 @@ impl RegisteredCatalog {
                         .index
                         .explicit(ordinal)
                         .ok_or_else(|| corruption(id, "pack record vanished"))?;
-                    if pack2::record_codec(code) == pack2::CODEC_BINARY {
+                    if pack::record_codec(code) == pack::CODEC_BINARY {
                         let own = id.to_string();
                         self.body(cas, pack, code, location).and_then(|body| {
                             binary_expanded_len(code, Some(&own), &body)
@@ -3182,7 +3179,7 @@ impl RegisteredCatalog {
             .len() as u64,
             Placement::Loose => self
                 .loose
-                .get(&pack2::raw_digest(id)?)
+                .get(&pack::raw_digest(id)?)
                 .map(|entry| entry.byte_length)
                 .ok_or_else(|| corruption(id, "loose object vanished"))?,
         })
@@ -3253,7 +3250,7 @@ impl RegisteredCatalog {
             Placement::Loose => {
                 let entry = self
                     .loose
-                    .get(&pack2::raw_digest(id)?)
+                    .get(&pack::raw_digest(id)?)
                     .copied()
                     .ok_or_else(|| corruption(id, "loose object vanished"))?;
                 let object = cas.read_loose(id).map_err(|error| match error {
@@ -3377,10 +3374,10 @@ impl RegisteredCatalog {
                     .index
                     .manifest_ordinal(entry.manifest)
                     .ok_or_else(|| {
-                        pack2::pack2_corruption(&loaded.path, "FileId entry names no manifest")
+                        pack::pack_corruption(&loaded.path, "FileId entry names no manifest")
                     })?;
                 loaded.index.explicit(ordinal).ok_or_else(|| {
-                    pack2::pack2_corruption(&loaded.path, "FileId entry names no manifest")
+                    pack::pack_corruption(&loaded.path, "FileId entry names no manifest")
                 })?;
                 keep(entry.byte_length);
             }
@@ -3415,8 +3412,8 @@ impl RegisteredCatalog {
         let raw = file_id.digest_bytes();
         let mut found: BTreeMap<FileManifestId, FileManifestEntry> = BTreeMap::new();
         let parse = |path: &Path, digest: &[u8; 32]| {
-            FileManifestId::parse(pack2::digest_text(digest))
-                .map_err(|error| pack2::pack2_corruption(path, error.to_string()))
+            FileManifestId::parse(pack::digest_text(digest))
+                .map_err(|error| pack::pack_corruption(path, error.to_string()))
         };
         for (pack, registered) in self.packs.iter().enumerate() {
             let loaded = &registered.pack;
@@ -3425,10 +3422,10 @@ impl RegisteredCatalog {
                     .index
                     .manifest_ordinal(entry.manifest)
                     .ok_or_else(|| {
-                        pack2::pack2_corruption(&loaded.path, "FileId entry names no manifest")
+                        pack::pack_corruption(&loaded.path, "FileId entry names no manifest")
                     })?;
                 let (_, digest, _) = loaded.index.explicit(ordinal).ok_or_else(|| {
-                    pack2::pack2_corruption(&loaded.path, "FileId entry names no manifest")
+                    pack::pack_corruption(&loaded.path, "FileId entry names no manifest")
                 })?;
                 let id = parse(&loaded.path, digest)?;
                 found.entry(id.clone()).or_insert(FileManifestEntry {
@@ -3477,11 +3474,12 @@ impl RegisteredCatalog {
     /// The chunk the file record `file` of the registered pack at `pack`
     /// stands for.
     pub(crate) fn alias_chunk(&self, pack: usize, file: usize) -> CasResult<ChunkId> {
-        let registered = self.packs.get(pack).ok_or_else(|| {
-            pack2::pack2_corruption(&self_path(), "file record of an unknown pack")
-        })?;
+        let registered = self
+            .packs
+            .get(pack)
+            .ok_or_else(|| pack::pack_corruption(&self_path(), "file record of an unknown pack"))?;
         if file >= registered.pack.index.files.len() {
-            return Err(pack2::pack2_corruption(
+            return Err(pack::pack_corruption(
                 &registered.pack.path,
                 "unknown file record",
             ));
@@ -3538,17 +3536,17 @@ impl RegisteredCatalog {
                 let Some((code, digest, _)) = index.explicit(ordinal) else {
                     continue;
                 };
-                match pack2::kind_of_code(code) {
+                match pack::kind_of_code(code) {
                     Some(kind) if !super::is_content(kind) => {
-                        match pack2::object_id_of(kind, digest) {
+                        match pack::object_id_of(kind, digest) {
                             Ok(id) => ids.push(id),
                             Err(error) => errors.push(error),
                         }
                     }
                     Some(_) => {}
                     // History records are read by `visit_history`.
-                    None if pack2::is_history_code(code) => {}
-                    None => errors.push(pack2::pack2_corruption(&self_path(), "pack record kind")),
+                    None if pack::is_history_code(code) => {}
+                    None => errors.push(pack::pack_corruption(&self_path(), "pack record kind")),
                 }
             }
         }
@@ -3565,9 +3563,9 @@ impl RegisteredCatalog {
         for registered in &self.packs {
             let loaded = &registered.pack;
             for kind in [StoreObjectKind::ChunkRaw, StoreObjectKind::FileManifest] {
-                for ordinal in loaded.index.kind_range(pack2::kind_code(kind)) {
+                for ordinal in loaded.index.kind_range(pack::kind_code(kind)) {
                     if let Some((_, digest, _)) = loaded.index.explicit(ordinal) {
-                        match pack2::object_id_of(kind, digest) {
+                        match pack::object_id_of(kind, digest) {
                             Ok(id) => ids.push(id),
                             Err(error) => errors.push(error),
                         }
@@ -3581,7 +3579,7 @@ impl RegisteredCatalog {
                 }
                 match loaded
                     .alias_manifest_digest(file)
-                    .and_then(|digest| pack2::object_id_of(StoreObjectKind::FileManifest, &digest))
+                    .and_then(|digest| pack::object_id_of(StoreObjectKind::FileManifest, &digest))
                 {
                     Ok(id) => ids.push(id),
                     Err(error) => errors.push(error),
@@ -3589,9 +3587,9 @@ impl RegisteredCatalog {
             }
         }
         for (digest, entry) in &self.loose {
-            match pack2::kind_of_code(entry.kind)
-                .ok_or_else(|| pack2::pack2_corruption(&self_path(), "loose object kind"))
-                .and_then(|kind| pack2::object_id_of(kind, digest))
+            match pack::kind_of_code(entry.kind)
+                .ok_or_else(|| pack::pack_corruption(&self_path(), "loose object kind"))
+                .and_then(|kind| pack::object_id_of(kind, digest))
             {
                 Ok(id) => ids.push(id),
                 Err(error) => errors.push(error),
@@ -3665,7 +3663,7 @@ impl RegisteredCatalog {
         let mut rows = statement.query([]).map_err(sql_error)?;
         while let Some(row) = rows.next().map_err(sql_error)? {
             let bytes = row.get_ref(2).map_err(sql_error)?.as_bytes().map_err(|_| {
-                pack2::pack2_corruption(&self_path(), "admission bitmap is not a blob")
+                pack::pack_corruption(&self_path(), "admission bitmap is not a blob")
             })?;
             if !spend(work, 1 + (bytes.len() as u64).div_ceil(8)) {
                 return Ok(None);
@@ -3692,17 +3690,17 @@ impl RegisteredCatalog {
                         continue;
                     };
                     // History records are never admitted (council s27).
-                    if pack2::is_history_code(code) {
+                    if pack::is_history_code(code) {
                         history_bits.push((space.clone(), seq));
                         continue;
                     }
-                    let Some(kind) = pack2::kind_of_code(code) else {
+                    let Some(kind) = pack::kind_of_code(code) else {
                         continue;
                     };
                     if super::is_content(kind) {
                         continue;
                     }
-                    admitted.push((space.clone(), pack2::object_id_of(kind, digest)?));
+                    admitted.push((space.clone(), pack::object_id_of(kind, digest)?));
                     if admitted.len() > limit {
                         return Ok(Some(admitted));
                     }
@@ -3725,7 +3723,7 @@ impl RegisteredCatalog {
             let Some(kind) = self
                 .loose
                 .get(&digest)
-                .and_then(|entry| pack2::kind_of_code(entry.kind))
+                .and_then(|entry| pack::kind_of_code(entry.kind))
             else {
                 continue;
             };
@@ -3733,7 +3731,7 @@ impl RegisteredCatalog {
                 continue;
             }
             let space: String = row.get(0).map_err(sql_error)?;
-            admitted.push((space, pack2::object_id_of(kind, &digest)?));
+            admitted.push((space, pack::object_id_of(kind, &digest)?));
             if admitted.len() > limit {
                 return Ok(Some(admitted));
             }
@@ -3770,9 +3768,9 @@ impl RegisteredCatalog {
             let (seq, bitmap) = row.map_err(sql_error)?;
             if let Some(registered) = self.packs.iter().find(|pack| pack.seq == seq) {
                 check_bitmap(&bitmap, registered.entries)
-                    .map_err(|reason| pack2::pack2_corruption(&registered.pack.path, reason))?;
+                    .map_err(|reason| pack::pack_corruption(&registered.pack.path, reason))?;
             } else if !self.damaged.iter().any(|(damaged, _)| *damaged == seq) {
-                return Err(pack2::pack2_corruption(
+                return Err(pack::pack_corruption(
                     &self_path(),
                     "an admission bitmap names an unregistered pack",
                 ));
@@ -3790,7 +3788,7 @@ impl RegisteredCatalog {
             let id: [u8; 32] = row
                 .map_err(sql_error)?
                 .try_into()
-                .map_err(|_| pack2::pack2_corruption(&self_path(), "invalid loose admission"))?;
+                .map_err(|_| pack::pack_corruption(&self_path(), "invalid loose admission"))?;
             admissions.loose.insert(id);
         }
         let admissions = Arc::new(admissions);
@@ -3811,7 +3809,7 @@ impl RegisteredCatalog {
                 .bitmaps
                 .get(&seq)
                 .is_some_and(|bitmap| bit(bitmap, ordinal)),
-            None => admissions.loose.contains(&pack2::raw_digest(id)?),
+            None => admissions.loose.contains(&pack::raw_digest(id)?),
         })
     }
 
@@ -3866,10 +3864,10 @@ impl RegisteredCatalog {
                     .index
                     .manifest_ordinal(entry.manifest)
                     .ok_or_else(|| {
-                        pack2::pack2_corruption(&loaded.path, "FileId entry names no manifest")
+                        pack::pack_corruption(&loaded.path, "FileId entry names no manifest")
                     })?;
                 loaded.index.explicit(ordinal).ok_or_else(|| {
-                    pack2::pack2_corruption(&loaded.path, "FileId entry names no manifest")
+                    pack::pack_corruption(&loaded.path, "FileId entry names no manifest")
                 })?;
                 placements += 1;
                 admitted |= explicit_counts && set(Placement::Record { pack, ordinal });
@@ -4050,14 +4048,14 @@ impl FileRecordPlan {
             }
             let chunk_object = StoreObjectId::ChunkRaw(chunk.chunk_id().clone());
             let manifest_object = StoreObjectId::FileManifest(manifest.id().clone());
-            let chunk_raw = pack2::raw_digest(&chunk_object)?;
+            let chunk_raw = pack::raw_digest(&chunk_object)?;
             if plan.by_chunk.contains_key(&chunk_raw)
                 || !catalog.placements(&chunk_object)?.is_empty()
                 || !catalog.placements(&manifest_object)?.is_empty()
             {
                 continue;
             }
-            let manifest_raw = pack2::raw_digest(&manifest_object)?;
+            let manifest_raw = pack::raw_digest(&manifest_object)?;
             planned_files.insert(file);
             plan.covered_manifests.insert(manifest_raw);
             plan.by_chunk.insert(
@@ -4114,7 +4112,7 @@ impl io::Write for PackSink {
 struct OpenPack {
     sink: PackSink,
     path: PathBuf,
-    builder: Pack2Builder,
+    builder: PackBuilder,
     published: bool,
     /// The largest image registered inline (0: a file from the start).
     inline_limit: usize,
@@ -4358,7 +4356,7 @@ pub(crate) fn decode_history_record(
     space: Option<&str>,
 ) -> Result<layrs_store::scm::EntityRecord, String> {
     use layrs_store::scm::EntityRecord;
-    let record = if code == pack2::OPERATION_KIND {
+    let record = if code == pack::OPERATION_KIND {
         serde_json::from_slice(body).map(EntityRecord::Operation)
     } else {
         serde_json::from_slice(body).map(EntityRecord::StepObservation)
@@ -4378,7 +4376,7 @@ pub(crate) fn decode_history_record(
     if canonical.map_err(|error| error.to_string())? != body {
         return Err("history record is not canonical".into());
     }
-    if pack2::history_key(code, record.id_str()) != *key {
+    if pack::history_key(code, record.id_str()) != *key {
         return Err("history record is filed under another id's key".into());
     }
     if record_space != space {
@@ -4487,8 +4485,8 @@ impl NativeCas {
         let object_id = object.object_id();
         let bytes = encode_object(object)?;
         let bytes_len = bytes.len() as u64;
-        let code = pack2::kind_code(object_id.kind());
-        let packable = bytes.len() <= pack2::max_record_body(code);
+        let code = pack::kind_code(object_id.kind());
+        let packable = bytes.len() <= pack::max_record_body(code);
         let binary = if packable {
             binary_record(object, &object_id, &bytes)?
         } else {
@@ -4521,7 +4519,7 @@ impl NativeCas {
                 validate_stored_bytes(&object_id, &bytes)?;
             }
         }
-        let raw = pack2::raw_digest(&object_id)?;
+        let raw = pack::raw_digest(&object_id)?;
         let mut planned = match object {
             CanonicalObject::ChunkRaw(_) => {
                 self.batch_state(|batch| Ok(batch.plan.by_chunk.get(&raw).copied()))?
@@ -4540,9 +4538,7 @@ impl NativeCas {
                 file_id: raw,
                 chunk_id: raw,
                 recipe: Recipe::Whole,
-                manifest_id: pack2::raw_digest(&StoreObjectId::FileManifest(
-                    manifest.id().clone(),
-                ))?,
+                manifest_id: pack::raw_digest(&StoreObjectId::FileManifest(manifest.id().clone()))?,
             };
             let file = PlannedFile {
                 identity,
@@ -4578,10 +4574,10 @@ impl NativeCas {
         let record_kind = if planned.is_some() { FILE_KIND } else { code };
         // A large record is compressed before taking the batch lock, so
         // workers compress in parallel.
-        let encoded = if pack2::is_large(body.len()) {
+        let encoded = if pack::is_large(body.len()) {
             let _span = crate::perf::span("cas.encode_large");
             Some(
-                pack2::EncodedBlock::single_record(record_kind, body).map_err(|error| {
+                pack::EncodedBlock::single_record(record_kind, body).map_err(|error| {
                     io_error("compress CAS pack block", &self.staging_dir, error)
                 })?,
             )
@@ -4625,7 +4621,7 @@ impl NativeCas {
                     open.builder
                         .add_record(sink, object_id.kind(), raw, body, encoded)
                         .map_err(write)?;
-                    let file_raw = pack2::hex_digest(
+                    let file_raw = pack::hex_digest(
                         manifest
                             .file_id()
                             .as_str()
@@ -4647,7 +4643,7 @@ impl NativeCas {
         })?;
         // Compressed outside the lock every worker shares.
         for (index, raw) in full {
-            let encoded = pack2::EncodedBlock::encode(&raw);
+            let encoded = pack::EncodedBlock::encode(&raw);
             self.batch_state(|batch| {
                 let Some(open) = batch.pack.as_mut() else {
                     return Ok(());
@@ -4796,7 +4792,7 @@ impl NativeCas {
             history_clock,
         };
         if let Some(open) = open {
-            let (pack, inline, stats, keys) = self.publish_pack2(open)?;
+            let (pack, inline, stats, keys) = self.publish_pack(open)?;
             publication.pack = Some(pack);
             publication.inline = inline;
             publication.stats = Some(stats);
@@ -4841,7 +4837,7 @@ impl NativeCas {
         if inline_limit > 0 {
             let mut sink = PackSink::Memory(Vec::new());
             let path = self.staging_dir.join("inline-pack");
-            let builder = Pack2Builder::start(&mut sink)
+            let builder = PackBuilder::start(&mut sink)
                 .map_err(|error| io_error("write CAS pack", &path, error))?;
             return Ok(OpenPack {
                 sink,
@@ -4858,7 +4854,7 @@ impl NativeCas {
             file,
             _lease: Some(lease),
         };
-        let builder = Pack2Builder::start(&mut sink)
+        let builder = PackBuilder::start(&mut sink)
             .map_err(|error| io_error("write CAS pack", &path, error))?;
         Ok(OpenPack {
             sink,
@@ -4904,7 +4900,7 @@ impl NativeCas {
     /// as untrusted input, as a reread file is), else as a pack file. Returns
     /// its registration and, inline, its image.
     #[allow(clippy::type_complexity)]
-    fn publish_pack2(
+    fn publish_pack(
         &self,
         mut open: OpenPack,
     ) -> CasResult<(
@@ -4919,18 +4915,18 @@ impl NativeCas {
             .map_err(|error| io_error("write CAS pack index", &open.path, error))?;
         if let PackSink::Memory(image) = &open.sink {
             if image.len() <= open.inline_limit {
-                let _span = crate::perf::span("cas.pack2_inline");
+                let _span = crate::perf::span("cas.pack_inline");
                 let image = std::mem::take(match &mut open.sink {
                     PackSink::Memory(image) => image,
                     PackSink::File { .. } => unreachable!("checked above"),
                 });
-                let name = pack2::new_pack2_name();
+                let name = pack::new_pack_name();
                 let path = self.inline_label(&name);
                 let index =
-                    pack2::verify_written_from(pack2::PackSource::Image(&image), &path, &sealed)?;
+                    pack::verify_written_from(pack::PackSource::Image(&image), &path, &sealed)?;
                 self.hit(CasFaultPoint::BeforePackPublication)?;
                 self.hit(CasFaultPoint::AfterPackPublication)?;
-                crate::perf::count("cas.pack2_objects", sealed.logical);
+                crate::perf::count("cas.pack_objects", sealed.logical);
                 return Ok((
                     (name, sealed.digest, sealed.logical),
                     Some(image),
@@ -4948,9 +4944,9 @@ impl NativeCas {
     fn publish_pack_file(
         &self,
         mut open: OpenPack,
-        sealed: &pack2::SealedPack2,
+        sealed: &pack::SealedPack,
     ) -> CasResult<(PackRegistration, PackStats)> {
-        let _span = crate::perf::span("cas.pack2_publish");
+        let _span = crate::perf::span("cas.pack_publish");
         let path = open.path.clone();
         {
             let _span = crate::perf::span("cas.pack_sync");
@@ -4963,7 +4959,7 @@ impl NativeCas {
         }
         let stats = {
             let _span = crate::perf::span("cas.pack_verify");
-            pack_stats(&pack2::verify_written(open.file()?.file(), &path, sealed)?)
+            pack_stats(&pack::verify_written(open.file()?.file(), &path, sealed)?)
         };
         self.hit(CasFaultPoint::BeforePackPublication)?;
         let objects = self.pinned_objects()?;
@@ -4974,7 +4970,7 @@ impl NativeCas {
         let objects_dir = self.objects_dir.clone();
         let deferred = self.defer_directory(&objects_dir, &objects)?
             && self.defer_directory(&packs_path, &packs)?;
-        let name = pack2::new_pack2_name();
+        let name = pack::new_pack_name();
         let target = packs_path.join(&name);
         if publish_no_clobber(open.file()?, &packs, &name)? {
             return Err(io_error(
@@ -4990,7 +4986,7 @@ impl NativeCas {
             .open_file(&name)
             .map_err(|error| io_error("reread published CAS pack", &target, error))?;
         if !open.file()?.same_file(&installed) {
-            return Err(pack2::pack2_corruption(
+            return Err(pack::pack_corruption(
                 &target,
                 "published pack is not the file written",
             ));
@@ -5003,7 +4999,7 @@ impl NativeCas {
             }
         }
         self.cleanup_published_staging(open.file()?, &path, false)?;
-        crate::perf::count("cas.pack2_objects", sealed.logical);
+        crate::perf::count("cas.pack_objects", sealed.logical);
         Ok(((name, sealed.digest, sealed.logical), stats))
     }
 
@@ -5073,7 +5069,7 @@ impl RegisteredCatalog {
                         .find(|(seq, _)| *seq == row.seq)
                         .map(|(_, error)| error.clone())
                         .unwrap_or_else(|| {
-                            pack2::pack2_corruption(&path, "registered pack is unreadable")
+                            pack::pack_corruption(&path, "registered pack is unreadable")
                         })),
                 }
             } else {
@@ -5102,17 +5098,17 @@ impl RegisteredCatalog {
                 let (mut envelope_bytes, mut chunk_bytes) = (0_u64, 0_u64);
                 for record in &records {
                     match record {
-                        pack2::RecordRef::Explicit(ordinal) => {
+                        pack::RecordRef::Explicit(ordinal) => {
                             if let Some((kind, _, location)) = loaded.index.explicit(*ordinal) {
                                 let length = u64::from(location.length);
-                                if kind == pack2::kind_code(StoreObjectKind::ChunkRaw) {
+                                if kind == pack::kind_code(StoreObjectKind::ChunkRaw) {
                                     chunk_bytes += length;
                                 } else {
                                     envelope_bytes += length;
                                 }
                             }
                         }
-                        pack2::RecordRef::File(file) => {
+                        pack::RecordRef::File(file) => {
                             chunk_bytes += u64::from(loaded.index.files[*file].location.length);
                         }
                     }
@@ -5124,16 +5120,16 @@ impl RegisteredCatalog {
                     return;
                 }
                 let raw = match (&loaded.image, &file) {
-                    (Some(image), _) => pack2::read_block_from(
-                        pack2::PackSource::Image(image),
+                    (Some(image), _) => pack::read_block_from(
+                        pack::PackSource::Image(image),
                         &loaded.path,
                         &loaded.index,
                         block as u32,
                     ),
                     (None, Some(file)) => file.as_ref().map_err(Clone::clone).and_then(|file| {
-                        pack2::read_block(file.file(), &loaded.path, &loaded.index, block as u32)
+                        pack::read_block(file.file(), &loaded.path, &loaded.index, block as u32)
                     }),
-                    (None, None) => Err(pack2::pack2_corruption(&loaded.path, "pack not opened")),
+                    (None, None) => Err(pack::pack_corruption(&loaded.path, "pack not opened")),
                 };
                 // The block against its registered hash, which commits to
                 // its history records' bytes. A failure is reported once for
@@ -5141,7 +5137,7 @@ impl RegisteredCatalog {
                 // records are still checked against their ids.
                 let hash = match &raw {
                     Ok(raw) => {
-                        pack2::check_block_hash(&loaded.index, block as u32, raw, &loaded.path)
+                        pack::check_block_hash(&loaded.index, block as u32, raw, &loaded.path)
                     }
                     Err(_) => Ok(()),
                 };
@@ -5193,16 +5189,16 @@ impl RegisteredCatalog {
             return;
         }
         for (digest, entry) in &self.loose {
-            let chunk = entry.kind == pack2::kind_code(StoreObjectKind::ChunkRaw);
+            let chunk = entry.kind == pack::kind_code(StoreObjectKind::ChunkRaw);
             if !event(AuditEvent::Loose {
                 envelope: !chunk,
                 bytes: entry.byte_length,
             }) {
                 return;
             }
-            let audited = pack2::kind_of_code(entry.kind)
-                .ok_or_else(|| pack2::pack2_corruption(&self_path(), "loose object kind"))
-                .and_then(|kind| pack2::object_id_of(kind, digest))
+            let audited = pack::kind_of_code(entry.kind)
+                .ok_or_else(|| pack::pack_corruption(&self_path(), "loose object kind"))
+                .and_then(|kind| pack::object_id_of(kind, digest))
                 .and_then(|id| {
                     let path = cas.object_path(&id)?;
                     let missing = |error| match error {
@@ -5241,7 +5237,7 @@ impl RegisteredCatalog {
                 },
                 Err(error) => AuditedCopy {
                     path: self_path(),
-                    object: pack2::digest_text(digest),
+                    object: pack::digest_text(digest),
                     message_prefix: String::new(),
                     result: Err(error),
                     pack_level: false,
@@ -5412,17 +5408,17 @@ fn check_registration(
     digest: &[u8],
     entries: i64,
 ) -> CasResult<()> {
-    if !pack2::valid_pack2_name(name) || digest.len() != 32 || entries < 0 {
-        return Err(pack2::pack2_corruption(&pack.path, "invalid cas_packs row"));
+    if !pack::valid_pack_name(name) || digest.len() != 32 || entries < 0 {
+        return Err(pack::pack_corruption(&pack.path, "invalid cas_packs row"));
     }
     if pack.index.digest[..] != digest[..] {
-        return Err(pack2::pack2_corruption(
+        return Err(pack::pack_corruption(
             &pack.path,
             "pack metadata digest differs from the registered one",
         ));
     }
     if pack.index.logical_count() != entries as u64 {
-        return Err(pack2::pack2_corruption(
+        return Err(pack::pack_corruption(
             &pack.path,
             "pack entry count differs from the registered one",
         ));
@@ -5432,20 +5428,20 @@ fn check_registration(
 
 /// How much a content record in its binary form grows when decoded: 0 for
 /// any other record, and for a body that does not walk.
-fn content_expansion(loaded: &LoadedPack, record: pack2::RecordRef, block: &[u8]) -> u64 {
-    let pack2::RecordRef::Explicit(ordinal) = record else {
+fn content_expansion(loaded: &LoadedPack, record: pack::RecordRef, block: &[u8]) -> u64 {
+    let pack::RecordRef::Explicit(ordinal) = record else {
         return 0;
     };
     let Some((code, digest, location)) = loaded.index.explicit(ordinal) else {
         return 0;
     };
-    if pack2::record_codec(code) != pack2::CODEC_BINARY || pack2::is_history_code(code) {
+    if pack::record_codec(code) != pack::CODEC_BINARY || pack::is_history_code(code) {
         return 0;
     }
-    let own = pack2::kind_of_code(code)
-        .and_then(|kind| pack2::object_id_of(kind, digest).ok())
+    let own = pack::kind_of_code(code)
+        .and_then(|kind| pack::object_id_of(kind, digest).ok())
         .map(|id| id.to_string());
-    pack2::record_body(block, location, code, &loaded.path)
+    pack::record_body(block, location, code, &loaded.path)
         .ok()
         .and_then(|body| binary_expanded_len(code, own.as_deref(), body))
         .map_or(0, |expanded| {
@@ -5456,65 +5452,64 @@ fn content_expansion(loaded: &LoadedPack, record: pack2::RecordRef, block: &[u8]
 /// (object id, display name, verification) of one pack record.
 fn scrub_record(
     loaded: &LoadedPack,
-    record: pack2::RecordRef,
+    record: pack::RecordRef,
     raw: Result<&Vec<u8>, &CasError>,
     hash: Result<&(), &CasError>,
 ) -> (String, String, CasResult<()>) {
     match record {
-        pack2::RecordRef::Explicit(ordinal) => {
+        pack::RecordRef::Explicit(ordinal) => {
             let Some((kind, digest, location)) = loaded.index.explicit(ordinal) else {
                 return (
                     "pack entry".into(),
                     "pack entry".into(),
-                    Err(pack2::pack2_corruption(&loaded.path, "entry vanished")),
+                    Err(pack::pack_corruption(&loaded.path, "entry vanished")),
                 );
             };
             // Its block was checked against its registered hash by the
             // caller; its id, key and canonical bytes are checked by fsck's
             // history projection.
-            if pack2::is_history_code(kind) {
-                let name = format!("history:{}", pack2::digest_text(digest));
+            if pack::is_history_code(kind) {
+                let name = format!("history:{}", pack::digest_text(digest));
                 let checked = raw
                     .and_then(|block| hash.map(|()| block))
                     .map_err(Clone::clone)
                     .and_then(|block| {
-                        pack2::record_body(block, location, kind, &loaded.path).map(|_| ())
+                        pack::record_body(block, location, kind, &loaded.path).map(|_| ())
                     });
                 return (name.clone(), name, checked);
             }
-            let Some(object_kind) = pack2::kind_of_code(kind) else {
+            let Some(object_kind) = pack::kind_of_code(kind) else {
                 return (
                     "pack entry".into(),
                     "pack entry".into(),
-                    Err(pack2::pack2_corruption(&loaded.path, "unknown kind")),
+                    Err(pack::pack_corruption(&loaded.path, "unknown kind")),
                 );
             };
-            let id = match pack2::object_id_of(object_kind, digest) {
+            let id = match pack::object_id_of(object_kind, digest) {
                 Ok(id) => id,
                 Err(error) => return ("pack entry".into(), "pack entry".into(), Err(error)),
             };
             let checked = raw.map_err(Clone::clone).and_then(|block| {
-                let body = pack2::record_body(block, location, kind, &loaded.path)?;
+                let body = pack::record_body(block, location, kind, &loaded.path)?;
                 validate_pack_record(&id, body).map(|_| ())
             });
             (id.to_string(), id.to_string(), checked)
         }
-        pack2::RecordRef::File(file) => {
+        pack::RecordRef::File(file) => {
             let file_record = loaded.index.files[file];
-            let name = pack2::digest_text(&file_record.file_id);
+            let name = pack::digest_text(&file_record.file_id);
             let chunk = StoreObjectId::ChunkRaw(
-                ChunkId::parse(pack2::digest_text(&file_record.chunk_id))
+                ChunkId::parse(pack::digest_text(&file_record.chunk_id))
                     .unwrap_or_else(|_| unreachable!("a 32-byte digest is a ChunkId")),
             )
             .to_string();
             let checked = (|| {
                 let block = raw.map_err(Clone::clone)?;
-                let body =
-                    pack2::record_body(block, file_record.location, FILE_KIND, &loaded.path)?;
+                let body = pack::record_body(block, file_record.location, FILE_KIND, &loaded.path)?;
                 let (file_id, chunk_id) = loaded.alias_ids(file)?;
                 validate_file_record_chunk(chunk_id, body, file_record.recipe)?;
                 if FileId::from_bytes(body) != file_id {
-                    return Err(pack2::pack2_corruption(
+                    return Err(pack::pack_corruption(
                         &loaded.path,
                         "file record bytes differ from its FileId",
                     ));
@@ -5527,7 +5522,7 @@ fn scrub_record(
 }
 
 // A whole file is one record of its pack: its largest size is a record's.
-const _: () = assert!(layrs_core::scm::WHOLE_MAX_BYTES as usize <= pack2::MAX_RECORD_BYTES);
+const _: () = assert!(layrs_core::scm::WHOLE_MAX_BYTES as usize <= pack::MAX_RECORD_BYTES);
 
 /// A file record's body as its chunk: named in the file domain for a
 /// `whole` record (council s13 Q5), else as any raw chunk.
@@ -5573,7 +5568,7 @@ fn binary_record(
             let own = object_id.to_string();
             let binary = encode_value_binary(bytes, Some(&own))
                 .ok_or_else(|| corruption(object_id, "record is not JSON"))?;
-            let limit = pack2::max_record_body(pack2::kind_code(object_id.kind())) as u64;
+            let limit = pack::max_record_body(pack::kind_code(object_id.kind())) as u64;
             if decode_value_binary(&binary, Some(&own), limit).as_deref() != Some(bytes) {
                 return Err(corruption(object_id, "binary record does not decode back"));
             }
@@ -5583,9 +5578,9 @@ fn binary_record(
     }
 }
 
-fn empty_builder() -> Pack2Builder {
+fn empty_builder() -> PackBuilder {
     // Only replaces a builder being finished; never written.
-    Pack2Builder::start(&mut io::sink()).unwrap_or_else(|_| unreachable!("sink never fails"))
+    PackBuilder::start(&mut io::sink()).unwrap_or_else(|_| unreachable!("sink never fails"))
 }
 
 /// A new staging file for a pack.
@@ -5665,11 +5660,11 @@ mod recent_block_tests {
     /// of Trees.
     #[test]
     fn only_tree_blocks_are_kept_past_the_shared_bound() {
-        use super::{RECENT_BLOCK_MAX, RECENT_TREE_BLOCK_MAX, kept_in_recent, pack2};
+        use super::{RECENT_BLOCK_MAX, RECENT_TREE_BLOCK_MAX, kept_in_recent, pack};
         use layrs_store::scm::StoreObjectKind;
         let block = |kind: StoreObjectKind, len: usize| {
             let mut raw = vec![0_u8; len];
-            raw[0] = pack2::kind_code(kind);
+            raw[0] = pack::kind_code(kind);
             raw
         };
         let (tree, chunk) = (StoreObjectKind::Tree, StoreObjectKind::ChunkRaw);
@@ -5714,7 +5709,7 @@ mod consolidation_tests {
 
     #[test]
     fn a_group_stays_within_half_the_reader_limits() {
-        let half = crate::scm_v1::cas::pack2::MAX_PACK_ENTRIES / 2;
+        let half = crate::scm_v1::cas::pack::MAX_PACK_ENTRIES / 2;
         let packs = vec![
             (10, half - 1, 1, 10, 0),
             (10, 2, 1, 10, 1),

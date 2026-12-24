@@ -230,7 +230,7 @@ pub(super) fn decode_tree_binary(
     // Shape and size first, with one bounded buffer: no entry is built for a
     // body whose canonical form would not fit a pack (it belongs loose).
     let expanded = tree_binary_expanded_len(body).ok_or_else(|| bad("malformed entries"))?;
-    if expanded > pack2::MAX_TREE_RECORD_BYTES as u64 {
+    if expanded > pack::MAX_TREE_RECORD_BYTES as u64 {
         return Err(bad("its canonical form exceeds the pack Tree limit"));
     }
     let mut entries: Vec<TreeEntry> = Vec::new();
@@ -310,7 +310,7 @@ pub(super) fn tree_binary_bounds(body: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 /// The exact canonical length a binary record of kind `code` decodes to
 /// (`own`: a content record's id text), read without decoding it.
 pub(super) fn binary_expanded_len(code: u8, own: Option<&str>, body: &[u8]) -> Option<u64> {
-    if code == pack2::kind_code(StoreObjectKind::Tree) {
+    if code == pack::kind_code(StoreObjectKind::Tree) {
         tree_binary_expanded_len(body)
     } else {
         value_binary_expanded_len(body, own)
@@ -319,24 +319,24 @@ pub(super) fn binary_expanded_len(code: u8, own: Option<&str>, body: &[u8]) -> O
 
 /// A history record's canonical bytes from its body in a pack.
 pub(super) fn history_canonical(body: &[u8], path: &Path) -> CasResult<Vec<u8>> {
-    decode_value_binary(body, None, pack2::MAX_TREE_RECORD_BYTES as u64)
-        .ok_or_else(|| pack2::pack2_corruption(path, "binary history record does not decode"))
+    decode_value_binary(body, None, pack::MAX_TREE_RECORD_BYTES as u64)
+        .ok_or_else(|| pack::pack_corruption(path, "binary history record does not decode"))
 }
 
 /// A pack record's object, decoded from its body as its kind's codec
-/// (`pack2::record_codec`) gives it.
+/// (`pack::record_codec`) gives it.
 pub(super) fn validate_pack_record(
     expected: &StoreObjectId,
     body: &[u8],
 ) -> CasResult<CanonicalObject> {
-    let code = pack2::kind_code(expected.kind());
+    let code = pack::kind_code(expected.kind());
     if let StoreObjectId::Tree(_) = expected {
         return decode_tree_binary(expected, body);
     }
-    if pack2::record_codec(code) != pack2::CODEC_BINARY {
+    if pack::record_codec(code) != pack::CODEC_BINARY {
         return validate_stored_bytes(expected, body);
     }
-    let limit = pack2::max_record_body(code) as u64;
+    let limit = pack::max_record_body(code) as u64;
     let canonical = decode_value_binary(body, Some(expected.as_str()), limit)
         .ok_or_else(|| corruption(expected, "binary record does not decode"))?;
     validate_stored_bytes(expected, &canonical)

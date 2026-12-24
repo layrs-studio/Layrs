@@ -303,7 +303,7 @@ pub struct NativeCas {
     /// which refuses every content operation of its own.
     catalog: Option<Arc<RegisteredCatalog>>,
     /// The pack and loose objects of the running batch.
-    pack_batch: Arc<std::sync::Mutex<Option<compact::PackBatch>>>,
+    pack_batch: Arc<std::sync::Mutex<Option<catalog::PackBatch>>>,
 }
 
 /// How a `put_ordered` batch becomes durable before it returns (and so
@@ -1778,13 +1778,13 @@ impl<'store> NativeCasWriter<'store> {
     }
 }
 
+pub(crate) mod catalog;
 mod codec;
-pub(crate) mod compact;
 pub(crate) mod keys;
 
 /// A bulk read's hold on a catalog's pack files
 /// (`NativeCas::hold_pack_files`): they stay open until it is dropped.
-pub struct PackFileHold(compact::CatalogHold);
+pub struct PackFileHold(catalog::CatalogHold);
 
 impl PackFileHold {
     /// Whether this hold is on `cas`'s catalog.
@@ -1795,20 +1795,20 @@ impl PackFileHold {
     }
 }
 
-mod pack2;
-pub(crate) use pack2::digest_text as pack2_digest_text;
-pub(crate) use pack2::{OBSERVATION_KIND, OPERATION_KIND, history_key, is_history_code};
+mod pack;
+pub(crate) use pack::digest_text;
+pub(crate) use pack::{OBSERVATION_KIND, OPERATION_KIND, history_key, is_history_code};
 mod location;
 pub use location::CasLocation;
 mod paths;
 pub(crate) use paths::{kind_name, parse_kind, valid_object_id};
 mod value_codec;
-use codec::*;
-pub(crate) use compact::{
+pub(crate) use catalog::{
     AuditEvent, DurableHorizon, FileRecordPlan, HistoryBounds, HistoryPut, HistoryStep,
     PackPublication, Placement, RegisteredCatalog, SpaceAdmissions, check_bitmap,
     decode_history_record, set_bit,
 };
+use codec::*;
 use value_codec::*;
 
 /// The kinds that hold file content.
@@ -1821,26 +1821,26 @@ pub(crate) fn is_content(kind: StoreObjectKind) -> bool {
 
 /// The raw 32-byte digest of an object id (SQLite keys).
 pub(crate) fn raw_object_digest(object_id: &StoreObjectId) -> CasResult<[u8; 32]> {
-    pack2::raw_digest(object_id)
+    pack::raw_digest(object_id)
 }
 
 /// The raw 32-byte digest of a FileId.
 pub(crate) fn raw_file_digest(file_id: &layrs_core::scm::FileId) -> Option<[u8; 32]> {
-    pack2::hex_digest(file_id.as_str().strip_prefix("blake3:")?)
+    pack::hex_digest(file_id.as_str().strip_prefix("blake3:")?)
 }
 
 /// The pack kind code of `kind` (`loose_objects.object_kind`).
 pub(crate) fn content_kind_code(kind: StoreObjectKind) -> u8 {
-    pack2::kind_code(kind)
+    pack::kind_code(kind)
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub use compact::{
+pub use catalog::{
     blocks_read_on_this_thread, forget_loaded_packs, set_cluster_max_raw, set_consolidation_budget,
     set_inline_pack_limit,
 };
 #[cfg(any(test, feature = "test-support"))]
-pub use pack2::set_history_key_bytes;
+pub use pack::set_history_key_bytes;
 
 /// Test support: how many pack files `cas`'s catalog keeps open now
 /// (`NativeCas::hold_pack_files`).

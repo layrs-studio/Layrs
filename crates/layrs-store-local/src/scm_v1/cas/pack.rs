@@ -36,7 +36,7 @@
 //! (`explicit + 2f`) and its recipe manifest (`explicit + 2f + 1`).
 use super::*;
 
-pub(super) const PACK2_SUFFIX: &str = ".lp2";
+pub(super) const PACK_SUFFIX: &str = ".lp2";
 const HEADER_MAGIC: &[u8; 8] = b"LYRSPAK2";
 const FOOTER_MAGIC: &[u8; 8] = b"LYRSP2EN";
 const VERSION: u32 = 4;
@@ -164,7 +164,7 @@ pub(super) fn record_codec(code: u8) -> u8 {
 const FLAG_RAW: u8 = 1;
 const ZSTD_LEVEL: i32 = 3;
 
-pub(super) fn pack2_corruption(path: &Path, reason: impl Into<String>) -> CasError {
+pub(super) fn pack_corruption(path: &Path, reason: impl Into<String>) -> CasError {
     CasError::PackCorruption {
         path: path.to_path_buf(),
         reason: reason.into(),
@@ -299,7 +299,7 @@ struct KindRun {
 
 /// A decoded and validated pack metadata area.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Pack2Index {
+pub(super) struct PackIndex {
     pub(super) file_len: u64,
     pub(super) digest: [u8; 32],
     pub(super) blocks: Vec<BlockInfo>,
@@ -338,7 +338,7 @@ pub(crate) fn history_digest(body: &[u8]) -> [u8; 32] {
 
 /// Checks a decompressed block against its registered hash.
 pub(super) fn check_block_hash(
-    index: &Pack2Index,
+    index: &PackIndex,
     block: u32,
     raw: &[u8],
     path: &Path,
@@ -346,9 +346,9 @@ pub(super) fn check_block_hash(
     let info = index
         .blocks
         .get(block as usize)
-        .ok_or_else(|| pack2_corruption(path, "pack block does not exist"))?;
+        .ok_or_else(|| pack_corruption(path, "pack block does not exist"))?;
     if *blake3::hash(raw).as_bytes() != info.raw_hash {
-        return Err(pack2_corruption(
+        return Err(pack_corruption(
             path,
             format!("pack block {block} differs from its registered hash"),
         ));
@@ -376,7 +376,7 @@ fn search(ids: &[[u8; 32]], fanout: &[u32; 257], id: &[u8; 32]) -> Option<usize>
         .map(|found| low + found)
 }
 
-impl Pack2Index {
+impl PackIndex {
     /// The section entry of the history record at explicit `ordinal`.
     pub(crate) fn history_entry(&self, ordinal: usize) -> Option<&HistoryEntry> {
         let position = *self.history_by_ordinal.get(ordinal)?;
@@ -621,7 +621,7 @@ impl<'a> Reader<'a> {
             .at
             .checked_add(length)
             .filter(|end| *end <= self.bytes.len())
-            .ok_or_else(|| pack2_corruption(self.path, "pack metadata is truncated"))?;
+            .ok_or_else(|| pack_corruption(self.path, "pack metadata is truncated"))?;
         let taken = &self.bytes[self.at..end];
         self.at = end;
         Ok(taken)
@@ -653,7 +653,7 @@ impl<'a> Reader<'a> {
         let mut value = 0_u64;
         for index in 0..10 {
             let Some(&byte) = self.bytes.get(self.at) else {
-                return Err(pack2_corruption(self.path, "pack metadata is truncated"));
+                return Err(pack_corruption(self.path, "pack metadata is truncated"));
             };
             self.at += 1;
             let bits = u64::from(byte & 0x7f);
@@ -663,10 +663,10 @@ impl<'a> Reader<'a> {
             value |= bits << (7 * index);
             if byte & 0x80 == 0 {
                 if index > 0 && byte == 0 {
-                    return Err(pack2_corruption(self.path, "pack varint is not minimal"));
+                    return Err(pack_corruption(self.path, "pack varint is not minimal"));
                 }
                 if value > max {
-                    return Err(pack2_corruption(
+                    return Err(pack_corruption(
                         self.path,
                         "pack metadata value is out of bounds",
                     ));
@@ -674,7 +674,7 @@ impl<'a> Reader<'a> {
                 return Ok(value);
             }
         }
-        Err(pack2_corruption(self.path, "pack varint is too long"))
+        Err(pack_corruption(self.path, "pack varint is too long"))
     }
 
     fn count(&mut self, max: u64) -> CasResult<usize> {
@@ -692,11 +692,11 @@ fn read_location(
     let length = reader.varint(max_length as u64)? as u32;
     let info = blocks
         .get(block as usize)
-        .ok_or_else(|| pack2_corruption(reader.path, "pack index entry names no block"))?;
+        .ok_or_else(|| pack_corruption(reader.path, "pack index entry names no block"))?;
     let header = 2 + varint_len(u64::from(length));
     let end = u64::from(offset) + header + u64::from(length);
     if end > u64::from(info.raw_len) {
-        return Err(pack2_corruption(
+        return Err(pack_corruption(
             reader.path,
             "pack index entry is outside its block",
         ));
@@ -739,12 +739,12 @@ fn decode(
     header: &[u8],
     footer: &[u8],
     metadata: &[u8],
-) -> CasResult<Pack2Index> {
+) -> CasResult<PackIndex> {
     if header != header_bytes() {
-        return Err(pack2_corruption(path, "unknown pack header or version"));
+        return Err(pack_corruption(path, "unknown pack header or version"));
     }
     if &footer[64..72] != FOOTER_MAGIC {
-        return Err(pack2_corruption(path, "pack footer magic is missing"));
+        return Err(pack_corruption(path, "pack footer magic is missing"));
     }
     // The checksum is computed while the metadata is decoded (a large
     // pack's index is megabytes); a mismatch wins over whatever the decoding
@@ -771,7 +771,7 @@ fn decode(
         (digest, decoded)
     });
     if digest[..] != footer[32..64] {
-        return Err(pack2_corruption(path, "pack metadata checksum differs"));
+        return Err(pack_corruption(path, "pack metadata checksum differs"));
     }
     match decoded {
         Some(decoded) => decoded,
@@ -785,13 +785,13 @@ fn decode_checked(
     file_len: u64,
     footer: &[u8],
     metadata: &[u8],
-) -> CasResult<Pack2Index> {
+) -> CasResult<PackIndex> {
     let index_offset = le_u64(&footer[0..8]);
     let explicit_count = le_u64(&footer[16..24]);
     let file_count = le_u64(&footer[24..32]);
     let digest: [u8; 32] = footer[32..64]
         .try_into()
-        .map_err(|_| pack2_corruption(path, "pack footer is out of bounds"))?;
+        .map_err(|_| pack_corruption(path, "pack footer is out of bounds"))?;
     let mut reader = Reader {
         bytes: metadata,
         at: 0,
@@ -810,7 +810,7 @@ fn decode_checked(
             _ => false,
         };
         if !valid {
-            return Err(pack2_corruption(path, "pack block table entry is invalid"));
+            return Err(pack_corruption(path, "pack block table entry is invalid"));
         }
         let raw_hash = reader.id()?;
         blocks.push(BlockInfo {
@@ -823,7 +823,7 @@ fn decode_checked(
         offset += BLOCK_HEADER_LEN + u64::from(stored_len) + BLOCK_CHECKSUM_LEN as u64;
     }
     if offset != index_offset {
-        return Err(pack2_corruption(
+        return Err(pack_corruption(
             path,
             "pack blocks do not end where the metadata starts",
         ));
@@ -836,11 +836,11 @@ fn decode_checked(
         let kind = reader.u8()?;
         let known = kind_of_code(kind).is_some() || is_history_code(kind);
         if !known || runs.last().is_some_and(|run| run.kind >= kind) {
-            return Err(pack2_corruption(path, "pack index kinds are invalid"));
+            return Err(pack_corruption(path, "pack index kinds are invalid"));
         }
         let count = reader.count(MAX_PACK_ENTRIES)?;
         if count == 0 || (ids.len() + count) as u64 > MAX_PACK_ENTRIES {
-            return Err(pack2_corruption(path, "pack index kind count is invalid"));
+            return Err(pack_corruption(path, "pack index kind count is invalid"));
         }
         let start = ids.len();
         let stored = stored_key_bytes(kind);
@@ -853,7 +853,7 @@ fn decode_checked(
             id
         }));
         if ids[start..].windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(pack2_corruption(path, "pack index is not strictly sorted"));
+            return Err(pack_corruption(path, "pack index is not strictly sorted"));
         }
         locations.reserve(count);
         for _ in 0..count {
@@ -872,7 +872,7 @@ fn decode_checked(
         || ids.len() as u64 != explicit_count
         || files_len as u64 != file_count
     {
-        return Err(pack2_corruption(
+        return Err(pack_corruption(
             path,
             "pack index counts differ from the footer",
         ));
@@ -881,17 +881,17 @@ fn decode_checked(
     for _ in 0..files_len {
         let file_id = reader.id()?;
         if files.last().is_some_and(|last| last.file_id >= file_id) {
-            return Err(pack2_corruption(
+            return Err(pack_corruption(
                 path,
                 "pack file records are not strictly sorted",
             ));
         }
         let location = read_location(&mut reader, &blocks, MAX_RECORD_BYTES)?;
         if location.length == 0 {
-            return Err(pack2_corruption(path, "pack file record is empty"));
+            return Err(pack_corruption(path, "pack file record is empty"));
         }
         let recipe = Recipe::from_code(reader.u8()?)
-            .ok_or_else(|| pack2_corruption(path, "pack file record has an unknown recipe"))?;
+            .ok_or_else(|| pack_corruption(path, "pack file record has an unknown recipe"))?;
         let chunk_id = if recipe == Recipe::Whole {
             file_id
         } else {
@@ -915,7 +915,7 @@ fn decode_checked(
         .windows(2)
         .any(|pair| files[pair[0] as usize].chunk_id >= files[pair[1] as usize].chunk_id)
     {
-        return Err(pack2_corruption(
+        return Err(pack_corruption(
             path,
             "pack chunk aliases are not strictly sorted",
         ));
@@ -936,7 +936,7 @@ fn decode_checked(
         .any(|file| whole_named(&files[*file as usize].chunk_id))
         || explicit_chunks.iter().any(whole_named)
     {
-        return Err(pack2_corruption(
+        return Err(pack_corruption(
             path,
             "a pack chunk alias is also a whole file record",
         ));
@@ -946,7 +946,7 @@ fn decode_checked(
         (files[pair[0] as usize].manifest_prefix, pair[0])
             >= (files[pair[1] as usize].manifest_prefix, pair[1])
     }) {
-        return Err(pack2_corruption(
+        return Err(pack_corruption(
             path,
             "pack manifest aliases are not sorted",
         ));
@@ -957,7 +957,7 @@ fn decode_checked(
         .map_or(0, |run| run.end - run.start);
     let section_len = reader.count(MAX_PACK_ENTRIES)?;
     if section_len != manifests {
-        return Err(pack2_corruption(
+        return Err(pack_corruption(
             path,
             "pack FileId section does not cover every manifest",
         ));
@@ -969,7 +969,7 @@ fn decode_checked(
         let manifest = reader.varint(manifests.saturating_sub(1) as u64)? as u32;
         let byte_length = reader.varint(u64::MAX)?;
         if std::mem::replace(&mut seen[manifest as usize], true) {
-            return Err(pack2_corruption(
+            return Err(pack_corruption(
                 path,
                 "pack FileId section repeats a manifest",
             ));
@@ -978,7 +978,7 @@ fn decode_checked(
             .last()
             .is_some_and(|last| (last.file_id, last.manifest) >= (file_id, manifest))
         {
-            return Err(pack2_corruption(path, "pack FileId section is not sorted"));
+            return Err(pack_corruption(path, "pack FileId section is not sorted"));
         }
         fileid_section.push(FileIdEntry {
             file_id,
@@ -988,10 +988,10 @@ fn decode_checked(
     }
     let (history, history_by_ordinal, spaces) = decode_history(&mut reader, &runs)?;
     if reader.at != metadata.len() {
-        return Err(pack2_corruption(path, "pack metadata has trailing bytes"));
+        return Err(pack_corruption(path, "pack metadata has trailing bytes"));
     }
     let file_fanout = fanout_of(files.iter().map(|file| &file.file_id));
-    Ok(Pack2Index {
+    Ok(PackIndex {
         file_len,
         digest,
         blocks,
@@ -1028,9 +1028,9 @@ fn decode_history(
         let length = reader.count(MAX_SPACE_ID_BYTES)?;
         let bytes = reader.take(length)?;
         let space = std::str::from_utf8(bytes)
-            .map_err(|_| pack2_corruption(path, "pack history Space is not UTF-8"))?;
+            .map_err(|_| pack_corruption(path, "pack history Space is not UTF-8"))?;
         if space.is_empty() || spaces.last().is_some_and(|last| last.as_str() >= space) {
-            return Err(pack2_corruption(path, "pack history Spaces are not sorted"));
+            return Err(pack_corruption(path, "pack history Spaces are not sorted"));
         }
         spaces.push(space.to_owned());
     }
@@ -1041,7 +1041,7 @@ fn decode_history(
     let records: usize = history_runs.iter().map(|run| run.end - run.start).sum();
     let count = reader.count(MAX_PACK_ENTRIES)?;
     if count != records {
-        return Err(pack2_corruption(
+        return Err(pack_corruption(
             path,
             "pack history section does not cover every history record",
         ));
@@ -1061,13 +1061,13 @@ fn decode_history(
         if !is_history
             || std::mem::replace(&mut by_ordinal[ordinal as usize], position) != NO_HISTORY
         {
-            return Err(pack2_corruption(
+            return Err(pack_corruption(
                 path,
                 "pack history entry names no history record or repeats one",
             ));
         }
         if sequence == 0 {
-            return Err(pack2_corruption(path, "pack history sequence is invalid"));
+            return Err(pack_corruption(path, "pack history sequence is invalid"));
         }
         let key = (space.map_or(0, |space| u64::from(space) + 1), sequence);
         if history.last().is_some_and(|last: &HistoryEntry| {
@@ -1076,7 +1076,7 @@ fn decode_history(
                 last.sequence,
             ) >= key
         }) {
-            return Err(pack2_corruption(path, "pack history section is not sorted"));
+            return Err(pack_corruption(path, "pack history section is not sorted"));
         }
         history.push(HistoryEntry {
             ordinal,
@@ -1087,7 +1087,7 @@ fn decode_history(
     let mut sequences: Vec<u64> = history.iter().map(|entry| entry.sequence).collect();
     sequences.sort_unstable();
     if sequences.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(pack2_corruption(path, "pack history sequence is invalid"));
+        return Err(pack_corruption(path, "pack history sequence is invalid"));
     }
     Ok((history, by_ordinal, spaces))
 }
@@ -1100,7 +1100,7 @@ fn read_order(reader: &mut Reader<'_>, ordered: &[bool]) -> CasResult<Vec<u32>> 
     for _ in 0..count {
         let file = reader.varint(ordered.len().saturating_sub(1) as u64)? as usize;
         if !ordered[file] || std::mem::replace(&mut seen[file], true) {
-            return Err(pack2_corruption(
+            return Err(pack_corruption(
                 reader.path,
                 "pack alias order repeats or lists a whole record",
             ));
@@ -1116,7 +1116,7 @@ fn read_permutation(reader: &mut Reader<'_>, length: usize) -> CasResult<Vec<u32
     for _ in 0..length {
         let file = reader.varint(length.saturating_sub(1) as u64)? as usize;
         if std::mem::replace(&mut seen[file], true) {
-            return Err(pack2_corruption(
+            return Err(pack_corruption(
                 reader.path,
                 "pack alias order repeats a record",
             ));
@@ -1149,7 +1149,7 @@ pub(super) fn read_at(
         let read =
             std::os::unix::fs::FileExt::read_at(file, &mut buffer[done..], offset + done as u64);
         match read {
-            Ok(0) => return Err(pack2_corruption(path, "pack is truncated")),
+            Ok(0) => return Err(pack_corruption(path, "pack is truncated")),
             Ok(count) => done += count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(io_error("read CAS pack", path, error)),
@@ -1185,7 +1185,7 @@ impl PackSource<'_> {
                 let bytes = usize::try_from(offset)
                     .ok()
                     .and_then(|start| image.get(start..start.checked_add(buffer.len())?))
-                    .ok_or_else(|| pack2_corruption(path, "pack is truncated"))?;
+                    .ok_or_else(|| pack_corruption(path, "pack is truncated"))?;
                 buffer.copy_from_slice(bytes);
                 Ok(())
             }
@@ -1195,15 +1195,15 @@ impl PackSource<'_> {
 
 /// Reads and validates the metadata of the pack open in `file`. The caller
 /// compares `digest` with the digest SQLite registered.
-pub(super) fn load(file: &fs::File, path: &Path) -> CasResult<Pack2Index> {
+pub(super) fn load(file: &fs::File, path: &Path) -> CasResult<PackIndex> {
     load_from(PackSource::File(file), path)
 }
 
 /// `load` from either source.
-pub(super) fn load_from(source: PackSource<'_>, path: &Path) -> CasResult<Pack2Index> {
+pub(super) fn load_from(source: PackSource<'_>, path: &Path) -> CasResult<PackIndex> {
     let file_len = source.len(path)?;
     if file_len < HEADER_LEN + FOOTER_LEN {
-        return Err(pack2_corruption(
+        return Err(pack_corruption(
             path,
             "pack is shorter than its header and footer",
         ));
@@ -1218,7 +1218,7 @@ pub(super) fn load_from(source: PackSource<'_>, path: &Path) -> CasResult<Pack2I
         || index_offset < HEADER_LEN
         || index_offset.checked_add(index_len) != Some(file_len - FOOTER_LEN)
     {
-        return Err(pack2_corruption(path, "pack footer is out of bounds"));
+        return Err(pack_corruption(path, "pack footer is out of bounds"));
     }
     let mut metadata = vec![0_u8; index_len as usize];
     source.read_at(path, index_offset, &mut metadata)?;
@@ -1230,7 +1230,7 @@ pub(super) fn load_from(source: PackSource<'_>, path: &Path) -> CasResult<Pack2I
 pub(super) fn read_block(
     file: &fs::File,
     path: &Path,
-    index: &Pack2Index,
+    index: &PackIndex,
     block: u32,
 ) -> CasResult<Vec<u8>> {
     read_block_from(PackSource::File(file), path, index, block)
@@ -1240,18 +1240,18 @@ pub(super) fn read_block(
 pub(super) fn read_block_from(
     source: PackSource<'_>,
     path: &Path,
-    index: &Pack2Index,
+    index: &PackIndex,
     block: u32,
 ) -> CasResult<Vec<u8>> {
     let info = index
         .blocks
         .get(block as usize)
-        .ok_or_else(|| pack2_corruption(path, "pack block does not exist"))?;
+        .ok_or_else(|| pack_corruption(path, "pack block does not exist"))?;
     let stored_len = info.stored_len as usize;
     let mut bytes = vec![0_u8; BLOCK_HEADER_LEN as usize + stored_len + BLOCK_CHECKSUM_LEN];
     source.read_at(path, info.offset, &mut bytes)?;
     if bytes[0] != info.flags || bytes[1..5] != info.stored_len.to_le_bytes() {
-        return Err(pack2_corruption(
+        return Err(pack_corruption(
             path,
             format!("pack block {block} header differs from the block table"),
         ));
@@ -1259,7 +1259,7 @@ pub(super) fn read_block_from(
     let stored = &bytes[BLOCK_HEADER_LEN as usize..BLOCK_HEADER_LEN as usize + stored_len];
     let checksum = &bytes[BLOCK_HEADER_LEN as usize + stored_len..];
     if blake3::hash(stored).as_bytes()[..BLOCK_CHECKSUM_LEN] != *checksum {
-        return Err(pack2_corruption(
+        return Err(pack_corruption(
             path,
             format!("pack block {block} checksum differs"),
         ));
@@ -1268,14 +1268,14 @@ pub(super) fn read_block_from(
         stored.to_vec()
     } else {
         zstd::bulk::decompress(stored, info.raw_len as usize).map_err(|error| {
-            pack2_corruption(
+            pack_corruption(
                 path,
                 format!("pack block {block} does not decompress: {error}"),
             )
         })?
     };
     if raw.len() != info.raw_len as usize {
-        return Err(pack2_corruption(
+        return Err(pack_corruption(
             path,
             format!("pack block {block} has another length than registered"),
         ));
@@ -1296,7 +1296,7 @@ pub(super) fn record_body<'a>(
     let body_start = start + expected.len();
     let end = body_start + location.length as usize;
     if block.get(start..body_start) != Some(&expected[..]) || end > block.len() {
-        return Err(pack2_corruption(
+        return Err(pack_corruption(
             path,
             "pack record header differs from its index entry",
         ));
@@ -1351,7 +1351,7 @@ pub(super) struct FileIdentity {
 }
 
 /// Streams a pack: records into blocks, then metadata and footer.
-pub(super) struct Pack2Builder {
+pub(super) struct PackBuilder {
     /// Raw bytes records share a block up to (`BLOCK_TARGET`, or more for a
     /// consolidated pack: `set_block_target`).
     block_target: usize,
@@ -1384,9 +1384,9 @@ type HistoryRecord = (u8, [u8; 32], u64, Option<String>, [u8; 32]);
 /// A pack's history copies by (code, key): (sequence, body digest, Space).
 type HistoryCopies = std::collections::HashMap<(u8, [u8; 32]), (u64, [u8; 32], Option<String>)>;
 
-/// What `Pack2Builder::finish` wrote, for the reread check and registration.
+/// What `PackBuilder::finish` wrote, for the reread check and registration.
 #[derive(Debug)]
-pub(super) struct SealedPack2 {
+pub(super) struct SealedPack {
     pub(super) digest: [u8; 32],
     pub(super) logical: u64,
     pub(super) explicit: u64,
@@ -1396,7 +1396,7 @@ pub(super) struct SealedPack2 {
     pub(super) keys: super::keys::PackKeys,
 }
 
-impl Pack2Builder {
+impl PackBuilder {
     pub(super) fn start(out: &mut impl Write) -> io::Result<Self> {
         out.write_all(&header_bytes())?;
         Ok(Self {
@@ -1646,7 +1646,7 @@ impl Pack2Builder {
     }
 
     /// Flushes the last block, writes metadata and footer.
-    pub(super) fn finish(mut self, out: &mut impl Write) -> io::Result<SealedPack2> {
+    pub(super) fn finish(mut self, out: &mut impl Write) -> io::Result<SealedPack> {
         self.flush(out)?;
         let invalid = |reason: &str| io::Error::other(reason.to_owned());
         if self.blocks.len() != self.open_index as usize {
@@ -1804,7 +1804,7 @@ impl Pack2Builder {
         footer.extend_from_slice(FOOTER_MAGIC);
         out.write_all(&metadata)?;
         out.write_all(&footer)?;
-        Ok(SealedPack2 {
+        Ok(SealedPack {
             digest,
             logical: self.explicit.len() as u64 + 2 * self.files.len() as u64,
             explicit: self.explicit.len() as u64,
@@ -1949,8 +1949,8 @@ impl Pack2Builder {
 pub(super) fn verify_written(
     file: &fs::File,
     path: &Path,
-    sealed: &SealedPack2,
-) -> CasResult<Pack2Index> {
+    sealed: &SealedPack,
+) -> CasResult<PackIndex> {
     verify_written_from(PackSource::File(file), path, sealed)
 }
 
@@ -1959,22 +1959,22 @@ pub(super) fn verify_written(
 pub(super) fn verify_written_from(
     source: PackSource<'_>,
     path: &Path,
-    sealed: &SealedPack2,
-) -> CasResult<Pack2Index> {
+    sealed: &SealedPack,
+) -> CasResult<PackIndex> {
     let index = load_from(source, path)?;
     if index.digest != sealed.digest
         || index.explicit_count() as u64 != sealed.explicit
         || index.files.len() as u64 != sealed.files
         || index.blocks.len() != sealed.block_hashes.len()
     {
-        return Err(pack2_corruption(
+        return Err(pack_corruption(
             path,
             "pack reread differs from the written one",
         ));
     }
     for (block, hash) in sealed.block_hashes.iter().enumerate() {
         if blake3::hash(&read_block_from(source, path, &index, block as u32)?) != *hash {
-            return Err(pack2_corruption(
+            return Err(pack_corruption(
                 path,
                 "pack block reread differs from the written one",
             ));
@@ -1983,11 +1983,11 @@ pub(super) fn verify_written_from(
     Ok(index)
 }
 
-pub(super) fn valid_pack2_name(name: &OsStr) -> bool {
+pub(super) fn valid_pack_name(name: &OsStr) -> bool {
     let Some(hex) = name
         .to_str()
         .and_then(|text| text.strip_prefix("pack-"))
-        .and_then(|text| text.strip_suffix(PACK2_SUFFIX))
+        .and_then(|text| text.strip_suffix(PACK_SUFFIX))
     else {
         return false;
     };
@@ -1997,9 +1997,9 @@ pub(super) fn valid_pack2_name(name: &OsStr) -> bool {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
-pub(super) fn new_pack2_name() -> std::ffi::OsString {
+pub(super) fn new_pack_name() -> std::ffi::OsString {
     let hash = blake3::hash(staging_name().as_bytes());
-    std::ffi::OsString::from(format!("pack-{}{PACK2_SUFFIX}", &hash.to_hex()[..32]))
+    std::ffi::OsString::from(format!("pack-{}{PACK_SUFFIX}", &hash.to_hex()[..32]))
 }
 
 #[cfg(test)]
@@ -2008,7 +2008,7 @@ mod tests {
 
     fn temp_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
-            "layrs-pack2-test-{}-{name}-{}",
+            "layrs-pack-test-{}-{name}-{}",
             std::process::id(),
             STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ))
@@ -2017,7 +2017,7 @@ mod tests {
     struct Written {
         path: PathBuf,
         file: fs::File,
-        sealed: SealedPack2,
+        sealed: SealedPack,
     }
 
     impl Drop for Written {
@@ -2026,7 +2026,7 @@ mod tests {
         }
     }
 
-    fn write(name: &str, build: impl FnOnce(&mut Pack2Builder, &mut fs::File)) -> Written {
+    fn write(name: &str, build: impl FnOnce(&mut PackBuilder, &mut fs::File)) -> Written {
         let path = temp_path(name);
         let mut file = fs::OpenOptions::new()
             .create_new(true)
@@ -2034,7 +2034,7 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        let mut builder = Pack2Builder::start(&mut file).unwrap();
+        let mut builder = PackBuilder::start(&mut file).unwrap();
         build(&mut builder, &mut file);
         let sealed = builder.finish(&mut file).unwrap();
         file.sync_all().unwrap();
@@ -2056,7 +2056,7 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        let mut builder = Pack2Builder::start(&mut file).unwrap();
+        let mut builder = PackBuilder::start(&mut file).unwrap();
         let empty = Tree::new(vec![]).unwrap();
         let tree = CanonicalObject::Tree(empty.clone());
         let tree_id = id_of(&tree.object_id());
@@ -2127,7 +2127,7 @@ mod tests {
 
         // Two records may not share a sequence.
         let mut sink = Vec::new();
-        let mut twice = Pack2Builder::start(&mut sink).unwrap();
+        let mut twice = PackBuilder::start(&mut sink).unwrap();
         twice
             .add_history_record(&mut sink, OPERATION_KIND, short(1), b"{\"x\":1}", 4, None)
             .unwrap();
@@ -2139,7 +2139,7 @@ mod tests {
         // and a key with more is refused.
         let metadata = |key: [u8; 32]| {
             let mut sink = Vec::new();
-            let mut builder = Pack2Builder::start(&mut sink).unwrap();
+            let mut builder = PackBuilder::start(&mut sink).unwrap();
             builder
                 .add_history_record(&mut sink, OPERATION_KIND, key, b"{\"x\":1}", 1, None)
                 .unwrap();
@@ -2205,7 +2205,7 @@ mod tests {
         }
     }
 
-    fn read(written: &Written, index: &Pack2Index, kind: u8, location: Location) -> Vec<u8> {
+    fn read(written: &Written, index: &PackIndex, kind: u8, location: Location) -> Vec<u8> {
         let block = read_block(&written.file, &written.path, index, location.block).unwrap();
         record_body(&block, location, kind, &written.path)
             .unwrap()
@@ -2469,7 +2469,7 @@ mod tests {
 
     /// `written`'s metadata decoded after `patch`, with a checksum that
     /// matches: only the structural refusals can catch it.
-    fn resealed(written: &Written, patch: impl FnOnce(&mut Vec<u8>)) -> CasResult<Pack2Index> {
+    fn resealed(written: &Written, patch: impl FnOnce(&mut Vec<u8>)) -> CasResult<PackIndex> {
         let bytes = fs::read(&written.path).unwrap();
         let end = bytes.len() - FOOTER_LEN as usize;
         let mut footer = bytes[end..].to_vec();
@@ -2498,7 +2498,7 @@ mod tests {
         at
     }
 
-    fn refused(decoded: CasResult<Pack2Index>, reason: &str) {
+    fn refused(decoded: CasResult<PackIndex>, reason: &str) {
         match decoded {
             Err(CasError::PackCorruption { reason: found, .. }) => {
                 assert!(found.contains(reason), "{found}")
@@ -2583,14 +2583,14 @@ mod tests {
     }
 
     #[test]
-    fn pack2_names_are_strict() {
-        assert!(valid_pack2_name(OsStr::new(
+    fn pack_names_are_strict() {
+        assert!(valid_pack_name(OsStr::new(
             "pack-0123456789abcdef0123456789abcdef.lp2"
         )));
-        assert!(!valid_pack2_name(OsStr::new(
+        assert!(!valid_pack_name(OsStr::new(
             "pack-0123456789abcdef0123456789abcdef.tmp"
         )));
-        assert!(!valid_pack2_name(OsStr::new("pack-0123.lp2")));
-        assert!(valid_pack2_name(&new_pack2_name()));
+        assert!(!valid_pack_name(OsStr::new("pack-0123.lp2")));
+        assert!(valid_pack_name(&new_pack_name()));
     }
 }

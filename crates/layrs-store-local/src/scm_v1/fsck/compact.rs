@@ -207,7 +207,7 @@ impl Context<'_> {
                             FsckSeverity::Error,
                             None,
                             None,
-                            Some(crate::scm_v1::cas::pack2_digest_text(&key)),
+                            Some(crate::scm_v1::cas::digest_text(&key)),
                             message,
                         );
                     }
@@ -227,7 +227,7 @@ impl Context<'_> {
                     FsckSeverity::Error,
                     None,
                     None,
-                    Some(crate::scm_v1::cas::pack2_digest_text(&key)),
+                    Some(crate::scm_v1::cas::digest_text(&key)),
                     format!("{}: {error}", error.code()),
                 );
                 true
@@ -238,7 +238,7 @@ impl Context<'_> {
                     FsckSeverity::Error,
                     None,
                     None,
-                    Some(crate::scm_v1::cas::pack2_digest_text(&key)),
+                    Some(crate::scm_v1::cas::digest_text(&key)),
                     format!("history record of kind {code} is registered in two packs"),
                 );
                 true

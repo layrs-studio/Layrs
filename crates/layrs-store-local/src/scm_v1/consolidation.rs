@@ -8,7 +8,7 @@
 //! when the CAS is opened exclusively again, in the same session. A reader
 //! holding an older catalog (the VFS between lock holds) reloads it when a
 //! pack it names is gone, as git does.
-use super::cas::compact::Consolidation;
+use super::cas::catalog::Consolidation;
 use super::cas::{CasFaultInjector, NativeCas, NativeCasWriter};
 use super::{NativeStoreExclusive, sqlite};
 use rusqlite::params;
@@ -755,7 +755,7 @@ fn maintain_pausing(
 /// short exclusive session; nothing when there are none.
 fn remember_damaged(
     root: &std::path::Path,
-    catalog: &super::cas::compact::RegisteredCatalog,
+    catalog: &super::cas::catalog::RegisteredCatalog,
     damaged: &[usize],
     wait: std::time::Duration,
 ) -> Result<(), String> {
@@ -786,7 +786,7 @@ fn remember_damaged(
 /// The positions in `catalog` of the `skipped` pack names.
 fn skipped_positions(
     skipped: &BTreeSet<String>,
-    catalog: &super::cas::compact::RegisteredCatalog,
+    catalog: &super::cas::catalog::RegisteredCatalog,
 ) -> Vec<usize> {
     catalog
         .packs()
@@ -808,8 +808,8 @@ fn skipped_positions(
 /// many pack files.
 pub(crate) fn maintenance_due(
     store: &NativeStoreExclusive,
-    catalog: &super::cas::compact::RegisteredCatalog,
-    added: Option<(bool, super::cas::compact::PackStats)>,
+    catalog: &super::cas::catalog::RegisteredCatalog,
+    added: Option<(bool, super::cas::catalog::PackStats)>,
 ) -> bool {
     if !catalog.many_pack_files(added) {
         return false;
@@ -855,7 +855,7 @@ pub fn maintenance_running(root: impl AsRef<std::path::Path>) -> bool {
 /// Whether every `(seq, name, digest)` of `wanted` is still registered as it
 /// was.
 fn all_registered(
-    packs: &[super::cas::compact::RegisteredPack],
+    packs: &[super::cas::catalog::RegisteredPack],
     wanted: &[(i64, std::ffi::OsString, [u8; 32])],
 ) -> bool {
     wanted.iter().all(|(seq, name, digest)| {
@@ -1050,7 +1050,7 @@ fn skipped_packs(store: &NativeStoreExclusive) -> BTreeSet<String> {
 /// Best effort: a lost list only costs one failed attempt again.
 fn remember_skipped(
     store: &NativeStoreExclusive,
-    catalog: &super::cas::compact::RegisteredCatalog,
+    catalog: &super::cas::catalog::RegisteredCatalog,
     name: &str,
 ) {
     let registered: BTreeSet<&str> = catalog
@@ -1073,7 +1073,7 @@ fn remember_skipped(
 /// fit its pack, read in one scan of the admissions.
 fn malformed_bitmap(
     sqlite_path: &std::path::Path,
-    catalog: &super::cas::compact::RegisteredCatalog,
+    catalog: &super::cas::catalog::RegisteredCatalog,
     candidates: &[usize],
 ) -> Result<Option<usize>, String> {
     Ok(malformed_bitmaps(sqlite_path, catalog, candidates, true)?
@@ -1085,7 +1085,7 @@ fn malformed_bitmap(
 /// their pack, in one scan of the admissions; only the first when `first`.
 fn malformed_bitmaps(
     sqlite_path: &std::path::Path,
-    catalog: &super::cas::compact::RegisteredCatalog,
+    catalog: &super::cas::catalog::RegisteredCatalog,
     candidates: &[usize],
     first: bool,
 ) -> Result<Vec<usize>, String> {
@@ -1123,7 +1123,7 @@ fn malformed_bitmaps(
     for row in rows {
         let (seq, bitmap) = row.map_err(|error| error.to_string())?;
         if let Some((position, count)) = entries.get(&seq) {
-            if super::cas::compact::check_bitmap(&bitmap, *count).is_err() {
+            if super::cas::catalog::check_bitmap(&bitmap, *count).is_err() {
                 malformed.insert(*position);
                 if first {
                     break;
@@ -1174,7 +1174,7 @@ fn register(store: &NativeStoreExclusive, consolidation: &Consolidation) -> Resu
             )
             .map_err(sql)?;
     }
-    let by_seq: BTreeMap<i64, &super::cas::compact::ConsolidatedPack> = consolidation
+    let by_seq: BTreeMap<i64, &super::cas::catalog::ConsolidatedPack> = consolidation
         .packs
         .iter()
         .map(|pack| (pack.seq, pack))
@@ -1225,10 +1225,10 @@ fn register(store: &NativeStoreExclusive, consolidation: &Consolidation) -> Resu
             let pack = by_seq[seq];
             // A malformed bitmap is corruption: never remapped into a
             // narrower answer (council s6 r1).
-            super::cas::compact::check_bitmap(bitmap, pack.ordinals.len() as u64)
+            super::cas::catalog::check_bitmap(bitmap, pack.ordinals.len() as u64)
                 .map_err(|reason| format!("{space} admissions of pack {seq}: {reason}"))?;
             for (old, new) in pack.ordinals.iter().enumerate() {
-                if !super::cas::compact::bit(bitmap, old as u64) {
+                if !super::cas::catalog::bit(bitmap, old as u64) {
                     continue;
                 }
                 // History records are never admitted (council s27, s28).
@@ -1243,7 +1243,7 @@ fn register(store: &NativeStoreExclusive, consolidation: &Consolidation) -> Resu
                 if renamed != Some(&pack.identities[old]) {
                     return Err(format!("consolidation would change what {space} admits"));
                 }
-                super::cas::compact::set_bit(&mut expected, *new);
+                super::cas::catalog::set_bit(&mut expected, *new);
             }
         }
         transaction
@@ -1259,7 +1259,7 @@ fn register(store: &NativeStoreExclusive, consolidation: &Consolidation) -> Resu
                 |row| row.get(0),
             )
             .map_err(sql)?;
-        super::cas::compact::check_bitmap(&written, *entries)?;
+        super::cas::catalog::check_bitmap(&written, *entries)?;
         if written != expected {
             return Err(format!("consolidation changed what {space} admits"));
         }
