@@ -1,5 +1,5 @@
 use super::{NativeClient, NativeClientError, NativeWorkspace, Result};
-use layrs_core::scm::{OperationId, RepositoryViewId, StepId, WorktreeId};
+use layrs_core::scm::{OperationId, RepositoryViewId, Step, StepId, WorktreeId};
 use layrs_graph::scm::{
     ReferenceKind, ReferenceSelector, SelectorError, SelectorSnapshot, StepDag, StepSelector,
 };
@@ -77,6 +77,31 @@ impl NativeClient {
         let view = reader
             .get_repository_view(operation.resulting_view_id())?
             .ok_or(NativeClientError::Missing("View"))?;
+        let admitted = |id: &StepId| -> Result<Step> {
+            if !reader
+                .object_admitted_to_space(&StoreObjectId::Step(id.clone()), worktree.space_id())?
+            {
+                return Err(SelectorError::OutsideSpace {
+                    kind: ReferenceKind::Step,
+                    id: id.to_string(),
+                }
+                .into());
+            }
+            reader
+                .get_step(id)?
+                .ok_or(NativeClientError::Missing("Step"))
+        };
+        let resolved = |step_id| ResolvedStep {
+            step_id,
+            source_operation_id: operation.id().clone(),
+            repository_view_id: view.id().clone(),
+        };
+        // An exact Step depends on no reference, and its admission closed over
+        // its ancestors: a caller that needs them reads them itself.
+        if let StepSelector::Step(id) = selector {
+            admitted(id)?;
+            return Ok(resolved(id.clone()));
+        }
         let mut layers = Vec::new();
         let mut markers = Vec::new();
         let mut releases = Vec::new();
@@ -108,9 +133,6 @@ impl NativeClient {
                 pending.push(id.clone());
             }
         }
-        if let StepSelector::Step(id) = selector {
-            pending.push(id.clone());
-        }
         let mut steps = BTreeMap::new();
         while let Some(id) = pending.pop() {
             if steps.contains_key(&id) {
@@ -121,18 +143,7 @@ impl NativeClient {
                     "selector Step traversal limit exceeded",
                 ));
             }
-            if !reader
-                .object_admitted_to_space(&StoreObjectId::Step(id.clone()), worktree.space_id())?
-            {
-                return Err(SelectorError::OutsideSpace {
-                    kind: ReferenceKind::Step,
-                    id: id.to_string(),
-                }
-                .into());
-            }
-            let step = reader
-                .get_step(&id)?
-                .ok_or(NativeClientError::Missing("Step"))?;
+            let step = admitted(&id)?;
             pending.extend_from_slice(step.parent_step_ids());
             steps.insert(id, step);
         }
@@ -146,10 +157,6 @@ impl NativeClient {
             &markers,
             &releases,
         )?;
-        Ok(ResolvedStep {
-            step_id: snapshot.resolve(selector)?,
-            source_operation_id: operation.id().clone(),
-            repository_view_id: view.id().clone(),
-        })
+        Ok(resolved(snapshot.resolve(selector)?))
     }
 }
