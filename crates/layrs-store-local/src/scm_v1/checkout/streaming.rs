@@ -1258,6 +1258,27 @@ mod walker_tests {
         assert_eq!(walkers_within(8, 10, 128, Some(256)), 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_that_no_longer_fits_is_not_kept() {
+        let disk = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let entries = list_with_metadata(disk, 100).unwrap().len();
+        let listings = Listings {
+            room: (2 * entries - 1).into(),
+            ..Listings::default()
+        };
+        let identity = listings.identify(disk).unwrap();
+        for folder in ["first", "second"] {
+            assert!(!listings.is_full());
+            let listed = list_with_metadata(disk, 100).unwrap();
+            listings.keep(folder, (identity, listed));
+        }
+        assert!(listings.is_full() && listings.identify(disk).is_none());
+        let pinned = PinnedDirectory::open(disk).unwrap();
+        assert_eq!(listings.take("first", &pinned).unwrap().len(), entries);
+        assert!(listings.take("second", &pinned).is_none());
+    }
+
     #[test]
     fn a_stopped_walk_is_recognised() {
         assert!(is_stopped(&stopped()));

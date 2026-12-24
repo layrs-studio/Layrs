@@ -94,10 +94,13 @@ impl Listings {
 
     pub(crate) fn keep(&self, folder: &str, listing: Listing) {
         use std::sync::atomic::Ordering::Relaxed;
-        let kept = listing.1.len();
-        let _ = self
-            .room
-            .fetch_update(Relaxed, Relaxed, |room| Some(room.saturating_sub(kept)));
+        let entries = listing.1.len();
+        let take = |room: usize| Some(room.saturating_sub(entries));
+        let room = self.room.fetch_update(Relaxed, Relaxed, take);
+        // The first listing that finds too little room is the end of it.
+        if room.unwrap_or(0) < entries {
+            return;
+        }
         if let Ok(mut folders) = self.folders.lock() {
             folders.insert(folder.to_owned(), listing);
         }
