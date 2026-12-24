@@ -5,7 +5,7 @@ use layrs_client_core::native_scm::NativeWorkspace;
 use layrs_graph::scm::StepDag;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::NativeScmReader;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[path = "export_selection.rs"]
 mod selection;
@@ -294,13 +294,13 @@ pub fn export_workspace_reviewed(
         space: state.space.id(),
         limits,
         steps: BTreeMap::new(),
-        trees: BTreeMap::new(),
-        files: BTreeMap::new(),
-        links: BTreeMap::new(),
+        trees: HashMap::new(),
+        files: HashMap::new(),
+        links: HashMap::new(),
         bytes: 0,
         paths: 0,
         conflicted: BTreeSet::new(),
-        admitted_objects: BTreeSet::new(),
+        admitted_objects: HashSet::new(),
         tombstones: BTreeSet::new(),
     };
     let mut pending = references
@@ -407,8 +407,8 @@ pub fn export_workspace_reviewed(
     let mut writer = Writer {
         pack: pack::Pack::new(limits)?,
         objects: &loader,
-        trees: BTreeMap::new(),
-        blobs: BTreeMap::new(),
+        trees: HashMap::new(),
+        blobs: HashMap::new(),
     };
     let mut result = ExportReport {
         commits: BTreeMap::new(),
@@ -424,6 +424,13 @@ pub fn export_workspace_reviewed(
             loader.tombstones.len()
         ));
     }
+    let imported: Vec<BTreeMap<&str, &StepId>> = reports
+        .values()
+        .map(|report| {
+            let commits = report.commits.iter();
+            commits.map(|c| (c.git_id.as_str(), &c.step_id)).collect()
+        })
+        .collect();
     let total = order.len();
     progress(
         callback,
@@ -448,20 +455,14 @@ pub fn export_workspace_reviewed(
             step.parent_step_ids().to_vec()
         };
         if let Some(meta) = metadata {
-            let source_report = reports
-                .values()
-                .find(|report| report.commits.iter().any(|c| c.git_id == meta.git_id));
-            if let Some(report) = source_report {
+            let source = imported
+                .iter()
+                .find(|commits| commits.contains_key(meta.git_id.as_str()));
+            if let Some(commits) = source {
                 let original = meta
                     .parent_git_ids
                     .iter()
-                    .filter_map(|git| {
-                        report
-                            .commits
-                            .iter()
-                            .find(|c| &c.git_id == git)
-                            .map(|c| c.step_id.clone())
-                    })
+                    .filter_map(|git| commits.get(git.as_str()).map(|step| (*step).clone()))
                     .collect::<Vec<_>>();
                 if !snapshot
                     && original.iter().cloned().collect::<BTreeSet<_>>()
@@ -752,24 +753,30 @@ struct Loader<'a> {
     space: &'a SpaceId,
     limits: GitBridgeLimits,
     steps: BTreeMap<StepId, Step>,
-    trees: BTreeMap<TreeId, (Tree, bool)>,
-    files: BTreeMap<FileId, Vec<u8>>,
-    links: BTreeMap<SymlinkId, Symlink>,
+    trees: HashMap<TreeId, (Tree, bool)>,
+    files: HashMap<FileId, Vec<u8>>,
+    links: HashMap<SymlinkId, Symlink>,
     bytes: usize,
     paths: usize,
     conflicted: BTreeSet<StepId>,
-    admitted_objects: BTreeSet<String>,
+    admitted_objects: HashSet<StoreObjectId>,
     tombstones: BTreeSet<TombstoneId>,
 }
 impl Loader<'_> {
-    fn admitted(&mut self, id: StoreObjectId) -> Result<()> {
-        self.admitted_objects.insert(id.as_str().to_owned());
+    fn count(&mut self, id: &StoreObjectId) -> Result<()> {
+        self.admitted_objects.insert(id.clone());
         if self.admitted_objects.len() > self.limits.max_objects {
             return Err(BridgeError::Limit("export objects"));
         }
+        Ok(())
+    }
+    /// Checks the admission from metadata: every caller then reads the
+    /// object itself, which verifies its bytes.
+    fn admitted(&mut self, id: StoreObjectId) -> Result<()> {
+        self.count(&id)?;
         if !self
             .reader
-            .object_admitted_to_space(&id, self.space)
+            .object_admitted_metadata(&id, self.space)
             .map_err(invalid)?
         {
             return Err(invalid("export object outside selected Space"));
@@ -842,45 +849,50 @@ impl Loader<'_> {
         if self.files.contains_key(id) {
             return Ok(());
         }
-        let FileAvailability::Present(file) = self.reader.file_availability(id).map_err(invalid)?
-        else {
+        let manifests = self
+            .reader
+            .file_manifest_ids_metadata(id)
+            .map_err(invalid)?;
+        if manifests.is_empty() {
             return Err(invalid("export File missing"));
-        };
+        }
         let mut selected = None;
-        for id in file.verified_manifest_ids() {
+        for id in manifests {
             if self
                 .reader
-                .object_admitted_to_space(&StoreObjectId::FileManifest(id.clone()), self.space)
+                .object_admitted_metadata(&StoreObjectId::FileManifest(id.clone()), self.space)
                 .map_err(invalid)?
             {
-                selected = self.reader.get_file_manifest(id).map_err(invalid)?;
+                selected = self.reader.get_file_manifest(&id).map_err(invalid)?;
                 if selected.is_some() {
                     break;
                 }
             }
         }
         let manifest = selected.ok_or_else(|| invalid("export manifest missing"))?;
-        self.admitted(StoreObjectId::FileManifest(manifest.id().clone()))?;
+        if manifest.file_id() != id {
+            return Err(invalid("export manifest describes another File"));
+        }
+        self.count(&StoreObjectId::FileManifest(manifest.id().clone()))?;
         self.charge(manifest.canonical_payload().map_err(invalid)?.len())?;
         let size = usize::try_from(manifest.byte_length()).map_err(invalid)?;
         if size > self.limits.max_object_bytes {
             return Err(BridgeError::Limit("export file bytes"));
         }
         self.charge(size)?;
-        let mut chunks = BTreeMap::new();
-        for chunk in manifest.chunks() {
-            self.admitted(StoreObjectId::ChunkRaw(chunk.chunk_id().clone()))?;
-            chunks.insert(
-                chunk.chunk_id().clone(),
-                self.reader
-                    .get_chunk(chunk.chunk_id())
-                    .map_err(invalid)?
-                    .ok_or_else(|| invalid("export Chunk missing"))?,
-            );
+        let mut bytes = Vec::with_capacity(size);
+        let mut verifier = manifest.verifier();
+        for entry in manifest.chunks() {
+            self.admitted(StoreObjectId::ChunkRaw(entry.chunk_id().clone()))?;
+            let chunk = self
+                .reader
+                .get_chunk(entry.chunk_id())
+                .map_err(invalid)?
+                .ok_or_else(|| invalid("export Chunk missing"))?;
+            verifier.push(chunk.bytes()).map_err(invalid)?;
+            bytes.extend_from_slice(chunk.bytes());
         }
-        let bytes = manifest
-            .reconstruct(|id| chunks.get(id).map(|chunk| chunk.bytes().to_vec()))
-            .map_err(invalid)?;
+        verifier.finish().map_err(invalid)?;
         self.files.insert(id.clone(), bytes);
         Ok(())
     }
@@ -888,8 +900,8 @@ impl Loader<'_> {
 struct Writer<'a, 'b> {
     pack: pack::Pack,
     objects: &'a Loader<'b>,
-    trees: BTreeMap<TreeId, String>,
-    blobs: BTreeMap<String, String>,
+    trees: HashMap<TreeId, String>,
+    blobs: HashMap<String, String>,
 }
 impl Writer<'_, '_> {
     fn tree(&mut self, id: &TreeId) -> Result<String> {
