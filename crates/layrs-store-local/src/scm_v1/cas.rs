@@ -1082,20 +1082,36 @@ impl NativeCas {
 
     /// The first copy of `object_id` that verifies (see `with_copy`).
     pub fn read(&self, object_id: &StoreObjectId) -> CasResult<CanonicalObject> {
-        let object = if let Some(catalog) = self.compact_view()? {
-            self.read_registered(catalog, object_id)?
-        } else {
-            match self.with_copy(object_id, false, || self.read_loose(object_id))? {
-                Found::Packed(_, object) | Found::Loose(object) => object,
-            }
+        let Some(catalog) = self.compact_view()? else {
+            return self.read_sized(object_id).map(|(object, _)| object);
         };
-        // A whole object found outside format 7 was never written by this
-        // reader's rules: corruption, never content (council s16 r1).
+        let object = self.read_registered(catalog, object_id)?;
         self.refuse_whole_elsewhere(&object)?;
         Ok(object)
     }
 
+    /// `read` in a Store without a catalog, with the length of the verified
+    /// bytes.
+    pub(crate) fn read_sized(
+        &self,
+        object_id: &StoreObjectId,
+    ) -> CasResult<(CanonicalObject, u64)> {
+        let (object, length) =
+            match self.with_copy(object_id, false, || self.read_loose_sized(object_id))? {
+                Found::Packed(bytes, object) => (object, bytes.len() as u64),
+                Found::Loose(sized) => sized,
+            };
+        // A whole object found outside format 7 was never written by this
+        // reader's rules: corruption, never content (council s16 r1).
+        self.refuse_whole_elsewhere(&object)?;
+        Ok((object, length))
+    }
+
     fn read_loose(&self, object_id: &StoreObjectId) -> CasResult<CanonicalObject> {
+        self.read_loose_sized(object_id).map(|(object, _)| object)
+    }
+
+    fn read_loose_sized(&self, object_id: &StoreObjectId) -> CasResult<(CanonicalObject, u64)> {
         let relative = object_relative_path(object_id)?;
         let path = self.objects_dir.join(&relative);
         let objects = self.pinned_objects_for_read()?;
@@ -1110,7 +1126,8 @@ impl NativeCas {
             Err(error) => return Err(io_error("open CAS object", &path, error)),
         };
         let bytes = read_pinned(&mut file, &path)?;
-        validate_stored_bytes(object_id, &bytes, self.whole_files)
+        let object = validate_stored_bytes(object_id, &bytes, self.whole_files)?;
+        Ok((object, bytes.len() as u64))
     }
 
     /// Verifies one object. Chunk hashing is streamed; JSON envelopes are

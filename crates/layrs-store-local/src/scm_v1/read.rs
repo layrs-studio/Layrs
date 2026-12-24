@@ -325,8 +325,13 @@ impl<'store> NativeScmReader<'store> {
                 "objects.storage_path for {id} does not match its canonical CAS path"
             )));
         }
-        // A separate file or a pack member (ADR 0026); either is verified
-        // against its content address by the read below.
+        // A separate file or a pack member (ADR 0026), verified against its
+        // content address. Anything else is told apart below.
+        if let Ok((object, length)) = self.cas.read_sized(id) {
+            if i64::try_from(length) == Ok(byte_length) {
+                return Ok(Some(object));
+            }
+        }
         let location = self
             .cas
             .locate(id)
