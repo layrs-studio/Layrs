@@ -301,7 +301,7 @@ fn parse_entries(index: &[u8], records_end: u64, path: &Path) -> CasResult<Vec<P
     const LENGTH_BITS: u32 = (PACK_MAX_OBJECT_BYTES as u64).ilog2() + 1;
     let mut ranges: Vec<u64> = entries
         .iter()
-        .map(|entry| entry.offset << LENGTH_BITS | u64::from(entry.length))
+        .map(|entry| (entry.offset << LENGTH_BITS) | u64::from(entry.length))
         .collect();
     ranges.sort_unstable();
     if ranges.windows(2).any(|pair| {
