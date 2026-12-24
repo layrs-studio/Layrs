@@ -729,7 +729,7 @@ fn publish_group(cas: &NativeCas, objects: impl Iterator<Item = Validated>) -> C
     let paths = Mutex::new(Vec::new());
     let published = (|| {
         let lease = Arc::new(StagingLease::shared(&cas.staging_lease_path)?);
-        let written = in_parallel(FILE_THREADS, objects.collect(), |object| {
+        let written = claimed_in_parallel(FILE_THREADS, objects.collect(), |object| {
             let (prepared, file) = cas.write_staged(Arc::clone(&lease), object)?;
             if let Ok(mut paths) = paths.lock() {
                 paths.push(prepared.path.clone());
@@ -737,10 +737,10 @@ fn publish_group(cas: &NativeCas, objects: impl Iterator<Item = Validated>) -> C
             start_writeback(file.file());
             Ok((prepared, file))
         })?;
-        let sealed = in_parallel(SYNC_THREADS, written, |(prepared, file)| {
+        let sealed = claimed_in_parallel(SYNC_THREADS, written, |(prepared, file)| {
             cas.seal_staged(prepared, file)
         })?;
-        in_parallel(FILE_THREADS, sealed, |prepared| cas.install(prepared)).map(|_| ())
+        claimed_in_parallel(FILE_THREADS, sealed, |prepared| cas.install(prepared)).map(|_| ())
     })();
     if published.is_err() {
         // The group's staged files are referenced by nothing.

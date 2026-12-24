@@ -741,9 +741,9 @@ impl NewObjects {
 }
 
 /// `objects` reduced to what a batch carries (council s13 Q3; s16 r1-r3):
-/// a capture, a receive, a rewrite (revert, replay, squash), a merge or a resolution
-/// (one taking a side rebuilds that side's File). An admitted object is
-/// durable, verified and closed already; a new manifest of a File the Space
+/// a capture, a receive, a rewrite (revert, replay, squash), a merge or a
+/// resolution (one taking a side rebuilds that side's File). An admitted object
+/// is durable, verified and closed already; a new manifest of a File the Space
 /// durably closes is redundant.
 pub(super) fn new_objects(
     reader: &NativeScmReader<'_>,

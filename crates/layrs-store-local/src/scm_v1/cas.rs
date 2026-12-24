@@ -1591,7 +1591,7 @@ impl NativeCas {
         match state.mode {
             BatchDurability::Coalesced => {
                 let directories = state.directories.into_iter().collect();
-                in_parallel(FILE_THREADS, directories, |(path, directory)| {
+                claimed_in_parallel(FILE_THREADS, directories, |(path, directory)| {
                     sync_directory_compatible(directory.sync())
                         .map_err(|error| io_error("sync batch directory", &path, error))
                 })?;
@@ -2391,7 +2391,7 @@ const SYNC_THREADS: usize = 32;
 /// `work` applied to every item, claimed in order by at most `threads`
 /// threads; the results keep the items' order. After a failure no further
 /// item is claimed, and a failure is returned.
-fn in_parallel<T: Send, R: Send>(
+fn claimed_in_parallel<T: Send, R: Send>(
     threads: usize,
     items: Vec<T>,
     work: impl Fn(T) -> CasResult<R> + Sync,

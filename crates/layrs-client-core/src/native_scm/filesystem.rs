@@ -205,10 +205,10 @@ impl super::NativeWorkspace {
     /// Returns the index to record once this capture is accepted: entries of
     /// trusted files are kept, every hashed file gets a fresh proven entry,
     /// and paths that are no longer files are forgotten; none when `index`
-    /// already says all of it. The projection of a new Tree is returned for the caller to record
-    /// (`PendingProjection::save`), possibly while it accepts the capture.
-    /// Last comes the session the new Trees were read in after the scan, for
-    /// the plan's own reads.
+    /// already says all of it. The projection of a new Tree is returned for
+    /// the caller to record (`PendingProjection::save`), possibly while it
+    /// accepts the capture. Last comes the session the new Trees were read in
+    /// after the scan, for the plan's own reads.
     #[allow(clippy::type_complexity)]
     pub(super) fn capture_projection_indexed_from(
         &self,
