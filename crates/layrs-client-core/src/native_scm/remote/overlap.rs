@@ -3,7 +3,7 @@ use super::*;
 use std::sync::mpsc::sync_channel;
 
 /// Requests one client keeps in flight.
-const TRANSFERS: usize = 8;
+const TRANSFERS: usize = 16;
 
 /// Runs `transfer` on several `jobs` at once and visits the results in the
 /// order of the jobs. A worker waits until its last result is visited, so few

@@ -3,7 +3,7 @@ use super::overlap::overlapped;
 use super::*;
 
 /// Objects of one plan.
-const UPLOAD_BATCH: usize = 256;
+const UPLOAD_BATCH: usize = 128;
 
 impl NativeRemote {
     pub(crate) fn choose_bound_space(&self, workspace: &NativeWorkspace) -> RemoteResult<SpaceId> {
