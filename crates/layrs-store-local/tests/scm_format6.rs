@@ -2991,6 +2991,36 @@ fn a_step_with_new_content_proves_its_other_files_by_existence() {
     assert_closure_matches(&root.0, &files, lane.space.id());
 }
 
+/// In a folder of many files, the parent Step's Tree proves the files a
+/// Step keeps, in every format; one it does not name is still asked for.
+#[test]
+fn a_step_in_a_large_folder_is_proven_by_its_parent_tree() {
+    for format in ["5", "6", "8"] {
+        let label = format!("parent-tree-{format}");
+        let root = TestRoot::new(&label);
+        create(&root.0, &label, format);
+        let mut files = many(40, Recipe::Fixed);
+        let (mut lane, batch) = Lane::begin("alpha", &files);
+        let mut repository = NativeScmRepository::new(&root.0);
+        repository.apply_batch(&batch).unwrap();
+        let first = Step::new(vec![], tree_of(&files).id().clone()).unwrap();
+        files[7] = file(&files[7].name, b"edited", Recipe::Fixed);
+        let carried = file_objects(&files[7..8]);
+        let batch = lane.capture_on(&files, carried, vec![first.id().clone()]);
+        let before = existence_proofs_on_this_thread();
+        repository.apply_batch(&batch).unwrap();
+        assert_eq!(existence_proofs_on_this_thread() - before, 39);
+        // A File no Store object holds, beside 39 its parent proves.
+        let second = Step::new(vec![first.id().clone()], tree_of(&files).id().clone()).unwrap();
+        files[9] = file(&files[9].name, b"never stored", Recipe::Fixed);
+        let batch = lane.capture_on(&files, Vec::new(), vec![second.id().clone()]);
+        assert!(matches!(
+            repository.apply_batch(&batch),
+            Err(StoreError::AdmissionRejected { .. })
+        ));
+    }
+}
+
 /// The Files the bitmaps prove closed (council s13 Q2) are exactly those
 /// the exact path gives an admitted manifest.
 fn assert_closure_matches(root: &Path, files: &[File], space: &SpaceId) {

@@ -39,6 +39,8 @@ const MAX_ANCESTOR_RELATIONS: usize = 1_000_000;
 // chunk references counted as edges).
 const MAX_ADMISSION_VISITS: usize = 524_288;
 const MAX_ADMISSION_EDGE_VISITS: usize = 1_048_576;
+/// Files of one Tree asked for by id rather than by reading its base Tree.
+const FILES_WORTH_A_BASE: usize = 16;
 #[path = "product_admission.rs"]
 mod products;
 
@@ -49,6 +51,10 @@ pub struct CompositeAdmissionResolver<'a> {
     reader: &'a dyn ScmReader,
     chunk_source: Option<&'a PreparedChunkSource<'a>>,
     batch: &'a WriteBatch,
+    /// Whether a durable parent's Trees prove the Files they share with the
+    /// batch's (`files_of_durable_bases`); not in the complete resolver debug
+    /// builds compare with, which asks for every File.
+    trusts_bases: bool,
     objects: BTreeMap<StoreObjectId, &'a CanonicalObject>,
     entities: BTreeMap<(&'static str, String), &'a EntityRecord>,
     admissions: BTreeSet<(SpaceId, StoreObjectId)>,
@@ -143,7 +149,10 @@ impl<'a> CompositeAdmissionResolver<'a> {
                 .iter()
                 .any(|admission| matches!(admission.object_id(), StoreObjectId::Product(_)));
         let bounded = !products && reader.durable_admission_proves_closure()?;
-        let result = Self::with_mode(reader, batch, bounded);
+        let result = Self::with_mode(reader, batch, bounded).map(|resolver| Self {
+            trusts_bases: true,
+            ..resolver
+        });
         // Debug builds: a batch the bounded resolver refuses to build, the
         // complete resolver refuses too.
         #[cfg(debug_assertions)]
@@ -302,6 +311,7 @@ impl<'a> CompositeAdmissionResolver<'a> {
             reader,
             chunk_source: None,
             batch,
+            trusts_bases: false,
             objects,
             entities,
             admissions,
@@ -559,12 +569,6 @@ impl<'a> CompositeAdmissionResolver<'a> {
         // Sorted and unique, as a set would give, without its inserts.
         files.sort_unstable();
         files.dedup();
-        let present = self.reader.files_present_metadata(&files)?;
-        if let Ok(mut cache) = self.verified_files.lock() {
-            for file in present {
-                cache.insert(file, true);
-            }
-        }
         let spaces: BTreeSet<&SpaceId> = self
             .batch
             .admissions()
@@ -584,30 +588,139 @@ impl<'a> CompositeAdmissionResolver<'a> {
         // Beside an unreadable pack, a durable admission does not prove a
         // manifest's chunks readable: every File takes the per-File path,
         // which checks them (council s18 r1).
-        if !self.reader.durable_admission_proves_closure()? {
+        let durable_proves = self.reader.durable_admission_proves_closure()?;
+        let bases: Vec<(&SpaceId, HashSet<&FileId>)> = spaces
+            .into_iter()
+            .map(|space| {
+                let proven = if self.trusts_bases && durable_proves && !admits_manifests {
+                    self.files_of_durable_bases(space)
+                } else {
+                    HashSet::new()
+                };
+                (space, proven)
+            })
+            .collect();
+        let asked: Vec<&FileId> = files
+            .iter()
+            .copied()
+            .filter(|file| !bases.iter().any(|(_, proven)| proven.contains(file)))
+            .collect();
+        let present = self.reader.files_present_metadata(&asked)?;
+        if let Ok(mut cache) = self.verified_files.lock() {
+            let proven = bases.iter().flat_map(|(_, proven)| proven.iter().copied());
+            cache.extend(proven.cloned().chain(present).map(|file| (file, true)));
+        }
+        if !durable_proves {
             return Ok(());
         }
-        for space in spaces {
+        for (space, proven) in bases {
             // Files a durably admitted manifest closes need no manifest id
             // (council s13 Q2); the others take the exact path.
             if admits_manifests {
                 self.prefetch_admitted_manifests(&files, space)?;
                 continue;
             }
-            let closed = self.reader.files_durably_closed_metadata(&files, space)?;
-            #[cfg(any(test, feature = "test-support"))]
-            EXISTENCE_PROOFS.with(|count| count.set(count.get() + closed.len()));
-            let remaining: Vec<&FileId> = files
+            let asked: Vec<&FileId> = files
                 .iter()
                 .copied()
+                .filter(|file| !proven.contains(file))
+                .collect();
+            let closed = self.reader.files_durably_closed_metadata(&asked, space)?;
+            #[cfg(any(test, feature = "test-support"))]
+            EXISTENCE_PROOFS.with(|count| count.set(count.get() + proven.len() + closed.len()));
+            let remaining: Vec<&FileId> = asked
+                .into_iter()
                 .filter(|file| !closed.contains(*file))
                 .collect();
-            if let Ok(mut proven) = self.durably_closed_files.lock() {
-                proven.entry(space.clone()).or_default().extend(closed);
+            if let Ok(mut files) = self.durably_closed_files.lock() {
+                files
+                    .entry(space.clone())
+                    .or_default()
+                    .extend(proven.into_iter().cloned().chain(closed));
             }
             self.prefetch_admitted_manifests(&remaining, space)?;
         }
         Ok(())
+    }
+
+    /// The Files without a manifest in this batch that its Trees share with
+    /// a Tree durably admitted to `space`, at the same path below a parent
+    /// of the batch's Step. That admission proved each present and closed in
+    /// `space`, and nothing withdraws it (the induction `validate_admission`
+    /// ends its walk on), so validation asks only for the Files a Step
+    /// changed, not for its whole folders. A base that cannot be read proves
+    /// nothing.
+    fn files_of_durable_bases(&self, space: &SpaceId) -> HashSet<&'a FileId> {
+        let _span = crate::perf::span("validate.durable_bases");
+        let tree_of = |id: &TreeId| match self.objects.get(&StoreObjectId::Tree(id.clone())) {
+            Some(&CanonicalObject::Tree(tree)) => Some(tree),
+            _ => None,
+        };
+        let mut proven = HashSet::new();
+        for object in self.batch.canonical_objects() {
+            let CanonicalObject::Step(step) = object else {
+                continue;
+            };
+            for parent in step.parent_step_ids() {
+                let parent = StoreObjectId::Step(parent.clone());
+                if self.overlay_object(&parent).is_some() {
+                    continue;
+                }
+                let Ok(Some(CanonicalObject::Step(parent))) = self.object(&parent) else {
+                    continue;
+                };
+                // Each Tree of the batch is compared once per parent.
+                let mut compared = HashSet::new();
+                let mut pending =
+                    vec![(step.root_tree_id().clone(), parent.root_tree_id().clone())];
+                while let Some((id, base)) = pending.pop() {
+                    let Some(tree) = tree_of(&id).filter(|_| id != base) else {
+                        continue;
+                    };
+                    // Asking for a few Files costs less than reading a base.
+                    let (mut unproven, mut folders) = (0, false);
+                    for entry in tree.entries() {
+                        let target = entry.target();
+                        unproven +=
+                            usize::from(target.file_id().is_some_and(|f| !proven.contains(f)));
+                        folders |= target.tree_id().is_some_and(|id| tree_of(id).is_some());
+                    }
+                    if unproven <= FILES_WORTH_A_BASE && !folders {
+                        continue;
+                    }
+                    let admitted = StoreObjectId::Tree(base.clone());
+                    if !compared.insert(id)
+                        || !matches!(
+                            self.reader.object_admitted_metadata(&admitted, space),
+                            Ok(true)
+                        )
+                    {
+                        continue;
+                    }
+                    let Ok(Some(base)) = self.reader.get_tree(&base) else {
+                        continue;
+                    };
+                    for entry in tree.entries() {
+                        let target = entry.target();
+                        let Some(old) = base.entry_named(entry.name().as_str()) else {
+                            continue;
+                        };
+                        if let Some(file) = target.file_id() {
+                            if old.target().file_id() == Some(file)
+                                && !self.manifests_by_file.contains_key(file)
+                            {
+                                proven.insert(file);
+                            }
+                        } else if let (Some(id), Some(old)) =
+                            (target.tree_id(), old.target().tree_id())
+                        {
+                            pending.push((id.clone(), old.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        proven
     }
 
     /// Caches, in one batched metadata query, the durably admitted manifest
