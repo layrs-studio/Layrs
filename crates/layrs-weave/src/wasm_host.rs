@@ -13,6 +13,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
@@ -22,7 +23,8 @@ pub const HOST_VERSION: &str = "1";
 const WIRE: &str = "layrs.wasm-lens-worker.v1";
 
 pub fn module_digest() -> String {
-    sha256_digest(MODULE)
+    static DIGEST: OnceLock<String> = OnceLock::new();
+    DIGEST.get_or_init(|| sha256_digest(MODULE)).clone()
 }
 pub fn manifest(lens: NativeLens) -> LensManifest {
     let mut manifest = native_manifest(lens);
@@ -633,11 +635,15 @@ pub fn serve(input: impl Read, mut output: impl Write) -> Result<(), WorkerError
     if request.protocol != WIRE || worker::canonical(&request)? != bytes {
         return Err(protocol("sandbox request identity mismatch"));
     }
-    let module = request.module.as_deref().unwrap_or(MODULE);
-    validate_guest_module(module, &request.module_digest)?;
-    if request.module.is_none() && request.module_digest != module_digest() {
-        return Err(protocol("built-in module identity mismatch"));
-    }
+    let module = match &request.module {
+        Some(module) => {
+            validate_guest_module(module, &request.module_digest)?;
+            module
+        }
+        // Compiled in with this worker: `execute_module` checks its ABI.
+        None if request.module_digest == module_digest() => MODULE,
+        None => return Err(protocol("built-in module identity mismatch")),
+    };
     let input = worker::canonical(&request.request)?;
     if input.len()
         > request
