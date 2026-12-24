@@ -41,11 +41,7 @@ impl PgV3Repository {
         let Some(TreeEntryTarget::File { file_id }) = &entry.target.0 else {
             return Err(V3StoreError::NotFound);
         };
-        let source = PgSource {
-            repo: self,
-            principal,
-            authority,
-        };
+        let source = PgSource::new(self, principal, authority);
         let mut reader = Reader::new(&source, &authority.space_id);
         let bytes = match reader.file_bounded(file_id, 1024 * 1024).await {
             Ok(bytes) => Some(bytes),

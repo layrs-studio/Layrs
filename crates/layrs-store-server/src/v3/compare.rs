@@ -134,11 +134,11 @@ impl<'a, S: Source> Reader<'a, S> {
                 return Err(limit("comparison depth", 128));
             }
             let tree = self.tree(&tree).await?;
-            for entry in tree.entries() {
-                count += 1;
-                if count > MAX_ENTRIES {
-                    return Err(limit("comparison entries", MAX_ENTRIES as u64));
-                }
+            let listed = &tree.entries()[..tree.entries().len().min(MAX_ENTRIES - count)];
+            count += listed.len();
+            let mut paths = Vec::with_capacity(listed.len());
+            let mut targets = Vec::with_capacity(listed.len());
+            for entry in listed {
                 let path = if prefix.is_empty() {
                     entry.name().as_str().to_owned()
                 } else {
@@ -146,11 +146,21 @@ impl<'a, S: Source> Reader<'a, S> {
                 };
                 let repo_path = RepoPath::parse(&path)
                     .map_err(|e| V3StoreError::CorruptObject(e.to_string()))?;
-                self.allowed(AuthorizationTarget::Path {
+                targets.push(AuthorizationTarget::Path {
                     space_id: self.space_id.clone(),
                     repo_path,
-                })
-                .await?;
+                });
+                paths.push(path);
+            }
+            self.source.all_allowed(targets).await?;
+            let files: Vec<_> = listed
+                .iter()
+                .filter_map(|entry| entry.target().file_id())
+                .collect();
+            if !files.is_empty() {
+                self.source.expect(&files).await?;
+            }
+            for (entry, path) in listed.iter().zip(paths) {
                 let content = match entry.target() {
                     TreeEntryTarget::Tree { tree_id } => {
                         stack.push((tree_id.clone(), path, depth + 1));
@@ -177,6 +187,9 @@ impl<'a, S: Source> Reader<'a, S> {
                 };
                 result.push(Entry { path, content });
             }
+            if listed.len() < tree.entries().len() {
+                return Err(limit("comparison entries", MAX_ENTRIES as u64));
+            }
         }
         Ok(result)
     }
@@ -197,23 +210,13 @@ impl PgV3Repository {
     ) -> V3StoreResult<CompareStepsResponse> {
         let decision = self
             .authorizer()
-            .authorize(&AuthorizationCheck {
-                principal: principal.clone(),
-                action: V3Action::FetchObject,
-                target: AuthorizationTarget::Space(authority.space_id.clone()),
-                policy_set_id: authority.policy_set_id.clone(),
-                authorization_epoch: authority.authorization_epoch,
-            })
+            .authorize(&authority.check(principal, V3Action::FetchObject))
             .await?;
         if decision.content_restricted {
             return Err(V3StoreError::InvalidCapability);
         }
         require_allowed(decision)?;
-        let source = PgSource {
-            repo: self,
-            principal,
-            authority,
-        };
+        let source = PgSource::new(self, principal, authority);
         let mut reader = Reader::new(&source, &authority.space_id);
         reader
             .allowed(AuthorizationTarget::Space(authority.space_id.clone()))
