@@ -517,9 +517,9 @@ struct TreeEnvelopeWire {
 
 /// `validate_stored_bytes` for a Tree. The canonical envelope of `expected`
 /// is recognized in one pass (`Tree::from_canonical_json`); any other bytes
-/// take the same checks in the same order: the envelope header is read without building the value, then the
-/// value is decoded straight into a Tree (which recomputes its id) and the
-/// bytes must be exactly its canonical envelope.
+/// take the same checks in the same order: the envelope header is read without
+/// building the value, then the value is decoded straight into a Tree (which
+/// recomputes its id) and the bytes must be exactly its canonical envelope.
 fn validate_tree_bytes(expected: &StoreObjectId, bytes: &[u8]) -> CasResult<CanonicalObject> {
     let canonical = bytes
         .strip_prefix(envelope_head(expected.kind(), expected.as_str()).as_bytes())

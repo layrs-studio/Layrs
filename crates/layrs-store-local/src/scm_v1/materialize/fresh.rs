@@ -130,8 +130,7 @@ pub(super) fn write(
     }
     // With a change index on Windows and a volume with a fine timestamp
     // margin (NTFS, ReFS: 100 ms), each written file keeps its handle, which
-    // shares no
-    // write access, until that margin has passed since its last write
+    // shares no write access, until that margin has passed since its last write
     // (council s11 r1): no other process can change it meanwhile, and any
     // later write stamps another modification time. Its proof is then not
     // "racy", so the first capture reads none of the files just written,

@@ -662,10 +662,11 @@ pub(crate) fn open_audit_read_only(path: &Path, busy_timeout: Duration) -> Resul
     Ok(connection)
 }
 
-/// The version (length, modification time) of each database file a check
-/// last passed for, one entry per path: a new version replaces the old one,
-/// so a long-lived process keeps one entry per Store, not one per commit.
+/// The length and modification time of a database file.
 type FileVersion = (u64, Option<SystemTime>);
+/// The version of each database file a check last passed for, one entry per
+/// path: a new version replaces the old one, so a long-lived process keeps one
+/// entry per Store, not one per commit.
 type FileVersions = Mutex<HashMap<PathBuf, Arc<Mutex<Option<FileVersion>>>>>;
 
 fn current_version(path: &Path) -> Option<FileVersion> {
