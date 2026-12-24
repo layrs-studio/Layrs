@@ -107,8 +107,10 @@ impl Ahead {
         files: &Files,
     ) -> Option<FileMergePlan> {
         self.start(sides, files);
-        let call = self.started.pop_front()??;
-        let plan = call.recv().ok().filter(|plan| plan.request == *request);
+        let call = self.started.pop_front().flatten();
+        let plan = call
+            .and_then(|call| call.recv().ok())
+            .filter(|plan| plan.request == *request);
         if plan.is_none() {
             self.stop();
         }

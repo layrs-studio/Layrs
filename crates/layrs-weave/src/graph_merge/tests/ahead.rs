@@ -103,6 +103,10 @@ fn wait_until(what: &str, done: impl Fn() -> bool) {
 /// `count` text files that both sides changed, one in three in conflict, among
 /// files that no Lens may see.
 fn repository(count: usize) -> (MergeObjects, StepId, StepId) {
+    repository_with(count, "")
+}
+/// As `repository`, with `extra` more in the text file that comes first.
+fn repository_with(count: usize, extra: &str) -> (MergeObjects, StepId, StepId) {
     let mut objects = MergeObjects::default();
     let text = |i: usize, first: &str, last: &str| format!("{first}{i}\nb\nc\n{last}\n");
     let path = |i: usize| format!("dir{}/f{i:02}.txt", i % 3);
@@ -111,7 +115,8 @@ fn repository(count: usize) -> (MergeObjects, StepId, StepId) {
         let last = if i % 4 == 0 { "B" } else { "a" };
         let contents = [text(i, "a", "z"), text(i, "A", "z"), text(i, last, "Z")];
         for (files, content) in sides.iter_mut().zip(contents) {
-            files.insert(path(i), content.into_bytes());
+            let extra = if i == 0 { extra } else { "" };
+            files.insert(path(i), (content + extra).into_bytes());
         }
     }
     for (name, contents) in [
@@ -212,6 +217,26 @@ fn the_first_error_in_path_order_is_reported_once_the_calls_ahead_are_stopped() 
         Ok(())
     });
     assert_eq!(fake.plan(&input, 1 << 20).unwrap_err(), invalid(failing[0]));
+}
+
+#[test]
+fn a_file_too_large_for_a_call_ahead_is_left_to_the_walk_alone() {
+    let input = repository_with(12, &"long\n".repeat(300_000));
+    let expected = Fake::new(1, |_, _, _, _| Ok(())).plan(&input, 1 << 24);
+    let fake = Fake::new(4, |path, _, calls, cancelled| {
+        if path == "dir0/f00.txt" {
+            // Long enough for calls ahead to start, had they not been stopped.
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(calls.running.load(SeqCst), 1);
+        } else if !cancelled.load(SeqCst) && calls.finished.load(SeqCst) == 0 {
+            wait_until("cancellation", || cancelled.load(SeqCst));
+        }
+        Ok(())
+    });
+    assert_eq!(
+        format!("{:?}", fake.plan(&input, 1 << 24)),
+        format!("{expected:?}")
+    );
 }
 
 #[test]
