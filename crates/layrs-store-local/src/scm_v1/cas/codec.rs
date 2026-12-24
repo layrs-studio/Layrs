@@ -69,10 +69,10 @@ const TREE_EXECUTABLE: u8 = 8;
 const TREE_ENTRY_MIN: usize = 1 + 1 + 1 + 1 + 32;
 /// The longest valid entry name: 255 Unicode scalars of up to 4 bytes.
 const TREE_NAME_MAX: usize = 255 * 4;
-/// A Tree envelope's bytes beside its entries; an entry's beside its name
-/// and target (40 with `"executable":false`, 39 with `true`); each target
-/// spelling's bytes. Exact (council s32 r2): the randomized test checks
-/// them against the encoder.
+/// A Tree envelope's bytes beside its entries; an entry's beside its name and
+/// target (40 with `"executable":false`, 39 with `true`); each target
+/// spelling's bytes. Exact: the randomized test checks them against the
+/// encoder.
 const TREE_ENVELOPE_BYTES: u64 = 278;
 const TREE_ENTRY_BYTES: u64 = 40;
 fn tree_target_bytes(kind: u8) -> Option<u64> {
@@ -144,12 +144,11 @@ pub(super) fn tree_binary_expanded_len(body: &[u8]) -> Option<u64> {
     Some(expanded.saturating_add(count.saturating_sub(1)))
 }
 
-/// Packs v4 (format 8, phase 3b, council s30): a Tree record's body. The
-/// record's id is its key; the body is the entry count, then per entry the
-/// length its name shares with the previous one, the rest of the name, a
-/// tag (target kind, executable bit) and the target's 32-byte digest. Names
-/// are in the Tree's order (strictly increasing bytes), so the encoding is
-/// one per Tree.
+/// A Tree record's body. The record's id is its key; the body is the
+/// entry count, then per entry the length its name shares with the previous
+/// one, the rest of the name, a tag (target kind, executable bit) and the
+/// target's 32-byte digest. Names are in the Tree's order (strictly increasing
+/// bytes), so the encoding is one per Tree.
 pub(super) fn encode_tree_binary(tree: &Tree) -> Vec<u8> {
     let entries = tree.entries();
     let mut out = Vec::with_capacity(4 + entries.len() * 40);
@@ -734,9 +733,9 @@ mod tree_binary_tests {
         StoreObjectId::Tree(tree.id().clone())
     }
 
-    /// Phase 3b: a binary Tree record decodes to the same Tree (every
-    /// target kind, executable bits, shared prefixes, non-ASCII names), its
-    /// bounds are its first and last names, and the empty Tree encodes too.
+    /// A binary Tree record decodes to the same Tree (every target kind,
+    /// executable bits, shared prefixes, non-ASCII names), its bounds are its
+    /// first and last names, and the empty Tree encodes too.
     #[test]
     fn binary_trees_round_trip() {
         for names in [
@@ -938,10 +937,9 @@ mod tree_binary_fuzz {
         Tree::new(entries).unwrap()
     }
 
-    /// Council s32: random valid Trees round-trip and bound their expansion;
-    /// random damage to their bodies (and random bodies) never panics, and
-    /// anything that decodes is exactly the Tree its id names, in its one
-    /// encoding.
+    /// Random valid Trees round-trip and bound their expansion; random damage
+    /// to their bodies (and random bodies) never panics, and anything that
+    /// decodes is exactly the Tree its id names, in its one encoding.
     #[test]
     fn binary_tree_decoding_holds_under_random_input() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -991,9 +989,9 @@ mod tree_binary_fuzz {
         }
     }
 
-    /// Council s32: a name longer than any valid name, rebuilt from shared
-    /// prefixes, is refused before it grows (the walk never holds more than
-    /// one bounded name).
+    /// A name longer than any valid name, rebuilt from shared prefixes, is
+    /// refused before it grows (the walk never holds more than one bounded
+    /// name).
     #[test]
     fn binary_tree_names_are_bounded_while_walking() {
         let mut body = Vec::new();
@@ -1014,7 +1012,7 @@ mod tree_binary_fuzz {
         let id = StoreObjectId::Tree(Tree::new(vec![]).unwrap().id().clone());
         assert!(decode_tree_binary(&id, &body).is_err());
         // A suffix length of u64::MAX after a valid first name: refused, no
-        // overflow (council s32 r2).
+        // overflow.
         let mut body = Vec::new();
         put_varint(&mut body, 2);
         put_varint(&mut body, 0);

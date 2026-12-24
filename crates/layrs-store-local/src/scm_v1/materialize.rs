@@ -126,10 +126,10 @@ pub trait MaterializationFaults {
     fn lease_time_ms(&self) -> io::Result<i64> {
         now_ms()
     }
-    /// Whether a small materialization may hold the exclusive Store
-    /// capability from its journal to its metadata commit (council s10, Q1).
-    /// Recipes that renew leases over virtual time, or let another process
-    /// take the Store between phases, answer false.
+    /// Whether a small materialization may hold the exclusive Store capability
+    /// from its journal to its metadata commit. Recipes that renew leases over
+    /// virtual time, or let another process take the Store between phases,
+    /// answer false.
     fn held_session(&self) -> bool {
         true
     }
@@ -139,23 +139,23 @@ pub trait MaterializationFaults {
     fn journaled(&self) -> bool {
         true
     }
-    /// The Step whose projection the transition writes, when the caller
-    /// knows it: the change index and its status view are then bound to it
-    /// (council s21 r1), not only to its projection's Tree.
+    /// The Step whose projection the transition writes, when the caller knows
+    /// it: the change index and its status view are then bound to it, not only
+    /// to its projection's Tree.
     fn target_step(&self) -> Option<&layrs_core::scm::StepId> {
         None
     }
 }
 
-/// Paths a held session may cover (council s10, Q1).
+/// Paths a held session may cover.
 const HELD_MAX_PATHS: usize = 64;
 /// Bytes (originals and new files together) a held session may cover.
 const HELD_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Whether a materialization is small enough to hold the exclusive Store
-/// capability through its phases (council s10, Q1): at most `HELD_MAX_PATHS`
-/// paths, regular files only, no file replaced by a directory or the
-/// reverse, and at most `HELD_MAX_BYTES` of originals and new files.
+/// capability through its phases: at most `HELD_MAX_PATHS` paths, regular files
+/// only, no file replaced by a directory or the reverse, and at most
+/// `HELD_MAX_BYTES` of originals and new files.
 fn held_scope(paths: &[&str], prior: &ByPath<'_>, next: &ByPath<'_>) -> bool {
     if paths.is_empty() || paths.len() > HELD_MAX_PATHS {
         return false;
@@ -366,8 +366,8 @@ pub fn apply_checkout_with_sources_bound_metadata(
         return Err(error("checkout identity changed"));
     }
     // A first materialization into a folder holding only `.layrs` writes in
-    // place (council r5, D2): emptiness, proven again under the journal,
-    // replaces the per-path precheck, as every path is new.
+    // place: emptiness, proven again under the journal, replaces the per-path
+    // precheck, as every path is new.
     let fresh =
         prior.is_empty() && !next.is_empty() && fresh::is_fresh(&pinned_checkout, checkout.root())?;
     if fresh {
@@ -512,20 +512,20 @@ pub fn apply_checkout_with_sources_bound_metadata(
     let sync = |directory: &PinnedDirectory| {
         if ordered { Ok(()) } else { directory.sync() }
     };
-    // An existing checkout's files are staged BEFORE its journal (council s4,
-    // Q1), so the journal is written directly applying with the evidence of
-    // every staged file, in the session that validates the batch. Checkout
-    // files are a projection of content that is already durable in the CAS
-    // (or, for a received graph, installed durably before the commit).
-    // Git-like contract (decided 2026-11-04): staged files are NOT flushed one
-    // by one. Each staged file's identity is journaled, so after a crash a
-    // file of ours whose bytes did not reach the disk is recognised: before
-    // the commit it is quarantined like any installed leaf, after the commit
-    // it is kept and shows as a working change. Originals moved in phase one
-    // keep their per-move syncs, except on one NTFS volume where the journal
-    // orders them and one barrier precedes the metadata commit (`ordered`).
-    // A staging failure (missing or corrupt source, disk full) touched no
-    // checkout path and wrote no journal: its attempt folder is removed.
+    // An existing checkout's files are staged BEFORE its journal, so the
+    // journal is written directly applying with the evidence of every staged
+    // file, in the session that validates the batch. Checkout files are a
+    // projection of content that is already durable in the CAS (or, for a
+    // received graph, installed durably before the commit). Git-like contract
+    // (decided 2026-11-04): staged files are NOT flushed one by one. Each
+    // staged file's identity is journaled, so after a crash a file of ours
+    // whose bytes did not reach the disk is recognised: before the commit it is
+    // quarantined like any installed leaf, after the commit it is kept and
+    // shows as a working change. Originals moved in phase one keep their
+    // per-move syncs, except on one NTFS volume where the journal orders them
+    // and one barrier precedes the metadata commit (`ordered`). A staging
+    // failure (missing or corrupt source, disk full) touched no checkout path
+    // and wrote no journal: its attempt folder is removed.
     let (mut prestaged, mut evidence) = if fresh {
         (None, None)
     } else {
@@ -540,9 +540,9 @@ pub fn apply_checkout_with_sources_bound_metadata(
             end_staging();
         }
         match staging.and_then(|staged| {
-            // The attempt's own folder is always durable (its entry too)
-            // before the journal is applying: recovery of an applying
-            // journal needs it (council s2 r2).
+            // The attempt's own folder is always durable (its entry too) before
+            // the journal is applying: recovery of an applying journal needs
+            // it.
             let folders = [&backup, &backups, &metadata, store_dir];
             let folders = &folders[..if ordered { 2 } else { 4 }];
             crate::in_parallel(folders, 1, |folder| folder.sync())?;
@@ -567,11 +567,11 @@ pub fn apply_checkout_with_sources_bound_metadata(
         worktree.filesystem_identity().to_owned(),
     );
     let journal_committed = std::cell::Cell::new(false);
-    // A small materialization of an existing checkout holds the exclusive
-    // Store capability its journal takes until its metadata commits (council
-    // s10, Q1): one session, one validation, no lease renewal (nobody else
-    // can take the Store meanwhile). Staging, which reads the Store, ended
-    // above. Everything else keeps the lease path.
+    // A small materialization of an existing checkout holds the exclusive Store
+    // capability its journal takes until its metadata commits: one session, one
+    // validation, no lease renewal (nobody else can take the Store meanwhile).
+    // Staging, which reads the Store, ended above. Everything else keeps the
+    // lease path.
     let held = !fresh && faults.held_session() && held_scope(&paths, &prior, &next);
     if held {
         crate::perf::count("materialize.held_session", 1);
@@ -592,7 +592,7 @@ pub fn apply_checkout_with_sources_bound_metadata(
         connection.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
         let connection = std::sync::Mutex::new(connection);
         let cas = NativeCas::open_exclusive(&store).map_err(error)?;
-        // A writer's reads: positive evidence only (council s17, B1a).
+        // A writer's reads: positive evidence only.
         let reader = NativeTransactionalScmReader::new(&connection, &cas)
             .map_err(error)?
             .with_positive_evidence();
@@ -696,7 +696,7 @@ pub fn apply_checkout_with_sources_bound_metadata(
                 .pragma_update(None, "synchronous", "FULL")
                 .map_err(error)?;
         }
-        // The journal is created on the same writer (council s3, D2).
+        // The journal is created on the same writer.
         let mut journal = NativeRecovery::with_writer(&store, connection, cas);
         // Another failed or pending checkout write must be recovered first.
         if journal
@@ -1017,10 +1017,9 @@ pub fn apply_checkout_with_sources_bound_metadata(
     let closer = close_in_background(staged.into_values().collect());
     faults.check(MaterializationPoint::BeforeMetadata)?;
     let metadata = crate::perf::span("materialize.metadata_and_complete");
-    // The metadata transaction itself checks the permit, the `applying`
-    // state, the batch digest and that no lease expired or was released,
-    // which is stronger than a heartbeat: renew only when one is due
-    // (council r5, D3).
+    // The metadata transaction itself checks the permit, the `applying` state,
+    // the batch digest and that no lease expired or was released, which is
+    // stronger than a heartbeat: renew only when one is due.
     lease.tick()?;
     let results = paths
         .iter()
@@ -1036,9 +1035,9 @@ pub fn apply_checkout_with_sources_bound_metadata(
         .map_err(error)?;
     let completion_evidence =
         serde_json::json!({"oldOperation":active,"newOperation":target,"verified":true});
-    // The metadata and the completed journal commit in one transaction (council
-    // s2 r1, B2): a crash leaves either the old state with an Applying
-    // journal, or the new state with a completed one.
+    // The metadata and the completed journal commit in one transaction: a crash
+    // leaves either the old state with an Applying journal, or the new state
+    // with a completed one.
     let completion = super::repository::MaterializationCompletion {
         leases: lease.leases.clone(),
         evidence: completion_evidence.clone(),
@@ -1064,9 +1063,8 @@ pub fn apply_checkout_with_sources_bound_metadata(
                 let _span = crate::perf::span("materialize.change_index");
                 let index = super::change_index::ChangeIndex::load(store_root, worktree_id);
                 if let Some(mut index) = index {
-                    // Entries written against the prior projection (council
-                    // s3, D1) are resolved by it, then the index is bound to
-                    // the new one.
+                    // Entries written against the prior projection are resolved
+                    // by it, then the index is bound to the new one.
                     index.resolve(before);
                     let digest = super::change_index::projection_digest(after);
                     record_index(index, store_root, &paths, proven, |index| {
@@ -1168,10 +1166,9 @@ fn record_index(
 /// Journal of an existing checkout's write, staged after its journal
 /// (older attempts; still recovered).
 const CHECKOUT_WRITE: &str = "layrs.checkout-write.v1";
-/// Journal of an existing checkout's write staged before it (council s4,
-/// Q1), its attempt folder named after the Worktree. A binary that knows
-/// only v1 leaves it pending (captures refuse) instead of looking for the
-/// folder under the other name.
+/// Journal of an existing checkout's write staged before it, its attempt folder
+/// named after the Worktree. A binary that knows only v1 leaves it pending
+/// (captures refuse) instead of looking for the folder under the other name.
 const CHECKOUT_WRITE_STAGED_FIRST: &str = "layrs.checkout-write.v2";
 
 /// Journals of `batch` already recorded for `worktree` (its attempts).
@@ -1252,10 +1249,9 @@ fn journaled_attempt_folders(
     Ok(names)
 }
 
-/// Best effort, for a retired Worktree (`room drop`): its attempt folders
-/// that no journal names, staged by a process stopped before writing its
-/// journal (council s5 r2). Skipped while another process holds the
-/// Worktree's checkout lock.
+/// Best effort, for a retired Worktree (`room drop`): its attempt folders that
+/// no journal names, staged by a process stopped before writing its journal.
+/// Skipped while another process holds the Worktree's checkout lock.
 pub fn sweep_retired_attempts(
     store_root: &Path,
     store_identity: &str,
@@ -1399,8 +1395,8 @@ struct BackupSeal {
 impl BackupSeal {
     fn of(leaf: &PinnedLeaf) -> Option<Self> {
         let Some(file) = leaf.regular_file() else {
-            // A symlink never changes in place: its identity and target
-            // length seal it (council s21 r2, else its backup is kept).
+            // A symlink never changes in place: its identity and target length
+            // seal it.
             return Some(Self {
                 identity: leaf.any_identity_token(),
                 length: leaf.link_target().ok()??.len() as u64,
@@ -1521,7 +1517,7 @@ fn stage_all<'a>(
     next: &ByPath<'a>,
     sources: &mut CheckoutSources<'_>,
 ) -> io::Result<Staged<'a>> {
-    // Each staged file stays open until the commit (council s21 r2).
+    // Each staged file stays open until the commit.
     crate::secure_fs::raise_open_file_limit();
     let jobs: Vec<sources::StageJob<'_>> = paths
         .iter()
@@ -1632,10 +1628,9 @@ fn touched_paths_match(
             {
                 return Ok(false);
             }
-            // Without a capture first (council s10, Q2), the directory may
-            // also hold untracked or ignored entries: refused before any
-            // journal, as git refuses, instead of failing to remove it after
-            // the originals moved (council s11 r1).
+            // Without a capture first, the directory may also hold untracked or
+            // ignored entries: refused before any journal, as git refuses,
+            // instead of failing to remove it after the originals moved.
             if tracked_below(path) {
                 only_removed_tracked_below(root, path, paths, prior)?;
             }
@@ -1652,11 +1647,10 @@ fn touched_paths_match(
     Ok(true)
 }
 
-/// Every leaf under `directory` (which a new leaf replaces) is a tracked
-/// path this transition removes, and every folder under it holds one: the
-/// obstruction pass removes exactly the parents of removed tracked paths.
-/// Any other entry, an empty untracked folder included, refuses before any
-/// journal (council s11 r3).
+/// Every leaf under `directory` (which a new leaf replaces) is a tracked path
+/// this transition removes, and every folder under it holds one: the
+/// obstruction pass removes exactly the parents of removed tracked paths. Any
+/// other entry, an empty untracked folder included, refuses before any journal.
 fn only_removed_tracked_below(
     root: &Path,
     directory: &str,
@@ -2073,8 +2067,8 @@ pub fn recover_checkout_bound_metadata(
                     let name = format!("{}-attempt-{attempt}", digest.replace(':', "-"));
                     // Staged before their journal, attempts are named after
                     // their Worktree (swept under its checkout lock).
-                    // (`worktreePrefixed`: unreleased v1 journals of the
-                    // same order, council s5 r2.)
+                    // (`worktreePrefixed`: unreleased v1 journals of the same
+                    // order)
                     if record.payload["schema"] == CHECKOUT_WRITE_STAGED_FIRST
                         || record.payload.get("worktreePrefixed")
                             == Some(&serde_json::Value::Bool(true))
@@ -2375,8 +2369,8 @@ mod held_scope_tests {
         }
     }
 
-    /// The held session's bounds (council s10, Q1): past any of them, or on
-    /// a file/directory switch, a materialization takes the lease path.
+    /// The held session's bounds: past any of them, or on a file/directory
+    /// switch, a materialization takes the lease path.
     #[test]
     fn held_scope_bounds() {
         let names: Vec<String> = (0..65).map(|n| format!("f{n:02}")).collect();

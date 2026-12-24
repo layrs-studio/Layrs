@@ -119,12 +119,11 @@ pub(super) fn require_budget(resource: &'static str, actual: usize, limit: usize
     }
 }
 
-/// The complete resolver's bounds on the history it loads. Debug builds
-/// lower them with `LAYRS_TEST_HISTORY_LIMIT`, so tests reach histories
-/// beyond them (where only the bounded resolver can admit; council s23
-/// review r2) in a few dozen Steps.
+/// The complete resolver's bounds on the history it loads. Debug builds lower
+/// them with `LAYRS_TEST_HISTORY_LIMIT`, so tests reach histories beyond them
+/// (where only the bounded resolver can admit) in a few dozen Steps.
 fn history_limit(bound: usize) -> usize {
-    // Read once per process (council s23 review r3).
+    // Read once per process.
     #[cfg(debug_assertions)]
     {
         static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();

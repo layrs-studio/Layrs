@@ -1,6 +1,6 @@
-//! The keys of a registered pack (council s17, B1b): what lets a Store with
-//! an unreadable pack still answer "absent" for the keys that pack never
-//! held, and what a later exact repair proves a rebuilt pack against.
+//! The keys of a registered pack: what lets a Store with an unreadable pack
+//! still answer "absent" for the keys that pack never held, and what a later
+//! exact repair proves a rebuilt pack against.
 //!
 //! Written once, in the transaction that registers the pack (a pack that is
 //! lost can no longer give them), from what the pack builder holds when it
@@ -26,8 +26,8 @@ pub(crate) const CHUNK_ALIAS_TAG: u8 = 0x01;
 pub(crate) const MANIFEST_ALIAS_TAG: u8 = 0x02;
 pub(crate) const FILEID_SECTION_TAG: u8 = 0x03;
 pub(crate) const FILE_RECORD_TAG: u8 = 0x04;
-/// A Space with history records in the pack (packs v4): a Space query
-/// beside an unreadable pack that may hold one fails closed (council s27).
+/// A Space with history records in the pack: a Space query beside an unreadable
+/// pack that may hold one fails closed.
 pub(crate) const SPACE_HISTORY_TAG: u8 = 0x05;
 
 /// The parameter new rows use: about 21.5 bits per key, one false "may
@@ -75,7 +75,7 @@ pub(crate) enum Ordinal<'a> {
         file_id: &'a [u8; 32],
         manifest_id: &'a [u8; 32],
     },
-    /// A history record (packs v4): its key, sequence and Space.
+    /// A history record: its key, sequence and Space.
     History {
         kind_code: u8,
         id: &'a [u8; 32],

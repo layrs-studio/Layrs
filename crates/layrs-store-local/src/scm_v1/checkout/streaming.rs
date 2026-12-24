@@ -11,8 +11,8 @@ pub type Trust<'t> = dyn Fn(&str, &fs::Metadata) -> Option<TrustedFile> + Sync +
 /// (antivirus scan on first open) keep scaling. Four balances both.
 const HASH_THREADS: usize = 4;
 
-/// At most `HASH_THREADS` files hashed at once across the parallel subtrees
-/// of one walk (council s5 r1).
+/// At most `HASH_THREADS` files hashed at once across the parallel subtrees of
+/// one walk.
 struct HashSlots {
     free: std::sync::Mutex<usize>,
     released: std::sync::Condvar,
@@ -54,10 +54,10 @@ impl Drop for HashSlot<'_> {
 }
 
 /// Subtrees walked at once: up to eight, and never more than the process's
-/// open-file limit allows. A walk keeps at most its chain of directories
-/// (one per level, `max_depth` at most), a batch of completed directories
-/// and a few files open; all walks together stay within half the limit
-/// (council s5 r2). Windows handles have no such low limit.
+/// open-file limit allows. A walk keeps at most its chain of directories (one
+/// per level, `max_depth` at most), a batch of completed directories and a few
+/// files open; all walks together stay within half the limit. Windows handles
+/// have no such low limit.
 fn subtree_threads(subtrees: usize, max_depth: usize) -> usize {
     walkers_within(crate::parallelism(), subtrees, max_depth, open_file_limit())
 }
@@ -125,10 +125,10 @@ fn is_stopped(error: &io::Error) -> bool {
         .is_some_and(|inner| inner.is::<WalkStopped>())
 }
 
-/// A root subdirectory walked on its own: its name, its path on disk and in
-/// the checkout, and its listing metadata. It is opened (relative to the
-/// pinned root) only when its walk starts, so open handles stay bounded by
-/// the walks in progress, not by the width of the root (council s5 r1).
+/// A root subdirectory walked on its own: its name, its path on disk and in the
+/// checkout, and its listing metadata. It is opened (relative to the pinned
+/// root) only when its walk starts, so open handles stay bounded by the walks
+/// in progress, not by the width of the root.
 type Subtree = (String, std::path::PathBuf, String, fs::Metadata);
 
 impl CheckoutReader {
@@ -213,21 +213,19 @@ impl CheckoutReader {
         )
     }
 
-    /// As `capture_streaming_trusting`, accepting the first complete pass
-    /// (council r5, D4): for a capture that only records content, as git
-    /// add does. Every hashed file is still one stable observation, every
-    /// pinned directory's identity is checked again, an unstable pass is
-    /// retried, and every Tree is built and checked; but directories are not
-    /// listed a second time (council s13 Q3, git's trade-off): an entry
-    /// created or removed in a directory while it is read may be recorded or
-    /// not, and the next capture sees it. Every capture that records content
-    /// uses it (`step`, `room step`, `init`, and the captures before a Layer
-    /// switch, an Operation, publication or reception). Nothing is deleted or
-    /// replaced on the strength of such a capture: a later materialization
-    /// checks every path it touches against its expected content and refuses
-    /// untracked entries in its way (council s14 r1). Never use it for the
-    /// verification preceding a deletion or replacement, which relists and
-    /// asks for two equal passes.
+    /// As `capture_streaming_trusting`, accepting the first complete pass: for
+    /// a capture that only records content, as git add does. Every hashed file
+    /// is still one stable observation, every pinned directory's identity is
+    /// checked again, an unstable pass is retried, and every Tree is built and
+    /// checked; but directories are not listed a second time: an entry created
+    /// or removed in a directory while it is read may be recorded or not, and
+    /// the next capture sees it. Every capture that records content uses it
+    /// (`step`, `room step`, `init`, and the captures before a Layer switch, an
+    /// Operation, publication or reception). Nothing is deleted or replaced on
+    /// the strength of such a capture: a later materialization checks every
+    /// path it touches against its expected content and refuses untracked
+    /// entries in its way. Never use it for the verification preceding a
+    /// deletion or replacement, which relists and asks for two equal passes.
     pub fn capture_streaming_trusting_single_pass(
         &self,
         limits: CheckoutLimits,
@@ -415,12 +413,12 @@ impl CheckoutReader {
         drop(sort_span);
         let _validate_span = crate::perf::span("scan.validate");
         // A pass equal to the expected projection (read from an admitted Step,
-        // where it was validated) is representable; any other is validated:
-        // its paths, lengths and symlink targets here, only what it adds to
-        // the expected one when there is one. No Tree is built: a capture
-        // that records (`init`, a step) builds and checks every Tree itself
-        // (its snapshot) before recording anything, so building them here
-        // too cost a second whole-checkout pass (council s20).
+        // where it was validated) is representable; any other is validated: its
+        // paths, lengths and symlink targets here, only what it adds to the
+        // expected one when there is one. No Tree is built: a capture that
+        // records (`init`, a step) builds and checks every Tree itself (its
+        // snapshot) before recording anything, so building them here too cost a
+        // second whole-checkout pass.
         match expected {
             Some(expected) if expected == scan.entries.as_slice() => {}
             Some(expected) => {
@@ -441,11 +439,9 @@ impl CheckoutReader {
 /// How a trusting capture reads the folder.
 #[derive(Clone, Copy)]
 struct Passes {
-    /// The first complete pass is accepted (council r5, D4).
+    /// The first complete pass is accepted.
     single: bool,
-    /// Every completed directory is listed again and must be unchanged
-    /// (kept wherever a deletion or replacement depends on the result:
-    /// council s13 Q3).
+    /// Every completed directory is listed again and must be unchanged.
     relist: bool,
 }
 
@@ -506,8 +502,8 @@ struct StreamScan<'a> {
     hash_threads: usize,
     /// Shared by the parallel subtrees of one walk.
     hash_slots: Option<&'a HashSlots>,
-    /// Small files are hashed as one `whole` chunk (Store format 7).
-    /// The expected projection, when the Store holds its content
+    /// Small files are hashed as one `whole` chunk. The expected projection,
+    /// when the Store holds its content
     /// (`CheckoutReader::with_expected_stored`).
     stored: Option<SortedPaths<'a>>,
     /// Folders already listed (`CheckoutReader::with_listings`).
@@ -1226,8 +1222,8 @@ fn hash_file(
 /// the listing, the pass is unstable (retried), as a fresh stat would have
 /// classified it differently; any other failure is reported unchanged.
 ///
-/// An entry gone since the listing (a folder deleted while the walk ran)
-/// is the same kind of change: the pass is retried (council s5 r2).
+/// An entry gone since the listing (a folder deleted while the walk ran) is the
+/// same kind of change: the pass is retried.
 fn retype_error(error: io::Error, full: &Path, listed: &fs::Metadata) -> io::Error {
     match fs::symlink_metadata(full) {
         Ok(fresh) if fresh.file_type() != listed.file_type() => unstable(),

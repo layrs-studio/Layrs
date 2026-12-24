@@ -1,6 +1,6 @@
-//! Persistent cache of checkout projections (council r4, B2), keyed by root
-//! Tree: `status`, `step` and transitions need not re-read a Step's Trees and
-//! file lengths on every command.
+//! Persistent cache of checkout projections, keyed by root Tree: `status`,
+//! `step` and transitions need not re-read a Step's Trees and file lengths on
+//! every command.
 //!
 //! A projection is a pure function of its root Tree (content-addressed, and
 //! each FileId fixes its length), so a cached value never goes stale and a
@@ -23,22 +23,22 @@
 //! 3. The packs its entries name: their count, then each one's 32-byte
 //!    registered digest.
 //! 4. The form: complete (0) or delta (1).
-//! 5. A complete projection: its entries, sorted by path (ADR 0028, compact).
+//! 5. A complete projection: its entries, sorted by path.
 //!    Each holds its path as the byte count it shares with the previous path
 //!    plus its own suffix (varints), a kind byte, and then:
-//!    - a File (plain or executable) its Store holds as a file record of a
-//!      large pack: that pack's position in the table and the record's
-//!      ordinal (varints; `FileRefs`). The record gives the FileId and
-//!      length exactly, and a pack no longer registered leaves the value
-//!      unreadable (removed, then read from the Store again);
-//!    - any other File: the 32-byte FileId digest and the length (varint);
-//!    - a symlink: its target.
+//!  - a File (plain or executable) its Store holds as a file record of a large
+//!      pack: that pack's position in the table and the record's ordinal
+//!      (varints; `FileRefs`). The record gives the FileId and length exactly,
+//!      and a pack no longer registered leaves the value unreadable (removed,
+//!      then read from the Store again);
+//!  - any other File: the 32-byte FileId digest and the length (varint);
+//!  - a symlink: its target.
 //!
-//!    A delta: the root Tree of the complete projection it applies to and that
-//!    file's own checksum (so it applies to those exact bytes only), then the
-//!    paths it removes or sets, sorted, encoded as entries where a removed
-//!    path has kind 0. Successive projections differ by a few paths: each is
-//!    a few bytes, not another copy of every FileId.
+//!  A delta: the root Tree of the complete projection it applies to and that
+//! file's own checksum (so it applies to those exact bytes only), then the
+//! paths it removes or sets, sorted, encoded as entries where a removed path
+//! has kind 0. Successive projections differ by a few paths: each is a few
+//! bytes, not another copy of every FileId.
 //! 6. The blake3 checksum of everything before it.
 use super::checkout::{CheckoutProjectionContent, CheckoutProjectionEntry};
 use super::derived_cache::{Access, Projections};
@@ -151,8 +151,8 @@ pub fn load(
             // Sound for a caller with the Store's positions: kept.
             return None;
         }
-        // Removed, then forgotten (council s9 r3): a read that saw the value
-        // began before the forget, so it cannot remember it again.
+        // Removed, then forgotten: a read that saw the value began before the
+        // forget, so it cannot remember it again.
         if stored {
             // Through a writer: readers' connections are read-only.
             drop(cache);
@@ -197,15 +197,15 @@ fn read(
     if quarantined(root_tree) {
         return None;
     }
-    // Taken before the read: bytes read before a projection is forgotten
-    // are never remembered after it (council s9 r2).
+    // Taken before the read: bytes read before a projection is forgotten are
+    // never remembered after it.
     let generation = memo_generation().load(std::sync::atomic::Ordering::Acquire);
     let fetched = {
         let _span = crate::perf::span("projection_cache.read_file");
         cache.fetch(root_tree.as_str(), MAX_BYTES)
     };
-    // A value there, or a damaged one, is removed if it fails; one the
-    // database could not answer (busy) is kept (council s12 r3).
+    // A value there, or a damaged one, is removed if it fails; one the database
+    // could not answer (busy) is kept.
     *stored = matches!(
         fetched,
         Ok(Some(_)) | Err(super::derived_cache::Unread::Malformed)
@@ -271,9 +271,8 @@ fn verified_complete() -> &'static std::sync::Mutex<Option<Verified>> {
 /// checksum was verified, only one projection per process, and only up to
 /// `REMEMBERED_MAX_BYTES` (a larger one is read again).
 fn remember_complete(root_tree: &TreeId, checksum: [u8; 32], bytes: Vec<u8>, generation: u64) {
-    // A quarantined root is never remembered (council s12 r3); one
-    // quarantined after this check was forgotten after it, which the
-    // generation below catches.
+    // A quarantined root is never remembered; one quarantined after this check
+    // was forgotten after it, which the generation below catches.
     if quarantined(root_tree) {
         return;
     }
@@ -294,8 +293,8 @@ fn remember_complete(root_tree: &TreeId, checksum: [u8; 32], bytes: Vec<u8>, gen
     }
 }
 
-/// Forgets the remembered projection of `root_tree` (council s9 r1): a
-/// projection removed as wrong must not keep answering its deltas.
+/// Forgets the remembered projection of `root_tree`: a projection removed as
+/// wrong must not keep answering its deltas.
 fn forget_complete(root_tree: &TreeId) {
     let mut last = verified_complete()
         .lock()
@@ -315,7 +314,7 @@ fn last_complete(root_tree: &TreeId, checksum: &[u8; 32]) -> Option<std::sync::A
     let mut last = verified_complete().lock().ok()?;
     let (tree, sum, bytes, read_at) = last.as_ref()?;
     if read_at.elapsed() >= REMEMBERED_FOR {
-        // Expired: a long-lived process does not keep it (council s9 r3).
+        // Expired: a long-lived process does not keep it.
         *last = None;
         return None;
     }
@@ -588,12 +587,11 @@ pub fn save(
 }
 
 /// Replaces the cached projection of `root_tree` (found to differ from its
-/// recomputation) with `entries`, a complete form written in one upsert
-/// (council s12 r1, r2). The root is quarantined in this process first: it
-/// is never read again here (nor a delta through it) until the replacement
-/// is written. Another process may still read the wrong value until then,
-/// as when a removed cache file could not be deleted; its own sampling
-/// catches it the same way.
+/// recomputation) with `entries`, a complete form written in one upsert. The
+/// root is quarantined in this process first: it is never read again here (nor
+/// a delta through it) until the replacement is written. Another process may
+/// still read the wrong value until then, as when a removed cache file could
+/// not be deleted; its own sampling catches it the same way.
 pub fn replace(
     store_root: &Path,
     root_tree: &TreeId,
@@ -604,8 +602,8 @@ pub fn replace(
     if let Ok(mut quarantined) = quarantine().lock() {
         quarantined.insert(root_tree.clone());
     }
-    // Forgotten after the quarantine (council s9 r3): no read of the wrong
-    // bytes can be remembered again.
+    // Forgotten after the quarantine: no read of the wrong bytes can be
+    // remembered again.
     forget_complete(root_tree);
     // `record` lifts the quarantine once the replacement is written.
     for _ in 0..3 {
@@ -629,9 +627,9 @@ fn quarantined(root_tree: &TreeId) -> bool {
         .map_or(true, |quarantined| quarantined.contains(root_tree))
 }
 
-/// Writes the projection; whether it is recorded. A replacement is always
-/// a complete form: it never reads a delta base, which may be the very value
-/// it replaces (council s12 r2).
+/// Writes the projection; whether it is recorded. A replacement is always a
+/// complete form: it never reads a delta base, which may be the very value it
+/// replaces.
 fn record(
     store_root: &Path,
     root_tree: &TreeId,
@@ -649,8 +647,7 @@ fn record(
     let Some(cache) = Projections::open(store_root, Access::Create) else {
         return false;
     };
-    // A root this process found wrong is written again, never kept by a
-    // touch (council s12 r3).
+    // A root this process found wrong is written again, never kept by a touch.
     let quarantined_root = quarantined(root_tree);
     let replacing = replacing || quarantined_root;
     if !replacing && cache.touch(root_tree.as_str()) {
@@ -663,15 +660,15 @@ fn record(
     };
     let mut packs: Vec<[u8; 32]> = Vec::new();
     let mut form = Vec::with_capacity(16 + entries.len() * 16);
-    // Taken before the base is read (council s9 r2, s12 r1): bytes read
-    // before a projection is forgotten are never remembered after it.
+    // Taken before the base is read: bytes read before a projection is
+    // forgotten are never remembered after it.
     let generation = memo_generation().load(std::sync::atomic::Ordering::Acquire);
     let delta = (!replacing)
         .then(|| cache.newest_complete(MAX_BYTES, refs.is_some()))
         .flatten()
         .and_then(|(base_root, base_seq, bytes)| {
             let base_root = TreeId::parse(base_root).ok()?;
-            // Never a base this process found wrong (council s12 r3).
+            // Never a base this process found wrong.
             if quarantined(&base_root) {
                 return None;
             }
@@ -736,7 +733,7 @@ fn record(
         Ok(true) => {}
         // The complete projection it applies to was removed or changed
         // meanwhile (maintenance's trim, another writer): written complete
-        // instead (council s37).
+        // instead.
         Ok(false) if !replacing => {
             drop(cache);
             return record(store_root, root_tree, projection_tree, entries, refs, true);
@@ -886,9 +883,8 @@ fn prune(cache: &Projections, kept: &str) {
             removed_complete.push(row);
         }
     }
-    // Deltas first, then the complete projections, each only while it is
-    // as read and no delta applies to it (`remove_unused`, council s37): a
-    // value written or touched since stays.
+    // Deltas first, then the complete projections, each only while it is as
+    // read and no delta applies to it: a value written or touched since stays.
     for row in removed_deltas.into_iter().chain(removed_complete) {
         cache.remove_unused(&row.root, row.seq);
     }
@@ -900,13 +896,12 @@ pub(crate) fn newest_seq(store_root: &Path) -> Option<i64> {
     Projections::open(store_root, Access::Write)?.newest_seq()
 }
 
-/// Maintenance (council s36, A), as `git gc` keeps only the index: removes
-/// the projections recorded at or before sequence `through` whose root is
-/// not `needed` (the Trees Worktrees and Rooms stand on, read after
-/// `through`) and that no kept delta applies to. A value written or touched
-/// since `through` stays, and so does the complete projection it applies
-/// to. Best effort: a removed projection is read from the Store when
-/// needed. How many were removed.
+/// Maintenance, as `git gc` keeps only the index: removes the projections
+/// recorded at or before sequence `through` whose root is not `needed` (the
+/// Trees Worktrees and Rooms stand on, read after `through`) and that no kept
+/// delta applies to. A value written or touched since `through` stays, and so
+/// does the complete projection it applies to. Best effort: a removed
+/// projection is read from the Store when needed. How many were removed.
 pub(crate) fn trim(
     store_root: &Path,
     needed: &std::collections::BTreeSet<String>,
@@ -924,9 +919,9 @@ pub(crate) fn trim(
         .filter_map(|row| row.base.as_deref())
         .collect();
     let mut removed = 0;
-    // Deltas first, then the complete projections, each only if no delta
-    // still applies to it (`remove_unused`, in one statement): a delta
-    // recorded meanwhile keeps its base (council s37).
+    // Deltas first, then the complete projections, each only if no delta still
+    // applies to it (`remove_unused`, in one statement): a delta recorded
+    // meanwhile keeps its base.
     for deltas in [true, false] {
         for row in &rows {
             if row.base.is_some() != deltas || kept(row) || bases.contains(row.root.as_str()) {
@@ -945,8 +940,8 @@ pub(crate) fn trim(
 
 /// Forgets a cached projection found to differ from its recomputation.
 pub fn remove(store_root: &Path, root_tree: &TreeId) {
-    // Removed, then forgotten (council s9 r3): a read that saw the value
-    // began before the forget, so it cannot remember it again.
+    // Removed, then forgotten: a read that saw the value began before the
+    // forget, so it cannot remember it again.
     if let Some(cache) = Projections::open(store_root, Access::Write) {
         cache.remove(root_tree.as_str());
     }
@@ -1224,11 +1219,10 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Against a trim running beside other writers (council s37): a delta
-    /// is written only while its base is recorded, a complete projection a
-    /// recorded delta applies to is never removed, a value touched since
-    /// the trim read it stays, and a sequence is never reused after the
-    /// newest value goes.
+    /// Against a trim running beside other writers: a delta is written only
+    /// while its base is recorded, a complete projection a recorded delta
+    /// applies to is never removed, a value touched since the trim read it
+    /// stays, and a sequence is never reused after the newest value goes.
     #[test]
     fn a_trim_and_concurrent_writers_keep_every_delta_its_base() {
         let root = std::env::temp_dir().join(format!(
@@ -1301,9 +1295,9 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Two writers on their own connections (council s37): each sequence is
-    /// given and applied in one write transaction, so every row has its own
-    /// and the clock holds the newest.
+    /// Two writers on their own connections: each sequence is given and applied
+    /// in one write transaction, so every row has its own and the clock holds
+    /// the newest.
     #[test]
     fn concurrent_writers_take_distinct_sequences() {
         let root = std::env::temp_dir().join(format!(
@@ -1338,9 +1332,9 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Maintenance's trim (council s36, A) keeps the needed projections and
-    /// the complete ones their deltas apply to, and whatever was written or
-    /// touched after the sequence it read first; it removes the rest.
+    /// Maintenance's trim keeps the needed projections and the complete ones
+    /// their deltas apply to, and whatever was written or touched after the
+    /// sequence it read first; it removes the rest.
     #[test]
     fn a_trim_keeps_what_worktrees_stand_on_and_what_came_after() {
         let root = std::env::temp_dir().join(format!(
@@ -1388,7 +1382,7 @@ mod tests {
     }
 
     /// A complete projection removed as wrong no longer answers the deltas
-    /// bound to it from this process's memory (council s9 r1).
+    /// bound to it from this process's memory.
     #[test]
     fn a_removed_base_no_longer_answers_its_deltas() {
         let root = std::env::temp_dir().join(format!(
@@ -1485,9 +1479,9 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A replacement is a complete form written without reading a base
-    /// (the replaced value may be that base): deltas bound to the replaced
-    /// bytes no longer apply (council s12 r2).
+    /// A replacement is a complete form written without reading a base (the
+    /// replaced value may be that base): deltas bound to the replaced bytes no
+    /// longer apply.
     #[test]
     fn a_replaced_base_is_complete_and_its_deltas_no_longer_apply() {
         let root = std::env::temp_dir().join(format!(
@@ -1520,10 +1514,9 @@ mod tests {
     }
 
     /// A replacement that cannot be written (the database held by another
-    /// connection) leaves its root quarantined in this process: neither it
-    /// nor a delta through it answers, an unrelated save does not take it as
-    /// a base, and the next save of that root writes it again (council s12
-    /// r3).
+    /// connection) leaves its root quarantined in this process: neither it nor
+    /// a delta through it answers, an unrelated save does not take it as a
+    /// base, and the next save of that root writes it again.
     #[test]
     fn a_failed_replacement_keeps_its_root_out_of_reach() {
         let root = std::env::temp_dir().join(format!(

@@ -128,7 +128,7 @@ impl CompositeAdmissionResolver<'_> {
         let mut seen = BTreeSet::new();
         let mut pending = vec![StoreObjectId::Tree(result.root_tree_id().clone())];
         // Beside an unreadable pack a durable Tree does not prove its Files
-        // closed (council s18 r2).
+        // closed.
         let durable_proves = self.reader.durable_admission_proves_closure()?;
         while let Some(id) = pending.pop() {
             if !seen.insert(id.clone()) {
@@ -168,8 +168,8 @@ impl CompositeAdmissionResolver<'_> {
                                 pending.push(StoreObjectId::Conflict(conflict_id.clone()))
                             }
                             TreeEntryTarget::File { file_id } => {
-                                // Proven closed from the bitmaps (council
-                                // s13 Q2): existence is all this asks.
+                                // Proven closed from the bitmaps: existence is
+                                // all this asks.
                                 if !durable && !self.durably_closed(file_id, space) {
                                     self.admissible_manifest_for_file(file_id, space)?
                                         .ok_or_else(|| rejected("Weave File closure missing"))?;

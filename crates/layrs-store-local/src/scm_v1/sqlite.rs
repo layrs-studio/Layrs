@@ -482,19 +482,17 @@ pub(crate) fn open_writer_existing_no_mutation(
     Ok(connection)
 }
 
-/// The session settings of a writer on an exclusively locked Store (council
-/// s3, D2). All are connection-local; none changes the database file.
+/// The session settings of a writer on an exclusively locked Store. All are
+/// connection-local; none changes the database file.
 ///
-/// - Durability (`WriterDurability`): `synchronous=FULL` (each COMMIT
-///   flushes the WAL) for every writer, except a session that ends with
-///   `finish_writer` on every successful path: `synchronous=NORMAL`, a
-///   COMMIT appends to the WAL without flushing it, and the session's
-///   durability point is that checked checkpoint, which flushes the WAL,
-///   copies it into the database and flushes the database before the
-///   session reports success. Nothing that depends on a commit happens
-///   between it and that checkpoint, so a power loss there equals one just
-///   before the commit, which recovery covers (council s5 r1: only such
-///   sessions may use NORMAL).
+/// - Durability (`WriterDurability`): `synchronous=FULL` (each COMMIT flushes
+///   the WAL) for every writer, except a session that ends with `finish_writer`
+///   on every successful path: `synchronous=NORMAL`, a COMMIT appends to the
+///   WAL without flushing it, and the session's durability point is that
+///   checked checkpoint, which flushes the WAL, copies it into the database and
+///   flushes the database before the session reports success. Nothing that
+///   depends on a commit happens between it and that checkpoint, so a power
+///   loss there equals one just before the commit, which recovery covers.
 /// - `locking_mode=EXCLUSIVE`, set before the first read: the WAL index
 ///   lives in this connection's memory, so no `-shm` file is created and
 ///   deleted per session. Readers open the database `immutable=1` and take
@@ -712,21 +710,20 @@ pub(crate) fn checkpoint_orphaned_wal(path: &Path, busy_timeout: Duration) -> Re
     Ok(())
 }
 
-/// Opens the Store's database for a writer through the guarded VFS (council
-/// s13 Q7): it opens the database and its `-wal` only, each a regular file
-/// with a single link (checked on the handle SQLite opened, on Windows), and
-/// never sees a rollback journal, so a journal planted beside the database
-/// is never replayed (nor the super-journal it names deleted). The
-/// connection takes `locking_mode=EXCLUSIVE` before its first read, so its
-/// WAL index lives in its memory and no `-shm` is ever opened (SQLite opens
-/// one through the file's methods, which the VFS does not see). Every writer
-/// holds the Store's exclusive lock; readers open the database `immutable=1`
-/// and take no SQLite lock.
+/// Opens the Store's database for a writer through the guarded VFS: it opens
+/// the database and its `-wal` only, each a regular file with a single link
+/// (checked on the handle SQLite opened, on Windows), and never sees a rollback
+/// journal, so a journal planted beside the database is never replayed (nor the
+/// super-journal it names deleted). The connection takes
+/// `locking_mode=EXCLUSIVE` before its first read, so its WAL index lives in
+/// its memory and no `-shm` is ever opened (SQLite opens one through the file's
+/// methods, which the VFS does not see). Every writer holds the Store's
+/// exclusive lock; readers open the database `immutable=1` and take no SQLite
+/// lock.
 ///
 /// Always `SQLITE_OPEN_NOFOLLOW`: SQLite refuses a path whose resolution
-/// follows a link (council s15 r1). A database or `-wal` name with another
-/// link (a hard-link backup) is first given a file of its own
-/// (`take_back_linked_names`).
+/// follows a link. A database or `-wal` name with another link (a hard-link
+/// backup) is first given a file of its own (`take_back_linked_names`).
 fn open_guarded_writer(path: &Path, flags: OpenFlags) -> Result<Connection> {
     if !super::guarded_vfs::register() {
         return Err(ScmSchemaError::InvalidMetadata(
@@ -745,20 +742,18 @@ fn open_guarded_writer(path: &Path, flags: OpenFlags) -> Result<Connection> {
     Ok(connection)
 }
 
-/// Gives the database at `path` and its `-wal` names of their own when
-/// another link shares their file (a hard-link backup, `cp -al`), as git,
-/// which never writes into an existing file, keeps such a backup intact
-/// (council s15 r1). The caller holds the Store's exclusive lock.
-/// - The database: its bytes are copied to a staged file in the same
-///   folder, synced, and renamed over its name; the other link keeps its
-///   bytes. On Unix the staged file is created `0600` and takes the
-///   database's mode before it is published (council s15 r2); on Windows it
-///   inherits the folder's access rules, as the database did when created.
-///   A failed copy removes the staged file.
+/// Gives the database at `path` and its `-wal` names of their own when another
+/// link shares their file (a hard-link backup, `cp -al`), as git, which never
+/// writes into an existing file, keeps such a backup intact. The caller holds
+/// the Store's exclusive lock.
+/// - The database: its bytes are copied to a staged file in the same folder,
+///   synced, and renamed over its name; the other link keeps its bytes. On Unix
+///   the staged file is created `0600` and takes the database's mode before it
+///   is published; on Windows it inherits the folder's access rules, as the
+///   database did when created. A failed copy removes the staged file.
 /// - An empty `-wal`: its name is removed (SQLite makes a new one).
-/// - A `-wal` holding frames: copied like the database, so the other link
-///   keeps its frames and this Store folds in its own copy (council s15
-///   r2).
+/// - A `-wal` holding frames: copied like the database, so the other link keeps
+///   its frames and this Store folds in its own copy.
 ///
 /// A copy is staged beside its name, created `0600` on Unix, given the
 /// source's mode (and, where permitted, its owner) before it is published,

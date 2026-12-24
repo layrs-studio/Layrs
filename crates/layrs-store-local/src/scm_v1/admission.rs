@@ -75,11 +75,9 @@ pub struct CompositeAdmissionResolver<'a> {
     admitted_cache: Mutex<HashMap<SpaceId, HashMap<StoreObjectId, bool>>>,
     closed_admissions: Mutex<HashMap<SpaceId, HashSet<StoreObjectId>>>,
     file_manifest_cache: Mutex<HashMap<SpaceId, HashMap<FileId, Option<FileManifestId>>>>,
-    /// Files proven closed in a Space by a durably admitted manifest, from
-    /// the admission bitmaps (council s13 Q2), and those whose closure a
-    /// finished walk already charged.
-    /// Per Space, answered without cloning a key (council s21: a Tree of
-    /// 10,000 Files asks 10,000 times).
+    /// Files proven closed in a Space by a durably admitted manifest, from the
+    /// admission bitmaps, and those whose closure a finished walk already
+    /// charged. Per Space, answered without cloning a key.
     durably_closed_files: Mutex<HashMap<SpaceId, HashSet<FileId>>>,
     charged_files: Mutex<HashMap<SpaceId, HashSet<FileId>>>,
     verified_files: Mutex<HashMap<FileId, bool>>,
@@ -94,7 +92,7 @@ pub struct CompositeAdmissionResolver<'a> {
     /// The Store this resolver reads (identity and root), for process
     /// memos of checks that only grow true; `None` disables them.
     memo_scope: Option<String>,
-    /// Reads no history (`bounded`, council s23).
+    /// Reads no history.
     bounded: bool,
     /// The batch's Steps that are not durable yet (bounded mode).
     new_steps: BTreeMap<StepId, Step>,
@@ -105,11 +103,10 @@ pub struct CompositeAdmissionResolver<'a> {
     /// Per observed Operation, the Steps reached from its resulting heads
     /// and those still to walk (bounded mode).
     observation_walks: Mutex<HashMap<RepositoryViewId, ObservationWalk>>,
-    /// Per resulting View, the new Steps its new heads reach (bounded mode;
-    /// council s23 review r3).
+    /// Per resulting View, the new Steps its new heads reach (bounded mode).
     new_observation_walks: Mutex<HashMap<RepositoryViewId, std::sync::Arc<HashSet<StepId>>>>,
-    /// Per new Step asked about, the new Steps below it and the durable
-    /// Steps they rest on (bounded mode; council s23 review r3).
+    /// Per new Step asked about, the new Steps below it and the durable Steps
+    /// they rest on (bounded mode).
     new_below: Mutex<HashMap<StepId, std::sync::Arc<NewBelow>>>,
 }
 
@@ -136,15 +133,14 @@ impl<'a> CompositeAdmissionResolver<'a> {
         Self::with_mode(reader, batch, false)
     }
 
-    /// The resolver writes use (council s23): it reads no history, only what
-    /// the batch carries and the durable records it names (`bounded.rs`), so
-    /// a write costs the same however long the history is, with no bound on
-    /// it. The complete resolver stays where history must be read: beside an
-    /// unreadable pack (council s18: every historical Step is read) and for
-    /// a batch carrying a Weave Product (merge bases need the Step DAG).
+    /// The resolver writes use: it reads no history, only what the batch
+    /// carries and the durable records it names (`bounded.rs`), so a write
+    /// costs the same however long the history is, with no bound on it. The
+    /// complete resolver stays where history must be read: beside an unreadable
+    /// pack and for a batch carrying a Weave Product (merge bases need the Step
+    /// DAG).
     pub fn bounded(reader: &'a dyn ScmReader, batch: &'a WriteBatch) -> Result<Self> {
-        // A Product carried or admitted by id (council s23 review r1): its
-        // context needs the Step DAG.
+        // A Product carried or admitted by id: its context needs the Step DAG.
         let products = batch
             .canonical_objects()
             .iter()
@@ -395,7 +391,7 @@ impl<'a> CompositeAdmissionResolver<'a> {
     pub fn validate_batch(&self) -> Result<()> {
         let result = self.validate_batch_in_mode();
         // Debug builds check every bounded verdict against the complete
-        // resolver, where history is small enough for it (council s23).
+        // resolver, where history is small enough for it.
         #[cfg(debug_assertions)]
         if self.bounded {
             match Self::with_mode(self.reader, self.batch, false) {
@@ -413,8 +409,8 @@ impl<'a> CompositeAdmissionResolver<'a> {
                     let expected = complete.validate_batch_in_mode();
                     #[cfg(any(test, feature = "test-support"))]
                     EXISTENCE_PROOFS.with(|count| count.set(proofs));
-                    // The complete resolver's budgets on history it walks
-                    // give no verdict (council s23 review r2).
+                    // The complete resolver's budgets on history it walks give
+                    // no verdict.
                     if !matches!(expected, Err(StoreError::AdmissionBudgetExceeded { .. })) {
                         assert_eq!(
                             expected.is_ok(),
@@ -423,11 +419,11 @@ impl<'a> CompositeAdmissionResolver<'a> {
                         );
                     }
                 }
-                // History beyond the complete resolver's bounds, history
-                // its graph replay rejects (the integration order of
+                // History beyond the complete resolver's bounds, history its
+                // graph replay rejects (the integration order of
                 // `OperationDag::from_history`, a known defect), or durable
-                // history it cannot load (damage bounded admission trusts
-                // by design; council s23 review r3): no verdict.
+                // history it cannot load (damage bounded admission trusts by
+                // design): no verdict.
                 Err(
                     StoreError::AdmissionBudgetExceeded { .. }
                     | StoreError::Corruption { .. }
@@ -460,9 +456,7 @@ impl<'a> CompositeAdmissionResolver<'a> {
                 }
                 // A durable Step carried again (a receive re-sends its graph):
                 // its Tree, parents and acyclicity were proven when it was
-                // admitted, and `ensure_immutables` proves the bytes equal
-                // (council s23 review r1: asking its ancestry walked all
-                // history for each one).
+                // admitted, and `ensure_immutables` proves the bytes equal.
                 CanonicalObject::Step(value)
                     if self.bounded && !self.new_steps.contains_key(value.id()) =>
                 {
@@ -538,8 +532,8 @@ impl<'a> CompositeAdmissionResolver<'a> {
         self.take_failure().map_or(Ok(()), Err)
     }
 
-    /// Whether `file_id` was proven closed in `space` from the bitmaps
-    /// (council s13 Q2) and has no manifest in this batch.
+    /// Whether `file_id` was proven closed in `space` from the bitmaps and has
+    /// no manifest in this batch.
     pub(super) fn durably_closed(&self, file_id: &FileId, space: &SpaceId) -> bool {
         !self.manifests_by_file.contains_key(file_id)
             && self.durably_closed_files.lock().is_ok_and(|proven| {
@@ -551,11 +545,10 @@ impl<'a> CompositeAdmissionResolver<'a> {
 
     /// Answers, in bulk, the per-File metadata questions that validating the
     /// batch's Trees asks one File at a time: presence (Tree validation) and
-    /// the admission closure. Only Files without a manifest in this batch
-    /// are prefetched, and only sound answers are cached. A File a durably
-    /// admitted manifest closes (from the bitmaps, council s13 Q2) needs no
-    /// manifest id; the others take the exact path, whose decisions are the
-    /// per-File path's.
+    /// the admission closure. Only Files without a manifest in this batch are
+    /// prefetched, and only sound answers are cached. A File a durably admitted
+    /// manifest closes (from the bitmaps) needs no manifest id; the others take
+    /// the exact path, whose decisions are the per-File path's.
     fn prefetch_tree_files(&self) -> Result<()> {
         let _span = crate::perf::span("validate.prefetch_tree_files");
         let mut files: Vec<&FileId> = Vec::new();
@@ -584,17 +577,16 @@ impl<'a> CompositeAdmissionResolver<'a> {
             .collect();
         // A batch that admits manifests it does not carry charges their
         // closures as manifests: its Files take the exact path, so each
-        // manifest is charged once (council s14 r1). A carried manifest's
-        // File is not among `files` (its closure is the manifest's), so a
-        // step admitting the manifests of its new content keeps the proof
-        // by existence.
+        // manifest is charged once. A carried manifest's File is not among
+        // `files` (its closure is the manifest's), so a step admitting the
+        // manifests of its new content keeps the proof by existence.
         let admits_manifests = self.batch.admissions().iter().any(|admission| {
             matches!(admission.object_id(), StoreObjectId::FileManifest(_))
                 && self.overlay_object(admission.object_id()).is_none()
         });
         // Beside an unreadable pack, a durable admission does not prove a
-        // manifest's chunks readable: every File takes the per-File path,
-        // which checks them (council s18 r1).
+        // manifest's chunks readable: every File takes the per-File path, which
+        // checks them.
         let durable_proves = self.reader.durable_admission_proves_closure()?;
         let bases: Vec<(&SpaceId, HashSet<&FileId>)> = spaces
             .into_iter()
@@ -621,8 +613,8 @@ impl<'a> CompositeAdmissionResolver<'a> {
             return Ok(());
         }
         for (space, proven) in bases {
-            // Files a durably admitted manifest closes need no manifest id
-            // (council s13 Q2); the others take the exact path.
+            // Files a durably admitted manifest closes need no manifest id; the
+            // others take the exact path.
             if admits_manifests {
                 self.prefetch_admitted_manifests(&files, space)?;
                 continue;
@@ -760,9 +752,9 @@ impl<'a> CompositeAdmissionResolver<'a> {
         files: &[&FileId],
         space: &SpaceId,
     ) -> Result<()> {
-        // Beside an unreadable pack an admitted manifest's chunks may be
-        // lost: every caller (Tree Files, Weave closure) takes the per-File
-        // path, which checks them (council s18 r3).
+        // Beside an unreadable pack an admitted manifest's chunks may be lost:
+        // every caller (Tree Files, Weave closure) takes the per-File path,
+        // which checks them.
         if !self.reader.durable_admission_proves_closure()? {
             return Ok(());
         }
@@ -1064,12 +1056,12 @@ impl<'a> CompositeAdmissionResolver<'a> {
         }
         let mut pending = vec![root.clone()];
         let mut visited = HashSet::new();
-        // Files closed from the bitmaps, charged one object visit each as
-        // their manifest would have been (council s13 Q2).
+        // Files closed from the bitmaps, charged one object visit each as their
+        // manifest would have been.
         let mut visited_files: HashSet<FileId> = HashSet::new();
         // Beside an unreadable pack the induction below does not hold: a
-        // durably admitted object's closure may have been in that pack, so
-        // its dependencies are walked (council s18 r2).
+        // durably admitted object's closure may have been in that pack, so its
+        // dependencies are walked.
         let durable_proves = self.reader.durable_admission_proves_closure()?;
         while let Some(object_id) = pending.pop() {
             if self.closed_admissions.lock().is_ok_and(|closed| {
@@ -1090,15 +1082,15 @@ impl<'a> CompositeAdmissionResolver<'a> {
             // objects, so a durably admitted dependency is already closed
             // (induction). fsck re-checks edge closure (fsck/graphs.rs), not
             // the FileId->manifest->chunk closure. Decided from metadata before
-            // reading the object; re-walking durable objects made batches O(repo).
-            // An object carried by this batch is validated from memory below
-            // (strictly more checking than skipping it as durably closed), so
-            // only objects outside the batch cost a metadata query.
+            // reading the object; re-walking durable objects made batches
+            // O(repo). An object carried by this batch is validated from memory
+            // below (strictly more checking than skipping it as durably
+            // closed), so only objects outside the batch cost a metadata query.
             // A durable Step stays closed by induction even beside an
-            // unreadable pack: `load_step_closure` read every Step this
-            // batch's Views reach, and their history is not this batch's to
-            // prove (council s18 r3); its Trees and Files are re-walked only
-            // when reached from what the batch carries.
+            // unreadable pack: `load_step_closure` read every Step this batch's
+            // Views reach, and their history is not this batch's to prove; its
+            // Trees and Files are re-walked only when reached from what the
+            // batch carries.
             if (durable_proves || matches!(object_id, StoreObjectId::Step(_)))
                 && &object_id != root
                 && self.overlay_object(&object_id).is_none()
@@ -1232,7 +1224,7 @@ impl<'a> CompositeAdmissionResolver<'a> {
             // manifest validity, every chunk admitted) when its batch was
             // validated; admissions are never deleted. Same selection, decided
             // from metadata before reading the object; beside an unreadable
-            // pack, the chunks are checked again (council s18 r1).
+            // pack, the chunks are checked again.
             if durable_proves && self.reader.object_admitted_metadata(&object_id, space)? {
                 selected = Some(manifest_id);
                 break;
@@ -1334,7 +1326,7 @@ impl<'a> CompositeAdmissionResolver<'a> {
             return Ok(result);
         }
         // A capture observes its own new head: equality first, ancestry only
-        // when no head is the Step (council s23).
+        // when no head is the Step.
         if view
             .layer_heads()
             .iter()
@@ -1441,11 +1433,10 @@ impl<'a> CompositeAdmissionResolver<'a> {
             .filter(|previous| previous.space_id() == view.space_id()))
     }
 
-    /// Ancestry without the Step DAG (council s23): a Step this batch
-    /// introduces is never an ancestor of a durable one; otherwise the new
-    /// Steps below the descendant (found once per descendant) and the
-    /// durable history they rest on are walked, every Step visited charged
-    /// to the ancestor relations budget (council s23 review r3).
+    /// Ancestry without the Step DAG: a Step this batch introduces is never an
+    /// ancestor of a durable one; otherwise the new Steps below the descendant
+    /// (found once per descendant) and the durable history they rest on are
+    /// walked, every Step visited charged to the ancestor relations budget.
     fn bounded_is_step_ancestor(&self, ancestor: &StepId, descendant: &StepId) -> Result<bool> {
         if ancestor == descendant {
             return Ok(false);
@@ -1458,9 +1449,8 @@ impl<'a> CompositeAdmissionResolver<'a> {
                 self.durable_reaches(ancestor, [descendant.clone()])
             };
         }
-        // Both new: a topological order of the new Steps answers the
-        // impossible cases (an admission's cycle check among them) without
-        // a walk (council s23 review r2).
+        // Both new: a topological order of the new Steps answers the impossible
+        // cases (an admission's cycle check among them) without a walk.
         if let (Some(a), Some(d)) = (
             self.new_step_ranks.get(ancestor),
             self.new_step_ranks.get(descendant),
@@ -1526,9 +1516,9 @@ impl<'a> CompositeAdmissionResolver<'a> {
     }
 
     /// Whether the durable `ancestor` is strictly below one of the durable
-    /// Steps `from`: one walk of durable history shared by all of them,
-    /// each Step visited charged to the ancestor relations budget (council
-    /// s23 review r3). A Step it cannot read is corruption.
+    /// Steps `from`: one walk of durable history shared by all of them, each
+    /// Step visited charged to the ancestor relations budget. A Step it cannot
+    /// read is corruption.
     fn durable_reaches(
         &self,
         ancestor: &StepId,
@@ -1561,9 +1551,9 @@ impl<'a> CompositeAdmissionResolver<'a> {
     }
 
     /// `operation_reaches_step` without the Step DAG: equality with a head
-    /// first, then one walk per resulting View down from its heads, shared
-    /// by all its observations and charged as the complete resolver's
-    /// union closure is (council s23 review r1).
+    /// first, then one walk per resulting View down from its heads, shared by
+    /// all its observations and charged as the complete resolver's union
+    /// closure is.
     fn bounded_operation_reaches<'h>(
         &self,
         view: &RepositoryViewId,
@@ -1573,9 +1563,8 @@ impl<'a> CompositeAdmissionResolver<'a> {
         if heads.clone().any(|head| head == step) {
             return Ok(true);
         }
-        // A durable Step never leads to a new one: for a new Step, only the
-        // new Steps are walked (council s23 review r2), once per resulting
-        // View and charged (council s23 review r3).
+        // A durable Step never leads to a new one: for a new Step, only the new
+        // Steps are walked, once per resulting View and charged.
         if self.new_steps.contains_key(step) {
             return Ok(self.new_reached_from(view, heads)?.contains(step));
         }
@@ -1585,8 +1574,7 @@ impl<'a> CompositeAdmissionResolver<'a> {
             .map_err(|_| StoreError::Backend {
                 message: "observation walk poisoned".into(),
             })?;
-        // One walk per resulting View, shared by every Operation that has
-        // it (council s23 review r2).
+        // One walk per resulting View, shared by every Operation that has it.
         let walk = match walks.entry(view.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -1610,8 +1598,8 @@ impl<'a> CompositeAdmissionResolver<'a> {
             require_budget("ancestor relations", relations, MAX_ANCESTOR_RELATIONS)?;
             let parents = match self.new_steps.get(&next) {
                 Some(step) => step.parent_step_ids().to_vec(),
-                // A durable Step it cannot read is corruption, as the
-                // complete resolver reports it (council s23 review r3).
+                // A durable Step it cannot read is corruption, as the complete
+                // resolver reports it.
                 None => self
                     .reader
                     .get_step(&next)?
@@ -1841,8 +1829,8 @@ thread_local! {
     static EXISTENCE_PROOFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Test support: Files that batch validation on this thread proved closed
-/// by existence (council s13 Q2), since the thread started.
+/// Test support: Files that batch validation on this thread proved closed by
+/// existence, since the thread started.
 #[cfg(any(test, feature = "test-support"))]
 pub fn existence_proofs_on_this_thread() -> usize {
     EXISTENCE_PROOFS.with(std::cell::Cell::get)

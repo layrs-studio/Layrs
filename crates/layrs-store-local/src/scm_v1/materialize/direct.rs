@@ -2,23 +2,21 @@
 //! folder is written directly, as `git merge --ff-only` writes it, without a
 //! recovery journal or directory syncs.
 //!
-//! Every path the transition touches was checked to hold its exact base
-//! content before this runs (the precheck; a local change refuses before
-//! anything is written). New files are staged (and their bytes proven)
-//! first. The folder is then written inside the batch's own transaction,
-//! once the batch is validated there with the exclusive Store held (council
-//! s21 r1: a stale or invalid batch refuses before any file moves), right
-//! before its commit. Each original, one at a time, is moved aside into the
-//! attempt folder, sealed and proven there again (council s21 r2): one that
-//! changed since the precheck goes back to its path, and the transition
-//! refuses. A refusal before anything is installed puts every original
-//! back, never over another entry, and names any original it could not
+//! Every path the transition touches was checked to hold its exact base content
+//! before this runs (the precheck; a local change refuses before anything is
+//! written). New files are staged (and their bytes proven) first. The folder is
+//! then written inside the batch's own transaction, once the batch is validated
+//! there with the exclusive Store held, right before its commit. Each original,
+//! one at a time, is moved aside into the attempt folder, sealed and proven
+//! there again: one that changed since the precheck goes back to its path, and
+//! the transition refuses. A refusal before anything is installed puts every
+//! original back, never over another entry, and names any original it could not
 //! return. Once files are installed, a crash or a failure leaves the folder
-//! partly at the target while the Worktree's base has not moved: `status`
-//! shows those paths as changes (git leaves the same state); the originals
-//! moved aside held base content (in the Store), and the attempt folder is
-//! swept like any unjournaled one. Folders the transition emptied are
-//! removed, as git removes them.
+//! partly at the target while the Worktree's base has not moved: `status` shows
+//! those paths as changes (git leaves the same state); the originals moved
+//! aside held base content (in the Store), and the attempt folder is swept like
+//! any unjournaled one. Folders the transition emptied are removed, as git
+//! removes them.
 use super::*;
 
 pub(super) struct DirectCheckout<'a> {
@@ -156,9 +154,9 @@ fn write(
                 drop(original);
                 moved.push((aside.clone(), path));
                 let file = attempt.open_leaf(aside.as_ref())?;
-                // Sealed before it is hashed and unchanged after (council
-                // s21 r2): a write during the hash changes the stamp, so a
-                // seal never vouches for bytes that were not proven.
+                // Sealed before it is hashed and unchanged after: a write
+                // during the hash changes the stamp, so a seal never vouches
+                // for bytes that were not proven.
                 let seal = BackupSeal::of(&file);
                 let unchanged = seal.is_some()
                     && matches_fingerprint(Some(&file), &expected, &mut || Ok(()))?
@@ -184,9 +182,9 @@ fn write(
         if let Err(failure) = aside_all() {
             // Nothing installed yet: every original goes back, never over
             // another entry (one that cannot is kept under another name), so
-            // the refusal leaves the folder as it was. One that cannot go
-            // back at all stays in the attempt folder, never removed, and
-            // the error names it (council s21 r3).
+            // the refusal leaves the folder as it was. One that cannot go back
+            // at all stays in the attempt folder, never removed, and the error
+            // names it.
             let mut renamed = Vec::new();
             let mut kept = Vec::new();
             for (aside, path) in moved.iter().rev() {
@@ -197,8 +195,7 @@ fn write(
                     Err(_) => kept.push(format!("{path} as {aside}")),
                 }
             }
-            // Every original not back at its own path is named (council
-            // s21 r3).
+            // Every original not back at its own path is named.
             let mut message = failure.to_string();
             if !renamed.is_empty() {
                 message.push_str(&format!(
@@ -395,10 +392,9 @@ fn put_back(
     Ok(Some(kept))
 }
 
-/// Removes the folders this transition emptied, as git does (council s21
-/// r2: an emptied folder would otherwise keep every later `status` off the
-/// status view): deepest first, each only while it is empty and no longer
-/// holds a tracked path. Best effort, without syncs.
+/// Removes the folders this transition emptied, as git does: deepest first,
+/// each only while it is empty and no longer holds a tracked path. Best effort,
+/// without syncs.
 fn remove_emptied_folders(
     checkout: &PinnedDirectory,
     paths: &[&str],

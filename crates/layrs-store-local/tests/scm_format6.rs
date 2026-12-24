@@ -47,7 +47,7 @@ enum Recipe {
     Fixed,
     Single,
     Half,
-    /// One chunk named by the FileId (Store format 7, council s13 Q5).
+    /// One chunk named by the FileId.
     Whole,
 }
 
@@ -564,9 +564,9 @@ fn a_whole_and_a_v1_manifest_of_one_file_share_a_batch() {
     assert_fsck_clean(&root.0);
 }
 
-/// A File kept whole in one pack and as a v1 file record in another (its
-/// v1 representation received after, or captured before): consolidation
-/// keeps both identities, in either order (council s16 r1).
+/// A File kept whole in one pack and as a v1 file record in another (its v1
+/// representation received after, or captured before): consolidation keeps both
+/// identities, in either order.
 #[test]
 fn a_whole_and_a_v1_record_of_one_file_consolidate_in_either_order() {
     for whole_first in [true, false] {
@@ -602,7 +602,7 @@ fn a_whole_and_a_v1_record_of_one_file_consolidate_in_either_order() {
                 .unwrap();
         }
         drop(repository);
-        // Both were consolidated, neither left out (council s16 r2).
+        // Both were consolidated, neither left out.
         let registered = registered_packs(&root.0);
         assert!(
             mixed.iter().all(|pack| !registered.contains(pack)),
@@ -638,9 +638,9 @@ fn a_whole_and_a_v1_record_of_one_file_consolidate_in_either_order() {
     }
 }
 
-/// A whole chunk is stored only as its file's record, even when the batch
-/// does not plan one: a chunk carried without its manifest, or a sound copy
-/// of a record whose block is damaged (council s16 r1).
+/// A whole chunk is stored only as its file's record, even when the batch does
+/// not plan one: a chunk carried without its manifest, or a sound copy of a
+/// record whose block is damaged.
 #[test]
 fn a_whole_chunk_alone_or_replacing_a_damaged_record_gets_its_record() {
     let root = TestRoot::new("whole-alone");
@@ -706,9 +706,9 @@ fn a_whole_chunk_alone_or_replacing_a_damaged_record_gets_its_record() {
     );
 }
 
-/// A v1 manifest naming a whole chunk (the same bytes, its file-domain
-/// id) is refused: a chunk is checked in the domain its manifest's recipe
-/// declares, not in the one its stored copy has (council s16 r1).
+/// A v1 manifest naming a whole chunk (the same bytes, its file-domain id) is
+/// refused: a chunk is checked in the domain its manifest's recipe declares,
+/// not in the one its stored copy has.
 #[test]
 fn a_v1_manifest_naming_a_whole_chunk_is_refused() {
     let root = TestRoot::new("v1-names-whole");
@@ -745,9 +745,9 @@ fn a_v1_manifest_naming_a_whole_chunk_is_refused() {
     assert!(reader.get_file_manifest(wrong.id()).unwrap().is_none());
 }
 
-/// A batch carrying a whole chunk without its manifest and the v1 form of
-/// the same bytes: the whole chunk keeps the file record, the v1 chunk and
-/// manifest stay explicit (council s16 r2).
+/// A batch carrying a whole chunk without its manifest and the v1 form of the
+/// same bytes: the whole chunk keeps the file record, the v1 chunk and manifest
+/// stay explicit.
 #[test]
 fn a_whole_chunk_alone_and_the_v1_form_of_its_file_share_a_batch() {
     let root = TestRoot::new("whole-alone-v1");
@@ -789,10 +789,9 @@ fn a_whole_chunk_alone_and_the_v1_form_of_its_file_share_a_batch() {
     assert_fsck_clean(&root.0);
 }
 
-/// An external whole chunk no manifest of its batch names takes the domain
-/// of its registered record, and its File's record with it: a sound copy
-/// of a damaged whole record shares a batch with the v1 form of the same
-/// bytes (council s16 r3).
+/// An external whole chunk no manifest of its batch names takes the domain of
+/// its registered record, and its File's record with it: a sound copy of a
+/// damaged whole record shares a batch with the v1 form of the same bytes.
 #[test]
 fn an_external_whole_chunk_and_the_v1_form_of_its_file_share_a_batch() {
     let root = TestRoot::new("whole-external-v1");
@@ -867,12 +866,11 @@ fn carrying(
     .unwrap()
 }
 
-/// The durable horizon (council s25): a batch's pack is registered before
-/// the batch is validated, so its records could be taken for durable ones. A
-/// new Step whose parent is missing must still
-/// be refused, not found in its own pack and taken as durable: admitted
-/// (the admission closure would refuse it too) or only carried (council
-/// s26 r1: then nothing but the Step's own validation looks at it).
+/// The durable horizon: a batch's pack is registered before the batch is
+/// validated, so its records could be taken for durable ones. A new Step whose
+/// parent is missing must still be refused, not found in its own pack and taken
+/// as durable: admitted (the admission closure would refuse it too) or only
+/// carried.
 #[test]
 fn a_new_step_is_never_read_back_from_its_own_batch() {
     for admit in [true, false] {
@@ -899,8 +897,8 @@ fn a_new_step_is_never_read_back_from_its_own_batch() {
     }
 }
 
-/// A replayed batch places no history record and takes no sequence (its
-/// receipt decides): the clock stays dense, as fsck checks (council s27).
+/// A replayed batch places no history record and takes no sequence (its receipt
+/// decides): the clock stays dense, as fsck checks.
 #[test]
 fn a_replay_takes_no_history_sequence() {
     let root = TestRoot::new("replay-sequence");
@@ -917,9 +915,8 @@ fn a_replay_takes_no_history_sequence() {
     assert_fsck_clean(&root.0);
 }
 
-/// Format 8: a replay is decided by its receipt, even when the pack holding
-/// the batch's history is lost; it places no record and the clock does not
-/// move (council s27, s28).
+/// A replay is decided by its receipt, even when the pack holding the batch's
+/// history is lost; it places no record and the clock does not move.
 #[test]
 fn a_replay_beside_its_lost_history_pack_takes_no_sequence() {
     let root = TestRoot::new("replay-lost");
@@ -946,10 +943,10 @@ fn a_replay_beside_its_lost_history_pack_takes_no_sequence() {
     assert_eq!(clock(), before);
 }
 
-/// Phase 3e: the metadata database is rewritten (VACUUM) once it holds a
-/// quarter more pages than before its last rewrite, not before; an
-/// automatic run pauses after failures in a row, an explicit one does not;
-/// receipts still replay and fsck stays clean.
+/// The metadata database is rewritten (VACUUM) once it holds a quarter more
+/// pages than before its last rewrite, not before; an automatic run pauses
+/// after failures in a row, an explicit one does not; receipts still replay and
+/// fsck stays clean.
 #[test]
 fn the_metadata_is_rewritten_once_it_grew() {
     let root = TestRoot::new("vacuum");
@@ -1041,16 +1038,16 @@ fn the_metadata_is_rewritten_once_it_grew() {
     assert_fsck_clean(&root.0);
 }
 
-/// The receipt key of a transaction id that is not `transaction:`
-/// plus a canonical UUID (phase 3e): byte 0, then the id.
+/// The receipt key of a transaction id that is not `transaction:` plus a
+/// canonical UUID: byte 0, then the id.
 fn text_receipt_key(id: &str) -> Vec<u8> {
     assert!(!id.contains('-') || !id.starts_with("transaction:") || id.len() != 48);
     [&[0_u8][..], id.as_bytes()].concat()
 }
 
-/// Phase 3e: a `transaction:` plus canonical UUID id is kept as 17 bytes,
-/// its replay finds it, and fsck refuses the same id kept as text (a replay
-/// would never find it).
+/// A `transaction:` plus canonical UUID id is kept as 17 bytes, its replay
+/// finds it, and fsck refuses the same id kept as text (a replay would never
+/// find it).
 #[test]
 fn uuid_transaction_keys_take_17_bytes() {
     let root = TestRoot::new("receipt-key");
@@ -1238,9 +1235,9 @@ fn replays_decode_the_receipt_and_refuse_damaged_ones() {
     set(&digest, &original);
     assert!(replay().unwrap().was_replay());
     assert_fsck_clean(&root.0);
-    // A damaged transaction id (council s29): the same content under the
-    // id the row now carries is corruption, not a replay; the request
-    // digest does not cover the id, the receipt's tag does.
+    // A damaged transaction id: the same content under the id the row now
+    // carries is corruption, not a replay; the request digest does not cover
+    // the id, the receipt's tag does.
     let moved = TransactionId::new(format!("{id}-moved")).unwrap();
     let same_content = WriteBatch::new(
         moved.clone(),
@@ -1349,8 +1346,8 @@ fn read_pack(image: &[u8]) -> (Vec<PackBlock>, Vec<PackRecord>) {
         let kind = metadata[cursor];
         cursor += 1;
         let count = varint(metadata, &mut cursor);
-        // History keys (Operations, StepObservations) are stored in 16
-        // bytes, the rest zero (draft 12).
+        // History keys (Operations, StepObservations) are stored in 16 bytes,
+        // the rest zero.
         let stored = if version >= 4 && matches!(kind, 11 | 12) {
             16
         } else {
@@ -1438,8 +1435,8 @@ fn replace_block(image: &mut [u8], edit: impl Fn(&mut [u8]) -> bool) -> bool {
 /// StepObservation: the Operation's summary changes case (its id and
 /// canonical form stay valid). Whether it found one.
 fn replace_history_block(image: &mut [u8]) -> bool {
-    // Binary records (phase 3c): the Operation's summary "Capture" is a
-    // text value (tag 5, length 7), the observation's id is text too.
+    // Binary records: the Operation's summary "Capture" is a text value (tag 5,
+    // length 7), the observation's id is text too.
     let summary = b"\x05\x07Capture";
     let observation = b"observation:replaced-block";
     replace_block(image, |raw| {
@@ -1465,12 +1462,12 @@ fn record_blocks(image: &[u8], kind: u8, key: Option<&[u8; 32]>) -> BTreeSet<usi
         .collect()
 }
 
-/// Phase 3a (council s30): a history record's bytes are committed by its
-/// block's registered hash, not by a per-record digest. A block replaced by
-/// a valid one of the same geometry, its stored checksum recomputed, is
-/// refused by the point read, the Space query, fsck (its history visit, by
-/// key) and consolidation (maintenance of pack files, a batch's own
-/// consolidation of inline packs), which never retires the damaged pack.
+/// A history record's bytes are committed by its block's registered hash, not
+/// by a per-record digest. A block replaced by a valid one of the same
+/// geometry, its stored checksum recomputed, is refused by the point read, the
+/// Space query, fsck (its history visit, by key) and consolidation (maintenance
+/// of pack files, a batch's own consolidation of inline packs), which never
+/// retires the damaged pack.
 #[test]
 fn a_replaced_history_block_of_the_same_geometry_is_refused() {
     // (inline packs, plain copy past the clustering bound)
@@ -1602,7 +1599,7 @@ fn a_replaced_history_block_of_the_same_geometry_is_refused() {
         let mut input = vec![11_u8];
         input.extend_from_slice(operation.as_str().as_bytes());
         let mut derived = blake3::derive_key("layrs history key v1", &input);
-        // Its first 16 bytes, then zeros (draft 12).
+        // Its first 16 bytes, then zeros.
         derived[16..].fill(0);
         let key = format!("blake3:{}", blake3::Hash::from(derived).to_hex());
         // The audit reports the block once and fails its history records
@@ -1739,9 +1736,9 @@ fn a_replaced_history_block_of_the_same_geometry_is_refused() {
     }
 }
 
-/// Phase 3a (council s30): a catalog keeps the consolidated blocks it reads
-/// (256 KiB raw, past the former 64 KiB bound), so paging a Space's
-/// history decompresses each block once, not once per record.
+/// A catalog keeps the consolidated blocks it reads (256 KiB raw, past the
+/// former 64 KiB bound), so paging a Space's history decompresses each block
+/// once, not once per record.
 #[test]
 fn history_paging_decompresses_each_consolidated_block_once() {
     let root = TestRoot::new("paging-blocks");
@@ -1831,16 +1828,15 @@ fn history_paging_decompresses_each_consolidated_block_once() {
     assert_fsck_clean(&root.0);
 }
 
-/// Phase 3d: a clustered consolidation into packs v4 keeps the order the
-/// records were written in, not their ordinals' order: the versions of a
-/// folder stay in the order they were made (they then compress against each
-/// other), and each batch's Step, RepositoryView, Operation and
-/// StepObservation stay together. Trees share blocks of up to 1 MiB raw,
-/// which hold nothing else. A plain copy (past the clustering bound) keeps
-/// the order written too. The same batches give the same records (a
-/// batch's pack is written by parallel workers, so the order of its own
-/// records, and so the layout and pack split after it, may differ between
-/// runs).
+/// A clustered consolidation keeps the order the records were written in, not
+/// their ordinals' order: the versions of a folder stay in the order they were
+/// made (they then compress against each other), and each batch's Step,
+/// RepositoryView, Operation and StepObservation stay together. Trees share
+/// blocks of up to 1 MiB raw, which hold nothing else. A plain copy (past the
+/// clustering bound) keeps the order written too. The same batches give the
+/// same records (a batch's pack is written by parallel workers, so the order of
+/// its own records, and so the layout and pack split after it, may differ
+/// between runs).
 #[test]
 fn consolidation_keeps_versions_and_batches_in_the_order_written() {
     let first = consolidation_keeps_the_order_written(false);
@@ -1879,7 +1875,7 @@ fn consolidation_keeps_the_order_written(plain: bool) -> Vec<(u8, [u8; 32])> {
             "layrs history key v1",
             &[&[code][..], id.as_bytes()].concat(),
         );
-        // Its first 16 bytes, then zeros (draft 12).
+        // Its first 16 bytes, then zeros.
         key[16..].fill(0);
         key
     };
@@ -2054,10 +2050,9 @@ fn consolidation_keeps_the_order_written(plain: bool) -> Vec<(u8, [u8; 32])> {
     keys
 }
 
-/// Council s34: a whole read of a batch pack of more than 64 blocks of
-/// 16 KiB, in random order (a rewrite's checkout of an unconsolidated pack),
-/// decompresses each block once: the recent blocks keep up to 1,024 of them
-/// within their bytes.
+/// A whole read of a batch pack of more than 64 blocks of 16 KiB, in random
+/// order (a rewrite's checkout of an unconsolidated pack), decompresses each
+/// block once: the recent blocks keep up to 1,024 of them within their bytes.
 #[test]
 fn a_whole_read_of_a_batch_pack_decompresses_each_block_once() {
     let root = TestRoot::new("many-blocks");
@@ -2109,10 +2104,10 @@ fn a_whole_read_of_a_batch_pack_decompresses_each_block_once() {
     );
 }
 
-/// Council s31: rebuilding a pack's keys row reads its history bodies, under
-/// fsck's byte budget, charged for the history records only. A small budget
-/// (4 MiB with one finding) past which the history runs stops the check as
-/// incomplete, never as a row that differs from its pack.
+/// Rebuilding a pack's keys row reads its history bodies, under fsck's byte
+/// budget, charged for the history records only. A small budget (4 MiB with one
+/// finding) past which the history runs stops the check as incomplete, never as
+/// a row that differs from its pack.
 #[test]
 fn rebuilding_keys_rows_stops_at_the_fsck_budget() {
     let root = TestRoot::new("keys-budget");
@@ -2165,7 +2160,7 @@ fn rebuilding_keys_rows_stops_at_the_fsck_budget() {
     }
     drop(repository);
     // In consolidated 256 KiB blocks, few blocks hold the history: the byte
-    // budget binds, not the CPU one (council s31 r2).
+    // budget binds, not the CPU one.
     let MaintenanceOutcome::Consolidated { .. } = maintain(&root.0).unwrap() else {
         panic!("nothing consolidated");
     };
@@ -2261,10 +2256,10 @@ fn trees_are_stored_binary_and_reused() {
     assert_fsck_clean(&root.0);
 }
 
-/// Council s32: budgets charge a binary Tree's expanded size. A Tree of
-/// 20,000 entries sharing a 200-byte prefix is under 1 MB binary and about
-/// 7 MB canonical: fsck with a 4 MiB budget stops in its audit before
-/// decoding it, where it charged only the binary bytes before.
+/// Budgets charge a binary Tree's expanded size. A Tree of 20,000 entries
+/// sharing a 200-byte prefix is under 1 MB binary and about 7 MB canonical:
+/// fsck with a 4 MiB budget stops in its audit before decoding it, where it
+/// charged only the binary bytes before.
 #[test]
 fn fsck_charges_a_binary_tree_its_expanded_size() {
     let root = TestRoot::new("tree-expanded");
@@ -2308,7 +2303,7 @@ fn fsck_charges_a_binary_tree_its_expanded_size() {
         report.findings
     );
     // With 8 MiB, the audit's charge fits; the logical pass charges the
-    // expanded size again and stops there (council s32 r2).
+    // expanded size again and stops there.
     let report = fsck_existing(&root.0, FsckOptions { max_findings: 2 }).unwrap();
     assert!(report.is_truncated(), "{:#?}", report.findings);
     assert!(
@@ -2321,9 +2316,9 @@ fn fsck_charges_a_binary_tree_its_expanded_size() {
     );
 }
 
-/// Council s32 r2: fsck sizes and reads a binary Tree through its sound
-/// copy when the first one is damaged, as reads do. A later Step names the
-/// Tree as its root: fsck reports the damaged copy, never the Tree missing.
+/// Fsck sizes and reads a binary Tree through its sound copy when the first one
+/// is damaged, as reads do. A later Step names the Tree as its root: fsck
+/// reports the damaged copy, never the Tree missing.
 #[test]
 fn fsck_reads_a_binary_tree_through_its_sound_copy() {
     let root = TestRoot::new("tree-two-copies");
@@ -2382,13 +2377,12 @@ fn fsck_reads_a_binary_tree_through_its_sound_copy() {
     }
 }
 
-/// Council s32 r3: fsck charges the expansion of every copy a read may
-/// decode. The first copy of a Tree is forged (its shared control-character
-/// prefix rewritten as ASCII, the block recompressed to its length and its
-/// stored checksum recomputed): it decodes as another, smaller Tree, so a
-/// read decodes it and then the sound copy. With 8 MiB the audit fits and
-/// the logical pass must stop; charging the forged copy alone would let it
-/// decode the sound one past its budget.
+/// Fsck charges the expansion of every copy a read may decode. The first copy
+/// of a Tree is forged (its shared control-character prefix rewritten as ASCII,
+/// the block recompressed to its length and its stored checksum recomputed): it
+/// decodes as another, smaller Tree, so a read decodes it and then the sound
+/// copy. With 8 MiB the audit fits and the logical pass must stop; charging the
+/// forged copy alone would let it decode the sound one past its budget.
 #[test]
 fn fsck_charges_every_copy_a_read_may_decode() {
     let root = TestRoot::new("tree-forged-copy");
@@ -2465,8 +2459,7 @@ fn fsck_charges_every_copy_a_read_may_decode() {
     );
 }
 
-/// Format 8: history records are never admitted; fsck reports a bitmap
-/// that admits one (council s28).
+/// History records are never admitted; fsck reports a bitmap that admits one.
 #[test]
 fn fsck_reports_an_admitted_history_record() {
     let root = TestRoot::new("history-bit");
@@ -2517,9 +2510,9 @@ fn fsck_reports_an_admitted_history_record() {
     );
 }
 
-/// Format 8 keeps no `operations` table, hence no foreign key from a
-/// recovery journal to its Operation: the journal checks it itself (council
-/// s28): an unknown Operation is refused, a stored one accepted.
+/// Format 8 keeps no `operations` table, hence no foreign key from a recovery
+/// journal to its Operation: the journal checks it itself: an unknown Operation
+/// is refused, a stored one accepted.
 #[test]
 fn a_recovery_journal_names_a_stored_operation() {
     use layrs_store_local::scm_v1::{
@@ -2568,9 +2561,9 @@ fn a_recovery_journal_names_a_stored_operation() {
         .unwrap();
 }
 
-/// An Operation id the Store holds names one payload forever: a batch
-/// carrying other bytes under it is refused (formats 7 and 8; in 8 by the
-/// history records' complete lookup, council s27).
+/// An Operation id the Store holds names one payload forever: a batch carrying
+/// other bytes under it is refused (formats 7 and 8; in 8 by the history
+/// records' complete lookup).
 #[test]
 fn an_operation_id_keeps_its_payload() {
     let root = TestRoot::new("operation-payload");
@@ -2618,8 +2611,8 @@ fn an_operation_id_keeps_its_payload() {
     assert_fsck_clean(&root.0);
 }
 
-/// fsck checks every reference those foreign keys guarded (council s26
-/// r1): a View naming a Layer whose row is gone is reported.
+/// fsck checks every reference those foreign keys guarded: a View naming a
+/// Layer whose row is gone is reported.
 #[test]
 fn fsck_reports_a_view_naming_a_missing_layer() {
     let root = TestRoot::new("missing-layer");
@@ -2652,8 +2645,8 @@ fn fsck_reports_a_view_naming_a_missing_layer() {
 }
 
 /// Beside a lost pack, the audit's derived tables miss what it held: a Step
-/// parent, admission bits, the current View it held are unknown, not
-/// missing (council s26 r2). Either pack lost, fsck names only the pack.
+/// parent, admission bits, the current View it held are unknown, not missing.
+/// Either pack lost, fsck names only the pack.
 #[test]
 fn beside_a_lost_pack_fsck_reports_only_the_pack() {
     for lost in [0, 1] {
@@ -2685,9 +2678,8 @@ fn beside_a_lost_pack_fsck_reports_only_the_pack() {
     }
 }
 
-/// The admission projection is charged to fsck's budget as it is
-/// expanded: a small budget stops there, truncated, before any check
-/// (council s26 r2, r3).
+/// The admission projection is charged to fsck's budget as it is expanded: a
+/// small budget stops there, truncated, before any check.
 #[test]
 fn fsck_stops_the_admission_projection_at_its_budget() {
     let root = TestRoot::new("projection-budget");
@@ -2724,8 +2716,8 @@ fn fsck_stops_the_admission_projection_at_its_budget() {
 }
 
 /// A record whose pack is lost and that another Space carries again is
-/// readable, but its admission bits to the first Space were in the lost
-/// pack: unknown, not absent (council s26 r3).
+/// readable, but its admission bits to the first Space were in the lost pack:
+/// unknown, not absent.
 #[test]
 fn a_record_carried_again_elsewhere_keeps_its_lost_admissions_unknown() {
     let root = TestRoot::new("lost-admission");
@@ -2860,8 +2852,8 @@ fn a_step_in_a_large_folder_is_proven_by_its_parent_tree() {
     ));
 }
 
-/// The Files the bitmaps prove closed (council s13 Q2) are exactly those
-/// the exact path gives an admitted manifest.
+/// The Files the bitmaps prove closed are exactly those the exact path gives an
+/// admitted manifest.
 fn assert_closure_matches(root: &Path, files: &[File], space: &SpaceId) {
     let store = open(root).unwrap();
     let reader = NativeScmReader::new(&store).unwrap();
@@ -3399,8 +3391,8 @@ fn damaged_metadata_or_a_digest_mismatch_is_corruption_never_absence() {
         let error = result.unwrap_err();
         assert!(matches!(error, StoreError::Corruption { .. }), "{error:?}");
     }
-    // A damaged catalog proves no File closed from its bitmaps (council s14
-    // r1): the exact path, which reports the damage, decides instead.
+    // A damaged catalog proves no File closed from its bitmaps: the exact path,
+    // which reports the damage, decides instead.
     {
         let store = open(&root.0).unwrap();
         let reader = NativeScmReader::new(&store).unwrap();
@@ -3439,10 +3431,10 @@ fn damaged_metadata_or_a_digest_mismatch_is_corruption_never_absence() {
     );
 }
 
-/// Every registered pack has its keys row (council s17, B1b): beside an
-/// unreadable pack, a key its row excludes is answered exactly (absent, or
-/// present elsewhere, a File proven closed by its bits), a key it may hold
-/// is still an error, and a row that does not check excludes nothing.
+/// Every registered pack has its keys row: beside an unreadable pack, a key its
+/// row excludes is answered exactly (absent, or present elsewhere, a File
+/// proven closed by its bits), a key it may hold is still an error, and a row
+/// that does not check excludes nothing.
 #[test]
 fn keys_rows_answer_exactly_beside_a_lost_pack() {
     let root = TestRoot::new("keys");
@@ -3510,11 +3502,11 @@ fn keys_rows_answer_exactly_beside_a_lost_pack() {
     );
 }
 
-/// Beside a lost pack, a writer's evidence must be readable (council s18
-/// r1): a File whose explicit manifest is readable but one of whose chunks
-/// was only in the lost pack is not proven closed, and an admitted Tree
-/// whose only copy was there is neither present nor admitted to a writer
-/// (to a reader its rows still answer). fsck names the lost pack once.
+/// Beside a lost pack, a writer's evidence must be readable: a File whose
+/// explicit manifest is readable but one of whose chunks was only in the lost
+/// pack is not proven closed, and an admitted Tree whose only copy was there is
+/// neither present nor admitted to a writer (to a reader its rows still
+/// answer). fsck names the lost pack once.
 #[test]
 fn beside_a_lost_pack_a_writer_needs_readable_evidence() {
     let root = TestRoot::new("evidence");
@@ -3616,10 +3608,9 @@ fn beside_a_lost_pack_a_writer_needs_readable_evidence() {
         .unwrap();
 }
 
-/// Beside a lost content-only pack, a durably admitted Tree whose File was
-/// only there no longer proves its closure (council s18 r2): admitting a
-/// Tree that contains it is refused, and accepted once the batch carries the
-/// File again.
+/// Beside a lost content-only pack, a durably admitted Tree whose File was only
+/// there no longer proves its closure: admitting a Tree that contains it is
+/// refused, and accepted once the batch carries the File again.
 #[test]
 fn a_durable_tree_does_not_prove_content_lost_with_its_pack() {
     let root = TestRoot::new("induction");
@@ -3679,9 +3670,9 @@ fn a_durable_tree_does_not_prove_content_lost_with_its_pack() {
     );
 }
 
-/// Beside a lost content-only pack, a durable Step's history is not the
-/// batch's to prove (council s18 r3): a new Step whose parent names content
-/// only that pack held is accepted when everything it carries is provable.
+/// Beside a lost content-only pack, a durable Step's history is not the batch's
+/// to prove: a new Step whose parent names content only that pack held is
+/// accepted when everything it carries is provable.
 #[test]
 fn a_lost_content_only_pack_does_not_block_an_unrelated_step() {
     let root = TestRoot::new("history");
@@ -3735,10 +3726,9 @@ fn a_lost_content_only_pack_does_not_block_an_unrelated_step() {
         .unwrap();
 }
 
-/// A Store whose pack files all exceed the in-batch budget (forced tiny
-/// here), as packs written past 64 MiB do: one pack per batch, never
-/// consolidated by a batch (council s17, B2a), each of `files` captured in
-/// its own batch.
+/// A Store whose pack files all exceed the in-batch budget (forced tiny here),
+/// as packs written past 64 MiB do: one pack per batch, never consolidated by a
+/// batch, each of `files` captured in its own batch.
 fn store_of_unmerged_packs(label: &str, count: usize) -> (TestRoot, Lane, Vec<File>) {
     let root = TestRoot::new(label);
     create(&root.0, label);
@@ -3811,10 +3801,10 @@ fn a_large_tree_stays_in_its_pack() {
     assert_fsck_clean(&root.0);
 }
 
-/// A maintenance pass writes the pack files batches leave out into one,
-/// built outside the exclusive lock and registered with the exact admission
-/// remap (council s17, B2b): everything stays readable and admitted, fsck
-/// is clean, and a second pass has nothing to do.
+/// A maintenance pass writes the pack files batches leave out into one, built
+/// outside the exclusive lock and registered with the exact admission remap:
+/// everything stays readable and admitted, fsck is clean, and a second pass has
+/// nothing to do.
 #[test]
 fn maintenance_consolidates_the_packs_batches_leave_out() {
     let (root, lane, files) = store_of_unmerged_packs("maintenance", 7);
@@ -3854,7 +3844,7 @@ fn maintenance_consolidates_the_packs_batches_leave_out() {
 }
 
 /// Admissions made while the maintenance pack is built are kept: the
-/// registration remaps the bitmaps as they are then (council s17, B2b).
+/// registration remaps the bitmaps as they are then.
 #[test]
 fn maintenance_keeps_admissions_made_while_it_builds() {
     let (root, _lane, files) = store_of_unmerged_packs("maintenance-admit", 6);
@@ -3899,9 +3889,8 @@ fn maintenance_keeps_admissions_made_while_it_builds() {
     assert_fsck_clean(&root.0);
 }
 
-/// Candidates retired while the pack is built (a batch's consolidation
-/// took them) abandon the pass: nothing is published and the built file is
-/// removed (council s17, B2b).
+/// Candidates retired while the pack is built (a batch's consolidation took
+/// them) abandon the pass: nothing is published and the built file is removed.
 #[test]
 fn maintenance_abandons_a_pack_whose_candidates_moved() {
     let (root, mut lane, mut files) = store_of_unmerged_packs("maintenance-moved", 6);
@@ -3930,10 +3919,10 @@ fn maintenance_abandons_a_pack_whose_candidates_moved() {
     assert_fsck_clean(&root.0);
 }
 
-/// A batch leaving a group only maintenance may write notes the pass due
-/// on its Store, for the CLI to start detached, from the batch that writes
-/// the sixth pack file on; once maintenance wrote it, the next batch notes
-/// nothing (council s17, B2c; s19 r1). One test: notes are per process.
+/// A batch leaving a group only maintenance may write notes the pass due on its
+/// Store, for the CLI to start detached, from the batch that writes the sixth
+/// pack file on; once maintenance wrote it, the next batch notes nothing.
+/// One test: notes are per process.
 #[test]
 fn a_batch_notes_maintenance_due_until_it_runs() {
     let (root, mut lane, mut files) = store_of_unmerged_packs("maintenance-due", 4);
@@ -3962,9 +3951,9 @@ fn a_batch_notes_maintenance_due_until_it_runs() {
     assert!(!noted(take_maintenance_due()));
 }
 
-/// A crashed pass's temporary pack is removed by the next exclusive
-/// session when no pass runs (automatic maintenance may never run again),
-/// never while one builds (council s19 r1).
+/// A crashed pass's temporary pack is removed by the next exclusive session
+/// when no pass runs (automatic maintenance may never run again), never while
+/// one builds.
 #[test]
 fn a_batch_removes_a_crashed_maintenance_pack_when_no_pass_runs() {
     let (root, mut lane, mut files) = store_of_unmerged_packs("maintenance-stale", 3);
@@ -3991,8 +3980,7 @@ fn a_batch_removes_a_crashed_maintenance_pack_when_no_pass_runs() {
 }
 
 /// General failures in a row pause automatic maintenance as they pause a
-/// batch's consolidation; a pass that completes clears them (council s19
-/// r1).
+/// batch's consolidation; a pass that completes clears them.
 #[test]
 fn maintenance_failures_pause_automatic_passes_until_one_completes() {
     let (root, _lane, _files) = store_of_unmerged_packs("maintenance-paused", 5);
@@ -4017,8 +4005,8 @@ fn maintenance_failures_pause_automatic_passes_until_one_completes() {
     assert!(!maintenance_paused(&root.0));
 }
 
-/// A pass whose pack is built waits for the exclusive session as a batch
-/// does, instead of discarding the pack (council s19 r1).
+/// A pass whose pack is built waits for the exclusive session as a batch does,
+/// instead of discarding the pack.
 #[test]
 fn maintenance_waits_for_a_busy_store_to_publish() {
     let (root, _lane, files) = store_of_unmerged_packs("maintenance-wait", 5);
@@ -4053,8 +4041,8 @@ fn maintenance_waits_for_a_busy_store_to_publish() {
 }
 
 /// Damaged candidates are all found in one scan and left out: the pass
-/// consolidates the healthy group (council s19 r3; past the scan budget, a
-/// pass is `Abandoned` and the next goes on).
+/// consolidates the healthy group (past the scan budget, a pass is `Abandoned`
+/// and the next goes on).
 #[test]
 fn maintenance_goes_on_past_damaged_candidates() {
     let (root, lane, files) = store_of_unmerged_packs("maintenance-damaged", 7);
@@ -4121,9 +4109,8 @@ fn maintenance_goes_on_past_damaged_candidates() {
     );
 }
 
-/// One pass at a time: a pass started while another builds is `Busy`. A
-/// crashed pass's temporary pack is removed by the next one (council s17,
-/// B2b).
+/// One pass at a time: a pass started while another builds is `Busy`. A crashed
+/// pass's temporary pack is removed by the next one.
 #[test]
 fn maintenance_runs_one_pass_at_a_time_and_cleans_a_crashed_one() {
     let (root, _lane, _files) = store_of_unmerged_packs("maintenance-busy", 5);
@@ -4145,8 +4132,8 @@ fn maintenance_runs_one_pass_at_a_time_and_cleans_a_crashed_one() {
     assert_fsck_clean(&root.0);
 }
 
-/// fsck checks every readable pack's keys row against its index (council
-/// s17, B1c): a missing row, or one that does not check, is reported.
+/// fsck checks every readable pack's keys row against its index: a missing row,
+/// or one that does not check, is reported.
 #[test]
 fn fsck_reports_a_missing_or_altered_keys_row() {
     let root = TestRoot::new("keys-fsck");
@@ -4416,10 +4403,9 @@ fn fsck_reports_a_damaged_copy_that_a_sound_duplicate_hides() {
     );
 }
 
-/// ADR 0028, section 6: past six registered packs, the smallest are written
-/// into one; every object stays readable and every Space admits exactly
-/// what it admitted (one of them only a shared chunk); retired files are
-/// removed.
+/// Past six registered packs, the smallest are written into one; every object
+/// stays readable and every Space admits exactly what it admitted (one of them
+/// only a shared chunk); retired files are removed.
 #[test]
 fn small_packs_are_consolidated_and_every_admission_is_kept() {
     let shared = file("shared.txt", b"the same bytes", Recipe::Fixed);
@@ -4535,8 +4521,8 @@ fn a_carried_step_replaces_its_damaged_copy() {
     assert_eq!(repository.get_step(step.id()).unwrap(), Some(step));
 }
 
-/// A malformed admission bitmap of another Space is corruption: a
-/// consolidation never rewrites it into a narrower answer (council s6 r1).
+/// A malformed admission bitmap of another Space is corruption: a consolidation
+/// never rewrites it into a narrower answer.
 #[test]
 fn a_malformed_bitmap_of_another_space_is_never_consolidated_away() {
     let root = TestRoot::new("consolidation-malformed");
@@ -4606,8 +4592,8 @@ fn a_malformed_bitmap_of_another_space_is_never_consolidated_away() {
         )
         .unwrap();
     assert_eq!(still, damaged);
-    // The other packs still consolidated around it (council s6 r2), and
-    // later sessions leave it out without trying it again.
+    // The other packs still consolidated around it, and later sessions leave it
+    // out without trying it again.
     assert!(registered_packs(&root.0).len() < 6);
     let skipped = fs::read_to_string(root.0.join("metadata/consolidation-skipped")).unwrap();
     let damaged_pack: String = sql(&root.0)
@@ -4635,8 +4621,8 @@ fn a_malformed_bitmap_of_another_space_is_never_consolidated_away() {
 }
 
 /// A candidate whose block is damaged is left out (named in the skip file,
-/// still registered, its rows untouched); the sound packs consolidate
-/// around it (council s6 r2).
+/// still registered, its rows untouched); the sound packs consolidate around
+/// it.
 #[test]
 fn a_damaged_candidate_is_left_out_and_the_others_consolidate() {
     let root = TestRoot::new("consolidation-damaged");
@@ -4686,8 +4672,7 @@ fn a_damaged_candidate_is_left_out_and_the_others_consolidate() {
         &root.0,
         &format!("SELECT count(*) FROM space_pack_admissions WHERE pack_seq={damaged_seq}"),
     );
-    // A link planted at the skip file is replaced, never written through
-    // (council s6 r3).
+    // A link planted at the skip file is replaced, never written through.
     let victim = root.0.join("victim.txt");
     fs::write(&victim, b"victim bytes").unwrap();
     fs::hard_link(&victim, root.0.join("metadata/consolidation-skipped")).unwrap();
@@ -4729,8 +4714,8 @@ fn a_damaged_candidate_is_left_out_and_the_others_consolidate() {
 }
 
 /// A record two candidates hold is written once, and explicit manifests (a
-/// multi-chunk File) keep their FileId entry through consolidation (council
-/// s6 r2): every answer of both Spaces is unchanged.
+/// multi-chunk File) keep their FileId entry through consolidation: every
+/// answer of both Spaces is unchanged.
 #[test]
 fn a_record_in_two_candidates_and_explicit_manifests_survive_consolidation() {
     let root = TestRoot::new("consolidation-dedup");
@@ -4837,9 +4822,8 @@ fn inline_rows(root: &Path) -> i64 {
     count(root, "SELECT count(*) FROM cas_pack_inline")
 }
 
-/// Small batches register their pack inline (council s7 Q1): no pack file,
-/// the image committed with the registration; a batch past the limit
-/// spills to a pack file.
+/// Small batches register their pack inline: no pack file, the image committed
+/// with the registration; a batch past the limit spills to a pack file.
 #[test]
 fn small_batches_register_inline_packs_that_answer_like_files() {
     let big = file("big.bin", &noise(300 * 1024, 7), Recipe::Fixed);
@@ -4985,7 +4969,7 @@ fn one_inline_pack(label: &str) -> (TestRoot, Vec<File>, Lane, i64, PathBuf) {
 }
 
 /// Pack-level damage of an inline pack (its metadata, a missing image) is
-/// corruption named at its database row, never a file (council s8 r1).
+/// corruption named at its database row, never a file.
 #[test]
 fn a_damaged_or_missing_inline_image_is_named_at_its_row() {
     for missing in [false, true] {
@@ -5043,8 +5027,8 @@ fn a_damaged_or_missing_inline_image_is_named_at_its_row() {
     }
 }
 
-/// A scrub reads inline images from the database now: damage done after a
-/// CAS view loaded its catalog is reported (council s8 r1).
+/// A scrub reads inline images from the database now: damage done after a CAS
+/// view loaded its catalog is reported.
 #[test]
 fn scrub_rereads_inline_images_damaged_after_the_view_loaded() {
     let (root, files, _lane, _seq, label) = one_inline_pack("inline-scrub");
@@ -5096,7 +5080,7 @@ fn inline_packs_that_outgrow_the_limit_merge_into_a_file() {
 }
 
 /// Inline packs of up to 256 KiB merge once they hold 1 MiB, before eight of
-/// them, and the merged pack, past 64 KiB, is a file (council s13 Q1).
+/// them, and the merged pack, past 64 KiB, is a file.
 #[test]
 fn large_inline_packs_merge_by_size_into_a_file() {
     let root = TestRoot::new("inline-bytes");
@@ -5156,8 +5140,8 @@ fn an_inline_pack_committed_before_a_stop_is_recovered() {
     assert_fsck_clean(&root.0);
 }
 
-/// An invalid declared form is an invalid registration, even when the pack
-/// file it names is sound (council s8 r2).
+/// An invalid declared form is an invalid registration, even when the pack file
+/// it names is sound.
 #[test]
 fn an_invalid_declared_form_is_never_read_as_a_file() {
     let root = TestRoot::new("invalid-form");
@@ -5241,8 +5225,8 @@ fn recent_objects_read_from_recent_packs_and_damage_stays_corruption() {
     assert!(read_view().is_err());
 }
 
-/// A pack file whose row is damaged to declare it inline keeps its file:
-/// orphan collection keeps every registered name (council s8 r3).
+/// A pack file whose row is damaged to declare it inline keeps its file: orphan
+/// collection keeps every registered name.
 #[test]
 fn a_file_pack_declared_inline_by_damage_keeps_its_file() {
     let root = TestRoot::new("form-flip");
@@ -5270,8 +5254,8 @@ fn a_file_pack_declared_inline_by_damage_keeps_its_file() {
     );
 }
 
-/// An inline image past the limit (its CHECK bypassed) is damage to its
-/// pack, found from its length without reading it (council s8 r3).
+/// An inline image past the limit (its CHECK bypassed) is damage to its pack,
+/// found from its length without reading it.
 #[test]
 fn an_oversized_inline_image_is_damage_without_being_read() {
     let (root, files, _lane, seq, label) = one_inline_pack("inline-oversized");
@@ -5297,9 +5281,8 @@ fn an_oversized_inline_image_is_damage_without_being_read() {
     );
 }
 
-/// A pack file stays open only while a bulk read holds its catalog
-/// (ADR 0026, council s9 r2): never after a read without a hold, and no
-/// longer once the last hold is dropped.
+/// A pack file stays open only while a bulk read holds its catalog: never after
+/// a read without a hold, and no longer once the last hold is dropped.
 #[test]
 fn pack_files_stay_open_only_while_held() {
     let root = TestRoot::new("pack-holds");
@@ -5339,8 +5322,8 @@ fn pack_files_stay_open_only_while_held() {
 }
 
 /// A general failure is retried by the next batch; after two in a row,
-/// consolidation pauses (as git pauses its automatic gc after a failure),
-/// and the batches themselves keep succeeding (council s6 r3).
+/// consolidation pauses (as git pauses its automatic gc after a failure), and
+/// the batches themselves keep succeeding.
 #[test]
 fn repeated_general_failures_pause_consolidation() {
     let root = TestRoot::new("consolidation-pause");

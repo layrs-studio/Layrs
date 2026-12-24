@@ -1,6 +1,6 @@
-//! The status view (council s20): what `layrs status` needs to decide
-//! whether a Worktree's folder still equals its base, read without decoding
-//! a checkout projection, the change index or any pack index.
+//! The status view: what `layrs status` needs to decide whether a Worktree's
+//! folder still equals its base, read without decoding a checkout projection,
+//! the change index or any pack index.
 //!
 //! It is derived data, written beside the change index when the index is
 //! bound to a projection (`ChangeIndex::bind`), in the same table under the
@@ -31,9 +31,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
 const MAGIC: &[u8; 8] = b"LYRSSV02";
-/// A view ends with the blake3 of every byte before it (council s21 r1):
-/// the derived database is not synced, and a damaged view must be a miss,
-/// never a wrong proof.
+/// A view ends with the blake3 of every byte before it: the derived database is
+/// not synced, and a damaged view must be a miss, never a wrong proof.
 const CHECKSUM_LEN: usize = 32;
 /// The key prefix of a view in the change index table.
 const KEY_PREFIX: &str = "status:";
@@ -592,10 +591,10 @@ const CHANGED: u8 = 1;
 /// The content of an entry is uncertain: a change found elsewhere still
 /// decides.
 const UNKNOWN: u8 = 2;
-/// The full path must decide, whatever else is found (council s21 r3): an
-/// entry the scan may refuse (a name it does not accept, an unexpected kind,
-/// a folder the view does not walk) or a view it cannot trust. It dominates
-/// a change, so `status` never answers where the full comparison fails.
+/// The full path must decide, whatever else is found: an entry the scan may
+/// refuse (a name it does not accept, an unexpected kind, a folder the view
+/// does not walk) or a view it cannot trust. It dominates a change, so `status`
+/// never answers where the full comparison fails.
 const FALLBACK: u8 = 3;
 
 /// One parallel comparison of a checkout with a view.
@@ -658,8 +657,8 @@ impl Walk<'_> {
 
     fn work(&self) {
         loop {
-            // Waits (no spinning, council s21 r1) for a folder, the end of
-            // the walk, or a change found.
+            // Waits (no spinning) for a folder, the end of the walk, or a
+            // change found.
             let folder = {
                 let mut work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
                 loop {
@@ -770,8 +769,8 @@ impl Walk<'_> {
             return;
         }
         let path = Self::path(folder, name);
-        // The scan refuses a name it does not accept before any ignore rule
-        // (council s21 r2): left to the full path, which reports it.
+        // The scan refuses a name it does not accept before any ignore rule:
+        // left to the full path, which reports it.
         let canonical =
             layrs_core::scm::RepoPath::parse(&path).is_ok_and(|parsed| parsed.as_str() == path);
         if !canonical {
@@ -798,11 +797,11 @@ impl Walk<'_> {
         }
     }
 
-    /// A folder the base does not have (council s21 r3): it changes nothing
-    /// when it is empty or holds only ignored entries (captures keep no
-    /// empty folder), as a folder emptied of tracked files that keeps an
-    /// ignored cache. Its entries are checked as the scan checks them, up to
-    /// `budget` of them; past it, the full path decides.
+    /// A folder the base does not have: it changes nothing when it is empty or
+    /// holds only ignored entries (captures keep no empty folder), as a folder
+    /// emptied of tracked files that keeps an ignored cache. Its entries are
+    /// checked as the scan checks them, up to `budget` of them; past it, the
+    /// full path decides.
     fn untracked_folder(&self, path: &str, budget: &mut usize) {
         let Ok(entries) = fs::read_dir(self.root.join(path)) else {
             self.decide(FALLBACK);
@@ -950,10 +949,10 @@ impl Walk<'_> {
     }
 }
 
-/// The bytes of the regular file at `path` when it is one of exactly
-/// `length` bytes (council s21 r3): opened without following a link, never
-/// blocking on a special file, its kind and length checked on the opened
-/// handle, and never more than `length` bytes read. `None` otherwise.
+/// The bytes of the regular file at `path` when it is one of exactly `length`
+/// bytes: opened without following a link, never blocking on a special file,
+/// its kind and length checked on the opened handle, and never more than
+/// `length` bytes read. `None` otherwise.
 fn read_regular(path: &Path, length: u64) -> io::Result<Option<Vec<u8>>> {
     use std::io::Read;
     let mut options = fs::OpenOptions::new();
@@ -1082,7 +1081,7 @@ mod tests {
         let mut longer = full.clone();
         longer.push(0);
         assert!(StatusView::parse(longer).is_none());
-        // Any damaged byte is a miss (council s21 r1), not another proof.
+        // Any damaged byte is a miss, not another proof.
         let middle = full.len() / 2;
         let mut damaged = full.clone();
         damaged[middle] ^= 1;

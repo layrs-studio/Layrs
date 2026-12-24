@@ -12,17 +12,16 @@
 //! a fact.
 //! - Commits are not synced (`synchronous=OFF`) and the rollback journal is
 //!   kept in memory (`journal_mode=MEMORY`): this cache never makes a file
-//!   besides the database (council s12 r1). A process killed mid-write may
-//!   leave the database damaged: a torn value fails its checksum or binding
-//!   and reads as absent, and the next writer replaces a database proven
-//!   damaged (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, a foreign header or
-//!   schema), whether a reader or a writer found the damage.
+//!   besides the database. A process killed mid-write may leave the database
+//!   damaged: a torn value fails its checksum or binding and reads as absent,
+//!   and the next writer replaces a database proven damaged (`SQLITE_CORRUPT`,
+//!   `SQLITE_NOTADB`, a foreign header or schema), whether a reader or a writer
+//!   found the damage.
 //! - Every connection goes through a VFS that opens nothing but the database
-//!   file (`guarded_vfs`, council s13 Q7): a journal, WAL or shared-memory
-//!   file beside it, planted or another program's, is never seen, replayed,
-//!   opened or deleted, and no temporary file is made. A writable open
-//!   refuses a database file with another link or that is a reparse point,
-//!   checked on the handle SQLite opened (Windows).
+//!   file: a journal, WAL or shared-memory file beside it, planted or another
+//!   program's, is never seen, replayed, opened or deleted, and no temporary
+//!   file is made. A writable open refuses a database file with another link or
+//!   that is a reparse point, checked on the handle SQLite opened (Windows).
 //! - Readers open the database read-only, of a regular file in rollback
 //!   mode (its header); a reader checks the schema and runs its queries in
 //!   one read transaction.
@@ -53,16 +52,16 @@ use std::{
 const FILE: &str = "derived.sqlite3";
 /// "LYRD": marks a database as this cache.
 const APPLICATION_ID: i64 = 0x4C59_5244;
-/// 2: values are zstd frames (one per value, with its content size).
-/// 3: a clock row gives projections their sequences (council s37); a
-/// database of version 2 is replaced, as any other cache's.
+/// 2: values are zstd frames (one per value, with its content size). 3: a clock
+/// row gives projections their sequences; a database of version 2 is replaced,
+/// as any other cache's.
 const SCHEMA_VERSION: i64 = 3;
 const BUSY: Duration = Duration::from_secs(1);
 const CHANGE_INDEX_TABLE: &str =
     "CREATE TABLE change_index (worktree TEXT PRIMARY KEY NOT NULL, bytes BLOB NOT NULL)";
 const PROJECTION_TABLE: &str = "CREATE TABLE projection (root TEXT PRIMARY KEY NOT NULL, base TEXT, positions INTEGER NOT NULL, seq INTEGER NOT NULL, bytes BLOB NOT NULL)";
-/// The last sequence given to a projection: it only grows, whatever rows
-/// are removed (council s37).
+/// The last sequence given to a projection: it only grows, whatever rows are
+/// removed.
 const CLOCK_TABLE: &str = "CREATE TABLE clock (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), seq INTEGER NOT NULL)";
 
 pub(crate) fn path(store_root: &Path) -> PathBuf {
@@ -90,7 +89,7 @@ pub(crate) enum Refused {
     /// now: kept as it is.
     Unavailable,
     /// Proven damaged, foreign, empty, or a file with another link: the next
-    /// writer replaces it (council s12 r3).
+    /// writer replaces it.
     Damaged,
 }
 
@@ -155,9 +154,9 @@ pub(crate) fn open(store_root: &Path, access: Access) -> Result<Connection, Refu
     }
 }
 
-/// Takes the name back from a database proven foreign or damaged, then
-/// creates a fresh one. Only once the name is gone: a file still there (in
-/// use elsewhere) is never initialized in place (council s12 r3).
+/// Takes the name back from a database proven foreign or damaged, then creates
+/// a fresh one. Only once the name is gone: a file still there (in use
+/// elsewhere) is never initialized in place.
 fn replace(path: &Path) -> Result<Connection, Refused> {
     discard(path);
     if fs::symlink_metadata(path).is_ok() {
@@ -276,9 +275,9 @@ fn connect(path: &Path, mode: Connect) -> rusqlite::Result<Connection> {
             Some("the guarded SQLite VFS is unavailable".into()),
         ));
     }
-    // Through the VFS that opens nothing but the database file (council s13
-    // Q7): no journal, WAL, shared memory or temporary file is ever seen,
-    // replayed or written, and a database file with another link is refused.
+    // Through the VFS that opens nothing but the database file: no journal,
+    // WAL, shared memory or temporary file is ever seen, replayed or written,
+    // and a database file with another link is refused.
     let connection =
         Connection::open_with_flags_and_vfs(path, flags, super::guarded_vfs::MAIN_ONLY)?;
     connection.busy_timeout(BUSY)?;
@@ -311,7 +310,7 @@ fn initialize(path: &Path) -> rusqlite::Result<Connection> {
     if version == 0 {
         // The clock starts at the microseconds since the epoch: a cache
         // replaced while a trim runs gives sequences past the cutoff it read
-        // from the one before (council s37).
+        // from the one before.
         transaction.execute_batch(&format!(
             "{CHANGE_INDEX_TABLE}; {PROJECTION_TABLE}; {CLOCK_TABLE}; \
              INSERT INTO clock (singleton, seq) \
@@ -338,8 +337,8 @@ enum Schema {
     Foreign,
 }
 
-/// Longest name and definition this cache's schema has: a database whose
-/// schema holds more is foreign, and is never read in full (council s12 r3).
+/// Longest name and definition this cache's schema has: a database whose schema
+/// holds more is foreign, and is never read in full.
 const SCHEMA_TEXT_MAX: i64 = 512;
 
 /// Exactly this cache's schema: its marker, version, two tables and their
@@ -458,8 +457,8 @@ fn get(
              FROM projection WHERE root = ?1"
         }
     };
-    // The bound is on the stored frame, a few bytes over its content when
-    // the content does not compress (council s16 r1).
+    // The bound is on the stored frame, a few bytes over its content when the
+    // content does not compress.
     let limit = usize::try_from(max_bytes)
         .ok()
         .map(zstd::zstd_safe::compress_bound)
@@ -619,8 +618,8 @@ pub(crate) fn change_index_put_all(store_root: &Path, values: &[(&str, &[u8])]) 
     })
 }
 
-/// Best effort: a value left behind (busy or damaged database) names a
-/// retired Worktree, which nothing reads again (council s12 r1).
+/// Best effort: a value left behind (busy or damaged database) names a retired
+/// Worktree, which nothing reads again.
 pub(crate) fn change_index_delete(store_root: &Path, worktree: &str) {
     if let Ok(connection) = open(store_root, Access::Write) {
         let _ = connection.execute("DELETE FROM change_index WHERE worktree = ?1", [worktree]);
@@ -692,9 +691,9 @@ impl Projections {
 
     /// Runs `write` with the next sequence of the clock row (past every one
     /// given before, whatever rows were removed since) in one write
-    /// transaction (council s37): a sequence is applied in the order it was
-    /// given, and a trim that read the clock before sees the write as newer.
-    /// A missing clock row is damage.
+    /// transaction: a sequence is applied in the order it was given, and a trim
+    /// that read the clock before sees the write as newer. A missing clock row
+    /// is damage.
     fn with_next_seq<T>(
         &self,
         write: impl FnOnce(&Connection, i64) -> rusqlite::Result<T>,
@@ -752,13 +751,12 @@ impl Projections {
         Some((root, seq, bytes))
     }
 
-    /// Records `root`'s value; whether it was written: a delta is written
-    /// only while the complete projection it applies to (`base`: its root
-    /// and the sequence it was read at) is still recorded as read, on
-    /// another root, and while no delta applies to `root` itself, in the
-    /// same statement (council s37), so maintenance's trim never leaves a
-    /// delta written after its base went or changed, and a delta never
-    /// replaces another delta's base.
+    /// Records `root`'s value; whether it was written: a delta is written only
+    /// while the complete projection it applies to (`base`: its root and the
+    /// sequence it was read at) is still recorded as read, on another root, and
+    /// while no delta applies to `root` itself, in the same statement, so
+    /// maintenance's trim never leaves a delta written after its base went or
+    /// changed, and a delta never replaces another delta's base.
     pub(crate) fn insert(
         &self,
         root: &str,

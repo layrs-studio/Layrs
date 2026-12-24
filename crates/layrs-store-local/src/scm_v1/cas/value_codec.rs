@@ -1,5 +1,5 @@
-//! Packs v4 (format 8, phase 3c, council s30): the binary codec of Step,
-//! RepositoryView, Operation and StepObservation records.
+//! The binary codec of Step, RepositoryView, Operation and
+//! StepObservation records.
 //!
 //! A record's canonical JSON (its JCS envelope for a content record, its
 //! JCS value for a history record) is spelled as a tree of tagged values:
@@ -36,7 +36,7 @@ const INTEGER_MAX: i64 = (1 << 53) - 1;
 /// Object keys by index + 1 (0: the key follows as text). These three
 /// tables are part of the format: any change to them changes the one
 /// encoding of existing values (a key or word once spelled as text would
-/// now have an index), so it needs a new draft; `tables_are_pinned` holds
+/// now have an index), so it needs a new record codec; `tables_are_pinned` holds
 /// their hash.
 const KEYS: &[&str] = &[
     "activeLayerId",
@@ -438,8 +438,8 @@ impl<'a> Values<'a> {
                         0 => self.reader.text()?.to_owned(),
                         index => (*KEYS.get(index - 1)?).to_owned(),
                     };
-                    // Keys strictly increasing by bytes: one order whatever
-                    // the map keeps (council s33).
+                    // Keys strictly increasing by bytes: one order whatever the
+                    // map keeps.
                     if previous.as_ref().is_some_and(|previous| key <= *previous) {
                         return None;
                     }
@@ -454,10 +454,9 @@ impl<'a> Values<'a> {
     }
 }
 
-/// The number a `NUMBER` text spells, if it is the one encoding of it: its
-/// JCS spelling, and not an integer the `INTEGER` tag carries. The walk
-/// checks it too, so a body's size is the size of its canonical form
-/// (council s33).
+/// The number a `NUMBER` text spells, if it is the one encoding of it: its JCS
+/// spelling, and not an integer the `INTEGER` tag carries. The walk checks it
+/// too, so a body's size is the size of its canonical form.
 fn canonical_number(text: &str) -> Option<Number> {
     let number: Number = serde_json::from_str(text).ok()?;
     if number
@@ -470,10 +469,10 @@ fn canonical_number(text: &str) -> Option<Number> {
 }
 
 /// The canonical JSON bytes a binary record body decodes to, or `None`:
-/// malformed, larger than `limit` once canonical, or not the one encoding
-/// of its value (re-encoded and compared). The whole body is walked and
-/// sized before any value is built (council s33). The caller validates the
-/// bytes as the record they claim.
+/// malformed, larger than `limit` once canonical, or not the one encoding of
+/// its value (re-encoded and compared). The whole body is walked and sized
+/// before any value is built. The caller validates the bytes as the record they
+/// claim.
 pub(super) fn decode_value_binary(body: &[u8], own: Option<&str>, limit: u64) -> Option<Vec<u8>> {
     if value_binary_expanded_len(body, own)? > limit {
         return None;
@@ -631,8 +630,8 @@ mod tests {
         ]
     }
 
-    /// Phase 3c: the records' canonical JSON round-trips through the
-    /// binary form, which is smaller; its expansion is exact.
+    /// The records' canonical JSON round-trips through the binary form, which
+    /// is smaller; its expansion is exact.
     #[test]
     fn records_round_trip() {
         for (canonical, own) in samples() {
@@ -697,7 +696,7 @@ mod tests {
         let reversed = [OBJECT, 2, 9, NULL, 8, NULL];
         assert!(decode_value_binary(&reversed, None, u64::MAX).is_none());
         // Many values then a trailing byte: refused by the walk, before any
-        // value is built (council s33); and a body past its limit.
+        // value is built; and a body past its limit.
         let mut many = vec![ARRAY];
         put_varint(&mut many, 100_000);
         many.extend(std::iter::repeat_n(OWN_ID, 100_000));
@@ -709,8 +708,7 @@ mod tests {
         assert!(decode_value_binary(&many, own, canonical).is_some());
         assert!(decode_value_binary(&duplicate, None, u64::MAX).is_none());
         // A NUMBER not in its JCS spelling, or an integer the INTEGER tag
-        // carries, does not walk: the walk sizes canonical forms only
-        // (council s33 r2).
+        // carries, does not walk: the walk sizes canonical forms only.
         for text in ["1e20", "1.50", "+1.5", "01.5", "1E+21", "5", "-0", "1.0"] {
             let mut number = vec![ARRAY];
             put_varint(&mut number, 3);
@@ -740,8 +738,8 @@ mod tests {
             state ^= state >> 27;
             state.wrapping_mul(0x2545_f491_4f6c_dd1d)
         };
-        // Every sample's encoding is damaged, so integers, numbers, ids
-        // and own ids are fuzzed too (council s33 r3).
+        // Every sample's encoding is damaged, so integers, numbers, ids and own
+        // ids are fuzzed too.
         let bodies: Vec<(Vec<u8>, Option<&str>)> = std::iter::once((body.clone(), None))
             .chain(
                 samples()

@@ -136,8 +136,8 @@ fn second_room_merges_through_a_weave_after_the_first() {
     );
     fs::write(b.join("src/a.txt"), b"a by b\n").unwrap();
     fs::write(c.join("src/b.txt"), b"b by c\n").unwrap();
-    // Without --capture, a Room's uncaptured edits are not merged (council
-    // s13 Q4, as git merges a branch's last commit), and the output says so.
+    // Without --capture, a Room's uncaptured edits are not merged, and the
+    // output says so.
     let skipped = run(&project, &["room", "merge", "agent-c"], true);
     assert_eq!(skipped["merged"], false, "{skipped}");
     assert_eq!(skipped["captured"], false);
@@ -180,9 +180,9 @@ fn second_room_merges_through_a_weave_after_the_first() {
 }
 
 /// ADR 0025: a Room's captures trust its change index like git (on Windows an
-/// edit that keeps the exact size and dates is not seen by `step`), and so
-/// does a plain `drop` (council s10, Q4); `drop --full` reads every byte
-/// first, so that edit is captured and the drop refused.
+/// edit that keeps the exact size and dates is not seen by `step`), and so does
+/// a plain `drop`; `drop --full` reads every byte first, so that edit is
+/// captured and the drop refused.
 #[test]
 fn room_step_trusts_the_index_but_drop_full_verifies_every_byte() {
     let fixture = Fixture::new();
@@ -236,10 +236,10 @@ fn room_step_trusts_the_index_but_drop_full_verifies_every_byte() {
     assert!(!room.exists());
 }
 
-/// Council s10, Q2 (git's merge): `room merge` does not capture the project
-/// folder. A working change on a path the merge does not write is carried,
-/// unrecorded, and the fast-forward stays one; a working change on a path it
-/// writes refuses the merge before anything is written.
+/// As git\'s merge: `room merge` does not capture the project folder. A working
+/// change on a path the merge does not write is carried, unrecorded, and the
+/// fast-forward stays one; a working change on a path it writes refuses the
+/// merge before anything is written.
 #[test]
 fn room_merge_carries_untouched_working_changes_and_refuses_touched_ones() {
     let fixture = Fixture::new();
@@ -279,9 +279,9 @@ fn room_merge_carries_untouched_working_changes_and_refuses_touched_ones() {
     );
 }
 
-/// A directory the merge replaces by a file may hold untracked entries now
-/// that the project folder is not captured first: the merge refuses before
-/// any journal or write (council s11 r1), as git refuses.
+/// A directory the merge replaces by a file may hold untracked entries now that
+/// the project folder is not captured first: the merge refuses before any
+/// journal or write, as git refuses.
 #[test]
 fn room_merge_refuses_to_remove_untracked_files_under_a_replaced_folder() {
     let fixture = Fixture::new();
@@ -415,8 +415,8 @@ fn an_unchanged_step_is_decided_by_the_status_view() {
     assert_eq!(step("changed.perf"), (false, true));
 }
 
-/// A fast-forward removes the folders it empties, as git does (council s21
-/// r2), so the next `status` is still decided by the status view.
+/// A fast-forward removes the folders it empties, as git does, so the next
+/// `status` is still decided by the status view.
 #[test]
 fn a_fast_forward_removes_the_folders_it_empties() {
     let fixture = Fixture::new();

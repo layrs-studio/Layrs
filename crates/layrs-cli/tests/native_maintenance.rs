@@ -177,8 +177,8 @@ fn cli_compacts_from_nested_checkout_and_resumes_a_fenced_store_without_losing_h
     run(&fixture.0, &["compact", "--resume"], false);
 }
 
-/// `layrs maintenance` runs one pack maintenance pass on the Store a
-/// checkout uses, from a secondary worktree too (council s17, B2b).
+/// `layrs maintenance` runs one pack maintenance pass on the Store a checkout
+/// uses, from a secondary worktree too.
 #[test]
 fn cli_maintenance_runs_a_pass_on_the_checkout_store() {
     let fixture = Fixture::new();
@@ -282,10 +282,9 @@ fn explicit_maintenance_packs_all_into_one_and_trims_projections() {
     }
     let room = fixture.0.join("room");
     json(&["room", "new", "agent", "--dir", room.to_str().unwrap()]);
-    // The Room advances, then the project: the Space's current View keeps
-    // the Room's older state (each capture keeps the other Worktrees'
-    // states from its own View), and the trim reads the Room's own (council
-    // s37).
+    // The Room advances, then the project: the Space's current View keeps the
+    // Room's older state (each capture keeps the other Worktrees' states from
+    // its own View), and the trim reads the Room's own.
     append(&room, 2, "room before maintenance\n");
     layrs_in(&room, &["room", "step"], None);
     for k in 12..15 {
@@ -351,8 +350,8 @@ fn explicit_maintenance_packs_all_into_one_and_trims_projections() {
     assert!(projections() < before);
 }
 
-/// The detached maintenance run a batch starts takes the Store root as its
-/// only argument and exits 0 (council s17, B2c).
+/// The detached maintenance run a batch starts takes the Store root as its only
+/// argument and exits 0.
 #[test]
 fn detached_maintenance_runs_on_a_store_root() {
     let fixture = Fixture::new();

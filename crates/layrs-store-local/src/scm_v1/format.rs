@@ -293,15 +293,14 @@ pub fn init(
     open(layout.root())
 }
 
-/// Removes the folder `parent/name`, which the caller created and gives up
-/// (a refused `init`), through pinned handles only (council s21 r1 to r3).
-/// The folder is pinned and must have identity `identity` when one is
-/// given; `owned` then reads it at its path (checked afterwards to still
-/// name the pinned folder) and answers `None` (not the caller's: kept),
-/// `Some(false)` (removed only while empty) or `Some(true)` (its contents
-/// removed through that very handle). The name itself is only ever removed
-/// once empty, so whatever replaces the folder meanwhile is never removed.
-/// Returns whether it is gone.
+/// Removes the folder `parent/name`, which the caller created and gives up (a
+/// refused `init`), through pinned handles only. The folder is pinned and must
+/// have identity `identity` when one is given; `owned` then reads it at its
+/// path (checked afterwards to still name the pinned folder) and answers `None`
+/// (not the caller's: kept), `Some(false)` (removed only while empty) or
+/// `Some(true)` (its contents removed through that very handle). The name
+/// itself is only ever removed once empty, so whatever replaces the folder
+/// meanwhile is never removed. Returns whether it is gone.
 pub fn remove_owned_folder(
     parent: &Path,
     name: &std::ffi::OsStr,
@@ -454,7 +453,7 @@ fn ready_under_lock(
 /// The full boundary validation (every boundary a regular directory or file,
 /// no reparse point on any path component) once per process and Store root.
 /// Later opens still re-read and validate the marker, pin the root and check
-/// its identity; a command opening its Store many times no longer walks every
+/// its identity; a command opening its Store many times does not walk every
 /// ancestor of every boundary each time (git makes no such check at all).
 fn validate_ready_boundaries_once(layout: &NativeStoreLayout) -> io::Result<()> {
     if super::layout::ready_boundaries_validated(layout.root()) {
@@ -691,8 +690,7 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>>
 mod owned_folder_tests {
     use super::*;
 
-    /// A refused `init` removes only its own Store, through pinned handles
-    /// (council s21 r3).
+    /// A refused `init` removes only its own Store, through pinned handles.
     #[test]
     fn only_an_owned_folder_is_removed() {
         let parent = std::env::temp_dir().join(format!(

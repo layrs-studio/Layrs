@@ -1,13 +1,12 @@
-//! Pack consolidation (ADR 0028, section 6): once a Store holds enough
-//! registered packs, the smallest are written into one new pack, published
-//! durably, then one transaction registers it, remaps every admission
-//! bitmap exactly from the old ordinals to the new ones (the identities each
-//! Space admits are checked unchanged in the same transaction, the old ones
-//! read from the old indexes and the new ones from the new index) and
-//! unregisters the old packs. Their files, no longer registered, are removed
-//! when the CAS is opened exclusively again, in the same session. A reader
-//! holding an older catalog (the VFS between lock holds) reloads it when a
-//! pack it names is gone, as git does.
+//! Pack consolidation: once a Store holds enough registered packs, the smallest
+//! are written into one new pack, published durably, then one transaction
+//! registers it, remaps every admission bitmap exactly from the old ordinals to
+//! the new ones (the identities each Space admits are checked unchanged in the
+//! same transaction, the old ones read from the old indexes and the new ones
+//! from the new index) and unregisters the old packs. Their files, no longer
+//! registered, are removed when the CAS is opened exclusively again, in the
+//! same session. A reader holding an older catalog (the VFS between lock holds)
+//! reloads it when a pack it names is gone, as git does.
 use super::cas::catalog::Consolidation;
 use super::cas::{CasFaultInjector, NativeCas, NativeCasWriter};
 use super::{NativeStoreExclusive, sqlite};
@@ -18,10 +17,10 @@ use std::sync::Arc;
 
 /// Candidates left out after a failure before giving up for this session.
 const MAX_ATTEMPTS: usize = 3;
-/// Packs a consolidation could not copy (damaged records, malformed
-/// bitmaps), one name per line, under `metadata/`: left out by every later
-/// session until they are no longer registered, so damaged packs never
-/// starve the sound ones (council s6 r2). Only ever excludes candidates.
+/// Packs a consolidation could not copy (damaged records, malformed bitmaps),
+/// one name per line, under `metadata/`: left out by every later session until
+/// they are no longer registered, so damaged packs never starve the sound ones.
+/// Only ever excludes candidates.
 const SKIPPED_FILE: &str = "consolidation-skipped";
 /// The last general consolidation failures, under `metadata/`: their count,
 /// the time of the last (Unix ms) and its message. After repeated failures
@@ -33,31 +32,28 @@ const FAILURES_BEFORE_PAUSE: u64 = 2;
 const FAILURE_PAUSE_MS: u64 = 60 * 60 * 1000;
 /// The most bytes a consolidation note may hold.
 const NOTE_MAX_BYTES: u64 = 64 * 1024;
-/// Under `metadata/`: held exclusively by the one maintenance pass running
-/// (council s17, B2b).
+/// Under `metadata/`: held exclusively by the one maintenance pass running.
 const MAINTENANCE_LOCK: &str = "maintenance.lock";
 /// Under `metadata/`: the general failures in a row of maintenance passes
 /// (as `FAILED_FILE`); automatic maintenance pauses as consolidation does.
 const MAINTENANCE_FAILED_FILE: &str = "maintenance-failed";
-/// Under `metadata/` (format 8): the metadata database's page count before
-/// its last rewrite (phase 3e), so a rewrite waits for a quarter more data,
-/// not for pages refilling after the last one (council s35).
+/// Under `metadata/`: the metadata database's page count before its last
+/// rewrite, so a rewrite waits for a quarter more data, not for pages refilling
+/// after the last one.
 const REWRITTEN_FILE: &str = "metadata-rewritten";
 /// Under `metadata/`: the rewrite's failures in a row and the time of the
 /// last; automatic maintenance stops rewriting for `FAILURE_PAUSE_MS` after
 /// `FAILURES_BEFORE_PAUSE` of them. A failed rewrite never fails a pass.
 const REWRITE_FAILED_FILE: &str = "metadata-rewrite-failed";
-/// Maintenance rewrites the metadata database once it holds at least this
-/// many pages (1 KiB each in format 8) and a quarter more than before the
-/// last rewrite: its receipts fill B-tree pages in random key order, as
-/// `git gc` repacks refs. The floor is nominal: an empty draft 11 database
-/// already holds more (its tables and indexes); the growth rule decides.
+/// Maintenance rewrites the metadata database once it holds at least this many
+/// pages and a quarter more than before the last rewrite: its receipts fill
+/// B-tree pages in random key order, as `git gc` repacks refs. An empty
+/// database already holds more than the floor: the growth rule decides.
 const VACUUM_MIN_PAGES: u64 = 64;
 /// Automatic maintenance rewrites a metadata database of at most this many
-/// bytes: the rewrite holds the exclusive Store lock while it runs (council
-/// s35; about half a second here, measured at 1.2 s for 38 MiB, under the
-/// 5 s a VFS capture waits). An explicit `layrs maintenance` rewrites any
-/// size.
+/// bytes: the rewrite holds the exclusive Store lock while it runs (about half
+/// a second here, measured at 1.2 s for 38 MiB, under the 5 s a VFS capture
+/// waits). An explicit `layrs maintenance` rewrites any size.
 const AUTOMATIC_REWRITE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Test support: per Store root, the page threshold of the metadata
@@ -107,7 +103,7 @@ pub enum MaintenanceOutcome {
     /// Another pass holds the maintenance lock, or the Store stayed busy
     /// longer than the pass waits for it (nothing was published).
     Busy,
-    /// No group of pack files to consolidate (or not a compact Store).
+    /// No group of pack files to consolidate.
     NothingToDo,
     /// Nothing was published (the built file is removed): a candidate
     /// was retired while its pack was built, or was found damaged and is
@@ -117,24 +113,23 @@ pub enum MaintenanceOutcome {
     Consolidated { packs: usize },
 }
 
-/// Consolidates the pack files a batch's own consolidation leaves out
-/// (those above its budgets), as `git maintenance` repacks (council s17,
-/// B2b). One pass at a time. The group is chosen in a short shared session;
-/// the new pack is built and verified with no Store lock, under a temporary
-/// name orphan collection ignores; then the exclusive session checks every
-/// candidate is still registered as it was, publishes the pack and registers
-/// it with the exact admission remap of `register` (reading the bitmaps as
-/// they are then, so admissions made meanwhile are kept). A crash before
-/// that commit leaves only the temporary file, removed by the next pass.
+/// Consolidates the pack files a batch's own consolidation leaves out (those
+/// above its budgets), as `git maintenance` repacks. One pass at a time. The
+/// group is chosen in a short shared session; the new pack is built and
+/// verified with no Store lock, under a temporary name orphan collection
+/// ignores; then the exclusive session checks every candidate is still
+/// registered as it was, publishes the pack and registers it with the exact
+/// admission remap of `register` (reading the bitmaps as they are then, so
+/// admissions made meanwhile are kept). A crash before that commit leaves only
+/// the temporary file, removed by the next pass.
 pub fn maintain(root: impl AsRef<std::path::Path>) -> Result<MaintenanceOutcome, String> {
     maintain_recorded(root.as_ref(), &mut || Ok(()), false)
 }
 
-/// An explicit `layrs maintenance` pass: `maintain`, except that in format
-/// 8 it first consolidates every pack, inline or not, into one, as `git gc`
-/// repacks all into one (council s36, D), while their decompressed total
-/// stays within the clustering bound; packs past it are left to the
-/// geometric groups of `maintain`.
+/// An explicit `layrs maintenance` pass: `maintain`, except that it first
+/// consolidates every pack, inline or not, into one, as `git gc` repacks all
+/// into one, while their decompressed total stays within the clustering bound;
+/// packs past it are left to the geometric groups of `maintain`.
 pub fn maintain_explicit(root: impl AsRef<std::path::Path>) -> Result<MaintenanceOutcome, String> {
     maintain_recorded(root.as_ref(), &mut || Ok(()), true)
 }
@@ -156,9 +151,9 @@ fn maintain_recorded(
     between: &mut dyn FnMut() -> Result<(), String>,
     whole: bool,
 ) -> Result<MaintenanceOutcome, String> {
-    // The maintenance lock, once the pass holds it, is kept until its
-    // outcome is recorded: passes record in turn (council s19 r2). Only a
-    // pass that held it records (the Store opened, its metadata validated).
+    // The maintenance lock, once the pass holds it, is kept until its outcome
+    // is recorded: passes record in turn. Only a pass that held it records (the
+    // Store opened, its metadata validated).
     let mut held = None;
     let result = maintain_pausing(root, between, &mut held, whole);
     if held.is_none() {
@@ -207,17 +202,16 @@ pub enum MetadataRewrite {
     Rewritten { before: u64, after: u64 },
 }
 
-/// Format 8 (phase 3e): rewrites the metadata database (`VACUUM`, then the
-/// checked checkpoint) in a short exclusive session when it holds at least
-/// `VACUUM_MIN_PAGES` pages and a quarter more than before the last rewrite
-/// (`REWRITTEN_FILE`). The format and whether a rewrite is due are read with
-/// no Store lock (the format marker, the database's length); only a due
-/// rewrite takes the exclusive session, which checks everything again.
-/// Run once after a maintenance run's passes. `automatic` maintenance
-/// rewrites at most `AUTOMATIC_REWRITE_MAX_BYTES` and pauses after failures
-/// in a row (`REWRITE_FAILED_FILE`), both checked under the session, where
-/// failures are also recorded; a failure never undoes what the passes did,
-/// and is returned for the caller to report.
+/// Rewrites the metadata database (`VACUUM`, then the checked checkpoint) in a
+/// short exclusive session when it holds at least `VACUUM_MIN_PAGES` pages and
+/// a quarter more than before the last rewrite (`REWRITTEN_FILE`). The format
+/// and whether a rewrite is due are read with no Store lock (the format marker,
+/// the database's length); only a due rewrite takes the exclusive session,
+/// which checks everything again. Run once after a maintenance run's passes.
+/// `automatic` maintenance rewrites at most `AUTOMATIC_REWRITE_MAX_BYTES` and
+/// pauses after failures in a row (`REWRITE_FAILED_FILE`), both checked under
+/// the session, where failures are also recorded; a failure never undoes what
+/// the passes did, and is returned for the caller to report.
 pub fn rewrite_metadata(
     root: impl AsRef<std::path::Path>,
     automatic: bool,
@@ -260,19 +254,18 @@ pub enum ProjectionTrim {
     },
 }
 
-/// Format 8 (council s36, A): removes the cached checkout projections no
-/// Worktree or Room stands on, as `git gc` keeps only the index. Run once
-/// after a maintenance run's passes. Under a shared Store session (no
-/// RepositoryView moves meanwhile): the cache's newest sequence first, then
-/// the root Trees each registered Worktree stands on (in its active
-/// Operation's View) and those of every current RepositoryView's Worktrees
-/// (their base Steps' and their materialized Trees), then the trim, which
-/// keeps what
-/// was written or touched since and the complete projections kept deltas
-/// apply to (`projection_cache::trim`). Skipped while a Worktree transition
-/// is pending. Best effort: a removed projection is read from the Store
-/// when needed. The caller may then read the kept ones again (`bases`):
-/// a consolidation retires the packs a cached projection names files in.
+/// Removes the cached checkout projections no Worktree or Room stands on, as
+/// `git gc` keeps only the index. Run once after a maintenance run's passes.
+/// Under a shared Store session (no RepositoryView moves meanwhile): the
+/// cache's newest sequence first, then the root Trees each registered Worktree
+/// stands on (in its active Operation's View) and those of every current
+/// RepositoryView's Worktrees (their base Steps' and their materialized Trees),
+/// then the trim, which keeps what was written or touched since and the
+/// complete projections kept deltas apply to (`projection_cache::trim`).
+/// Skipped while a Worktree transition is pending. Best effort: a removed
+/// projection is read from the Store when needed. The caller may then read the
+/// kept ones again (`bases`): a consolidation retires the packs a cached
+/// projection names files in.
 pub fn trim_projections(root: impl AsRef<std::path::Path>) -> Result<ProjectionTrim, String> {
     use layrs_store::scm::ScmReader;
     let root = root.as_ref();
@@ -322,10 +315,10 @@ pub fn trim_projections(root: impl AsRef<std::path::Path>) -> Result<ProjectionT
     };
     let (spaces, worktrees) = spaces;
     let reader = super::NativeScmReader::new(&store).map_err(error)?;
-    // Each registered Worktree stands on the state its own active
-    // Operation's View gives it (a capture keeps the other Worktrees'
-    // states from its own View, so the Space's current View may hold an
-    // older one, council s37); the current Views' states are kept too.
+    // Each registered Worktree stands on the state its own active Operation's
+    // View gives it (a capture keeps the other Worktrees' states from its own
+    // View, so the Space's current View may hold an older one); the current
+    // Views' states are kept too.
     let mut views = Vec::new();
     for worktree in worktrees {
         let id = layrs_core::scm::WorktreeId::parse(worktree).map_err(|error| error.to_string())?;
@@ -345,8 +338,8 @@ pub fn trim_projections(root: impl AsRef<std::path::Path>) -> Result<ProjectionT
             Some(id),
         ));
     }
-    // Most recent active Operation first (council s37): the warm-up reads
-    // the first bases only.
+    // Most recent active Operation first: the warm-up reads the first bases
+    // only.
     views.sort_by(|left, right| right.0.cmp(&left.0));
     let mut views: Vec<_> = views
         .into_iter()
@@ -517,9 +510,9 @@ fn write_note_checked(directory: &std::path::Path, name: &str, text: &str) -> st
     result
 }
 
-/// Whether automatic maintenance of the Store at `root` pauses after
-/// general failures in a row, as a batch's consolidation does (council s19
-/// r1): an explicit `layrs maintenance` still runs.
+/// Whether automatic maintenance of the Store at `root` pauses after general
+/// failures in a row, as a batch's consolidation does: an explicit `layrs
+/// maintenance` still runs.
 pub fn maintenance_paused(root: impl AsRef<std::path::Path>) -> bool {
     let metadata = root.as_ref().join(super::layout::METADATA_DIR_NAME);
     failures_at(&metadata, MAINTENANCE_FAILED_FILE).is_some_and(|(count, at)| {
@@ -556,11 +549,11 @@ fn open_maintenance_lock(
 }
 
 /// Under the exclusive Store lock: `Some` when no maintenance pass can be
-/// building, with the maintenance lock held when its file exists (never
-/// created here). An absent lock file means no pass is building: a pass
-/// creates it in its shared session, which the exclusive one excludes, and
-/// keeps it open while it builds (a crash may lose its unsynced entry,
-/// council s19 r2). `None` when a pass holds it or it cannot be opened.
+/// building, with the maintenance lock held when its file exists (never created
+/// here). An absent lock file means no pass is building: a pass creates it in
+/// its shared session, which the exclusive one excludes, and keeps it open
+/// while it builds (a crash may lose its unsynced entry). `None` when a pass
+/// holds it or it cannot be opened.
 pub(crate) fn idle_maintenance_lock(root: &std::path::Path) -> Option<Option<std::fs::File>> {
     let file = open_maintenance_lock(&root.join(super::layout::METADATA_DIR_NAME), false).ok()?;
     match file {
@@ -595,7 +588,7 @@ fn maintain_pausing(
             .map_err(|error| error.to_string())?
             .ok_or("the maintenance lock was not created")?;
         // A few tries: another process may only be probing the lock
-        // (`maintenance_running`) for a moment (council s19 r3).
+        // (`maintenance_running`) for a moment.
         let mut tries = 0;
         while fs2::FileExt::try_lock_exclusive(&lock).is_err() {
             tries += 1;
@@ -616,14 +609,14 @@ fn maintain_pausing(
         // admission bitmap is left out (registration would refuse it).
         let mut damaged = Vec::new();
         // At most `MAX_ATTEMPTS` scans per pass under the shared lock, as a
-        // batch's consolidation (council s19 r2): the damaged ones found are
-        // recorded, and the next pass goes on.
+        // batch's consolidation: the damaged ones found are recorded, and the
+        // next pass goes on.
         let mut candidates = Vec::new();
         let mut exhausted = true;
         for _ in 0..MAX_ATTEMPTS {
-            // An explicit pass in format 8: every pack into one, within the
-            // clustering bound; else (or when that leaves fewer than two) a
-            // geometric group of pack files.
+            // An explicit pass: every pack into one, within the clustering
+            // bound; else (or when that leaves fewer than two) a geometric
+            // group of pack files.
             let mut group = if whole {
                 cas.whole_maintenance_candidates(&catalog, &excluded)
             } else {
@@ -636,8 +629,7 @@ fn maintain_pausing(
                 exhausted = false;
                 break;
             }
-            // Every malformed candidate of the group in one scan (council
-            // s19 r3).
+            // Every malformed candidate of the group in one scan.
             let malformed =
                 malformed_bitmaps(store.layout().sqlite_path(), &catalog, &group, false)?;
             if malformed.is_empty() {
@@ -652,8 +644,8 @@ fn maintain_pausing(
     };
     if candidates.len() < 2 {
         remember_damaged(root, &catalog, &damaged, super::acquisition::SHORT_WAIT)?;
-        // Scans ran out with candidates left: the next pass goes on with
-        // the damaged ones left out (council s19 r3).
+        // Scans ran out with candidates left: the next pass goes on with the
+        // damaged ones left out.
         return Ok(if exhausted {
             MaintenanceOutcome::Abandoned
         } else {
@@ -698,7 +690,7 @@ fn maintain_pausing(
             crate::perf::count("store.maintenance_skipped_pack", 1);
             damaged.push(position);
             // Waited for as a batch waits: unrecorded, the next pass would
-            // build the same group again (council s19 r3).
+            // build the same group again.
             remember_damaged(root, &catalog, &damaged, super::acquisition::ORDINARY_WAIT)?;
             return Ok(MaintenanceOutcome::Abandoned);
         }
@@ -766,8 +758,8 @@ fn remember_damaged(
         super::open_exclusive(root)
     }) {
         Ok(store) => store,
-        // Best effort, as the record itself: a busy Store is no failure of
-        // the pass, and the next pass finds them again (council s19 r2).
+        // Best effort, as the record itself: a busy Store is no failure of the
+        // pass, and the next pass finds them again.
         Err(error) if timed_out(&error) => return Ok(()),
         Err(error) => return Err(error.to_string()),
     };
@@ -801,11 +793,10 @@ fn skipped_positions(
         .collect()
 }
 
-/// Whether a batch that just committed leaves a maintenance pass to do
-/// (council s17, B2c): at least `CONSOLIDATE_AT_PACKS` pack files, besides
-/// the skipped ones, among which a group only maintenance may write. Read
-/// from the batch's catalog; the skipped list only once there are that
-/// many pack files.
+/// Whether a batch that just committed leaves a maintenance pass to do: at
+/// least `CONSOLIDATE_AT_PACKS` pack files, besides the skipped ones, among
+/// which a group only maintenance may write. Read from the batch's catalog; the
+/// skipped list only once there are that many pack files.
 pub(crate) fn maintenance_due(
     store: &NativeStoreExclusive,
     catalog: &super::cas::catalog::RegisteredCatalog,
@@ -833,8 +824,8 @@ pub(crate) fn note_maintenance_due(root: &std::path::Path) {
     }
 }
 
-/// The Store roots a batch of this process found a maintenance pass due
-/// on, forgotten here (council s17, B2c).
+/// The Store roots a batch of this process found a maintenance pass due on,
+/// forgotten here.
 pub fn take_maintenance_due() -> Vec<std::path::PathBuf> {
     due_roots()
         .lock()
@@ -928,8 +919,8 @@ fn failures_at(metadata: &std::path::Path, name: &str) -> Option<(u64, u64)> {
     Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
 }
 
-/// A note under `metadata/`, read without following links: a regular file
-/// of at most `NOTE_MAX_BYTES`, else absent (council s6 r3).
+/// A note under `metadata/`, read without following links: a regular file of at
+/// most `NOTE_MAX_BYTES`, else absent.
 fn read_note(store: &NativeStoreExclusive, name: &str) -> Option<String> {
     read_note_at(store.layout().metadata_dir(), name)
 }
@@ -966,8 +957,8 @@ fn write_note_at(directory: &std::path::Path, name: &str, text: &str) {
         drop(file);
         super::format::atomic_replace(&staged, &directory.join(name))
     })();
-    // Only the file this call created (council s19 r2): never one found
-    // there, nor through a directory the no-follow creation refused.
+    // Only the file this call created: never one found there, nor through a
+    // directory the no-follow creation refused.
     if result.is_err() && created {
         let _ = std::fs::remove_file(&staged);
     }
@@ -996,8 +987,8 @@ fn consolidate(
         if candidates.len() < 2 {
             return Ok(0);
         }
-        // A candidate with a malformed admission bitmap is left out before
-        // any copy: registration would refuse it every time (council s6 r2).
+        // A candidate with a malformed admission bitmap is left out before any
+        // copy: registration would refuse it every time.
         if let Some(position) =
             malformed_bitmap(store.layout().sqlite_path(), &catalog, &candidates)?
         {
@@ -1195,11 +1186,10 @@ fn register(store: &NativeStoreExclusive, consolidation: &Consolidation) -> Resu
             .map_err(sql)?;
         rows.collect::<Result<_, _>>().map_err(sql)?
     };
-    // One Space at a time, read by its key (memory: that Space's bitmaps
-    // only, council s6 r3): each admitted old ordinal maps to a new one
-    // naming the same identity (the old index against the new), the new
-    // bitmap is written, then read back by its key and compared byte for
-    // byte.
+    // One Space at a time, read by its key (memory: that Space's bitmaps only):
+    // each admitted old ordinal maps to a new one naming the same identity (the
+    // old index against the new), the new bitmap is written, then read back by
+    // its key and compared byte for byte.
     let length = usize::try_from(entries.div_ceil(8)).map_err(|error| error.to_string())?;
     let mut old_count = 0_usize;
     for space in &spaces {
@@ -1223,15 +1213,15 @@ fn register(store: &NativeStoreExclusive, consolidation: &Consolidation) -> Resu
         let mut expected = vec![0_u8; length.max(1)];
         for (seq, bitmap) in &rows {
             let pack = by_seq[seq];
-            // A malformed bitmap is corruption: never remapped into a
-            // narrower answer (council s6 r1).
+            // A malformed bitmap is corruption: never remapped into a narrower
+            // answer.
             super::cas::catalog::check_bitmap(bitmap, pack.ordinals.len() as u64)
                 .map_err(|reason| format!("{space} admissions of pack {seq}: {reason}"))?;
             for (old, new) in pack.ordinals.iter().enumerate() {
                 if !super::cas::catalog::bit(bitmap, old as u64) {
                     continue;
                 }
-                // History records are never admitted (council s27, s28).
+                // History records are never admitted.
                 if crate::scm_v1::cas::is_history_code(pack.identities[old].0) {
                     return Err(format!(
                         "{space} admissions of pack {seq} admit a history record"
@@ -1283,8 +1273,8 @@ fn register(store: &NativeStoreExclusive, consolidation: &Consolidation) -> Resu
             [],
         )
         .map_err(sql)?;
-    // A candidate whose keys row is missing is replaced by a pack that has
-    // one (council s18 r1): at most one row each (`pack_seq` is its key).
+    // A candidate whose keys row is missing is replaced by a pack that has one:
+    // at most one row each (`pack_seq` is its key).
     debug_assert!(keys_retired <= consolidation.packs.len());
     // The images of the inline packs retired, before their rows: exactly
     // those of the inline candidates.

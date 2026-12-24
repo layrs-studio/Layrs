@@ -1,5 +1,5 @@
 //! `layrs room` (ADR 0025): lightweight working folders, physical by default
-//! (`--virtual` for a virtual one, council s10).
+//! (`--virtual` for a virtual one).
 use crate::{
     args::{Cli, RoomCommand, RoomLocationAction},
     error::{CliError, error},
@@ -640,9 +640,9 @@ fn merge(
         )?,
     };
     drop(span);
-    // The Room's last captured Step, as git merges a branch's last commit
-    // (council s13 Q4): its working files are not read, and edits it has not
-    // captured stay in it. `--capture` captures them first.
+    // The Room's last captured Step, as git merges a branch's last commit: its
+    // working files are not read, and edits it has not captured stay in it.
+    // `--capture` captures them first.
     let head = if capture {
         let span = layrs_store_local::perf::span("room.merge.capture_room");
         let captured = step(cli, project, room)?;
@@ -772,10 +772,10 @@ fn merge(
         }
     }
     // Each folder sees Layer heads through its own last Operation: name the
-    // Room's exact captured Step as the source, not its Layer.
-    // The project folder is not captured (council s10, Q2: git's merge): its
-    // working changes are carried, unrecorded; acceptance writes only the
-    // paths the result changes, each proven to hold its base content.
+    // Room's exact captured Step as the source, not its Layer. The project
+    // folder is not captured: its working changes are carried, unrecorded;
+    // acceptance writes only the paths the result changes, each proven to hold
+    // its base content.
     let span = layrs_store_local::perf::span("room.merge.weave_prepare");
     let plan = project
         .prepare_named_weave_without_capture(&head, &target)
@@ -879,9 +879,8 @@ fn drop_room(
         }
     }
     // Whatever the folder holds is captured first: dropping never loses work
-    // that the capture sees, it stays on the Room's Layer. Two equal passes;
-    // a physical Room trusts its change index as git trusts its index
-    // (council s10, Q4: exact stat match, racy entries read again), unless
+    // that the capture sees, it stays on the Room's Layer. Two equal passes; a
+    // physical Room trusts its change index as git trusts its index, unless
     // `--full` rereads every local byte. A virtual Room rechecks its
     // placeholders live.
     let span = layrs_store_local::perf::span("room.drop.verify_all");
@@ -1132,12 +1131,12 @@ fn discard_folder(path: &Path, identity: &str) -> Result<Option<String>, CliErro
     }
 }
 
-/// Renames a dropped Room's folder aside on its volume (at once, and undone
-/// by renaming it back), so dropping never waits for every file. A refused
-/// rename means a handle is still open inside (council r5): the folder is
-/// never deleted in place, the drop fails and the Room is kept. Only the
-/// folder of `identity` is taken: one found renamed under another identity
-/// is put back. `None` when the folder is already gone.
+/// Renames a dropped Room's folder aside on its volume (at once, and undone by
+/// renaming it back), so dropping never waits for every file. A refused rename
+/// means a handle is still open inside: the folder is never deleted in place,
+/// the drop fails and the Room is kept. Only the folder of `identity` is taken:
+/// one found renamed under another identity is put back. `None` when the folder
+/// is already gone.
 fn set_aside(path: &Path, identity: &str) -> Result<Option<PathBuf>, CliError> {
     let name = path
         .file_name()
@@ -1349,7 +1348,7 @@ fn verify_all(
         RoomKind::Virtual => {
             // A virtual Room's verifying capture keeps in-sync files by
             // reference and cannot store again what an unreadable pack held:
-            // its folder may hold the only copy (council s18 r3).
+            // its folder may hold the only copy.
             if project.store_has_unreadable_pack().map_err(error)? {
                 return Err(CliError::runtime(
                     "A registered pack of this Store cannot be read: a virtual Room is not deleted while its folder may hold the only copy of content. Copy what it holds, or repair the Store first.",

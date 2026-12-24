@@ -1113,9 +1113,8 @@ pub(super) fn read_at(
     Ok(())
 }
 
-/// Where a pack's bytes are: its file, or its whole image in memory (a
-/// small pack registered inline in SQLite, council s7 Q1). The same
-/// validation applies to both.
+/// Where a pack's bytes are: its file, or its whole image in memory (a small
+/// pack registered inline in SQLite). The same validation applies to both.
 #[derive(Clone, Copy)]
 pub(super) enum PackSource<'a> {
     File(&'a fs::File),

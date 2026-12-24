@@ -7,9 +7,8 @@ use layrs_store_local::scm_v1::{
 };
 use std::path::Path;
 
-/// Maintenance passes over the Store at `store_root` (council s17, B2b):
-/// consolidate the pack files batches leave out, building outside the
-/// Store lock.
+/// Maintenance passes over the Store at `store_root`: consolidate the pack
+/// files batches leave out, building outside the Store lock.
 pub(super) fn maintain(store_root: &Path) -> Result<Rendered, CliError> {
     let passes = run_maintenance_passes(store_root, true);
     let consolidated = passes.as_ref().map_or(0, |passes| passes.consolidated);

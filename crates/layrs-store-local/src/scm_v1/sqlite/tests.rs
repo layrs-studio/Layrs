@@ -437,10 +437,9 @@ fn a_writer_never_replays_a_planted_journal_nor_writes_through_a_link() {
     assert_eq!(header(&control), (1, 1));
 }
 
-/// A database or empty WAL name with another link (a hard-link backup) is
-/// given a file of its own before a writer opens it: the other link keeps
-/// its bytes, as with git. A linked WAL holding frames is refused (council
-/// s15 r1).
+/// A database or empty WAL name with another link (a hard-link backup) is given
+/// a file of its own before a writer opens it: the other link keeps its bytes,
+/// as with git. A linked WAL holding frames is refused.
 #[test]
 fn a_writer_takes_back_a_linked_database_and_never_writes_through_it() {
     let temporary = TempDirectory::new("linked-writer");
@@ -493,8 +492,8 @@ fn a_writer_takes_back_a_linked_database_and_never_writes_through_it() {
     validate_store_identity(&reader, &test_store_id()).unwrap();
 }
 
-/// Unix: a linked database taken back keeps its mode (a `0600` database
-/// never becomes readable by others, council s15 r2).
+/// Unix: a linked database taken back keeps its mode (a `0600` database never
+/// becomes readable by others).
 #[cfg(unix)]
 #[test]
 fn a_linked_database_taken_back_keeps_its_mode() {
@@ -524,9 +523,9 @@ fn a_linked_database_taken_back_keeps_its_mode() {
     );
 }
 
-/// Unix: a name whose resolution follows a link is refused (SQLite's
-/// NOFOLLOW), and an empty `-wal` linked to a file outside never has its
-/// mode changed by SQLite's Unix VFS (council s15 r1).
+/// Unix: a name whose resolution follows a link is refused (SQLite's NOFOLLOW),
+/// and an empty `-wal` linked to a file outside never has its mode changed by
+/// SQLite's Unix VFS.
 #[cfg(unix)]
 #[test]
 fn unix_links_are_refused_before_sqlite_touches_them() {

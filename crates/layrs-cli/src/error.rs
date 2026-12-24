@@ -53,8 +53,8 @@ impl From<io::Error> for CliError {
     }
 }
 
-/// A registered pack of the Store cannot be read (council s17, s18 r1):
-/// what the folder still has can be stored again.
+/// A registered pack of the Store cannot be read: what the folder still has can
+/// be stored again.
 fn with_hint(message: String) -> String {
     let unreadable_pack = message.contains("corrupt CAS pack")
         && (message.contains("registered pack is missing")

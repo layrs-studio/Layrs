@@ -1,17 +1,16 @@
-//! Admission that reads no history (council s23): what the batch carries and
-//! the durable records it names directly.
+//! Admission that reads no history: what the batch carries and the durable
+//! records it names directly.
 //!
-//! Durably validated history is closed by induction: its Steps and
-//! Operations are acyclic, their parents exist in their Space, and a durable
-//! record never names one this batch introduces. So the batch's new Steps
-//! and Operations are checked against their direct parents only, a cycle can
-//! only lie among them, and the publication frontier moves algebraically:
-//! `H' = (H - parents(o)) ∪ {o}`, or `H' = {o}` for an integration of exactly
-//! `H`. Ancestry is asked only where a rule needs it, by walking parents from
-//! the descendant (the durable frontier's membership is walked once, from
-//! the heads, and remembered). The complete resolver stays for a Store with
-//! an unreadable pack (council s18) and for Weave Products, whose merge bases
-//! need the whole Step DAG.
+//! Durably validated history is closed by induction: its Steps and Operations
+//! are acyclic, their parents exist in their Space, and a durable record never
+//! names one this batch introduces. So the batch's new Steps and Operations are
+//! checked against their direct parents only, a cycle can only lie among them,
+//! and the publication frontier moves algebraically: `H' = (H - parents(o)) ∪
+//! {o}`, or `H' = {o}` for an integration of exactly `H`. Ancestry is asked
+//! only where a rule needs it, by walking parents from the descendant (the
+//! durable frontier's membership is walked once, from the heads, and
+//! remembered). The complete resolver stays for a Store with an unreadable pack
+//! and for Weave Products, whose merge bases need the whole Step DAG.
 use super::*;
 use std::collections::VecDeque;
 
@@ -58,7 +57,7 @@ pub(super) fn new_batch_steps(
         }
         new_steps.insert(id.clone(), (*step).clone());
     }
-    // Bounds on what the batch adds (council s23 review r1), not history.
+    // Bounds on what the batch adds, not history.
     require_budget("Step graph nodes", new_steps.len(), MAX_GRAPH_NODES)?;
     let edges = new_steps
         .values()
@@ -289,8 +288,8 @@ impl LazyFrontier {
         let mut pending = VecDeque::from([descendant.clone()]);
         while let Some(id) = pending.pop_front() {
             let Some(value) = reader.get_operation(&id)? else {
-                // Retained Operations are durable: one missing is damage,
-                // not a refusal (council s23 review r2).
+                // Retained Operations are durable: one missing is damage, not a
+                // refusal.
                 return Err(StoreError::Corruption {
                     message: format!("durable Operation {id} is missing"),
                 });

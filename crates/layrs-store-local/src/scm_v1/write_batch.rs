@@ -24,7 +24,7 @@ pub enum RepositoryFaultPoint {
     AfterReceiptBeforeCommit,
     AfterCommit,
     /// A pack consolidation after the batch registered its pack, before its
-    /// retired files are removed (ADR 0028, section 6).
+    /// retired files are removed.
     AfterConsolidationCommit,
 }
 
@@ -44,18 +44,17 @@ pub(crate) fn no_faults() -> Arc<dyn RepositoryFaultInjector> {
     Arc::new(NoRepositoryFaults)
 }
 
-/// The receipt schema; a compact receipt's version byte 1 stands for it.
+/// The receipt schema; a receipt's version byte 1 stands for it.
 const RECEIPT_SCHEMA: &str = "layrs.apply-batch-receipt.v1";
 /// The one outcome a receipt records; the compact outcome byte 1.
 const RECEIPT_APPLIED: &str = "applied";
-/// Compact receipt version and outcome bytes (format 8).
+/// Receipt version and outcome bytes.
 const RECEIPT_VERSION: u8 = 1;
 const OUTCOME_APPLIED: u8 = 1;
-/// Bytes of the tag binding a compact receipt to its row (council s29 r2).
+/// Bytes of the tag binding a receipt to its row.
 const TAG_LEN: usize = 8;
-/// Format 8 receipt keys (phase 3e, council s30 item 5a): a tag byte, then
-/// the 16 bytes of the UUID of `transaction:` plus a canonical lowercase
-/// UUID, or else the id's text.
+/// Receipt keys: a tag byte, then the 16 bytes of the UUID of `transaction:`
+/// plus a canonical lowercase UUID, or else the id's text.
 const RECEIPT_KEY_TEXT: u8 = 0;
 const RECEIPT_KEY_UUID: u8 = 1;
 const TRANSACTION_PREFIX: &str = "transaction:";
@@ -95,8 +94,8 @@ fn canonical_uuid(text: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-/// The key of a transaction's receipt row in format 8: one encoding per id
-/// (a text key never has the shape a UUID key encodes).
+/// The key of a transaction's receipt row: one encoding per id (a text key
+/// never has the shape a UUID key encodes).
 pub(crate) fn receipt_key(transaction_id: &str) -> Vec<u8> {
     match transaction_id
         .strip_prefix(TRANSACTION_PREFIX)
@@ -160,13 +159,12 @@ impl ApplyBatchReceipt {
         }
     }
 
-    /// Format 8's compact receipt (council s25, phase 2c): a version, the
-    /// outcome, the four counts as LEB128 and an 8-byte tag. The transaction
-    /// id and request digest are the row's key and digest columns; the tag
-    /// binds the receipt to both, so it decodes under no other id or digest
-    /// (council s29: a request digest does not cover the transaction id).
-    /// Replay compares the digest first, so it still reports a damaged
-    /// digest as a replay mismatch; a damaged key or receipt is corruption.
+    /// A receipt: a version, the outcome, the four counts as LEB128 and an
+    /// 8-byte tag. The transaction id and request digest are the row's key and
+    /// digest columns; the tag binds the receipt to both, so it decodes under
+    /// no other id or digest. Replay compares the digest first, so it still
+    /// reports a damaged digest as a replay mismatch; a damaged key or receipt
+    /// is corruption.
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = vec![RECEIPT_VERSION, OUTCOME_APPLIED];
         for count in [
@@ -182,7 +180,7 @@ impl ApplyBatchReceipt {
         bytes
     }
 
-    /// The tag of a compact receipt whose other bytes are `head`.
+    /// The tag of a receipt whose other bytes are `head`.
     fn tag(&self, head: &[u8]) -> [u8; TAG_LEN] {
         let mut hasher = blake3::Hasher::new_derive_key("layrs compact receipt tag v1");
         for field in [
@@ -286,9 +284,9 @@ mod tests {
         assert_eq!(squash(&body[..end]), squash(super::RECEIPT_KEY_CHECK));
     }
 
-    /// Phase 3e: a receipt key is 17 bytes for `transaction:` plus a
-    /// canonical lowercase UUID, the tagged text otherwise; each id has one
-    /// key, and a key stands for one id.
+    /// A receipt key is 17 bytes for `transaction:` plus a canonical lowercase
+    /// UUID, the tagged text otherwise; each id has one key, and a key stands
+    /// for one id.
     #[test]
     fn receipt_keys_are_reversible_and_unique() {
         let uuid = "transaction:d9ca3a5f-9d45-4681-9fdc-6049560969ff";
@@ -356,8 +354,8 @@ mod tests {
         )
     }
 
-    /// Format 8's compact receipt decodes to the same receipt, and only its
-    /// one encoding decodes (phase 2c).
+    /// A receipt decodes to the same receipt, and only its one encoding
+    /// decodes.
     #[test]
     fn receipts_round_trip_and_refuse_other_encodings() {
         for counts in [

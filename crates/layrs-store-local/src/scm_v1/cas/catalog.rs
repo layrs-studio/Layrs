@@ -53,9 +53,9 @@ fn kept_in_recent(raw: &[u8]) -> bool {
 /// Most pack files a held catalog keeps open (`hold_pack_files`): two
 /// descriptors each (the file and its pinned directory).
 const HELD_PACKS_MAX: usize = 16;
-/// Most pack files every held catalog of this process keeps open together
-/// (council s9 r3): concurrent staging sessions share it. Past it, a read
-/// opens its pack for that read only.
+/// Most pack files every held catalog of this process keeps open together:
+/// concurrent staging sessions share it. Past it, a read opens its pack for
+/// that read only.
 const HELD_PACKS_PROCESS_MAX: usize = 32;
 
 /// Pack files kept open by the held catalogs of this process.
@@ -64,21 +64,20 @@ fn held_packs() -> &'static std::sync::atomic::AtomicUsize {
     &HELD
 }
 
-/// One pack v2 loaded by this process: its validated metadata. A published
-/// pack is immutable; the cache is keyed by
-/// Store root identity and pack name, and every catalog compares the loaded
-/// digest with the one SQLite registered. No handle stays open between
-/// reads (ADR 0026): a block read opens the pack through the pinned CAS
-/// directories, as a loose read does, so a Store directory is never held
-/// by a process that merely read from it. The one exception is a bulk read
+/// One pack v2 loaded by this process: its validated metadata. A published pack
+/// is immutable; the cache is keyed by Store root identity and pack name, and
+/// every catalog compares the loaded digest with the one SQLite registered. No
+/// handle stays open between reads: a block read opens the pack through the
+/// pinned CAS directories, as a loose read does, so a Store directory is never
+/// held by a process that merely read from it. The one exception is a bulk read
 /// that holds its catalog's pack files (`RegisteredCatalog::hold_pack_files`)
 /// until it ends.
 pub(crate) struct LoadedPack {
     name: OsString,
     path: PathBuf,
     index: PackIndex,
-    /// The whole pack when it is registered inline in SQLite (council s7
-    /// Q1); `None` for a pack file.
+    /// The whole pack when it is registered inline in SQLite; `None` for a pack
+    /// file.
     image: Option<Arc<[u8]>>,
     /// Raw id of each file record's recipe manifest, computed on first use
     /// from the record's metadata (never from its bytes).
@@ -145,21 +144,18 @@ fn pack_load_gate(key: &(String, OsString)) -> Option<Arc<Mutex<()>>> {
 /// Candidates of at most this many raw bytes are copied clustered
 /// (`copy_clustered`, held in memory meanwhile).
 const CLUSTER_MAX_RAW: u64 = 64 * 1024 * 1024;
-/// The most records a batch's own consolidation, or an explicit
-/// maintenance pass's group of every pack, rewrites (council s36). A
-/// rewrite costs about 17 µs per record here (each is read, checked and
-/// remapped: 1.6 s for a pack of 99,000 files, inside a `step`), where git
-/// commits without repacking and `git gc` reuses its packed objects (0.6 s
-/// there): a larger group waits for maintenance's geometric groups, run
-/// detached after a batch, as git leaves a pack past `gc.bigPackThreshold`.
+/// The most records a batch's own consolidation, or an explicit maintenance
+/// pass's group of every pack, rewrites. A rewrite costs about 17 µs per record
+/// here (each is read, checked and remapped: 1.6 s for a pack of 99,000 files,
+/// inside a `step`), where git commits without repacking and `git gc` reuses
+/// its packed objects (0.6 s there): a larger group waits for maintenance's
+/// geometric groups, run detached after a batch, as git leaves a pack past
+/// `gc.bigPackThreshold`.
 const QUICK_REWRITE_RECORDS: u64 = 16 * 1024;
-/// Raw bytes a clustered pack's records share a block up to (council s24
-/// phase 0: 256 KiB brings 1,000 versions of a 100-entry folder from 4.7 to
-/// 0.6 KiB per version).
+/// Raw bytes a clustered pack's records share a block up to.
 const CLUSTER_BLOCK: usize = 256 * 1024;
-/// Raw bytes Trees share a block up to in a clustered copy into packs v4
-/// (phase 3d, council s30 item 2): the versions of a folder compress
-/// against more of the ones before them.
+/// Raw bytes Trees share a block up to in a clustered copy: the versions of a
+/// folder compress against more of the ones before them.
 const TREE_CLUSTER_BLOCK: usize = 1024 * 1024;
 
 /// Where a record goes in a clustered copy: its kind, then for a Tree its
@@ -387,11 +383,11 @@ impl NativeCas {
         if fresh {
             return self.load_pack_from_disk(packs, name).map(Arc::new);
         }
-        // A cached pack whose file has changed or gone since its index was
-        // read (council s23 review r3) is read again from disk: a missing or
-        // damaged one then fails to load, so the catalog counts it damaged
-        // and no positive answer comes from it, as in a fresh process. The
-        // directory is listed once per catalog load.
+        // A cached pack whose file has changed or gone since its index was read
+        // is read again from disk: a missing or damaged one then fails to load,
+        // so the catalog counts it damaged and no positive answer comes from
+        // it, as in a fresh process. The directory is listed once per catalog
+        // load.
         let listing = || {
             packs.listing.get_or_init(|| {
                 let directory = self.objects_dir.join(PACKS_DIR);
@@ -489,8 +485,8 @@ impl NativeCas {
             return 0;
         };
         // Every registered name is kept, whatever form its row declares: a
-        // damaged form (a file pack read as inline) must never cost the
-        // file (council s8 r3). Reads alone refuse a file for an inline pack.
+        // damaged form (a file pack read as inline) must never cost the file.
+        // Reads alone refuse a file for an inline pack.
         let registered: HashSet<&OsStr> = catalog
             .rows
             .iter()
@@ -499,8 +495,8 @@ impl NativeCas {
         let names: Vec<OsString> = entries
             .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
             .collect();
-        // A crashed maintenance pass's temporary pack, when no pass runs
-        // (council s19 r1): automatic maintenance may never run again.
+        // A crashed maintenance pass's temporary pack, when no pass runs:
+        // automatic maintenance may never run again.
         if names.iter().any(|name| maintenance_temporary(name)) {
             if let Some(_idle) = super::super::consolidation::idle_maintenance_lock(&self.root) {
                 // Held (or absent) until the stale packs are removed.
@@ -567,7 +563,7 @@ pub(crate) struct ConsolidatedPack {
 }
 
 /// Registered packs written into one new pack, published durably but not
-/// registered yet (ADR 0028, section 6).
+/// registered yet.
 #[derive(Debug)]
 pub(crate) struct Consolidation {
     /// The new pack: name, metadata digest, logical entries.
@@ -628,28 +624,26 @@ pub(crate) struct ConsolidationFailure {
     pub(crate) error: CasError,
 }
 
-/// Registered packs that trigger a consolidation (ADR 0028, section 6):
-/// above this count, every lookup and every catalog load pays for each.
+/// Registered packs that trigger a consolidation: above this count, every
+/// lookup and every catalog load pays for each.
 const CONSOLIDATE_AT_PACKS: usize = 6;
-/// Inline packs that are merged together (council s8 r1).
+/// Inline packs that are merged together.
 const CONSOLIDATE_INLINE_AT: usize = 8;
-/// Bytes of inline packs that are merged together, whatever their count
-/// (council s13 Q1): a batch keeps up to 256 KiB inline, so fewer, larger
-/// inline packs are merged before the database holds much of them.
+/// Bytes of inline packs that are merged together, whatever their count: a
+/// batch keeps up to 256 KiB inline, so fewer, larger inline packs are merged
+/// before the database holds much of them.
 const CONSOLIDATE_INLINE_BYTES: u64 = 1024 * 1024;
-/// A consolidation's output stays inline up to this size only (council s13
-/// Q1): a larger merged pack becomes a file, so merged history does not
-/// accumulate in the database.
+/// A consolidation's output stays inline up to this size only: a larger merged
+/// pack becomes a file, so merged history does not accumulate in the database.
 const MERGED_INLINE_MAX: usize = 64 * 1024;
 /// The most bytes of packs one consolidation rewrites inline, under the
-/// exclusive lock of the write that triggered it (council s6 r2): readers
-/// and writers wait seconds at most. Larger tiers are left as they are (an
-/// explicit maintenance pass is future work); git's automatic gc runs
-/// detached for the same reason.
+/// exclusive lock of the write that triggered it: readers and writers wait
+/// seconds at most. Larger tiers are left as they are (an explicit maintenance
+/// pass is future work); git's automatic gc runs detached for the same reason.
 const INLINE_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 /// The most decompressed bytes one inline consolidation reads, verifies and
-/// recompresses (council s6 r3): compressible content is bounded by the work
-/// it costs, not by its size on disk.
+/// recompresses: compressible content is bounded by the work it costs, not by
+/// its size on disk.
 const INLINE_RAW_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
 /// What one consolidation may write: its new pack's size on disk, its
@@ -663,16 +657,15 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
-    /// Inside a batch's exclusive session (council s6), and at most
-    /// `QUICK_REWRITE_RECORDS` records (council s36): a larger group waits
-    /// for maintenance, started detached, as `git gc --auto` is.
+    /// Inside a batch's exclusive session, and at most `QUICK_REWRITE_RECORDS`
+    /// records: a larger group waits for maintenance, started detached, as `git
+    /// gc --auto` is.
     pub(crate) const IN_BATCH: Self = Self {
         bytes: INLINE_BUDGET_BYTES,
         raw: INLINE_RAW_BUDGET_BYTES,
         records: QUICK_REWRITE_RECORDS,
     };
-    /// A maintenance pass, built outside the lock (council s17, B2b): only
-    /// the reader's limits.
+    /// A maintenance pass, built outside the lock: only the reader's limits.
     pub(crate) const MAINTENANCE: Self = Self {
         bytes: u64::MAX,
         raw: u64::MAX,
@@ -683,20 +676,19 @@ impl Budget {
 impl RegisteredCatalog {
     /// Whether a consolidation would find a group once `added` (a pack the
     /// batch registered: inline or not, and its sizes) joins this catalog,
-    /// decided without reopening anything. Inline packs do not count toward
-    /// the file trigger: they are merged among themselves at
-    /// `CONSOLIDATE_INLINE_AT` packs (council s8 r1), so small batches do not
-    /// consolidate every few, or at `CONSOLIDATE_INLINE_BYTES` (council s13
-    /// Q1). At `CONSOLIDATE_AT_PACKS` pack files, only when a group fits the
-    /// budgets: larger tiers wait for maintenance, and a batch no longer
-    /// reopens the CAS to find nothing (council s17, B2a).
+    /// decided without reopening anything. Inline packs do not count toward the
+    /// file trigger: they are merged among themselves at
+    /// `CONSOLIDATE_INLINE_AT` packs, so small batches do not consolidate every
+    /// few, or at `CONSOLIDATE_INLINE_BYTES`. At `CONSOLIDATE_AT_PACKS` pack
+    /// files, only when a group fits the budgets: larger tiers wait for
+    /// maintenance, so a batch does not reopen the CAS to find nothing.
     pub(crate) fn consolidation_due(
         &self,
         added: Option<(bool, PackStats)>,
         budget: Budget,
     ) -> bool {
-        // Counts and inline sizes first (no block is walked): the common
-        // batch decides here (council s18 r1).
+        // Counts and inline sizes first (no block is walked): the common batch
+        // decides here.
         let (mut inline_count, mut inline_bytes, mut file_count) = (0_usize, 0_u64, 0_usize);
         for pack in &self.packs {
             if pack.pack.is_inline() {
@@ -731,15 +723,14 @@ impl RegisteredCatalog {
         candidates_among(&inline, &files, file_count, budget).len() >= 2
     }
 
-    /// The packs to consolidate now, positions in increasing order, leaving
-    /// out `excluded`; empty when none is due. At `CONSOLIDATE_INLINE_AT`
-    /// inline packs, as many of them as fit the budgets, smallest first
-    /// (council s8 r2, r3). Else, at `CONSOLIDATE_AT_PACKS` pack files, a
-    /// geometric group of files, as git's: the smallest while each next one
-    /// is at most twice their total, so a large pack is rewritten only once
-    /// the small ones have grown to its size. Only sound packs: a damaged one
-    /// keeps its row and bitmaps as they are, and does not stop the others
-    /// (council s6 r1).
+    /// The packs to consolidate now, positions in increasing order, leaving out
+    /// `excluded`; empty when none is due. At `CONSOLIDATE_INLINE_AT` inline
+    /// packs, as many of them as fit the budgets, smallest first. Else, at
+    /// `CONSOLIDATE_AT_PACKS` pack files, a geometric group of files, as git's:
+    /// the smallest while each next one is at most twice their total, so a
+    /// large pack is rewritten only once the small ones have grown to its size.
+    /// Only sound packs: a damaged one keeps its row and bitmaps as they are,
+    /// and does not stop the others.
     pub(crate) fn consolidation_candidates(
         &self,
         excluded: &[usize],
@@ -771,10 +762,10 @@ impl RegisteredCatalog {
             >= CONSOLIDATE_AT_PACKS
     }
 
-    /// Whether, leaving out `excluded` and with the pack a batch just
-    /// `added` (not in this catalog yet), at least `CONSOLIDATE_AT_PACKS`
-    /// pack files remain among which a maintenance group exists (council
-    /// s17, B2c): what a batch's own consolidation could not write.
+    /// Whether, leaving out `excluded` and with the pack a batch just `added`
+    /// (not in this catalog yet), at least `CONSOLIDATE_AT_PACKS` pack files
+    /// remain among which a maintenance group exists: what a batch's own
+    /// consolidation could not write.
     pub(crate) fn maintenance_due(
         &self,
         excluded: &[usize],
@@ -789,21 +780,21 @@ impl RegisteredCatalog {
             && consolidation_group(&files, Budget::MAINTENANCE).len() >= 2
     }
 
-    /// The pack files a maintenance pass consolidates (council s17, B2b):
-    /// a geometric group of at least two, within half the reader's limits
-    /// only, leaving out `excluded`; empty when none.
+    /// The pack files a maintenance pass consolidates: a geometric group of at
+    /// least two, within half the reader's limits only, leaving out `excluded`;
+    /// empty when none.
     pub(crate) fn maintenance_candidates(&self, excluded: &[usize]) -> Vec<usize> {
         consolidation_group(&self.by_size(excluded, false), Budget::MAINTENANCE)
     }
 
-    /// The packs an explicit `layrs maintenance` consolidates into one in
-    /// format 8 (council s36, D), as `git gc` repacks all into one: every
-    /// pack, inline or not, leaving out `excluded`, smallest first while
-    /// they hold at most `QUICK_REWRITE_RECORDS` records and their decompressed
-    /// total stays within `raw` (the clustering bound, so the new pack is
-    /// written clustered) and half the reader's limits; a pack past them is
-    /// left as it is, to the geometric groups. Positions in increasing
-    /// order; empty when fewer than two.
+    /// The packs an explicit `layrs maintenance` consolidates into one, as `git
+    /// gc` repacks all into one: every pack, inline or not, leaving out
+    /// `excluded`, smallest first while they hold at most
+    /// `QUICK_REWRITE_RECORDS` records and their decompressed total stays
+    /// within `raw` (the clustering bound, so the new pack is written
+    /// clustered) and half the reader's limits; a pack past them is left as it
+    /// is, to the geometric groups. Positions in increasing order; empty when
+    /// fewer than two.
     pub(crate) fn whole_candidates(&self, excluded: &[usize], raw: u64) -> Vec<usize> {
         let mut all = self.by_size(excluded, false);
         all.extend(self.by_size(excluded, true));
@@ -937,9 +928,9 @@ pub(super) fn pack_stats(index: &pack::PackIndex) -> PackStats {
 }
 
 /// `budget` without its record bound once `file_count` pack files are
-/// registered, twice the trigger (council s37): when no maintenance runs
-/// (disabled, or a library applying batches without the CLI), a batch
-/// still keeps the pack count bounded, as before s36.
+/// registered, twice the trigger: when no maintenance runs (disabled, or a
+/// library applying batches without the CLI), a batch still keeps the pack
+/// count bounded.
 fn lifted_past_many(budget: Budget, file_count: usize) -> Budget {
     if file_count >= 2 * CONSOLIDATE_AT_PACKS {
         Budget {
@@ -954,10 +945,9 @@ fn lifted_past_many(budget: Budget, file_count: usize) -> Budget {
 /// The packs to consolidate among the inline packs and the pack files (each
 /// smallest first, as `by_size` lists them; `file_count` pack files are
 /// registered): at `CONSOLIDATE_INLINE_AT` inline packs or
-/// `CONSOLIDATE_INLINE_BYTES`, as many of them as fit the budgets (council
-/// s8 r2, r3); else, at `CONSOLIDATE_AT_PACKS` pack files, a geometric group
-/// of files. Inline packs never join pack files (they wait for their own
-/// merge). Empty when none is
+/// `CONSOLIDATE_INLINE_BYTES`, as many of them as fit the budgets; else, at
+/// `CONSOLIDATE_AT_PACKS` pack files, a geometric group of files. Inline packs
+/// never join pack files (they wait for their own merge). Empty when none is
 /// due within `budget`.
 fn candidates_among(
     inline: &[(u64, u64, u64, u64, usize)],
@@ -971,9 +961,9 @@ fn candidates_among(
         .iter()
         .fold(0_u64, |total, pack| total.saturating_add(pack.0));
     if inline.len() >= CONSOLIDATE_INLINE_AT || inline_bytes >= CONSOLIDATE_INLINE_BYTES {
-        // Inline packs are bounded by the inline limit, and only a batch
-        // merges them: no record bound, or packs of many small records
-        // would never merge (council s37).
+        // Inline packs are bounded by the inline limit, and only a batch merges
+        // them: no record bound, or packs of many small records would never
+        // merge.
         let budget = Budget {
             records: u64::MAX,
             ..budget
@@ -990,11 +980,11 @@ fn candidates_among(
 }
 
 /// The packs to consolidate among `by_size` (size, records, blocks,
-/// decompressed bytes, position; smallest first): from each size tier in
-/// turn (a lone small pack must not block the tiers above it, council s6
-/// r1), the first group of at least two, each next pack at most twice the
-/// group's total, within half the reader's limits for one pack and the
-/// inline budgets (on disk and decompressed). Positions in increasing order.
+/// decompressed bytes, position; smallest first): from each size tier in turn
+/// (a lone small pack must not block the tiers above it), the first group of at
+/// least two, each next pack at most twice the group's total, within half the
+/// reader's limits for one pack and the inline budgets (on disk and
+/// decompressed). Positions in increasing order.
 fn consolidation_group(by_size: &[(u64, u64, u64, u64, usize)], budget: Budget) -> Vec<usize> {
     for start in 0..by_size.len() {
         let chosen = bounded_group(&by_size[start..], true, budget);
@@ -1005,13 +995,13 @@ fn consolidation_group(by_size: &[(u64, u64, u64, u64, usize)], budget: Budget) 
     Vec::new()
 }
 
-/// The packs taken from `by_size` (smallest first) while the group stays
-/// within the inline budgets (on disk and decompressed) and half the
-/// reader's limits for one pack, and, `geometric`, while each next pack is
-/// at most twice the group's total and no pack past `QUICK_REWRITE_RECORDS`
-/// holds more than twice the records of the others. Without the geometric rule a pack that
-/// does not fit is skipped, so one oversized pack never blocks the others
-/// (council s8 r3). Positions in increasing order.
+/// The packs taken from `by_size` (smallest first) while the group stays within
+/// the inline budgets (on disk and decompressed) and half the reader's limits
+/// for one pack, and, `geometric`, while each next pack is at most twice the
+/// group's total and no pack past `QUICK_REWRITE_RECORDS` holds more than twice
+/// the records of the others. Without the geometric rule a pack that does not
+/// fit is skipped, so one oversized pack never blocks the others. Positions in
+/// increasing order.
 fn bounded_group(
     by_size: &[(u64, u64, u64, u64, usize)],
     geometric: bool,
@@ -1025,13 +1015,12 @@ fn bounded_group(
             break;
         }
         if geometric && !chosen.is_empty() {
-            // Balanced in records too (council s36): a rewrite costs per
-            // record, so a pack past `QUICK_REWRITE_RECORDS` (a large
-            // import's file records) is rewritten only once the others
-            // hold half as many records, not only half its size (a few
-            // wide Trees make small packs large on disk). A pack that would
-            // unbalance the group is skipped, not the end of it: packs of
-            // alternating densities still group (council s37).
+            // Balanced in records too: a rewrite costs per record, so a pack
+            // past `QUICK_REWRITE_RECORDS` (a large import's file records) is
+            // rewritten only once the others hold half as many records, not
+            // only half its size (a few wide Trees make small packs large on
+            // disk). A pack that would unbalance the group is skipped, not the
+            // end of it: packs of alternating densities still group.
             let heaviest = heaviest.max(pack_records);
             let others = records + pack_records - heaviest;
             if heaviest > QUICK_REWRITE_RECORDS && heaviest > others.saturating_mul(2) {
@@ -1064,10 +1053,9 @@ fn bounded_group(
 impl LoadedPack {
     /// The keys row this pack's index gives: what its builder wrote when it
     /// sealed it (`PackBuilder::keys`), rebuilt from the index (each file
-    /// record's alias manifest rebuilt and hashed) and, for history records
-    /// (packs v4), from their bodies, read from blocks checked against their
-    /// registered hashes (council s30: the logical digests are not in the
-    /// index).
+    /// record's alias manifest rebuilt and hashed) and, for history records,
+    /// from their bodies, read from blocks checked against their registered
+    /// hashes.
     fn rebuild_keys(
         &self,
         cas: &NativeCas,
@@ -1096,10 +1084,9 @@ impl LoadedPack {
             .map(|entry| (entry.ordinal, entry))
             .collect();
         // The history records' logical digests, from their bodies: block by
-        // block (one held at a time), each block authorized for the bytes
-        // of its history records only (a block may hold content too, which
-        // the audit charges elsewhere; council s31 r2) and checked against
-        // its registered hash.
+        // block (one held at a time), each block authorized for the bytes of
+        // its history records only (a block may hold content too, which the
+        // audit charges elsewhere) and checked against its registered hash.
         let mut by_block: Vec<(u32, u32, u8, pack::Location)> = index
             .history
             .iter()
@@ -1255,13 +1242,12 @@ impl LoadedPack {
 }
 
 impl NativeCas {
-    /// Format 6, under the exclusive Store lock: writes the registered packs
-    /// at `candidates` (positions in `catalog`) into one new pack and
-    /// publishes it durably. Each block of each candidate is read once (its
-    /// checksum checked), and every record copied is first verified against
-    /// its id; a record held by several candidates is written once. The
-    /// caller registers the new pack, remaps every admission bitmap and
-    /// unregisters the old packs in one transaction. A failure names the
+    /// Writes the registered packs at `candidates` (positions in `catalog`)
+    /// into one new pack and publishes it durably. Each block of each candidate
+    /// is read once (its checksum checked), and every record copied is first
+    /// verified against its id; a record held by several candidates is written
+    /// once. The caller registers the new pack, remaps every admission bitmap
+    /// and unregisters the old packs in one transaction. A failure names the
     /// candidate it came from, when one did, so it can be left out.
     pub(crate) fn consolidate_packs(
         &self,
@@ -1291,10 +1277,9 @@ impl NativeCas {
         let general = |error| ConsolidationFailure { pack: None, error };
         let mut explicit_written: HashSet<(u8, [u8; 32])> = HashSet::new();
         let mut files_written: HashMap<[u8; 32], FileIdentity> = HashMap::new();
-        // A File kept whole in one candidate and as a v1 file record in
-        // another (received, or captured before format 7): the whole record
-        // keeps the file record, the v1 chunk and manifest are copied as
-        // explicit records (council s16 r1). Both identities stay.
+        // A File kept whole in one candidate and as a v1 file record in another
+        // (received): the whole record keeps the file record, the v1 chunk and
+        // manifest are copied as explicit records. Both identities stay.
         let whole_files: HashSet<[u8; 32]> = candidates
             .iter()
             .filter_map(|position| catalog.packs.get(*position))
@@ -1304,9 +1289,9 @@ impl NativeCas {
             .collect();
         let mut packs = Vec::with_capacity(candidates.len());
         let mut keys_of = Vec::with_capacity(candidates.len());
-        // Candidates that fit in memory are copied clustered (council s24,
-        // phase 1): every record read first, then written grouped by kind
-        // and, for Trees, by folder lineage, in larger blocks.
+        // Candidates that fit in memory are copied clustered: every record read
+        // first, then written grouped by kind and, for Trees, by folder
+        // lineage, in larger blocks.
         let raw_total: u64 = candidates
             .iter()
             .filter_map(|position| catalog.packs.get(*position))
@@ -1322,9 +1307,9 @@ impl NativeCas {
         // shared block.
         for &position in candidates {
             // Only what the candidate's own bytes prove (corruption, a wrong
-            // id, a registered file missing) names it; a plain I/O failure
-            // (a scanner holding the file, a flaky volume) is general and
-            // retried later (council s6 r3).
+            // id, a registered file missing) names it; a plain I/O failure (a
+            // scanner holding the file, a flaky volume) is general and retried
+            // later.
             let failed = |error: CasError| match error {
                 error @ CasError::Io { .. } => ConsolidationFailure { pack: None, error },
                 error => ConsolidationFailure {
@@ -1555,8 +1540,8 @@ impl NativeCas {
                 let mut old_identities = Vec::with_capacity(keys.len());
                 for (key, identity) in keys {
                     // By identity: an alias only when the new file record
-                    // stands for exactly this object, else the explicit
-                    // record it was copied as (council s16 r1).
+                    // stands for exactly this object, else the explicit record
+                    // it was copied as.
                     let explicit = || index.find(identity.0, &identity.1).map(|o| o as u64);
                     let ordinal = match key {
                         LogicalKey::Explicit(code, id) => {
@@ -1599,12 +1584,11 @@ impl NativeCas {
         })
     }
 
-    /// Builds, outside the exclusive Store lock (council s17, B2b), the
-    /// consolidation of `candidates`: a sealed, synced and verified pack
-    /// file under a temporary name in the packs directory, which orphan
-    /// collection ignores (not a pack name) and which is unlinked if it is
-    /// dropped unpublished. `publish_maintenance` publishes it under the
-    /// exclusive lock.
+    /// Builds, outside the exclusive Store lock, the consolidation of
+    /// `candidates`: a sealed, synced and verified pack file under a temporary
+    /// name in the packs directory, which orphan collection ignores (not a pack
+    /// name) and which is unlinked if it is dropped unpublished.
+    /// `publish_maintenance` publishes it under the exclusive lock.
     pub(crate) fn build_maintenance(
         &self,
         catalog: &Arc<RegisteredCatalog>,
@@ -1650,8 +1634,8 @@ impl NativeCas {
         let new = self
             .load_pack_from_disk(&PacksDirectory::default(), &temporary)
             .map_err(general)?;
-        // The file read back is the one written and verified (council s19
-        // r2): its index digest is the sealed one.
+        // The file read back is the one written and verified: its index digest
+        // is the sealed one.
         if new.index.digest != sealed.digest {
             return Err(general(pack::pack_corruption(
                 &open.path,
@@ -1712,9 +1696,9 @@ impl NativeCas {
                 "published pack is not the file written",
             )));
         }
-        // As an ordinary publication: `packs` may have just been created
-        // (the first on-disk pack of a format 8 Store), so its entry in
-        // `objects` must be durable before the catalog drops the sources.
+        // As an ordinary publication: `packs` may have just been created (the
+        // first on-disk pack of a Store), so its entry in `objects` must be
+        // durable before the catalog drops the sources.
         for (directory, directory_path) in
             [(&packs_dir, &packs_path), (&objects, &self.objects_dir)]
         {
@@ -1889,8 +1873,8 @@ impl NativeCas {
                     manifest_id: loaded.alias_manifest_digest(file)?,
                 };
                 // A v1 record of a File also kept whole is copied as explicit
-                // records whichever comes first (council s16 r2): only the
-                // whole record is a file record.
+                // records whichever comes first: only the whole record is a
+                // file record.
                 let explicit =
                     record.recipe != Recipe::Whole && whole_files.contains(&record.file_id);
                 if !explicit {
@@ -1984,9 +1968,9 @@ fn sql_error(error: rusqlite::Error) -> CasError {
 pub(crate) struct KeysRowCheck {
     /// Keys rows that differ from their pack.
     pub(crate) problems: Vec<(PathBuf, String)>,
-    /// Packs whose history blocks or records could not be read, failed
-    /// their hash, or do not decode (packs v4) to rebuild their row:
-    /// corruption, not a row problem.
+    /// Packs whose history blocks or records could not be read, failed their
+    /// hash, or do not decode to rebuild their row: corruption, not a row
+    /// problem.
     pub(crate) corrupt: Vec<(PathBuf, CasError)>,
     /// Whether every row was checked within the budget.
     pub(crate) complete: bool,
@@ -2032,9 +2016,8 @@ impl RecentBlocks {
             .map(|(raw, checked)| (Arc::clone(raw), *checked))
     }
 
-    /// Keeps a block read cold, unless another reader kept it meanwhile
-    /// (council s34: one copy per block), then drops the oldest past the
-    /// bounds (the newest always stays).
+    /// Keeps a block read cold, unless another reader kept it meanwhile, then
+    /// drops the oldest past the bounds (the newest always stays).
     fn insert(&mut self, key: (usize, u32), raw: Arc<Vec<u8>>, checked: Option<bool>) {
         if self.entries.contains_key(&key) {
             return;
@@ -2053,10 +2036,9 @@ impl RecentBlocks {
         }
     }
 
-    /// Records the hash check of `raw` on its entry, only if that entry
-    /// still holds the very buffer that was hashed: meanwhile the block may
-    /// have been evicted and read again, other bytes under the same key
-    /// (council s31 r2).
+    /// Records the hash check of `raw` on its entry, only if that entry still
+    /// holds the very buffer that was hashed: meanwhile the block may have been
+    /// evicted and read again, other bytes under the same key.
     fn mark_checked(&mut self, key: (usize, u32), raw: &Arc<Vec<u8>>, passed: bool) {
         if let Some(entry) = self.entries.get_mut(&key) {
             if Arc::ptr_eq(&entry.0, raw) {
@@ -2066,10 +2048,10 @@ impl RecentBlocks {
     }
 }
 
-/// What a format 8 batch registered before its validation. Its validating
-/// reader reads records that are not content only from earlier
-/// registrations: without `objects` rows, the batch's own Steps and Views
-/// would otherwise look durable (council s25, the durable horizon).
+/// What a batch registered before its validation. Its validating reader reads
+/// records that are not content only from earlier registrations: without
+/// `objects` rows, the batch's own Steps and Views would otherwise look
+/// durable.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct DurableHorizon {
     /// The batch's pack: its records, and those of any later pack, are not
@@ -2144,8 +2126,7 @@ enum ImageRow {
     Absent,
     /// The image of a pack declared inline.
     Present(Arc<[u8]>),
-    /// An image row that could not be read: damage to that pack only
-    /// (council s8 r2).
+    /// An image row that could not be read: damage to that pack only.
     Unreadable(String),
     /// An image row beside a pack not declared inline (not read).
     Stray,
@@ -2207,8 +2188,8 @@ pub(crate) struct AuditedCopy {
     pub(crate) result: CasResult<()>,
     /// The whole registered pack is unreadable (its records unnamed).
     pub(crate) pack_level: bool,
-    /// One block failed its registered hash (packs v4): reported for the
-    /// block, not counted as a copy (council s31 r3).
+    /// One block failed its registered hash: reported for the block, not
+    /// counted as a copy.
     pub(crate) block_level: bool,
 }
 
@@ -2260,8 +2241,7 @@ pub(crate) struct RegisteredCatalog {
     packs: Vec<RegisteredPack>,
     /// Registered packs that cannot be read: (pack_seq, error).
     damaged: Vec<(i64, CasError)>,
-    /// The key filters of the unreadable packs whose keys row is sound
-    /// (council s17, B1b).
+    /// The key filters of the unreadable packs whose keys row is sound.
     damaged_filters: HashMap<i64, super::keys::KeyFilter>,
     /// Every `cas_packs` row of the snapshot, sound or damaged.
     rows: Vec<RegisteredRow>,
@@ -2277,11 +2257,11 @@ pub(crate) struct RegisteredCatalog {
     /// `RECENT_BYTES`.
     recent: Mutex<RecentBlocks>,
     /// Pack files kept open while a bulk read holds this catalog
-    /// (`hold_pack_files`), by pack position, at most `HELD_PACKS_MAX`;
-    /// closed when the last hold ends (ADR 0026, council s9 r1). Opened for
-    /// reading only, with every sharing mode, so a pack retired meanwhile can
-    /// still be deleted; its bytes do not change (each block is checked
-    /// against its checksum, each record against its id).
+    /// (`hold_pack_files`), by pack position, at most `HELD_PACKS_MAX`; closed
+    /// when the last hold ends. Opened for reading only, with every sharing
+    /// mode, so a pack retired meanwhile can still be deleted; its bytes do not
+    /// change (each block is checked against its checksum, each record against
+    /// its id).
     open_packs: Mutex<HashMap<usize, Arc<PinnedFile>>>,
     /// Bulk reads holding this catalog's pack files.
     holds: std::sync::atomic::AtomicUsize,
@@ -2326,9 +2306,8 @@ impl RegisteredCatalog {
         self.cached_block(cas, pack, block, false)
     }
 
-    /// `block`, checked against its registered hash (packs v4) before it is
-    /// served: every history read and every consolidation copy reads
-    /// through this (council s30).
+    /// `block`, checked against its registered hash before it is served: every
+    /// history read and every consolidation copy reads through this.
     fn checked_block(&self, cas: &NativeCas, pack: usize, block: u32) -> CasResult<Arc<Vec<u8>>> {
         self.cached_block(cas, pack, block, true)
     }
@@ -2403,9 +2382,9 @@ impl RegisteredCatalog {
         CatalogHold(Arc::clone(self))
     }
 
-    /// Block `block` of pack `pack`. Without a hold the pack file is opened
-    /// for this read only (ADR 0026); while one is held, through the file
-    /// kept open (opened on first use, at most `HELD_PACKS_MAX`).
+    /// Block `block` of pack `pack`. Without a hold the pack file is opened for
+    /// this read only; while one is held, through the file kept open (opened on
+    /// first use, at most `HELD_PACKS_MAX`).
     fn read_pack_block(&self, cas: &NativeCas, pack: usize, block: u32) -> CasResult<Vec<u8>> {
         let loaded = &self.packs[pack].pack;
         let held = || self.holds.load(std::sync::atomic::Ordering::Acquire) > 0;
@@ -2459,7 +2438,7 @@ impl RegisteredCatalog {
     }
 
     /// A history record's body, from a block checked against its registered
-    /// hash: a history id is not a content address (council s28 r2, s30).
+    /// hash: a history id is not a content address.
     fn history_body(
         &self,
         cas: &NativeCas,
@@ -2521,9 +2500,8 @@ impl RegisteredCatalog {
             .map_err(sql_error)?;
         // Which packs have an image row (their sequence numbers only); each
         // image is then read alone, in this same snapshot, so one unreadable
-        // image damages its pack only (council s8 r2).
-        // With their lengths, so an image past the limit is damage to its
-        // pack without being read (council s8 r3).
+        // image damages its pack only. With their lengths, so an image past the
+        // limit is damage to its pack without being read.
         let with_image: HashMap<i64, i64> = connection
             .prepare("SELECT pack_seq, length(image) FROM cas_pack_inline")
             .and_then(|mut statement| {
@@ -2558,10 +2536,10 @@ impl RegisteredCatalog {
                 {
                     match read_image.query_row([seq], |row| row.get::<_, Vec<u8>>(0)) {
                         Ok(image) => ImageRow::Present(Arc::from(image)),
-                        // What the stored bytes prove (a damaged page, a
-                        // value of another type) damages this pack only; any
-                        // other error (I/O, busy, memory) fails the catalog,
-                        // to be retried (council s8 r3).
+                        // What the stored bytes prove (a damaged page, a value
+                        // of another type) damages this pack only; any other
+                        // error (I/O, busy, memory) fails the catalog, to be
+                        // retried.
                         Err(error) if image_damage(&error) => {
                             ImageRow::Unreadable(error.to_string())
                         }
@@ -2740,11 +2718,10 @@ impl RegisteredCatalog {
         self.damaged.first().map(|(_, error)| error)
     }
 
-    /// `Ok(value)` when the catalog answers exactly about `keys` (the
-    /// keys the question asks): every unreadable registered pack's keys row
-    /// excludes them all (council s17, B1b). Otherwise a negative or
-    /// complete answer is refused with that pack's error: never absent,
-    /// never present.
+    /// `Ok(value)` when the catalog answers exactly about `keys` (the keys the
+    /// question asks): every unreadable registered pack's keys row excludes
+    /// them all. Otherwise a negative or complete answer is refused with that
+    /// pack's error: never absent, never present.
     fn complete<T>(
         &self,
         keys: impl FnOnce() -> CasResult<Vec<super::keys::Key>>,
@@ -2777,10 +2754,10 @@ impl RegisteredCatalog {
             .map(|(_, error)| error))
     }
 
-    /// `complete`, or for a `positive` question (a writer's: council s17,
-    /// B1a) the answer of the readable packs alone: what they prove, where
-    /// "not found" means "not proven", never "absent". A writer then keeps
-    /// or writes its own copy, and a closure only they could prove fails.
+    /// `complete`, or for a `positive` question the answer of the readable
+    /// packs alone: what they prove, where "not found" means "not proven",
+    /// never "absent". A writer then keeps or writes its own copy, and a
+    /// closure only they could prove fails.
     fn settle<T>(
         &self,
         positive: bool,
@@ -2836,10 +2813,10 @@ impl RegisteredCatalog {
         self.contains_with(id, false)
     }
 
-    /// The history record of `code` and `key` with its sequence, from the
-    /// packs before `horizon` (all of them without one). Complete (council
-    /// s27): an unreadable pack that may hold it, a damaged block, or two
-    /// registered copies that differ is an error, never an answer.
+    /// The history record of `code` and `key` with its sequence, from the packs
+    /// before `horizon` (all of them without one). Complete: an unreadable pack
+    /// that may hold it, a damaged block, or two registered copies that differ
+    /// is an error, never an answer.
     pub(crate) fn history_record(
         &self,
         cas: &NativeCas,
@@ -2876,8 +2853,8 @@ impl RegisteredCatalog {
                 }
             }
         }
-        // Complete whether or not a readable copy was found: an unreadable
-        // pack that may hold the key could hold other bytes (council s28).
+        // Complete whether or not a readable copy was found: an unreadable pack
+        // that may hold the key could hold other bytes.
         self.complete(|| Ok(vec![super::keys::explicit_key(code, key)]), ())?;
         Ok(found)
     }
@@ -2981,9 +2958,9 @@ impl RegisteredCatalog {
     }
 
     /// Every history record of the readable packs, streamed: each read is
-    /// authorized first (`HistoryStep::Authorize`); `false` stops the visit
-    /// and returns `false` (fsck's budgets, council s28). A second
-    /// registered copy of a key is reported, never read.
+    /// authorized first (`HistoryStep::Authorize`); `false` stops the visit and
+    /// returns `false` (fsck's budgets). A second registered copy of a key is
+    /// reported, never read.
     pub(crate) fn visit_history(
         &self,
         cas: &NativeCas,
@@ -3109,13 +3086,11 @@ impl RegisteredCatalog {
         self.placement_length(id, placement).map(Some)
     }
 
-    /// What reading `id` may cost: the sum, over the copies that can be
-    /// sized, of each one's decoded size (a binary record's exact
-    /// expansion, else its stored length). A read decodes copies in order until one
-    /// is `id`, so a copy that decodes as another Tree is paid for as well
-    /// as the sound one after it (council s32 r2 and r3: budgets charge
-    /// expanded sizes, and sizing follows the read's fallback). An error
-    /// only when no copy can be sized.
+    /// What reading `id` may cost: the sum, over the copies that can be sized,
+    /// of each one's decoded size (a binary record's exact expansion, else its
+    /// stored length). A read decodes copies in order until one is `id`, so a
+    /// copy that decodes as another Tree is paid for as well as the sound one
+    /// after it. An error only when no copy can be sized.
     pub(crate) fn expanded_length(
         &self,
         cas: &NativeCas,
@@ -3388,8 +3363,8 @@ impl RegisteredCatalog {
         for (_, file_length) in self.loose_by_file.get(&raw).into_iter().flatten() {
             keep(*file_length);
         }
-        // A File's length is set by its id: one a readable pack records is
-        // the answer whatever an unreadable one holds (council s17, B1a).
+        // A File's length is set by its id: one a readable pack records is the
+        // answer whatever an unreadable one holds.
         if length.is_some() {
             return Ok(length);
         }
@@ -3630,13 +3605,12 @@ impl RegisteredCatalog {
         Some((self.packs[pack].seq, ordinal))
     }
 
-    /// Every admission of an object that is not content (Trees, Steps,
-    /// Views, ...), from the bitmaps and loose admissions. Bits of a pack this catalog cannot read are left out (the
-    /// catalog reports the pack).
-    /// Rows are streamed and charged to `work` as they are read (a bitmap
-    /// row one unit and one per 8 of its bytes, a loose row one unit), and
-    /// at most `limit` + 1 admissions are kept: `None` once `work` is spent
-    /// (council s26 r2, r3).
+    /// Every admission of an object that is not content (Trees, Steps, Views,
+    /// ...), from the bitmaps and loose admissions. Bits of a pack this catalog
+    /// cannot read are left out (the catalog reports the pack). Rows are
+    /// streamed and charged to `work` as they are read (a bitmap row one unit
+    /// and one per 8 of its bytes, a loose row one unit), and at most `limit` +
+    /// 1 admissions are kept: `None` once `work` is spent.
     pub(crate) fn non_content_admissions(
         &self,
         connection: &Connection,
@@ -3689,7 +3663,7 @@ impl RegisteredCatalog {
                     let Some((code, digest, _)) = index.explicit(ordinal) else {
                         continue;
                     };
-                    // History records are never admitted (council s27).
+                    // History records are never admitted.
                     if pack::is_history_code(code) {
                         history_bits.push((space.clone(), seq));
                         continue;
@@ -3813,21 +3787,19 @@ impl RegisteredCatalog {
         })
     }
 
-    /// Whether some registered manifest of `file_id` is admitted to the
-    /// Space whose admissions these are, decided from its placements' bits
-    /// alone: no manifest id is built (council s13 Q2). Every copy of a
-    /// manifest is reachable from its FileId (FileId sections, file records,
-    /// loose manifests). Positive answers only: `false` also when the File
-    /// has more placements than `max_manifests` (the exact path then
-    /// reports it); a damaged catalog answers false itself (the exact path then
-    /// reports it, council s14 r1).
+    /// Whether some registered manifest of `file_id` is admitted to the Space
+    /// whose admissions these are, decided from its placements' bits alone: no
+    /// manifest id is built. Every copy of a manifest is reachable from its
+    /// FileId (FileId sections, file records, loose manifests). Positive
+    /// answers only: `false` also when the File has more placements than
+    /// `max_manifests` (the exact path then reports it); a damaged catalog
+    /// answers false itself (the exact path then reports it).
     ///
-    /// A file record's manifest bit is never set unless its alias rebuilt
-    /// to that manifest's id: admission sets it only through `placements`
-    /// (rebuilt digest compared), consolidation remaps it by identity and
-    /// reads it back, and the pack is immutable under its registered digest.
-    /// So the bit alone proves what the rebuilt alias would (council s14
-    /// r1: the rebuild, the cost removed here, is what fsck still checks).
+    /// A file record's manifest bit is never set unless its alias rebuilt to
+    /// that manifest's id: admission sets it only through `placements` (rebuilt
+    /// digest compared), consolidation remaps it by identity and reads it back,
+    /// and the pack is immutable under its registered digest. So the bit alone
+    /// proves what the rebuilt alias would.
     pub(crate) fn file_manifest_admitted(
         &self,
         admissions: &SpaceAdmissions,
@@ -3835,16 +3807,15 @@ impl RegisteredCatalog {
         max_manifests: usize,
     ) -> CasResult<bool> {
         // An unreadable pack that may hold a manifest of the File leaves its
-        // manifests unknown: the exact path reports it (council s14 r2).
-        // One whose keys exclude the File changes nothing (council s17,
-        // B1b).
+        // manifests unknown: the exact path reports it. One whose keys exclude
+        // the File changes nothing.
         if self.unknown_to(|| Ok(file_keys(file_id)))?.is_some() {
             return Ok(false);
         }
         // With a pack unreadable, an explicit manifest's bit proves it was
-        // admitted, not that its chunks are still readable (they may have
-        // been in that pack): only a file record, whose chunk is in its own
-        // readable pack, proves the File closed (council s18 r1).
+        // admitted, not that its chunks are still readable (they may have been
+        // in that pack): only a file record, whose chunk is in its own readable
+        // pack, proves the File closed.
         let explicit_counts = self.damaged.is_empty();
         let raw = file_id.digest_bytes();
         let set = |placement: Placement| {
@@ -3999,7 +3970,7 @@ pub(crate) fn set_bit(bitmap: &mut [u8], ordinal: u64) {
 }
 
 /// A File the batch stores as one file record: a single-chunk manifest whose
-/// chunk and manifest are both new in the batch (phase 3).
+/// chunk and manifest are both new in the batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PlannedFile {
     identity: FileIdentity,
@@ -4025,8 +3996,8 @@ impl FileRecordPlan {
         whole_files: &HashSet<[u8; 32]>,
     ) -> CasResult<Self> {
         let mut plan = Self::default();
-        // Whole manifests first: their chunk can only be a file record, and
-        // a batch keeps one record per FileId (council s13 Q5).
+        // Whole manifests first: their chunk can only be a file record, and a
+        // batch keeps one record per FileId.
         let mut manifests: Vec<&FileManifest> = manifests.into_iter().collect();
         manifests.sort_by_key(|manifest| !manifest.chunks_are_whole());
         let mut planned_files: HashSet<[u8; 32]> = HashSet::new();
@@ -4079,7 +4050,7 @@ impl FileRecordPlan {
 type PackRegistration = (OsString, [u8; 32], u64);
 
 /// Where a pack being written goes: memory while it may still be registered
-/// inline (council s7 Q1), else its staging file.
+/// inline, else its staging file.
 enum PackSink {
     Memory(Vec<u8>),
     File {
@@ -4148,12 +4119,9 @@ impl Drop for OpenPack {
 /// The largest image `cas_pack_inline` accepts (its CHECK).
 const MAX_INLINE_IMAGE_BYTES: usize = 1024 * 1024;
 
-/// Bytes up to which a batch's pack is kept in memory and registered
-/// inline, by default: `LAYRS_CAS_INLINE_MAX` (bytes; 0 never inlines; at
-/// most `MAX_INLINE_IMAGE_BYTES`), else 256 KiB (council s13 Q1: a step
-/// that rewrites a few large directories stays one database write, and a
-/// fresh pack file costs its first open on a machine with real-time
-/// antivirus scanning).
+/// Bytes up to which a batch's pack is kept in memory and registered inline, by
+/// default: `LAYRS_CAS_INLINE_MAX` (bytes; 0 never inlines; at most
+/// `MAX_INLINE_IMAGE_BYTES`), else 256 KiB.
 fn default_inline_pack_limit() -> usize {
     static FROM_ENV: OnceLock<usize> = OnceLock::new();
     *FROM_ENV.get_or_init(|| {
@@ -4389,8 +4357,8 @@ pub(crate) fn decode_history_record(
 pub(crate) enum HistoryStep {
     /// May `bytes` of the next record be read? (`false` stops the visit.)
     Authorize(u64),
-    /// May the record just read grow by `bytes` when decoded (its
-    /// canonical form, phase 3c)? A byte charge only.
+    /// May the record just read grow by `bytes` when decoded (its canonical
+    /// form)? A byte charge only.
     Expand(u64),
     /// A record read: (code, key, sequence, Space, body).
     Record(HistoryCopy),
@@ -4401,7 +4369,7 @@ pub(crate) enum HistoryStep {
         sequence: u64,
         error: CasError,
     },
-    /// A second registered copy of a key (one copy per key, council s27).
+    /// A second registered copy of a key (one copy per key).
     Duplicate { code: u8, key: [u8; 32] },
 }
 
@@ -5251,13 +5219,12 @@ impl RegisteredCatalog {
     }
 
     /// Each readable registered pack whose keys row is missing, bound to
-    /// another index, fails its checksum, or differs from what its index
-    /// gives (council s17, B1c), with why. The rows of unreadable packs
-    /// cannot be checked against anything. Every readable pack's keys row
-    /// is checked against its index and (packs v4) its
-    /// history bodies, read under `authorize` (fsck's budget): the row
-    /// problems, the packs whose history blocks are damaged (corruption,
-    /// not a row problem), and whether the budget stopped the check.
+    /// another index, fails its checksum, or differs from what its index gives,
+    /// with why. The rows of unreadable packs cannot be checked against
+    /// anything. Every readable pack's keys row is checked against its index
+    /// and its history bodies, read under `authorize` (fsck's budget): the row
+    /// problems, the packs whose history blocks are damaged (corruption, not a
+    /// row problem), and whether the budget stopped the check.
     pub(crate) fn keys_row_problems(
         &self,
         connection: &Connection,
@@ -5346,9 +5313,9 @@ impl RegisteredCatalog {
                 Err(error) => problems.push((path, error.to_string())),
             }
         }
-        // An unreadable pack's row cannot be checked against its index, but
-        // it must exist and check: without it, every negative answer about
-        // the Store is unknown (council s18 r1).
+        // An unreadable pack's row cannot be checked against its index, but it
+        // must exist and check: without it, every negative answer about the
+        // Store is unknown.
         for (seq, _) in &self.damaged {
             if self.damaged_filters.contains_key(seq) {
                 continue;
@@ -5524,8 +5491,8 @@ fn scrub_record(
 // A whole file is one record of its pack: its largest size is a record's.
 const _: () = assert!(layrs_core::scm::WHOLE_MAX_BYTES as usize <= pack::MAX_RECORD_BYTES);
 
-/// A file record's body as its chunk: named in the file domain for a
-/// `whole` record (council s13 Q5), else as any raw chunk.
+/// A file record's body as its chunk: named in the file domain for a `whole`
+/// record, else as any raw chunk.
 fn validate_file_record_chunk(
     chunk_id: ChunkId,
     body: &[u8],
@@ -5611,8 +5578,8 @@ mod recent_block_tests {
     use super::{RECENT_BLOCKS, RECENT_BYTES, RecentBlocks};
     use std::sync::Arc;
 
-    /// Council s31 r2: a check is recorded only on the buffer that was
-    /// hashed, not on other bytes cached under the same key meanwhile.
+    /// A check is recorded only on the buffer that was hashed, not on other
+    /// bytes cached under the same key meanwhile.
     #[test]
     fn a_check_marks_only_the_buffer_it_hashed() {
         let hashed = Arc::new(vec![1_u8; 8]);
@@ -5628,10 +5595,10 @@ mod recent_block_tests {
         assert_eq!(recent.get((0, 8)).unwrap().1, Some(true));
     }
 
-    /// Council s34: up to `RECENT_BLOCKS` small blocks stay (a whole
-    /// checkout of 16 KiB blocks in random order), the bytes stay within
-    /// `RECENT_BYTES`, the oldest leave first, the newest always stays, and
-    /// a block kept already is not kept twice.
+    /// Up to `RECENT_BLOCKS` small blocks stay (a whole checkout of 16 KiB
+    /// blocks in random order), the bytes stay within `RECENT_BYTES`, the
+    /// oldest leave first, the newest always stays, and a block kept already is
+    /// not kept twice.
     #[test]
     fn recent_blocks_keep_many_small_blocks_within_their_bytes() {
         let mut recent = RecentBlocks::default();
@@ -5720,11 +5687,10 @@ mod consolidation_tests {
         assert_eq!(consolidation_group(&packs, BATCH), vec![1, 2]);
     }
 
-    /// A rewrite costs per record (council s36): a batch rewrites at most
-    /// `QUICK_REWRITE_RECORDS` records, and a geometric group rewrites a
-    /// pack past them only once the others hold half its records. A pack of
-    /// 99,000 files waits beside packs of a few wide Trees, smaller or
-    /// larger on disk.
+    /// A rewrite costs per record: a batch rewrites at most
+    /// `QUICK_REWRITE_RECORDS` records, and a geometric group rewrites a pack
+    /// past them only once the others hold half its records. A pack of 99,000
+    /// files waits beside packs of a few wide Trees, smaller or larger on disk.
     #[test]
     fn a_group_is_balanced_in_records_and_a_batch_rewrites_few() {
         let mib = 1024 * 1024;
@@ -5745,9 +5711,9 @@ mod consolidation_tests {
             consolidation_group(&half, Budget::MAINTENANCE),
             vec![1, 2, 3]
         );
-        // Alternating densities (council s37): stopping at the first
-        // imbalance found no group; skipping it, the dense packs group, then
-        // the sparse ones join a group they no longer unbalance.
+        // Alternating densities: stopping at the first imbalance found no
+        // group; skipping it, the dense packs group, then the sparse ones join
+        // a group they no longer unbalance.
         let alternating: Vec<_> = [20_000, 100, 20_000, 100, 20_000, 100]
             .into_iter()
             .enumerate()
@@ -5773,8 +5739,8 @@ mod consolidation_tests {
         assert_eq!(consolidation_group(&few, Budget::MAINTENANCE), vec![0, 1]);
     }
 
-    /// Inline packs merge whatever records they hold (council s37): the
-    /// inline limit bounds them, and nothing else would merge them.
+    /// Inline packs merge whatever records they hold: the inline limit bounds
+    /// them, and nothing else would merge them.
     #[test]
     fn inline_packs_of_many_records_still_merge() {
         let inline: Vec<_> = (0..8)
@@ -5786,9 +5752,8 @@ mod consolidation_tests {
         );
     }
 
-    /// With twice the trigger's pack files, a batch takes a group past
-    /// the record bound (council s37): with no maintenance running, the
-    /// pack count stays bounded.
+    /// With twice the trigger's pack files, a batch takes a group past the
+    /// record bound: with no maintenance running, the pack count stays bounded.
     #[test]
     fn many_pack_files_lift_a_batch_record_bound() {
         let mib = 1024 * 1024;
@@ -5822,12 +5787,12 @@ mod consolidation_tests {
     #[test]
     fn an_inline_merge_stays_within_the_same_budgets() {
         let (kib, mib) = (1024, 1024 * 1024);
-        // Eight inline packs of 64 KiB, each 64 MiB decompressed: four fit
-        // the 256 MiB decompressed budget (council s8 r2).
+        // Eight inline packs of 64 KiB, each 64 MiB decompressed: four fit the
+        // 256 MiB decompressed budget.
         let inline: Vec<_> = (0..8).map(|p| (64 * kib, 1, 1, 64 * mib, p)).collect();
         assert_eq!(bounded_group(&inline, false, BATCH), vec![0, 1, 2, 3]);
-        // The smallest pack alone over the decompressed budget is skipped:
-        // the eight after it still merge (council s8 r3).
+        // The smallest pack alone over the decompressed budget is skipped: the
+        // eight after it still merge.
         let mut blocked = vec![(kib, 1, 1, 300 * mib, 0)];
         blocked.extend((1..9).map(|p| (2 * kib, 1, 1, kib, p)));
         assert_eq!(
@@ -5840,9 +5805,9 @@ mod consolidation_tests {
         assert_eq!(bounded_group(&mixed, true, BATCH), vec![0]);
     }
 
-    /// The trigger asks for a group that fits, not a count of packs: six
-    /// pack files above the budgets wait for maintenance instead of making
-    /// every batch reopen the CAS to find nothing (council s17, B2a).
+    /// The trigger asks for a group that fits, not a count of packs: six pack
+    /// files above the budgets wait for maintenance instead of making every
+    /// batch reopen the CAS to find nothing.
     #[test]
     fn a_consolidation_is_due_only_when_a_group_fits() {
         let mib = 1024 * 1024;

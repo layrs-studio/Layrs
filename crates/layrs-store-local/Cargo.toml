@@ -36,7 +36,7 @@ libc = "0.2"
 
 [features]
 # Test support: helpers that damage stored copies and force the inline pack
-# limit (council s8 r1). Enabled only by test builds.
+# limit. Enabled only by test builds.
 test-support = []
 
 [dev-dependencies]

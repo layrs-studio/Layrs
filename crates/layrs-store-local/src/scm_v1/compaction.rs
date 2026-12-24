@@ -31,9 +31,7 @@ pub struct MetadataCompactionReport {
     pub retained_rows: u64,
     pub backup_directory: PathBuf,
     pub history_deleted: bool,
-    /// Physical SQLite rowids are not stable identities. Existing observation
-    /// snapshots are verified on reuse and may require restarting traversal
-    /// (formats before 8; format 8 cursors are history sequences).
+    /// Always false: history cursors are sequences, which a compaction keeps.
     pub restart_history_traversal: bool,
 }
 

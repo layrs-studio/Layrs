@@ -138,11 +138,11 @@ pub(super) fn load_record(
 }
 
 /// The leased resources of a record. A record whose payload says
-/// `"leaseScope":"worktree"` holds one lease for its whole checkout (council
-/// r5, D3): the checkout lock and the single pending journal per Worktree
-/// already serialize its transitions, and per-path leases cost one row per
-/// path at claim, heartbeat and release. Any other record keeps one lease per
-/// path, so a journal written by an earlier binary recovers as before.
+/// `"leaseScope":"worktree"` holds one lease for its whole checkout: the
+/// checkout lock and the single pending journal per Worktree already serialize
+/// its transitions, and per-path leases cost one row per path at claim,
+/// heartbeat and release. Any other record keeps one lease per path, so a
+/// journal written by an earlier binary recovers as before.
 pub(super) fn resource_keys(record: &RecoveryRecord) -> Vec<String> {
     let worktree_scope =
         record.payload.get("leaseScope").and_then(|v| v.as_str()) == Some("worktree");

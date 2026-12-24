@@ -119,10 +119,10 @@ fn operation_reachability_caches_bounded_closure_for_thousands_of_observations()
     cleanup(&root);
 }
 
-/// Bounded admission walks the new Steps below each descendant once, and
-/// the new Steps a View reaches once (council s23 review r3): a long new
-/// chain under many sibling heads, and many observations of its first Step,
-/// stay within the ancestry budgets the complete resolver stays within.
+/// Bounded admission walks the new Steps below each descendant once, and the
+/// new Steps a View reaches once: a long new chain under many sibling heads,
+/// and many observations of its first Step, stay within the ancestry budgets
+/// the complete resolver stays within.
 #[test]
 fn bounded_ancestry_walks_a_long_new_chain_once_for_many_questions() {
     use layrs_core::scm::AdmissionResolver;

@@ -74,8 +74,8 @@ pub(super) fn parse(invoked_as: &str, mut args: Vec<String>) -> Result<CliComman
     match args.first().map(String::as_str) {
         Some("new") => {
             args.remove(0);
-            // Physical by default (council s10, Q5); `--virtual` asks for a
-            // virtual Room, `--physical` stays accepted.
+            // Physical by default; `--virtual` asks for a virtual Room,
+            // `--physical` stays accepted.
             let physical_flag = take_bool_flag(&mut args, "--physical")?;
             let virtual_flag = take_bool_flag(&mut args, "--virtual")?;
             if physical_flag && virtual_flag {

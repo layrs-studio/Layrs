@@ -35,8 +35,8 @@ impl<'store> NativeRecovery<'store> {
     }
 
     /// The writer back, for a session that continues after its journal
-    /// committed (a held materialization, council s10, Q1): the caller ends
-    /// it at the checked durability point (`sqlite::finish_writer`).
+    /// committed (a held materialization): the caller ends it at the checked
+    /// durability point (`sqlite::finish_writer`).
     pub(crate) fn into_writer(self) -> Connection {
         self.connection
     }
@@ -62,10 +62,9 @@ impl<'store> NativeRecovery<'store> {
     }
 
     /// `create`, `prepare` and `claim` in one transaction: the journal is
-    /// written directly `applying`, with the evidence of what was staged
-    /// before it and the leases of its paths. For a materialization that
-    /// stages first (council s4, Q1): the record is exactly what the two
-    /// steps leave.
+    /// written directly `applying`, with the evidence of what was staged before
+    /// it and the leases of its paths. For a materialization that stages first:
+    /// the record is exactly what the two steps leave.
     pub fn create_and_claim(
         &mut self,
         plan: &RecoveryPlan,
@@ -608,13 +607,12 @@ fn check_plan_operation(
             reason: format!("Operation {operation} is not in this Store"),
         });
     };
-    // The record must be that Operation, in canonical bytes (council s28 r2).
+    // The record must be that Operation, in canonical bytes.
     let decoded: layrs_core::scm::Operation = serde_json::from_slice(&body)
         .map_err(|error| RecoveryError::Corruption(format!("Operation {operation}: {error}")))?;
     let canonical = layrs_core::scm::canonical_json(&decoded)
         .map_err(|error| RecoveryError::Corruption(error.to_string()))?;
-    // Another id whose key it shares (keys keep 16 bytes, draft 12): the
-    // Operation named is not in this Store.
+    // Another id whose key it shares: the Operation named is not in this Store.
     if decoded.id() != operation
         && canonical == body
         && crate::scm_v1::cas::history_key(

@@ -1,8 +1,8 @@
-//! Fresh checkout (council r5, D2). A Worktree's first materialization into a
-//! folder that holds nothing but its `.layrs` control directory writes every
-//! file in place. Each file is created exclusively relative to its pinned
-//! parent, and its bytes are proven against the FileId while written. Nothing
-//! is staged in the Store and then renamed into place.
+//! Fresh checkout. A Worktree's first materialization into a folder that holds
+//! nothing but its `.layrs` control directory writes every file in place. Each
+//! file is created exclusively relative to its pinned parent, and its bytes are
+//! proven against the FileId while written. Nothing is staged in the Store and
+//! then renamed into place.
 //!
 //! There is no original to protect, so the journal records the top-level
 //! entries it creates instead of every path. Recovery of an uncommitted fresh
@@ -128,18 +128,18 @@ pub(super) fn write(
             "the new Worktree folder is no longer empty; nothing was written",
         ));
     }
-    // With a change index on Windows and a volume with a fine timestamp
-    // margin (NTFS, ReFS: 100 ms), each written file keeps its handle, which
-    // shares no write access, until that margin has passed since its last write
-    // (council s11 r1): no other process can change it meanwhile, and any
-    // later write stamps another modification time. Its proof is then not
-    // "racy", so the first capture reads none of the files just written,
-    // while every rewrite stays visible to the stat comparison. Waiting for
-    // a coarse margin would cost seconds, and on Unix no handle keeps other
-    // writers out: there each file is dated before the margin, then read
-    // back. Any write since that date stamps another one, so the bytes read
-    // back are proven as those of the metadata taken before reading them. A
-    // volume that refuses the date leaves every entry racy.
+    // With a change index on Windows and a volume with a fine timestamp margin
+    // (NTFS, ReFS: 100 ms), each written file keeps its handle, which shares no
+    // write access, until that margin has passed since its last write: no other
+    // process can change it meanwhile, and any later write stamps another
+    // modification time. Its proof is then not "racy", so the first capture
+    // reads none of the files just written, while every rewrite stays visible
+    // to the stat comparison. Waiting for a coarse margin would cost seconds,
+    // and on Unix no handle keeps other writers out: there each file is dated
+    // before the margin, then read back. Any write since that date stamps
+    // another one, so the bytes read back are proven as those of the metadata
+    // taken before reading them. A volume that refuses the date leaves every
+    // entry racy.
     let indexed =
         super::super::change_index::ChangeIndex::is_enabled(fresh.store_root, fresh.worktree_id);
     let margin = super::super::change_index::margin_nanos(root);
@@ -210,9 +210,9 @@ pub(super) fn write(
         });
         // Every handle held until its margin passed (monotonic waits, at most
         // the margin after the last write): the proof is dated after it.
-        // Otherwise (a coarse margin on Windows, or a handle that could not
-        // be held) each entry is dated by its own write: it stays racy and
-        // the first capture reads the file again (council s11 r2).
+        // Otherwise (a coarse margin on Windows, or a handle that could not be
+        // held) each entry is dated by its own write: it stays racy and the
+        // first capture reads the file again.
         let settled = settling.is_some_and(|settling| {
             let _span = crate::perf::span("fresh.settle");
             settling.end(true)
@@ -820,11 +820,10 @@ pub(super) fn recover(
 }
 
 /// Closes written files once a timestamp margin has passed since their last
-/// write (council s11 r1). Each handle shares no write access, so until it
-/// is closed no other process can change the file; a write after the close
-/// stamps a later modification time. A few threads close them as they come
-/// due (closing is where an antivirus scans a new file), overlapping the
-/// other writes.
+/// write. Each handle shares no write access, so until it is closed no other
+/// process can change the file; a write after the close stamps a later
+/// modification time. A few threads close them as they come due (closing is
+/// where an antivirus scans a new file), overlapping the other writes.
 struct SettlingClose {
     sender: std::sync::Mutex<Option<std::sync::mpsc::Sender<(std::time::Instant, fs::File)>>>,
     /// Set to close every remaining handle at once (a failed write).
@@ -936,7 +935,7 @@ impl Drop for SettlingClose {
 #[cfg(test)]
 mod tests {
     /// Without a closing thread no handle is held through its margin: the
-    /// proofs are reported unsettled, so entries stay racy (council s11 r2).
+    /// proofs are reported unsettled, so entries stay racy.
     #[test]
     fn handles_not_held_through_their_margin_leave_proofs_unsettled() {
         let dir = std::env::temp_dir().join(format!("layrs-settle-{}", std::process::id()));

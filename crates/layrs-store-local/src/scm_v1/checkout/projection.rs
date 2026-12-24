@@ -113,8 +113,8 @@ pub fn validate_streaming_projection(entries: &[CheckoutProjectionEntry]) -> io:
 
 /// What a read-only observation (`status`) checks of a projection it never
 /// records: every rule `projection_tree_id` applies before building Trees
-/// (paths, entry count, depth, symlink targets, total size), without
-/// building them (council s12 r1).
+/// (paths, entry count, depth, symlink targets, total size), without building
+/// them.
 pub fn validate_observed_projection(entries: &[CheckoutProjectionEntry]) -> io::Result<()> {
     if entries.len() > layrs_core::scm::MAX_CHECKOUT_ENTRIES {
         return Err(invalid("checkout entry limit exceeded"));

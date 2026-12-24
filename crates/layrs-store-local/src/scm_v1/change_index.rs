@@ -3,22 +3,22 @@
 //! listing metadata without reopening it, like git's index.
 //!
 //! An entry only ever records content that was proven: hashed by a capture
-//! (recorded while it is accepted, every entry bound to the projection of
-//! the Tree it builds, so trusted only once that Tree is admitted and its
-//! projection supplied again; council s23 review r3), or written by a
-//! materialization, which held the file with exclusive write sharing or, on
-//! Unix, dated it and then read it back. It is trusted again only when the
-//! listed stat key is identical and the file's modification time precedes the moment of proof
-//! by at least the volume's timestamp margin (otherwise the entry is "racy",
-//! as in git, and the file is read again). A missing index disables the
-//! mechanism; an unreadable one is treated as empty (everything is read).
+//! (recorded while it is accepted, every entry bound to the projection of the
+//! Tree it builds, so trusted only once that Tree is admitted and its
+//! projection supplied again), or written by a materialization, which held the
+//! file with exclusive write sharing or, on Unix, dated it and then read it
+//! back. It is trusted again only when the listed stat key is identical and the
+//! file's modification time precedes the moment of proof by at least the
+//! volume's timestamp margin (otherwise the entry is "racy", as in git, and the
+//! file is read again). A missing index disables the mechanism; an unreadable
+//! one is treated as empty (everything is read).
 //!
-//! An index may be bound to the checkout projection of one root Tree
-//! (council s3, D1): an entry whose FileId, length and executable bit equal
-//! that projection's entry is written without them, and the file records the
-//! Tree and a digest of the exact projection compared against. Such an entry
-//! is trusted only once that very projection is supplied again (`resolve`);
-//! until then its file is read, as for an entry that does not exist.
+//! An index may be bound to the checkout projection of one root Tree: an entry
+//! whose FileId, length and executable bit equal that projection's entry is
+//! written without them, and the file records the Tree and a digest of the
+//! exact projection compared against. Such an entry is trusted only once that
+//! very projection is supplied again (`resolve`); until then its file is read,
+//! as for an entry that does not exist.
 use super::checkout::{CheckoutProjectionContent, CheckoutProjectionEntry};
 use super::varint::{Reader, put_signed, put_varint};
 use layrs_core::scm::{FileId, TreeId, WorktreeId};
@@ -139,7 +139,7 @@ pub struct ChangeIndex {
     entries: BTreeMap<String, Slot>,
     binding: Option<Binding>,
     /// Loaded empty because the stored index could not be read (a busy or
-    /// unusable cache database): never saved over it (council s12 r1).
+    /// unusable cache database): never saved over it.
     unreadable: bool,
     /// The status view sections of the bound projection (`status_view`),
     /// built by `bind` and saved with the index while no entry changed.
@@ -189,10 +189,10 @@ impl Slot {
     }
 }
 
-/// Digest of a checkout projection, entries in path order (council s3, D1):
-/// what binds an index to exactly the projection it was compared against.
-/// An index being loaded early (`ChangeIndex::prefetch`): its Store root,
-/// Worktree and loading thread.
+/// Digest of a checkout projection, entries in path order: what binds an index
+/// to exactly the projection it was compared against. An index being loaded
+/// early (`ChangeIndex::prefetch`): its Store root, Worktree and loading
+/// thread.
 type Prefetched = (
     std::path::PathBuf,
     WorktreeId,
@@ -630,8 +630,8 @@ impl ChangeIndex {
                 .retain(|_, slot| !matches!(slot, Slot::Unresolved(_)));
         }
         use super::status_view::Proof;
-        // Each projection entry's proof (council s20), found in the same
-        // walk of both sorted sequences that decides which entries are bound.
+        // Each projection entry's proof, found in the same walk of both sorted
+        // sequences that decides which entries are bound.
         let mut proofs = vec![Proof::None; projection.len()];
         let mut at = 0;
         for (path, slot) in &mut self.entries {
@@ -680,7 +680,7 @@ impl ChangeIndex {
             tree: tree.clone(),
             digest: *digest,
         });
-        // What `layrs status` reads instead (council s20).
+        // What `layrs status` reads instead.
         self.status_sections = Some(std::sync::Arc::new(super::status_view::encode_sections(
             projection,
             self.margin_nanos,
@@ -779,15 +779,15 @@ impl ChangeIndex {
     }
 }
 
-/// Stored encoding (ADR 0028; council s3, D1): the index's binding (root
-/// Tree and projection digest) in the header, then the entries, with 32-byte
-/// FileIds, each path stored as the length it shares with the previous path
-/// plus its own suffix, unsigned and zigzag varints, and times as
-/// differences (modification from the previous entry's, the others from the
-/// entry's own). A flag (0x80) marks an entry written without its FileId,
-/// length and executable bit, which come from the bound projection; the
-/// flags byte precedes the FileId. A blake3 trailer covers it; a damaged
-/// file, or one in a former encoding, decodes to nothing (read as empty).
+/// Stored encoding: the index's binding (root Tree and projection digest) in
+/// the header, then the entries, with 32-byte FileIds, each path stored as the
+/// length it shares with the previous path plus its own suffix, unsigned and
+/// zigzag varints, and times as differences (modification from the previous
+/// entry's, the others from the entry's own). A flag (0x80) marks an entry
+/// written without its FileId, length and executable bit, which come from the
+/// bound projection; the flags byte precedes the FileId. A blake3 trailer
+/// covers it; a damaged file, or one in a former encoding, decodes to nothing
+/// (read as empty).
 const BOUND_MAGIC: &[u8; 8] = b"LYRSIDX3";
 const FLAG_BOUND: u8 = 0x80;
 
@@ -1126,10 +1126,9 @@ pub(crate) fn volume_file_system(root: &Path) -> Option<String> {
 }
 
 /// Whether `root` is on a local NTFS volume: the condition under which
-/// directory updates are ordered by the NTFS journal and one flush makes
-/// every earlier one durable. A share that merely reports NTFS (SMB, Samba)
-/// is remote: it answers `FileRemoteProtocolInfo`, which a local volume does
-/// not (council s2 r3).
+/// directory updates are ordered by the NTFS journal and one flush makes every
+/// earlier one durable. A share that merely reports NTFS (SMB, Samba) is
+/// remote: it answers `FileRemoteProtocolInfo`, which a local volume does not.
 #[cfg(windows)]
 pub(crate) fn local_ntfs(root: &Path) -> bool {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
