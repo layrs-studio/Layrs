@@ -9,6 +9,7 @@
 //! reloads it when a pack it names is gone, as git does.
 use super::cas::catalog::Consolidation;
 use super::cas::{CasFaultInjector, NativeCas, NativeCasWriter};
+use super::forced::forced;
 use super::{NativeStoreExclusive, sqlite};
 use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,47 +56,6 @@ const VACUUM_MIN_PAGES: u64 = 64;
 /// a second here, measured at 1.2 s for 38 MiB, under the 5 s a VFS capture
 /// waits). An explicit `layrs maintenance` rewrites any size.
 const AUTOMATIC_REWRITE_MAX_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Test support: per Store root, the page threshold of the metadata
-/// rewrite tests force.
-#[cfg(any(test, feature = "test-support"))]
-fn vacuum_overrides()
--> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, u64>> {
-    static OVERRIDES: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, u64>>,
-    > = std::sync::OnceLock::new();
-    OVERRIDES.get_or_init(Default::default)
-}
-
-/// Test support: forces the page threshold past which maintenance rewrites
-/// the metadata database of the Store at `root`; `None` restores it.
-#[cfg(any(test, feature = "test-support"))]
-pub fn set_vacuum_min_pages(root: &std::path::Path, pages: Option<u64>) {
-    if let Ok(mut overrides) = vacuum_overrides().lock() {
-        match pages {
-            Some(pages) => {
-                overrides.insert(root.to_path_buf(), pages);
-            }
-            None => {
-                overrides.remove(root);
-            }
-        }
-    }
-}
-
-/// `VACUUM_MIN_PAGES`, unless a test forced another threshold.
-fn vacuum_min_pages(root: &std::path::Path) -> u64 {
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(pages) = vacuum_overrides()
-        .lock()
-        .ok()
-        .and_then(|overrides| overrides.get(root).copied())
-    {
-        return pages;
-    }
-    let _ = root;
-    VACUUM_MIN_PAGES
-}
 
 /// What a maintenance pass did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -404,7 +364,8 @@ fn last_rewrite(metadata: &std::path::Path) -> u64 {
 /// Whether a database of `pages` pages is due for a rewrite after one that
 /// started from `before_last` pages: a quarter more data.
 fn rewrite_due(root: &std::path::Path, pages: u64, before_last: u64) -> bool {
-    pages >= vacuum_min_pages(root) && pages.saturating_mul(4) >= before_last.saturating_mul(5)
+    pages >= forced(root).vacuum_min_pages.unwrap_or(VACUUM_MIN_PAGES)
+        && pages.saturating_mul(4) >= before_last.saturating_mul(5)
 }
 
 /// The rewrite in the exclusive session: the pause and every bound checked

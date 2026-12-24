@@ -1835,10 +1835,7 @@ pub(crate) fn content_kind_code(kind: StoreObjectKind) -> u8 {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub use catalog::{
-    blocks_read_on_this_thread, forget_loaded_packs, set_cluster_max_raw, set_consolidation_budget,
-    set_inline_pack_limit,
-};
+pub use catalog::{blocks_read_on_this_thread, forget_loaded_packs};
 #[cfg(any(test, feature = "test-support"))]
 pub use pack::set_history_key_bytes;
 

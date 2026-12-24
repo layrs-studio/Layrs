@@ -14,6 +14,7 @@ mod checkout_paths;
 pub mod compaction;
 mod consolidation;
 mod derived_cache;
+mod forced;
 mod format;
 pub mod fsck;
 mod guarded_vfs;
@@ -45,16 +46,19 @@ pub use cas::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use cas::{
-    blocks_read_on_this_thread, forget_loaded_packs, held_pack_files, set_cluster_max_raw,
-    set_consolidation_budget, set_history_key_bytes, set_inline_pack_limit,
+    blocks_read_on_this_thread, forget_loaded_packs, held_pack_files, set_history_key_bytes,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use consolidation::maintain_with_pause;
 pub use consolidation::{
     MaintenanceOutcome, MetadataRewrite, ProjectionTrim, maintain, maintain_explicit,
     maintenance_paused, maintenance_running, rewrite_metadata, take_maintenance_due,
     trim_projections,
 };
 #[cfg(any(test, feature = "test-support"))]
-pub use consolidation::{maintain_with_pause, set_vacuum_min_pages};
+pub use forced::{
+    set_cluster_max_raw, set_consolidation_budget, set_inline_pack_limit, set_vacuum_min_pages,
+};
 pub use fsck::{
     FsckError, FsckFinding, FsckFindingCode, FsckOptions, FsckReport, FsckSeverity, GcReachability,
     NativeFsck, ProjectionAction, ProjectionRebuildPlan, fsck, fsck_existing,

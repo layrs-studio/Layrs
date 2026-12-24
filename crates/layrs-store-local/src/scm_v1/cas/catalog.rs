@@ -10,6 +10,7 @@
 //! registered pack whose metadata digest differs from the registered one is
 //! corruption, never absence: a lookup that does not find an object while a
 //! registered pack is unreadable fails instead of answering "absent".
+use super::super::forced::forced;
 use super::pack::{self, FILE_KIND, FileIdentity, Location, PackBuilder, PackIndex, Recipe};
 use super::*;
 use layrs_core::scm::FileId;
@@ -64,7 +65,7 @@ fn held_packs() -> &'static std::sync::atomic::AtomicUsize {
     &HELD
 }
 
-/// One pack v2 loaded by this process: its validated metadata. A published pack
+/// One pack loaded by this process: its validated metadata. A published pack
 /// is immutable; the cache is keyed by Store root identity and pack name, and
 /// every catalog compares the loaded digest with the one SQLite registered. No
 /// handle stays open between reads: a block read opens the pack through the
@@ -313,7 +314,7 @@ impl LoadedPack {
 }
 
 impl NativeCas {
-    fn compact_key(&self) -> String {
+    fn cache_key(&self) -> String {
         format!("{}|{}", self.root_identity, self.root.display())
     }
 
@@ -337,7 +338,7 @@ impl NativeCas {
         image: Arc<[u8]>,
         fresh: bool,
     ) -> CasResult<Arc<LoadedPack>> {
-        let key = (self.compact_key(), name.to_os_string());
+        let key = (self.cache_key(), name.to_os_string());
         if !fresh {
             if let Some(pack) = pack_cache()
                 .lock()
@@ -379,7 +380,7 @@ impl NativeCas {
         name: &OsStr,
         fresh: bool,
     ) -> CasResult<Arc<LoadedPack>> {
-        let key = (self.compact_key(), name.to_os_string());
+        let key = (self.cache_key(), name.to_os_string());
         if fresh {
             return self.load_pack_from_disk(packs, name).map(Arc::new);
         }
@@ -1941,7 +1942,7 @@ impl NativeCas {
     pub(crate) fn forget_packs(&self, names: &[OsString]) {
         if let Ok(mut cache) = pack_cache().lock() {
             for name in names {
-                cache.remove(&(self.compact_key(), name.clone()));
+                cache.remove(&(self.cache_key(), name.clone()));
             }
         }
     }
@@ -2520,7 +2521,7 @@ impl RegisteredCatalog {
         // The process cache keeps only this Store's registered packs: one a
         // consolidation retired (here or in another process) is forgotten.
         if let Ok(mut cache) = pack_cache().lock() {
-            let key = cas.compact_key();
+            let key = cas.cache_key();
             let registered: HashSet<&str> = rows.iter().map(|row| row.1.as_str()).collect();
             cache.retain(|(store, name), _| {
                 store != &key || name.to_str().is_some_and(|name| registered.contains(name))
@@ -4079,7 +4080,7 @@ impl io::Write for PackSink {
     }
 }
 
-/// The pack v2 being written by one `put_ordered` batch or consolidation.
+/// The pack being written by one `put_ordered` batch or consolidation.
 struct OpenPack {
     sink: PackSink,
     path: PathBuf,
@@ -4133,71 +4134,6 @@ fn default_inline_pack_limit() -> usize {
     })
 }
 
-/// Test support: per Store root, the inline limits tests force. Consulted
-/// only once one was set.
-fn inline_limit_overrides() -> &'static Mutex<HashMap<PathBuf, usize>> {
-    static OVERRIDES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
-    OVERRIDES.get_or_init(Default::default)
-}
-
-static INLINE_LIMIT_FORCED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Test support: per Store root, the in-batch consolidation budget tests
-/// force (on disk and decompressed). Consulted only once one was set.
-fn budget_overrides() -> &'static Mutex<HashMap<PathBuf, u64>> {
-    static OVERRIDES: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
-    OVERRIDES.get_or_init(Default::default)
-}
-
-static BUDGET_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Test support: forces the in-batch consolidation budget of the Store at
-/// `root` in this process to `bytes` (on disk and decompressed), so packs
-/// past it wait for maintenance; `None` restores the default.
-#[cfg(any(test, feature = "test-support"))]
-pub fn set_consolidation_budget(root: &Path, bytes: Option<u64>) {
-    BUDGET_FORCED.store(true, std::sync::atomic::Ordering::Release);
-    if let Ok(mut overrides) = budget_overrides().lock() {
-        match bytes {
-            Some(bytes) => {
-                overrides.insert(root.to_path_buf(), bytes);
-            }
-            None => {
-                overrides.remove(root);
-            }
-        }
-    }
-}
-
-/// Test support: per Store root, the largest candidate total copied
-/// clustered that tests force. Consulted only once one was set.
-fn cluster_max_overrides() -> &'static Mutex<HashMap<PathBuf, u64>> {
-    static OVERRIDES: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
-    OVERRIDES.get_or_init(Default::default)
-}
-
-static CLUSTER_MAX_FORCED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Test support: forces the largest raw total of candidates the Store at
-/// `root` copies clustered (`Some(0)`: always the plain copy, as past
-/// `CLUSTER_MAX_RAW`); `None` restores the default.
-#[cfg(any(test, feature = "test-support"))]
-pub fn set_cluster_max_raw(root: &Path, bytes: Option<u64>) {
-    CLUSTER_MAX_FORCED.store(true, std::sync::atomic::Ordering::Release);
-    if let Ok(mut overrides) = cluster_max_overrides().lock() {
-        match bytes {
-            Some(bytes) => {
-                overrides.insert(root.to_path_buf(), bytes);
-            }
-            None => {
-                overrides.remove(root);
-            }
-        }
-    }
-}
-
 impl NativeCas {
     /// The packs of `catalog` an explicit maintenance pass consolidates
     /// into one (`RegisteredCatalog::whole_candidates`, within the
@@ -4210,37 +4146,22 @@ impl NativeCas {
         catalog.whole_candidates(excluded, self.cluster_max_raw())
     }
 
-    /// `CLUSTER_MAX_RAW`, unless a test forced another bound.
     fn cluster_max_raw(&self) -> u64 {
-        if CLUSTER_MAX_FORCED.load(std::sync::atomic::Ordering::Acquire) {
-            if let Some(bytes) = cluster_max_overrides()
-                .lock()
-                .ok()
-                .and_then(|overrides| overrides.get(&self.root).copied())
-            {
-                return bytes;
-            }
-        }
-        CLUSTER_MAX_RAW
+        forced(&self.root)
+            .cluster_max_raw
+            .unwrap_or(CLUSTER_MAX_RAW)
     }
 
-    /// This Store's in-batch consolidation budget (`Budget::IN_BATCH`,
-    /// unless a test forced one).
+    /// This Store's in-batch consolidation budget.
     pub(crate) fn consolidation_budget(&self) -> Budget {
-        if BUDGET_FORCED.load(std::sync::atomic::Ordering::Acquire) {
-            if let Some(bytes) = budget_overrides()
-                .lock()
-                .ok()
-                .and_then(|overrides| overrides.get(&self.root).copied())
-            {
-                return Budget {
-                    bytes,
-                    raw: bytes,
-                    records: u64::MAX,
-                };
-            }
+        match forced(&self.root).consolidation_budget {
+            Some(bytes) => Budget {
+                bytes,
+                raw: bytes,
+                records: u64::MAX,
+            },
+            None => Budget::IN_BATCH,
         }
-        Budget::IN_BATCH
     }
 }
 
@@ -4250,24 +4171,6 @@ impl NativeCas {
 pub fn forget_loaded_packs() {
     if let Ok(mut cache) = pack_cache().lock() {
         cache.clear();
-    }
-}
-
-/// Test support: forces the inline pack limit of the Store at `root` in
-/// this process (`None` restores the default).
-#[cfg(any(test, feature = "test-support"))]
-pub fn set_inline_pack_limit(root: &Path, limit: Option<usize>) {
-    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
-    if let Ok(mut overrides) = inline_limit_overrides().lock() {
-        match limit {
-            Some(limit) => {
-                overrides.insert(root, limit);
-            }
-            None => {
-                overrides.remove(&root);
-            }
-        }
-        INLINE_LIMIT_FORCED.store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -4784,18 +4687,12 @@ impl NativeCas {
         }
     }
 
-    /// This Store's inline pack limit (`default_inline_pack_limit`).
     fn inline_pack_limit(&self) -> usize {
-        if INLINE_LIMIT_FORCED.load(std::sync::atomic::Ordering::Acquire) {
-            if let Some(limit) = inline_limit_overrides()
-                .lock()
-                .ok()
-                .and_then(|overrides| overrides.get(&self.root).copied())
-            {
-                return limit.min(MAX_INLINE_IMAGE_BYTES);
-            }
-        }
-        default_inline_pack_limit()
+        forced(&self.root)
+            .inline_pack_limit
+            .map_or_else(default_inline_pack_limit, |limit| {
+                limit.min(MAX_INLINE_IMAGE_BYTES)
+            })
     }
 
     /// A new pack: in memory while it may be registered inline (up to
