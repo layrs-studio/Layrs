@@ -26,6 +26,11 @@ pub(super) const PACK_MIN_OBJECTS: usize = 64;
 pub(super) const PACK_MAX_OBJECT_BYTES: usize = 64 * 1024;
 /// A pack is closed when its records would exceed this size.
 const PACK_MAX_RECORD_BYTES: u64 = 32 * 1024 * 1024;
+/// Records are written to the staging file in runs of about this size.
+const PACK_WRITE_BYTES: usize = 1024 * 1024;
+/// Larger objects a batch keeps in memory, in total, to publish them as one
+/// group of separate files; past it each is published on its own.
+const GROUP_MAX_BYTES: usize = 8 * 1024 * 1024;
 const PACK_MAX_ENTRIES: u64 = 1_000_000;
 const PACK_MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -468,6 +473,8 @@ pub(super) struct PackWriter {
     path: PathBuf,
     /// Records in file order, with the blake3 of their canonical bytes.
     entries: Vec<(PackEntry, blake3::Hash)>,
+    /// The end of the pack, not yet written to `file`.
+    buffer: Vec<u8>,
     next: u64,
     published: bool,
 }
@@ -478,15 +485,12 @@ impl PackWriter {
         for _ in 0..64 {
             let name = staging_name();
             match staging.create_file(OsStr::new(&name)) {
-                Ok(mut file) => {
-                    let path = staging_dir.join(&name);
-                    file.file_mut()
-                        .write_all(&header_bytes())
-                        .map_err(|error| io_error("write CAS pack", &path, error))?;
+                Ok(file) => {
                     return Ok(Self {
                         file,
-                        path,
+                        path: staging_dir.join(&name),
                         entries: Vec::new(),
+                        buffer: header_bytes().to_vec(),
                         next: HEADER_LEN,
                         published: false,
                     });
@@ -508,20 +512,31 @@ impl PackWriter {
         self.next - HEADER_LEN + RECORD_HEADER_LEN + length as u64 <= PACK_MAX_RECORD_BYTES
     }
 
-    fn append(&mut self, key: PackKey, bytes: &[u8]) -> CasResult<()> {
+    fn flush(&mut self) -> CasResult<()> {
+        self.file
+            .file_mut()
+            .write_all(&self.buffer)
+            .map_err(|error| io_error("write CAS pack", &self.path, error))?;
+        self.buffer.clear();
+        Ok(())
+    }
+
+    /// `hash` is the blake3 of `bytes`.
+    fn append(&mut self, key: PackKey, bytes: &[u8], hash: blake3::Hash) -> CasResult<()> {
         let length = u32::try_from(bytes.len())
             .map_err(|_| invalid_pack(&self.path, "object too large for a pack"))?;
-        let file = self.file.file_mut();
-        file.write_all(&record_header(&key, length))
-            .and_then(|()| file.write_all(bytes))
-            .map_err(|error| io_error("write CAS pack", &self.path, error))?;
+        self.buffer.extend_from_slice(&record_header(&key, length));
+        self.buffer.extend_from_slice(bytes);
+        if self.buffer.len() >= PACK_WRITE_BYTES {
+            self.flush()?;
+        }
         self.entries.push((
             PackEntry {
                 key,
                 offset: self.next,
                 length,
             },
-            blake3::hash(bytes),
+            hash,
         ));
         self.next += RECORD_HEADER_LEN + u64::from(length);
         Ok(())
@@ -533,6 +548,7 @@ impl PackWriter {
     fn seal(&mut self, mode: Option<BatchDurability>) -> CasResult<PackIndex> {
         let mut sorted: Vec<PackEntry> = self.entries.iter().map(|(entry, _)| *entry).collect();
         sorted.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+        self.flush()?;
         let mut index = Vec::with_capacity(sorted.len() * ENTRY_LEN as usize);
         for entry in &sorted {
             index.push(entry.key.kind);
@@ -604,32 +620,36 @@ impl Drop for PackWriter {
     }
 }
 
-/// Small new objects of one `put_ordered` batch. The first
-/// `PACK_MIN_OBJECTS - 1` are kept in memory; from the next one on they are
-/// streamed to staging packs and only their index entries stay in memory.
+/// New objects of one `put_ordered` batch. The first `PACK_MIN_OBJECTS - 1`
+/// small ones are kept in memory; from the next one on they are streamed to
+/// staging packs and only their index entries stay in memory.
 #[derive(Default)]
 pub(super) struct Packer {
     members: HashSet<PackKey>,
-    memory: Vec<(PackKey, StoreObjectId, Vec<u8>)>,
+    memory: Vec<(PackKey, StoreObjectId, Vec<u8>, blake3::Hash)>,
     writers: Vec<PackWriter>,
     lease: Option<StagingLease>,
+    /// Larger objects, at most `GROUP_MAX_BYTES` in total.
+    large: Vec<(StoreObjectId, Vec<u8>)>,
+    large_bytes: usize,
 }
 
 impl Packer {
-    /// Adds validated canonical bytes; `false` when the batch already holds
-    /// this object.
+    /// Adds validated canonical bytes, with their key and blake3; `false`
+    /// when the batch already holds this object.
     pub(super) fn add(
         &mut self,
         cas: &NativeCas,
+        key: PackKey,
         object_id: StoreObjectId,
         bytes: Vec<u8>,
+        hash: blake3::Hash,
     ) -> CasResult<bool> {
-        let key = PackKey::of(&object_id)?;
         if !self.members.insert(key) {
             return Ok(false);
         }
-        if self.writers.is_empty() && self.members.len() < PACK_MIN_OBJECTS {
-            self.memory.push((key, object_id, bytes));
+        if self.writers.is_empty() && self.members.len() - self.large.len() < PACK_MIN_OBJECTS {
+            self.memory.push((key, object_id, bytes, hash));
             return Ok(true);
         }
         if self.writers.is_empty() {
@@ -637,15 +657,42 @@ impl Packer {
             let staging = cas.pinned_staging()?;
             self.writers
                 .push(PackWriter::create(&staging, &cas.staging_dir)?);
-            for (key, _, bytes) in std::mem::take(&mut self.memory) {
-                self.append(cas, key, &bytes)?;
+            for (key, _, bytes, hash) in std::mem::take(&mut self.memory) {
+                self.append(cas, key, &bytes, hash)?;
             }
         }
-        self.append(cas, key, &bytes)?;
+        self.append(cas, key, &bytes, hash)?;
         Ok(true)
     }
 
-    fn append(&mut self, cas: &NativeCas, key: PackKey, bytes: &[u8]) -> CasResult<()> {
+    /// Keeps an object too large for a pack for the batch's group of
+    /// separate files; `false` when the batch already holds it. The bytes are
+    /// given back when the group is full.
+    pub(super) fn add_large(
+        &mut self,
+        key: PackKey,
+        object_id: &StoreObjectId,
+        bytes: Vec<u8>,
+    ) -> std::result::Result<bool, Vec<u8>> {
+        if self.members.contains(&key) {
+            return Ok(false);
+        }
+        if self.large_bytes + bytes.len() > GROUP_MAX_BYTES {
+            return Err(bytes);
+        }
+        self.members.insert(key);
+        self.large_bytes += bytes.len();
+        self.large.push((object_id.clone(), bytes));
+        Ok(true)
+    }
+
+    fn append(
+        &mut self,
+        cas: &NativeCas,
+        key: PackKey,
+        bytes: &[u8],
+        hash: blake3::Hash,
+    ) -> CasResult<()> {
         if !self
             .writers
             .last()
@@ -656,19 +703,20 @@ impl Packer {
                 .push(PackWriter::create(&staging, &cas.staging_dir)?);
         }
         match self.writers.last_mut() {
-            Some(writer) => writer.append(key, bytes),
+            Some(writer) => writer.append(key, bytes, hash),
             None => Err(invalid_pack(&cas.staging_dir, "no pack writer")),
         }
     }
 
-    /// Publishes everything added: fewer than `PACK_MIN_OBJECTS` objects as
-    /// separate files (in parallel), otherwise every pack. Runs inside the
-    /// batch, before its durability step.
+    /// Publishes everything added: the larger objects, and the small ones
+    /// when they are fewer than `PACK_MIN_OBJECTS`, as one group of separate
+    /// files; otherwise every pack. Runs inside the batch, before its
+    /// durability step.
     pub(super) fn finish(mut self, cas: &NativeCas) -> CasResult<()> {
-        if self.writers.is_empty() {
-            let memory = std::mem::take(&mut self.memory);
-            return publish_loose(cas, memory);
-        }
+        let mut loose = std::mem::take(&mut self.large);
+        let small = std::mem::take(&mut self.memory);
+        loose.extend(small.into_iter().map(|(_, id, bytes, _)| (id, bytes)));
+        publish_loose(cas, loose)?;
         for writer in &mut self.writers {
             cas.publish_pack(writer)?;
         }
@@ -676,45 +724,33 @@ impl Packer {
     }
 }
 
-fn publish_loose(
-    cas: &NativeCas,
-    objects: Vec<(PackKey, StoreObjectId, Vec<u8>)>,
-) -> CasResult<()> {
-    use std::sync::atomic::AtomicUsize;
-    if objects.is_empty() {
-        return Ok(());
-    }
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .clamp(1, 8)
-        .min(objects.len());
-    let next = AtomicUsize::new(0);
-    let failure = Mutex::new(None);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((_, object_id, bytes)) = objects.get(index) else {
-                        break;
-                    };
-                    let result = cas
-                        .stage_encoded(object_id.clone(), bytes.clone())
-                        .and_then(|prepared| cas.install(prepared));
-                    if let Err(error) = result {
-                        if let Ok(mut failure) = failure.lock() {
-                            failure.get_or_insert(error);
-                        }
-                        break;
-                    }
-                }
-            });
+/// Publishes a group of objects as separate files, in phases: every
+/// file is written, then every file is synced and verified, then every one is
+/// published (the batch syncs their directories afterwards). Interleaved,
+/// each publication would wait for the journal commits of the other files'
+/// syncs.
+fn publish_loose(cas: &NativeCas, objects: Vec<(StoreObjectId, Vec<u8>)>) -> CasResult<()> {
+    let mut names = Vec::with_capacity(objects.len());
+    let published = (|| {
+        let mut written = Vec::with_capacity(objects.len());
+        for (object_id, bytes) in objects {
+            let (prepared, file) = cas.write_staged(object_id, bytes)?;
+            names.extend(prepared.path.file_name().map(OsStr::to_os_string));
+            start_writeback(file.file());
+            written.push((prepared, file));
         }
-    });
-    match failure.into_inner() {
-        Ok(Some(error)) => Err(error),
-        _ => Ok(()),
+        let sealed = in_parallel(written, |(prepared, file)| cas.seal_staged(prepared, file))?;
+        in_parallel(sealed, |prepared| cas.install(prepared)).map(|_| ())
+    })();
+    if published.is_err() {
+        // The group's staged files are referenced by nothing.
+        if let Ok(staging) = cas.pinned_staging() {
+            for name in &names {
+                let _ = staging.unlink_file(name);
+            }
+        }
     }
+    published
 }
 
 /// Opens a pack for an fsync (Coalesced batches that reuse a member).

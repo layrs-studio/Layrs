@@ -784,6 +784,17 @@ impl NativeCas {
     /// `stage` for the canonical bytes encoded from `object_id`'s object.
     fn stage_encoded(&self, object_id: StoreObjectId, bytes: Vec<u8>) -> CasResult<PreparedObject> {
         let _span = crate::perf::span("cas.stage");
+        let (prepared, file) = self.write_staged(object_id, bytes)?;
+        self.seal_staged(prepared, file)
+    }
+
+    /// The first half of staging: an exclusive staging file holding `bytes`,
+    /// not yet synced.
+    fn write_staged(
+        &self,
+        object_id: StoreObjectId,
+        bytes: Vec<u8>,
+    ) -> CasResult<(PreparedObject, PinnedFile)> {
         let lease = StagingLease::shared(&self.staging_lease_path)?;
         validate_stored_bytes(&object_id, &bytes, self.whole_files)?;
         let staging = self.pinned_staging()?;
@@ -796,39 +807,13 @@ impl NativeCas {
                     file.file_mut()
                         .write_all(&bytes)
                         .map_err(|error| io_error("write staged object", &path, error))?;
-                    self.hit(CasFaultPoint::BeforeStagingSync)?;
-                    let batch = self.batch_mode()?;
-                    {
-                        let _span = crate::perf::span("cas.file_sync");
-                        match batch {
-                            Some(BatchDurability::JournalOrdered) => write_through(file.file()),
-                            _ => file.file().sync_all(),
-                        }
-                        .map_err(|error| io_error("sync staged object", &path, error))?;
-                    }
-                    self.hit(CasFaultPoint::AfterStagingSync)?;
-                    // A staged name only matters until it is published; a
-                    // batch never needs it durable.
-                    if batch.is_none() {
-                        sync_directory_compatible(staging.sync())
-                            .map_err(|error| io_error("sync staging directory", &path, error))?;
-                    }
-                    let reread = read_pinned(file.file_mut(), &path)?;
-                    if reread != bytes {
-                        return Err(CasError::Corruption {
-                            kind: object_id.kind(),
-                            id: object_id.to_string(),
-                            reason: "staging reread differs from encoded bytes".into(),
-                        });
-                    }
-                    validate_stored_bytes(&object_id, &reread, self.whole_files)?;
-                    self.hit(CasFaultPoint::AfterStagingValidation)?;
-                    return Ok(PreparedObject {
+                    let prepared = PreparedObject {
                         object_id,
                         path,
                         bytes,
                         _lease: lease,
-                    });
+                    };
+                    return Ok((prepared, file));
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     last_error = Some(error);
@@ -847,6 +832,44 @@ impl NativeCas {
             &self.staging_dir,
             last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "collision")),
         ))
+    }
+
+    /// The second half of staging: syncs the written file, then rereads and
+    /// validates it.
+    fn seal_staged(
+        &self,
+        prepared: PreparedObject,
+        mut file: PinnedFile,
+    ) -> CasResult<PreparedObject> {
+        let path = &prepared.path;
+        self.hit(CasFaultPoint::BeforeStagingSync)?;
+        let batch = self.batch_mode()?;
+        {
+            let _span = crate::perf::span("cas.file_sync");
+            match batch {
+                Some(BatchDurability::JournalOrdered) => write_through(file.file()),
+                _ => file.file().sync_all(),
+            }
+            .map_err(|error| io_error("sync staged object", path, error))?;
+        }
+        self.hit(CasFaultPoint::AfterStagingSync)?;
+        // A staged name only matters until it is published; a batch never
+        // needs it durable.
+        if batch.is_none() {
+            sync_directory_compatible(file.sync_parent())
+                .map_err(|error| io_error("sync staging directory", path, error))?;
+        }
+        let reread = read_pinned(file.file_mut(), path)?;
+        if reread != prepared.bytes {
+            return Err(CasError::Corruption {
+                kind: prepared.kind(),
+                id: prepared.object_id.to_string(),
+                reason: "staging reread differs from encoded bytes".into(),
+            });
+        }
+        validate_stored_bytes(&prepared.object_id, &reread, self.whole_files)?;
+        self.hit(CasFaultPoint::AfterStagingValidation)?;
+        Ok(prepared)
     }
 
     /// Publishes a validated staging object without replacing an existing
@@ -940,9 +963,9 @@ impl NativeCas {
     }
 
     /// One `put_ordered` item. Without a packer, exactly `put`. With one, a
-    /// verified pack copy or separate file is reused; a new small object goes
-    /// to the packer (published by `Packer::finish`); a large one is
-    /// installed as by `put`.
+    /// verified pack copy or separate file is reused; a new object goes to the
+    /// packer (published by `Packer::finish`), except a large one past the
+    /// packer's memory bound, installed as by `put`.
     fn put_in_batch(&self, object: &CanonicalObject) -> CasResult<Slot> {
         self.refuse_whole_elsewhere(object)?;
         if let Some(catalog) = self.compact_view()? {
@@ -971,23 +994,37 @@ impl NativeCas {
         if let Some(outcome) = self.verified_existing(object_id.clone(), &bytes)? {
             return Ok(Slot::Done(outcome));
         }
-        if !small {
-            let prepared = self.stage_encoded(object_id, bytes)?;
-            return self.install(prepared).map(Slot::Done);
-        }
-        validate_stored_bytes(&object_id, &bytes, self.whole_files)?;
-        let mut packer = self
+        let key = PackKey::of(&object_id)?;
+        // Validated and hashed before taking the lock every worker shares. A
+        // larger object is validated when it is staged.
+        let hash = if small {
+            validate_stored_bytes(&object_id, &bytes, self.whole_files)?;
+            Some(blake3::hash(&bytes))
+        } else {
+            None
+        };
+        let mut guard = self
             .packer
             .lock()
             .map_err(|_| io_error("lock CAS packer", &self.root, io::Error::other("poisoned")))?;
-        let Some(packer) = packer.as_mut() else {
+        let Some(packer) = guard.as_mut() else {
             return Err(io_error(
                 "add to CAS pack",
                 &self.root,
                 io::Error::other("the batch's packer ended early"),
             ));
         };
-        let new = packer.add(self, object_id.clone(), bytes)?;
+        let new = match hash {
+            Some(hash) => packer.add(self, key, object_id.clone(), bytes, hash)?,
+            None => match packer.add_large(key, &object_id, bytes) {
+                Ok(new) => new,
+                Err(bytes) => {
+                    drop(guard);
+                    let prepared = self.stage_encoded(object_id, bytes)?;
+                    return self.install(prepared).map(Slot::Done);
+                }
+            },
+        };
         Ok(Slot::Packed {
             object_id,
             bytes_len,
@@ -1546,35 +1583,11 @@ impl NativeCas {
         }
         match state.mode {
             BatchDurability::Coalesced => {
-                let directories: Vec<_> = state.directories.into_iter().collect();
-                let threads = std::thread::available_parallelism()
-                    .map_or(4, |n| n.get())
-                    .clamp(1, 8);
-                let next = std::sync::atomic::AtomicUsize::new(0);
-                let failure = std::sync::Mutex::new(None);
-                std::thread::scope(|scope| {
-                    for _ in 0..threads {
-                        scope.spawn(|| {
-                            loop {
-                                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let Some((path, directory)) = directories.get(index) else {
-                                    break;
-                                };
-                                if let Err(error) = sync_directory_compatible(directory.sync()) {
-                                    if let Ok(mut failure) = failure.lock() {
-                                        failure.get_or_insert_with(|| {
-                                            io_error("sync batch directory", path, error)
-                                        });
-                                    }
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                });
-                if let Some(error) = failure.into_inner().ok().flatten() {
-                    return Err(error);
-                }
+                let directories = state.directories.into_iter().collect();
+                in_parallel(directories, |(path, directory)| {
+                    sync_directory_compatible(directory.sync())
+                        .map_err(|error| io_error("sync batch directory", &path, error))
+                })?;
                 if !state.reused_packs.is_empty() {
                     let path = self.objects_dir.join(PACKS_DIR);
                     let packs = state
@@ -2354,6 +2367,65 @@ fn publish_no_clobber(
     _target_name: &OsStr,
 ) -> CasResult<bool> {
     Err(CasError::UnsupportedPublication)
+}
+
+/// `work` applied to every item, claimed in order by at most eight threads;
+/// the results keep the items' order. After a failure no further item is
+/// claimed, and a failure is returned.
+fn in_parallel<T: Send, R: Send>(
+    items: Vec<T>,
+    work: impl Fn(T) -> CasResult<R> + Sync,
+) -> CasResult<Vec<R>> {
+    use std::sync::atomic::AtomicBool;
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8)
+        .min(items.len());
+    let queue = std::sync::Mutex::new(items.into_iter().enumerate());
+    let failed = AtomicBool::new(false);
+    let mut done = Vec::new();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    while !failed.load(Ordering::Acquire) {
+                        let next = queue.lock().ok().and_then(|mut queue| queue.next());
+                        let Some((index, item)) = next else { break };
+                        done.push((
+                            index,
+                            work(item).inspect_err(|_| failed.store(true, Ordering::Release))?,
+                        ));
+                    }
+                    Ok(done)
+                })
+            })
+            .collect();
+        for worker in workers {
+            done.extend(
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
+            );
+        }
+        Ok(())
+    })?;
+    done.sort_unstable_by_key(|(index, _)| *index);
+    Ok(done.into_iter().map(|(_, result)| result).collect())
+}
+
+/// Starts writing a file's data to the device without waiting for it: the
+/// syncs of a group then share their journal commits. Advisory (Linux only):
+/// durability, and the report of any error, is each file's own sync.
+fn start_writeback(file: &std::fs::File) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is open for the call, which takes no pointer.
+        unsafe { libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
 }
 
 /// The batch durability a Store on this volume supports: journal ordering
