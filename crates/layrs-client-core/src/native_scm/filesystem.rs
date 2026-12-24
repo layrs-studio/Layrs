@@ -551,54 +551,51 @@ pub(super) fn build_next_index(
 ) -> scm_v1::change_index::ChangeIndex {
     use scm_v1::change_index::{IndexEntry, StatKey};
     let _span = layrs_store_local::perf::span("capture.next_index");
-    let hashed_count = hashed.len();
-    let hashed: std::collections::BTreeMap<&str, &std::fs::Metadata> = hashed
-        .iter()
-        .map(|(path, listed)| (path.as_str(), listed))
-        .collect();
+    let mut next = index.clone();
     // Nothing read and every entry of the index trusted: each file came
-    // from its own entry (same FileId), so the rebuilt index would hold
-    // exactly these entries.
-    let every_entry_trusted = hashed_count == 0 && trusted == index.len();
-    let mut next = if every_entry_trusted {
-        index.clone()
-    } else {
-        index.emptied()
-    };
-    for entry in entries.iter().filter(|_| !every_entry_trusted) {
-        let CheckoutProjectionContent::File {
-            file_id,
-            byte_length,
-            executable,
-        } = &entry.content
+    // from its own entry (same FileId), so the next index holds exactly these
+    // entries.
+    if hashed.is_empty() && trusted == index.len() {
+        return next;
+    }
+    // Both in path order.
+    let mut files = entries.iter().peekable();
+    next.retain(|path, old| {
+        while files.next_if(|entry| entry.path.as_str() < path).is_some() {}
+        files
+            .next_if(|entry| entry.path == path)
+            .is_some_and(|entry| {
+                matches!(&entry.content, CheckoutProjectionContent::File { file_id, .. }
+                if *file_id == old.file_id)
+            })
+    });
+    for (path, listed) in hashed {
+        next.remove_path(path);
+        let captured = entries
+            .binary_search_by(|entry| entry.path.cmp(path))
+            .map(|at| &entries[at].content);
+        let (
+            Ok(CheckoutProjectionContent::File {
+                file_id,
+                byte_length,
+                executable,
+            }),
+            Some(stat),
+        ) = (captured, StatKey::of(listed))
         else {
             continue;
         };
-        match hashed.get(entry.path.as_str()) {
-            Some(listed) => {
-                if let Some(stat) = StatKey::of(listed) {
-                    next.insert(
-                        entry.path.clone(),
-                        IndexEntry {
-                            file_id: file_id.clone(),
-                            length: *byte_length,
-                            executable: *executable,
-                            stat,
-                            verified_at,
-                            native: None,
-                        },
-                    );
-                }
-            }
-            None => {
-                if let Some(old) = index
-                    .entry(&entry.path)
-                    .filter(|old| &old.file_id == file_id)
-                {
-                    next.insert(entry.path.clone(), old.clone());
-                }
-            }
-        }
+        next.insert(
+            path.clone(),
+            IndexEntry {
+                file_id: file_id.clone(),
+                length: *byte_length,
+                executable: *executable,
+                stat,
+                verified_at,
+                native: None,
+            },
+        );
     }
     next
 }
