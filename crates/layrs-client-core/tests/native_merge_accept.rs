@@ -601,6 +601,37 @@ fn partial_then_complete_resolution_preserves_ancestry_and_old_conflict() {
     );
 }
 
+/// The output budget bounds what a resolution makes, not the checkout it is
+/// written into.
+#[test]
+fn a_conflict_is_resolved_beside_files_larger_than_the_output_budget() {
+    let f = Fixture::new();
+    f.write("unrelated.bin", &[7; 128 * 1024]);
+    let w = f.workspace();
+    let source = branch(&f, &w);
+    f.write("code.ts", b"OTHER\nb\nc\n");
+    w.capture().unwrap();
+    let preview = w
+        .preview_structural_merge(&[source], &layer(&w), policy(), GraphMergeLimits::default())
+        .unwrap();
+    let conflict = w.accept_merge(&preview).unwrap().conflict_ids.remove(0);
+    let document = preview.plan().conflicts()[&conflict].document();
+    let base = ObjectId::parse(document["bases"][0]["termId"].as_str().unwrap()).unwrap();
+    let limits = GraphMergeLimits {
+        max_output_bytes: 64 * 1024,
+        ..Default::default()
+    };
+    let resolution = w
+        .preview_conflict_resolution(&layer(&w), &[(conflict, base)].into(), limits)
+        .unwrap();
+    assert!(
+        w.accept_conflict_resolution(&resolution)
+            .unwrap()
+            .materialized
+    );
+    assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"a\nb\nc\n");
+}
+
 #[test]
 fn store_refuses_a_local_weave_operation_without_canonical_receipt() {
     let f = Fixture::new();

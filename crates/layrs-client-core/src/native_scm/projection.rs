@@ -1,11 +1,12 @@
 //! Verified local checkout descriptors without materializing every file in RAM.
 use super::*;
-use layrs_core::scm::{FileId, SpaceId, StepId, TreeEntryTarget};
+use layrs_core::scm::{FileId, SpaceId, StepId, Tree, TreeEntryTarget, TreeId};
 use layrs_store::scm::{ScmReader, StoreObjectId};
 use layrs_store_local::scm_v1::checkout::{
     projection_tree_id, CheckoutProjectionContent, CheckoutProjectionEntry,
 };
 use layrs_store_local::scm_v1::NativeScmReader;
+use layrs_weave::graph_merge::InstallationBundle;
 use std::collections::{BTreeMap, BTreeSet};
 
 impl NativeWorkspace {
@@ -19,23 +20,9 @@ impl NativeWorkspace {
         self.read_step_projection_with(&store, state.space.id(), step)
     }
 
-    /// `read_step_projection` in a known `space`: a projection this process
-    /// already read needs no Store session.
-    pub(super) fn read_step_projection_in(
-        &self,
-        space: &SpaceId,
-        step: &StepId,
-    ) -> Result<Vec<CheckoutProjectionEntry>> {
-        if let Some(cached) = self.memoized_projection(space, step) {
-            return Ok(cached);
-        }
-        let store = self.session_store()?;
-        self.read_step_projection_with(&store, space, step)
-    }
-
-    /// `read_step_projection_in` for a projection read once (a fast-forward's
-    /// base and target): not kept in this process's memo, whose copy of
-    /// every entry costs more than it saves there.
+    /// `read_step_projection` in a known `space`, for a projection read once (a
+    /// transition's base and target): not kept in this process's memo, whose
+    /// copy of every entry costs more than it saves there.
     pub(super) fn read_step_projection_once_in(
         &self,
         space: &SpaceId,
@@ -341,6 +328,108 @@ pub(super) fn verify_changed_content(
         }
     }
     Ok(())
+}
+
+const UNREPRESENTABLE: &str = "result Tree cannot be represented by a checkout";
+
+/// The checkout of a result that is not in the Store yet, without conflicts:
+/// its new Trees and file lengths come from `bundle`, the lengths of the base's
+/// files from their projection, everything else from admitted metadata.
+pub(super) fn proposed_projection(
+    reader: &NativeScmReader<'_>,
+    bundle: &InstallationBundle,
+    base: &[CheckoutProjectionEntry],
+) -> Result<Vec<CheckoutProjectionEntry>> {
+    let root = bundle.step.root_tree_id();
+    let trees: BTreeMap<&TreeId, &Tree> =
+        bundle.trees.iter().map(|tree| (tree.id(), tree)).collect();
+    let mut lengths: std::collections::HashMap<&FileId, u64> = bundle
+        .file_manifests
+        .iter()
+        .map(|manifest| (manifest.file_id(), manifest.byte_length()))
+        .collect();
+    lengths.extend(base.iter().filter_map(|entry| match &entry.content {
+        CheckoutProjectionContent::File {
+            file_id,
+            byte_length,
+            ..
+        } => Some((file_id, *byte_length)),
+        _ => None,
+    }));
+    let mut stored_lengths = BTreeMap::<FileId, u64>::new();
+    let mut entries = Vec::new();
+    let mut pending = vec![(String::new(), root.clone(), 0usize)];
+    while let Some((prefix, id, depth)) = pending.pop() {
+        if depth > 128 || entries.len() + pending.len() >= layrs_core::scm::MAX_CHECKOUT_ENTRIES {
+            return Err(NativeClientError::InvalidState(
+                "result exceeds checkout limits",
+            ));
+        }
+        let stored;
+        let tree = match trees.get(&id) {
+            Some(tree) => *tree,
+            None => {
+                stored = reader
+                    .get_tree(&id)?
+                    .ok_or(NativeClientError::Missing("result Tree"))?;
+                &stored
+            }
+        };
+        // Recorded lengths of this Tree's stored Files, one batched query.
+        let unknown: Vec<&FileId> = tree
+            .entries()
+            .iter()
+            .filter_map(|entry| entry.target().file_id())
+            .filter(|file| !lengths.contains_key(file) && !stored_lengths.contains_key(*file))
+            .collect();
+        if !unknown.is_empty() {
+            stored_lengths.extend(reader.file_lengths_metadata(unknown)?);
+        }
+        for entry in tree.entries() {
+            let path = if prefix.is_empty() {
+                entry.name().as_str().to_owned()
+            } else {
+                format!("{prefix}/{}", entry.name().as_str())
+            };
+            let content = match entry.target() {
+                TreeEntryTarget::Tree { tree_id } => {
+                    pending.push((path, tree_id.clone(), depth + 1));
+                    continue;
+                }
+                TreeEntryTarget::File { file_id } => CheckoutProjectionContent::File {
+                    byte_length: match lengths.get(file_id) {
+                        Some(length) => *length,
+                        None => *stored_lengths
+                            .get(file_id)
+                            .ok_or(NativeClientError::Missing("result File"))?,
+                    },
+                    file_id: file_id.clone(),
+                    executable: entry.executable(),
+                },
+                TreeEntryTarget::Symlink { symlink_id } => CheckoutProjectionContent::Symlink {
+                    target: reader
+                        .get_symlink(symlink_id)?
+                        .ok_or(NativeClientError::Missing("result Symlink"))?
+                        .target()
+                        .to_owned(),
+                },
+                TreeEntryTarget::Conflict { .. } => {
+                    return Err(NativeClientError::InvalidState(
+                        "result has unresolved conflicts",
+                    ))
+                }
+                TreeEntryTarget::Tombstone { .. } => {
+                    return Err(NativeClientError::InvalidState(UNREPRESENTABLE))
+                }
+            };
+            entries.push(CheckoutProjectionEntry { path, content });
+        }
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    if &projection_tree_id(&entries)? != root {
+        return Err(NativeClientError::InvalidState(UNREPRESENTABLE));
+    }
+    Ok(entries)
 }
 
 type ProjectionKey = (String, String, SpaceId, StepId);

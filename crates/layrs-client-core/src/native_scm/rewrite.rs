@@ -1,18 +1,16 @@
 //! Prepared local rewrites. Immutable Steps and named points remain reachable
 //! through old Operations; acceptance only moves the selected active Layer.
 use super::Result;
-use super::{merge, references::base_step, restore, *};
+use super::{merge, projection::proposed_projection, references::base_step, *};
 use layrs_core::scm::*;
-use layrs_store::scm::{CanonicalConflict, CanonicalObject};
 #[path = "rewrite_conflict.rs"]
 mod conflicted;
 use layrs_store_local::scm_v1::{
-    checkout::{CheckoutContent, CheckoutEntry},
-    materialize::NoMaterializationFaults,
-    NativeScmReader,
+    checkout::CheckoutProjectionEntry, materialize::NoMaterializationFaults, NativeScmReader,
+    NativeStoreOpen,
 };
 use layrs_weave::{
-    graph_merge::{self, GraphMergeLimits, PlannedConflict},
+    graph_merge::{self, GraphMergeLimits, InstallationBundle, PlannedConflict},
     reconciliation::FileMergePolicy,
 };
 
@@ -42,18 +40,18 @@ pub struct NativeRewriteSummary {
 pub struct NativeRewritePlan {
     state: WorkspaceState,
     summary: NativeRewriteSummary,
-    conflicts: Vec<PlannedConflict>,
-    after: Vec<CheckoutEntry>,
-    snapshot: Option<PreparedSnapshot>,
     description: String,
-    canonical: Vec<CanonicalObject>,
+    bundle: InstallationBundle,
+    before: Vec<CheckoutProjectionEntry>,
+    /// The rewritten checkout; none while the result has conflicts.
+    after: Option<Vec<CheckoutProjectionEntry>>,
 }
 impl NativeRewritePlan {
     pub fn summary(&self) -> &NativeRewriteSummary {
         &self.summary
     }
     pub fn conflicts(&self) -> &[PlannedConflict] {
-        &self.conflicts
+        &self.bundle.conflicts
     }
 }
 fn reconciliation_error(error: impl std::fmt::Display) -> NativeClientError {
@@ -139,7 +137,7 @@ impl NativeWorkspace {
         let target = base_step(&state)?;
         let limits = GraphMergeLimits::default();
         let reader = NativeScmReader::new(&store)?;
-        let mut input = merge::load_objects(
+        let input = merge::load_objects(
             &reader,
             state.space.id(),
             vec![selected.clone(), target.clone()],
@@ -157,63 +155,12 @@ impl NativeWorkspace {
             limits,
         )
         .map_err(reconciliation_error)?;
-        let canonical = if bundle.conflicts.is_empty() {
-            vec![]
-        } else {
-            let mut result = vec![CanonicalObject::Step(bundle.step.clone())];
-            result.extend(bundle.trees.iter().cloned().map(CanonicalObject::Tree));
-            result.extend(bundle.chunks.iter().cloned().map(CanonicalObject::ChunkRaw));
-            result.extend(
-                bundle
-                    .file_manifests
-                    .iter()
-                    .cloned()
-                    .map(CanonicalObject::FileManifest),
-            );
-            for conflict in &bundle.conflicts {
-                result.push(CanonicalObject::Conflict(CanonicalConflict::new(
-                    conflict.id(),
-                    conflict.canonical_bytes().map_err(reconciliation_error)?,
-                )?));
-            }
-            result
-        };
-        let step = bundle.step;
-        let conflicts = bundle.conflicts;
-        for tree in bundle.trees {
-            input.objects.trees.insert(tree.id().clone(), tree);
-        }
-        let chunks = bundle
-            .chunks
-            .into_iter()
-            .map(|chunk| (chunk.id().clone(), chunk))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        for manifest in bundle.file_manifests {
-            let bytes =
-                manifest.reconstruct(|id| chunks.get(id).map(|chunk| chunk.bytes().to_vec()))?;
-            input
-                .objects
-                .files
-                .insert(manifest.file_id().clone(), bytes);
-        }
-        let (after, snapshot) = if conflicts.is_empty() {
-            let entries = checkout_entries(&input, step.root_tree_id(), limits)?;
-            let snapshot = restore::snapshot_entries(&entries)?;
-            if snapshot.root_tree_id() != step.root_tree_id() {
-                return Err(NativeClientError::InvalidState(
-                    "rewrite contains objects not representable by this checkout",
-                ));
-            }
-            (entries, Some(snapshot))
-        } else {
-            (vec![], None)
-        };
         let map = if inverse {
             vec![]
         } else {
             vec![RewriteTarget::new(
                 selected.clone(),
-                vec![step.id().clone()],
+                vec![bundle.step.id().clone()],
             )?]
         };
         let kind = if inverse {
@@ -226,19 +173,16 @@ impl NativeWorkspace {
             if inverse { "Revert" } else { "Replay" },
             selected
         );
-        let mut plan = make_plan(
+        self.rewrite_plan(
+            &store,
             state,
             layer,
             kind,
-            step,
+            bundle,
+            &target,
             map,
-            conflicts,
-            after,
-            snapshot,
             description,
-        );
-        plan.canonical = canonical;
-        Ok(plan)
+        )
     }
 
     /// Squashes the linear contiguous range first..active-head, inclusive.
@@ -296,28 +240,27 @@ impl NativeWorkspace {
             ));
         }
         let step = Step::new(parents, objects.steps[&target].root_tree_id().clone())?;
-        let after = checkout_entries(&input, step.root_tree_id(), limits)?;
-        let snapshot = restore::snapshot_entries(&after)?;
-        if snapshot.root_tree_id() != step.root_tree_id() {
-            return Err(NativeClientError::InvalidState(
-                "squash checkout cannot represent complete Tree",
-            ));
-        }
         let map = selected
             .into_iter()
             .map(|old| RewriteTarget::new(old, vec![step.id().clone()]))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(make_plan(
+        let bundle = InstallationBundle {
+            step,
+            trees: vec![],
+            conflicts: vec![],
+            chunks: vec![],
+            file_manifests: vec![],
+        };
+        self.rewrite_plan(
+            &store,
             state,
             layer,
             NativeRewriteKind::Squash,
-            step,
+            bundle,
+            &target,
             map,
-            vec![],
-            after,
-            Some(snapshot),
             format!("Squash linear range from Step {first}"),
-        ))
+        )
     }
 
     /// Does not recapture or reinterpret a stale plan. The materializer verifies
@@ -334,23 +277,20 @@ impl NativeWorkspace {
         {
             return Err(NativeClientError::StaleCapture);
         }
-        if !plan.conflicts.is_empty() {
+        let Some(after) = &plan.after else {
             return self.apply_conflicted_rewrite(plan);
-        }
-        let snapshot = plan
-            .snapshot
-            .clone()
-            .ok_or(NativeClientError::Missing("clean rewrite snapshot"))?;
+        };
         let kind = match plan.summary.kind {
             NativeRewriteKind::Revert => OperationKind::Revert,
             _ => OperationKind::RewriteSteps,
         };
-        self.apply_rewrite_transition(
+        self.apply_transition(
             &plan.state,
+            plan.before.clone(),
             plan.summary.proposed_step.id().clone(),
             Some(plan.summary.target_layer_id.clone()),
-            plan.after.clone(),
-            Some((plan.summary.proposed_step.clone(), snapshot)),
+            after.clone(),
+            Some(merge::bundle_objects(plan.bundle.clone())?),
             None,
             kind,
             &plan.description,
@@ -359,135 +299,46 @@ impl NativeWorkspace {
         )?;
         Ok(plan.summary.proposed_step.id().clone())
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn make_plan(
-    state: WorkspaceState,
-    layer: LayerId,
-    kind: NativeRewriteKind,
-    step: Step,
-    map: Vec<RewriteTarget>,
-    conflicts: Vec<PlannedConflict>,
-    after: Vec<CheckoutEntry>,
-    snapshot: Option<PreparedSnapshot>,
-    description: String,
-) -> NativeRewritePlan {
-    let summary = NativeRewriteSummary {
-        kind,
-        expected_operation_id: state.operation.id().clone(),
-        expected_view_id: state.view.id().clone(),
-        target_heads_before: state
-            .view
-            .layer_heads()
-            .iter()
-            .find(|heads| heads.layer_id() == &layer)
-            .map(|heads| heads.step_ids().to_vec())
-            .unwrap_or_default(),
-        target_layer_id: layer,
-        proposed_step: step,
-        rewrite_map: map,
-        conflict_count: conflicts.len(),
-        markers_unchanged: state.view.marker_ids().to_vec(),
-        releases_unchanged: state.view.release_ids().to_vec(),
-    };
-    NativeRewritePlan {
-        state,
-        summary,
-        conflicts,
-        after,
-        snapshot,
-        description,
-        canonical: vec![],
+    /// The plan that puts `bundle` on `layer`, whose head is `target`.
+    #[allow(clippy::too_many_arguments)]
+    fn rewrite_plan(
+        &self,
+        store: &NativeStoreOpen,
+        state: WorkspaceState,
+        layer: LayerId,
+        kind: NativeRewriteKind,
+        bundle: InstallationBundle,
+        target: &StepId,
+        map: Vec<RewriteTarget>,
+        description: String,
+    ) -> Result<NativeRewritePlan> {
+        let before = self.read_step_projection_once_with(store, state.space.id(), target)?;
+        let after = if bundle.conflicts.is_empty() {
+            let reader = NativeScmReader::new(store)?;
+            Some(proposed_projection(&reader, &bundle, &before)?)
+        } else {
+            None
+        };
+        let summary = NativeRewriteSummary {
+            kind,
+            expected_operation_id: state.operation.id().clone(),
+            expected_view_id: state.view.id().clone(),
+            target_heads_before: vec![target.clone()],
+            target_layer_id: layer,
+            proposed_step: bundle.step.clone(),
+            rewrite_map: map,
+            conflict_count: bundle.conflicts.len(),
+            markers_unchanged: state.view.marker_ids().to_vec(),
+            releases_unchanged: state.view.release_ids().to_vec(),
+        };
+        Ok(NativeRewritePlan {
+            state,
+            summary,
+            description,
+            bundle,
+            before,
+            after,
+        })
     }
-}
-
-/// Exact checkout of one Tree. Content comes from resident objects (new
-/// proposed Files) or is read lazily, verified, from the admitted Store.
-pub(super) fn checkout_entries(
-    input: &merge::NativeMergeInput<'_>,
-    root: &TreeId,
-    limits: GraphMergeLimits,
-) -> Result<Vec<CheckoutEntry>> {
-    let objects = &input.objects;
-    let mut pending = vec![(String::new(), root.clone(), 0)];
-    let mut entries: Vec<CheckoutEntry> = vec![];
-    // Each distinct File is read at most once; repeats copy the prior entry.
-    let mut read = std::collections::BTreeMap::<FileId, usize>::new();
-    let mut paths = 0usize;
-    let mut bytes = 0usize;
-    while let Some((prefix, id, depth)) = pending.pop() {
-        if depth > limits.max_depth {
-            return Err(NativeClientError::InvalidState(
-                "rewrite checkout depth limit",
-            ));
-        }
-        let tree = objects
-            .trees
-            .get(&id)
-            .ok_or(NativeClientError::Missing("rewrite Tree"))?;
-        for entry in tree.entries() {
-            paths += 1;
-            if paths > limits.max_paths {
-                return Err(NativeClientError::InvalidState(
-                    "rewrite checkout path limit",
-                ));
-            }
-            let path = if prefix.is_empty() {
-                entry.name().as_str().to_owned()
-            } else {
-                format!("{prefix}/{}", entry.name())
-            };
-            let content = match entry.target() {
-                TreeEntryTarget::Tree { tree_id } => {
-                    pending.push((path, tree_id.clone(), depth + 1));
-                    continue;
-                }
-                TreeEntryTarget::File { file_id } => {
-                    let previous = read.get(file_id).map(|&index| &entries[index].content);
-                    let data = if let Some(CheckoutContent::File { bytes, .. }) = previous {
-                        bytes.clone()
-                    } else {
-                        match input.file_bytes(file_id) {
-                            Err(NativeClientError::Missing(_)) => {
-                                return Err(NativeClientError::Missing("rewrite File"))
-                            }
-                            other => other?,
-                        }
-                    };
-                    bytes = bytes
-                        .checked_add(data.len())
-                        .ok_or(NativeClientError::InvalidState("rewrite checkout bytes"))?;
-                    // Index of the entry pushed for this path below.
-                    read.entry(file_id.clone()).or_insert(entries.len());
-                    CheckoutContent::File {
-                        bytes: data,
-                        executable: entry.executable(),
-                    }
-                }
-                TreeEntryTarget::Symlink { symlink_id } => CheckoutContent::Symlink {
-                    target: objects
-                        .symlinks
-                        .get(symlink_id)
-                        .ok_or(NativeClientError::Missing("rewrite Symlink"))?
-                        .target()
-                        .to_owned(),
-                },
-                TreeEntryTarget::Tombstone { .. } => continue,
-                TreeEntryTarget::Conflict { .. } => {
-                    return Err(NativeClientError::InvalidState(
-                        "rewrite has unresolved structured conflicts",
-                    ));
-                }
-            };
-            if bytes > limits.max_output_bytes {
-                return Err(NativeClientError::InvalidState(
-                    "rewrite checkout byte limit",
-                ));
-            }
-            entries.push(CheckoutEntry { path, content });
-        }
-    }
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(entries)
 }

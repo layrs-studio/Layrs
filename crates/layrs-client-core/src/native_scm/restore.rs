@@ -159,6 +159,7 @@ impl NativeWorkspace {
             Some(view),
             kind,
             "Restore Operation View",
+            vec![],
             &NoMaterializationFaults,
         )?;
         Ok(self.state()?.operation.id().clone())
@@ -205,6 +206,7 @@ impl NativeWorkspace {
             None,
             OperationKind::SwitchLayer,
             "Switch Layer",
+            vec![],
             &NoMaterializationFaults,
         )?;
         Ok(step.clone())
@@ -357,9 +359,9 @@ impl NativeWorkspace {
                     .collect(),
             )?;
             let (before, after) = self.read_projections(source.space.id(), expected_head, step)?;
-            self.apply_projection_transition(
+            self.apply_transition(
                 &source,
-                Some(before),
+                before,
                 step.clone(),
                 Some(target.clone()),
                 after,
@@ -430,6 +432,8 @@ impl NativeWorkspace {
         }
         let snapshot = restore_projection::snapshot(&target)?;
         let step = Step::new(vec![base_step(source)?], snapshot.root_tree_id().clone())?;
+        let mut created = snapshot.objects().to_vec();
+        created.push(CanonicalObject::Step(step.clone()));
         let active_layer = source
             .view
             .worktrees()
@@ -443,10 +447,11 @@ impl NativeWorkspace {
             step.id().clone(),
             active_layer,
             target,
-            Some((step.clone(), snapshot)),
+            Some(created),
             None,
             OperationKind::Restore,
             "Restore Step contents",
+            vec![],
             faults,
         )?;
         Ok(step.id().clone())
@@ -512,87 +517,24 @@ impl NativeWorkspace {
         })
     }
 
+    /// Moves the folder from `before`, the projection of its base Step, to
+    /// `after`, with the Operation that records it. `created` is the new Step
+    /// at `target_step` with its objects, if it is not in the Store yet.
     #[allow(clippy::too_many_arguments)]
-    fn apply_transition(
+    pub(super) fn apply_transition(
         &self,
         source: &WorkspaceState,
         before: Vec<CheckoutProjectionEntry>,
         target_step: StepId,
         active_layer: Option<LayerId>,
         after: Vec<CheckoutProjectionEntry>,
-        created: Option<(Step, PreparedSnapshot)>,
-        restored_view: Option<RepositoryView>,
-        kind: OperationKind,
-        summary: &str,
-        faults: &dyn MaterializationFaults,
-    ) -> Result<()> {
-        self.apply_projection_transition(
-            source,
-            Some(before),
-            target_step,
-            active_layer,
-            after,
-            created,
-            restored_view,
-            kind,
-            summary,
-            vec![],
-            faults,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_rewrite_transition(
-        &self,
-        source: &WorkspaceState,
-        target_step: StepId,
-        active_layer: Option<LayerId>,
-        after: Vec<CheckoutEntry>,
-        created: Option<(Step, PreparedSnapshot)>,
+        created: Option<Vec<CanonicalObject>>,
         restored_view: Option<RepositoryView>,
         kind: OperationKind,
         summary: &str,
         rewrite_map: Vec<RewriteTarget>,
         faults: &dyn MaterializationFaults,
     ) -> Result<()> {
-        self.apply_projection_transition(
-            source,
-            None,
-            target_step,
-            active_layer,
-            after.iter().map(CheckoutProjectionEntry::from).collect(),
-            created,
-            restored_view,
-            kind,
-            summary,
-            rewrite_map,
-            faults,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    /// `before`: the base Step's projection, when the caller read it.
-    fn apply_projection_transition(
-        &self,
-        source: &WorkspaceState,
-        before: Option<Vec<CheckoutProjectionEntry>>,
-        target_step: StepId,
-        active_layer: Option<LayerId>,
-        after: Vec<CheckoutProjectionEntry>,
-        created: Option<(Step, PreparedSnapshot)>,
-        restored_view: Option<RepositoryView>,
-        kind: OperationKind,
-        summary: &str,
-        rewrite_map: Vec<RewriteTarget>,
-        faults: &dyn MaterializationFaults,
-    ) -> Result<()> {
-        let before = match before {
-            Some(before) => before,
-            None => {
-                let _span = layrs_store_local::perf::span("transition.read_before_projection");
-                self.read_step_projection_in(source.space.id(), &base_step(source)?)?
-            }
-        };
         // Projections are metadata only. The Store copy of every displaced
         // base file is verified before the journal; target bytes are proven
         // while staged, and a staging failure leaves the checkout untouched
@@ -678,15 +620,11 @@ impl NativeWorkspace {
             Metadata::empty(),
         )?;
         let mut objects = vec![CanonicalObject::RepositoryView(next.clone())];
-        if let Some((step, snapshot)) = created {
+        if let Some(created) = created {
             // As a capture: only new objects, and no second form of a File
-            // the Space already holds (a revert rebuilds existing files;
-            // council s16 r2).
-            objects.extend(
-                prepare::new_objects(&reader, source.space.id(), snapshot.objects().to_vec())?
-                    .in_one_form(),
-            );
-            objects.push(CanonicalObject::Step(step));
+            // the Space already holds (a revert rebuilds existing files).
+            objects
+                .extend(prepare::new_objects(&reader, source.space.id(), created)?.in_one_form());
         }
         let admissions = prepare::admissions(source.space.id(), &objects);
         let batch = WriteBatch::new(
@@ -832,21 +770,6 @@ impl Drop for HeldSessionGuard<'_> {
     fn drop(&mut self) {
         self.0.release_session();
     }
-}
-
-pub(super) fn snapshot_entries(entries: &[CheckoutEntry]) -> Result<PreparedSnapshot> {
-    let mut builder = SnapshotBuilder::new(SnapshotLimits::default());
-    for e in entries {
-        match &e.content {
-            CheckoutContent::File { bytes, executable } => {
-                builder.add_file(RepoPath::parse(&e.path)?, bytes, *executable)?
-            }
-            CheckoutContent::Symlink { target } => {
-                builder.add_symlink(RepoPath::parse(&e.path)?, target)?
-            }
-        }
-    }
-    builder.finish()
 }
 
 /// Every file of a Tree. With `selected`, only those paths carry content (and

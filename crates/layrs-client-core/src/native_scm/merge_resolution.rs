@@ -1,8 +1,12 @@
 use super::*;
-use crate::native_scm::{prepare, references::base_step, rewrite, SnapshotLimits};
-use layrs_store_local::scm_v1::materialize::{
-    self, MaterializationFaults, NoMaterializationFaults,
+use crate::native_scm::{
+    prepare,
+    projection::{proposed_projection, verify_changed_content},
+    references::base_step,
+    SnapshotLimits,
 };
+use layrs_store_local::scm_v1::materialize::{MaterializationFaults, NoMaterializationFaults};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -96,48 +100,16 @@ impl NativeWorkspace {
                 "resolution requires Ready or Conflicted Worktree",
             ));
         }
-        let after = if active && clean {
-            // Parent Trees as metadata; unchanged File content is read lazily
-            // from the admitted Store only for the resulting checkout.
-            let mut input = load_objects(
-                &reader,
-                source.space.id(),
-                result.parent_step_ids().to_vec(),
-                TreeScope::Heads,
-                preview.limits,
-            )?;
-            for tree in &preview.bundle.trees {
-                input.objects.trees.insert(tree.id().clone(), tree.clone());
-            }
-            // Replacement bundles contain single-chunk files or empty manifests.
-            // Populate the preview closure before deriving exact checkout entries.
-            for chunk in &preview.bundle.chunks {
-                input
-                    .objects
-                    .files
-                    .insert(FileId::from_bytes(chunk.bytes()), chunk.bytes().to_vec());
-            }
-            for manifest in &preview.bundle.file_manifests {
-                if manifest.byte_length() == 0 {
-                    input
-                        .objects
-                        .files
-                        .insert(manifest.file_id().clone(), vec![]);
-                }
-            }
-            rewrite::checkout_entries(&input, result.root_tree_id(), preview.limits)?
+        // From metadata: only the paths the resolution changes are read and
+        // written, whatever the size of the checkout.
+        let transition = if active && clean {
+            let base = base_step(source)?;
+            let before = self.read_step_projection_once_with(&store, source.space.id(), &base)?;
+            let after = proposed_projection(&reader, &preview.bundle, &before)?;
+            Some((before, after))
         } else {
-            vec![]
+            None
         };
-        if active
-            && clean
-            && super::super::restore::snapshot_entries(&after)?.root_tree_id()
-                != result.root_tree_id()
-        {
-            return Err(NativeClientError::InvalidState(
-                "resolved Tree cannot be represented by checkout",
-            ));
-        }
         if active {
             let (_, captured) = self.capture_projection(source, SnapshotLimits::default())?;
             if worktree.materialized_tree_id() != Some(captured.root_tree_id()) {
@@ -234,22 +206,18 @@ impl NativeWorkspace {
                 )?),
             ],
         )?;
+        if let Some((before, after)) = &transition {
+            verify_changed_content(&reader, before, after, &BTreeSet::new(), false)?;
+        }
         drop(reader);
-        drop(store);
-        if active && clean {
-            let before = self.read_step_files(&base_step(source)?)?;
-            materialize::apply_checkout_bound_metadata(
-                self.store_root(),
-                self.store_identity(),
-                self.metadata_identity(),
-                self.worktree_id(),
-                &before,
-                &after,
-                &batch,
-                faults,
-            )?;
-        } else {
-            self.client.repository().apply_batch(&batch)?;
+        match transition {
+            Some((before, after)) => {
+                self.materialize_projection(&before, &after, &batch, faults, Some(store))?
+            }
+            None => {
+                drop(store);
+                self.client.repository().apply_batch(&batch)?;
+            }
         }
         Ok(outcome)
     }

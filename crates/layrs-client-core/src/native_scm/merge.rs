@@ -48,7 +48,6 @@ pub struct NativeResolutionPreview {
     state: WorkspaceState,
     target_layer: LayerId,
     bundle: InstallationBundle,
-    limits: GraphMergeLimits,
     stamp: super::MutationStamp,
 }
 impl NativeResolutionPreview {
@@ -137,7 +136,6 @@ impl NativeWorkspace {
             state,
             target_layer: target_layer.clone(),
             bundle,
-            limits,
             stamp: super::MutationStamp::fresh()?,
         })
     }
@@ -196,7 +194,6 @@ impl NativeWorkspace {
             state,
             target_layer: target_layer.clone(),
             bundle,
-            limits,
             stamp: super::MutationStamp::fresh()?,
         })
     }
@@ -357,13 +354,12 @@ impl NativeWorkspace {
             state,
             target_layer: target_layer.clone(),
             bundle,
-            limits,
             stamp: super::MutationStamp::fresh()?,
         })
     }
 }
 
-fn bundle_objects(bundle: InstallationBundle) -> Result<Vec<CanonicalObject>> {
+pub(super) fn bundle_objects(bundle: InstallationBundle) -> Result<Vec<CanonicalObject>> {
     let mut result = Vec::new();
     result.extend(bundle.chunks.into_iter().map(CanonicalObject::ChunkRaw));
     result.extend(

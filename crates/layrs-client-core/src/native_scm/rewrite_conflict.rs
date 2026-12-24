@@ -3,7 +3,6 @@
 use super::Result;
 use super::*;
 use layrs_store::scm::*;
-use layrs_store_local::scm_v1;
 impl NativeWorkspace {
     pub(super) fn apply_conflicted_rewrite(&self, plan: &NativeRewritePlan) -> Result<StepId> {
         let source = &plan.state;
@@ -88,7 +87,7 @@ impl NativeWorkspace {
             stamp.timestamp,
             Metadata::empty(),
         )?;
-        let mut canonical = plan.canonical.clone();
+        let mut canonical = merge::bundle_objects(plan.bundle.clone())?;
         canonical.push(CanonicalObject::RepositoryView(view.clone()));
         let admissions = prepare::admissions(source.space.id(), &canonical);
         let batch = WriteBatch::new(
@@ -121,17 +120,13 @@ impl NativeWorkspace {
             ],
         )?;
         drop(reader);
-        drop(store);
-        let before = self.read_step_files(&base_step(source)?)?;
-        scm_v1::materialize::apply_checkout_bound_metadata(
-            self.store_root(),
-            self.store_identity(),
-            self.metadata_identity(),
-            self.worktree_id(),
-            &before,
-            &before,
+        // No file changes, but the folder must still be the one captured.
+        self.materialize_projection(
+            &plan.before,
+            &plan.before,
             &batch,
             &NoMaterializationFaults,
+            Some(store),
         )?;
         Ok(result.id().clone())
     }

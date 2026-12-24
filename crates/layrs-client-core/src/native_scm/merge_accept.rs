@@ -1,6 +1,9 @@
 use super::*;
-use crate::native_scm::{prepare, projection::verify_changed_content, references::base_step};
-use layrs_store_local::scm_v1::checkout::{CheckoutProjectionContent, CheckoutProjectionEntry};
+use crate::native_scm::{
+    prepare,
+    projection::{proposed_projection, verify_changed_content},
+    references::base_step,
+};
 use layrs_store_local::scm_v1::materialize::{MaterializationFaults, NoMaterializationFaults};
 use layrs_store_local::scm_v1::projection_cache::{self, FileRefs};
 use layrs_sync::v3::{ProductEnvelope, WeaveLogicalId};
@@ -144,21 +147,11 @@ impl NativeWorkspace {
         let (before, after) = if active && clean {
             let base = base_step(source)?;
             let before = self.read_step_projection_once_with(&store, source.space.id(), &base)?;
-            let root = preview.plan.step().root_tree_id();
-            let after = result_projection(&reader, &bundle, &before, root)?;
+            let after = proposed_projection(&reader, &bundle, &before)?;
             (before, after)
         } else {
             (vec![], vec![])
         };
-        if active
-            && clean
-            && &layrs_store_local::scm_v1::checkout::projection_tree_id(&after)?
-                != preview.plan.step().root_tree_id()
-        {
-            return Err(NativeClientError::InvalidState(
-                "clean merge Tree cannot be represented by checkout",
-            ));
-        }
         let states = source
             .view
             .worktrees()
@@ -285,99 +278,4 @@ impl NativeWorkspace {
         }
         Ok(outcome)
     }
-}
-
-/// The checkout projection of a merge result Tree: new Trees and resolved
-/// file lengths come from the bundle, those of the base's files from its
-/// projection, everything else from admitted Store metadata. A clean result
-/// has only files, directories and symlinks.
-fn result_projection(
-    reader: &NativeScmReader,
-    bundle: &layrs_weave::graph_merge::InstallationBundle,
-    base: &[CheckoutProjectionEntry],
-    root: &TreeId,
-) -> Result<Vec<CheckoutProjectionEntry>> {
-    let trees: std::collections::BTreeMap<&TreeId, &Tree> =
-        bundle.trees.iter().map(|tree| (tree.id(), tree)).collect();
-    let mut lengths: std::collections::HashMap<&FileId, u64> = bundle
-        .file_manifests
-        .iter()
-        .map(|manifest| (manifest.file_id(), manifest.byte_length()))
-        .collect();
-    lengths.extend(base.iter().filter_map(|entry| match &entry.content {
-        CheckoutProjectionContent::File {
-            file_id,
-            byte_length,
-            ..
-        } => Some((file_id, *byte_length)),
-        _ => None,
-    }));
-    let mut stored_lengths = std::collections::BTreeMap::<FileId, u64>::new();
-    let mut entries = Vec::new();
-    let mut pending = vec![(String::new(), root.clone(), 0usize)];
-    while let Some((prefix, id, depth)) = pending.pop() {
-        if depth > 128 || entries.len() + pending.len() >= layrs_core::scm::MAX_CHECKOUT_ENTRIES {
-            return Err(NativeClientError::InvalidState(
-                "merge result exceeds checkout limits",
-            ));
-        }
-        let stored;
-        let tree = match trees.get(&id) {
-            Some(tree) => *tree,
-            None => {
-                stored = reader
-                    .get_tree(&id)?
-                    .ok_or(NativeClientError::Missing("merge result Tree"))?;
-                &stored
-            }
-        };
-        // Recorded lengths of this Tree's stored Files, one batched query.
-        let unknown: Vec<&FileId> = tree
-            .entries()
-            .iter()
-            .filter_map(|entry| entry.target().file_id())
-            .filter(|file| !lengths.contains_key(file) && !stored_lengths.contains_key(*file))
-            .collect();
-        if !unknown.is_empty() {
-            stored_lengths.extend(reader.file_lengths_metadata(unknown)?);
-        }
-        for entry in tree.entries() {
-            let path = if prefix.is_empty() {
-                entry.name().as_str().to_owned()
-            } else {
-                format!("{prefix}/{}", entry.name().as_str())
-            };
-            let content = match entry.target() {
-                TreeEntryTarget::Tree { tree_id } => {
-                    pending.push((path, tree_id.clone(), depth + 1));
-                    continue;
-                }
-                TreeEntryTarget::File { file_id } => CheckoutProjectionContent::File {
-                    byte_length: match lengths.get(file_id) {
-                        Some(length) => *length,
-                        None => *stored_lengths
-                            .get(file_id)
-                            .ok_or(NativeClientError::Missing("merge result File"))?,
-                    },
-                    file_id: file_id.clone(),
-                    executable: entry.executable(),
-                },
-                TreeEntryTarget::Symlink { symlink_id } => CheckoutProjectionContent::Symlink {
-                    target: reader
-                        .get_symlink(symlink_id)?
-                        .ok_or(NativeClientError::Missing("merge result Symlink"))?
-                        .target()
-                        .to_owned(),
-                },
-                _ => {
-                    return Err(NativeClientError::InvalidState(
-                        "clean merge Tree cannot be represented by checkout",
-                    ))
-                }
-            };
-            entries.push(CheckoutProjectionEntry { path, content });
-        }
-    }
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(entries)
 }
