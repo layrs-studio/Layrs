@@ -389,7 +389,21 @@ impl PutItem<'_> {
             Self::Owned(object) => object,
         }
     }
+
+    /// The part of a run (`put_ordered`) this item takes, in bytes to encode
+    /// and hash: small contents and manifests share one, any other object
+    /// has its own.
+    fn weight(&self) -> u64 {
+        match self.object() {
+            CanonicalObject::ChunkRaw(chunk) => 1024 + chunk.bytes().len() as u64,
+            CanonicalObject::FileManifest(manifest) => 1024 * (1 + manifest.chunks().len() as u64),
+            _ => MAX_RUN_WEIGHT,
+        }
+    }
 }
+
+/// The weight (`PutItem::weight`) of the items handed to a worker at once.
+const MAX_RUN_WEIGHT: u64 = 64 * 1024;
 
 /// Read-only CAS view created exclusively from a native audit capability.
 #[derive(Debug, Clone)]
@@ -1930,8 +1944,10 @@ impl<'store> NativeCasWriter<'store> {
         let in_flight = (std::sync::Mutex::new(0u64), std::sync::Condvar::new());
         let alive = AtomicUsize::new(threads);
         let cas = &self.cas;
-        let (sender, receiver) =
-            std::sync::mpsc::sync_channel::<(usize, PutItem<'o>, u64)>(threads);
+        // Items travel in runs, so that small objects do not wake a worker
+        // each.
+        type Run<'o> = Vec<(usize, PutItem<'o>, u64)>;
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Run<'o>>(threads);
         // Owned by the workers only: if every worker exits (even by panic),
         // the receiver drops and `send` fails instead of blocking.
         let receiver = Arc::new(std::sync::Mutex::new(receiver));
@@ -1957,29 +1973,37 @@ impl<'store> NativeCasWriter<'store> {
                                 Ok(receiver) => receiver.recv(),
                                 Err(_) => break,
                             };
-                            let Ok((index, item, size)) = next else { break };
-                            let result = if failed.load(Ordering::Acquire) {
-                                Err(CasError::Corruption {
-                                    kind: item.object().object_id().kind(),
-                                    id: item.object().object_id().to_string(),
-                                    reason: "not installed after an earlier install failed".into(),
-                                })
-                            } else {
-                                let _span = crate::perf::span("cas.put_in_batch");
-                                let result = cas.put_in_batch(item.object());
-                                if result.is_err() {
-                                    failed.store(true, Ordering::Release);
+                            let Ok(run) = next else { break };
+                            // Read once per run: runs are claimed in order,
+                            // so every item refused here comes after the
+                            // one that failed.
+                            let mut refused = failed.load(Ordering::Acquire);
+                            for (index, item, size) in run {
+                                let result = if refused {
+                                    Err(CasError::Corruption {
+                                        kind: item.object().object_id().kind(),
+                                        id: item.object().object_id().to_string(),
+                                        reason: "not installed after an earlier install failed"
+                                            .into(),
+                                    })
+                                } else {
+                                    let _span = crate::perf::span("cas.put_in_batch");
+                                    let result = cas.put_in_batch(item.object());
+                                    if result.is_err() {
+                                        refused = true;
+                                        failed.store(true, Ordering::Release);
+                                    }
+                                    result
+                                };
+                                drop(item);
+                                if size > 0 {
+                                    if let Ok(mut bytes) = in_flight.0.lock() {
+                                        *bytes = bytes.saturating_sub(size);
+                                    }
+                                    in_flight.1.notify_all();
                                 }
-                                result
-                            };
-                            drop(item);
-                            if size > 0 {
-                                if let Ok(mut bytes) = in_flight.0.lock() {
-                                    *bytes = bytes.saturating_sub(size);
-                                }
-                                in_flight.1.notify_all();
+                                done.push((index, result));
                             }
-                            done.push((index, result));
                         }
                         done
                     })
@@ -1988,6 +2012,8 @@ impl<'store> NativeCasWriter<'store> {
             drop(receiver);
             let mut submitted = 0usize;
             let mut source_error = None;
+            let mut run: Run<'o> = Vec::new();
+            let mut run_weight = 0u64;
             while !failed.load(Ordering::Acquire) {
                 let source_span = crate::perf::span("cas.put_source");
                 let next = source();
@@ -1995,6 +2021,15 @@ impl<'store> NativeCasWriter<'store> {
                 match next {
                     None => break,
                     Some(Ok(item)) => {
+                        // A full run leaves before this item may wait: what
+                        // it waits for is always in the workers' hands.
+                        let weight = item.weight();
+                        if run_weight + weight > MAX_RUN_WEIGHT && !run.is_empty() {
+                            if sender.send(std::mem::take(&mut run)).is_err() {
+                                break;
+                            }
+                            run_weight = 0;
+                        }
                         let size = item.owned_bytes();
                         if size > 0 {
                             let Ok(mut bytes) = in_flight.0.lock() else {
@@ -2015,9 +2050,8 @@ impl<'store> NativeCasWriter<'store> {
                             }
                             *bytes = bytes.saturating_add(size);
                         }
-                        if sender.send((submitted, item, size)).is_err() {
-                            break;
-                        }
+                        run.push((submitted, item, size));
+                        run_weight += weight;
                         submitted += 1;
                     }
                     Some(Err(error)) => {
@@ -2026,6 +2060,8 @@ impl<'store> NativeCasWriter<'store> {
                     }
                 }
             }
+            // Refused only when no worker is left: counted as incomplete.
+            let _ = sender.send(run);
             drop(sender);
             let mut results: Vec<(usize, CasResult<Slot>)> = Vec::with_capacity(submitted);
             let mut panicked = false;
