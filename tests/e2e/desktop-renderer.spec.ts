@@ -113,14 +113,14 @@ test("a long list and a long diff are complete, and keep the focus when a file a
   await expect(rows.nth(50).getByRole("button")).toBeFocused();
 });
 
-test("a page whose code cannot be loaded says so and opens on retry", async ({ page }) => {
+test("a page whose code cannot be loaded says so and opens once reloaded", async ({ page }) => {
   let offline = true;
   await page.route("**/src/pages/GitPage.tsx*", (route) => (offline ? route.abort() : route.continue()));
   await installWorkStub(page, {});
   await page.goto(projectPath("git-assistant"));
   await expect(page.getByText("Cette page n’a pas pu être chargée")).toBeVisible();
   offline = false;
-  await page.getByRole("button", { name: "Réessayer" }).click();
+  await page.getByRole("button", { name: "Recharger Studio" }).click();
   await expect(page.getByRole("heading", { name: "Git", exact: true })).toBeVisible();
 });
 
