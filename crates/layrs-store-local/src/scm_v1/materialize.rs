@@ -1055,9 +1055,28 @@ pub fn apply_checkout_with_sources_bound_metadata(
         NativeScmRepository::for_materialization(store_root, recovery_id.as_str(), &owner)
             .with_store_identity(store_identity)
             .with_metadata_identity(metadata_identity);
-    let (outcome, mut held_store) = match held_session {
-        Some((writer, store, locked_at_ms)) => {
-            let outcome = repository
+    let (outcome, mut held_store) = std::thread::scope(|scope| {
+        if indexed {
+            // While the batch commits, as a fast-forward does (`direct`): an
+            // index bound to a transition whose commit then fails is only a
+            // miss for the next command.
+            scope.spawn(|| {
+                let _span = crate::perf::span("materialize.change_index");
+                let index = super::change_index::ChangeIndex::load(store_root, worktree_id);
+                if let Some(mut index) = index {
+                    // Entries written against the prior projection (council
+                    // s3, D1) are resolved by it, then the index is bound to
+                    // the new one.
+                    index.resolve(before);
+                    let digest = super::change_index::projection_digest(after);
+                    record_index(index, store_root, &paths, proven, |index| {
+                        index.bind_digested(&projection, after, &digest);
+                    });
+                }
+            });
+        }
+        match held_session {
+            Some((writer, store, locked_at_ms)) => repository
                 .apply_batch_completing_held(
                     &store,
                     writer,
@@ -1068,11 +1087,8 @@ pub fn apply_checkout_with_sources_bound_metadata(
                     &completion,
                     &clock,
                 )
-                .map_err(io::Error::other)?;
-            (outcome, Some(store))
-        }
-        None => (
-            repository
+                .map(|outcome| (outcome, Some(store))),
+            None => repository
                 .apply_batch_completing(
                     batch,
                     sources.chunks,
@@ -1080,10 +1096,10 @@ pub fn apply_checkout_with_sources_bound_metadata(
                     &completion,
                     &clock,
                 )
-                .map_err(io::Error::other)?,
-            None,
-        ),
-    };
+                .map(|outcome| (outcome, None)),
+        }
+    })
+    .map_err(io::Error::other)?;
     faults.check(MaterializationPoint::AfterMetadata)?;
     if matches!(outcome, ApplyBatchOutcome::AlreadyApplied { .. }) {
         // A batch applied earlier (a replayed request): its journal is
@@ -1108,8 +1124,8 @@ pub fn apply_checkout_with_sources_bound_metadata(
             )
             .map_err(error)?;
     }
-    // Closing the staged handles, purging backups and saving the change
-    // index need no Store lock: a held session ends here.
+    // Closing the staged handles and purging backups need no Store lock: a
+    // held session ends here.
     drop(held_store);
     drop(metadata);
     {
@@ -1124,26 +1140,29 @@ pub fn apply_checkout_with_sources_bound_metadata(
         let _purge = crate::perf::span("materialize.purge_backup");
         purge_completed_backup(&backups, backup, &backup_root, &sealed, true);
     }
-    if indexed {
-        // A cache: failing to record it only makes the next capture read more.
-        let _span = crate::perf::span("materialize.change_index");
-        if let Some(mut index) = super::change_index::ChangeIndex::load(store_root, worktree_id) {
-            // Entries written against the prior projection (council s3, D1)
-            // are resolved by it, then the index is bound to the new one.
-            index.resolve(before);
-            for path in &paths {
-                index.remove_path(path);
-            }
-            for (path, entry) in proven {
-                index.insert(path, entry);
-            }
-            index.bind(&projection, after);
-            if index.save(store_root).is_err() {
-                crate::perf::count("materialize.change_index_unsaved", 1);
-            }
-        }
-    }
     Ok(outcome)
+}
+
+/// Records in the change index, resolved against the prior projection, what a
+/// transition proved of the `paths` it wrote; `bind` binds it to the new one.
+/// A cache: failing to record it only makes the next capture read more.
+fn record_index(
+    mut index: super::change_index::ChangeIndex,
+    store_root: &Path,
+    paths: &[&str],
+    proven: Vec<(String, super::change_index::IndexEntry)>,
+    bind: impl FnOnce(&mut super::change_index::ChangeIndex),
+) {
+    for path in paths {
+        index.remove_path(path);
+    }
+    for (path, entry) in proven {
+        index.insert(path, entry);
+    }
+    bind(&mut index);
+    if index.save(store_root).is_err() {
+        crate::perf::count("materialize.change_index_unsaved", 1);
+    }
 }
 
 /// Journal of an existing checkout's write, staged after its journal

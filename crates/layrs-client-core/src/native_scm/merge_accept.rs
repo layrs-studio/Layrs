@@ -2,6 +2,7 @@ use super::*;
 use crate::native_scm::{prepare, projection::verify_changed_content, references::base_step};
 use layrs_store_local::scm_v1::checkout::{CheckoutProjectionContent, CheckoutProjectionEntry};
 use layrs_store_local::scm_v1::materialize::{MaterializationFaults, NoMaterializationFaults};
+use layrs_store_local::scm_v1::projection_cache::{self, FileRefs};
 use layrs_sync::v3::{ProductEnvelope, WeaveLogicalId};
 use layrs_weave::graph_merge::ReceiptContext;
 use std::collections::BTreeSet;
@@ -158,20 +159,6 @@ impl NativeWorkspace {
                 "clean merge Tree cannot be represented by checkout",
             ));
         }
-        if active && clean {
-            // The result's projection, for the next command (derived data,
-            // keyed by the result Tree; its own Tree id was just checked).
-            let root = preview.plan.step().root_tree_id();
-            let refs = reader.file_record_refs().ok().flatten();
-            layrs_store_local::scm_v1::projection_cache::save(
-                self.store_root(),
-                root,
-                root,
-                &after,
-                refs.as_ref()
-                    .map(|refs| refs as &dyn layrs_store_local::scm_v1::projection_cache::FileRefs),
-            );
-        }
         let states = source
             .view
             .worktrees()
@@ -265,16 +252,26 @@ impl NativeWorkspace {
                 )?),
             ],
         )?;
+        let refs = reader.file_record_refs().ok().flatten();
         drop(reader);
         if active {
             if clean {
                 // Store copies of the base files this merge displaces are
                 // verified before the journal, as for a switch.
-                let reader = NativeScmReader::new(&store)?;
-                let provided = BTreeSet::new();
-                verify_changed_content(&reader, &before, &after, &provided, false)?;
-                drop(reader);
-                self.materialize_projection(&before, &after, &batch, faults, Some(store))?;
+                std::thread::scope(|scope| {
+                    // The result's projection, for the next command (derived
+                    // data, keyed by the result Tree; its own Tree id was
+                    // checked above).
+                    scope.spawn(|| {
+                        let root = preview.plan.step().root_tree_id();
+                        let refs = refs.as_ref().map(|refs| refs as &dyn FileRefs);
+                        projection_cache::save(self.store_root(), root, root, &after, refs);
+                    });
+                    let reader = NativeScmReader::new(&store)?;
+                    verify_changed_content(&reader, &before, &after, &BTreeSet::new(), false)?;
+                    drop(reader);
+                    self.materialize_projection(&before, &after, &batch, faults, Some(store))
+                })?;
             } else {
                 drop(store);
                 // No files change: the folder keeps its bytes and its working

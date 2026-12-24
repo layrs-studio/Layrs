@@ -325,19 +325,12 @@ fn write(
                     return;
                 };
                 let _span = crate::perf::span("materialize.change_index");
-                for path in paths {
-                    index.remove_path(path);
-                }
-                for (path, entry) in proven {
-                    index.insert(path, entry);
-                }
-                index.bind_digested(context.projection, context.after, &digest);
-                if let Some(step) = context.target_step {
-                    index.set_base_step(step);
-                }
-                if index.save(context.store_root).is_err() {
-                    crate::perf::count("materialize.change_index_unsaved", 1);
-                }
+                record_index(index, context.store_root, paths, proven, |index| {
+                    index.bind_digested(context.projection, context.after, &digest);
+                    if let Some(step) = context.target_step {
+                        index.set_base_step(step);
+                    }
+                });
             });
         }
         let metadata = crate::perf::span("materialize.direct_metadata");

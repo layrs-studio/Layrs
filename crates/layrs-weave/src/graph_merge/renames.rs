@@ -305,9 +305,15 @@ fn values_only_in(
         tree.ok_or_else(|| GraphMergeError::Missing(id.to_string()))
     };
     let other = other.map(load).transpose()?;
+    let mut others = other.map_or(&[][..], Tree::entries).iter().peekable();
     for entry in load(tree)?.entries() {
-        let same_path = other
-            .and_then(|other| other.entry_named(entry.name().as_str()))
+        // Both lists are sorted by name.
+        while others
+            .next_if(|other| other.name() < entry.name())
+            .is_some()
+        {}
+        let same_path = others
+            .next_if(|other| other.name() == entry.name())
             .filter(|entry| !matches!(entry.target(), TreeEntryTarget::Tombstone { .. }));
         if let Some(tree) = entry.target().tree_id() {
             let other = same_path.and_then(|entry| entry.target().tree_id());

@@ -625,7 +625,6 @@ impl Loader<'_> {
             .get_tree(id)?
             .ok_or(NativeClientError::Missing("merge Tree"))?;
         self.charge(tree.payload_len()?)?;
-        self.objects.trees.insert(id.clone(), tree.clone());
         for entry in tree.entries() {
             self.paths += 1;
             // Entries of every distinct input Tree: a base and each head may
@@ -636,6 +635,7 @@ impl Loader<'_> {
             }
             self.target(entry.target(), depth + 1)?;
         }
+        self.objects.trees.insert(id.clone(), tree);
         Ok(())
     }
     fn target(&mut self, target: &TreeEntryTarget, depth: usize) -> Result<()> {
