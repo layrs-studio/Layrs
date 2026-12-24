@@ -196,17 +196,42 @@ pub(super) fn write(
     };
     drop(span);
     fresh.faults.check(MaterializationPoint::AfterPath)?;
-    // Every created directory is durable before anything relies on it (file
-    // bytes follow the checkout durability contract of `materialize`).
-    {
-        let _span = crate::perf::span("fresh.sync");
-        let directories: Vec<_> = written
-            .directories
-            .values()
-            .chain(std::iter::once(&checkout))
-            .collect();
-        in_parallel(&directories, &|directory| directory.sync())?;
-    }
+    let (proven, synced) = std::thread::scope(|scope| {
+        // Every created directory is durable before the journal is applying
+        // (file bytes follow the checkout durability contract of
+        // `materialize`). Its proof below reads what the syncs do not change.
+        let syncing = scope.spawn(|| {
+            let _span = crate::perf::span("fresh.sync");
+            let directories: Vec<_> = written
+                .directories
+                .values()
+                .chain(std::iter::once(&checkout))
+                .collect();
+            in_parallel(&directories, &|directory| directory.sync())
+        });
+        // Every handle held until its margin passed (monotonic waits, at most
+        // the margin after the last write): the proof is dated after it.
+        // Otherwise (a coarse margin on Windows, or a handle that could not
+        // be held) each entry is dated by its own write: it stays racy and
+        // the first capture reads the file again (council s11 r2).
+        let settled = settling.is_some_and(|settling| {
+            let _span = crate::perf::span("fresh.settle");
+            settling.end(true)
+        });
+        let proven_at = if dated.is_some() && !written.undated {
+            Some(started)
+        } else {
+            settled.then(super::super::change_index::now)
+        };
+        let proven = {
+            let _span = crate::perf::span("fresh.verify");
+            verify(&checkout, root, &written, next, proven_at)
+        };
+        (proven, syncing.join())
+    });
+    synced.map_err(|_| error("checkout worker panicked"))??;
+    let proven = proven?;
+    drop(written);
     let leases = prepare_and_claim(fresh, &top, serde_json::json!({"fresh": true}))?;
     let mut lease = LeaseKeeper::new(
         fresh.store_root,
@@ -217,38 +242,31 @@ pub(super) fn write(
         leases,
         fresh.faults,
     )?;
-    // Every handle held until its margin passed (monotonic waits, at most
-    // the margin after the last write): the proof below is dated after it.
-    // Otherwise (a coarse margin on Windows, or a handle that could not be
-    // held) each entry is dated by its own write: it stays racy and the first
-    // capture reads the file again (council s11 r2).
-    let settled = settling.is_some_and(|settling| {
-        let _span = crate::perf::span("fresh.settle");
-        settling.end(true)
-    });
-    let proven_at = if dated.is_some() && !written.undated {
-        Some(started)
-    } else {
-        settled.then(super::super::change_index::now)
-    };
-    let proven = {
-        let _span = crate::perf::span("fresh.verify");
-        verify(&checkout, root, &written, next, proven_at, &mut || {
-            lease.tick()
-        })?
-    };
-    drop(written);
     fresh.faults.check(MaterializationPoint::BeforeMetadata)?;
     let metadata = crate::perf::span("materialize.metadata_and_complete");
     lease.tick()?;
-    let outcome = NativeScmRepository::for_materialization(
-        fresh.store_root,
-        fresh.recovery_id.as_str(),
-        fresh.owner,
-    )
-    .with_store_identity(fresh.store_identity)
-    .with_metadata_identity(fresh.metadata_identity)
-    .apply_batch_with_chunks(fresh.batch, sources.chunks, &mut sources.read_chunk)
+    let outcome = std::thread::scope(|scope| {
+        if indexed {
+            scope.spawn(|| {
+                let _span = crate::perf::span("materialize.change_index");
+                let index = super::super::change_index::ChangeIndex::load(
+                    fresh.store_root,
+                    fresh.worktree_id,
+                );
+                if let Some(index) = index {
+                    record_index(index, fresh.store_root, paths, proven, |_| ());
+                }
+            });
+        }
+        NativeScmRepository::for_materialization(
+            fresh.store_root,
+            fresh.recovery_id.as_str(),
+            fresh.owner,
+        )
+        .with_store_identity(fresh.store_identity)
+        .with_metadata_identity(fresh.metadata_identity)
+        .apply_batch_with_chunks(fresh.batch, sources.chunks, &mut sources.read_chunk)
+    })
     .map_err(io::Error::other)?;
     fresh.faults.check(MaterializationPoint::AfterMetadata)?;
     lease.tick()?;
@@ -265,20 +283,6 @@ pub(super) fn write(
         }),
     )?;
     drop(metadata);
-    if indexed {
-        // A cache: failing to record it only makes the next capture read more.
-        let _span = crate::perf::span("materialize.change_index");
-        if let Some(mut index) =
-            super::super::change_index::ChangeIndex::load(fresh.store_root, fresh.worktree_id)
-        {
-            for (path, entry) in proven {
-                index.insert(path, entry);
-            }
-            if index.save(fresh.store_root).is_err() {
-                crate::perf::count("materialize.change_index_unsaved", 1);
-            }
-        }
-    }
     Ok(outcome)
 }
 
@@ -468,7 +472,6 @@ fn verify(
     written: &Written<'_>,
     next: &ByPath<'_>,
     proven_at: Option<i64>,
-    tick: &mut dyn FnMut() -> io::Result<()>,
 ) -> io::Result<Vec<(String, super::super::change_index::IndexEntry)>> {
     let changed =
         || error("the new Worktree folder changed while it was written; it is kept for recovery");
@@ -537,11 +540,7 @@ fn verify(
     };
     let mut proven = Vec::with_capacity(written.files.len());
     let folders: Vec<_> = written.children.iter().collect();
-    // The lease is renewed between two groups of folders.
-    for group in folders.chunks(1024) {
-        tick()?;
-        proven.extend(in_parallel(group, &verify_folder)?.into_iter().flatten());
-    }
+    proven.extend(in_parallel(&folders, &verify_folder)?.into_iter().flatten());
     if proven.len() != written.files.len() {
         return Err(changed());
     }
@@ -594,21 +593,33 @@ fn prepare_and_claim(
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(error)?;
     journal
-        .prepare(
+        .prepare_and_claim(
             fresh.recovery_id,
             &RecoveryPreparation::new(evidence, rows).map_err(error)?,
-            fresh.faults.lease_time_ms()?,
-        )
-        .map_err(error)?;
-    Ok(journal
-        .claim(
-            fresh.recovery_id,
             fresh.owner,
             fresh.faults.lease_time_ms()?,
             LEASE_MS,
         )
-        .map_err(error)?
-        .leases)
+        .map_err(error)
+}
+
+/// What the journal records of each top-level entry when it ends.
+fn path_results(top: &[&str], committed: bool) -> io::Result<Vec<RecoveryPathResult>> {
+    top.iter()
+        .map(|path| {
+            RecoveryPathResult::new(
+                *path,
+                RecoveryPathRole::Materialized,
+                if committed {
+                    RecoveryPathState::Applied
+                } else {
+                    RecoveryPathState::RolledBack
+                },
+                serde_json::json!({"verified": true, "fresh": true}),
+            )
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(error)
 }
 
 /// Completes the journal: applied when committed, rolled back otherwise.
@@ -628,22 +639,7 @@ fn close(
         .map_err(error)?
         .with_filesystem_identity(fresh.store_identity)?
         .with_metadata_identity(fresh.metadata_identity)?;
-    let results = top
-        .iter()
-        .map(|path| {
-            RecoveryPathResult::new(
-                *path,
-                RecoveryPathRole::Materialized,
-                if committed {
-                    RecoveryPathState::Applied
-                } else {
-                    RecoveryPathState::RolledBack
-                },
-                serde_json::json!({"verified": true, "fresh": true}),
-            )
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(error)?;
+    let results = path_results(top, committed)?;
     NativeRecovery::new(&mut store)
         .map_err(error)?
         .complete(
@@ -830,22 +826,7 @@ pub(super) fn recover(
         moved
     };
     lease.force()?;
-    let results = top
-        .iter()
-        .map(|path| {
-            RecoveryPathResult::new(
-                *path,
-                RecoveryPathRole::Materialized,
-                if committed {
-                    RecoveryPathState::Applied
-                } else {
-                    RecoveryPathState::RolledBack
-                },
-                serde_json::json!({"verified": true, "fresh": true}),
-            )
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(error)?;
+    let results = path_results(&top, committed)?;
     let mut store = open_exclusive(store_root)
         .map_err(error)?
         .with_filesystem_identity(store_identity)?

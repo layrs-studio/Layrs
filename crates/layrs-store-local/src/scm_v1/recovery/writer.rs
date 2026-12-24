@@ -102,6 +102,33 @@ impl<'store> NativeRecovery<'store> {
         })
     }
 
+    /// `prepare` and `claim` of a pending journal in one transaction.
+    pub fn prepare_and_claim(
+        &mut self,
+        id: &RecoveryId,
+        preparation: &RecoveryPreparation,
+        owner_token: impl Into<String>,
+        now_ms: i64,
+        lease_duration_ms: i64,
+    ) -> RecoveryResult<Vec<ResourceLease>> {
+        let _span = crate::perf::span("journal.prepare_and_claim");
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let leases = prepare_claim_in(
+            &transaction,
+            id,
+            preparation,
+            owner_token.into(),
+            now_ms,
+            lease_duration_ms,
+        )?;
+        transaction.commit()?;
+        self.hit(RecoveryFaultPoint::AfterPrepareCommit)?;
+        self.hit(RecoveryFaultPoint::AfterClaimCommit)?;
+        Ok(leases)
+    }
+
     pub fn prepare(
         &mut self,
         id: &RecoveryId,
