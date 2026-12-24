@@ -1,4 +1,5 @@
 //! Exact-authority capability renewal; never refresh a different epoch or closure.
+use super::download::local::Admitted;
 use super::overlap::{overlapped, IN_FLIGHT};
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,7 +8,7 @@ use std::sync::Mutex;
 const CLAIM_BATCH: usize = 32;
 /// What one capability weighs in a plan.
 const CAPABILITY_BYTES: u64 = 2048;
-/// Objects whose admitted bytes one Store session reads before their requests.
+/// Objects one Store session reads before the requests for the others.
 const DOWNLOAD_WINDOW: usize = 64;
 
 #[allow(clippy::large_enum_variant)]
@@ -34,7 +35,7 @@ impl NativeRemote {
         &self,
         binding: &Binding,
         claims: &[FetchClaim],
-        local_workspace: Option<&NativeWorkspace>,
+        admitted: Option<Admitted>,
         mut visit: impl FnMut(CanonicalObject) -> RemoteResult<()>,
     ) -> RemoteResult<()> {
         let mut requested = BTreeSet::new();
@@ -63,7 +64,7 @@ impl NativeRemote {
                     caps.retain(|cap| {
                         requested.insert((claimed_path(cap), cap.descriptor.clone()))
                     });
-                    self.download_batch(binding, claims, &plan, &caps, local_workspace, &mut visit)
+                    self.download_batch(binding, claims, &plan, &caps, admitted, &mut visit)
                 })
             },
         )
@@ -101,15 +102,15 @@ impl NativeRemote {
     }
 
     /// Downloads the objects `caps` of `plan`. Downloads overlap in windows
-    /// whose bytes stay within one object's limit; admitted bytes are read
-    /// before the requests of their window.
+    /// whose bytes stay within one object's limit. What the Store already
+    /// admits is read there: it only takes its place among the downloads.
     fn download_batch(
         &self,
         binding: &Binding,
         claims: &[FetchClaim],
         plan: &FetchPlanResponse,
         caps: &[DownloadCapability],
-        local_workspace: Option<&NativeWorkspace>,
+        admitted: Option<Admitted>,
         visit: &mut impl FnMut(CanonicalObject) -> RemoteResult<()>,
     ) -> RemoteResult<()> {
         let active = Mutex::new(capability_index(plan)?);
@@ -144,19 +145,29 @@ impl NativeRemote {
                 }
             }
             self.transfer_check()?;
-            let local = match local_workspace {
-                Some(workspace) => download::local::read(workspace, &window)?,
+            let held = match admitted {
+                Some(admitted) => admitted.read(plan, &window)?,
                 None => window.iter().map(|_| None).collect(),
             };
-            let jobs: Vec<_> = keys.iter().zip(window.iter().zip(local)).collect();
-            keys = &keys[jobs.len()..];
+            let jobs: Vec<_> = keys
+                .iter()
+                .zip(&window)
+                .zip(&held)
+                .filter_map(|(job, held)| held.is_none().then_some(job))
+                .collect();
+            keys = &keys[window.len()..];
+            let mut visit = |object| {
+                self.transfer_check()?;
+                visit(object)
+            };
+            let mut held = held.into_iter();
             overlapped(
                 self.transfer_timeout,
                 &jobs,
-                |(_, (cap, _))| cap.descriptor.encoded_byte_len,
-                |(key, (cap, local))| {
+                |(_, cap)| cap.descriptor.encoded_byte_len,
+                |(key, cap)| {
                     let mut used = cap.token.clone();
-                    self.download_object_from_store(cap, local.as_deref(), |remaining| {
+                    self.download_object(cap, |remaining| {
                         let mut active = locked()?;
                         let mut next = current(&active, key)?;
                         if next.token == used {
@@ -176,10 +187,13 @@ impl NativeRemote {
                     })
                 },
                 |object| {
-                    self.transfer_check()?;
+                    while let Some(Some(before)) = held.next() {
+                        visit(before)?;
+                    }
                     visit(object)
                 },
             )?;
+            held.flatten().try_for_each(visit)?;
         }
         Ok(())
     }
@@ -398,7 +412,7 @@ pub(super) fn expired_download(error: &NativeRemoteError, cap: &DownloadCapabili
         && expired(cap)
 }
 
-fn expired(cap: &DownloadCapability) -> bool {
+pub(super) fn expired(cap: &DownloadCapability) -> bool {
     time::OffsetDateTime::parse(
         cap.expires_at.as_str(),
         &time::format_description::well_known::Rfc3339,

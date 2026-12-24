@@ -1,4 +1,5 @@
 //! Download, validate and accept native remote state.
+use super::download::local::Admitted;
 use super::*;
 pub(super) fn require_complete_access(bootstrap: &SpaceBootstrap) -> RemoteResult<()> {
     if bootstrap.content_access.is_some() {
@@ -280,6 +281,10 @@ impl NativeRemote {
         local_workspace: Option<&NativeWorkspace>,
     ) -> RemoteResult<GraphObjects> {
         require_complete_access(bootstrap)?;
+        let admitted = local_workspace.map(|workspace| Admitted {
+            workspace,
+            bootstrap,
+        });
         let mut graph = GraphObjects::default();
         let mut pending: Vec<_> = bootstrap
             .graph_root_step_ids
@@ -306,7 +311,7 @@ impl NativeRemote {
                 object_claim(ObjectKind::Product, product.object_id().as_str(), root, "")
             })
             .collect::<RemoteResult<Vec<_>>>()?;
-        self.fetch_visit_from_store(binding, &weaves, local_workspace, |object| {
+        self.fetch_visit_from_store(binding, &weaves, admitted, |object| {
             if let CanonicalObject::Product(value) = &object {
                 pending.extend(
                     value
@@ -332,9 +337,7 @@ impl NativeRemote {
                     object_claim(ObjectKind::Step, id.as_str(), root, "")
                 })
                 .collect::<RemoteResult<Vec<_>>>()?;
-            self.fetch_visit_from_store(binding, &claims, local_workspace, |object| {
-                graph.insert(object)
-            })?;
+            self.fetch_visit_from_store(binding, &claims, admitted, |object| graph.insert(object))?;
             for (id, root) in std::mem::take(&mut pending) {
                 let step = graph
                     .steps
@@ -344,7 +347,7 @@ impl NativeRemote {
                 pending.extend(parents.map(|parent| (parent, root.clone())));
             }
         }
-        self.download_trees(binding, &mut graph, local_workspace)?;
+        self.download_trees(binding, &mut graph, admitted)?;
         graph.dag()?;
         // FileId is a reconstruction identity, not the manifest hash.
         graph.verify_all_files(|| self.transfer_check())?;
@@ -358,7 +361,7 @@ impl NativeRemote {
         &self,
         binding: &Binding,
         graph: &mut GraphObjects,
-        local_workspace: Option<&NativeWorkspace>,
+        admitted: Option<Admitted>,
     ) -> RemoteResult<()> {
         let mut pending: Vec<_> = graph
             .steps
@@ -388,9 +391,7 @@ impl NativeRemote {
                     level.push(placed);
                 }
             }
-            self.fetch_visit_from_store(binding, &claims, local_workspace, |object| {
-                graph.insert(object)
-            })?;
+            self.fetch_visit_from_store(binding, &claims, admitted, |object| graph.insert(object))?;
             for placed in level {
                 match &placed.target {
                     TreeEntryTarget::Tree { tree_id } => {

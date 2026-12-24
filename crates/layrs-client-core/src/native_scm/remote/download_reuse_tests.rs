@@ -165,6 +165,12 @@ impl Fixture {
             reuse.then_some(&self.workspace),
         )
     }
+    fn admitted<'a>(&'a self, bootstrap: &'a SpaceBootstrap) -> Option<local::Admitted<'a>> {
+        Some(local::Admitted {
+            workspace: &self.workspace,
+            bootstrap,
+        })
+    }
     fn bind(&self) {
         save_binding(&self.workspace, &self.binding).unwrap();
     }
@@ -182,8 +188,8 @@ impl Fixture {
         };
         let mut entries = tree.entries().to_vec();
         entries.push(TreeEntry::new(
-            RepoPathComponent::parse("aa.bin").unwrap(),
-            TreeEntryTarget::file(FileId::from_bytes(&vec![1; 32 * 1024])),
+            RepoPathComponent::parse("delta2.txt").unwrap(),
+            TreeEntryTarget::file(FileId::from_bytes(b"small delta")),
             false,
         ));
         let tree = Tree::new(entries).unwrap();
@@ -193,7 +199,7 @@ impl Fixture {
             CanonicalObject::Tree(tree),
             CanonicalObject::Step(step),
         ]));
-        state.expiry_path = Some("aa.bin".into());
+        state.expiry_path = Some("delta2.txt".into());
     }
     /// Publishes a descendant of the current head that adds `remote.txt`.
     fn advance_remote(&self) {
@@ -430,8 +436,25 @@ fn admitted_small_delta_reuses_bytes_and_batches_exact_path_claims() {
     let warm_counts = fixture.counts();
     let step = fixture.bootstrap().graph_root_step_ids[0].clone();
     assert_eq!(cold.entries(&step).unwrap(), warm.entries(&step).unwrap());
+    // Every object is still named and authorized in a plan; only the Step, the
+    // Tree, the manifest and the chunk this Store lacks are requested, whole.
+    assert_eq!(warm_counts.claims, cold_counts.claims);
+    assert_eq!((warm_counts.gets, warm_counts.ranges.len()), (4, 4));
+    let requested: usize = warm_counts.ranges.iter().map(|(a, b)| b - a + 1).sum();
+    assert_eq!(warm_counts.bytes, requested);
     assert!(warm_counts.bytes < cold_counts.bytes / 4);
-    assert!(warm_counts.ranges.iter().filter(|(a, b)| a == b).count() >= 8);
+    assert!(warm_counts.download_events.iter().all(|(status, cap)| {
+        let store = fixture.workspace.open_store().unwrap();
+        let reader = NativeScmReader::new(&store).unwrap();
+        let id = cap.descriptor.object_id.as_str();
+        let id = match cap.descriptor.kind {
+            ObjectKind::Step => StoreObjectId::Step(StepId::parse(id).unwrap()),
+            ObjectKind::Tree => StoreObjectId::Tree(TreeId::parse(id).unwrap()),
+            ObjectKind::Chunk => StoreObjectId::ChunkRaw(ChunkId::parse(id).unwrap()),
+            _ => StoreObjectId::FileManifest(FileManifestId::parse(id).unwrap()),
+        };
+        *status == 206 && !reader.object_admitted_to_space(&id, &cap.space_id).unwrap()
+    }));
     // Compare batching to the original single-claim transport with precisely
     // the same path/Step authorization work and resulting canonical closure.
     fixture.reset_counts();
@@ -495,6 +518,14 @@ fn admitted_bytes_never_override_revocation_or_cancelled_receive() {
     );
     assert_eq!(fixture.counts().gets, 1);
     fixture.state.lock().unwrap().deny_download = false;
+    // A path of an admitted file that is no longer granted refuses the whole.
+    fixture.state.lock().unwrap().deny_path = Some("a.bin".into());
+    assert!(fixture.remote.receive(&fixture.workspace).is_err());
+    assert_eq!(
+        fixture.workspace.state().unwrap().operation,
+        before.operation
+    );
+    fixture.state.lock().unwrap().deny_path = None;
     let control = NativeTransferControl::new();
     fixture.state.lock().unwrap().cancel = Some(control.clone());
     assert!(matches!(
@@ -537,7 +568,7 @@ fn equal_file_bytes_at_another_path_do_not_share_authorization() {
         .fetch_visit_from_store(
             &fixture.binding,
             &[claim("a.bin"), claim("private.bin")],
-            Some(&fixture.workspace),
+            fixture.admitted(&bootstrap),
             |_| {
                 visits += 1;
                 Ok(())
@@ -552,7 +583,7 @@ fn equal_file_bytes_at_another_path_do_not_share_authorization() {
         .fetch_visit_from_store(
             &fixture.binding,
             &[claim("a.bin"), claim("private.bin")],
-            Some(&fixture.workspace),
+            fixture.admitted(&bootstrap),
             |_| {
                 visits += 1;
                 Ok(())
@@ -560,7 +591,8 @@ fn equal_file_bytes_at_another_path_do_not_share_authorization() {
         )
         .unwrap();
     assert_eq!(visits, 4);
-    assert_eq!(fixture.counts().gets, 4);
+    assert_eq!(fixture.counts().claims.len(), 4);
+    assert_eq!(fixture.counts().gets, 0);
 }
 
 #[test]
@@ -616,7 +648,7 @@ fn paginated_batches_split_but_denied_or_incomplete_closures_never_succeed() {
 }
 
 #[test]
-fn compressed_or_nonranged_objects_keep_full_download_verification() {
+fn compressed_or_nonranged_objects_are_downloaded_whole_or_read_in_the_store() {
     let fixture = Fixture::new();
     for (compression, ranges) in [(Compression::Identity, false), (Compression::Zstd, true)] {
         fixture.state.lock().unwrap().compression = compression;
@@ -627,7 +659,16 @@ fn compressed_or_nonranged_objects_keep_full_download_verification() {
         fixture.reset_counts();
         let warm = fixture.graph(true).unwrap();
         let after = fixture.counts();
-        assert_eq!(before.bytes, after.bytes);
+        let whole = |counts: &Counts| -> u64 {
+            let events = counts.download_events.iter();
+            events.map(|(_, cap)| cap.descriptor.encoded_byte_len).sum()
+        };
+        assert_eq!(
+            (before.bytes as u64, after.bytes as u64),
+            (whole(&before), whole(&after))
+        );
+        assert_eq!(after.gets, 4);
+        assert!(before.gets > after.gets);
         assert_eq!(
             cold.entries(&fixture.bootstrap().graph_root_step_ids[0])
                 .unwrap(),
@@ -706,8 +747,20 @@ fn local_bytes_require_same_space_admission_and_exact_descriptor() {
         .iter()
         .find(|cap| cap.descriptor.kind == ObjectKind::Chunk)
         .unwrap();
-    let read = |cap| local::read(&fixture.workspace, std::slice::from_ref(cap));
+    let bootstrap = fixture.bootstrap();
+    let admitted = fixture.admitted(&bootstrap).unwrap();
+    let read = |cap| admitted.read(&plan, std::slice::from_ref(cap));
     assert!(read(cap).unwrap()[0].is_some());
+    // Neither another epoch or principal, nor a capability that has ended.
+    for change in 0..3 {
+        let (mut other, mut cap) = (plan.clone(), cap.clone());
+        match change {
+            0 => other.authorization_epoch += 1,
+            1 => other.principal_id = PrincipalId::parse("principal:other").unwrap(),
+            _ => cap.expires_at = Timestamp::parse("2000-01-01T00:00:00Z").unwrap(),
+        }
+        assert!(admitted.read(&other, &[cap]).unwrap()[0].is_none());
+    }
     let mut foreign = cap.clone();
     foreign.space_id = SpaceId::parse("space:other").unwrap();
     assert!(read(&foreign).unwrap()[0].is_none());
@@ -718,7 +771,7 @@ fn local_bytes_require_same_space_admission_and_exact_descriptor() {
 }
 
 #[test]
-fn local_corruption_and_changed_final_byte_fail_without_admission() {
+fn a_missing_or_corrupt_copy_is_downloaded_and_a_corrupt_download_refused() {
     let fixture = Fixture::new();
     fixture.state.lock().unwrap().corrupt_download = true;
     assert!(fixture.graph(true).is_err());
@@ -736,9 +789,26 @@ fn local_corruption_and_changed_final_byte_fail_without_admission() {
             .object_path(&StoreObjectId::ChunkRaw(chunk.id().clone()))
             .unwrap()
     };
+    let step = fixture.bootstrap().graph_root_step_ids[0].clone();
+    let expected = fixture.graph(false).unwrap().entries(&step).unwrap();
     // Same-size corruption must be detected by the safe CAS reader's digest.
-    std::fs::write(path, vec![9; 32 * 1024]).unwrap();
-    assert!(fixture.graph(true).is_err());
+    let corrupt = || std::fs::write(&path, vec![9; 32 * 1024]).unwrap();
+    let missing = || std::fs::remove_file(&path).unwrap();
+    for spoil in [&corrupt as &dyn Fn(), &missing] {
+        spoil();
+        fixture.reset_counts();
+        let graph = fixture.graph(true).unwrap();
+        assert_eq!(graph.entries(&step).unwrap(), expected);
+        let counts = fixture.counts();
+        assert_eq!(counts.gets, 5);
+        assert!(counts
+            .download_events
+            .iter()
+            .any(|(_, cap)| cap.descriptor.object_id.as_str() == chunk.id().as_str()));
+        fixture.state.lock().unwrap().corrupt_download = true;
+        assert!(fixture.graph(true).is_err());
+        fixture.state.lock().unwrap().corrupt_download = false;
+    }
     assert!(!fixture
         .workspace
         .checkout_root()
@@ -855,8 +925,8 @@ fn midway_batch_expiry_renews_equal_descriptors_under_exact_path_authority() {
         .all(|(status, _)| *status == 206));
     let root = fixture.workspace.checkout_root().unwrap();
     assert_eq!(
-        std::fs::read(root.join("a.bin")).unwrap(),
-        std::fs::read(root.join("aa.bin")).unwrap()
+        std::fs::read(root.join("delta2.txt")).unwrap(),
+        b"small delta"
     );
     assert_eq!(
         std::fs::read(root.join("delta.txt")).unwrap(),
@@ -894,7 +964,7 @@ fn midway_batch_renewal_authority_or_closure_drift_never_advances_operation() {
         assert_eq!(after.operation, before.operation);
         assert_eq!(after.view, before.view);
         let root = fixture.workspace.checkout_root().unwrap();
-        assert!(!root.join("aa.bin").exists());
+        assert!(!root.join("delta2.txt").exists());
         assert!(!root.join("delta.txt").exists());
         let store = fixture.workspace.open_store().unwrap();
         let reader = NativeScmReader::new(&store).unwrap();

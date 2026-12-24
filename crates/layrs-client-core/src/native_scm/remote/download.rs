@@ -11,19 +11,9 @@ const OBJECT_DEADLINE: Duration = Duration::from_secs(120);
 pub(super) mod local;
 
 impl NativeRemote {
-    #[cfg(test)]
     pub(super) fn download_object(
         &self,
         cap: &DownloadCapability,
-        renew: impl FnMut(Duration) -> RemoteResult<DownloadCapability>,
-    ) -> RemoteResult<CanonicalObject> {
-        self.download_object_from_store(cap, None, renew)
-    }
-
-    pub(super) fn download_object_from_store(
-        &self,
-        cap: &DownloadCapability,
-        local: Option<&[u8]>,
         mut renew: impl FnMut(Duration) -> RemoteResult<DownloadCapability>,
     ) -> RemoteResult<CanonicalObject> {
         let mut cap = cap.clone();
@@ -34,19 +24,8 @@ impl NativeRemote {
         }
         let started = Instant::now();
         let mut spool = temporary_file()?;
-        // Canonical identity bytes can seed the existing ranged verifier. Local
-        // admission never substitutes for the fresh authorized response below.
-        let mut resume = if local.is_some() {
-            None
-        } else {
-            self.resume_download(&cap, &mut spool)?
-        };
-        let mut offset = if let Some(bytes) = local {
-            spool.write_all(bytes)?;
-            total
-        } else {
-            resume.as_ref().map_or(0, |r| r.offset)
-        };
+        let mut resume = self.resume_download(&cap, &mut spool)?;
+        let mut offset = resume.as_ref().map_or(0, |r| r.offset);
         // Even a complete cached prefix needs a fresh authorized response.
         // Never treat local checkpoint data as an authorization capability.
         if offset == total && total != 0 {
