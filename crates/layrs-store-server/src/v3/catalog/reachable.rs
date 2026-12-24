@@ -2,8 +2,9 @@ use super::*;
 
 /// Every object below a root, with the path it is reached at. Paths only
 /// accumulate through hierarchical Trees; a basename elsewhere never matches.
-/// Edges are looked up parent by parent, so a walk costs what it enters
-/// whatever the planner knows of the tables.
+/// Edges are looked up parent by parent (`OFFSET 0` keeps a lookup from being
+/// planned as a join), so a walk costs what it enters whatever the planner
+/// knows of the tables.
 macro_rules! walk {
     ($($edges:literal),+) => {
         concat!(
@@ -45,7 +46,9 @@ const CONTENT: &str = concat!(
         "SELECT parent_step_id,parent.repo_path FROM step_parents WHERE step_id=parent.object_id",
         r#"
                 UNION ALL SELECT COALESCE(e.target_object_id,m.file_manifest_id),parent.repo_path
-                FROM canonical_object_edges e LEFT JOIN file_manifests m ON m.file_id=e.target_file_id
+                FROM canonical_object_edges e LEFT JOIN LATERAL (
+                    SELECT file_manifest_id FROM file_manifests WHERE file_id=e.target_file_id OFFSET 0
+                ) m ON TRUE
                 WHERE e.source_object_id=parent.object_id"#
     ),
     "SELECT DISTINCT object_id FROM reachable WHERE object_id=ANY($3)"
@@ -110,7 +113,9 @@ pub(super) async fn rooted_reachable_paths(
                            CASE WHEN repo_path IS NULL THEN parent.repo_path WHEN parent.repo_path='' THEN repo_path
                                 ELSE parent.repo_path || '/' || repo_path END AS path
                     FROM canonical_object_edges WHERE source_object_id=parent.object_id
-                ) e LEFT JOIN file_manifests m ON m.file_id=e.target_file_id
+                ) e LEFT JOIN LATERAL (
+                    SELECT file_manifest_id FROM file_manifests WHERE file_id=e.target_file_id OFFSET 0
+                ) m ON TRUE
                 WHERE e.path=ANY($3)"#
         ),
         r#", claimed AS MATERIALIZED (
@@ -120,7 +125,7 @@ pub(super) async fn rooted_reachable_paths(
         UNION SELECT c.ordinal FROM reachable r CROSS JOIN LATERAL (
             SELECT target_file_id,CASE WHEN repo_path IS NULL THEN r.repo_path WHEN r.repo_path='' THEN repo_path
                                        ELSE r.repo_path || '/' || repo_path END AS path
-            FROM canonical_object_edges WHERE source_object_id=r.object_id AND target_file_id IS NOT NULL
+            FROM canonical_object_edges WHERE source_object_id=r.object_id AND target_file_id IS NOT NULL OFFSET 0
         ) e JOIN claimed c ON c.file AND c.target=e.target_file_id AND c.path=e.path
     "#
     ))
