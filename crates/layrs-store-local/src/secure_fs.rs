@@ -771,6 +771,22 @@ pub(crate) fn raise_open_file_limit() {
     }
 }
 
+/// Sizes the descriptor table of this process for 256 descriptors. In a
+/// process with threads, Linux waits for an RCU grace period, 10 to 20 ms,
+/// each time the table grows (past 64, 128, then 256): call this before the
+/// first thread. Best effort.
+pub fn reserve_descriptors() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: neither call takes a pointer, and the descriptor closed is the
+    // duplicate just made.
+    unsafe {
+        let duplicate = libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 255);
+        if duplicate >= 0 {
+            libc::close(duplicate);
+        }
+    }
+}
+
 #[cfg(test)]
 mod directory_capability_tests {
     use super::*;

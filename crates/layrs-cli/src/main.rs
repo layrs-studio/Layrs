@@ -3,6 +3,7 @@ use layrs_cli::error::{CliError, ExitCode};
 use layrs_cli::render::{self, Rendered};
 
 fn main() {
+    layrs_store_local::reserve_descriptors();
     let raw_args = std::env::args().skip(1).collect::<Vec<_>>();
     // Detached deletion of a dropped Room's folder (spawned by `room drop`).
     if raw_args.first().map(String::as_str) == Some(layrs_cli::native_room::PURGE_COMMAND) {
