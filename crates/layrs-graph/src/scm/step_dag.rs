@@ -1,3 +1,4 @@
+use super::ancestry::Ancestry;
 use super::dag::{Dag, DagId, distinct_parents};
 use super::error::{GraphObjectKind, ScmGraphError};
 use layrs_core::scm::{Step, StepId};
@@ -67,25 +68,12 @@ impl StepDag {
 
     /// Computes all maximal common ancestors of the supplied heads.
     pub fn merge_bases(&self, heads: &[StepId]) -> Result<Vec<StepId>, ScmGraphError> {
-        let heads = self.checked_heads(heads)?;
-        let Some(first) = heads.first() else {
-            return Ok(Vec::new());
-        };
+        self.ancestry(heads)?.merge_bases(|id| self.parents(id))
+    }
 
-        let mut common = self.ancestors_including(first)?;
-        for head in heads.iter().skip(1) {
-            let ancestors = self.ancestors_including(head)?;
-            common.retain(|candidate| ancestors.contains(candidate));
-        }
-        // The ancestors of a common ancestor are common too: a maximal one is
-        // the parent of no other.
-        let mut maximal = common.clone();
-        for step in &common {
-            for parent in &self.node(step)?.parents {
-                maximal.remove(parent);
-            }
-        }
-        Ok(maximal.into_iter().collect())
+    /// How distinct known heads relate.
+    pub(super) fn ancestry(&self, heads: &[StepId]) -> Result<Ancestry, ScmGraphError> {
+        Ancestry::read(&self.checked_heads(heads)?, |id| self.parents(id))
     }
 
     /// Sorts known heads and rejects duplicates.
@@ -98,30 +86,6 @@ impl StepDag {
             }
         }
         Ok(sorted.into_iter().collect())
-    }
-
-    /// Keeps, in order, the Steps that are no ancestor of another one.
-    pub(super) fn maximal(&self, steps: &[StepId]) -> Result<Vec<StepId>, ScmGraphError> {
-        let mut maximal = Vec::new();
-        for candidate in steps {
-            let mut dominated = false;
-            for other in steps {
-                if candidate != other && self.is_ancestor(candidate, other)? {
-                    dominated = true;
-                    break;
-                }
-            }
-            if !dominated {
-                maximal.push(candidate.clone());
-            }
-        }
-        Ok(maximal)
-    }
-
-    fn ancestors_including(&self, id: &StepId) -> Result<BTreeSet<StepId>, ScmGraphError> {
-        let mut result: BTreeSet<_> = self.ancestors(id)?.into_iter().collect();
-        result.insert(id.clone());
-        Ok(result)
     }
 }
 

@@ -45,7 +45,7 @@ pub fn normalize_heads(
     graph: &StepDag,
     heads: &[StepId],
 ) -> Result<NormalizedHeads, ScmGraphError> {
-    let heads = graph.maximal(&graph.checked_heads(heads)?)?;
+    let heads = graph.ancestry(heads)?.maximal();
     Ok(NormalizedHeads { heads })
 }
 
