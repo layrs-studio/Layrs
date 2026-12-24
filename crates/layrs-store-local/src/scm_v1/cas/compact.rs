@@ -4797,7 +4797,8 @@ impl NativeCas {
             let outcome = match self.verified_existing(object_id.clone(), &bytes)? {
                 Some(outcome) => outcome,
                 None => {
-                    let prepared = self.stage_encoded(object_id.clone(), bytes)?;
+                    let prepared =
+                        self.stage_validated(self.validated(object_id.clone(), bytes)?)?;
                     self.install(prepared)?
                 }
             };

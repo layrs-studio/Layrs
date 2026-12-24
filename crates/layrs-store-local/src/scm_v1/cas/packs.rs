@@ -629,30 +629,27 @@ impl Drop for PackWriter {
 #[derive(Default)]
 pub(super) struct Packer {
     members: HashSet<PackKey>,
-    memory: Vec<(PackKey, StoreObjectId, Vec<u8>, blake3::Hash)>,
+    memory: Vec<(PackKey, Validated)>,
     writers: Vec<PackWriter>,
     lease: Option<StagingLease>,
     /// Larger objects, at most `GROUP_MAX_BYTES` in total.
-    large: Vec<(StoreObjectId, Vec<u8>)>,
+    large: Vec<Validated>,
     large_bytes: usize,
 }
 
 impl Packer {
-    /// Adds validated canonical bytes, with their key and blake3; `false`
-    /// when the batch already holds this object.
+    /// Adds an object; `false` when the batch already holds it.
     pub(super) fn add(
         &mut self,
         cas: &NativeCas,
         key: PackKey,
-        object_id: StoreObjectId,
-        bytes: Vec<u8>,
-        hash: blake3::Hash,
+        object: Validated,
     ) -> CasResult<bool> {
         if !self.members.insert(key) {
             return Ok(false);
         }
         if self.writers.is_empty() && self.members.len() - self.large.len() < PACK_MIN_OBJECTS {
-            self.memory.push((key, object_id, bytes, hash));
+            self.memory.push((key, object));
             return Ok(true);
         }
         if self.writers.is_empty() {
@@ -660,53 +657,46 @@ impl Packer {
             let staging = cas.pinned_staging()?;
             self.writers
                 .push(PackWriter::create(&staging, &cas.staging_dir)?);
-            for (key, _, bytes, hash) in std::mem::take(&mut self.memory) {
-                self.append(cas, key, &bytes, hash)?;
+            for (key, object) in std::mem::take(&mut self.memory) {
+                self.append(cas, key, &object)?;
             }
         }
-        self.append(cas, key, &bytes, hash)?;
+        self.append(cas, key, &object)?;
         Ok(true)
     }
 
     /// Keeps an object too large for a pack for the batch's group of
-    /// separate files; `false` when the batch already holds it. The bytes are
+    /// separate files; `false` when the batch already holds it. The object is
     /// given back when the group is full.
     pub(super) fn add_large(
         &mut self,
         key: PackKey,
-        object_id: &StoreObjectId,
-        bytes: Vec<u8>,
-    ) -> std::result::Result<bool, Vec<u8>> {
+        object: Validated,
+    ) -> std::result::Result<bool, Validated> {
         if self.members.contains(&key) {
             return Ok(false);
         }
-        if self.large_bytes + bytes.len() > GROUP_MAX_BYTES {
-            return Err(bytes);
+        if self.large_bytes + object.bytes.len() > GROUP_MAX_BYTES {
+            return Err(object);
         }
         self.members.insert(key);
-        self.large_bytes += bytes.len();
-        self.large.push((object_id.clone(), bytes));
+        self.large_bytes += object.bytes.len();
+        self.large.push(object);
         Ok(true)
     }
 
-    fn append(
-        &mut self,
-        cas: &NativeCas,
-        key: PackKey,
-        bytes: &[u8],
-        hash: blake3::Hash,
-    ) -> CasResult<()> {
+    fn append(&mut self, cas: &NativeCas, key: PackKey, object: &Validated) -> CasResult<()> {
         if !self
             .writers
             .last()
-            .is_some_and(|writer| writer.fits(bytes.len()))
+            .is_some_and(|writer| writer.fits(object.bytes.len()))
         {
             let staging = cas.pinned_staging()?;
             self.writers
                 .push(PackWriter::create(&staging, &cas.staging_dir)?);
         }
         match self.writers.last_mut() {
-            Some(writer) => writer.append(key, bytes, hash),
+            Some(writer) => writer.append(key, &object.bytes, object.hash),
             None => Err(invalid_pack(&cas.staging_dir, "no pack writer")),
         }
     }
@@ -718,7 +708,7 @@ impl Packer {
     pub(super) fn finish(mut self, cas: &NativeCas) -> CasResult<()> {
         let mut loose = std::mem::take(&mut self.large);
         let small = std::mem::take(&mut self.memory);
-        loose.extend(small.into_iter().map(|(_, id, bytes, _)| (id, bytes)));
+        loose.extend(small.into_iter().map(|(_, object)| object));
         let mut loose = loose.into_iter().peekable();
         while loose.peek().is_some() {
             publish_group(cas, loose.by_ref().take(GROUP_MAX_FILES))?;
@@ -735,16 +725,13 @@ impl Packer {
 /// published (the batch syncs their directories afterwards). Interleaved,
 /// each publication would wait for the journal commits of the other files'
 /// syncs.
-fn publish_group(
-    cas: &NativeCas,
-    objects: impl Iterator<Item = (StoreObjectId, Vec<u8>)>,
-) -> CasResult<()> {
+fn publish_group(cas: &NativeCas, objects: impl Iterator<Item = Validated>) -> CasResult<()> {
     let mut names = Vec::new();
     let published = (|| {
         let lease = Arc::new(StagingLease::shared(&cas.staging_lease_path)?);
         let mut written = Vec::new();
-        for (object_id, bytes) in objects {
-            let (prepared, file) = cas.write_staged(Arc::clone(&lease), object_id, bytes)?;
+        for object in objects {
+            let (prepared, file) = cas.write_staged(Arc::clone(&lease), object)?;
             names.extend(prepared.path.file_name().map(OsStr::to_os_string));
             start_writeback(file.file());
             written.push((prepared, file));

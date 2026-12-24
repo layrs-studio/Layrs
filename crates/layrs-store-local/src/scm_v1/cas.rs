@@ -213,21 +213,30 @@ impl Drop for StagingLease {
     }
 }
 
+/// Canonical bytes that decoded and hashed as `object_id`
+/// (`NativeCas::validated`), with their BLAKE3. A copy read back with the same
+/// bytes is that object: it is compared, not decoded again.
+#[derive(Debug)]
+struct Validated {
+    object_id: StoreObjectId,
+    bytes: Vec<u8>,
+    hash: blake3::Hash,
+}
+
 #[derive(Debug)]
 pub struct PreparedObject {
-    object_id: StoreObjectId,
+    object: Validated,
     path: PathBuf,
-    bytes: Vec<u8>,
     _lease: Arc<StagingLease>,
 }
 
 impl PreparedObject {
     pub fn object_id(&self) -> &StoreObjectId {
-        &self.object_id
+        &self.object.object_id
     }
 
     pub fn kind(&self) -> StoreObjectKind {
-        self.object_id.kind()
+        self.object_id().kind()
     }
 
     pub fn staging_path(&self) -> &Path {
@@ -235,7 +244,7 @@ impl PreparedObject {
     }
 
     pub fn bytes_len(&self) -> u64 {
-        self.bytes.len() as u64
+        self.object.bytes.len() as u64
     }
 }
 
@@ -778,26 +787,32 @@ impl NativeCas {
     /// file. No database reference should be created from a PreparedObject.
     fn stage(&self, object: &CanonicalObject) -> CasResult<PreparedObject> {
         self.refuse_whole_elsewhere(object)?;
-        self.stage_encoded(object.object_id(), encode_object(object)?)
+        self.stage_validated(self.validated(object.object_id(), encode_object(object)?)?)
     }
 
-    /// `stage` for the canonical bytes encoded from `object_id`'s object.
-    fn stage_encoded(&self, object_id: StoreObjectId, bytes: Vec<u8>) -> CasResult<PreparedObject> {
+    fn validated(&self, object_id: StoreObjectId, bytes: Vec<u8>) -> CasResult<Validated> {
+        validate_stored_bytes(&object_id, &bytes, self.whole_files)?;
+        Ok(Validated {
+            hash: blake3::hash(&bytes),
+            object_id,
+            bytes,
+        })
+    }
+
+    fn stage_validated(&self, object: Validated) -> CasResult<PreparedObject> {
         let _span = crate::perf::span("cas.stage");
         let lease = Arc::new(StagingLease::shared(&self.staging_lease_path)?);
-        let (prepared, file) = self.write_staged(lease, object_id, bytes)?;
+        let (prepared, file) = self.write_staged(lease, object)?;
         self.seal_staged(prepared, file)
     }
 
-    /// The first half of staging: an exclusive staging file holding `bytes`,
-    /// not yet synced.
+    /// The first half of staging: an exclusive staging file holding the
+    /// object's bytes, not yet synced.
     fn write_staged(
         &self,
         lease: Arc<StagingLease>,
-        object_id: StoreObjectId,
-        bytes: Vec<u8>,
+        object: Validated,
     ) -> CasResult<(PreparedObject, PinnedFile)> {
-        validate_stored_bytes(&object_id, &bytes, self.whole_files)?;
         let staging = self.pinned_staging()?;
         let mut last_error = None;
         for _ in 0..64 {
@@ -806,12 +821,11 @@ impl NativeCas {
                 Ok(mut file) => {
                     let path = self.staging_dir.join(&name);
                     file.file_mut()
-                        .write_all(&bytes)
+                        .write_all(&object.bytes)
                         .map_err(|error| io_error("write staged object", &path, error))?;
                     let prepared = PreparedObject {
-                        object_id,
+                        object,
                         path,
-                        bytes,
                         _lease: lease,
                     };
                     return Ok((prepared, file));
@@ -835,8 +849,7 @@ impl NativeCas {
         ))
     }
 
-    /// The second half of staging: syncs the written file, then rereads and
-    /// validates it.
+    /// The second half of staging: syncs the written file, then rereads it.
     fn seal_staged(
         &self,
         prepared: PreparedObject,
@@ -861,14 +874,13 @@ impl NativeCas {
                 .map_err(|error| io_error("sync staging directory", path, error))?;
         }
         let reread = read_pinned(file.file_mut(), path)?;
-        if reread != prepared.bytes {
+        if reread != prepared.object.bytes {
             return Err(CasError::Corruption {
                 kind: prepared.kind(),
-                id: prepared.object_id.to_string(),
+                id: prepared.object_id().to_string(),
                 reason: "staging reread differs from encoded bytes".into(),
             });
         }
-        validate_stored_bytes(&prepared.object_id, &reread, self.whole_files)?;
         self.hit(CasFaultPoint::AfterStagingValidation)?;
         Ok(prepared)
     }
@@ -884,16 +896,15 @@ impl NativeCas {
             .open_file(name)
             .map_err(|error| io_error("open staged object", &prepared.path, error))?;
         let staged = read_pinned(source.file_mut(), &prepared.path)?;
-        if staged != prepared.bytes {
+        if staged != prepared.object.bytes {
             return Err(CasError::Corruption {
                 kind: prepared.kind(),
-                id: prepared.object_id.to_string(),
+                id: prepared.object_id().to_string(),
                 reason: "staging object changed before publication".into(),
             });
         }
-        validate_stored_bytes(&prepared.object_id, &staged, self.whole_files)?;
 
-        let relative = object_relative_path(&prepared.object_id)?;
+        let relative = object_relative_path(prepared.object_id())?;
         let objects = self.pinned_objects()?;
         let (destination, target_name) = self.destination_for(objects, &relative)?;
         let target = self.objects_dir.join(&relative);
@@ -917,7 +928,7 @@ impl NativeCas {
         if !existed && !source.same_file(&installed) {
             return Err(CasError::ExistingObjectMismatch {
                 kind: prepared.kind(),
-                id: prepared.object_id.to_string(),
+                id: prepared.object_id().to_string(),
             });
         }
         self.hit(CasFaultPoint::AfterPublication)?;
@@ -959,7 +970,7 @@ impl NativeCas {
         if let Some(outcome) = self.verified_existing(object_id.clone(), &bytes)? {
             return Ok(outcome);
         }
-        let prepared = self.stage_encoded(object_id, bytes)?;
+        let prepared = self.stage_validated(self.validated(object_id, bytes)?)?;
         self.install(prepared)
     }
 
@@ -996,14 +1007,8 @@ impl NativeCas {
             return Ok(Slot::Done(outcome));
         }
         let key = PackKey::of(&object_id)?;
-        // Validated and hashed before taking the lock every worker shares. A
-        // larger object is validated when it is staged.
-        let hash = if small {
-            validate_stored_bytes(&object_id, &bytes, self.whole_files)?;
-            Some(blake3::hash(&bytes))
-        } else {
-            None
-        };
+        // Validated and hashed before taking the lock every worker shares.
+        let validated = self.validated(object_id.clone(), bytes)?;
         let mut guard = self
             .packer
             .lock()
@@ -1015,16 +1020,17 @@ impl NativeCas {
                 io::Error::other("the batch's packer ended early"),
             ));
         };
-        let new = match hash {
-            Some(hash) => packer.add(self, key, object_id.clone(), bytes, hash)?,
-            None => match packer.add_large(key, &object_id, bytes) {
+        let new = if small {
+            packer.add(self, key, validated)?
+        } else {
+            match packer.add_large(key, validated) {
                 Ok(new) => new,
-                Err(bytes) => {
+                Err(validated) => {
                     drop(guard);
-                    let prepared = self.stage_encoded(object_id, bytes)?;
+                    let prepared = self.stage_validated(validated)?;
                     return self.install(prepared).map(Slot::Done);
                 }
-            },
+            }
         };
         Ok(Slot::Packed {
             object_id,
@@ -1741,13 +1747,19 @@ impl NativeCas {
         target: &Path,
     ) -> CasResult<()> {
         let bytes = read_pinned(existing.file_mut(), target)?;
-        if bytes != prepared.bytes {
+        if bytes != prepared.object.bytes {
             return Err(CasError::ExistingObjectMismatch {
                 kind: prepared.kind(),
-                id: prepared.object_id.to_string(),
+                id: prepared.object_id().to_string(),
             });
         }
-        validate_stored_bytes(&prepared.object_id, &bytes, self.whole_files).map(|_| ())
+        if blake3::hash(&bytes) != prepared.object.hash {
+            return Err(corruption(
+                prepared.object_id(),
+                "object changed in memory after its validation",
+            ));
+        }
+        Ok(())
     }
 
     fn cleanup_staging(&self, source: &PinnedFile, path: &Path) -> CasResult<()> {
@@ -2261,10 +2273,10 @@ use paths::*;
 
 fn outcome(prepared: &PreparedObject, path: PathBuf, existed: bool) -> InstallOutcome {
     InstallOutcome {
-        object_id: prepared.object_id.clone(),
+        object_id: prepared.object.object_id.clone(),
         path,
         existed,
-        bytes_len: prepared.bytes.len() as u64,
+        bytes_len: prepared.bytes_len(),
     }
 }
 
