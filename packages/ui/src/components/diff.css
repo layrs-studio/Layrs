@@ -1,5 +1,7 @@
 /* ---------- Diff ---------- */
 .layrs-diff {
+  /* Clipped, it would shrink to the height of a flex panel, which would then have nothing to scroll. */
+  flex: none;
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);

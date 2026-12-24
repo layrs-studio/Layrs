@@ -84,7 +84,7 @@ test("keeps an automatically captured document visible and cannot capture it twi
   expect(await workspaceActions(page)).toContainEqual(expect.objectContaining({ action: "stepDiff" }));
 });
 
-test("a long list and a long diff are complete, and keep the focus when a file appears", async ({ page }) => {
+test("a long list and a long diff are complete, scroll, and keep the focus when a file appears", async ({ page }) => {
   await page.addInitScript(({ initial, root }) => {
     const textDiff = Array.from({ length: 250 }, (_, line) => ({ op: "insert", text: `ligne ${line}\n` }));
     const file = (n: number) => ({ ...initial.changes[0], path: `src/fichier-${n}.txt`, status: "added", beforeBytes: null, textDiff });
@@ -103,6 +103,9 @@ test("a long list and a long diff are complete, and keep the focus when a file a
   const lines = page.getByRole("region", { name: "Comparaison" }).getByRole("row");
   await expect(lines).toHaveCount(250);
   await expect(lines.last()).toContainText("ligne 249");
+  await lines.first().hover();
+  await page.mouse.wheel(0, 10_000);
+  await expect(lines.last()).toBeInViewport();
   await rows.nth(48).getByRole("button").click();
   await page.keyboard.press("ArrowDown");
   await expect(page.getByRole("heading", { name: "src/fichier-49.txt" })).toBeVisible();
