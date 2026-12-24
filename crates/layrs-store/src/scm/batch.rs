@@ -1,7 +1,7 @@
 use super::types::ensure_strictly_sorted;
 use super::{
     CanonicalObject, EntityRecord, RequestDigest, Result, SpaceObjectAdmission, StoreError,
-    StoreObjectKind, TransactionId,
+    TransactionId,
 };
 use layrs_core::scm::{
     Operation, OperationId, OperationKind, RepositoryViewId, SpaceId, WorktreeId, canonical_json,
@@ -200,6 +200,10 @@ struct BatchPayload<'a> {
 /// available without repository state. Existence, graph closure, admission,
 /// and CAS preconditions remain the backend's responsibility inside the same
 /// atomic transaction as publication.
+///
+/// A batch is checked and digested once, by `new`, its only constructor: the
+/// fields are private, no method changes them, and there is no `Deserialize`.
+/// A backend relies on it; keep it so.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteBatch {
     transaction_id: TransactionId,
@@ -252,32 +256,6 @@ impl WriteBatch {
         })
     }
 
-    /// Whether this batch is exactly what `new` builds from its own
-    /// collections: each in canonical order without duplicates, Operation
-    /// publications coupled, and its digest theirs. Checked in place, without
-    /// copying the objects (a backend's preflight).
-    pub fn verify(&self) -> Result<()> {
-        if self.canonical_objects.is_empty()
-            && self.entity_records.is_empty()
-            && self.admissions.is_empty()
-            && self.mutations.is_empty()
-        {
-            return Err(StoreError::EmptyBatch);
-        }
-        let digest = checked_digest(
-            &self.canonical_objects,
-            &self.entity_records,
-            &self.admissions,
-            &self.mutations,
-        )?;
-        if digest != self.request_digest {
-            return Err(StoreError::Corruption {
-                message: "WriteBatch digest changed after construction".into(),
-            });
-        }
-        Ok(())
-    }
-
     pub fn transaction_id(&self) -> &TransactionId {
         &self.transaction_id
     }
@@ -303,67 +281,45 @@ impl WriteBatch {
     }
 }
 
-/// The checks `WriteBatch::new` makes of its sorted collections (each
-/// strictly in canonical order: an equal neighbour is a duplicate), then
-/// their digest.
+/// The checks `WriteBatch::new` makes of its collections, in canonical order
+/// (an equal neighbour is a duplicate), then their digest.
 fn checked_digest(
     canonical_objects: &[CanonicalObject],
     entity_records: &[EntityRecord],
     admissions: &[SpaceObjectAdmission],
     mutations: &[StoreMutation],
 ) -> Result<RequestDigest> {
-    use std::cmp::Ordering;
-    let out_of_order = || StoreError::Corruption {
-        message: "WriteBatch collections are not in canonical order".into(),
-    };
     for pair in canonical_objects.windows(2) {
-        let first = pair[0].object_id();
-        let second = pair[1].object_id();
-        match (first.kind(), first.as_str()).cmp(&(second.kind(), second.as_str())) {
-            Ordering::Less => {}
-            Ordering::Equal => {
-                return Err(StoreError::DuplicateObject {
-                    kind: first.kind(),
-                    id: first.to_string(),
-                });
-            }
-            Ordering::Greater => return Err(out_of_order()),
+        let id = pair[0].object_id();
+        if id == pair[1].object_id() {
+            return Err(StoreError::DuplicateObject {
+                kind: id.kind(),
+                id: id.to_string(),
+            });
         }
     }
     for pair in entity_records.windows(2) {
-        match (pair[0].kind(), pair[0].id_str()).cmp(&(pair[1].kind(), pair[1].id_str())) {
-            Ordering::Less => {}
-            Ordering::Equal => {
-                return Err(StoreError::DuplicateEntity {
-                    kind: pair[0].kind(),
-                    id: pair[0].id_str().to_owned(),
-                });
-            }
-            Ordering::Greater => return Err(out_of_order()),
+        let (kind, id) = (pair[0].kind(), pair[0].id_str());
+        if (kind, id) == (pair[1].kind(), pair[1].id_str()) {
+            return Err(StoreError::DuplicateEntity {
+                kind,
+                id: id.to_owned(),
+            });
         }
     }
-    fn admission_key(value: &SpaceObjectAdmission) -> (&str, StoreObjectKind, &str) {
-        let object = value.object_id();
-        (value.space_id().as_str(), object.kind(), object.as_str())
-    }
     for pair in admissions.windows(2) {
-        match admission_key(&pair[0]).cmp(&admission_key(&pair[1])) {
-            Ordering::Less => {}
-            Ordering::Equal => {
-                return Err(StoreError::DuplicateAdmission {
-                    space_id: pair[0].space_id().to_string(),
-                    object_id: pair[0].object_id().to_string(),
-                });
-            }
-            Ordering::Greater => return Err(out_of_order()),
+        let (space_id, object_id) = (pair[0].space_id(), pair[0].object_id());
+        if (space_id, object_id) == (pair[1].space_id(), pair[1].object_id()) {
+            return Err(StoreError::DuplicateAdmission {
+                space_id: space_id.to_string(),
+                object_id: object_id.to_string(),
+            });
         }
     }
     for pair in mutations.windows(2) {
         let target = pair[1].target_key();
-        match pair[0].target_key().cmp(&target) {
-            Ordering::Less => {}
-            Ordering::Equal => return Err(StoreError::DuplicateMutableTarget { target }),
-            Ordering::Greater => return Err(out_of_order()),
+        if pair[0].target_key() == target {
+            return Err(StoreError::DuplicateMutableTarget { target });
         }
     }
 

@@ -366,15 +366,13 @@ impl NativeScmRepository {
         )
     }
 
-    /// Checks a batch before any Store is taken: budgets, streaming chunk
-    /// descriptors, and what the public constructor checks, in place
-    /// (`WriteBatch::verify`: ordering, duplicate targets, publication
-    /// coupling, canonical JSON and digest).
+    /// Checks a batch before any Store is taken: budgets and streaming chunk
+    /// descriptors. Its order, duplicates, publication coupling and digest are
+    /// those `WriteBatch::new` checked: nothing changes a batch after it.
     fn preflight_batch(batch: &WriteBatch, chunks: &[(ChunkId, u64)]) -> Result<()> {
         let _span = crate::perf::span("batch.preflight");
         super::admission::preflight_batch_budgets(batch)?;
-        streaming::preflight(batch, chunks)?;
-        batch.verify()
+        streaming::preflight(batch, chunks)
     }
 
     /// The batch applied under the exclusive capability `store`, taken at
