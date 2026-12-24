@@ -7,11 +7,13 @@ use super::schema::{
 };
 use layrs_core::scm::{StoreId, canonical_json};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -663,40 +665,41 @@ pub(crate) fn open_audit_read_only(path: &Path, busy_timeout: Duration) -> Resul
 /// The version (length, modification time) of each database file a check
 /// last passed for, one entry per path: a new version replaces the old one,
 /// so a long-lived process keeps one entry per Store, not one per commit.
-type FileVersions = std::sync::Mutex<
-    std::collections::HashMap<std::path::PathBuf, (u64, Option<std::time::SystemTime>)>,
->;
+type FileVersion = (u64, Option<SystemTime>);
+type FileVersions = Mutex<HashMap<PathBuf, Arc<Mutex<Option<FileVersion>>>>>;
 
-fn current_version(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+fn current_version(path: &Path) -> Option<FileVersion> {
     fs::metadata(path)
         .ok()
         .map(|metadata| (metadata.len(), metadata.modified().ok()))
 }
 
 /// Runs `check` unless it last passed for this very version of `path`.
+/// Openings of the same file wait for a running check rather than repeat it.
 fn once_per_version(
     versions: &FileVersions,
     path: &Path,
     check: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let version = current_version(path);
-    if version.is_some()
-        && versions
+    let passed = Arc::clone(
+        versions
             .lock()
-            .is_ok_and(|map| map.get(path) == version.as_ref())
-    {
-        return Ok(());
-    }
-    check()?;
-    if let (Some(version), Ok(mut map)) = (version, versions.lock()) {
-        map.insert(path.to_path_buf(), version);
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(path.to_path_buf())
+            .or_default(),
+    );
+    let mut passed = passed.lock().unwrap_or_else(PoisonError::into_inner);
+    let version = current_version(path);
+    if version.is_none() || *passed != version {
+        check()?;
+        *passed = version;
     }
     Ok(())
 }
 
 fn verify_persistent_wal(path: &Path) -> Result<()> {
     // The header's journal-mode bytes only change with the file.
-    static VERIFIED: std::sync::OnceLock<FileVersions> = std::sync::OnceLock::new();
+    static VERIFIED: OnceLock<FileVersions> = OnceLock::new();
     once_per_version(VERIFIED.get_or_init(Default::default), path, || {
         verify_persistent_wal_header(path)
     })
@@ -1077,7 +1080,7 @@ fn validate_writer_pragmas(connection: &Connection, busy_timeout: Duration) -> R
 /// write): the schema only changes through a write, which moves both. A
 /// read-only opening of an unchanged file needs no new fingerprint.
 fn validate_schema_once(connection: &Connection, path: &Path) -> Result<()> {
-    static VALIDATED: std::sync::OnceLock<FileVersions> = std::sync::OnceLock::new();
+    static VALIDATED: OnceLock<FileVersions> = OnceLock::new();
     once_per_version(VALIDATED.get_or_init(Default::default), path, || {
         let _span = crate::perf::span("sqlite.validate_schema");
         validate_schema(connection, path)
