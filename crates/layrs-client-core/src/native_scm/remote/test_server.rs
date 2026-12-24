@@ -20,6 +20,8 @@ pub(super) struct Request {
     pub origin: String,
     pub path: String,
     pub body: Vec<u8>,
+    /// Whether it was there before the previous one had its answer.
+    pub beside: bool,
     headers: String,
 }
 impl Request {
@@ -77,8 +79,10 @@ impl TestServer {
             let stop = stop.clone();
             let origin = origin.clone();
             thread::spawn(move || {
+                let mut waiting = None;
                 while !stop.load(Ordering::Relaxed) {
-                    let (socket, _) = match listener.accept() {
+                    let beside = waiting.is_some();
+                    let (socket, _) = match waiting.take().map_or_else(|| listener.accept(), Ok) {
                         Ok(value) => value,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(2));
@@ -95,8 +99,10 @@ impl TestServer {
                         rustls::ServerConnection::new(config.clone()).unwrap(),
                         socket,
                     );
-                    let request = read_request(&mut stream, &origin);
+                    let mut request = read_request(&mut stream, &origin);
+                    request.beside = beside;
                     let (status, headers, body) = answer(&request);
+                    waiting = listener.accept().ok();
                     let sent = write!(
                         stream,
                         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
@@ -151,6 +157,7 @@ fn read_request(stream: &mut impl Read, origin: &str) -> Request {
         origin: origin.into(),
         path: headers.split_whitespace().nth(1).unwrap().into(),
         body: vec![],
+        beside: false,
         headers,
     };
     let length = request

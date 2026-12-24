@@ -15,6 +15,9 @@ struct Counts {
     plan_claims: Vec<(PlanId, Vec<FetchClaim>)>,
     /// The objects each plan was allowed, and named.
     plan_objects: Vec<(u16, usize)>,
+    /// For each request, whether it was a plan of any length, and beside
+    /// another request.
+    requests: Vec<(bool, bool)>,
 }
 #[derive(Clone, Copy)]
 enum RenewalDrift {
@@ -254,6 +257,7 @@ impl Fixture {
 impl Server {
     fn respond(&mut self, request: &Request) -> Answer {
         let path = request.path.as_str();
+        self.counts.requests.push((false, request.beside));
         if path.ends_with("/bootstrap") {
             ok(serde_json::to_vec(&self.bootstrap).unwrap())
         } else if path == "/v3/auth/whoami" {
@@ -267,6 +271,7 @@ impl Server {
             ok(serde_json::to_vec(self.receipt.as_ref().unwrap()).unwrap())
         } else if path.ends_with("/fetch-plans") {
             let plan: FetchPlanRequest = serde_json::from_slice(&request.body).unwrap();
+            self.counts.requests.last_mut().unwrap().0 = plan.max_objects == 10_000;
             if plan.claims.len() > self.snapshot_claims {
                 refused("413 Payload Too Large", "payload_too_large")
             } else {
@@ -678,7 +683,7 @@ fn paginated_batches_split_but_denied_or_incomplete_closures_never_succeed() {
 }
 
 #[test]
-fn a_plan_asked_for_beside_others_is_bounded_before_it_arrives() {
+fn a_plan_asked_for_beside_others_is_bounded_and_a_longer_one_goes_alone() {
     let fixture = Fixture::new();
     let bootstrap = fixture.bootstrap();
     let parts: Vec<_> = (0..150).map(|n| Chunk::new(vec![n; 16]).unwrap()).collect();
@@ -698,11 +703,9 @@ fn a_plan_asked_for_beside_others_is_bounded_before_it_arrives() {
     let base = &fixture.workspace.state().unwrap().view.layer_heads()[0].step_ids()[0].clone();
     let head = &bootstrap.graph_root_step_ids[0];
     let small = FileId::from_bytes(&vec![1; 32 * 1024]);
-    // A batch of small files, one with a large file, then a large file alone.
-    let mut claims: Vec<_> = (0..2 * 32 - 1)
-        .map(|n| claim(&small, head, &format!("{n:02}.bin")))
-        .collect();
-    claims.push(claim(large.file_id(), base, "large.bin"));
+    // A batch with a large file, seven of small files, then a large file alone.
+    let mut claims = vec![claim(large.file_id(), base, "large.bin")];
+    claims.extend((1..8 * 32).map(|n| claim(&small, head, &format!("{n:03}.bin"))));
     claims.push(claim(large.file_id(), head, "large.bin"));
     let mut visits = 0;
     let visit = |_| {
@@ -714,14 +717,21 @@ fn a_plan_asked_for_beside_others_is_bounded_before_it_arrives() {
         .remote
         .fetch_visit_from_store(&fixture.binding, &claims, admitted, visit)
         .unwrap();
-    assert_eq!(visits, 63 * 2 + 151);
-    let plans = fixture.counts().plan_objects;
+    assert_eq!(visits, 255 * 2 + 151);
+    let Counts {
+        plan_objects: plans,
+        requests,
+        ..
+    } = fixture.counts();
     let (alone, beside): (Vec<_>, Vec<_>) = plans.iter().partition(|(most, _)| *most == 10_000);
     assert_eq!(alone, [(10_000, 31 * 2 + 151), (10_000, 151)]);
-    assert_eq!(beside.len(), 3);
+    assert_eq!(beside.len(), 9);
     assert!(beside
         .iter()
         .all(|(most, named)| *named <= 128 && *most == 128));
+    assert!(requests.iter().any(|(_, beside)| *beside));
+    assert!(!requests.contains(&(true, true)));
+    assert!(!requests.windows(2).any(|two| two[0].0 && two[1].1));
 }
 
 #[test]

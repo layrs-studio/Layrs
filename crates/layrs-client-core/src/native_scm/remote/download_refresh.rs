@@ -2,7 +2,7 @@
 use super::download::local::Admitted;
 use super::overlap::overlapped;
 use super::*;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 const CLAIM_BATCH: usize = 32;
 /// Objects a plan may name.
@@ -43,6 +43,9 @@ impl NativeRemote {
         mut visit: impl FnMut(CanonicalObject) -> RemoteResult<()>,
     ) -> RemoteResult<()> {
         let mut requested = BTreeSet::new();
+        // Held by the plans that share the link, or by one whose length is
+        // not known before it arrives: that one goes alone.
+        let sharing = RwLock::new(());
         let batches: Vec<_> = claims.chunks(CLAIM_BATCH).collect();
         let most = match batches.len() {
             1 => PLAN_OBJECTS,
@@ -53,13 +56,17 @@ impl NativeRemote {
             &batches,
             |_| u64::from(most) * CAPABILITY_BYTES,
             |claims| {
+                let _shared = sharing.read();
                 let plan = self.fetch_batch_plan(binding, claims, self.transfer_timeout, most)?;
                 Ok((*claims, plan))
             },
             |(claims, plan)| {
                 let plans = match plan {
                     BatchPlan::Ready(plan) => vec![(claims, plan)],
-                    BatchPlan::Split => self.complete_plans(binding, claims)?,
+                    BatchPlan::Split => {
+                        let _alone = sharing.write();
+                        self.complete_plans(binding, claims)?
+                    }
                 };
                 plans.into_iter().try_for_each(|(claims, plan)| {
                     let mut caps = plan.download_capabilities.clone();
