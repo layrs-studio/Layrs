@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 /// What a record names and a foreign key of formats 5 to 7 required to
 /// exist.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Reference {
     /// A canonical record of this kind, admitted or not.
     Record(StoreObjectId),
@@ -252,8 +252,11 @@ pub(crate) fn check_batch(
             }
         }
     }
-    for reference in references {
-        let present = match &reference {
+    // Each reference once: the observations of an import all name its
+    // Operation, whose record is read and decoded to be checked.
+    let mut checked = std::collections::HashSet::new();
+    for reference in references.iter().filter(|value| checked.insert(*value)) {
+        let present = match reference {
             Reference::Record(id) => registered(id)?,
             Reference::Row(table, column, id) => row_exists(connection, table, column, id)
                 .map_err(|error| StoreError::Backend {
@@ -262,12 +265,12 @@ pub(crate) fn check_batch(
             Reference::History(code, id) => history(*code, id)?,
         };
         if !present {
-            let id = match &reference {
+            let id = match reference {
                 Reference::Record(id) => id.to_string(),
                 Reference::Row(_, _, id) | Reference::History(_, id) => id.clone(),
             };
             return Err(StoreError::NotFound {
-                kind: label(&reference),
+                kind: label(reference),
                 id,
             });
         }
