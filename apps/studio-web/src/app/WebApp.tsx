@@ -66,7 +66,6 @@ const projectPages: { view: ProjectView; label: string; icon: ReactNode }[] = [
 ];
 
 export function WebApp() {
-  useEffect(preloadPages, []);
   return (
     <ToastProvider>
       <SessionProvider>
@@ -90,6 +89,8 @@ function Routes() {
   const { path, query } = useLocation();
   const { selected } = useProjectContexts();
 
+  // Once signed in: the sign-in page opens none of them.
+  useEffect(preloadPages, []);
   useEffect(() => {
     if (path === "/") navigate("/projects", { replace: true });
   }, [path]);
