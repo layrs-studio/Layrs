@@ -250,8 +250,20 @@ impl ImportPlan {
                 .map_err(invalid)?,
             )));
         }
-        let mut objects = self.objects.clone();
-        objects.push(CanonicalObject::RepositoryView(view.clone()));
+        // As a capture: an admitted object is durable, verified and closed in
+        // this Space already, so the batch carries only the others.
+        let known = NativeScmReader::new(&store)
+            .map_err(invalid)?
+            .with_positive_evidence();
+        let mut objects = vec![CanonicalObject::RepositoryView(view.clone())];
+        for object in &self.objects {
+            if !known
+                .object_admitted_metadata(&object.object_id(), state.space.id())
+                .map_err(invalid)?
+            {
+                objects.push(object.clone());
+            }
+        }
         let admissions = objects
             .iter()
             .map(|object| SpaceObjectAdmission::new(state.space.id().clone(), object.object_id()))
@@ -295,7 +307,7 @@ impl ImportPlan {
             ],
         )
         .map_err(invalid)?;
-        drop(reader);
+        drop((reader, known));
         drop(store);
         apply(&batch)?;
         Ok(outcome)
