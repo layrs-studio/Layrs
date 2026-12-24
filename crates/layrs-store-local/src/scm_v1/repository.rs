@@ -696,7 +696,8 @@ impl NativeScmRepository {
         if publication.is_some() {
             insert_object_rows_compact(&guard, installed, projections)?;
         } else {
-            insert_object_rows(&guard, store_root, installed)?;
+            // The external chunks' rows were inserted before the validation.
+            insert_object_rows(&guard, store_root, &installed[external_chunks..])?;
         }
         insert_object_projections_first(&guard, batch, publication.is_some(), projections)?;
         self.hit(RepositoryFaultPoint::AfterObjects)?;
@@ -1107,6 +1108,13 @@ fn ensure_immutables_except(
     Ok(())
 }
 
+/// Runs one row-writing statement, prepared once per connection.
+fn run(c: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<usize> {
+    c.prepare_cached(sql)
+        .and_then(|mut statement| statement.execute(params))
+        .map_err(sql_backend)
+}
+
 fn insert_object_rows(
     connection: &Connection,
     store_root: &Path,
@@ -1125,10 +1133,16 @@ fn insert_object_rows(
             })?
             .to_string_lossy()
             .replace('\\', "/");
-        let inserted = connection.execute(
+        let inserted = run(
+            connection,
             "INSERT OR IGNORE INTO objects(object_id,object_kind,storage_path,byte_length,verified,created_at_ms) VALUES(?1,?2,?3,?4,1,CAST(unixepoch('subsec')*1000 AS INTEGER))",
-            params![outcome.object_id.as_str(), kind_name(outcome.object_id.kind()), relative, outcome.bytes_len],
-        ).map_err(sql_backend)?;
+            params![
+                outcome.object_id.as_str(),
+                kind_name(outcome.object_id.kind()),
+                relative,
+                outcome.bytes_len
+            ],
+        )?;
         if inserted == 0 {
             // An existing row must describe exactly this object: a different
             // kind, path or length is never silently kept.
@@ -1183,21 +1197,43 @@ pub(super) fn insert_object_projection(
         // the FileId section and the manifest itself answer them.
         CanonicalObject::FileManifest(_) if compact => {}
         CanonicalObject::Product(value) => {
-            connection
-                .execute(
-                    "INSERT OR IGNORE INTO products(product_object_id,product_id) VALUES(?1,?2)",
-                    params![value.id().as_str(), value.envelope().logical_id()],
-                )
-                .map_err(sql_backend)?;
+            run(
+                connection,
+                "INSERT OR IGNORE INTO products(product_object_id,product_id) VALUES(?1,?2)",
+                params![value.id().as_str(), value.envelope().logical_id()],
+            )?;
             if projections {
                 insert_product_edges(connection, value)?;
             }
         }
         CanonicalObject::FileManifest(v) => {
-            connection.execute("INSERT OR IGNORE INTO file_availability(file_id,verified_at_ms) VALUES(?1,CAST(unixepoch('subsec')*1000 AS INTEGER))", [v.file_id().as_str()]).map_err(sql_backend)?;
-            connection.execute("INSERT OR IGNORE INTO file_manifests(manifest_id,file_id,file_byte_length,chunking_json) VALUES(?1,?2,?3,?4)", params![v.id().as_str(),v.file_id().as_str(),v.byte_length(),json(v.chunking())?]).map_err(sql_backend)?;
+            run(
+                connection,
+                "INSERT OR IGNORE INTO file_availability(file_id,verified_at_ms) VALUES(?1,CAST(unixepoch('subsec')*1000 AS INTEGER))",
+                [v.file_id().as_str()],
+            )?;
+            run(
+                connection,
+                "INSERT OR IGNORE INTO file_manifests(manifest_id,file_id,file_byte_length,chunking_json) VALUES(?1,?2,?3,?4)",
+                params![
+                    v.id().as_str(),
+                    v.file_id().as_str(),
+                    v.byte_length(),
+                    json(v.chunking())?
+                ],
+            )?;
             for (i, c) in v.chunks().iter().enumerate() {
-                connection.execute("INSERT OR IGNORE INTO file_manifest_chunks(manifest_id,ordinal,chunk_id,byte_offset,byte_length) VALUES(?1,?2,?3,?4,?5)",params![v.id().as_str(),i,c.chunk_id().as_str(),c.offset(),c.byte_length()]).map_err(sql_backend)?;
+                run(
+                    connection,
+                    "INSERT OR IGNORE INTO file_manifest_chunks(manifest_id,ordinal,chunk_id,byte_offset,byte_length) VALUES(?1,?2,?3,?4,?5)",
+                    params![
+                        v.id().as_str(),
+                        i,
+                        c.chunk_id().as_str(),
+                        c.offset(),
+                        c.byte_length()
+                    ],
+                )?;
                 edge(
                     connection,
                     v.id().as_str(),
@@ -1223,9 +1259,21 @@ pub(super) fn insert_object_projection(
             }
         }
         CanonicalObject::Step(v) => {
-            connection.execute("INSERT OR IGNORE INTO steps(step_id,root_tree_id,parent_count) VALUES(?1,?2,?3)",params![v.id().as_str(),v.root_tree_id().as_str(),v.parent_step_ids().len()]).map_err(sql_backend)?;
+            run(
+                connection,
+                "INSERT OR IGNORE INTO steps(step_id,root_tree_id,parent_count) VALUES(?1,?2,?3)",
+                params![
+                    v.id().as_str(),
+                    v.root_tree_id().as_str(),
+                    v.parent_step_ids().len()
+                ],
+            )?;
             for (i, p) in v.parent_step_ids().iter().enumerate() {
-                connection.execute("INSERT OR IGNORE INTO step_parents(step_id,parent_step_id,ordinal) VALUES(?1,?2,?3)",params![v.id().as_str(),p.as_str(),i]).map_err(sql_backend)?;
+                run(
+                    connection,
+                    "INSERT OR IGNORE INTO step_parents(step_id,parent_step_id,ordinal) VALUES(?1,?2,?3)",
+                    params![v.id().as_str(), p.as_str(), i],
+                )?;
                 edge(connection, v.id().as_str(), "step_parent", i, p.as_str())?;
             }
             edge(
@@ -1258,12 +1306,11 @@ fn insert_product_edges(
 }
 
 fn insert_view_row(connection: &Connection, v: &RepositoryView) -> Result<()> {
-    connection
-        .execute(
-            "INSERT OR IGNORE INTO repository_views(repository_view_id,space_id) VALUES(?1,?2)",
-            params![v.id().as_str(), v.space_id().as_str()],
-        )
-        .map_err(sql_backend)?;
+    run(
+        connection,
+        "INSERT OR IGNORE INTO repository_views(repository_view_id,space_id) VALUES(?1,?2)",
+        params![v.id().as_str(), v.space_id().as_str()],
+    )?;
     Ok(())
 }
 
@@ -1341,11 +1388,11 @@ fn insert_history_rows(c: &Connection, e: &EntityRecord) -> Result<()> {
     let (actor, device) = match e {
         EntityRecord::Operation(v) => {
             if v.kind() == layrs_core::scm::OperationKind::Initialize {
-                c.execute(
+                run(
+                    c,
                     "INSERT OR IGNORE INTO space_initializers(space_id,operation_id) VALUES(?1,?2)",
                     params![v.space_id().as_str(), v.id().as_str()],
-                )
-                .map_err(sql_backend)?;
+                )?;
                 let stored: String = c
                     .query_row(
                         "SELECT operation_id FROM space_initializers WHERE space_id=?1",
@@ -1391,50 +1438,163 @@ fn insert_entity(c: &Connection, e: &EntityRecord) -> Result<()> {
         EntityRecord::Space(v) => {
             let created_at_ms =
                 rfc3339_to_epoch_millis(v.created_at().as_str()).map_err(schema_backend)?;
-            c.execute("INSERT OR IGNORE INTO spaces(space_id,payload_json,created_at_ms) VALUES(?1,?2,?3)",params![v.id().as_str(),json(v)?,created_at_ms]).map_err(sql_backend)?;
+            run(
+                c,
+                "INSERT OR IGNORE INTO spaces(space_id,payload_json,created_at_ms) VALUES(?1,?2,?3)",
+                params![v.id().as_str(), json(v)?, created_at_ms],
+            )?;
         }
         EntityRecord::Layer(v) => {
             let created_at_ms =
                 rfc3339_to_epoch_millis(v.created_at().as_str()).map_err(schema_backend)?;
-            c.execute("INSERT OR IGNORE INTO layers(layer_id,space_id,layer_kind,layer_status,payload_json,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6)",params![v.id().as_str(),v.space_id().as_str(),enum_name(v.kind())?,enum_name(v.status())?,json(v)?,created_at_ms]).map_err(sql_backend)?;
+            run(
+                c,
+                "INSERT OR IGNORE INTO layers(layer_id,space_id,layer_kind,layer_status,payload_json,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    v.id().as_str(),
+                    v.space_id().as_str(),
+                    enum_name(v.kind())?,
+                    enum_name(v.status())?,
+                    json(v)?,
+                    created_at_ms
+                ],
+            )?;
             for (i, p) in v.parent_layer_ids().iter().enumerate() {
-                c.execute("INSERT OR IGNORE INTO layer_parents(layer_id,parent_layer_id,ordinal) VALUES(?1,?2,?3)",params![v.id().as_str(),p.as_str(),i]).map_err(sql_backend)?;
+                run(
+                    c,
+                    "INSERT OR IGNORE INTO layer_parents(layer_id,parent_layer_id,ordinal) VALUES(?1,?2,?3)",
+                    params![v.id().as_str(), p.as_str(), i],
+                )?;
             }
         }
         EntityRecord::Operation(v) => {
-            c.execute("INSERT OR IGNORE INTO operations(operation_id,space_id,resulting_view_id,operation_kind,actor_id,device_id,created_at,payload_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![v.id().as_str(),v.space_id().as_str(),v.resulting_view_id().as_str(),enum_name(v.kind())?,v.actor_id().map(|x|x.as_str()),v.device_id().map(|x|x.as_str()),v.created_at().as_str(),json(v)?]).map_err(sql_backend)?;
+            run(
+                c,
+                "INSERT OR IGNORE INTO operations(operation_id,space_id,resulting_view_id,operation_kind,actor_id,device_id,created_at,payload_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    v.id().as_str(),
+                    v.space_id().as_str(),
+                    v.resulting_view_id().as_str(),
+                    enum_name(v.kind())?,
+                    v.actor_id().map(|x| x.as_str()),
+                    v.device_id().map(|x| x.as_str()),
+                    v.created_at().as_str(),
+                    json(v)?
+                ],
+            )?;
             for (i, p) in v.parent_operation_ids().iter().enumerate() {
-                c.execute("INSERT OR IGNORE INTO operation_parents(operation_id,parent_operation_id,ordinal) VALUES(?1,?2,?3)",params![v.id().as_str(),p.as_str(),i]).map_err(sql_backend)?;
+                run(
+                    c,
+                    "INSERT OR IGNORE INTO operation_parents(operation_id,parent_operation_id,ordinal) VALUES(?1,?2,?3)",
+                    params![v.id().as_str(), p.as_str(), i],
+                )?;
             }
             for (i, r) in v.rewrite_map().iter().enumerate() {
-                c.execute("INSERT OR IGNORE INTO operation_rewrites(operation_id,old_step_id,ordinal) VALUES(?1,?2,?3)",params![v.id().as_str(),r.old_step_id().as_str(),i]).map_err(sql_backend)?;
+                run(
+                    c,
+                    "INSERT OR IGNORE INTO operation_rewrites(operation_id,old_step_id,ordinal) VALUES(?1,?2,?3)",
+                    params![v.id().as_str(), r.old_step_id().as_str(), i],
+                )?;
                 for (j, n) in r.new_step_ids().iter().enumerate() {
-                    c.execute("INSERT OR IGNORE INTO operation_rewrite_targets(operation_id,old_step_id,new_step_id,ordinal) VALUES(?1,?2,?3,?4)",params![v.id().as_str(),r.old_step_id().as_str(),n.as_str(),j]).map_err(sql_backend)?;
+                    run(
+                        c,
+                        "INSERT OR IGNORE INTO operation_rewrite_targets(operation_id,old_step_id,new_step_id,ordinal) VALUES(?1,?2,?3,?4)",
+                        params![v.id().as_str(), r.old_step_id().as_str(), n.as_str(), j],
+                    )?;
                 }
             }
         }
         EntityRecord::Worktree(v) => {
             let created_at_ms =
                 rfc3339_to_epoch_millis(v.created_at().as_str()).map_err(schema_backend)?;
-            c.execute("INSERT OR IGNORE INTO worktrees(worktree_id,store_id,space_id,active_operation_id,checkout_root,filesystem_identity,payload_json,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![v.id().as_str(),v.store_id().as_str(),v.space_id().as_str(),v.active_operation_id().as_str(),v.checkout_root(),v.filesystem_identity(),json(v)?,created_at_ms]).map_err(sql_backend)?;
+            run(
+                c,
+                "INSERT OR IGNORE INTO worktrees(worktree_id,store_id,space_id,active_operation_id,checkout_root,filesystem_identity,payload_json,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    v.id().as_str(),
+                    v.store_id().as_str(),
+                    v.space_id().as_str(),
+                    v.active_operation_id().as_str(),
+                    v.checkout_root(),
+                    v.filesystem_identity(),
+                    json(v)?,
+                    created_at_ms
+                ],
+            )?;
         }
         EntityRecord::Marker(v) => {
-            c.execute("INSERT OR IGNORE INTO markers(marker_id,space_id,target_step_id,marker_kind,created_at,payload_json) VALUES(?1,?2,?3,?4,?5,?6)",params![v.id().as_str(),v.space_id().as_str(),v.target_step_id().as_str(),enum_name(v.kind())?,v.created_at().as_str(),json(v)?]).map_err(sql_backend)?;
+            run(
+                c,
+                "INSERT OR IGNORE INTO markers(marker_id,space_id,target_step_id,marker_kind,created_at,payload_json) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    v.id().as_str(),
+                    v.space_id().as_str(),
+                    v.target_step_id().as_str(),
+                    enum_name(v.kind())?,
+                    v.created_at().as_str(),
+                    json(v)?
+                ],
+            )?;
             for (i, p) in v.proof_ids().iter().enumerate() {
-                c.execute("INSERT OR IGNORE INTO marker_proofs(marker_id,proof_id,ordinal) VALUES(?1,?2,?3)",params![v.id().as_str(),p.as_str(),i]).map_err(sql_backend)?;
+                run(
+                    c,
+                    "INSERT OR IGNORE INTO marker_proofs(marker_id,proof_id,ordinal) VALUES(?1,?2,?3)",
+                    params![v.id().as_str(), p.as_str(), i],
+                )?;
             }
         }
         EntityRecord::Release(v) => {
-            c.execute("INSERT OR IGNORE INTO releases(release_id,space_id,target_step_id,version,created_at,payload_json) VALUES(?1,?2,?3,?4,?5,?6)",params![v.id().as_str(),v.space_id().as_str(),v.target_step_id().as_str(),v.version(),v.created_at().as_str(),json(v)?]).map_err(sql_backend)?;
+            run(
+                c,
+                "INSERT OR IGNORE INTO releases(release_id,space_id,target_step_id,version,created_at,payload_json) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    v.id().as_str(),
+                    v.space_id().as_str(),
+                    v.target_step_id().as_str(),
+                    v.version(),
+                    v.created_at().as_str(),
+                    json(v)?
+                ],
+            )?;
             for (i, p) in v.proof_ids().iter().enumerate() {
-                c.execute("INSERT OR IGNORE INTO release_proofs(release_id,proof_id,ordinal) VALUES(?1,?2,?3)",params![v.id().as_str(),p.as_str(),i]).map_err(sql_backend)?;
+                run(
+                    c,
+                    "INSERT OR IGNORE INTO release_proofs(release_id,proof_id,ordinal) VALUES(?1,?2,?3)",
+                    params![v.id().as_str(), p.as_str(), i],
+                )?;
             }
         }
         EntityRecord::ReleasePublication(v) => {
-            c.execute("INSERT OR IGNORE INTO release_publications(release_publication_id,release_id,space_id,operation_id,published_at,payload_json) VALUES(?1,?2,?3,?4,?5,?6)",params![v.id().as_str(),v.release_id().as_str(),v.space_id().as_str(),v.operation_id().map(|x|x.as_str()),v.published_at().as_str(),json(v)?]).map_err(sql_backend)?;
+            run(
+                c,
+                "INSERT OR IGNORE INTO release_publications(release_publication_id,release_id,space_id,operation_id,published_at,payload_json) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    v.id().as_str(),
+                    v.release_id().as_str(),
+                    v.space_id().as_str(),
+                    v.operation_id().map(|x| x.as_str()),
+                    v.published_at().as_str(),
+                    json(v)?
+                ],
+            )?;
         }
         EntityRecord::StepObservation(v) => {
-            c.execute("INSERT OR IGNORE INTO step_observations(observation_id,step_id,space_id,operation_id,worktree_id,actor_id,device_id,observed_at,capture_reason,payload_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![v.id().as_str(),v.step_id().as_str(),v.space_id().map(|x|x.as_str()),v.operation_id().map(|x|x.as_str()),v.worktree_id().map(|x|x.as_str()),v.actor_id().map(|x|x.as_str()),v.device_id().map(|x|x.as_str()),v.observed_at().as_str(),enum_name(v.capture_reason())?,json(v)?]).map_err(sql_backend)?;
+            run(
+                c,
+                "INSERT OR IGNORE INTO step_observations(observation_id,step_id,space_id,operation_id,worktree_id,actor_id,device_id,observed_at,capture_reason,payload_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    v.id().as_str(),
+                    v.step_id().as_str(),
+                    v.space_id().map(|x| x.as_str()),
+                    v.operation_id().map(|x| x.as_str()),
+                    v.worktree_id().map(|x| x.as_str()),
+                    v.actor_id().map(|x| x.as_str()),
+                    v.device_id().map(|x| x.as_str()),
+                    v.observed_at().as_str(),
+                    enum_name(v.capture_reason())?,
+                    json(v)?
+                ],
+            )?;
         }
     };
     Ok(())
@@ -1465,19 +1625,43 @@ pub(super) fn insert_view_projection(
     let mut edge_ordinal = 0_usize;
     for h in v.layer_heads() {
         for (i, s) in h.step_ids().iter().enumerate() {
-            c.execute("INSERT OR IGNORE INTO repository_view_layer_heads(repository_view_id,layer_id,step_id,ordinal) VALUES(?1,?2,?3,?4)",params![v.id().as_str(),h.layer_id().as_str(),s.as_str(),i]).map_err(sql_backend)?;
+            run(
+                c,
+                "INSERT OR IGNORE INTO repository_view_layer_heads(repository_view_id,layer_id,step_id,ordinal) VALUES(?1,?2,?3,?4)",
+                params![v.id().as_str(), h.layer_id().as_str(), s.as_str(), i],
+            )?;
             edge(c, v.id().as_str(), "view_step", edge_ordinal, s.as_str())?;
             edge_ordinal += 1;
         }
     }
     for (i, m) in v.marker_ids().iter().enumerate() {
-        c.execute("INSERT OR IGNORE INTO repository_view_markers(repository_view_id,marker_id,ordinal) VALUES(?1,?2,?3)",params![v.id().as_str(),m.as_str(),i]).map_err(sql_backend)?;
+        run(
+            c,
+            "INSERT OR IGNORE INTO repository_view_markers(repository_view_id,marker_id,ordinal) VALUES(?1,?2,?3)",
+            params![v.id().as_str(), m.as_str(), i],
+        )?;
     }
     for (i, r) in v.release_ids().iter().enumerate() {
-        c.execute("INSERT OR IGNORE INTO repository_view_releases(repository_view_id,release_id,ordinal) VALUES(?1,?2,?3)",params![v.id().as_str(),r.as_str(),i]).map_err(sql_backend)?;
+        run(
+            c,
+            "INSERT OR IGNORE INTO repository_view_releases(repository_view_id,release_id,ordinal) VALUES(?1,?2,?3)",
+            params![v.id().as_str(), r.as_str(), i],
+        )?;
     }
     for (i, w) in v.worktrees().iter().enumerate() {
-        c.execute("INSERT OR IGNORE INTO repository_view_worktrees(repository_view_id,worktree_id,active_layer_id,base_step_id,materialized_tree_id,status,ordinal) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![v.id().as_str(),w.worktree_id().as_str(),w.active_layer_id().map(|x|x.as_str()),w.base_step_id().map(|x|x.as_str()),w.materialized_tree_id().map(|x|x.as_str()),enum_name(w.status())?,i]).map_err(sql_backend)?;
+        run(
+            c,
+            "INSERT OR IGNORE INTO repository_view_worktrees(repository_view_id,worktree_id,active_layer_id,base_step_id,materialized_tree_id,status,ordinal) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                v.id().as_str(),
+                w.worktree_id().as_str(),
+                w.active_layer_id().map(|x| x.as_str()),
+                w.base_step_id().map(|x| x.as_str()),
+                w.materialized_tree_id().map(|x| x.as_str()),
+                enum_name(w.status())?,
+                i
+            ],
+        )?;
     }
     Ok(())
 }
@@ -1706,7 +1890,8 @@ fn register_compact(
         let name = name
             .to_str()
             .ok_or_else(|| native_backend("pack name is not UTF-8"))?;
-        c.execute(
+        run(
+            c,
             "INSERT INTO cas_packs(name,index_digest,entries,stored_inline,created_at_ms) VALUES(?1,?2,?3,?4,CAST(unixepoch('subsec')*1000 AS INTEGER))",
             params![
                 name,
@@ -1714,8 +1899,7 @@ fn register_compact(
                 i64::try_from(*entries).map_err(native_backend)?,
                 i64::from(publication.inline.is_some())
             ],
-        )
-        .map_err(sql_backend)?;
+        )?;
         let seq = c.last_insert_rowid();
         horizon.pack_seq = Some(seq);
         // Format 8: the clock moves with the pack holding the sequences it
@@ -1723,12 +1907,11 @@ fn register_compact(
         if let Some((from, to)) = publication.history_clock {
             let from = i64::try_from(from).map_err(native_backend)?;
             let to = i64::try_from(to).map_err(native_backend)?;
-            let moved = c
-                .execute(
-                    "UPDATE history_clock SET next_sequence=?2 WHERE singleton=1 AND next_sequence=?1",
-                    params![from, to],
-                )
-                .map_err(sql_backend)?;
+            let moved = run(
+                c,
+                "UPDATE history_clock SET next_sequence=?2 WHERE singleton=1 AND next_sequence=?1",
+                params![from, to],
+            )?;
             if moved != 1 {
                 return Err(StoreError::Corruption {
                     message: "the history clock moved under the batch".into(),
@@ -1738,11 +1921,11 @@ fn register_compact(
         // A small pack's image commits with its registration (council s7
         // Q1): durable with the batch, no file.
         if let Some(image) = &publication.inline {
-            c.execute(
+            run(
+                c,
                 "INSERT INTO cas_pack_inline(pack_seq,image) VALUES(?1,?2)",
                 params![seq, image],
-            )
-            .map_err(sql_backend)?;
+            )?;
         }
         // And its keys row (council s17, B1b).
         let keys = publication
@@ -1765,12 +1948,11 @@ fn register_compact(
             None => None,
         };
         let (file_id, file_length) = file.unzip();
-        let inserted = c
-            .execute(
-                "INSERT OR IGNORE INTO loose_objects(object_id,object_kind,byte_length,file_id,file_byte_length) VALUES(?1,?2,?3,?4,?5)",
-                params![&id[..], kind, length, file_id, file_length],
-            )
-            .map_err(sql_backend)?;
+        let inserted = run(
+            c,
+            "INSERT OR IGNORE INTO loose_objects(object_id,object_kind,byte_length,file_id,file_byte_length) VALUES(?1,?2,?3,?4,?5)",
+            params![&id[..], kind, length, file_id, file_length],
+        )?;
         if inserted == 0 {
             let same: bool = c
                 .query_row(
@@ -1809,10 +1991,15 @@ fn insert_object_rows_compact(
         if super::cas::is_content(kind) {
             continue;
         }
-        let inserted = connection.execute(
+        let inserted = run(
+            connection,
             "INSERT OR IGNORE INTO objects(object_id,object_kind,byte_length,verified,created_at_ms) VALUES(?1,?2,?3,1,CAST(unixepoch('subsec')*1000 AS INTEGER))",
-            params![outcome.object_id.as_str(), kind_name(kind), outcome.bytes_len],
-        ).map_err(sql_backend)?;
+            params![
+                outcome.object_id.as_str(),
+                kind_name(kind),
+                outcome.bytes_len
+            ],
+        )?;
         if inserted == 0 {
             let (existing_kind, length, verified): (String, i64, i64) = connection
                 .query_row(
@@ -1856,7 +2043,11 @@ fn insert_admissions_compact(
         let object = a.object_id();
         // Format 8: every kind by the bitmaps.
         if !all_kinds && !super::cas::is_content(object.kind()) {
-            c.execute("INSERT OR IGNORE INTO space_object_admissions(space_id,object_id,admitted_by_operation_id,admitted_at_ms) VALUES(?1,?2,NULL,CAST(unixepoch('subsec')*1000 AS INTEGER))",params![a.space_id().as_str(),object.as_str()]).map_err(sql_backend)?;
+            run(
+                c,
+                "INSERT OR IGNORE INTO space_object_admissions(space_id,object_id,admitted_by_operation_id,admitted_at_ms) VALUES(?1,?2,NULL,CAST(unixepoch('subsec')*1000 AS INTEGER))",
+                params![a.space_id().as_str(), object.as_str()],
+            )?;
             continue;
         }
         let (ordinals, loose) = catalog.logical_ordinals(object).map_err(cas_backend)?;
@@ -1898,26 +2089,30 @@ fn insert_admissions_compact(
         }
         if loose {
             let id = super::cas::raw_object_digest(object).map_err(cas_backend)?;
-            c.execute(
+            run(
+                c,
                 "INSERT OR IGNORE INTO space_loose_admissions(space_id,object_id) VALUES(?1,?2)",
                 params![a.space_id().as_str(), &id[..]],
-            )
-            .map_err(sql_backend)?;
+            )?;
         }
     }
     for ((space, seq), bitmap) in bitmaps {
-        c.execute(
+        run(
+            c,
             "INSERT INTO space_pack_admissions(space_id,pack_seq,bitmap) VALUES(?1,?2,?3) ON CONFLICT(space_id,pack_seq) DO UPDATE SET bitmap=excluded.bitmap",
             params![space, seq, bitmap],
-        )
-        .map_err(sql_backend)?;
+        )?;
     }
     Ok(())
 }
 
 fn insert_admissions(c: &Connection, b: &WriteBatch) -> Result<()> {
     for a in b.admissions() {
-        c.execute("INSERT OR IGNORE INTO space_object_admissions(space_id,object_id,admitted_by_operation_id,admitted_at_ms) VALUES(?1,?2,NULL,CAST(unixepoch('subsec')*1000 AS INTEGER))",params![a.space_id().as_str(),a.object_id().as_str()]).map_err(sql_backend)?;
+        run(
+            c,
+            "INSERT OR IGNORE INTO space_object_admissions(space_id,object_id,admitted_by_operation_id,admitted_at_ms) VALUES(?1,?2,NULL,CAST(unixepoch('subsec')*1000 AS INTEGER))",
+            params![a.space_id().as_str(), a.object_id().as_str()],
+        )?;
     }
     Ok(())
 }
@@ -1939,7 +2134,16 @@ fn apply_mutations(c: &Connection, b: &WriteBatch, repo: &NativeScmRepository) -
                         target: format!("repository_view:{}", v.space_id()),
                     });
                 }
-                c.execute("INSERT INTO current_repository_views(space_id,generation,repository_view_id,updated_by_transaction_id) VALUES(?1,?2,?3,?4) ON CONFLICT(space_id) DO UPDATE SET generation=excluded.generation,repository_view_id=excluded.repository_view_id,updated_by_transaction_id=excluded.updated_by_transaction_id",params![v.space_id().as_str(),v.new_generation(),v.new_view_id().as_str(),b.transaction_id().as_str()]).map_err(sql_backend)?;
+                run(
+                    c,
+                    "INSERT INTO current_repository_views(space_id,generation,repository_view_id,updated_by_transaction_id) VALUES(?1,?2,?3,?4) ON CONFLICT(space_id) DO UPDATE SET generation=excluded.generation,repository_view_id=excluded.repository_view_id,updated_by_transaction_id=excluded.updated_by_transaction_id",
+                    params![
+                        v.space_id().as_str(),
+                        v.new_generation(),
+                        v.new_view_id().as_str(),
+                        b.transaction_id().as_str()
+                    ],
+                )?;
                 repo.hit(RepositoryFaultPoint::AfterRepositoryViewCas)?;
             }
             StoreMutation::OperationHeads(v) => {
@@ -1959,13 +2163,22 @@ fn apply_mutations(c: &Connection, b: &WriteBatch, repo: &NativeScmRepository) -
                         target: format!("operation_heads:{}", v.space_id()),
                     });
                 }
-                c.execute(
+                run(
+                    c,
                     "DELETE FROM operation_heads WHERE space_id=?1",
                     [v.space_id().as_str()],
-                )
-                .map_err(sql_backend)?;
+                )?;
                 for (i, h) in v.new_head_ids().iter().enumerate() {
-                    c.execute("INSERT INTO operation_heads(space_id,operation_id,ordinal,updated_by_transaction_id) VALUES(?1,?2,?3,?4)",params![v.space_id().as_str(),h.as_str(),i,b.transaction_id().as_str()]).map_err(sql_backend)?;
+                    run(
+                        c,
+                        "INSERT INTO operation_heads(space_id,operation_id,ordinal,updated_by_transaction_id) VALUES(?1,?2,?3,?4)",
+                        params![
+                            v.space_id().as_str(),
+                            h.as_str(),
+                            i,
+                            b.transaction_id().as_str()
+                        ],
+                    )?;
                 }
                 repo.hit(RepositoryFaultPoint::AfterOperationHeadsCas)?;
             }
@@ -1992,7 +2205,15 @@ fn apply_mutations(c: &Connection, b: &WriteBatch, repo: &NativeScmRepository) -
                 .map_err(|e| StoreError::Serialization {
                     message: e.to_string(),
                 })?;
-                c.execute("UPDATE worktrees SET active_operation_id=?1,payload_json=?2 WHERE worktree_id=?3",params![v.new_operation_id().as_str(),payload,v.worktree_id().as_str()]).map_err(sql_backend)?;
+                run(
+                    c,
+                    "UPDATE worktrees SET active_operation_id=?1,payload_json=?2 WHERE worktree_id=?3",
+                    params![
+                        v.new_operation_id().as_str(),
+                        payload,
+                        v.worktree_id().as_str()
+                    ],
+                )?;
                 repo.hit(RepositoryFaultPoint::AfterWorktreeCas)?;
             }
         }
@@ -2377,27 +2598,23 @@ fn gc_roots_complete(c: &Connection, bitmap_admissions: bool) -> Result<bool> {
 }
 
 fn edge(c: &Connection, s: &str, k: &str, i: usize, t: &str) -> Result<()> {
-    let existing: Option<String> = c
-        .query_row(
-            "SELECT target_object_id FROM object_edges WHERE source_object_id=?1 AND edge_kind=?2 AND ordinal=?3",
-            params![s, k, i],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_backend)?;
-    match existing {
-        Some(existing) if existing == t => {}
-        Some(existing) => {
+    let inserted = run(
+        c,
+        "INSERT OR IGNORE INTO object_edges(source_object_id,target_object_id,edge_kind,ordinal) VALUES(?1,?2,?3,?4)",
+        params![s, t, k, i],
+    )?;
+    if inserted == 0 {
+        // An existing edge must have this very target.
+        let existing: String = c
+            .prepare_cached(
+                "SELECT target_object_id FROM object_edges WHERE source_object_id=?1 AND edge_kind=?2 AND ordinal=?3",
+            )
+            .and_then(|mut statement| statement.query_row(params![s, k, i], |row| row.get(0)))
+            .map_err(sql_backend)?;
+        if existing != t {
             return Err(StoreError::Corruption {
                 message: format!("object edge {s}:{k}[{i}] points to {existing}, expected {t}"),
             });
-        }
-        None => {
-            c.execute(
-                "INSERT INTO object_edges(source_object_id,target_object_id,edge_kind,ordinal) VALUES(?1,?2,?3,?4)",
-                params![s, t, k, i],
-            )
-            .map_err(sql_backend)?;
         }
     }
     Ok(())
