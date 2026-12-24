@@ -201,25 +201,39 @@ impl NativeWorkspace {
         // admissions or CAS objects), so an admitted Step's projection is the
         // same for the life of the process: one transition reads the same
         // base and target several times.
-        let key = (
-            self.store_identity().to_owned(),
-            self.metadata_identity().to_owned(),
-            space.clone(),
-            step.clone(),
-        );
         if let Some(cached) = self.memoized_projection(space, step) {
             return Ok(cached);
         }
         let reader = NativeScmReader::new(store)?;
         let projection =
             read_admitted_step_projection(&reader, space, step, Some(store.layout().root()))?;
+        self.memoize_projection(space, step, projection.clone());
+        Ok(projection)
+    }
+
+    /// Keeps the projection of an admitted Step for this process's next
+    /// reads of it.
+    pub(super) fn memoize_projection(
+        &self,
+        space: &SpaceId,
+        step: &StepId,
+        projection: Vec<CheckoutProjectionEntry>,
+    ) {
+        let key = (
+            self.store_identity().to_owned(),
+            self.metadata_identity().to_owned(),
+            space.clone(),
+            step.clone(),
+        );
         if let Ok(mut cache) = projection_cache().lock() {
+            if cache.iter().any(|(known, _)| *known == key) {
+                return;
+            }
             if cache.len() >= 4 {
                 cache.remove(0);
             }
-            cache.push((key, std::sync::Arc::new(projection.clone())));
+            cache.push((key, std::sync::Arc::new(projection)));
         }
-        Ok(projection)
     }
 
     /// Full content verification of exactly the files a transition from

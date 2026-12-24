@@ -376,6 +376,10 @@ impl super::NativeWorkspace {
                     next.bind(&step_root, &base);
                     NextIndex::Ready(next)
                 });
+                // What follows an unchanged capture often reads its base
+                // again (`room new`, `room drop`).
+                let step = super::references::base_step(state)?;
+                self.memoize_projection(state.space.id(), &step, base);
                 return Ok((PreparedSnapshot::unchanged(root), next, None, None));
             }
         }
