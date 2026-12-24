@@ -1,6 +1,7 @@
 mod chunks;
 mod content_acl;
 mod reachable;
+mod uploads;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use layrs_core::scm::{FileManifestId, ObjectId, SpaceId};
@@ -9,6 +10,7 @@ use reachable::{PathClaim, rooted_reachable, rooted_reachable_paths};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use std::collections::{BTreeMap, BTreeSet};
+pub(super) use uploads::UploadQueue;
 
 use super::{
     AuditPurpose, AuthorizationCheck, AuthorizationTarget, CapabilityActor, ClaimResolution,
@@ -65,87 +67,10 @@ impl PgCatalogStore {
                 "CAS catalog binding is incomplete".into(),
             ));
         }
-        let descriptor = &prepared.descriptor;
         self.repository
-            .check_cas_budget(tx, None, std::slice::from_ref(descriptor))
+            .check_cas_budget(tx, None, std::slice::from_ref(&prepared.descriptor))
             .await?;
-        let inserted = sqlx::query(
-            r#"
-            INSERT INTO canonical_objects (
-                object_id, store_id, object_kind, canonical_byte_length,
-                encoded_byte_length, compression, storage_key,
-                verification_state, verified_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,'verified',transaction_timestamp())
-            ON CONFLICT (object_id) DO NOTHING
-            "#,
-        )
-        .bind(descriptor.object_id.as_str())
-        .bind(&prepared.store_id)
-        .bind(object_kind(descriptor.kind))
-        .bind(i64_from_u64(descriptor.canonical_byte_len)?)
-        .bind(i64_from_u64(descriptor.encoded_byte_len)?)
-        .bind(compression(descriptor.compression))
-        .bind(&prepared.storage_key)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected()
-            == 1;
-        let exact: bool = sqlx::query_scalar(
-            r#"
-            SELECT EXISTS (
-                SELECT 1 FROM canonical_objects
-                WHERE object_id=$1 AND store_id=$2 AND object_kind=$3
-                  AND canonical_byte_length=$4 AND encoded_byte_length=$5
-                  AND compression=$6 AND storage_key=$7 AND verification_state='verified'
-            )
-            "#,
-        )
-        .bind(descriptor.object_id.as_str())
-        .bind(&prepared.store_id)
-        .bind(object_kind(descriptor.kind))
-        .bind(i64_from_u64(descriptor.canonical_byte_len)?)
-        .bind(i64_from_u64(descriptor.encoded_byte_len)?)
-        .bind(compression(descriptor.compression))
-        .bind(&prepared.storage_key)
-        .fetch_one(&mut **tx)
-        .await?;
-        if !exact {
-            return Err(V3StoreError::CorruptObject(
-                "ObjectId is already catalogued with different metadata".into(),
-            ));
-        }
-        if descriptor.kind == ObjectKind::Chunk {
-            sqlx::query(
-                r#"
-                INSERT INTO chunks (chunk_id, raw_byte_length, backend_etag)
-                VALUES ($1,$2,$3) ON CONFLICT (chunk_id) DO NOTHING
-                "#,
-            )
-            .bind(descriptor.object_id.as_str())
-            .bind(i64_from_u64(descriptor.canonical_byte_len)?)
-            .bind(&prepared.backend_etag)
-            .execute(&mut **tx)
-            .await?;
-            let exact_chunk: bool = sqlx::query_scalar(
-                r#"
-                SELECT EXISTS (
-                    SELECT 1 FROM chunks
-                    WHERE chunk_id=$1 AND raw_byte_length=$2
-                      AND backend_etag IS NOT DISTINCT FROM $3
-                )
-                "#,
-            )
-            .bind(descriptor.object_id.as_str())
-            .bind(i64_from_u64(descriptor.canonical_byte_len)?)
-            .bind(&prepared.backend_etag)
-            .fetch_one(&mut **tx)
-            .await?;
-            if !exact_chunk {
-                return Err(V3StoreError::CorruptObject(
-                    "Chunk is already catalogued with different metadata".into(),
-                ));
-            }
-        }
+        let inserted = install_objects(tx, std::slice::from_ref(prepared)).await? == 1;
         Ok(if inserted {
             CatalogInstallOutcome::Installed
         } else {
@@ -183,301 +108,6 @@ impl PgCatalogStore {
         .rows_affected()
             == 1)
     }
-
-    /// Bridges a fully verified CAS object into PostgreSQL. All failures that
-    /// could reveal global CAS or cross-Space state collapse to capability
-    /// failure; canonical metadata is installed before Space availability.
-    pub async fn complete_upload(
-        &self,
-        request: CompleteUploadRequest,
-    ) -> V3StoreResult<CompleteUploadOutcome> {
-        if request.principal.principal_id != request.actor.principal_id {
-            return Err(V3StoreError::InvalidCapability);
-        }
-        let descriptor_digest =
-            super::capability::digest_json("layrs.sync.v3/descriptor", &request.descriptor)?;
-        let token_digest = token_digest(&request.capability_token);
-        let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await?;
-        self.repository.lock_cas_budget(&mut tx).await?;
-        super::transaction_store::lock_identity(
-            &mut tx,
-            &request.principal,
-            &request.actor.space_id,
-        )
-        .await?;
-        sqlx::query("SELECT space_id FROM spaces WHERE space_id=$1 FOR UPDATE")
-            .bind(request.actor.space_id.as_str())
-            .execute(&mut *tx)
-            .await?;
-
-        let binding = sqlx::query(
-            r#"
-            SELECT p.status AS principal_status,
-                   s.lifecycle_state,
-                   s.authorization_epoch,
-                   s.current_policy_set_id,
-                   d.store_id AS expected_store_id,
-                   op.expires_at > to_timestamp($10) AS unexpired,
-                   uc.expires_at > to_timestamp($10) AS capability_unexpired,
-                   op.expires_at = uc.expires_at AS expiry_matches,
-                   op.plan_state,
-                   uc.token_digest,
-                   opi.object_kind,
-                   opi.canonical_byte_length,
-                   opi.encoded_byte_length,
-                   opi.compression,
-                   wm.state AS membership_state,
-                   soa.object_id IS NOT NULL AS already_admitted
-            FROM object_plans op
-            JOIN object_plan_items opi
-              ON opi.plan_id = op.plan_id
-             AND opi.object_id = $7
-             AND opi.disposition = 'missing'
-            JOIN upload_capabilities uc
-              ON uc.plan_id = op.plan_id
-             AND uc.item_ordinal = opi.ordinal
-             AND uc.object_id = opi.object_id
-            JOIN spaces s ON s.space_id = op.space_id
-            JOIN workspaces w ON w.workspace_id = s.workspace_id
-            JOIN deployments d ON d.deployment_id = w.deployment_id
-            JOIN principals p ON p.principal_id = op.principal_id
-            JOIN workspace_memberships wm
-              ON wm.workspace_id = s.workspace_id
-             AND wm.principal_id = p.principal_id
-            LEFT JOIN space_object_availability soa
-              ON soa.space_id = op.space_id
-             AND soa.object_id = opi.object_id
-             AND soa.availability_state = 'available'
-            WHERE op.plan_id = $1
-              AND op.space_id = $2
-              AND op.client_id = $3
-              AND op.request_id = $4
-              AND op.principal_id = $5
-              AND op.authorization_epoch = $6
-              AND opi.descriptor_digest = $8
-              AND uc.token_digest = $9
-            FOR UPDATE OF op, uc
-            "#,
-        )
-        .bind(request.actor.plan_id.as_str())
-        .bind(request.actor.space_id.as_str())
-        .bind(request.actor.client_id.as_str())
-        .bind(request.actor.request_id.as_str())
-        .bind(request.actor.principal_id.as_str())
-        .bind(i64_from_u64(request.actor.authorization_epoch)?)
-        .bind(request.descriptor.object_id.as_str())
-        .bind(descriptor_digest.as_str())
-        .bind(&token_digest)
-        .bind(i64_from_u64(request.now_unix_seconds)?)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        let Some(binding) = binding else {
-            return Err(V3StoreError::InvalidCapability);
-        };
-        let epoch: i64 = binding.get("authorization_epoch");
-        if epoch != i64_from_u64(request.actor.authorization_epoch)? {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-        if binding.get::<String, _>("principal_status") != "active"
-            || binding.get::<String, _>("lifecycle_state") != "ready"
-            || binding.get::<String, _>("plan_state") != "finalized"
-            || !binding.get::<bool, _>("unexpired")
-            || !binding.get::<bool, _>("capability_unexpired")
-            || !binding.get::<bool, _>("expiry_matches")
-            || binding.get::<String, _>("membership_state") != "active"
-        {
-            return Err(V3StoreError::InvalidCapability);
-        }
-        verify_stored_descriptor(&binding, &request.descriptor)?;
-        self.repository.capabilities().verify_upload(
-            &request.capability_token,
-            &request.actor,
-            &request.descriptor,
-            u64::try_from(epoch).map_err(|_| V3StoreError::InvalidCapability)?,
-            request.now_unix_seconds,
-        )?;
-
-        let policy_set_id = ObjectId::parse(binding.get::<String, _>("current_policy_set_id"))
-            .map_err(|_| V3StoreError::InvalidCapability)?;
-        require_allowed(
-            self.repository
-                .authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: request.principal.clone(),
-                    action: V3Action::CompleteUpload,
-                    target: AuthorizationTarget::Object {
-                        space_id: request.actor.space_id.clone(),
-                        object_id: request.descriptor.object_id.clone(),
-                    },
-                    policy_set_id,
-                    authorization_epoch: request.actor.authorization_epoch,
-                })
-                .await?,
-        )?;
-
-        self.repository
-            .check_cas_budget(&mut tx, None, std::slice::from_ref(&request.descriptor))
-            .await?;
-        self.repository
-            .check_cas_budget(
-                &mut tx,
-                Some(&request.actor.space_id),
-                std::slice::from_ref(&request.descriptor),
-            )
-            .await?;
-        let prepared = self
-            .repository
-            .cas()
-            .verify_existing(&request.descriptor)
-            .await?;
-        if prepared.descriptor != request.descriptor
-            || prepared.store_id.is_empty()
-            || prepared.storage_key.is_empty()
-            || prepared.store_id != binding.get::<String, _>("expected_store_id")
-        {
-            return Err(V3StoreError::InvalidCapability);
-        }
-
-        let store_id = prepared.store_id;
-        let storage_key = prepared.storage_key;
-        sqlx::query(
-            r#"
-            INSERT INTO canonical_objects (
-                object_id, store_id, object_kind, canonical_byte_length,
-                encoded_byte_length, compression, storage_key,
-                verification_state, verified_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'verified', transaction_timestamp())
-            ON CONFLICT (object_id) DO NOTHING
-            "#,
-        )
-        .bind(request.descriptor.object_id.as_str())
-        .bind(&store_id)
-        .bind(object_kind(request.descriptor.kind))
-        .bind(i64_from_u64(request.descriptor.canonical_byte_len)?)
-        .bind(i64_from_u64(request.descriptor.encoded_byte_len)?)
-        .bind(compression(request.descriptor.compression))
-        .bind(&storage_key)
-        .execute(&mut *tx)
-        .await?;
-
-        let exact: bool = sqlx::query_scalar(
-            r#"
-            SELECT EXISTS (
-                SELECT 1 FROM canonical_objects
-                WHERE object_id = $1 AND store_id = $2 AND object_kind = $3
-                  AND canonical_byte_length = $4 AND encoded_byte_length = $5
-                  AND compression = $6 AND storage_key = $7
-                  AND verification_state = 'verified'
-            )
-            "#,
-        )
-        .bind(request.descriptor.object_id.as_str())
-        .bind(&store_id)
-        .bind(object_kind(request.descriptor.kind))
-        .bind(i64_from_u64(request.descriptor.canonical_byte_len)?)
-        .bind(i64_from_u64(request.descriptor.encoded_byte_len)?)
-        .bind(compression(request.descriptor.compression))
-        .bind(&storage_key)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !exact {
-            return Err(V3StoreError::InvalidCapability);
-        }
-
-        if request.descriptor.kind == ObjectKind::Chunk {
-            sqlx::query(
-                r#"
-                INSERT INTO chunks (chunk_id, raw_byte_length, backend_etag)
-                VALUES ($1, $2, $3)
-                ON CONFLICT (chunk_id) DO NOTHING
-                "#,
-            )
-            .bind(request.descriptor.object_id.as_str())
-            .bind(i64_from_u64(request.descriptor.canonical_byte_len)?)
-            .bind(&prepared.backend_etag)
-            .execute(&mut *tx)
-            .await?;
-            let exact_chunk: bool = sqlx::query_scalar(
-                r#"
-                SELECT EXISTS (
-                    SELECT 1 FROM chunks
-                    WHERE chunk_id=$1 AND raw_byte_length=$2
-                      AND backend_etag IS NOT DISTINCT FROM $3
-                )
-                "#,
-            )
-            .bind(request.descriptor.object_id.as_str())
-            .bind(i64_from_u64(request.descriptor.canonical_byte_len)?)
-            .bind(&prepared.backend_etag)
-            .fetch_one(&mut *tx)
-            .await?;
-            if !exact_chunk {
-                return Err(V3StoreError::InvalidCapability);
-            }
-        }
-
-        if request.descriptor.kind == ObjectKind::FileManifest {
-            let (manifests, _) = super::closure::verified_manifests(
-                &self.repository,
-                &request.actor.space_id,
-                &[&request.descriptor],
-                &mut 0,
-            )
-            .await?;
-            for manifest in manifests {
-                super::closure::insert_manifests(&mut tx, &[&manifest?]).await?;
-            }
-        }
-
-        let availability_inserted = sqlx::query(
-            r#"
-            INSERT INTO space_object_availability (space_id, object_id, availability_state)
-            VALUES ($1, $2, 'available')
-            ON CONFLICT (space_id, object_id) DO NOTHING
-            "#,
-        )
-        .bind(request.actor.space_id.as_str())
-        .bind(request.descriptor.object_id.as_str())
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            == 1;
-        let orphan_promoted = if availability_inserted {
-            false
-        } else {
-            sqlx::query(
-                r#"
-                UPDATE space_object_availability SET availability_state='available'
-                WHERE space_id=$1 AND object_id=$2 AND availability_state='leased_orphan'
-                "#,
-            )
-            .bind(request.actor.space_id.as_str())
-            .bind(request.descriptor.object_id.as_str())
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-                == 1
-        };
-        let is_available: bool = sqlx::query_scalar(
-            "SELECT availability_state='available' FROM space_object_availability WHERE space_id=$1 AND object_id=$2",
-        )
-        .bind(request.actor.space_id.as_str())
-        .bind(request.descriptor.object_id.as_str())
-        .fetch_one(&mut *tx)
-        .await?;
-        if !is_available {
-            return Err(V3StoreError::InvalidCapability);
-        }
-        tx.commit().await?;
-
-        Ok(if availability_inserted || orphan_promoted {
-            CompleteUploadOutcome::Admitted
-        } else {
-            CompleteUploadOutcome::AlreadyAdmitted
-        })
-    }
 }
 
 #[async_trait]
@@ -505,6 +135,108 @@ impl SpaceObjectAvailability for PgCatalogStore {
             .map(|descriptor| stored.get(descriptor.object_id.as_str()) == Some(descriptor))
             .collect())
     }
+}
+
+/// Catalogues verified CAS objects, all or none, and returns how many are new.
+/// One already catalogued must carry the same metadata.
+async fn install_objects(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    prepared: &[PreparedCasObject],
+) -> V3StoreResult<i64> {
+    let lengths = |length: fn(&ObjectDescriptor) -> u64, of: &[&PreparedCasObject]| {
+        of.iter()
+            .map(|object| i64_from_u64(length(&object.descriptor)))
+            .collect::<V3StoreResult<Vec<_>>>()
+    };
+    let ids = |of: &[&PreparedCasObject]| -> Vec<String> {
+        of.iter()
+            .map(|object| object.descriptor.object_id.to_string())
+            .collect()
+    };
+    let objects: Vec<_> = prepared.iter().collect();
+    let mut counts = [0i64; 2];
+    for (count, sql) in counts.iter_mut().zip([
+        r#"
+        WITH installed AS (
+            INSERT INTO canonical_objects (
+                object_id, store_id, object_kind, canonical_byte_length,
+                encoded_byte_length, compression, storage_key,
+                verification_state, verified_at
+            )
+            SELECT *,'verified',transaction_timestamp()
+            FROM UNNEST($1::TEXT[],$2::TEXT[],$3::TEXT[],$4::BIGINT[],$5::BIGINT[],$6::TEXT[],$7::TEXT[])
+            ON CONFLICT (object_id) DO NOTHING RETURNING 1
+        ) SELECT COUNT(*) FROM installed
+        "#,
+        r#"
+        SELECT COUNT(*) FILTER (WHERE (
+            SELECT store_id=i.store_id AND object_kind=i.object_kind
+               AND canonical_byte_length=i.canonical_len AND encoded_byte_length=i.encoded_len
+               AND compression=i.compression AND storage_key=i.storage_key AND verification_state='verified'
+            FROM canonical_objects WHERE object_id=i.object_id
+        ))
+        FROM UNNEST($1::TEXT[],$2::TEXT[],$3::TEXT[],$4::BIGINT[],$5::BIGINT[],$6::TEXT[],$7::TEXT[])
+            AS i(object_id,store_id,object_kind,canonical_len,encoded_len,compression,storage_key)
+        "#,
+    ]) {
+        *count = sqlx::query_scalar(sql)
+            .bind(ids(&objects))
+            .bind(objects.iter().map(|o| o.store_id.as_str()).collect::<Vec<_>>())
+            .bind(objects.iter().map(|o| object_kind(o.descriptor.kind)).collect::<Vec<_>>())
+            .bind(lengths(|d| d.canonical_byte_len, &objects)?)
+            .bind(lengths(|d| d.encoded_byte_len, &objects)?)
+            .bind(objects.iter().map(|o| compression(o.descriptor.compression)).collect::<Vec<_>>())
+            .bind(objects.iter().map(|o| o.storage_key.as_str()).collect::<Vec<_>>())
+            .fetch_one(&mut **tx)
+            .await?;
+    }
+    let [installed, exact] = counts;
+    if exact != objects.len() as i64 {
+        return Err(V3StoreError::CorruptObject(
+            "ObjectId is already catalogued with different metadata".into(),
+        ));
+    }
+    let chunks: Vec<_> = prepared
+        .iter()
+        .filter(|object| object.descriptor.kind == ObjectKind::Chunk)
+        .collect();
+    if chunks.is_empty() {
+        return Ok(installed);
+    }
+    for (count, sql) in counts.iter_mut().zip([
+        r#"
+        WITH installed AS (
+            INSERT INTO chunks (chunk_id, raw_byte_length, backend_etag)
+            SELECT * FROM UNNEST($1::TEXT[],$2::BIGINT[],$3::TEXT[])
+            ON CONFLICT (chunk_id) DO NOTHING RETURNING 1
+        ) SELECT COUNT(*) FROM installed
+        "#,
+        r#"
+        SELECT COUNT(*) FILTER (WHERE (
+            SELECT raw_byte_length=i.byte_length AND backend_etag IS NOT DISTINCT FROM i.etag
+            FROM chunks WHERE chunk_id=i.chunk_id
+        ))
+        FROM UNNEST($1::TEXT[],$2::BIGINT[],$3::TEXT[]) AS i(chunk_id,byte_length,etag)
+        "#,
+    ]) {
+        *count = sqlx::query_scalar(sql)
+            .bind(ids(&chunks))
+            .bind(lengths(|d| d.canonical_byte_len, &chunks)?)
+            .bind(
+                chunks
+                    .iter()
+                    .map(|o| o.backend_etag.as_deref())
+                    .collect::<Vec<_>>(),
+            )
+            .fetch_one(&mut **tx)
+            .await?;
+    }
+    if counts[1] != chunks.len() as i64 {
+        return Err(V3StoreError::CorruptObject(
+            "Chunk is already catalogued with different metadata".into(),
+        ));
+    }
+    Ok(installed)
 }
 
 #[derive(Clone)]

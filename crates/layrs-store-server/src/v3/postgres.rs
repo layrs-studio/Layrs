@@ -41,6 +41,7 @@ pub struct PgV3Repository {
     authorizer: Arc<dyn PolicyAuthorizer>,
     quotas: super::CasQuotas,
     budget_writer: Arc<tokio::sync::Mutex<()>>,
+    uploads: super::catalog::UploadQueue,
 }
 
 impl PgV3Repository {
@@ -57,6 +58,7 @@ impl PgV3Repository {
             authorizer,
             quotas: super::CasQuotas::default(),
             budget_writer: Arc::new(tokio::sync::Mutex::new(())),
+            uploads: Default::default(),
         }
     }
 
@@ -75,6 +77,10 @@ impl PgV3Repository {
 
     pub(crate) async fn cas_budget_writer(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.budget_writer.clone().lock_owned().await
+    }
+
+    pub(super) fn uploads(&self) -> &super::catalog::UploadQueue {
+        &self.uploads
     }
 
     pub fn cas(&self) -> &Arc<dyn CatalogedCas> {
