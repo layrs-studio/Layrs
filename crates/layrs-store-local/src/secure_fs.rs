@@ -352,6 +352,16 @@ impl PinnedDirectory {
         ))
     }
 
+    /// `open_relative_file` for a caller that only reads the bytes.
+    pub(crate) fn open_relative_for_read(&self, relative: &Path) -> io::Result<File> {
+        #[cfg(target_os = "linux")]
+        if let Some(file) = platform::open_file_below(&self.file, relative) {
+            validate_file_metadata(&self.display_path.join(relative), &file.metadata()?)?;
+            return Ok(file);
+        }
+        self.open_relative_file(relative).map(|pinned| pinned.file)
+    }
+
     pub(crate) fn open_relative_file(&self, relative: &Path) -> io::Result<PinnedFile> {
         let mut components = relative.components().peekable();
         let mut directory = self.try_clone()?;
@@ -790,6 +800,30 @@ mod directory_capability_tests {
             );
             assert!(PinnedDirectory::open(&path).is_err(), "{refused}");
         }
+        std::fs::write(root.join("real/child/file"), b"bytes").unwrap();
+        std::os::unix::fs::symlink("file", root.join("real/child/alias")).unwrap();
+        let pinned = PinnedDirectory::open(&root).unwrap();
+        let below = |path: &str| platform::open_file_below(&pinned.file, Path::new(path));
+        assert!(below("real/child/file").is_some());
+        for refused in [
+            "link/child/file",
+            "real/child/alias",
+            "real/../real/child/file",
+            "/etc/passwd",
+            "real/child/absent",
+        ] {
+            assert!(below(refused).is_none(), "{refused}");
+            assert!(
+                pinned.open_relative_for_read(Path::new(refused)).is_err(),
+                "{refused}"
+            );
+        }
+        // A directory opens for reading, and is refused as it is by the walk.
+        assert!(
+            pinned
+                .open_relative_for_read(Path::new("real/child"))
+                .is_err()
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 

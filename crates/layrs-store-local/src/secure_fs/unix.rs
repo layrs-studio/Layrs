@@ -84,6 +84,25 @@ pub(super) fn open_directory_without_links(path: &std::path::Path) -> Option<Fil
     open_without_links(path, O_RDONLY | DIRECTORY_OPEN_FLAGS)
 }
 
+/// Opens the file at `relative` below `directory` for reading, in one call
+/// that refuses a symlink at every component; `None` as above.
+#[cfg(target_os = "linux")]
+pub(super) fn open_file_below(directory: &File, relative: &std::path::Path) -> Option<File> {
+    use std::path::Component;
+    if !relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    open_resolved(
+        directory.as_raw_fd(),
+        relative,
+        O_RDONLY | no_follow_close_exec(),
+        libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_BENEATH,
+    )
+}
+
 /// Whether `path` names an existing object no component of which, itself
 /// included, is a symlink; `false` also when that is unknown. Without
 /// `O_NOFOLLOW`, with which `O_PATH` would open a trailing symlink itself.
@@ -98,17 +117,27 @@ fn open_without_links(path: &std::path::Path, flags: c_int) -> Option<File> {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return None;
     }
+    open_resolved(libc::AT_FDCWD, path, flags, libc::RESOLVE_NO_SYMLINKS)
+}
+
+#[cfg(target_os = "linux")]
+fn open_resolved(
+    directory: RawFd,
+    path: &std::path::Path,
+    flags: c_int,
+    resolve: u64,
+) -> Option<File> {
     let path = c_name(path.as_os_str()).ok()?;
     // SAFETY: `open_how` is plain integers, for which zero is valid.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = flags as u64;
-    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    how.resolve = resolve;
     // SAFETY: `path` is NUL-terminated and `how` outlives the call, which
     // reads exactly the given size of it.
     let fd = unsafe {
         libc::syscall(
             libc::SYS_openat2,
-            libc::AT_FDCWD,
+            directory,
             path.as_ptr(),
             &raw const how,
             std::mem::size_of::<libc::open_how>(),

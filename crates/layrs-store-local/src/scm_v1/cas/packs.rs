@@ -1086,11 +1086,10 @@ impl NativeCas {
         let path = self.objects_dir.join(&relative);
         match self
             .pinned_objects_for_read()?
-            .open_relative_file(&relative)
+            .open_relative_for_read(&relative)
         {
             Ok(file) => {
                 let length = file
-                    .file()
                     .metadata()
                     .map_err(|error| io_error("inspect CAS object", &path, error))?
                     .len();

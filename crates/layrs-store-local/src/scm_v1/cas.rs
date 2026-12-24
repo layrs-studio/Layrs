@@ -799,7 +799,7 @@ impl NativeCas {
                         sync_directory_compatible(staging.sync())
                             .map_err(|error| io_error("sync staging directory", &path, error))?;
                     }
-                    let reread = read_pinned(&mut file, &path)?;
+                    let reread = read_pinned(file.file_mut(), &path)?;
                     if reread != bytes {
                         return Err(CasError::Corruption {
                             kind: object_id.kind(),
@@ -845,7 +845,7 @@ impl NativeCas {
         let mut source = staging
             .open_file(name)
             .map_err(|error| io_error("open staged object", &prepared.path, error))?;
-        let staged = read_pinned(&mut source, &prepared.path)?;
+        let staged = read_pinned(source.file_mut(), &prepared.path)?;
         if staged != prepared.bytes {
             return Err(CasError::Corruption {
                 kind: prepared.kind(),
@@ -1018,7 +1018,7 @@ impl NativeCas {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(io_error("inspect publication target", &target, error)),
         };
-        let stored = read_pinned(&mut existing, &target)?;
+        let stored = read_pinned(existing.file_mut(), &target)?;
         if stored != bytes {
             return Err(CasError::ExistingObjectMismatch {
                 kind: object_id.kind(),
@@ -1069,7 +1069,7 @@ impl NativeCas {
     fn contains_loose(&self, object_id: &StoreObjectId) -> CasResult<bool> {
         let relative = object_relative_path(object_id)?;
         let objects = self.pinned_objects()?;
-        match objects.open_relative_file(&relative) {
+        match objects.open_relative_for_read(&relative) {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(io_error(
@@ -1099,7 +1099,7 @@ impl NativeCas {
         let relative = object_relative_path(object_id)?;
         let path = self.objects_dir.join(&relative);
         let objects = self.pinned_objects_for_read()?;
-        let mut file = match objects.open_relative_file(&relative) {
+        let mut file = match objects.open_relative_for_read(&relative) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(CasError::NotFound {
@@ -1149,7 +1149,7 @@ impl NativeCas {
         let relative = object_relative_path(object_id)?;
         let path = self.objects_dir.join(&relative);
         let objects = self.pinned_objects_for_read()?;
-        let mut file = match objects.open_relative_file(&relative) {
+        let mut file = match objects.open_relative_for_read(&relative) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(CasError::NotFound {
@@ -1160,7 +1160,7 @@ impl NativeCas {
             Err(error) => return Err(io_error("open CAS object", &path, error)),
         };
         if object_id.kind() == StoreObjectKind::ChunkRaw {
-            verify_chunk_stream(file.file_mut(), object_id, &path)
+            verify_chunk_stream(&mut file, object_id, &path)
         } else {
             let bytes = read_pinned(&mut file, &path)?;
             validate_stored_bytes(object_id, &bytes, self.whole_files).map(|_| ())
@@ -1200,7 +1200,7 @@ impl NativeCas {
         let relative = object_relative_path(object_id)?;
         let path = self.objects_dir.join(&relative);
         let objects = self.pinned_objects_for_read()?;
-        let mut file = match objects.open_relative_file(&relative) {
+        let mut file = match objects.open_relative_for_read(&relative) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(CasError::NotFound {
@@ -1210,7 +1210,7 @@ impl NativeCas {
             }
             Err(error) => return Err(io_error("open CAS Chunk", &path, error)),
         };
-        stream_and_verify_chunk(file.file_mut(), object_id, &path, consume)
+        stream_and_verify_chunk(&mut file, object_id, &path, consume)
     }
 
     /// Iteratively checks every physical SCM V1 object without consulting any
@@ -1695,7 +1695,7 @@ impl NativeCas {
         prepared: &PreparedObject,
         target: &Path,
     ) -> CasResult<()> {
-        let bytes = read_pinned(existing, target)?;
+        let bytes = read_pinned(existing.file_mut(), target)?;
         if bytes != prepared.bytes {
             return Err(CasError::ExistingObjectMismatch {
                 kind: prepared.kind(),
@@ -2161,10 +2161,9 @@ impl NativeCas {
         let path = self.objects_dir.join(&relative);
         match self
             .pinned_objects_for_read()?
-            .open_relative_file(&relative)
+            .open_relative_for_read(&relative)
         {
             Ok(file) => file
-                .file()
                 .metadata()
                 .map(|metadata| Some(metadata.len()))
                 .map_err(|error| io_error("inspect CAS object", &path, error)),
@@ -2238,15 +2237,13 @@ fn contained_name<'a>(parent: &Path, path: &'a Path) -> CasResult<&'a OsStr> {
         .ok_or_else(|| CasError::InvalidStagingPath(path.to_path_buf()))
 }
 
-fn read_pinned(file: &mut PinnedFile, path: &Path) -> CasResult<Vec<u8>> {
-    let file = file.file_mut();
+fn read_pinned(file: &mut fs::File, path: &Path) -> CasResult<Vec<u8>> {
     const MAX_CANONICAL_BYTES: u64 = 64 * 1024 * 1024;
-    if file
+    let length = file
         .metadata()
         .map_err(|e| io_error("stat object", path, e))?
-        .len()
-        > MAX_CANONICAL_BYTES
-    {
+        .len();
+    if length > MAX_CANONICAL_BYTES {
         return Err(io_error(
             "read object",
             path,
@@ -2258,7 +2255,7 @@ fn read_pinned(file: &mut PinnedFile, path: &Path) -> CasResult<Vec<u8>> {
     }
     file.seek(SeekFrom::Start(0))
         .map_err(|error| io_error("seek object", path, error))?;
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(length as usize);
     file.take(MAX_CANONICAL_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| io_error("read object", path, error))?;
