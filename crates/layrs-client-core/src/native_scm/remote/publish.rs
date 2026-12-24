@@ -159,24 +159,47 @@ impl NativeRemote {
     ) -> RemoteResult<()> {
         let descriptors: Vec<_> = objects.keys().cloned().collect();
         for descriptors in descriptors.chunks(UPLOAD_BATCH) {
-            let plan = self.object_plan(binding, descriptors.to_vec())?;
-            let missing = plan.upload_capabilities.iter();
-            graph.hold(
-                workspace,
-                missing.filter_map(|capability| match &objects[&capability.descriptor] {
-                    StoreObjectId::ChunkRaw(id) => Some(id),
-                    _ => None,
-                }),
-            )?;
-            overlapped(
-                self.transfer_timeout,
-                &plan.upload_capabilities,
-                |capability| capability.descriptor.encoded_byte_len,
-                |capability| {
-                    self.upload(capability, graph.encoded(&objects[&capability.descriptor])?)
-                },
-                Ok,
-            )?;
+            let mut stopped = None;
+            loop {
+                let plan = self.object_plan(binding, descriptors.to_vec())?;
+                let missing = &plan.upload_capabilities;
+                match stopped {
+                    Some((before, error)) if missing.len() >= before => return Err(error),
+                    _ => (),
+                }
+                graph.hold(
+                    workspace,
+                    missing.iter().filter_map(|capability| {
+                        match &objects[&capability.descriptor] {
+                            StoreObjectId::ChunkRaw(id) => Some(id),
+                            _ => None,
+                        }
+                    }),
+                )?;
+                let sent = overlapped(
+                    self.transfer_timeout,
+                    missing,
+                    |capability| capability.descriptor.encoded_byte_len,
+                    |capability| {
+                        self.upload(capability, graph.encoded(&objects[&capability.descriptor])?)
+                    },
+                    Ok,
+                );
+                match sent {
+                    Ok(()) => break,
+                    // A slow link outlasts a plan, which then refuses what it
+                    // granted (403 when it ends during a request). A new one
+                    // grants the rest, as long as each brings some objects in.
+                    Err(
+                        error @ NativeRemoteError::Service {
+                            status: 403 | 404, ..
+                        },
+                    ) => {
+                        stopped = Some((missing.len(), error));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
         Ok(())
     }

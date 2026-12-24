@@ -1,4 +1,4 @@
-//! Uploads over a slow link, next to a compaction.
+//! Uploads over a slow link, through plans that end, next to a compaction.
 use super::*;
 use crate::native_scm::remote::test_server::*;
 use std::sync::{Arc, Mutex};
@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 struct Server {
     plans: usize,
     held: BTreeSet<ObjectId>,
+    /// How many of these an earlier plan brought in.
+    before: usize,
     /// The object each token of the last plan is for.
     granted: BTreeMap<String, ObjectId>,
 }
@@ -14,6 +16,7 @@ impl Server {
     fn plan(&mut self, request: &Request) -> Answer {
         let plan: ObjectPlanRequest = serde_json::from_slice(&request.body).unwrap();
         self.plans += 1;
+        self.before = self.held.len();
         let (present, missing): (Vec<_>, Vec<_>) = plan
             .objects
             .into_iter()
@@ -120,6 +123,38 @@ fn uploads_that_share_a_slow_link_end_within_the_timeout_of_one() {
     sent.unwrap();
     let server = server.lock().unwrap();
     assert_eq!((server.held.len(), server.plans), (objects, 3));
+}
+
+#[test]
+fn a_plan_that_ends_is_followed_by_one_for_the_objects_still_missing() {
+    // Every fourth upload finds its plan ended, before or during its body.
+    let ending = |_: &NativeWorkspace, server: &Server, _: &Request| {
+        (server.held.len() - server.before >= 3).then(|| match server.plans % 2 {
+            0 => refused("404 Not Found", "transfer_unavailable"),
+            _ => refused("403 Forbidden", "forbidden"),
+        })
+    };
+    let (sent, server, objects) = upload_all(small_files(20), SOON, ending);
+    sent.unwrap();
+    let server = server.lock().unwrap();
+    assert_eq!(server.held.len(), objects);
+    assert!(server.plans > objects / 3, "{} plans", server.plans);
+}
+
+#[test]
+fn a_plan_that_brings_nothing_in_is_the_last_one() {
+    for (status, code) in [
+        ("404 Not Found", "transfer_unavailable"),
+        ("403 Forbidden", "forbidden"),
+    ] {
+        let refuse =
+            move |_: &NativeWorkspace, _: &Server, _: &Request| Some(refused(status, code));
+        let (sent, server, _) = upload_all(small_files(20), SOON, refuse);
+        let error = sent.unwrap_err();
+        assert!(matches!(&error, NativeRemoteError::Service { code: found, .. } if found == code));
+        let server = server.lock().unwrap();
+        assert_eq!((server.held.len(), server.plans), (0, 2));
+    }
 }
 
 #[test]
