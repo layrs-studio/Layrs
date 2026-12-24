@@ -2,6 +2,7 @@ use super::*;
 
 /// Traverses typed repository roots as well as content edges. Path components
 /// accumulate through hierarchical Trees; a basename elsewhere never matches.
+/// A claimed path is only searched below its own ancestors.
 pub(super) async fn rooted_reachable(
     pool: &sqlx::PgPool,
     space: &SpaceId,
@@ -33,7 +34,8 @@ pub(super) async fn rooted_reachable(
             FROM reachable parent JOIN edges edge ON edge.source=parent.object_id
             JOIN space_object_availability a ON a.space_id=$1 AND a.object_id=edge.target AND a.availability_state='available'
             JOIN canonical_objects o ON o.object_id=edge.target AND o.verification_state='verified'
-            WHERE parent.depth<256
+            WHERE parent.depth<256 AND ($4::TEXT IS NULL OR edge.component IS NULL
+                OR starts_with($4 || '/', CASE WHEN parent.repo_path='' THEN '' ELSE parent.repo_path || '/' END || edge.component || '/'))
         )
         SELECT CASE WHEN $5::BOOLEAN THEN EXISTS (
             SELECT 1 FROM reachable r JOIN canonical_object_edges e ON e.source_object_id=r.object_id
