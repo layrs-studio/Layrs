@@ -5,6 +5,7 @@ import {
   AccountsPanel,
   AutomationsPanel,
   InvitationInbox,
+  MembersPanel,
   ProjectActivity,
   ProtectionsPanel,
   ServiceAccountsPanel,
@@ -71,4 +72,12 @@ export function mountLayerPanels(host: HTMLElement) {
     createElement(AccessPanel, { ...shared, self: { principalId: "principal:alice", displayName: "Alice" }, canChange: true, loadContext, loadPage }),
   ));
   return { answer: (layer: string) => ["protection", "access"].forEach((panel) => answers.get(`${panel} ${layer}`)?.()) };
+}
+
+/** The members of a project whose only administrator cannot change their own role. */
+export function mountOwnMembership(host: HTMLElement) {
+  const self = { principalId: "principal:alice", displayName: "Alice", kind: "account" };
+  createRoot(host).render(createElement(ToastProvider, null, createElement(MembersPanel, {
+    directory: { ...directory, members: [self], error: "" }, administration: async () => { throw new Error("unexpected"); }, projectName: "Démo", self,
+  })));
 }

@@ -282,3 +282,14 @@ test("a Layer chosen while another is read shows its own protection and paths", 
   await expect(host.getByLabel("Approbations humaines requises")).toHaveValue("1");
   await expect(host.getByRole("button", { name: "draft.txt" })).toBeVisible();
 });
+
+test("the reason of an unavailable button at the right edge does not widen the page", async ({ page }) => {
+  await page.goto(projectPath("team"));
+  await page.evaluate(async (moduleUrl) => {
+    const host = document.querySelector("#layrs-main")!.appendChild(document.createElement("div"));
+    host.className = "layrs-page";
+    (await import(/* @vite-ignore */ moduleUrl)).mountOwnMembership(host);
+  }, teamPanelsHarnessModule);
+  await expect(page.getByRole("button", { name: "Changer le rôle" })).toHaveAttribute("aria-disabled", "true");
+  expect(await page.locator("#layrs-main").evaluate((main) => main.scrollWidth - main.clientWidth)).toBe(0);
+});
