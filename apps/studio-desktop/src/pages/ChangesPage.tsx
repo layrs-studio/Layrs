@@ -22,13 +22,13 @@ import {
   Link,
   Menu,
   PageHeader,
+  RelativeTime,
   SegmentedControl,
   SelectField,
   StatusDot,
   Switch,
   diffStats,
   formatBytes,
-  formatRelativeTime,
   navigate,
   segment,
   useToast,
@@ -160,7 +160,7 @@ export function ChangesPage() {
                   </span>
                 </StatusDot>
                 <span className="changes__auto-meta">
-                  {lastCapture ? `Dernière capture ${formatRelativeTime(lastCapture.observedAt)}` : own?.baseStepId ? "État capturé disponible" : "Aucune capture pour l’instant"}
+                  {lastCapture ? <>Dernière capture <RelativeTime value={lastCapture.observedAt} /></> : own?.baseStepId ? "État capturé disponible" : "Aucune capture pour l’instant"}
                 </span>
               </div>
             </div>

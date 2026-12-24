@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { nativeCheckoutKind, nativeWorkspace } from "../tauri";
 import type { RewriteSummary } from "./RewriteImpact";
 import { rememberProject } from "./recents";
+import { reuse } from "./reuse";
 
 export type WorkspaceRequest = { action: string; [key: string]: unknown };
 
@@ -123,7 +124,9 @@ export function WorkspaceProvider({ root, children }: { root: string; children: 
   const [preview, setPreview] = useState<PendingPreview | null>(null);
   const running = useRef(false);
   const foregroundRevision = useRef(0);
-  const idle = useRef({ signature: "", since: 0 });
+  const shown = useRef<Snapshot | null>(null);
+  /** `changes` is undefined until a tick has seen the files. */
+  const idle = useRef<{ changes?: Snapshot["changes"]; since: number }>({ since: 0 });
   const mergeDrafts = useRef(new Map<string, unknown>());
 
   const setForeground = useCallback((label: string | null) => {
@@ -132,11 +135,16 @@ export function WorkspaceProvider({ root, children }: { root: string; children: 
     setBusy(label);
   }, []);
 
+  const show = useCallback((next: Snapshot) => {
+    shown.current = reuse(shown.current, next);
+    setData(shown.current);
+  }, []);
+
   const accept = useCallback((next: Snapshot) => {
-    setData(next);
-    idle.current = { signature: "", since: 0 };
+    show(next);
+    idle.current = { since: 0 };
     rememberProject({ root, name: next.state.space.name, kind: "complete" });
-  }, [root]);
+  }, [root, show]);
 
   const run = useCallback(
     async (request: WorkspaceRequest, label: string) => {
@@ -254,13 +262,13 @@ export function WorkspaceProvider({ root, children }: { root: string; children: 
       const revision = foregroundRevision.current;
       let capturing = false;
       try {
-        let next = await nativeWorkspace<Snapshot>(root, { action: "status" });
+        const reply = await nativeWorkspace<Snapshot>(root, { action: "status" });
         if (disposed || revision !== foregroundRevision.current || running.current) return;
-        const signature = JSON.stringify(next.changes);
+        let next = reuse(shown.current, reply);
         const now = Date.now();
         const own = next.state.view.worktrees.find((w) => w.worktreeId === next.state.worktree.worktreeId);
         const settings = next.state.layers.find((l) => l.layerId === own?.activeLayerId)?.settings;
-        if (signature !== idle.current.signature) idle.current = { signature, since: now };
+        if (next.changes !== idle.current.changes) idle.current = { changes: next.changes, since: now };
         else if (
           own?.status === "ready" &&
           automatic &&
@@ -273,9 +281,9 @@ export function WorkspaceProvider({ root, children }: { root: string; children: 
           setForeground("Capture automatique…");
           setAutoActivity("capturing");
           next = await nativeWorkspace<Snapshot>(root, { action: "captureAutomatic" });
-          idle.current = { signature: "", since: 0 };
+          idle.current = { since: 0 };
         }
-        if (!disposed) setData(next);
+        if (!disposed) show(next);
       } catch (cause) {
         if (!disposed && (capturing || revision === foregroundRevision.current)) setError(String(cause));
       } finally {
@@ -291,7 +299,7 @@ export function WorkspaceProvider({ root, children }: { root: string; children: 
       window.clearInterval(timer);
     };
     // Only the presence of `data` gates the loop; its content is re-read each tick.
-  }, [root, kind, Boolean(data), automatic, preview, setForeground]);
+  }, [root, kind, Boolean(data), automatic, preview, setForeground, show]);
 
   const own = data?.state.view.worktrees.find((w) => w.worktreeId === data.state.worktree.worktreeId);
   const activeLayer = data?.state.layers.find((l) => l.layerId === own?.activeLayerId);

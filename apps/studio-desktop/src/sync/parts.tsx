@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { CloudDownload, CloudUpload, Plug, RefreshCw } from "lucide-react";
-import { Badge, Banner, Button, Spinner, StatusDot, formatDateTime, formatRelativeTime, navigate, segment, type Tone } from "@layrs/ui";
+import { Badge, Banner, Button, RelativeTime, Spinner, StatusDot, formatDateTime, navigate, segment, type Tone } from "@layrs/ui";
 import { useProjection } from "../app/projection";
 import { useRemote, type Notice, type Session, type Transfer } from "../app/remote";
 import { hostOf, type ActivityEntry, type ActivityOutcome } from "../app/serverMemory";
@@ -154,7 +154,7 @@ export function ActivityList({ entries, limit }: { entries: ActivityEntry[]; lim
               {!limit && entry.steps.length > 1 && <p className="sync-activity__steps">Étapes observées : {entry.steps.join(" → ")}</p>}
             </div>
             <time dateTime={entry.startedAt} title={formatDateTime(entry.startedAt)}>
-              {formatRelativeTime(entry.startedAt)}
+              <RelativeTime value={entry.startedAt} />
             </time>
           </li>
         );

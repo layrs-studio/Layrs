@@ -41,6 +41,7 @@ export type { DiffMode } from "./components/DiffView";
 export { diffStats, inlineRows, sideBySideRows } from "./components/diff-model";
 export type { DiffLine, DiffStats } from "./components/diff-model";
 export { formatBytes, formatDateTime, formatRelativeTime } from "./foundation/format";
+export { RelativeTime } from "./components/RelativeTime";
 export { AppearanceSettings } from "./pages/AppearanceSettings";
 export type * from "./api/catalog-types";
 export * from "./team";

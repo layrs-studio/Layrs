@@ -1,4 +1,4 @@
-import { formatDateTime, formatRelativeTime } from "../foundation/format";
+import { formatDateTime } from "../foundation/format";
 
 const POSTGRES = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(\.\d+)?([+-]\d{2})(?::?(\d{2}))?$/;
 
@@ -22,8 +22,4 @@ export function timeOf(value: string | null | undefined) {
 /** "30 sept. 2026, 20:12", or the raw text when unreadable. */
 export function when(value: string | null | undefined) {
   return value ? formatDateTime(normalizeTime(value)) : "—";
-}
-
-export function ago(value: string | null | undefined) {
-  return value ? formatRelativeTime(normalizeTime(value)) : "—";
 }

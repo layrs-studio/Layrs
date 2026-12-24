@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Check, ExternalLink, Mail } from "lucide-react";
 import { Button } from "../components/Button";
 import { Badge, Banner, EmptyState, Loading } from "../components/Feedback";
+import { RelativeTime } from "../components/RelativeTime";
 import { useToast } from "../components/Toast";
-import { ago, when } from "./time";
+import { normalizeTime, when } from "./time";
 import { ConfirmDialog, type Confirmation } from "./ConfirmDialog";
 import { invitationStatus } from "./InvitationsPanel";
 import { eventLabels, memberRoles, type Invitation, type InvitationPage, type NoticePage, type Notice, type TeamTransport } from "./types";
@@ -247,7 +248,7 @@ export function ProjectActivity({
                     {eventLabels[item.kind] ?? item.kind}
                     {fresh && <Badge tone="accent">Non lu</Badge>}
                   </p>
-                  <p className="team-row__meta">{ago(item.createdAt)}</p>
+                  <p className="team-row__meta">{item.createdAt ? <RelativeTime value={normalizeTime(item.createdAt)} /> : "—"}</p>
                 </div>
                 {validReviewContext(item.reviewContext) && onOpenReview && (
                   <div className="team-row__aside">

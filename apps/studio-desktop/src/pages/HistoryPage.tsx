@@ -8,12 +8,12 @@ import {
   EmptyState,
   Loading,
   PageHeader,
+  RelativeTime,
   SelectField,
   Tabs,
   TechnicalId,
   TextField,
   formatDateTime,
-  formatRelativeTime,
   useLocation,
 } from "@layrs/ui";
 import { useWorkspace } from "../app/workspace";
@@ -199,7 +199,7 @@ function CaptureHistory({ initialPath, locked }: { initialPath: string; locked: 
           {first ? (
             <p className="history-row__meta">
               <time dateTime={first.observedAt} title={formatDateTime(first.observedAt)}>
-                {formatRelativeTime(first.observedAt)}
+                <RelativeTime value={first.observedAt} />
               </time>{" "}
               · {actorName(first.actorId)}
               {seen.length > 1 && ` · ${seen.length} observations`}
@@ -393,7 +393,7 @@ function OperationHistory({ locked }: { locked: boolean }) {
                   <p className="history-row__title">{item.summary}</p>
                   <p className="history-row__meta">
                     <time dateTime={item.createdAt} title={formatDateTime(item.createdAt)}>
-                      {formatRelativeTime(item.createdAt)}
+                      <RelativeTime value={item.createdAt} />
                     </time>
                   </p>
                   <details className="merge__technical">

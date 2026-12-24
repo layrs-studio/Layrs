@@ -3,8 +3,9 @@ import { Mail, UserPlus } from "lucide-react";
 import { Button } from "../components/Button";
 import { Avatar, Badge, Banner, EmptyState, Loading } from "../components/Feedback";
 import { SelectField } from "../components/Field";
+import { RelativeTime } from "../components/RelativeTime";
 import { useToast } from "../components/Toast";
-import { ago, when } from "./time";
+import { normalizeTime, when } from "./time";
 import { ConfirmDialog, type Confirmation } from "./ConfirmDialog";
 import { FormDialog } from "./FormDialog";
 import { PersonPicker } from "./PersonPicker";
@@ -117,7 +118,7 @@ export function InvitationsPanel({
                   <p className="team-row__title">{name}</p>
                   <p className="team-row__meta">
                     {item.role === "auditor" ? "Lecture seule" : "Membre"} · invitée par {personName(directory.people, item.inviterPrincipalId)}
-                    {item.createdAt && ` · ${ago(item.createdAt)}`}
+                    {item.createdAt && <> · <RelativeTime value={normalizeTime(item.createdAt)} /></>}
                   </p>
                   <p className="team-row__meta">
                     {item.state === "pending" ? `Expire le ${when(item.expiresAt)}` : item.decidedAt ? `Décision le ${when(item.decidedAt)}` : `Expirait le ${when(item.expiresAt)}`}

@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { Check, Copy, Lock } from "lucide-react";
 import { Button } from "../components/Button";
 import { Banner, Skeleton, TechnicalId, useDelayedFlag } from "../components/Feedback";
-import { formatDateTime, formatRelativeTime } from "../foundation/format";
+import { RelativeTime } from "../components/RelativeTime";
+import { formatDateTime } from "../foundation/format";
 import { explainCollabError, type CollabErrorInfo } from "./model";
 
 /** Error that says what failed, what is kept and what to do; the code stays in details. */
@@ -84,7 +85,7 @@ export function When({ value }: { value: string | null | undefined }) {
   if (!value) return <span>date inconnue</span>;
   return (
     <time dateTime={value} title={formatDateTime(value)}>
-      {formatRelativeTime(value)}
+      <RelativeTime value={value} />
     </time>
   );
 }
