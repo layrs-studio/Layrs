@@ -233,3 +233,57 @@ fn altered_candidate_backup_and_journal_refuse_resume_preserving_live_database()
     }
     resume_metadata_compaction(&f.0).unwrap();
 }
+
+/// Flips one bit of a file of the compaction at `point`.
+struct Alter<'a> {
+    point: CompactionFaultPoint,
+    fixture: &'a Fixture,
+    backup_file: Option<&'static str>,
+}
+impl CompactionFaults for Alter<'_> {
+    fn check(&self, point: CompactionFaultPoint) -> CompactionResult<()> {
+        if point != self.point {
+            return Ok(());
+        }
+        let path = match self.backup_file {
+            None => self.fixture.database(),
+            Some(name) => {
+                let backups = self.fixture.0.join("metadata/repair-backups");
+                let directory = fs::read_dir(backups)?.next().unwrap()?;
+                directory.path().join(name)
+            }
+        };
+        let mut bytes = fs::read(&path)?;
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        Ok(fs::write(path, bytes)?)
+    }
+}
+
+#[test]
+fn a_file_altered_after_its_check_stops_the_compaction() {
+    for (point, backup_file) in [
+        (CompactionFaultPoint::JournalDurable, Some("before.sqlite3")),
+        (
+            CompactionFaultPoint::JournalDurable,
+            Some("compacted.sqlite3"),
+        ),
+        (CompactionFaultPoint::DatabasePublished, None),
+    ] {
+        let fixture = &Fixture::new();
+        fixture.inflate();
+        let before = fs::read(fixture.database()).unwrap();
+        let faults = Alter {
+            point,
+            fixture,
+            backup_file,
+        };
+        assert!(compact_metadata_with_faults(&fixture.0, &faults).is_err());
+        if backup_file.is_some() {
+            assert_eq!(fs::read(fixture.database()).unwrap(), before);
+        }
+        // The journal still fences the Store, and no resume accepts the file.
+        assert!(scm_v1::open(&fixture.0).is_err());
+        assert!(resume_metadata_compaction(&fixture.0).is_err());
+    }
+}

@@ -103,13 +103,13 @@ fn compact_metadata_impl(
     )?;
     drop(source);
     database::prepare_candidate(&candidate)?;
+    let after_hash = journal::file_hash(&candidate)?;
     let reader = sqlite::open_read_only(&candidate, Duration::from_secs(2))?;
     sqlite::validate_store_identity(&reader, store.store_id())?;
     if database::snapshot(&reader)? != original {
         return Err("compaction changed logical rows".into());
     }
     drop(reader);
-    let after_hash = journal::file_hash(&candidate)?;
     let report = MetadataCompactionReport {
         schema_version: "layrs.metadata-compaction.v1".into(),
         store_id: store.store_id().clone(),
@@ -134,7 +134,7 @@ fn compact_metadata_impl(
     };
     journal::publish(layout, &record)?;
     faults.check(CompactionFaultPoint::JournalDurable)?;
-    finish(layout, &record, faults, audit)
+    finish(layout, &record, faults, audit, true)
 }
 
 /// Resumes a journaled physical replacement. An altered database, backup or
@@ -174,28 +174,37 @@ fn resume_metadata_compaction_impl(
     if record.report.store_id != id {
         return Err("compaction journal belongs to another Store".into());
     }
-    finish(&layout, &record, &NoFaults, audit)
+    finish(&layout, &record, &NoFaults, audit, false)
 }
 
+/// `checked`: this call read every row of the source and of the candidate,
+/// each hashed before that. The BLAKE3 of the backup, of the candidate and of
+/// the published file, all compared below, then prove theirs; a resumed
+/// compaction reads the rows of each again.
 fn finish(
     layout: &super::NativeStoreLayout,
     record: &journal::Journal,
     faults: &dyn CompactionFaults,
     audit: Option<&super::worktree_audit::AuditedWorktreeStore>,
+    checked: bool,
 ) -> CompactionResult<MetadataCompactionReport> {
+    let verify_rows = |path: &Path| match checked {
+        true => Ok(()),
+        false => database::verify(path, &record.report),
+    };
     if let Some(audit) = audit {
         audit.validate(layout, &record.report.store_id)?;
     }
     journal::validate(layout, record)?;
     let backup = record.report.backup_directory.join("before.sqlite3");
-    database::verify(&backup, &record.report)?;
+    verify_rows(&backup)?;
     let current = journal::file_hash(layout.sqlite_path())?;
     if current != record.after_hash && current == record.before_hash {
         let candidate = record.report.backup_directory.join("compacted.sqlite3");
         if journal::file_hash(&candidate)? != record.after_hash {
             return Err("compaction candidate hash changed".into());
         }
-        database::verify(&candidate, &record.report)?;
+        verify_rows(&candidate)?;
         database::require_empty_sidecars(layout.sqlite_path())?;
         super::format::atomic_replace(&candidate, layout.sqlite_path())?;
         sync_directory(record.report.backup_directory.as_path())?;
@@ -207,7 +216,10 @@ fn finish(
     if let Some(audit) = audit {
         audit.validate(layout, &record.report.store_id)?;
     }
-    database::verify(layout.sqlite_path(), &record.report)?;
+    if journal::file_hash(layout.sqlite_path())? != record.after_hash {
+        return Err("compaction published database differs".into());
+    }
+    verify_rows(layout.sqlite_path())?;
     journal::complete(layout, record)?;
     faults.check(CompactionFaultPoint::CompletionDurable)?;
     if let Some(audit) = audit {
