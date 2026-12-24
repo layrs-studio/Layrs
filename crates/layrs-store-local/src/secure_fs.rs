@@ -341,6 +341,29 @@ impl PinnedDirectory {
         platform::remove_empty_directory_at(&self.file, name)
     }
 
+    /// Deletes everything inside this folder, through it, never following a
+    /// link: a folder that took its path since only lends names to look for.
+    #[cfg(unix)]
+    fn empty(&self) -> io::Result<()> {
+        for entry in fs::read_dir(&self.display_path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let removed = if entry.file_type()?.is_dir() {
+                self.open_child(&name).and_then(|child| {
+                    child.empty()?;
+                    platform::remove_empty_directory_at(&self.file, &name)
+                })
+            } else {
+                self.unlink_file(&name)
+            };
+            match removed {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn existing_parent(
         &self,
         relative: &Path,
@@ -627,6 +650,18 @@ pub(crate) fn basic_times(file: &File) -> io::Result<(i64, i64, u32)> {
     platform::basic_times(file)
 }
 
+/// Deletes everything inside the folder of `identity` at `path`, which stays.
+/// `false`, with nothing deleted, if another folder is there.
+#[cfg(unix)]
+pub fn empty_folder(path: &Path, identity: &str) -> io::Result<bool> {
+    let folder = PinnedDirectory::open(path)?;
+    if folder.identity_token() != identity {
+        return Ok(false);
+    }
+    folder.empty()?;
+    Ok(true)
+}
+
 fn validate_name(name: &OsStr) -> io::Result<()> {
     let mut components = Path::new(name).components();
     if matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none() {
@@ -884,6 +919,34 @@ mod directory_capability_tests {
                 .is_err()
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emptying_a_folder_never_touches_the_one_that_took_its_path() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("layrs-empty-{}", std::process::id()));
+        let (path, moved) = (root.join("folder"), root.join("moved"));
+        let fill = || {
+            fs::create_dir_all(path.join("sub")).unwrap();
+            fs::write(path.join("sub/file"), b"bytes").unwrap();
+            std::os::unix::fs::symlink(&root, path.join("link")).unwrap();
+        };
+        fill();
+        let folder = PinnedDirectory::open(&path).unwrap();
+        fs::rename(&path, &moved).unwrap();
+        fill();
+        folder.empty().unwrap();
+        assert_eq!(fs::read(path.join("sub/file")).unwrap(), b"bytes");
+        assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
+
+        assert!(!empty_folder(&path, &folder.identity_token()).unwrap());
+        assert!(path.join("sub/file").exists());
+        let identity = PinnedDirectory::open(&path).unwrap().identity_token();
+        assert!(empty_folder(&path, &identity).unwrap());
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

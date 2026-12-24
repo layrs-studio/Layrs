@@ -11,6 +11,8 @@ mod lock;
 pub mod perf;
 pub mod projection;
 pub mod scm_v1;
+#[cfg(unix)]
+pub use secure_fs::empty_folder;
 pub use secure_fs::{keep_standard_handles_private, private_spool_file, reserve_descriptors};
 mod secure_fs;
 

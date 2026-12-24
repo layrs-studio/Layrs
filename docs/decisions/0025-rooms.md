@@ -240,14 +240,15 @@ Garde-fous :
   n'est retiré qu'ensuite : un refus remet le dossier à sa place et garde la
   Room. Une retraite publiée puis en échec (synchronisation des métadonnées)
   reste acquise : le dossier reste à côté et le `drop` demande d'être
-  relancé. Le dossier est enfin effacé par un processus détaché, qui vérifie
-  son identité juste avant chaque suppression. Sous Windows, il le tient
-  ouvert sans partage de suppression de cette vérification jusqu'à ce que
-  son contenu soit effacé : il ne peut être ni renommé ni remplacé, et seul
-  un dossier vide est ensuite retiré par son chemin. Unix ne permet pas de
-  retenir le nom d'un dossier : la purge s'y fie au nom privé du dossier mis
-  à côté. Si un handle ouvert empêche
-  le renommage, rien n'est effacé et le `drop` échoue. Un `drop` interrompu
+  relancé. Le dossier est enfin effacé par un processus détaché, qui l'ouvre
+  et vérifie son identité avant d'effacer son contenu. Sous Windows, il le
+  tient ouvert sans partage de suppression : le dossier ne peut être ni
+  renommé ni remplacé. Unix ne permet pas de retenir le nom d'un dossier : le
+  contenu y est effacé par le descripteur vérifié (`openat`, `unlinkat`),
+  jamais par son chemin, et un dossier mis à sa place garde le sien. Dans les
+  deux cas, seul un dossier vide est ensuite retiré par son chemin. Si un
+  handle ouvert empêche le renommage, rien n'est effacé et le `drop` échoue.
+  Un `drop` interrompu
   se reprend en le relançant : un dossier resté à côté revient à sa place ;
   si le Worktree est déjà retiré, le dossier resté à côté qui porte son
   identité est effacé, puis la Room oubliée. Deux `drop` d'une même Room ne
