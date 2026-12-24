@@ -8,11 +8,13 @@ import {
   MembersPanel,
   ProjectActivity,
   ProtectionsPanel,
+  ReviewDetail,
   ServiceAccountsPanel,
   TeamsPanel,
   ToastProvider,
   TokensPanel,
   WebhooksPanel,
+  type CollabTransport,
   type Directory,
   type LayerRef,
   type TeamTransport,
@@ -79,5 +81,22 @@ export function mountOwnMembership(host: HTMLElement) {
   const self = { principalId: "principal:alice", displayName: "Alice", kind: "account" };
   createRoot(host).render(createElement(ToastProvider, null, createElement(MembersPanel, {
     directory: { ...directory, members: [self], error: "" }, administration: async () => { throw new Error("unexpected"); }, projectName: "Démo", self,
+  })));
+}
+
+/** A review whose first read fails. */
+export function mountReview(host: HTMLElement) {
+  let reads = 0;
+  const transport = (async (command: { action: string }) => {
+    if (command.action !== "review" || reads++ === 0) throw new Error("backend_error");
+    return {
+      lifecycle: "open", decisionState: { state: "pending", approvals: 0, requiredApprovals: 1, blockingDecisions: 0, stale: false }, integration: null,
+      versions: [{ spaceId: "space:demo", reviewId: "review:1", version: 1, title: "Revue relue", proposedStepId: id("c"), layerId: "layer:main", authorPrincipalId: "principal:bob", participants: [] }],
+      actions: [], commentCorrections: [],
+    };
+  }) as CollabTransport;
+  createRoot(host).render(createElement(ToastProvider, null, createElement(ReviewDetail, {
+    scope: "team-panels", transport, spaceId: "space:demo", reviewId: "review:1", version: null, references: { layers: [], markers: [], releases: [], restricted: false },
+    tab: "discussion", onTabChange: () => {}, onOpenVersion: () => {}, onOpenRun: () => {},
   })));
 }

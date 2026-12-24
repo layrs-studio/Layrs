@@ -74,7 +74,10 @@ export function ReviewDetail({
   async function fetchDetail(alive: () => boolean) {
     const loaded = await transport<ReviewDetailData>({ action: "review", review: reviewId });
     if (version !== null) exactReviewVersion(loaded.versions, { reviewId, version });
-    if (alive()) setDetail(loaded);
+    if (!alive()) return;
+    setDetail(loaded);
+    setError(null);
+    setRefreshError(null);
   }
 
   function load() {

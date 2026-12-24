@@ -293,3 +293,14 @@ test("the reason of an unavailable button at the right edge does not widen the p
   await expect(page.getByRole("button", { name: "Changer le rôle" })).toHaveAttribute("aria-disabled", "true");
   expect(await page.locator("#layrs-main").evaluate((main) => main.scrollWidth - main.clientWidth)).toBe(0);
 });
+
+test("a review that could not be read appears once it is read again", async ({ page }) => {
+  await page.goto(projectPath("team"));
+  await page.evaluate(async (moduleUrl) => {
+    const host = document.body.appendChild(document.createElement("div"));
+    (await import(/* @vite-ignore */ moduleUrl)).mountReview(host);
+  }, teamPanelsHarnessModule);
+  await expect(page.getByText("Revue non chargée")).toBeVisible();
+  await page.getByRole("button", { name: "Réessayer" }).click();
+  await expect(page.getByRole("heading", { name: "Revue relue" })).toBeVisible();
+});
