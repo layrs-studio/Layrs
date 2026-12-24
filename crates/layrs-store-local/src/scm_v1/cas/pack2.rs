@@ -357,8 +357,9 @@ pub(super) struct Pack2Index {
     pub(super) history: Vec<HistoryEntry>,
     /// Packs v4: the Space ids the history section names, sorted.
     pub(super) spaces: Vec<String>,
-    /// Packs v4: each history record's entry in `history`, by ordinal.
-    history_by_ordinal: std::collections::HashMap<u32, u32>,
+    /// Packs v4: each explicit record's entry in `history`, by ordinal
+    /// (`NO_HISTORY` for the others).
+    history_by_ordinal: Vec<u32>,
 }
 
 /// A history record's section entry: its explicit ordinal, its sequence in
@@ -422,7 +423,7 @@ fn search(ids: &[[u8; 32]], fanout: &[u32; 257], id: &[u8; 32]) -> Option<usize>
 impl Pack2Index {
     /// The section entry of the history record at explicit `ordinal`.
     pub(crate) fn history_entry(&self, ordinal: usize) -> Option<&HistoryEntry> {
-        let position = *self.history_by_ordinal.get(&u32::try_from(ordinal).ok()?)?;
+        let position = *self.history_by_ordinal.get(ordinal)?;
         self.history.get(position as usize)
     }
 
@@ -642,6 +643,10 @@ fn put_varint(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
+fn varint_len(value: u64) -> u64 {
+    u64::from(value.checked_ilog2().unwrap_or(0) / 7 + 1)
+}
+
 fn record_header(kind: u8, codec: u8, length: usize) -> Vec<u8> {
     let mut header = Vec::with_capacity(MAX_RECORD_HEADER);
     header.push(kind);
@@ -674,21 +679,30 @@ impl<'a> Reader<'a> {
     }
 
     fn id(&mut self) -> CasResult<[u8; 32]> {
-        self.key(32)
-    }
-
-    /// A key of which `stored` bytes are stored, the rest zero.
-    fn key(&mut self, stored: usize) -> CasResult<[u8; 32]> {
         let mut id = [0_u8; 32];
-        id[..stored].copy_from_slice(self.take(stored)?);
+        id.copy_from_slice(self.take(32)?);
         Ok(id)
     }
 
     /// A minimal LEB128 varint of at most `max`.
+    #[inline]
     fn varint(&mut self, max: u64) -> CasResult<u64> {
+        match self.bytes.get(self.at) {
+            Some(&byte) if byte < 0x80 && u64::from(byte) <= max => {
+                self.at += 1;
+                Ok(u64::from(byte))
+            }
+            _ => self.long_varint(max),
+        }
+    }
+
+    fn long_varint(&mut self, max: u64) -> CasResult<u64> {
         let mut value = 0_u64;
         for index in 0..10 {
-            let byte = self.u8()?;
+            let Some(&byte) = self.bytes.get(self.at) else {
+                return Err(pack2_corruption(self.path, "pack metadata is truncated"));
+            };
+            self.at += 1;
             let bits = u64::from(byte & 0x7f);
             if index == 9 && bits > 1 {
                 break;
@@ -726,7 +740,7 @@ fn read_location(
     let info = blocks
         .get(block as usize)
         .ok_or_else(|| pack2_corruption(reader.path, "pack index entry names no block"))?;
-    let header = record_header(0, CODEC_CANONICAL, length as usize).len() as u64;
+    let header = 2 + varint_len(u64::from(length));
     let end = u64::from(offset) + header + u64::from(length);
     if end > u64::from(info.raw_len) {
         return Err(pack2_corruption(
@@ -895,7 +909,7 @@ fn decode_checked(
     let history_pack = version >= PACK2_VERSION_HISTORY;
     let kind_count = reader.count(if history_pack { 11 } else { 9 })?;
     let mut runs: Vec<KindRun> = Vec::with_capacity(kind_count);
-    let mut ids = Vec::new();
+    let mut ids: Vec<[u8; 32]> = Vec::new();
     let mut locations = Vec::new();
     for _ in 0..kind_count {
         let kind = reader.u8()?;
@@ -909,13 +923,18 @@ fn decode_checked(
         }
         let start = ids.len();
         let stored = stored_key_bytes(version, kind);
-        for _ in 0..count {
-            let id = reader.key(stored)?;
-            if ids.len() > start && ids.last().is_some_and(|last: &[u8; 32]| *last >= id) {
-                return Err(pack2_corruption(path, "pack index is not strictly sorted"));
-            }
-            ids.push(id);
+        // The keys first: a count past the metadata is refused before
+        // anything is reserved for it.
+        let keys = reader.take(count * stored)?;
+        ids.extend(keys.chunks_exact(stored).map(|key| {
+            let mut id = [0_u8; 32];
+            id[..stored].copy_from_slice(key);
+            id
+        }));
+        if ids[start..].windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(pack2_corruption(path, "pack index is not strictly sorted"));
         }
+        locations.reserve(count);
         for _ in 0..count {
             locations.push(read_location(
                 &mut reader,
@@ -1062,20 +1081,15 @@ fn decode_checked(
             byte_length,
         });
     }
-    let (history, spaces) = if history_pack {
+    let (history, history_by_ordinal, spaces) = if history_pack {
         decode_history(&mut reader, &runs)?
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
     if reader.at != metadata.len() {
         return Err(pack2_corruption(path, "pack metadata has trailing bytes"));
     }
     let file_fanout = fanout_of(files.iter().map(|file| &file.file_id));
-    let history_by_ordinal = history
-        .iter()
-        .enumerate()
-        .map(|(position, entry)| (entry.ordinal, position as u32))
-        .collect();
     Ok(Pack2Index {
         version,
         file_len,
@@ -1095,6 +1109,10 @@ fn decode_checked(
     })
 }
 
+/// No history entry: an ordinal of `history_by_ordinal` that is no record of
+/// history (a pack has at most `MAX_PACK_ENTRIES` entries).
+const NO_HISTORY: u32 = u32::MAX;
+
 /// Packs v4: the Space table, then one entry per history record (ordinal,
 /// sequence, Space), sorted by (Space, sequence). Every history record has
 /// exactly one entry, every entry names one, and sequences are positive and
@@ -1102,7 +1120,7 @@ fn decode_checked(
 fn decode_history(
     reader: &mut Reader<'_>,
     runs: &[KindRun],
-) -> CasResult<(Vec<HistoryEntry>, Vec<String>)> {
+) -> CasResult<(Vec<HistoryEntry>, Vec<u32>, Vec<String>)> {
     let path = reader.path;
     let space_count = reader.count(MAX_PACK_ENTRIES)?;
     let mut spaces: Vec<String> = Vec::with_capacity(space_count.min(1 << 12));
@@ -1129,8 +1147,7 @@ fn decode_history(
         ));
     }
     let explicit = runs.last().map_or(0, |run| run.end);
-    let mut seen = vec![false; explicit];
-    let mut sequences = std::collections::HashSet::with_capacity(count);
+    let mut by_ordinal = vec![NO_HISTORY; explicit];
     let mut history: Vec<HistoryEntry> = Vec::with_capacity(count);
     for _ in 0..count {
         let ordinal = reader.varint(explicit.saturating_sub(1) as u64)? as u32;
@@ -1140,13 +1157,16 @@ fn decode_history(
         let is_history = history_runs
             .iter()
             .any(|run| (run.start..run.end).contains(&(ordinal as usize)));
-        if !is_history || std::mem::replace(&mut seen[ordinal as usize], true) {
+        let position = history.len() as u32;
+        if !is_history
+            || std::mem::replace(&mut by_ordinal[ordinal as usize], position) != NO_HISTORY
+        {
             return Err(pack2_corruption(
                 path,
                 "pack history entry names no history record or repeats one",
             ));
         }
-        if sequence == 0 || !sequences.insert(sequence) {
+        if sequence == 0 {
             return Err(pack2_corruption(path, "pack history sequence is invalid"));
         }
         let key = (space.map_or(0, |space| u64::from(space) + 1), sequence);
@@ -1164,7 +1184,12 @@ fn decode_history(
             space,
         });
     }
-    Ok((history, spaces))
+    let mut sequences: Vec<u64> = history.iter().map(|entry| entry.sequence).collect();
+    sequences.sort_unstable();
+    if sequences.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(pack2_corruption(path, "pack history sequence is invalid"));
+    }
+    Ok((history, by_ordinal, spaces))
 }
 
 /// A permutation of the records `ordered` marks (every record in version 1,

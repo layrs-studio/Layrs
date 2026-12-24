@@ -86,7 +86,7 @@ pub(crate) struct LoadedPack {
     image: Option<Arc<[u8]>>,
     /// Raw id of each file record's recipe manifest, computed on first use
     /// from the record's metadata (never from its bytes).
-    manifest_digests: Vec<OnceLock<[u8; 32]>>,
+    manifest_digests: OnceLock<Box<[OnceLock<[u8; 32]>]>>,
     /// A pack file's length and date when its index was read: the process
     /// cache serves it only while its file still has them.
     stamp: Option<FileStamp>,
@@ -333,7 +333,10 @@ impl LoadedPack {
     }
 
     fn alias_manifest_digest(&self, file: usize) -> CasResult<[u8; 32]> {
-        if let Some(digest) = self.manifest_digests[file].get() {
+        let known = &self
+            .manifest_digests
+            .get_or_init(|| self.index.files.iter().map(|_| OnceLock::new()).collect())[file];
+        if let Some(digest) = known.get() {
             return Ok(*digest);
         }
         let manifest = self.alias_manifest(file)?;
@@ -344,7 +347,7 @@ impl LoadedPack {
                 "file record manifest prefix differs from its rebuilt manifest",
             ));
         }
-        let _ = self.manifest_digests[file].set(digest);
+        let _ = known.set(digest);
         Ok(digest)
     }
 }
@@ -408,13 +411,12 @@ impl NativeCas {
         let path = self.inline_label(name);
         let index = pack2::load_from(pack2::PackSource::Image(&image), &path)?;
         self.check_pack_version(&index, &path)?;
-        let manifest_digests = (0..index.files.len()).map(|_| OnceLock::new()).collect();
         let pack = Arc::new(LoadedPack {
             name: name.to_os_string(),
             path,
             index,
             image: Some(image),
-            manifest_digests,
+            manifest_digests: OnceLock::new(),
             stamp: None,
         });
         if fresh {
@@ -526,13 +528,12 @@ impl NativeCas {
         drop(parse);
         self.check_pack_version(&index, &path)?;
         drop(file);
-        let manifest_digests = (0..index.files.len()).map(|_| OnceLock::new()).collect();
         Ok(LoadedPack {
             name: name.to_os_string(),
             path,
             index,
             image: None,
-            manifest_digests,
+            manifest_digests: OnceLock::new(),
             stamp,
         })
     }
