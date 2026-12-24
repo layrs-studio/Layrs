@@ -1,5 +1,6 @@
 use super::*;
-use crate::native_scm::{prepare, references::base_step};
+use crate::native_scm::{prepare, projection::verify_changed_content, references::base_step};
+use layrs_store_local::scm_v1::checkout::{CheckoutProjectionContent, CheckoutProjectionEntry};
 use layrs_store_local::scm_v1::materialize::{MaterializationFaults, NoMaterializationFaults};
 use layrs_sync::v3::{ProductEnvelope, WeaveLogicalId};
 use layrs_weave::graph_merge::ReceiptContext;
@@ -139,10 +140,14 @@ impl NativeWorkspace {
         // metadata: the result Tree's projection (new Trees and resolved
         // files from the bundle, the rest admitted in the Store). Only the
         // paths it changes are then written, as a switch does.
-        let after = if active && clean {
-            result_projection(&reader, &bundle, preview.plan.step().root_tree_id())?
+        let (before, after) = if active && clean {
+            let base = base_step(source)?;
+            let before = self.read_step_projection_once_with(&store, source.space.id(), &base)?;
+            let root = preview.plan.step().root_tree_id();
+            let after = result_projection(&reader, &bundle, &before, root)?;
+            (before, after)
         } else {
-            vec![]
+            (vec![], vec![])
         };
         if active
             && clean
@@ -261,21 +266,24 @@ impl NativeWorkspace {
             ],
         )?;
         drop(reader);
-        drop(store);
         if active {
             if clean {
-                let before = self.read_step_projection(&base_step(source)?)?;
                 // Store copies of the base files this merge displaces are
                 // verified before the journal, as for a switch.
-                self.verify_displaced_content(&before, &after)?;
-                self.materialize_projection(&before, &after, &batch, faults, None)?;
+                let reader = NativeScmReader::new(&store)?;
+                let provided = BTreeSet::new();
+                verify_changed_content(&reader, &before, &after, &provided, false)?;
+                drop(reader);
+                self.materialize_projection(&before, &after, &batch, faults, Some(store))?;
             } else {
+                drop(store);
                 // No files change: the folder keeps its bytes and its working
                 // changes (council s10, Q2), and the View retains the old
                 // projection with the Worktree marked Conflicted.
                 self.client.repository().apply_batch(&batch)?;
             }
         } else {
+            drop(store);
             self.client.repository().apply_batch(&batch)?;
         }
         Ok(outcome)
@@ -283,21 +291,30 @@ impl NativeWorkspace {
 }
 
 /// The checkout projection of a merge result Tree: new Trees and resolved
-/// file lengths come from the bundle, everything else from admitted Store
-/// metadata. A clean result has only files, directories and symlinks.
+/// file lengths come from the bundle, those of the base's files from its
+/// projection, everything else from admitted Store metadata. A clean result
+/// has only files, directories and symlinks.
 fn result_projection(
     reader: &NativeScmReader,
     bundle: &layrs_weave::graph_merge::InstallationBundle,
+    base: &[CheckoutProjectionEntry],
     root: &TreeId,
-) -> Result<Vec<layrs_store_local::scm_v1::checkout::CheckoutProjectionEntry>> {
-    use layrs_store_local::scm_v1::checkout::{CheckoutProjectionContent, CheckoutProjectionEntry};
+) -> Result<Vec<CheckoutProjectionEntry>> {
     let trees: std::collections::BTreeMap<&TreeId, &Tree> =
         bundle.trees.iter().map(|tree| (tree.id(), tree)).collect();
-    let lengths: std::collections::BTreeMap<&FileId, u64> = bundle
+    let mut lengths: std::collections::HashMap<&FileId, u64> = bundle
         .file_manifests
         .iter()
         .map(|manifest| (manifest.file_id(), manifest.byte_length()))
         .collect();
+    lengths.extend(base.iter().filter_map(|entry| match &entry.content {
+        CheckoutProjectionContent::File {
+            file_id,
+            byte_length,
+            ..
+        } => Some((file_id, *byte_length)),
+        _ => None,
+    }));
     let mut stored_lengths = std::collections::BTreeMap::<FileId, u64>::new();
     let mut entries = Vec::new();
     let mut pending = vec![(String::new(), root.clone(), 0usize)];
