@@ -202,9 +202,8 @@ impl PgPathPatchService {
         }
         // Manifests were built and hashed from the supplied bytes, rather than
         // borrowing an existing manifest as evidence of content possession.
-        for manifest in &content.manifests {
-            super::super::closure::insert_manifest(&mut tx, manifest).await?;
-        }
+        let manifests: Vec<_> = content.manifests.iter().collect();
+        super::super::closure::insert_manifests(&mut tx, &manifests).await?;
         tx.commit().await?;
         Ok(())
     }

@@ -660,9 +660,8 @@ impl PgPathPatchService {
                 .make_available(&mut tx, &source.space_id, &object.descriptor.object_id)
                 .await?;
         }
-        for file in &source.files {
-            super::super::closure::insert_manifest(&mut tx, &file.manifest).await?;
-        }
+        let manifests: Vec<_> = source.files.iter().map(|file| &file.manifest).collect();
+        super::super::closure::insert_manifests(&mut tx, &manifests).await?;
         tx.commit().await?;
         Ok(())
     }

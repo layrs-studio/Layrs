@@ -243,21 +243,20 @@ impl PgTransactionStore {
                 policy_objects.insert(entry.policy_product_object_id.clone());
                 policy_objects.extend(entry.dependency_object_ids.iter().cloned());
             }
-            for id in policy_objects {
-                let valid: Option<String> = sqlx::query_scalar("SELECT a.object_id FROM space_object_availability a JOIN canonical_objects o ON o.object_id=a.object_id WHERE a.space_id=$1 AND a.object_id=$2 AND a.availability_state='available' AND o.verification_state='verified' FOR SHARE OF a,o")
-                    .bind(request.space_id.as_str()).bind(id.as_str()).fetch_optional(&mut *tx).await?;
-                if valid.is_none() {
-                    return Err(V3StoreError::AuthorizationEpochChanged.into());
-                }
+            if !lock_available(
+                &mut tx,
+                &request.space_id,
+                policy_objects.iter().map(ObjectId::as_str).collect(),
+            )
+            .await?
+            {
+                return Err(V3StoreError::AuthorizationEpochChanged.into());
             }
             // Locks against quarantine/availability changes; CAS installation and hashing already finished.
             if let Some(closure) = &prepared.closure {
-                for descriptor in closure.objects.values() {
-                    let valid: Option<String> = sqlx::query_scalar("SELECT a.object_id FROM space_object_availability a JOIN canonical_objects o ON o.object_id=a.object_id WHERE a.space_id=$1 AND a.object_id=$2 AND a.availability_state='available' AND o.verification_state='verified' FOR SHARE OF a,o")
-                    .bind(request.space_id.as_str()).bind(descriptor.object_id.as_str()).fetch_optional(&mut *tx).await?;
-                    if valid.is_none() {
-                        return Err(V3StoreError::NotFound.into());
-                    }
+                let objects = closure.objects.keys().map(ObjectId::as_str).collect();
+                if !lock_available(&mut tx, &request.space_id, objects).await? {
+                    return Err(V3StoreError::NotFound.into());
                 }
             }
             let result = self
@@ -746,6 +745,18 @@ impl PgTransactionStore {
             .await?;
         self.repository.cas().verify_existing(&descriptor).await
     }
+}
+
+/// Holds distinct objects verified and available until the transaction ends;
+/// false if one of them is not.
+async fn lock_available(
+    tx: &mut Transaction<'_, Postgres>,
+    space: &layrs_core::scm::SpaceId,
+    objects: Vec<&str>,
+) -> V3StoreResult<bool> {
+    let locked = sqlx::query("SELECT a.object_id FROM space_object_availability a JOIN canonical_objects o ON o.object_id=a.object_id WHERE a.space_id=$1 AND a.object_id=ANY($2) AND a.availability_state='available' AND o.verification_state='verified' ORDER BY a.object_id FOR SHARE OF a,o")
+        .bind(space.as_str()).bind(&objects).fetch_all(&mut **tx).await?;
+    Ok(locked.len() == objects.len())
 }
 
 pub(crate) async fn lock_identity(

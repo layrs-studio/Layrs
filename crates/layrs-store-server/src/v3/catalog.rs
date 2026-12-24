@@ -419,13 +419,16 @@ impl PgCatalogStore {
         }
 
         if request.descriptor.kind == ObjectKind::FileManifest {
-            let manifest = super::closure::verified_manifest(
+            let (manifests, _) = super::closure::verified_manifests(
                 &self.repository,
                 &request.actor.space_id,
-                &request.descriptor,
+                &[&request.descriptor],
+                &mut 0,
             )
             .await?;
-            super::closure::insert_manifest(&mut tx, &manifest).await?;
+            for manifest in manifests {
+                super::closure::insert_manifests(&mut tx, &[&manifest?]).await?;
+            }
         }
 
         let availability_inserted = sqlx::query(
