@@ -3,7 +3,7 @@ use super::{CatalogedCas, PrincipalContext, V3StoreError, V3StoreResult};
 use futures_util::StreamExt;
 use layrs_core::scm::{ActorId, ObjectId, SpaceId};
 use layrs_sync::v3::{Compression, ObjectDescriptor, PrincipalId};
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Row, postgres::PgRow};
 use std::{collections::BTreeMap, io::Read};
 
 pub async fn load_principal_context(
@@ -32,17 +32,68 @@ pub async fn load_space_descriptor(
         .ok_or(V3StoreError::NotFound)
 }
 
+/// Verified objects available in this Space among the `wanted` ids, each looked
+/// up by key.
+macro_rules! available {
+    ($wanted:literal) => {
+        concat!(
+            "SELECT o.* FROM (",
+            $wanted,
+            ") AS wanted(id) CROSS JOIN LATERAL (
+                SELECT object_id, object_kind, canonical_byte_length, encoded_byte_length, compression
+                FROM canonical_objects WHERE object_id=wanted.id AND verification_state='verified'
+                  AND (SELECT availability_state FROM space_object_availability
+                       WHERE space_id=$1 AND object_id=wanted.id)='available'
+                LIMIT 1
+            ) o"
+        )
+    };
+}
+
+fn by_id(rows: Vec<PgRow>) -> V3StoreResult<BTreeMap<String, ObjectDescriptor>> {
+    rows.iter()
+        .map(|row| {
+            Ok((
+                row.get("object_id"),
+                super::plan_store::descriptor_from_row(row)?,
+            ))
+        })
+        .collect()
+}
+
 /// Verified objects available in this Space, by ObjectId; others are absent.
 pub(crate) async fn load_space_descriptors(
     db: impl sqlx::PgExecutor<'_>,
     space: &SpaceId,
     ids: &[&str],
 ) -> V3StoreResult<BTreeMap<String, ObjectDescriptor>> {
-    sqlx::query("SELECT o.* FROM UNNEST($2::TEXT[]) AS wanted(id) CROSS JOIN LATERAL (SELECT object_id, object_kind, canonical_byte_length, encoded_byte_length, compression FROM canonical_objects WHERE object_id=wanted.id AND verification_state='verified' AND (SELECT availability_state FROM space_object_availability WHERE space_id=$1 AND object_id=wanted.id)='available' LIMIT 1) o")
-        .bind(space.as_str()).bind(ids).fetch_all(db).await?
-        .iter()
-        .map(|row| Ok((row.get("object_id"), super::plan_store::descriptor_from_row(row)?)))
-        .collect()
+    by_id(
+        sqlx::query(available!("SELECT UNNEST($2::TEXT[])"))
+            .bind(space.as_str())
+            .bind(ids)
+            .fetch_all(db)
+            .await?,
+    )
+}
+
+/// The same for a PolicySet, its Policies and all they depend on.
+pub(crate) async fn load_policy_descriptors(
+    db: impl sqlx::PgExecutor<'_>,
+    space: &SpaceId,
+    policy_set_id: &ObjectId,
+) -> V3StoreResult<BTreeMap<String, ObjectDescriptor>> {
+    by_id(
+        sqlx::query(available!(
+            "SELECT $2::TEXT
+             UNION SELECT policy_product_object_id FROM policy_set_entries WHERE policy_set_id=$2
+             UNION SELECT jsonb_array_elements_text(dependency_object_ids_jcs::JSONB)
+             FROM policy_set_entries WHERE policy_set_id=$2"
+        ))
+        .bind(space.as_str())
+        .bind(policy_set_id.as_str())
+        .fetch_all(db)
+        .await?,
+    )
 }
 
 /// Collects only explicitly bounded metadata/content. Large transfers use CAS streams.

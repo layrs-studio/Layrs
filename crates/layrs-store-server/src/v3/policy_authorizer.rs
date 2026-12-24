@@ -2,8 +2,10 @@
 use super::{
     AuthorizationCheck, AuthorizationDecision, AuthorizationTarget, CatalogedCas, PolicyAuthorizer,
     V3Action, V3StoreError, V3StoreResult, load_space_descriptor, read_canonical_object,
+    service_io::load_policy_descriptors,
 };
 use async_trait::async_trait;
+use layrs_core::scm::{ObjectId, SpaceId};
 use layrs_sync::v3::{NativePolicyRules, RuleEffect};
 use layrs_sync::v3::{ObjectKind, PolicySet, ProductEnvelope};
 #[cfg(test)]
@@ -26,14 +28,21 @@ impl PgPolicyAuthorizer {
 
     async fn rules(
         &self,
-        space: &layrs_core::scm::SpaceId,
-        policy_set_id: &layrs_core::scm::ObjectId,
+        space: &SpaceId,
+        policy_set_id: &ObjectId,
     ) -> V3StoreResult<Vec<NativePolicyRules>> {
-        let descriptor = load_space_descriptor(&self.pool, space, policy_set_id).await?;
-        if descriptor.kind != ObjectKind::PolicySet {
-            return Err(V3StoreError::IdentityMismatch);
-        }
-        let bytes = read_canonical_object(self.cas.as_ref(), &descriptor, 1024 * 1024).await?;
+        let descriptors = load_policy_descriptors(&self.pool, space, policy_set_id).await?;
+        let read = |id: &ObjectId, kind| {
+            let descriptor = descriptors.get(id.as_str()).cloned();
+            async move {
+                let descriptor = descriptor.ok_or(V3StoreError::NotFound)?;
+                if descriptor.kind != kind {
+                    return Err(V3StoreError::IdentityMismatch);
+                }
+                read_canonical_object(self.cas.as_ref(), &descriptor, 1024 * 1024).await
+            }
+        };
+        let bytes = read(policy_set_id, ObjectKind::PolicySet).await?;
         let set: PolicySet =
             serde_json::from_slice(&bytes).map_err(|_| V3StoreError::InvalidCapability)?;
         if set.space_id != *space
@@ -48,12 +57,7 @@ impl PgPolicyAuthorizer {
         }
         let mut content_rules = Vec::new();
         for entry in set.policy_versions {
-            let descriptor =
-                load_space_descriptor(&self.pool, space, &entry.policy_product_object_id).await?;
-            if descriptor.kind != ObjectKind::Product {
-                return Err(V3StoreError::IdentityMismatch);
-            }
-            let bytes = read_canonical_object(self.cas.as_ref(), &descriptor, 1024 * 1024).await?;
+            let bytes = read(&entry.policy_product_object_id, ObjectKind::Product).await?;
             let product: ProductEnvelope =
                 serde_json::from_slice(&bytes).map_err(|_| V3StoreError::InvalidCapability)?;
             let ProductEnvelope::Policy { record, .. } = product else {
@@ -68,12 +72,7 @@ impl PgPolicyAuthorizer {
             {
                 return Err(V3StoreError::InvalidCapability);
             }
-            let descriptor =
-                load_space_descriptor(&self.pool, space, &record.rules_object_id).await?;
-            if descriptor.kind != ObjectKind::Evidence {
-                return Err(V3StoreError::IdentityMismatch);
-            }
-            let bytes = read_canonical_object(self.cas.as_ref(), &descriptor, 1024 * 1024).await?;
+            let bytes = read(&record.rules_object_id, ObjectKind::Evidence).await?;
             content_rules
                 .push(serde_json::from_slice(&bytes).map_err(|_| V3StoreError::InvalidCapability)?);
         }
