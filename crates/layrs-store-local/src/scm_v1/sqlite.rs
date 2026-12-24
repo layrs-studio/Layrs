@@ -514,6 +514,13 @@ pub(crate) fn open_writer_existing_no_mutation(
     connection.busy_timeout(busy_timeout)?;
     configure_session_writer(&connection, durability)?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
+    // How pages are read, never how they are written or flushed: mapped reads
+    // of the database file (as every other connection of a Store), and room
+    // for the pages a batch changes. SQLite's default of 2 MiB wrote the
+    // changed pages of a large batch to the WAL and read them back, over and
+    // over.
+    connection.pragma_update(None, "mmap_size", 256i64 * 1024 * 1024)?;
+    connection.pragma_update(None, "cache_size", -64 * 1024)?;
     Ok(connection)
 }
 
