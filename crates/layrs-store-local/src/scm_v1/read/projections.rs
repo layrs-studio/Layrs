@@ -13,7 +13,7 @@ impl NativeScmReader<'_> {
         }
         let connection = self.connection()?;
         let mut statement = connection
-            .prepare(
+            .prepare_cached(
                 "SELECT edge_kind, ordinal, target_object_id FROM object_edges \
                  WHERE source_object_id = ?1 ORDER BY edge_kind, ordinal",
             )
@@ -42,12 +42,14 @@ impl NativeScmReader<'_> {
     pub(super) fn validate_manifest_projection(&self, manifest: &FileManifest) -> Result<()> {
         let connection = self.connection()?;
         let row: Option<(String, u64, String)> = connection
-            .query_row(
+            .prepare_cached(
                 "SELECT file_id, file_byte_length, chunking_json FROM file_manifests \
                  WHERE manifest_id = ?1",
-                [manifest.id().as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
+            .map_err(sqlite_backend)?
+            .query_row([manifest.id().as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
             .optional()
             .map_err(sqlite_backend)?;
         let chunking = canonical_text(manifest.chunking())?;
@@ -62,7 +64,7 @@ impl NativeScmReader<'_> {
             )));
         }
         let mut statement = connection
-            .prepare(
+            .prepare_cached(
                 "SELECT ordinal, chunk_id, byte_offset, byte_length FROM file_manifest_chunks \
                  WHERE manifest_id = ?1 ORDER BY ordinal",
             )
@@ -149,11 +151,9 @@ impl NativeScmReader<'_> {
         }
         let connection = self.connection()?;
         let row: Option<(String, u64)> = connection
-            .query_row(
-                "SELECT root_tree_id, parent_count FROM steps WHERE step_id = ?1",
-                [step.id().as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            .prepare_cached("SELECT root_tree_id, parent_count FROM steps WHERE step_id = ?1")
+            .map_err(sqlite_backend)?
+            .query_row([step.id().as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()
             .map_err(sqlite_backend)?;
         if row.as_ref().is_none_or(|(root, count)| {

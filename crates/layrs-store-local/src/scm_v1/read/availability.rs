@@ -32,12 +32,14 @@ impl NativeScmReader<'_> {
         let object_id = StoreObjectId::ChunkRaw(id.clone());
         let connection = self.connection()?;
         let row: Option<(String, String, i64, i64)> = connection
-            .query_row(
+            .prepare_cached(
                 "SELECT object_kind, storage_path, byte_length, verified \
                  FROM objects WHERE object_id = ?1",
-                [object_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
+            .map_err(sqlite_backend)?
+            .query_row([object_id.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
             .optional()
             .map_err(sqlite_backend)?;
         drop(connection);
@@ -89,12 +91,12 @@ impl NativeScmReader<'_> {
 
     pub(super) fn exists(&self, sql: &str, first: &str, second: Option<&str>) -> Result<bool> {
         let connection = self.connection()?;
+        let mut statement = connection.prepare_cached(sql).map_err(sqlite_backend)?;
         let present = match second {
-            Some(second) => connection
-                .query_row(sql, params![first, second], |_| Ok(()))
-                .optional(),
-            None => connection.query_row(sql, [first], |_| Ok(())).optional(),
+            Some(second) => statement.query_row(params![first, second], |_| Ok(())),
+            None => statement.query_row([first], |_| Ok(())),
         }
+        .optional()
         .map_err(sqlite_backend)?
         .is_some();
         Ok(present)
@@ -451,11 +453,9 @@ impl NativeScmReader<'_> {
     ) -> Result<Option<Vec<FileManifestId>>> {
         let connection = self.connection()?;
         let state: Option<String> = connection
-            .query_row(
-                "SELECT availability FROM file_availability WHERE file_id = ?1",
-                [id.as_str()],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT availability FROM file_availability WHERE file_id = ?1")
+            .map_err(sqlite_backend)?
+            .query_row([id.as_str()], |row| row.get(0))
             .optional()
             .map_err(sqlite_backend)?;
         let Some(state) = state else {
@@ -468,7 +468,7 @@ impl NativeScmReader<'_> {
         }
 
         let mut statement = connection
-            .prepare(
+            .prepare_cached(
                 "SELECT fm.manifest_id, o.byte_length \
                  FROM file_manifests AS fm \
                  LEFT JOIN objects AS o ON o.object_id = fm.manifest_id \

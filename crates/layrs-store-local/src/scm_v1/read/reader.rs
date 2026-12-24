@@ -107,10 +107,7 @@ impl ScmReader for NativeScmReader<'_> {
     fn get_tree(&self, id: &TreeId) -> Result<Option<Tree>> {
         // A Tree already read and verified in this Store session (whose
         // shared lock excludes writers) is reused; transactions read again.
-        let session = match self.source {
-            super::SqlReadSource::Ready(store) => Some(store),
-            super::SqlReadSource::Transaction(_) => None,
-        };
+        let session = self.session();
         if let Some(tree) = session.and_then(|store| store.verified_tree(id)) {
             // The session's own identity guard still runs (`connection`).
             drop(self.connection()?);
@@ -152,10 +149,19 @@ impl ScmReader for NativeScmReader<'_> {
     }
 
     fn get_step(&self, id: &StepId) -> Result<Option<Step>> {
+        // As for a Tree (`get_tree`).
+        let session = self.session();
+        if let Some(step) = session.and_then(|store| store.verified_step(id)) {
+            drop(self.connection()?);
+            return Ok(Some(step));
+        }
         match self.read_object(&StoreObjectId::Step(id.clone()))? {
             None => Ok(None),
             Some(CanonicalObject::Step(value)) => {
                 self.validate_step_projection(&value)?;
+                if let Some(store) = session {
+                    store.remember_verified_step(&value);
+                }
                 Ok(Some(value))
             }
             Some(_) => Err(corruption(format!("CAS kind mismatch for Step {id}"))),
@@ -191,6 +197,12 @@ impl ScmReader for NativeScmReader<'_> {
     }
 
     fn get_space(&self, id: &SpaceId) -> Result<Option<Space>> {
+        // As for a Tree (`get_tree`).
+        let session = self.session();
+        if let Some(space) = session.and_then(|store| store.verified_space(id)) {
+            drop(self.connection()?);
+            return Ok(Some(space));
+        }
         let value: Option<Space> =
             self.entity_payload("spaces", "space_id", id.as_str(), "Space")?;
         if let Some(value) = &value {
@@ -208,6 +220,9 @@ impl ScmReader for NativeScmReader<'_> {
                 "created_at_ms",
                 value.created_at(),
             )?;
+            if let Some(store) = session {
+                store.remember_verified_space(value);
+            }
         }
         Ok(value)
     }

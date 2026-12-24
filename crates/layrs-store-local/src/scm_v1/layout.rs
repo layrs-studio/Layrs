@@ -282,6 +282,12 @@ pub struct NativeStoreOpen {
         std::collections::HashMap<layrs_core::scm::TreeId, std::sync::Arc<layrs_core::scm::Tree>>,
         usize,
     )>,
+    /// Steps and Spaces read and verified through this session, for the same
+    /// reason: a walk of the history asks for each of them several times.
+    verified_steps:
+        Mutex<std::collections::HashMap<layrs_core::scm::StepId, layrs_core::scm::Step>>,
+    verified_spaces:
+        Mutex<std::collections::HashMap<layrs_core::scm::SpaceId, layrs_core::scm::Space>>,
     /// The CAS view validated by this session's first reader (its root,
     /// objects and staging directories checked). Later readers of the same
     /// session reuse it: the session's shared lock excludes writers, and every
@@ -320,6 +326,8 @@ impl NativeStoreOpen {
             format_version: super::FORMAT_VERSION,
             registered: std::sync::OnceLock::new(),
             verified_trees: Mutex::new((std::collections::HashMap::new(), 0)),
+            verified_steps: Mutex::default(),
+            verified_spaces: Mutex::default(),
             cas_view: std::sync::OnceLock::new(),
             identities: std::sync::OnceLock::new(),
         }
@@ -361,6 +369,36 @@ impl NativeStoreOpen {
                 *entries += size;
                 trees.insert(tree.id().clone(), std::sync::Arc::new(tree.clone()));
             }
+        }
+    }
+
+    pub(crate) fn verified_step(
+        &self,
+        id: &layrs_core::scm::StepId,
+    ) -> Option<layrs_core::scm::Step> {
+        self.verified_steps.lock().ok()?.get(id).cloned()
+    }
+
+    /// Records a Step this session read and verified, at most 100,000 (the
+    /// bound of a history walk).
+    pub(crate) fn remember_verified_step(&self, step: &layrs_core::scm::Step) {
+        if let Ok(mut steps) = self.verified_steps.lock() {
+            if steps.len() < 100_000 {
+                steps.insert(step.id().clone(), step.clone());
+            }
+        }
+    }
+
+    pub(crate) fn verified_space(
+        &self,
+        id: &layrs_core::scm::SpaceId,
+    ) -> Option<layrs_core::scm::Space> {
+        self.verified_spaces.lock().ok()?.get(id).cloned()
+    }
+
+    pub(crate) fn remember_verified_space(&self, space: &layrs_core::scm::Space) {
+        if let Ok(mut spaces) = self.verified_spaces.lock() {
+            spaces.insert(space.id().clone(), space.clone());
         }
     }
 

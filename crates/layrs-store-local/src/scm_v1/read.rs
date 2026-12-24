@@ -255,6 +255,14 @@ impl<'store> NativeScmReader<'store> {
         }
     }
 
+    /// The Store session this reader reads in; `None` in a transaction.
+    fn session(&self) -> Option<&'store NativeStoreOpen> {
+        match self.source {
+            SqlReadSource::Ready(store) => Some(store),
+            SqlReadSource::Transaction(_) => None,
+        }
+    }
+
     fn root(&self) -> &Path {
         match self.source {
             SqlReadSource::Ready(store) => store.layout().root(),
@@ -268,12 +276,14 @@ impl<'store> NativeScmReader<'store> {
         }
         let connection = self.connection()?;
         let row: Option<(String, String, i64, i64)> = connection
-            .query_row(
+            .prepare_cached(
                 "SELECT object_kind, storage_path, byte_length, verified \
                  FROM objects WHERE object_id = ?1",
-                [id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
+            .map_err(sqlite_backend)?
+            .query_row([id.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
             .optional()
             .map_err(sqlite_backend)?;
         drop(connection);
@@ -358,7 +368,9 @@ impl<'store> NativeScmReader<'store> {
         let connection = self.connection()?;
         let sql = format!("SELECT payload_json FROM {table} WHERE {id_column} = ?1");
         let payload: Option<String> = connection
-            .query_row(&sql, [id], |row| row.get(0))
+            .prepare_cached(&sql)
+            .map_err(sqlite_backend)?
+            .query_row([id], |row| row.get(0))
             .optional()
             .map_err(sqlite_backend)?;
         payload
@@ -375,18 +387,28 @@ impl<'store> NativeScmReader<'store> {
         projections: &[(&'static str, &'static str)],
     ) -> Result<()> {
         let payload = serde_json::to_value(value).map_err(core_corruption)?;
+        let columns = projections
+            .iter()
+            .map(|(column, _)| format!("CAST({column} AS TEXT)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT {columns} FROM {table} WHERE {id_column} = ?1");
         let connection = self.connection()?;
-        for (column, field) in projections {
-            let sql = format!("SELECT CAST({column} AS TEXT) FROM {table} WHERE {id_column} = ?1");
-            let projected: Option<Option<String>> = connection
-                .query_row(&sql, [id], |row| row.get(0))
-                .optional()
-                .map_err(sqlite_backend)?;
-            let Some(projected) = projected else {
-                return Err(corruption(format!("missing {table} projection for {id}")));
-            };
-            let expected = projection_text(payload.get(*field));
-            if projected != expected {
+        let projected: Option<Vec<Option<String>>> = connection
+            .prepare_cached(&sql)
+            .map_err(sqlite_backend)?
+            .query_row([id], |row| {
+                (0..projections.len())
+                    .map(|column| row.get(column))
+                    .collect()
+            })
+            .optional()
+            .map_err(sqlite_backend)?;
+        let Some(projected) = projected else {
+            return Err(corruption(format!("missing {table} projection for {id}")));
+        };
+        for ((column, field), projected) in projections.iter().zip(projected) {
+            if projected != projection_text(payload.get(*field)) {
                 return Err(corruption(format!(
                     "{table}.{column} for {id} disagrees with payload field {field}"
                 )));
@@ -412,7 +434,9 @@ impl<'store> NativeScmReader<'store> {
         let connection = self.connection()?;
         let sql = format!("SELECT {column} FROM {table} WHERE {id_column} = ?1");
         let projected: Option<i64> = connection
-            .query_row(&sql, [id], |row| row.get(0))
+            .prepare_cached(&sql)
+            .map_err(sqlite_backend)?
+            .query_row([id], |row| row.get(0))
             .optional()
             .map_err(sqlite_backend)?;
         if projected != Some(expected) {
@@ -426,7 +450,7 @@ impl<'store> NativeScmReader<'store> {
 
     fn ordered_strings(&self, sql: &str, id: &str) -> Result<Vec<String>> {
         let connection = self.connection()?;
-        let mut statement = connection.prepare(sql).map_err(sqlite_backend)?;
+        let mut statement = connection.prepare_cached(sql).map_err(sqlite_backend)?;
         let rows = statement
             .query_map([id], |row| {
                 Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
@@ -448,7 +472,7 @@ impl<'store> NativeScmReader<'store> {
 
     fn tagged_ids(&self, sql: &str, id: &str) -> Result<Vec<(String, String)>> {
         let connection = self.connection()?;
-        let mut statement = connection.prepare(sql).map_err(sqlite_backend)?;
+        let mut statement = connection.prepare_cached(sql).map_err(sqlite_backend)?;
         statement
             .query_map([id], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
