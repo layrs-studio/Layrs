@@ -748,7 +748,7 @@ impl NativeWorkspace {
                                     reason,
                                     recovery_required,
                                 )?;
-                                (plan, Some(next), pending)
+                                (plan, next, pending)
                             }
                             None => disk()?,
                         }

@@ -204,8 +204,8 @@ impl super::NativeWorkspace {
     /// (and, if known, its root Tree), read by the caller before the scan.
     /// Returns the index to record once this capture is accepted: entries of
     /// trusted files are kept, every hashed file gets a fresh proven entry,
-    /// and paths that are no longer files are forgotten. The
-    /// projection of a new Tree is returned for the caller to record
+    /// and paths that are no longer files are forgotten; none when `index`
+    /// already says all of it. The projection of a new Tree is returned for the caller to record
     /// (`PendingProjection::save`), possibly while it accepts the capture.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn capture_projection_indexed_from(
@@ -218,12 +218,16 @@ impl super::NativeWorkspace {
         single_pass: bool,
         refs: Option<scm_v1::FileRecordRefs>,
         damaged: bool,
-    ) -> Result<(PreparedSnapshot, NextIndex, Option<PendingProjection>)> {
+    ) -> Result<(
+        PreparedSnapshot,
+        Option<NextIndex>,
+        Option<PendingProjection>,
+    )> {
         use scm_v1::change_index::StatKey;
         let _span = layrs_store_local::perf::span("capture.indexed");
         // Entries written against a projection trust nothing until it is
         // supplied again (council s3, D1).
-        self.resolve_change_index(
+        let bound = self.resolve_change_index(
             None,
             index,
             &base,
@@ -357,13 +361,19 @@ impl super::NativeWorkspace {
                 }
             };
             if step_root == root {
-                let mut next = build_next_index(index, &base, &hashed, trusted, verified_at);
-                next.bind(&step_root, &base);
-                return Ok((
-                    PreparedSnapshot::unchanged(root),
-                    NextIndex::Ready(next),
-                    None,
-                ));
+                // Every entry trusted and bound to this very projection: the
+                // index built here would be this one.
+                let same = bound
+                    && hashed.is_empty()
+                    && trusted == index.len()
+                    && index.bound_tree() == Some(&step_root)
+                    && index.every_entry_bound();
+                let next = (!same).then(|| {
+                    let mut next = build_next_index(index, &base, &hashed, trusted, verified_at);
+                    next.bind(&step_root, &base);
+                    NextIndex::Ready(next)
+                });
+                return Ok((PreparedSnapshot::unchanged(root), next, None));
             }
         }
         // Only the changed folders are built (council s20) when the base is
@@ -417,11 +427,11 @@ impl super::NativeWorkspace {
         };
         Ok((
             snapshot,
-            NextIndex::Deferred {
+            Some(NextIndex::Deferred {
                 hashed,
                 trusted,
                 verified_at,
-            },
+            }),
             Some(pending),
         ))
     }
