@@ -427,7 +427,6 @@ pub(crate) fn parse_headers(raw: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
 }
 
 fn raw_tree_listing(mut raw: &[u8], hash_bytes: usize) -> Result<Vec<u8>> {
-    use std::fmt::Write;
     if ![20, 32].contains(&hash_bytes) {
         return Err(invalid("Git tree object format"));
     }
@@ -454,10 +453,7 @@ fn raw_tree_listing(mut raw: &[u8], hash_bytes: usize) -> Result<Vec<u8>> {
             "160000" => ("160000", "commit"),
             _ => return Err(BridgeError::Unsupported(format!("Git tree mode {mode}"))),
         };
-        let mut id = String::with_capacity(hash_bytes * 2);
-        for byte in hash {
-            write!(&mut id, "{byte:02x}").expect("String write");
-        }
+        let id = pack::hex_bytes(hash);
         listing.extend_from_slice(format!("{mode} {kind} {id}\t").as_bytes());
         listing.extend_from_slice(&tail[..nul]);
         listing.push(0);
