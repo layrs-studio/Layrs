@@ -206,7 +206,7 @@ pub(super) fn write(
                 .values()
                 .chain(std::iter::once(&checkout))
                 .collect();
-            in_parallel(&directories, &|directory| directory.sync())
+            crate::in_parallel(&directories, 1, |directory| directory.sync())
         });
         // Every handle held until its margin passed (monotonic waits, at most
         // the margin after the last write): the proof is dated after it.
@@ -539,40 +539,15 @@ fn verify(
     };
     let mut proven = Vec::with_capacity(written.files.len());
     let folders: Vec<_> = written.children.iter().collect();
-    proven.extend(in_parallel(&folders, &verify_folder)?.into_iter().flatten());
+    proven.extend(
+        crate::in_parallel(&folders, 1, verify_folder)?
+            .into_iter()
+            .flatten(),
+    );
     if proven.len() != written.files.len() {
         return Err(changed());
     }
     Ok(proven)
-}
-
-/// What `work` makes of every item, in order, a few at a time; the first
-/// failure in that order.
-pub(super) fn in_parallel<I: Sync, T: Send>(
-    items: &[I],
-    work: &(dyn Fn(&I) -> io::Result<T> + Sync),
-) -> io::Result<Vec<T>> {
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .clamp(1, 8)
-        .min(items.len());
-    if threads <= 1 {
-        return items.iter().map(work).collect();
-    }
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = items
-            .chunks(items.len().div_ceil(threads))
-            .map(|chunk| scope.spawn(move || chunk.iter().map(work).collect()))
-            .collect();
-        let mut done = Vec::with_capacity(items.len());
-        for worker in workers {
-            let chunk: io::Result<Vec<T>> = worker
-                .join()
-                .map_err(|_| error("checkout worker panicked"))?;
-            done.extend(chunk?);
-        }
-        Ok(done)
-    })
 }
 
 /// Prepares (when still pending) and claims the journal, returning its leases.

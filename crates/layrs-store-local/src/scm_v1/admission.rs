@@ -728,7 +728,9 @@ impl<'a> CompositeAdmissionResolver<'a> {
     ) -> Vec<SharedWithBase<'a>> {
         let (reader, carried) = (self.reader, &self.manifests_by_file);
         let compare = |(tree, base): &(&'a layrs_core::scm::Tree, TreeId)| {
-            let base = reader.get_tree(base).ok().flatten()?;
+            let Some(base) = reader.get_tree(base).ok().flatten() else {
+                return Ok(None);
+            };
             let (mut files, mut folders) = (Vec::new(), Vec::new());
             for entry in tree.entries() {
                 let target = entry.target();
@@ -743,24 +745,10 @@ impl<'a> CompositeAdmissionResolver<'a> {
                     folders.push((id.clone(), old.clone()));
                 }
             }
-            Some((files, folders))
+            Ok::<_, std::convert::Infallible>(Some((files, folders)))
         };
-        let threads = crate::parallelism().clamp(1, 8).min(asked.len());
-        if threads <= 1 {
-            return asked.iter().filter_map(compare).collect();
-        }
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = asked
-                .chunks(asked.len().div_ceil(threads))
-                .map(|part| {
-                    scope.spawn(move || part.iter().filter_map(compare).collect::<Vec<_>>())
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|handle| handle.join().unwrap_or_default())
-                .collect()
-        })
+        let Ok(shared) = crate::in_parallel(asked, 1, compare);
+        shared.into_iter().flatten().collect()
     }
 
     /// Caches, in one batched metadata query, the durably admitted manifest

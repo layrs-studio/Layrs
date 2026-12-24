@@ -310,7 +310,7 @@ impl NativeScmReader<'_> {
             .collect();
         // In-memory index lookups, in parallel for a large batch (a capture
         // rewriting folders of thousands of Files).
-        let found = in_parallel(&files, |file| {
+        let found = crate::in_parallel(&files, FILES_PER_THREAD, |&file| {
             catalog
                 .file_length_with(file, self.positive)
                 .map_err(cas_read_error)
@@ -379,7 +379,7 @@ impl NativeScmReader<'_> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let found = in_parallel(&files, |file| {
+        let found = crate::in_parallel(&files, FILES_PER_THREAD, |&file| {
             catalog
                 .file_manifest_admitted(&admissions, file, MAX_FILE_MANIFESTS)
                 .map_err(cas_read_error)
@@ -484,43 +484,5 @@ impl NativeScmReader<'_> {
     }
 }
 
-/// `answer` for each of `files`, in order: on a few threads when there are
-/// many (each answer is an in-memory lookup), else on this one. The first
-/// error is returned.
-fn in_parallel<T: Send>(
-    files: &[&FileId],
-    answer: impl Fn(&FileId) -> Result<T> + Sync,
-) -> Result<Vec<T>> {
-    const PER_THREAD: usize = 2_048;
-    let threads = crate::parallelism()
-        .clamp(1, 8)
-        .min(files.len().div_ceil(PER_THREAD));
-    if threads <= 1 {
-        return files.iter().map(|file| answer(file)).collect();
-    }
-    let size = files.len().div_ceil(threads);
-    let parts: Vec<Result<Vec<T>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = files
-            .chunks(size)
-            .map(|part| {
-                let answer = &answer;
-                scope.spawn(move || part.iter().map(|file| answer(file)).collect())
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle.join().unwrap_or_else(|_| {
-                    Err(StoreError::Backend {
-                        message: "a metadata lookup thread panicked".into(),
-                    })
-                })
-            })
-            .collect()
-    });
-    let mut all = Vec::with_capacity(files.len());
-    for part in parts {
-        all.extend(part?);
-    }
-    Ok(all)
-}
+/// Files that one thread looks up: each answer is an in-memory lookup.
+const FILES_PER_THREAD: usize = 2_048;

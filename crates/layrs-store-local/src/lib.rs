@@ -21,5 +21,33 @@ pub(crate) fn parallelism() -> usize {
     *CPUS.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
 }
 
+/// What `work` makes of every item, in order, on a few threads that each take
+/// `least` items or more; the first failure in that order.
+pub(crate) fn in_parallel<I: Sync, T: Send, E: Send>(
+    items: &[I],
+    least: usize,
+    work: impl Fn(&I) -> Result<T, E> + Sync,
+) -> Result<Vec<T>, E> {
+    let threads = items.len().div_ceil(least).min(parallelism().min(8));
+    if threads <= 1 {
+        return items.iter().map(work).collect();
+    }
+    let work = &work;
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = items
+            .chunks(items.len().div_ceil(threads))
+            .map(|part| scope.spawn(move || part.iter().map(work).collect::<Result<Vec<_>, _>>()))
+            .collect();
+        let mut done = Vec::with_capacity(items.len());
+        for part in parts {
+            done.extend(
+                part.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
+            );
+        }
+        Ok(done)
+    })
+}
+
 pub use error::{StoreError, StoreResult};
 pub use lock::SessionMode;

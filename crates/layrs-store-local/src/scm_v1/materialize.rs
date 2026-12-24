@@ -545,7 +545,7 @@ pub fn apply_checkout_with_sources_bound_metadata(
             // journal needs it (council s2 r2).
             let folders = [&backup, &backups, &metadata, store_dir];
             let folders = &folders[..if ordered { 2 } else { 4 }];
-            fresh::in_parallel(folders, &|folder| folder.sync())?;
+            crate::in_parallel(folders, 1, |folder| folder.sync())?;
             Ok(staged)
         }) {
             Ok((staged, evidence, written)) => {
@@ -818,7 +818,7 @@ pub fn apply_checkout_with_sources_bound_metadata(
         if !ordered && !parents.is_empty() {
             backup.sync()?;
             let parents: Vec<_> = parents.values().collect();
-            fresh::in_parallel(&parents, &|parent| parent.sync())?;
+            crate::in_parallel(&parents, 1, |parent| parent.sync())?;
         }
         parents.clear();
         Ok(())
@@ -888,7 +888,7 @@ pub fn apply_checkout_with_sources_bound_metadata(
     // flushed (git-like contract above).
     let installs_durable = |installed: &mut BTreeMap<&str, PinnedDirectory>| -> io::Result<()> {
         let folders: Vec<_> = installed.values().collect();
-        fresh::in_parallel(&folders, &|folder| sync(folder))?;
+        crate::in_parallel(&folders, 1, |folder| sync(folder))?;
         installed.clear();
         Ok(())
     };
