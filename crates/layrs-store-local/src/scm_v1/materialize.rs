@@ -570,8 +570,9 @@ pub fn apply_checkout_with_sources_bound_metadata(
     // A small materialization of an existing checkout holds the exclusive
     // Store capability its journal takes until its metadata commits (council
     // s10, Q1): one session, one validation, no lease renewal (nobody else
-    // can take the Store meanwhile). Everything else keeps the lease path.
-    let held = !fresh && ordered && faults.held_session() && held_scope(&paths, &prior, &next);
+    // can take the Store meanwhile). Staging, which reads the Store, ended
+    // above. Everything else keeps the lease path.
+    let held = !fresh && faults.held_session() && held_scope(&paths, &prior, &next);
     if held {
         crate::perf::count("materialize.held_session", 1);
     }
