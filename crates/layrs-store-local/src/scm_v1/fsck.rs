@@ -230,6 +230,9 @@ impl NativeFsck {
             }
             Err(error) => return Err(FsckError::Native(error.to_string())),
         };
+        // Format 8 fills temporary tables row by row: in one transaction
+        // instead of one for each row. It ends with this audit.
+        let _temporary_rows = connection.unchecked_transaction()?;
         let mut context = Context::new(audit, &connection, options.max_findings);
         context.check_format()?;
         context.check_schema();
