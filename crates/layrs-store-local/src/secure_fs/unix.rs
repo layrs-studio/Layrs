@@ -75,6 +75,49 @@ pub(super) fn open_directory_at(
     )
 }
 
+/// Opens the lexical absolute directory `path` in one call that refuses a
+/// symlink at every component, as the walk of its components does. `None` on
+/// any failure (a kernel or sandbox without `openat2` included): the walk
+/// then answers, with its own errors.
+#[cfg(target_os = "linux")]
+pub(super) fn open_directory_without_links(path: &std::path::Path) -> Option<File> {
+    open_without_links(path, O_RDONLY | DIRECTORY_OPEN_FLAGS)
+}
+
+/// Whether `path` names an existing object no component of which, itself
+/// included, is a symlink; `false` also when that is unknown. Without
+/// `O_NOFOLLOW`, with which `O_PATH` would open a trailing symlink itself.
+#[cfg(target_os = "linux")]
+pub(crate) fn exists_without_links(path: &std::path::Path) -> bool {
+    open_without_links(path, libc::O_PATH | libc::O_CLOEXEC).is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn open_without_links(path: &std::path::Path, flags: c_int) -> Option<File> {
+    use std::path::Component;
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    let path = c_name(path.as_os_str()).ok()?;
+    // SAFETY: `open_how` is plain integers, for which zero is valid.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = flags as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    // SAFETY: `path` is NUL-terminated and `how` outlives the call, which
+    // reads exactly the given size of it.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            &raw const how,
+            std::mem::size_of::<libc::open_how>(),
+        )
+    };
+    // SAFETY: a non-negative result is a new owned descriptor.
+    (fd >= 0).then(|| unsafe { File::from_raw_fd(fd as RawFd) })
+}
+
 pub(super) fn open_directory_for_move(parent: &File, name: &OsStr) -> io::Result<File> {
     open_directory_at(parent, name, false, false)
 }

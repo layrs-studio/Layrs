@@ -205,6 +205,10 @@ fn reparse_error<T>(path: &Path) -> io::Result<T> {
 }
 
 pub fn contains_reparse_component(path: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    if crate::secure_fs::exists_without_links(path) {
+        return Ok(false);
+    }
     let mut current = PathBuf::new();
     for component in path.components() {
         current.push(component.as_os_str());

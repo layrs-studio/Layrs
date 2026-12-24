@@ -9,6 +9,8 @@ mod directory_move;
 mod leaf;
 mod privacy;
 pub(crate) use leaf::PinnedLeaf;
+#[cfg(target_os = "linux")]
+pub(crate) use platform::exists_without_links;
 pub use privacy::private_spool_file;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +70,10 @@ impl PinnedDirectory {
         } else {
             std::env::current_dir()?.join(path)
         };
+        #[cfg(target_os = "linux")]
+        if let Some(file) = platform::open_directory_without_links(&absolute) {
+            return Self::from_opened(file, absolute);
+        }
         let mut components = absolute.components();
         let mut anchor = PathBuf::new();
         if let Some(Component::Prefix(prefix)) = components.clone().next() {
@@ -88,14 +94,7 @@ impl PinnedDirectory {
             ));
         }
 
-        let file = open_directory_path(&anchor)?;
-        let metadata = file.metadata()?;
-        validate_directory_metadata(&anchor, &metadata)?;
-        let mut pinned = Self {
-            identity: file_identity(&file)?,
-            file,
-            display_path: anchor,
-        };
+        let mut pinned = Self::from_opened(open_directory_path(&anchor)?, anchor)?;
         for component in components {
             match component {
                 Component::CurDir => {}
@@ -129,9 +128,16 @@ impl PinnedDirectory {
                     format!("open pinned directory {}: {error}", display_path.display()),
                 )
             })?;
+        Self::from_opened(file, display_path)
+    }
+
+    fn from_opened(file: File, display_path: PathBuf) -> io::Result<Self> {
         let metadata = file.metadata()?;
         validate_directory_metadata(&display_path, &metadata)?;
         Ok(Self {
+            #[cfg(unix)]
+            identity: FileIdentity::from_metadata(&metadata)?,
+            #[cfg(not(unix))]
             identity: file_identity(&file)?,
             file,
             display_path,
@@ -758,6 +764,34 @@ pub(crate) fn raise_open_file_limit() {
 #[cfg(test)]
 mod directory_capability_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_call_opening_refuses_a_link_at_every_component() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("layrs-links-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("real/child")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        assert!(exists_without_links(&root.join("real/child")));
+        assert!(platform::open_directory_without_links(&root.join("real/child")).is_some());
+        for refused in [
+            "link",
+            "link/",
+            "link/child",
+            "real/../real/child",
+            "absent",
+        ] {
+            let path = root.join(refused);
+            assert!(!exists_without_links(&path), "{refused}");
+            assert!(
+                platform::open_directory_without_links(&path).is_none(),
+                "{refused}"
+            );
+            assert!(PinnedDirectory::open(&path).is_err(), "{refused}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn exclusive_child_creation_preserves_collisions_and_readonly_open_does_not_create() {
