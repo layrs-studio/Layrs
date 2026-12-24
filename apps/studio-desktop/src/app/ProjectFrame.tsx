@@ -106,8 +106,8 @@ function RemoteLenses({ children }: { children: ReactNode }) {
   const offline = remote.session.state === "unreachable";
   const principalId = remote.session.state === "connected" ? remote.session.principalId : offline && remembered?.key === identityKey ? remembered.principal : "";
   const transport = useCallback<LensTransport>(command => remote.transport({ action: "administration", command }, { root: workspace.root, origin: remote.origin, principalId }), [remote.transport, remote.origin, workspace.root, principalId]);
-  if (!principalId || !workspace.data?.state.space.spaceId) return <>{children}</>;
-  const scope = `${workspace.root}|${remote.origin}|${principalId}|${workspace.data.state.space.spaceId}`;
+  const spaceId = workspace.data?.state.space.spaceId;
+  const scope = principalId && spaceId ? `${workspace.root}|${remote.origin}|${principalId}|${spaceId}` : null;
   return <ProjectLensProvider scope={scope} transport={transport} offline={offline} persist>{children}</ProjectLensProvider>;
 }
 
@@ -131,25 +131,28 @@ function ProjectFrame({ view, detail }: { view: ProjectView; detail: string }) {
   const remote = useRemote();
   const contexts = useDesktopContexts();
   const { data, kind, busy, error, root } = workspace;
-  const [projectContextKind, setProjectContextKind] = useState<SpaceCapabilities["contextKind"] | null>(null);
-  const [contextChecked, setContextChecked] = useState(false);
+  const spaceId = data?.state.space.spaceId;
+  const principalId = remote.session.state === "connected" ? remote.session.principalId : "";
+  const identity = spaceId && principalId ? `${remote.origin}|${principalId}|${spaceId}` : "";
+  /** `value` is null when the server did not answer. */
+  const [checked, setChecked] = useState<{ identity: string; value: SpaceCapabilities | null } | null>(null);
+  const contextChecked = Boolean(identity) && checked?.identity === identity;
+  const capabilities = contextChecked ? checked!.value : null;
+  const projectContextKind = capabilities?.contextKind ?? null;
   useEffect(() => {
-    const spaceId = data?.state.space.spaceId;
-    if (!spaceId || remote.session.state !== "connected") { setProjectContextKind(null); setContextChecked(false); return; }
+    if (!identity) return;
     let active = true;
-    setProjectContextKind(null);
-    setContextChecked(false);
-    void remote.transport<SpaceCapabilities>({ action: "spaceCapabilities", space: spaceId }).then((result) => {
-      if (!active) return;
-      setProjectContextKind(result.contextKind);
-      setContextChecked(true);
-      if (remote.origin === contexts.origin && remote.session.state === "connected" && remote.session.principalId === contexts.principalId) {
-        contexts.adopt(result.contextId);
-        rememberRecentContext(root, remote.origin, remote.session.principalId, result.contextId, spaceId);
-      }
-    }).catch(() => { if (active) { setProjectContextKind(null); setContextChecked(true); } });
+    void remote.transport<SpaceCapabilities>({ action: "spaceCapabilities", space: spaceId }).catch(() => null).then((value) => {
+      if (active) setChecked({ identity, value });
+    });
     return () => { active = false; };
-  }, [data?.state.space.spaceId, remote.origin, remote.session, remote.transport, contexts.origin, contexts.principalId, contexts.adopt, root]);
+  }, [identity, spaceId, remote.transport]);
+  // The catalogue follows the organisation of the opened project.
+  useEffect(() => {
+    if (!capabilities || !spaceId || remote.origin !== contexts.origin || principalId !== contexts.principalId) return;
+    contexts.adopt(capabilities.contextId);
+    rememberRecentContext(root, remote.origin, principalId, capabilities.contextId, spaceId);
+  }, [capabilities, spaceId, remote.origin, principalId, contexts.origin, contexts.principalId, contexts.adopt, root]);
   const limited = kind === "projection";
   const key = segment(root);
   const name = data?.state.space.name || readRecents().find((entry) => entry.root === root)?.name || folderName(root);

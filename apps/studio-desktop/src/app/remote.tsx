@@ -193,18 +193,20 @@ export function RemoteProvider({
       return;
     }
     const version = generation.current;
+    const settle = (next: Session) => {
+      setSession(next);
+      if (next.state === "connected") rememberOrigin(target.root, target.origin);
+      if (target.root || announceConnection) window.dispatchEvent(new CustomEvent("layrs-remote-changed", { detail: { origin: target.origin, session: next } }));
+    };
     setSession({ state: "checking" });
     try {
       const reply = await call<Reply>({ action: "whoami" }, target);
       if (version !== generation.current) return;
-      setSession({ state: "connected", principalId: reply.principalId || reply.principal_id || "", displayName: reply.display_name || undefined });
-      rememberOrigin(target.root, target.origin);
-      if (target.root || announceConnection) window.dispatchEvent(new CustomEvent("layrs-remote-changed", { detail: { origin: target.origin } }));
+      settle({ state: "connected", principalId: reply.principalId || reply.principal_id || "", displayName: reply.display_name || undefined });
     } catch (cause) {
       if (version !== generation.current) return;
       const explained = explainError(cause, "session");
-      setSession(explained.signedOut ? { state: "signedOut" } : { state: "unreachable", reason: explained.detail });
-      if (target.root || announceConnection) window.dispatchEvent(new CustomEvent("layrs-remote-changed", { detail: { origin: target.origin } }));
+      settle(explained.signedOut ? { state: "signedOut" } : { state: "unreachable", reason: explained.detail });
     }
   }, [call, announceConnection]);
 
@@ -261,7 +263,7 @@ export function RemoteProvider({
   useEffect(() => {
     if (root || announceConnection) return;
     const update = (event: Event) => {
-      const next = (event as CustomEvent<{ origin?: string }>).detail?.origin;
+      const { origin: next, session: checked } = (event as CustomEvent<{ origin?: string; session?: Session }>).detail ?? {};
       if (!next) return;
       if (next !== config.current.origin) chooseServer(next);
       else if (rememberedAuthority(next) !== config.current.authority) {
@@ -271,7 +273,12 @@ export function RemoteProvider({
         setAuthority(authority);
         setSession({ state: "unknown" });
       }
-      else { invalidate(); void check(); }
+      else {
+        invalidate();
+        // The folder has just asked the same server with the same token: same answer.
+        if (checked) setSession(checked);
+        else void check();
+      }
     };
     window.addEventListener("layrs-remote-changed", update);
     return () => window.removeEventListener("layrs-remote-changed", update);

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { LensCatalogItem, LensConfiguration, LensPacket, LensTransport, LensViewInput } from "./types";
 import { pinKey } from "./types";
 import { verifyViewer } from "./verify";
@@ -14,14 +14,21 @@ type Runtime = {
 const Context = createContext<Runtime | null>(null);
 export const useLensRuntime = () => useContext(Context);
 
-/** A provider instance is scoped to one server, account and project. */
+/**
+ * The runtime is scoped to one server, account and project: another scope
+ * starts a new one, and a null scope has none. The pages below stay mounted.
+ */
 export function ProjectLensProvider({ scope, hostUrl, transport, children, offline = false, persist = false }: {
-  scope: string; hostUrl?: string; transport: LensTransport; children: ReactNode; offline?: boolean; persist?: boolean;
+  scope: string | null; hostUrl?: string; transport: LensTransport; children: ReactNode; offline?: boolean; persist?: boolean;
 }) {
-  return <ScopedProvider key={`${scope}|${offline}`} scope={scope} hostUrl={hostUrl} transport={transport} offline={offline} persist={persist}>{children}</ScopedProvider>;
+  const [runtime, setRuntime] = useState<Runtime | null>(null);
+  return <Context.Provider value={runtime?.scope === scope && runtime.offline === offline ? runtime : null}>
+    {scope !== null && <ScopedRuntime key={`${scope}|${offline}`} scope={scope} hostUrl={hostUrl} transport={transport} offline={offline} persist={persist} onChange={setRuntime} />}
+    {children}
+  </Context.Provider>;
 }
-function ScopedProvider({ scope, hostUrl, transport, children, offline, persist }: {
-  scope: string; hostUrl?: string; transport: LensTransport; children: ReactNode; offline: boolean; persist: boolean;
+function ScopedRuntime({ scope, hostUrl, transport, offline, persist, onChange }: {
+  scope: string; hostUrl?: string; transport: LensTransport; offline: boolean; persist: boolean; onChange: (runtime: Runtime | null) => void;
 }) {
   const [configuration, setConfiguration] = useState<LensConfiguration | null>(null);
   const [error, setError] = useState("");
@@ -112,7 +119,11 @@ function ScopedProvider({ scope, hostUrl, transport, children, offline, persist 
     }
     return cache.get(key)!;
   }, [cache, transport, offline, scope, persist, acceptConfiguration]);
-  return <Context.Provider value={{ scope, hostUrl, configuration, error, load, refresh, offline }}>{children}</Context.Provider>;
+  useLayoutEffect(() => {
+    onChange({ scope, hostUrl, configuration, error, load, refresh, offline });
+    return () => onChange(null);
+  }, [onChange, scope, hostUrl, configuration, error, load, refresh, offline]);
+  return null;
 }
 export function selectProjectLens(configuration: LensConfiguration, input: LensViewInput): LensCatalogItem | undefined {
   const enabled = configuration.availableCatalog.filter(item => item.available && configuration.pins.some(pin => pinKey(pin) === pinKey(item.pin)));
