@@ -62,7 +62,11 @@
   display: block;
 }
 
-.layrs-diff__table tbody:not(:has(:focus-visible)) {
+/*
+ * The browser skips the inline groups that are off screen. Split lines wrap:
+ * their height is unknown before layout, and a jump to a distant one would miss.
+ */
+.layrs-diff--inline tbody:not(:has(:focus-visible)) {
   content-visibility: auto;
 }
 
@@ -107,6 +111,11 @@
 
 .layrs-diff--split .layrs-diff__number:nth-child(3) {
   border-left: 1px solid var(--border);
+}
+
+/* Half of the rule between the two sides is taken from the left one. */
+.layrs-diff--split .layrs-diff__code:nth-child(2) {
+  padding-right: calc(var(--space-3) + 0.5px);
 }
 
 .layrs-diff__marker {

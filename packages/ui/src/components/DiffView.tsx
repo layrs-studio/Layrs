@@ -18,13 +18,10 @@ export function DiffView({ lines, mode = "split", beforeLabel = "Avant", afterLa
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(() => new Set());
   const stats = useMemo(() => diffStats(lines), [lines]);
   const expand = useCallback((id: number) => setExpanded((current) => new Set(current).add(id)), []);
-  const inline = mode === "inline";
-  const chunks = useMemo(() => chunk<InlineRow | SideRow>((inline ? inlineRows : sideBySideRows)(lines, 3, expanded)), [lines, inline, expanded]);
-  const shown = useGradual(chunks.length);
 
   return (
     <div className={`layrs-diff layrs-diff--${mode}`}>
-      {inline ? (
+      {mode === "inline" ? (
         <div className="layrs-diff__summary">
           <span className="layrs-diff__removed">−{stats.removed} ligne{stats.removed === 1 ? "" : "s"} supprimée{stats.removed === 1 ? "" : "s"}</span>
           <span className="layrs-diff__added">+{stats.added} ligne{stats.added === 1 ? "" : "s"} ajoutée{stats.added === 1 ? "" : "s"}</span>
@@ -41,20 +38,28 @@ export function DiffView({ lines, mode = "split", beforeLabel = "Avant", afterLa
           </div>
         </div>
       )}
-      <table className="layrs-diff__table" role="table">
-        {chunks.slice(0, shown).map((rows, index) => (
-          <Rows key={index} rows={rows} onExpand={expand} />
-        ))}
-      </table>
+      <DiffTable key={mode} lines={lines} mode={mode} expanded={expanded} onExpand={expand} />
     </div>
   );
 }
 
-/** The browser lays out and paints a group of rows only near the screen. */
+function DiffTable({ lines, mode, expanded, onExpand }: { lines: DiffLine[]; mode: DiffMode; expanded: ReadonlySet<number>; onExpand: (id: number) => void }) {
+  const chunks = useMemo(() => chunk<InlineRow | SideRow>((mode === "inline" ? inlineRows : sideBySideRows)(lines, 3, expanded)), [lines, mode, expanded]);
+  const shown = useGradual(chunks.length);
+  return (
+    <table className="layrs-diff__table" role="table">
+      {chunks.slice(0, shown).map((rows, index) => (
+        <Rows key={index} rows={rows} onExpand={onExpand} />
+      ))}
+    </table>
+  );
+}
+
 const Rows = memo(function Rows({ rows, onExpand }: { rows: (InlineRow | SideRow)[]; onExpand: (id: number) => void }) {
-  // Expected size while skipped; the browser keeps the real one afterwards.
+  // Size of an inline group while the browser skips it.
+  const height = rows.reduce((sum, row) => sum + (row.kind === "fold" ? 30 : 22.1), 0);
   const columns = Math.max(...rows.map((row) => ("text" in row ? row.text.length : 0)));
-  const size = { containIntrinsicHeight: `auto ${rows.length * 22.1}px`, containIntrinsicWidth: `auto calc(${columns}ch + 142px)` };
+  const size = { containIntrinsicHeight: `auto ${height}px`, containIntrinsicWidth: `auto calc(${columns}ch + 142px)` };
   return (
     <tbody role="rowgroup" style={size}>
       {rows.map((row, index) =>
