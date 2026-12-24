@@ -561,6 +561,34 @@ fn equal_file_bytes_at_another_path_do_not_share_authorization() {
 }
 
 #[test]
+fn versions_of_one_path_share_the_objects_each_step_authorizes() {
+    let fixture = Fixture::new();
+    let base = fixture.workspace.state().unwrap().view.layer_heads()[0].step_ids()[0].clone();
+    let head = fixture.bootstrap().graph_root_step_ids[0].clone();
+    let claims = [base, head].map(|step_id| FetchClaim::File {
+        file_id: FileId::from_bytes(&vec![1; 32 * 1024]),
+        preferred_manifest_ids: vec![],
+        root: AuthorizationRoot::Step { step_id },
+        repo_path: RepoPath::parse("a.bin").unwrap(),
+    });
+    let mut visits = 0;
+    let mut fetch = || {
+        fixture
+            .remote
+            .fetch_visit_from_store(&fixture.binding, &claims, None, |_| {
+                visits += 1;
+                Ok(())
+            })
+    };
+    fetch().unwrap();
+    let counts = fixture.counts();
+    assert_eq!((counts.claims.len(), counts.gets), (2, 2));
+    fixture.state.lock().unwrap().deny_path = Some("a.bin".into());
+    assert!(fetch().is_err());
+    assert_eq!(visits, 2);
+}
+
+#[test]
 fn paginated_batches_split_but_denied_or_incomplete_closures_never_succeed() {
     let fixture = Fixture::new();
     fixture.state.lock().unwrap().page_claims = 1;

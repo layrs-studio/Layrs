@@ -25,7 +25,8 @@ impl NativeRemote {
         self.fetch_visit_from_store(binding, &[claim], None, visit)
     }
 
-    /// A complete batch is validated before visiting any of its objects.
+    /// A complete batch is validated before visiting any of its objects. An
+    /// object that several claims authorize for one path is fetched once.
     pub(super) fn fetch_visit_from_store(
         &self,
         binding: &Binding,
@@ -33,12 +34,17 @@ impl NativeRemote {
         local_workspace: Option<&NativeWorkspace>,
         mut visit: impl FnMut(CanonicalObject) -> RemoteResult<()>,
     ) -> RemoteResult<()> {
+        let mut requested = BTreeSet::new();
         overlapped(
             &claims.chunks(CLAIM_BATCH).collect::<Vec<_>>(),
             |claims| self.complete_plans(binding, claims),
             |plans| {
                 plans.into_iter().try_for_each(|(claims, plan)| {
-                    self.download_batch(binding, claims, &plan, local_workspace, &mut visit)
+                    let mut caps = plan.download_capabilities.clone();
+                    caps.retain(|cap| {
+                        requested.insert((claimed_path(cap), cap.descriptor.clone()))
+                    });
+                    self.download_batch(binding, claims, &plan, &caps, local_workspace, &mut visit)
                 })
             },
         )
@@ -75,13 +81,15 @@ impl NativeRemote {
         Ok(complete)
     }
 
-    /// Downloads overlap in windows whose bytes stay within one object's limit;
-    /// admitted bytes are read before the requests of their window.
+    /// Downloads the objects `caps` of `plan`. Downloads overlap in windows
+    /// whose bytes stay within one object's limit; admitted bytes are read
+    /// before the requests of their window.
     fn download_batch(
         &self,
         binding: &Binding,
         claims: &[FetchClaim],
         plan: &FetchPlanResponse,
+        caps: &[DownloadCapability],
         local_workspace: Option<&NativeWorkspace>,
         visit: &mut impl FnMut(CanonicalObject) -> RemoteResult<()>,
     ) -> RemoteResult<()> {
@@ -94,8 +102,7 @@ impl NativeRemote {
             let poisoned = |_| NativeRemoteError::Invalid("download renewal interrupted");
             active.lock().map_err(poisoned)
         };
-        let keys = plan
-            .download_capabilities
+        let keys = caps
             .iter()
             .map(capability_key)
             .collect::<RemoteResult<Vec<_>>>()?;
@@ -250,6 +257,14 @@ fn bounded_batch_plan(plan: FetchPlanResponse, claims: &[FetchClaim]) -> RemoteR
         }
     }
     Ok(BatchPlan::Ready(plan))
+}
+
+fn claimed_path(cap: &DownloadCapability) -> Option<RepoPath> {
+    match &cap.claim {
+        FetchClaim::File { repo_path, .. } => Some(repo_path.clone()),
+        FetchClaim::Object { repo_path, .. } => repo_path.as_ref().cloned(),
+        FetchClaim::AuthorizationSnapshot { .. } => None,
+    }
 }
 
 type CapabilityKey = (Vec<u8>, ObjectDescriptor);
