@@ -11,7 +11,6 @@ import {
   TextField,
   formatRelativeTime,
   navigate,
-  segment,
   type SpaceCatalogEntry,
   type SpaceCatalogPage,
 } from "@layrs/ui";

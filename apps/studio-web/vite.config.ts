@@ -6,5 +6,9 @@ export default defineConfig({
   server: {
     host: "127.0.0.1",
     port: 5173
+  },
+  build: {
+    // Pages are loaded while idle: for each of their files, a preload hint would first search the whole document.
+    modulePreload: { resolveDependencies: (_file, files, { hostType }) => (hostType === "html" ? files : []) }
   }
 });

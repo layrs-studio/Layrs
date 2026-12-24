@@ -18,9 +18,8 @@ import {
 } from "@layrs/ui";
 import { administrationTransport } from "../app/transports";
 import { useProjectContexts } from "../app/contexts";
-import { rememberProject } from "../app/project";
+import { openProject, rememberProject } from "../app/project";
 import { describeError, useSession } from "../app/session";
-import { openProject } from "../app/project";
 
 type Tab = "invitations" | "activity";
 
