@@ -1,9 +1,9 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, File, FileWarning, Folder, FolderOpen, History, Link2, Lock, RefreshCw, Search } from "lucide-react";
 import { Button } from "../components/Button";
 import { Badge, Banner, EmptyState } from "../components/Feedback";
 import { SelectField, TextField } from "../components/Field";
-import { useGradual } from "../components/gradual";
+import { RowGroups } from "../components/RowGroups";
 import { useStableCallback } from "../foundation/useStableCallback";
 import {
   validateNativeProjectionContext,
@@ -290,12 +290,13 @@ export function ProjectFiles({
 type Open = (path: string, kind: FileRow["kind"]) => void;
 
 function EntryList({ rows, searching, selected, onOpen }: { rows: FileRow[]; searching: boolean; selected: string; onOpen: Open }) {
-  const shown = useGradual(rows.length, 50);
+  const row = useCallback(
+    (item: FileRow) => <EntryRow key={item.path} {...item} searching={searching} selected={item.path === selected} onOpen={onOpen} />,
+    [searching, selected, onOpen],
+  );
   return (
-    <ul className="collab-rows layrs-rows" aria-label={searching ? "Résultats de recherche" : "Contenu du dossier"}>
-      {rows.slice(0, shown).map((row) => (
-        <EntryRow key={row.path} {...row} searching={searching} selected={row.path === selected} onOpen={onOpen} />
-      ))}
+    <ul className="collab-rows" aria-label={searching ? "Résultats de recherche" : "Contenu du dossier"}>
+      <RowGroups items={rows} rowHeight={56.5} row={row} />
     </ul>
   );
 }

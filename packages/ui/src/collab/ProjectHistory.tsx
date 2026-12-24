@@ -1,9 +1,9 @@
-import { memo, useEffect, useMemo, useState, type FormEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { ArrowLeft, Camera, GitMerge, History, Monitor } from "lucide-react";
 import { Button } from "../components/Button";
 import { Badge, Banner, EmptyState } from "../components/Feedback";
 import { SelectField, TextField } from "../components/Field";
-import { useGradual } from "../components/gradual";
+import { RowGroups } from "../components/RowGroups";
 import { formatDateTime } from "../foundation/format";
 import { useStableCallback } from "../foundation/useStableCallback";
 import { ComparePanel } from "./ComparePanel";
@@ -128,11 +128,10 @@ export function ProjectHistory({
   }
 
   const open = useStableCallback(onOpenCapture);
-  const rows = useMemo(
-    () => steps.map((step) => <HistoryRow key={step.stepId} step={step} references={references} people={people} observations={observations[step.stepId] ?? none} onOpen={open} />),
-    [steps, observations, references, people, open],
+  const row = useCallback(
+    (step: HistoryStep) => <HistoryRow key={step.stepId} step={step} references={references} people={people} observations={observations[step.stepId] ?? none} onOpen={open} />,
+    [observations, references, people, open],
   );
-  const shown = useGradual(rows.length, PAGE_SIZE);
   const loading = tasks.isBusy("history");
   const forbidden = error ? explainCollabError(error).forbidden : false;
 
@@ -229,8 +228,8 @@ export function ProjectHistory({
             Historique figé au moment de la lecture : actualisez pour voir les publications suivantes.
           </p>
           {steps.length ? (
-            <ol className="collab-timeline layrs-rows" aria-label="Captures publiées">
-              {rows.slice(0, shown)}
+            <ol className="collab-timeline" aria-label="Captures publiées">
+              <RowGroups items={steps} row={row} />
             </ol>
           ) : (
             <EmptyState compact icon={<History size={20} />} title="Aucune capture ne correspond">

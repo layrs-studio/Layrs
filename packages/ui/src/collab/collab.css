@@ -242,10 +242,6 @@
   list-style: none;
 }
 
-.collab-rows {
-  --row-height: 56px;
-}
-
 .collab-row {
   position: relative;
   display: flex;
@@ -413,7 +409,6 @@
 }
 
 .collab-timeline {
-  --row-height: 99px;
   display: flex;
   flex-direction: column;
 }
@@ -425,7 +420,7 @@
   padding: var(--space-3) 0 var(--space-4);
 }
 
-.collab-timeline__item:not(:last-child)::before {
+.collab-timeline__item:not(.layrs-rows:last-child > :last-child)::before {
   content: "";
   position: absolute;
   top: 40px;
@@ -579,8 +574,8 @@
   flex: 1 1 320px;
 }
 
-.collab-thread {
-  --row-height: 142px;
+.collab-thread,
+.collab-thread > .layrs-rows {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);

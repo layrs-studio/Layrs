@@ -8,14 +8,14 @@ export function chunk<T>(items: T[], size = 100): T[][] {
 }
 
 /**
- * How many of `total` parts of a long view to render: the first screen at
+ * How many of `total` groups of a long view to render: the first screen at
  * once, then all of them in a render that lets input and paint go first.
- * Every part ends up in the page, so find-in-page and assistive tools see it.
+ * Every group ends up in the page, so find-in-page and assistive tools see it.
  */
-export function useGradual(total: number, first = 1) {
+export function useGradual(total: number) {
   const [complete, setComplete] = useState(false);
   useEffect(() => {
-    if (!complete && total > first) startTransition(() => setComplete(true));
-  }, [complete, total, first]);
-  return complete ? total : first;
+    if (!complete && total > 1) startTransition(() => setComplete(true));
+  }, [complete, total]);
+  return complete ? total : 1;
 }

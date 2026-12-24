@@ -43,7 +43,7 @@ export { diffStats, inlineRows, sideBySideRows } from "./components/diff-model";
 export type { DiffLine, DiffStats } from "./components/diff-model";
 export { formatBytes, formatDateTime, formatRelativeTime } from "./foundation/format";
 export { RelativeTime } from "./components/RelativeTime";
-export { useGradual } from "./components/gradual";
+export { RowGroups } from "./components/RowGroups";
 export { useStableCallback } from "./foundation/useStableCallback";
 export { AppearanceSettings } from "./pages/AppearanceSettings";
 export type * from "./api/catalog-types";

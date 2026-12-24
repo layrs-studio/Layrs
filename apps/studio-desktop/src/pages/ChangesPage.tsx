@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   Camera,
   CheckCircle2,
@@ -23,6 +23,7 @@ import {
   Menu,
   PageHeader,
   RelativeTime,
+  RowGroups,
   SegmentedControl,
   SelectField,
   StatusDot,
@@ -31,7 +32,6 @@ import {
   formatBytes,
   navigate,
   segment,
-  useGradual,
   useToast,
   type DiffMode,
 } from "@layrs/ui";
@@ -73,7 +73,10 @@ export function ChangesPage() {
   const listRef = useRef<HTMLUListElement>(null);
   const selected = changes.find((change) => change.path === selectedPath) ?? changes[0];
   const projectKey = segment(workspace.root);
-  const shown = useGradual(changes.length, 50);
+  const row = useCallback(
+    (change: FileChange) => <FileRow key={change.path} change={change} selected={change.path === selected?.path} onSelect={setSelectedPath} />,
+    [selected?.path],
+  );
 
   // Keep a valid selection when the list changes underneath (automatic capture, edits).
   useEffect(() => {
@@ -225,10 +228,8 @@ export function ChangesPage() {
             {showingCapture && lastCapture && <Badge tone="info">{lastCapture.captureReason === "automatic_idle" ? "Automatique" : "Locale"}</Badge>}
           </h2>
           {changes.length ? (
-            <ul ref={listRef} className="changes__list layrs-rows" onKeyDown={onListKeyDown}>
-              {changes.slice(0, shown).map((change) => (
-                <FileRow key={change.path} change={change} selected={change.path === selected?.path} onSelect={setSelectedPath} />
-              ))}
+            <ul ref={listRef} className="changes__list" onKeyDown={onListKeyDown}>
+              <RowGroups items={changes} rowHeight={60} row={row} />
             </ul>
           ) : (
             <EmptyState compact icon={<CheckCircle2 size={22} />} title={showingCapture ? "Aucune différence affichée." : "Aucune modification en attente."}>
@@ -326,13 +327,27 @@ export function ChangesPage() {
   );
 }
 
+/** File whose focused row is moving to another group of the list, during one commit. */
+let movingFocus: string | null = null;
+
 const FileRow = memo(function FileRow({ change, selected, onSelect }: { change: FileChange; selected: boolean; onSelect: (path: string) => void }) {
   const { name, directory } = splitPath(change.path);
   const stats = change.textDiff ? diffStats(change.textDiff) : null;
   const status = statusLabel[change.status];
+  const button = useRef<HTMLButtonElement>(null);
+  // Files that appear above can push the row into the next group, where it is a new element.
+  useLayoutEffect(() => {
+    const own = button.current!;
+    if (movingFocus === change.path) own.focus({ preventScroll: true });
+    return () => {
+      if (own !== document.activeElement) return;
+      movingFocus = change.path;
+      queueMicrotask(() => { movingFocus = null; });
+    };
+  }, [change.path]);
   return (
     <li>
-      <button type="button" data-path={change.path} className="changes__file layrs-row-mark" aria-current={selected ? "true" : undefined} onClick={() => onSelect(change.path)}>
+      <button ref={button} type="button" data-path={change.path} className="changes__file layrs-row-mark" aria-current={selected ? "true" : undefined} onClick={() => onSelect(change.path)}>
         <span className={`changes__file-icon changes__file-icon--${change.status}`}>
           <FileIcon path={change.path} />
         </span>

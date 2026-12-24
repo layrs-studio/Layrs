@@ -9,12 +9,12 @@ import {
   Loading,
   PageHeader,
   RelativeTime,
+  RowGroups,
   SelectField,
   Tabs,
   TechnicalId,
   TextField,
   formatDateTime,
-  useGradual,
   useLocation,
   useStableCallback,
 } from "@layrs/ui";
@@ -258,7 +258,7 @@ const automatic = (seen: Observation[]) => seen.some((item) => item.captureReaso
 type CaptureActions = { me: Identity | null; locked: boolean; wholeProject: boolean; onRestore: (stepId: string) => void };
 
 /** Successive automatic captures are folded together. */
-const CaptureList = memo(function CaptureList({ steps, observations, ...actions }: CaptureActions & { steps: Step[]; observations: Record<string, Observation[]> }) {
+const CaptureList = memo(function CaptureList({ steps, observations, me, locked, wholeProject, onRestore }: CaptureActions & { steps: Step[]; observations: Record<string, Observation[]> }) {
   const groups = useMemo(() => {
     const groups: { automatic: boolean; steps: Step[] }[] = [];
     for (const step of steps) {
@@ -269,22 +269,27 @@ const CaptureList = memo(function CaptureList({ steps, observations, ...actions 
     }
     return groups;
   }, [steps, observations]);
-  const shown = useGradual(groups.length, 30);
-  const row = (step: Step) => <CaptureRow key={step.stepId} step={step} seen={observations[step.stepId] ?? none} {...actions} />;
+  const row = useCallback(
+    (step: Step) => <CaptureRow key={step.stepId} step={step} seen={observations[step.stepId] ?? none} me={me} locked={locked} wholeProject={wholeProject} onRestore={onRestore} />,
+    [observations, me, locked, wholeProject, onRestore],
+  );
+  const group = useCallback(
+    ({ steps }: { steps: Step[] }) =>
+      steps.length > 1 ? (
+        <details key={steps[0].stepId} className="history-group">
+          <summary>{steps.length} captures automatiques successives</summary>
+          <ol className="history-rows"><RowGroups items={steps} row={row} /></ol>
+        </details>
+      ) : (
+        <ol key={steps[0].stepId} className="history-rows">
+          {row(steps[0])}
+        </ol>
+      ),
+    [row],
+  );
   return (
-    <div className="history-list-wrap layrs-rows" aria-label="Captures" role="region">
-      {groups.slice(0, shown).map(({ steps: group }) =>
-        group.length > 1 ? (
-          <details key={group[0].stepId} className="history-group">
-            <summary>{group.length} captures automatiques successives</summary>
-            <ol className="history-rows layrs-rows">{group.map(row)}</ol>
-          </details>
-        ) : (
-          <ol key={group[0].stepId} className="history-rows">
-            {row(group[0])}
-          </ol>
-        ),
-      )}
+    <div className="history-list-wrap" aria-label="Captures" role="region">
+      <RowGroups items={groups} row={group} />
     </div>
   );
 });
@@ -406,7 +411,7 @@ function OperationHistory({ locked }: { locked: boolean }) {
         <Loading label="Lecture des opérations…" />
       ) : history.operations.length ? (
         <Card>
-          <ol className="history-rows layrs-rows" aria-label="Opérations locales">
+          <ol className="history-rows" aria-label="Opérations locales">
             {history.operations.map((item) => (
               <li key={item.operationId} className="history-row">
                 <div className="history-row__text">

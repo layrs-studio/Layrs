@@ -83,7 +83,7 @@ test("keeps an automatically captured document visible and cannot capture it twi
   expect(await workspaceActions(page)).toContainEqual(expect.objectContaining({ action: "stepDiff" }));
 });
 
-test("a long list and a long diff are complete, and follow the next status", async ({ page }) => {
+test("a long list and a long diff are complete, and keep the focus when a file appears", async ({ page }) => {
   await page.addInitScript(({ initial, root }) => {
     const textDiff = Array.from({ length: 250 }, (_, line) => ({ op: "insert", text: `ligne ${line}\n` }));
     const file = (n: number) => ({ ...initial.changes[0], path: `src/fichier-${n}.txt`, status: "added", beforeBytes: null, textDiff });
@@ -92,8 +92,8 @@ test("a long list and a long diff are complete, and follow the next status", asy
       window.__layrsInvocations!.push({ command, args });
       if (command === "native_checkout_kind") return "complete" as T;
       if (command !== "native_workspace") throw new Error("No server configured in this test");
-      const count = document.documentElement.dataset.added ? 121 : 120;
-      return { ...initial, changes: Array.from({ length: count }, (_, n) => file(n)), state: { ...initial.state, worktree: { ...initial.state.worktree, checkoutRoot: root } } } as T;
+      const added = document.documentElement.dataset.added ? [file(120)] : [];
+      return { ...initial, changes: [...added, ...Array.from({ length: 120 }, (_, n) => file(n))], state: { ...initial.state, worktree: { ...initial.state.worktree, checkoutRoot: root } } } as T;
     } };
   }, { initial: status, root });
   await page.goto(projectRoute);
@@ -102,11 +102,14 @@ test("a long list and a long diff are complete, and follow the next status", asy
   const lines = page.getByRole("region", { name: "Comparaison" }).getByRole("row");
   await expect(lines).toHaveCount(250);
   await expect(lines.last()).toContainText("ligne 249");
-  await rows.nth(119).getByRole("button").click();
-  await expect(page.getByRole("heading", { name: "src/fichier-119.txt" })).toBeVisible();
+  await rows.nth(48).getByRole("button").click();
+  await page.keyboard.press("ArrowDown");
+  await expect(page.getByRole("heading", { name: "src/fichier-49.txt" })).toBeVisible();
   await page.evaluate(() => { document.documentElement.dataset.added = "1"; });
   await expect(rows).toHaveCount(121);
-  await expect(rows.nth(119).getByRole("button")).toHaveAttribute("aria-current", "true");
+  await expect(rows.nth(50)).toContainText("fichier-49.txt");
+  await expect(rows.nth(50).getByRole("button")).toHaveAttribute("aria-current", "true");
+  await expect(rows.nth(50).getByRole("button")).toBeFocused();
 });
 
 test("a page whose code cannot be loaded says so and opens on retry", async ({ page }) => {

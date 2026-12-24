@@ -1,9 +1,9 @@
-import { memo, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { Check, CornerDownRight, FileCode2, MessageSquare, PencilLine, RotateCcw, X, XCircle } from "lucide-react";
 import { Button } from "../components/Button";
 import { Avatar, Badge, Banner, EmptyState } from "../components/Feedback";
 import { TextAreaField, TextField } from "../components/Field";
-import { useGradual } from "../components/gradual";
+import { RowGroups } from "../components/RowGroups";
 import { useToast } from "../components/Toast";
 import { useStableCallback } from "../foundation/useStableCallback";
 import { commentHistory, type CommentCorrection, type CommentCorrectionRequest, type ReviewCommentAction } from "../native-review-comment-history";
@@ -57,7 +57,7 @@ export function ReviewDiscussion({
   const [error, setError] = useState<unknown>(null);
   const pending = useRef({ signature: "", key: "" });
   const draft = useReviewCommentDraft(scope, draftIdentity, { spaceId, reviewId: shown.reviewId, version: shown.version });
-  const actions = detail.actions.filter((action) => !historical || action.version === shown.version);
+  const actions = useMemo(() => detail.actions.filter((action) => !historical || action.version === shown.version), [detail.actions, historical, shown.version]);
   const byId = useMemo(() => new Map(detail.actions.map((action) => [action.actionId, action])), [detail.actions]);
   const corrections = useMemo(() => {
     const byComment = new Map<string, CommentCorrection[]>();
@@ -68,7 +68,6 @@ export function ReviewDiscussion({
     }
     return byComment;
   }, [detail.commentCorrections]);
-  const visible = useGradual(actions.length, 20);
   const sending = tasks.isBusy("mutation");
   const integrated = detail.lifecycle === "integrated";
   const closed = detail.lifecycle === "closed";
@@ -120,6 +119,26 @@ export function ReviewDiscussion({
     if (!ok) throw failure ?? new Error("Une autre action est en cours.");
   });
   const reply = useStableCallback((comment: string) => draft.setReplyTo(comment));
+  const row = useCallback(
+    (action: ReviewCommentAction) => (
+      <ThreadItem
+        key={action.actionId}
+        action={action}
+        reviewId={shown.reviewId}
+        shownVersion={shown.version}
+        currentVersion={current.version}
+        historical={historical}
+        repliedTo={action.replyTo ? byId.get(action.replyTo) : undefined}
+        corrections={corrections.get(action.actionId) ?? none}
+        people={people}
+        busy={sending}
+        canReply={draft.ready}
+        onReply={reply}
+        onCorrect={correct}
+      />
+    ),
+    [shown.reviewId, shown.version, current.version, historical, byId, corrections, people, sending, draft.ready, reply, correct],
+  );
 
   let reason: string | undefined;
   if (historical) reason = "Version historique en lecture seule.";
@@ -134,24 +153,8 @@ export function ReviewDiscussion({
   return (
     <div className="collab-discussion" role="region" aria-label="Discussion">
       {actions.length ? (
-        <ol className="collab-thread layrs-rows" aria-label="Fil de la revue">
-          {actions.slice(0, visible).map((action) => (
-            <ThreadItem
-              key={action.actionId}
-              action={action}
-              reviewId={shown.reviewId}
-              shownVersion={shown.version}
-              currentVersion={current.version}
-              historical={historical}
-              repliedTo={action.replyTo ? byId.get(action.replyTo) : undefined}
-              corrections={corrections.get(action.actionId) ?? none}
-              people={people}
-              busy={sending}
-              canReply={draft.ready}
-              onReply={reply}
-              onCorrect={correct}
-            />
-          ))}
+        <ol className="collab-thread" aria-label="Fil de la revue">
+          <RowGroups items={actions} size={20} row={row} />
         </ol>
       ) : (
         <EmptyState compact icon={<MessageSquare size={20} />} title="Aucun échange pour l’instant">
