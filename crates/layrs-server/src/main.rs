@@ -284,7 +284,7 @@ async fn main() -> Result<()> {
         ));
     let listener = tokio::net::TcpListener::bind(config.addr).await?;
     eprintln!("{{\"event\":\"server_started\",\"protocol\":\"layrs.sync.v3\"}}");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app).tcp_nodelay(true).await?;
     Ok(())
 }
 
