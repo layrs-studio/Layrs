@@ -48,11 +48,19 @@ pub enum NativeRemoteError {
     Json(serde_json::Error),
     Invalid(&'static str),
     Http(u16),
-    Service { status: u16, code: String },
+    Service {
+        status: u16,
+        code: String,
+    },
     Transport,
     LockUnavailable,
     Cancelled,
     PublicationPending,
+    /// An object this Store holds, and that a receive needs, cannot be read.
+    UnreadableObject {
+        object: ObjectId,
+        cause: Box<NativeRemoteError>,
+    },
 }
 impl std::fmt::Display for NativeRemoteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -70,6 +78,12 @@ impl std::fmt::Display for NativeRemoteError {
                 f.write_str("remote transport failed; pending publication remains retryable")
             }
             Self::LockUnavailable => f.write_str("native remote lock is unavailable before dispatch"),
+            Self::UnreadableObject { object, cause } => write!(
+                f,
+                "this project's own copy of object {object} cannot be read ({cause}); nothing was \
+                 received or changed. Run `layrs doctor`: if it reports damage, clone the project \
+                 again in another folder and copy your unpublished files there"
+            ),
         }
     }
 }
@@ -90,6 +104,7 @@ impl NativeRemoteError {
             Self::Http(_) => "remote_http_error",
             Self::Transport => "remote_transport_failed",
             Self::LockUnavailable => "remote_lock_unavailable",
+            Self::UnreadableObject { .. } => "local_object_unreadable",
         }
     }
 }

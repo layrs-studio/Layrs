@@ -34,9 +34,16 @@ fn read_one(
     reader: &NativeScmReader,
     cap: &DownloadCapability,
 ) -> RemoteResult<Option<CanonicalObject>> {
-    let descriptor = &cap.descriptor;
+    let key = store_key(&cap.descriptor)?;
+    read_held(reader, cap, key).map_err(|cause| NativeRemoteError::UnreadableObject {
+        object: cap.descriptor.object_id.clone(),
+        cause: Box::new(cause),
+    })
+}
+
+fn store_key(descriptor: &ObjectDescriptor) -> RemoteResult<StoreObjectId> {
     let id = descriptor.object_id.as_str();
-    let key = match descriptor.kind {
+    Ok(match descriptor.kind {
         ObjectKind::Chunk => StoreObjectId::ChunkRaw(ChunkId::parse(id)?),
         ObjectKind::FileManifest => StoreObjectId::FileManifest(FileManifestId::parse(id)?),
         ObjectKind::Tree => StoreObjectId::Tree(TreeId::parse(id)?),
@@ -50,7 +57,15 @@ fn read_one(
                 "unsupported local transfer object",
             ))
         }
-    };
+    })
+}
+
+fn read_held(
+    reader: &NativeScmReader,
+    cap: &DownloadCapability,
+    key: StoreObjectId,
+) -> RemoteResult<Option<CanonicalObject>> {
+    let descriptor = &cap.descriptor;
     if !reader.object_admitted_to_space(&key, &cap.space_id)? {
         // A file this Store keeps `whole` is held by servers as the v1 file
         // of the same FileId (council s13 Q5): its chunk and manifest are
@@ -84,9 +99,7 @@ fn read_one(
         StoreObjectId::Product(id) => reader.get_product(&id)?.map(CanonicalObject::Product),
         _ => unreachable!(),
     };
-    let object = object.ok_or(NativeRemoteError::Invalid(
-        "missing admitted transfer object",
-    ))?;
+    let object = object.ok_or(NativeRemoteError::Invalid("it is missing"))?;
     described(Some(object), descriptor)
 }
 
@@ -102,7 +115,7 @@ fn described(
             || bytes.len() as u64 != descriptor.canonical_byte_len
         {
             return Err(NativeRemoteError::Invalid(
-                "local transfer descriptor mismatch",
+                "it differs from the object of the server",
             ));
         }
     }

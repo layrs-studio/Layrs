@@ -64,6 +64,11 @@ export function explainError(cause: unknown, context: ErrorContext = "local"): E
       "Le coffre de mots de passe du système est indisponible.",
       "Desktop y conserve le jeton de connexion ; déverrouillez-le puis recommencez. Aucun jeton n’a été enregistré ailleurs.",
     );
+  if (detail.includes("local_object_unreadable"))
+    return make(
+      "Une sauvegarde locale de ce projet est illisible.",
+      "Rien n’a été reçu ni modifié. Ouvrez le diagnostic ; s’il signale un dommage, récupérez de nouveau le projet dans un autre dossier et copiez-y vos fichiers non publiés.",
+    );
   if (/stale|cas_mismatch|changed since|projection_stale/i.test(detail))
     return make(
       "Le projet a changé depuis l’aperçu.",

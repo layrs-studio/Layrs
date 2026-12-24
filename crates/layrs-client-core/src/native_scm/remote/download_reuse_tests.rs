@@ -884,10 +884,16 @@ fn local_corruption_and_changed_final_byte_fail_without_admission() {
     let before = fixture.workspace.state().unwrap().operation;
     let root = fixture.workspace.checkout_root().unwrap();
     let refused = |what: &str| {
-        let received = fixture.remote.receive(&fixture.workspace);
-        assert!(received.is_err(), "{what}");
+        let error = fixture.remote.receive(&fixture.workspace).expect_err(what);
         assert_eq!(fixture.workspace.state().unwrap().operation, before);
         assert!(!root.join("delta.txt").exists() && !root.join("again").exists());
+        error.to_string()
+    };
+    // The user is told which object, and what to do about it.
+    let explained = |id: &StoreObjectId, error: String| {
+        for expected in [id.as_str(), "`layrs doctor`", "clone the project again"] {
+            assert!(error.contains(expected), "{id}: {error}");
+        }
     };
     fixture.state.lock().unwrap().corrupt_download = true;
     refused("download");
@@ -914,12 +920,12 @@ fn local_corruption_and_changed_final_byte_fail_without_admission() {
         let Some(location) = located else { continue };
         damaged += 1;
         location.flip_stored_byte().unwrap();
-        refused(&format!("corrupt {id}"));
+        explained(&id, refused(&format!("corrupt {id}")));
         location.flip_stored_byte().unwrap();
         if let scm_v1::cas::CasLocation::Loose { path, .. } = &location {
             let stored = std::fs::read(path).unwrap();
             std::fs::remove_file(path).unwrap();
-            refused(&format!("missing {id}"));
+            explained(&id, refused(&format!("missing {id}")));
             std::fs::write(path, stored).unwrap();
         }
     }
