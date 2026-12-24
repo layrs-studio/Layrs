@@ -42,6 +42,7 @@
 //! 6. The blake3 checksum of everything before it.
 use super::checkout::{CheckoutProjectionContent, CheckoutProjectionEntry};
 use super::derived_cache::{Access, Projections};
+use super::varint::{Reader, put_varint};
 use layrs_core::scm::{FileId, TreeId};
 use std::{
     fs,
@@ -332,20 +333,20 @@ fn parse(
     decoding: &Decoding<'_>,
 ) -> Option<Parsed> {
     let _span = crate::perf::span("projection_cache.parse");
-    let mut reader = Reader { bytes: body, at: 0 };
-    if reader.take(8)? != MAGIC || reader.u32()? != VERSION {
+    let mut reader = Reader::new(body);
+    if reader.take(8)? != MAGIC || read_u32(&mut reader)? != VERSION {
         return None;
     }
-    if reader.string()? != root_tree.as_str() {
+    if read_string(&mut reader)? != root_tree.as_str() {
         return None;
     }
-    let projection_tree = TreeId::parse(reader.string()?).ok()?;
-    let pack_count = usize::try_from(reader.u32()?).ok()?;
+    let projection_tree = TreeId::parse(read_string(&mut reader)?).ok()?;
+    let pack_count = usize::try_from(read_u32(&mut reader)?).ok()?;
     if pack_count > MAX_PACKS {
         return None;
     }
     let packs = (0..pack_count)
-        .map(|_| reader.take(32)?.try_into().ok())
+        .map(|_| reader.array())
         .collect::<Option<Vec<[u8; 32]>>>()?;
     let form = match reader.u8()? {
         FORM_COMPLETE => Form::Complete(
@@ -357,8 +358,8 @@ fn parse(
                 .collect::<Option<Vec<_>>>()?,
         ),
         FORM_DELTA => {
-            let base_root = TreeId::parse(reader.string()?).ok()?;
-            let base_checksum: [u8; 32] = reader.take(32)?.try_into().ok()?;
+            let base_root = TreeId::parse(read_string(&mut reader)?).ok()?;
+            let base_checksum: [u8; 32] = reader.array()?;
             Form::Delta {
                 base_root,
                 base_checksum,
@@ -367,7 +368,7 @@ fn parse(
         }
         _ => return None,
     };
-    (reader.at == body.len()).then_some(Parsed {
+    (reader.remaining() == 0).then_some(Parsed {
         projection_tree,
         form,
         checksum,
@@ -384,7 +385,7 @@ fn read_entries(
     packs: &[[u8; 32]],
     decoding: &Decoding<'_>,
 ) -> Option<Vec<(String, Option<CheckoutProjectionContent>)>> {
-    let count = usize::try_from(reader.u32()?).ok()?;
+    let count = usize::try_from(read_u32(reader)?).ok()?;
     if count > MAX_ENTRIES {
         return None;
     }
@@ -410,7 +411,7 @@ fn read_entries(
         paths.extend_from_slice(&previous);
         let content = match reader.u8()? {
             kind @ (KIND_FILE | KIND_EXECUTABLE) => {
-                let digest: [u8; 32] = reader.take(32)?.try_into().ok()?;
+                let digest: [u8; 32] = reader.array()?;
                 RawContent::File {
                     digest,
                     byte_length: reader.varint()?,
@@ -430,7 +431,7 @@ fn read_entries(
                     executable: kind == KIND_EXECUTABLE_REF,
                 }
             }
-            KIND_SYMLINK => RawContent::Symlink(reader.string()?),
+            KIND_SYMLINK => RawContent::Symlink(read_string(reader)?),
             KIND_REMOVED if removals => RawContent::Removed,
             _ => return None,
         };
@@ -1019,52 +1020,18 @@ fn well_formed_slice(
     true
 }
 
-fn put_varint(body: &mut Vec<u8>, mut value: u64) {
-    while value >= 0x80 {
-        body.push((value as u8) | 0x80);
-        value >>= 7;
-    }
-    body.push(value as u8);
-}
-
 fn put_string(body: &mut Vec<u8>, value: &str) {
     body.extend_from_slice(&(value.len() as u32).to_le_bytes());
     body.extend_from_slice(value.as_bytes());
 }
 
-struct Reader<'a> {
-    bytes: &'a [u8],
-    at: usize,
+fn read_u32(reader: &mut Reader<'_>) -> Option<u32> {
+    reader.array().map(u32::from_le_bytes)
 }
-impl<'a> Reader<'a> {
-    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
-        let end = self.at.checked_add(count)?;
-        let slice = self.bytes.get(self.at..end)?;
-        self.at = end;
-        Some(slice)
-    }
-    fn u8(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
-    }
-    fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-    }
-    /// Minimal varints only: one input, one projection.
-    fn varint(&mut self) -> Option<u64> {
-        let mut value = 0_u64;
-        for shift in (0..64).step_by(7) {
-            let byte = self.u8()?;
-            value |= u64::from(byte & 0x7f).checked_shl(shift)?;
-            if byte & 0x80 == 0 {
-                return (shift == 0 || byte != 0).then_some(value);
-            }
-        }
-        None
-    }
-    fn string(&mut self) -> Option<&'a str> {
-        let length = usize::try_from(self.u32()?).ok()?;
-        std::str::from_utf8(self.take(length)?).ok()
-    }
+
+fn read_string<'a>(reader: &mut Reader<'a>) -> Option<&'a str> {
+    let length = usize::try_from(read_u32(reader)?).ok()?;
+    std::str::from_utf8(reader.take(length)?).ok()
 }
 
 #[cfg(test)]

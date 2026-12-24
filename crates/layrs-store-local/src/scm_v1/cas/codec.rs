@@ -1,4 +1,5 @@
 //! Canonical CAS envelope and streaming content validation.
+use super::super::varint::{Reader, put_varint};
 use super::*;
 use layrs_core::scm::{
     ConflictId, FileId, RepoPathComponent, SymlinkId, TombstoneId, TreeEntry, TreeEntryTarget,
@@ -55,32 +56,6 @@ fn tree_envelope(tree: &Tree) -> CasResult<Vec<u8>> {
     )
 }
 
-fn put_varint(out: &mut Vec<u8>, mut value: u64) {
-    while value >= 0x80 {
-        out.push((value as u8) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-fn take_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
-    let mut value = 0_u64;
-    let mut shift = 0;
-    loop {
-        let byte = *bytes.get(*at)?;
-        *at += 1;
-        let bits = u64::from(byte & 0x7f);
-        if shift > 63 || (shift == 63 && bits > 1) {
-            return None;
-        }
-        value |= bits << shift;
-        shift += 7;
-        if byte & 0x80 == 0 {
-            return Some(value);
-        }
-    }
-}
-
 /// Target kinds of a binary Tree entry (the low three bits of its tag; bit
 /// 3 is the executable flag, the others are zero).
 const TREE_FILE: u8 = 0;
@@ -131,30 +106,26 @@ fn walk_tree_binary(
     body: &[u8],
     mut entry: impl FnMut(&[u8], u8, &[u8; 32]) -> Option<()>,
 ) -> Option<u64> {
-    let mut at = 0;
-    let count = take_varint(body, &mut at)?;
+    let mut reader = Reader::new(body);
+    let count = reader.varint()?;
     if count > (body.len() / TREE_ENTRY_MIN) as u64 {
         return None;
     }
     let mut name: Vec<u8> = Vec::with_capacity(64);
     for _ in 0..count {
-        let shared = usize::try_from(take_varint(body, &mut at)?).ok()?;
-        let suffix = usize::try_from(take_varint(body, &mut at)?).ok()?;
+        let shared = usize::try_from(reader.varint()?).ok()?;
+        let suffix = reader.bytes()?;
         // `shared` is within the previous name, so `TREE_NAME_MAX - shared`
         // cannot underflow, and nothing is added before it is bounded.
-        if shared > name.len() || suffix == 0 || suffix > TREE_NAME_MAX - shared {
+        if shared > name.len() || suffix.is_empty() || suffix.len() > TREE_NAME_MAX - shared {
             return None;
         }
-        let end = at.checked_add(suffix).filter(|end| *end <= body.len())?;
         name.truncate(shared);
-        name.extend_from_slice(&body[at..end]);
-        at = end;
-        let tag = *body.get(at)?;
-        let digest: &[u8; 32] = body.get(at + 1..at + 33)?.try_into().ok()?;
-        at += 33;
-        entry(&name, tag, digest)?;
+        name.extend_from_slice(suffix);
+        let tag = reader.u8()?;
+        entry(&name, tag, &reader.array()?)?;
     }
-    (at == body.len()).then_some(count)
+    (reader.remaining() == 0).then_some(count)
 }
 
 /// The canonical (JCS) envelope a binary Tree record decodes to, its exact

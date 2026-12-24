@@ -11,6 +11,7 @@
 //! check; only the one encoding of a value decodes (`decode_value_binary`
 //! re-encodes and compares). `value_binary_expanded_len` gives the exact
 //! JCS length without decoding, for budgets.
+use super::super::varint::{Reader, put_signed, put_varint};
 use serde_json::{Map, Number, Value};
 
 const NULL: u8 = 0;
@@ -133,40 +134,6 @@ const PREFIXES: &[&str] = &[
     "actor",
     "device",
 ];
-
-fn put_varint(out: &mut Vec<u8>, mut value: u64) {
-    while value >= 0x80 {
-        out.push((value as u8) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-fn take_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
-    let mut value = 0_u64;
-    let mut shift = 0;
-    loop {
-        let byte = *bytes.get(*at)?;
-        *at += 1;
-        let bits = u64::from(byte & 0x7f);
-        if shift > 63 || (shift == 63 && bits > 1) {
-            return None;
-        }
-        value |= bits << shift;
-        shift += 7;
-        if byte & 0x80 == 0 {
-            return Some(value);
-        }
-    }
-}
-
-fn zigzag(value: i64) -> u64 {
-    ((value << 1) ^ (value >> 63)) as u64
-}
-
-fn unzigzag(value: u64) -> i64 {
-    ((value >> 1) as i64) ^ -((value & 1) as i64)
-}
 
 fn hex_digit(byte: u8) -> Option<u8> {
     match byte {
@@ -333,7 +300,7 @@ fn encode_string(text: &str, own: Option<&str>, out: &mut Vec<u8>) {
         out.extend_from_slice(&bytes);
     } else if let Some((seconds, digits, fraction)) = time_parts(text) {
         out.push(TIME);
-        put_varint(out, zigzag(seconds));
+        put_signed(out, seconds);
         out.push(digits);
         put_varint(out, fraction);
     } else if let Some(index) = WORDS.iter().position(|word| *word == text) {
@@ -352,7 +319,7 @@ fn encode_value(value: &Value, own: Option<&str>, out: &mut Vec<u8>) -> Option<(
         Value::Number(number) => match number.as_i64() {
             Some(integer) if (-INTEGER_MAX..=INTEGER_MAX).contains(&integer) => {
                 out.push(INTEGER);
-                put_varint(out, zigzag(integer));
+                put_signed(out, integer);
             }
             _ => {
                 let text = layrs_core::scm::canonical_json(number).ok()?;
@@ -396,57 +363,44 @@ pub(super) fn encode_value_binary(canonical: &[u8], own: Option<&str>) -> Option
     Some(out)
 }
 
-struct Reader<'a> {
-    bytes: &'a [u8],
-    at: usize,
+struct Values<'a> {
+    reader: Reader<'a>,
     own: Option<&'a str>,
 }
 
-impl Reader<'_> {
-    fn varint(&mut self) -> Option<u64> {
-        take_varint(self.bytes, &mut self.at)
-    }
-
-    fn take(&mut self, length: usize) -> Option<&[u8]> {
-        let end = self
-            .at
-            .checked_add(length)
-            .filter(|end| *end <= self.bytes.len())?;
-        let slice = &self.bytes[self.at..end];
-        self.at = end;
-        Some(slice)
-    }
-
-    fn text(&mut self) -> Option<&str> {
-        let length = usize::try_from(self.varint()?).ok()?;
-        std::str::from_utf8(self.take(length)?).ok()
+impl<'a> Values<'a> {
+    fn new(body: &'a [u8], own: Option<&'a str>) -> Self {
+        Self {
+            reader: Reader::new(body),
+            own,
+        }
     }
 
     /// The number of elements a count may name: each takes a byte at least.
     fn count(&mut self) -> Option<usize> {
-        let count = usize::try_from(self.varint()?).ok()?;
-        (count <= self.bytes.len() - self.at).then_some(count)
+        let count = usize::try_from(self.reader.varint()?).ok()?;
+        (count <= self.reader.remaining()).then_some(count)
     }
 
     fn string(&mut self, tag: u8) -> Option<String> {
         Some(match tag {
-            TEXT => self.text()?.to_owned(),
-            WORD => (*WORDS.get(usize::try_from(self.varint()?).ok()?)?).to_owned(),
+            TEXT => self.reader.text()?.to_owned(),
+            WORD => (*WORDS.get(usize::try_from(self.reader.varint()?).ok()?)?).to_owned(),
             CONTENT_ID => {
                 let mut text = String::with_capacity(71);
                 text.push_str("blake3:");
-                push_hex(&mut text, self.take(32)?);
+                push_hex(&mut text, self.reader.take(32)?);
                 text
             }
             UUID_ID => {
-                let code = *self.take(1)?.first()?;
-                let bytes: [u8; 16] = self.take(16)?.try_into().ok()?;
+                let code = self.reader.u8()?;
+                let bytes: [u8; 16] = self.reader.array()?;
                 uuid_text(code, &bytes)?
             }
             TIME => {
-                let seconds = unzigzag(self.varint()?);
-                let digits = *self.take(1)?.first()?;
-                let fraction = self.varint()?;
+                let seconds = self.reader.signed()?;
+                let digits = self.reader.u8()?;
+                let fraction = self.reader.varint()?;
                 time_text(seconds, digits, fraction)?
             }
             OWN_ID => self.own?.to_owned(),
@@ -458,13 +412,13 @@ impl Reader<'_> {
         if depth > MAX_DEPTH {
             return None;
         }
-        let tag = *self.take(1)?.first()?;
+        let tag = self.reader.u8()?;
         Some(match tag {
             NULL => Value::Null,
             FALSE => Value::Bool(false),
             TRUE => Value::Bool(true),
-            INTEGER => Value::Number(Number::from(unzigzag(self.varint()?))),
-            NUMBER => Value::Number(canonical_number(self.text()?)?),
+            INTEGER => Value::Number(Number::from(self.reader.signed()?)),
+            NUMBER => Value::Number(canonical_number(self.reader.text()?)?),
             ARRAY => {
                 let count = self.count()?;
                 // The walk already bounded the size: no large reservation
@@ -480,8 +434,8 @@ impl Reader<'_> {
                 let mut map = Map::new();
                 let mut previous: Option<String> = None;
                 for _ in 0..count {
-                    let key = match usize::try_from(self.varint()?).ok()? {
-                        0 => self.text()?.to_owned(),
+                    let key = match usize::try_from(self.reader.varint()?).ok()? {
+                        0 => self.reader.text()?.to_owned(),
                         index => (*KEYS.get(index - 1)?).to_owned(),
                     };
                     // Keys strictly increasing by bytes: one order whatever
@@ -524,13 +478,9 @@ pub(super) fn decode_value_binary(body: &[u8], own: Option<&str>, limit: u64) ->
     if value_binary_expanded_len(body, own)? > limit {
         return None;
     }
-    let mut reader = Reader {
-        bytes: body,
-        at: 0,
-        own,
-    };
-    let value = reader.value(0)?;
-    if reader.at != body.len() {
+    let mut values = Values::new(body, own);
+    let value = values.value(0)?;
+    if values.reader.remaining() != 0 {
         return None;
     }
     let mut again = Vec::with_capacity(body.len());
@@ -564,37 +514,41 @@ fn decimal_len(value: i64) -> u64 {
     length
 }
 
-impl Reader<'_> {
+impl Values<'_> {
     /// The JCS length of the next value, read without building it.
     fn expanded(&mut self, depth: usize) -> Option<u64> {
         if depth > MAX_DEPTH {
             return None;
         }
-        let tag = *self.take(1)?.first()?;
+        let tag = self.reader.u8()?;
         Some(match tag {
             NULL | TRUE => 4,
             FALSE => 5,
-            INTEGER => decimal_len(unzigzag(self.varint()?)),
+            INTEGER => decimal_len(self.reader.signed()?),
             NUMBER => {
-                let text = self.text()?;
+                let text = self.reader.text()?;
                 canonical_number(text)?;
                 text.len() as u64
             }
-            TEXT => quoted_len(self.text()?.as_bytes()),
-            WORD => quoted_len(WORDS.get(usize::try_from(self.varint()?).ok()?)?.as_bytes()),
+            TEXT => quoted_len(self.reader.text()?.as_bytes()),
+            WORD => quoted_len(
+                WORDS
+                    .get(usize::try_from(self.reader.varint()?).ok()?)?
+                    .as_bytes(),
+            ),
             CONTENT_ID => {
-                self.take(32)?;
+                self.reader.take(32)?;
                 2 + 71
             }
             UUID_ID => {
-                let code = *self.take(1)?.first()?;
-                self.take(16)?;
+                let code = self.reader.u8()?;
+                self.reader.take(16)?;
                 2 + PREFIXES.get(usize::from(code))?.len() as u64 + 1 + 36
             }
             TIME => {
-                self.varint()?;
-                let digits = *self.take(1)?.first()?;
-                self.varint()?;
+                self.reader.varint()?;
+                let digits = self.reader.u8()?;
+                self.reader.varint()?;
                 if digits > 9 {
                     return None;
                 }
@@ -613,8 +567,8 @@ impl Reader<'_> {
                 let count = self.count()?;
                 let mut length = 2 + count.saturating_sub(1) as u64;
                 for _ in 0..count {
-                    let key = match usize::try_from(self.varint()?).ok()? {
-                        0 => quoted_len(self.text()?.as_bytes()),
+                    let key = match usize::try_from(self.reader.varint()?).ok()? {
+                        0 => quoted_len(self.reader.text()?.as_bytes()),
                         index => quoted_len(KEYS.get(index - 1)?.as_bytes()),
                     };
                     length = length
@@ -632,13 +586,9 @@ impl Reader<'_> {
 /// decodes to, read without decoding it (budgets charge it before a
 /// decode). `None` for a body that does not walk.
 pub(super) fn value_binary_expanded_len(body: &[u8], own: Option<&str>) -> Option<u64> {
-    let mut reader = Reader {
-        bytes: body,
-        at: 0,
-        own,
-    };
-    let length = reader.expanded(0)?;
-    (reader.at == body.len()).then_some(length)
+    let mut values = Values::new(body, own);
+    let length = values.expanded(0)?;
+    (values.reader.remaining() == 0).then_some(length)
 }
 
 #[cfg(test)]

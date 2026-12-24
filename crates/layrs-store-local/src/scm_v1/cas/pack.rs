@@ -34,6 +34,7 @@
 //! Admission ordinals: explicit record `i` (in metadata order) is logical
 //! object `i`; file record `f` carries two logical objects, its chunk
 //! (`explicit + 2f`) and its recipe manifest (`explicit + 2f + 1`).
+use super::super::varint::{Reader, put_varint};
 use super::*;
 
 pub(super) const PACK_SUFFIX: &str = ".lp2";
@@ -588,14 +589,6 @@ pub(super) fn object_id_of(kind: StoreObjectKind, digest: &[u8; 32]) -> CasResul
     parse_object_id(kind, &digest_text(digest))
 }
 
-fn put_varint(out: &mut Vec<u8>, mut value: u64) {
-    while value >= 0x80 {
-        out.push((value as u8) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
 fn varint_len(value: u64) -> u64 {
     u64::from(value.checked_ilog2().unwrap_or(0) / 7 + 1)
 }
@@ -608,23 +601,17 @@ fn record_header(kind: u8, codec: u8, length: usize) -> Vec<u8> {
     header
 }
 
-/// Strict little-endian/LEB128 reader over untrusted metadata.
-struct Reader<'a> {
-    bytes: &'a [u8],
-    at: usize,
+/// Reader over a pack's untrusted metadata.
+struct MetadataReader<'a> {
+    reader: Reader<'a>,
     path: &'a Path,
 }
 
-impl<'a> Reader<'a> {
+impl<'a> MetadataReader<'a> {
     fn take(&mut self, length: usize) -> CasResult<&'a [u8]> {
-        let end = self
-            .at
-            .checked_add(length)
-            .filter(|end| *end <= self.bytes.len())
-            .ok_or_else(|| pack_corruption(self.path, "pack metadata is truncated"))?;
-        let taken = &self.bytes[self.at..end];
-        self.at = end;
-        Ok(taken)
+        self.reader
+            .take(length)
+            .ok_or_else(|| pack_corruption(self.path, "pack metadata is truncated"))
     }
 
     fn u8(&mut self) -> CasResult<u8> {
@@ -637,44 +624,13 @@ impl<'a> Reader<'a> {
         Ok(id)
     }
 
-    /// A minimal LEB128 varint of at most `max`.
+    /// A value of at most `max`.
     #[inline]
     fn varint(&mut self, max: u64) -> CasResult<u64> {
-        match self.bytes.get(self.at) {
-            Some(&byte) if byte < 0x80 && u64::from(byte) <= max => {
-                self.at += 1;
-                Ok(u64::from(byte))
-            }
-            _ => self.long_varint(max),
-        }
-    }
-
-    fn long_varint(&mut self, max: u64) -> CasResult<u64> {
-        let mut value = 0_u64;
-        for index in 0..10 {
-            let Some(&byte) = self.bytes.get(self.at) else {
-                return Err(pack_corruption(self.path, "pack metadata is truncated"));
-            };
-            self.at += 1;
-            let bits = u64::from(byte & 0x7f);
-            if index == 9 && bits > 1 {
-                break;
-            }
-            value |= bits << (7 * index);
-            if byte & 0x80 == 0 {
-                if index > 0 && byte == 0 {
-                    return Err(pack_corruption(self.path, "pack varint is not minimal"));
-                }
-                if value > max {
-                    return Err(pack_corruption(
-                        self.path,
-                        "pack metadata value is out of bounds",
-                    ));
-                }
-                return Ok(value);
-            }
-        }
-        Err(pack_corruption(self.path, "pack varint is too long"))
+        self.reader
+            .varint()
+            .filter(|value| *value <= max)
+            .ok_or_else(|| pack_corruption(self.path, "pack metadata value is out of bounds"))
     }
 
     fn count(&mut self, max: u64) -> CasResult<usize> {
@@ -683,7 +639,7 @@ impl<'a> Reader<'a> {
 }
 
 fn read_location(
-    reader: &mut Reader<'_>,
+    reader: &mut MetadataReader<'_>,
     blocks: &[BlockInfo],
     max_length: usize,
 ) -> CasResult<Location> {
@@ -792,9 +748,8 @@ fn decode_checked(
     let digest: [u8; 32] = footer[32..64]
         .try_into()
         .map_err(|_| pack_corruption(path, "pack footer is out of bounds"))?;
-    let mut reader = Reader {
-        bytes: metadata,
-        at: 0,
+    let mut reader = MetadataReader {
+        reader: Reader::new(metadata),
         path,
     };
     let block_count = reader.count(MAX_PACK_BLOCKS)?;
@@ -987,7 +942,7 @@ fn decode_checked(
         });
     }
     let (history, history_by_ordinal, spaces) = decode_history(&mut reader, &runs)?;
-    if reader.at != metadata.len() {
+    if reader.reader.remaining() != 0 {
         return Err(pack_corruption(path, "pack metadata has trailing bytes"));
     }
     let file_fanout = fanout_of(files.iter().map(|file| &file.file_id));
@@ -1018,7 +973,7 @@ const NO_HISTORY: u32 = u32::MAX;
 /// exactly one entry, every entry names one, and sequences are positive and
 /// unique in the pack.
 fn decode_history(
-    reader: &mut Reader<'_>,
+    reader: &mut MetadataReader<'_>,
     runs: &[KindRun],
 ) -> CasResult<(Vec<HistoryEntry>, Vec<u32>, Vec<String>)> {
     let path = reader.path;
@@ -1093,7 +1048,7 @@ fn decode_history(
 }
 
 /// A permutation of the records `ordered` marks.
-fn read_order(reader: &mut Reader<'_>, ordered: &[bool]) -> CasResult<Vec<u32>> {
+fn read_order(reader: &mut MetadataReader<'_>, ordered: &[bool]) -> CasResult<Vec<u32>> {
     let count = ordered.iter().filter(|listed| **listed).count();
     let mut seen = vec![false; ordered.len()];
     let mut order = Vec::with_capacity(count);
@@ -1110,7 +1065,7 @@ fn read_order(reader: &mut Reader<'_>, ordered: &[bool]) -> CasResult<Vec<u32>> 
     Ok(order)
 }
 
-fn read_permutation(reader: &mut Reader<'_>, length: usize) -> CasResult<Vec<u32>> {
+fn read_permutation(reader: &mut MetadataReader<'_>, length: usize) -> CasResult<Vec<u32>> {
     let mut seen = vec![false; length];
     let mut order = Vec::with_capacity(length);
     for _ in 0..length {

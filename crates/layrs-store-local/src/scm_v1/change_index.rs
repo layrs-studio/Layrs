@@ -20,6 +20,7 @@
 //! is trusted only once that very projection is supplied again (`resolve`);
 //! until then its file is read, as for an entry that does not exist.
 use super::checkout::{CheckoutProjectionContent, CheckoutProjectionEntry};
+use super::varint::{Reader, put_signed, put_varint};
 use layrs_core::scm::{FileId, TreeId, WorktreeId};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -778,18 +779,6 @@ impl ChangeIndex {
     }
 }
 
-fn put_varint(out: &mut Vec<u8>, mut value: u64) {
-    while value >= 0x80 {
-        out.push((value as u8) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-fn put_signed(out: &mut Vec<u8>, value: i64) {
-    put_varint(out, ((value << 1) ^ (value >> 63)) as u64);
-}
-
 /// Stored encoding (ADR 0028; council s3, D1): the index's binding (root
 /// Tree and projection digest) in the header, then the entries, with 32-byte
 /// FileIds, each path stored as the length it shares with the previous path
@@ -926,15 +915,15 @@ fn decode_bound(bytes: &[u8]) -> Option<Decoded> {
     if blake3::hash(body).as_bytes() != trailer {
         return None;
     }
-    let mut reader = CompactReader(&body[BOUND_MAGIC.len()..]);
+    let mut reader = Reader::new(&body[BOUND_MAGIC.len()..]);
     let schema = reader.text()?.to_owned();
     let worktree_id = WorktreeId::parse(reader.text()?).ok()?;
-    let margin_nanos = i64::from_le_bytes(reader.take(8)?.try_into().ok()?);
-    let binding = match reader.take(1)?[0] {
+    let margin_nanos = i64::from_le_bytes(reader.array()?);
+    let binding = match reader.u8()? {
         0 => None,
         1 => Some(Binding {
             tree: TreeId::parse(reader.text()?).ok()?,
-            digest: reader.take(32)?.try_into().ok()?,
+            digest: reader.array()?,
         }),
         _ => return None,
     };
@@ -956,7 +945,7 @@ fn decode_bound(bytes: &[u8]) -> Option<Decoded> {
         previous_path.truncate(shared);
         previous_path.extend_from_slice(tail);
         let path = std::str::from_utf8(&previous_path).ok()?.to_owned();
-        let flags = reader.take(1)?[0];
+        let flags = reader.u8()?;
         let omitted = flags & FLAG_BOUND != 0;
         // A bound entry needs a binding, which also gives its executable bit.
         if omitted && (binding.is_none() || flags & 0x01 != 0) {
@@ -965,10 +954,10 @@ fn decode_bound(bytes: &[u8]) -> Option<Decoded> {
         let explicit = if omitted {
             None
         } else {
-            let digest: [u8; 32] = reader.take(32)?.try_into().ok()?;
+            let digest: [u8; 32] = reader.array()?;
             Some((FileId::from_digest_bytes(&digest), reader.varint()?))
         };
-        let stat_length = reader.when(flags & 0x40 != 0)?;
+        let stat_length = optional(&mut reader, flags & 0x40 != 0)?;
         let modified = previous_modified.wrapping_add(reader.signed()?);
         previous_modified = modified;
         let created = if flags & 0x02 != 0 {
@@ -976,18 +965,18 @@ fn decode_bound(bytes: &[u8]) -> Option<Decoded> {
         } else {
             None
         };
-        let inode = reader.when(flags & 0x04 != 0)?;
+        let inode = optional(&mut reader, flags & 0x04 != 0)?;
         let changed = if flags & 0x08 != 0 {
             Some(modified.wrapping_add(reader.signed()?))
         } else {
             None
         };
-        let mode = match reader.when(flags & 0x10 != 0)? {
+        let mode = match optional(&mut reader, flags & 0x10 != 0)? {
             Some(mode) => Some(u32::try_from(mode).ok()?),
             None => None,
         };
         let verified_at = modified.wrapping_add(reader.signed()?);
-        let native = reader.when(flags & 0x20 != 0)?;
+        let native = optional(&mut reader, flags & 0x20 != 0)?;
         let slot = match explicit {
             Some((file_id, length)) => {
                 // One encoding per document: the flag means "differs".
@@ -1029,7 +1018,7 @@ fn decode_bound(bytes: &[u8]) -> Option<Decoded> {
         };
         entries.push((path, slot));
     }
-    reader.0.is_empty().then(|| Decoded {
+    (reader.remaining() == 0).then(|| Decoded {
         schema,
         worktree_id,
         margin_nanos,
@@ -1038,43 +1027,12 @@ fn decode_bound(bytes: &[u8]) -> Option<Decoded> {
     })
 }
 
-struct CompactReader<'a>(&'a [u8]);
-
-impl<'a> CompactReader<'a> {
-    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
-        if self.0.len() < count {
-            return None;
-        }
-        let (head, tail) = self.0.split_at(count);
-        self.0 = tail;
-        Some(head)
-    }
-    fn varint(&mut self) -> Option<u64> {
-        let mut value = 0_u64;
-        for shift in (0..64).step_by(7) {
-            let byte = self.take(1)?[0];
-            value |= u64::from(byte & 0x7f).checked_shl(shift)?;
-            if byte & 0x80 == 0 {
-                // Minimal encodings only: one input, one document.
-                return (shift == 0 || byte != 0).then_some(value);
-            }
-        }
-        None
-    }
-    fn signed(&mut self) -> Option<i64> {
-        let value = self.varint()?;
-        Some(((value >> 1) as i64) ^ -((value & 1) as i64))
-    }
-    fn text(&mut self) -> Option<&'a str> {
-        let length = usize::try_from(self.varint()?).ok()?;
-        std::str::from_utf8(self.take(length)?).ok()
-    }
-    fn when(&mut self, present: bool) -> Option<Option<u64>> {
-        if present {
-            self.varint().map(Some)
-        } else {
-            Some(None)
-        }
+/// The varint a flag says is there.
+fn optional(reader: &mut Reader<'_>, present: bool) -> Option<Option<u64>> {
+    if present {
+        reader.varint().map(Some)
+    } else {
+        Some(None)
     }
 }
 

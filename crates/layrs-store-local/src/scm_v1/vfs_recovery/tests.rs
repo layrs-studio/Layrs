@@ -19,7 +19,7 @@ fn insert_receipt(
     connection
         .execute(
             "INSERT INTO applied_transactions(transaction_key,request_digest,receipt,applied_at_ms) VALUES(?1,?2,?3,0)",
-            rusqlite::params![receipt_key(transaction_id), digest_bytes(request_digest), receipt.compact_bytes()],
+            rusqlite::params![receipt_key(transaction_id), digest_bytes(request_digest), receipt.to_bytes()],
         )
         .unwrap();
 }
@@ -45,7 +45,7 @@ fn set_receipt(
     connection
         .execute(
             "UPDATE applied_transactions SET receipt=?1 WHERE transaction_key=?2",
-            rusqlite::params![receipt.compact_bytes(), receipt_key(transaction_id)],
+            rusqlite::params![receipt.to_bytes(), receipt_key(transaction_id)],
         )
         .unwrap();
 }
@@ -469,7 +469,7 @@ fn a_damaged_receipt_keeps_a_capture_pending() {
             &NoVfsJournalFaults,
         )
         .unwrap();
-    let exact = expected.receipt.compact_bytes();
+    let exact = expected.receipt.to_bytes();
     // The counts end 8 bytes before the end (the tag follows them).
     let head = exact.len() - 8;
     let mut padded = exact[..head].to_vec();

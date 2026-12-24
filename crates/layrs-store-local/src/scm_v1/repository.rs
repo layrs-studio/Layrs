@@ -661,7 +661,7 @@ impl NativeScmRepository {
             params![
                 super::write_batch::receipt_key(batch.transaction_id().as_str()),
                 &batch.request_digest().as_bytes()[..],
-                receipt.compact_bytes()
+                receipt.to_bytes()
             ],
         )?;
         if let Some((completion, clock)) = completing {
@@ -886,7 +886,7 @@ pub(super) fn read_receipt(
             let _ = write!(text, "{byte:02x}");
             text
         });
-    let receipt = ApplyBatchReceipt::from_compact(transaction_id, &digest, &bytes);
+    let receipt = ApplyBatchReceipt::from_bytes(transaction_id, &digest, &bytes);
     Ok(Some((digest, receipt)))
 }
 

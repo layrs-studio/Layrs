@@ -22,6 +22,7 @@ use super::checkout::{
     CheckoutProjectionContent, CheckoutProjectionEntry, CheckoutReader, Listings, executable,
     list_with_metadata,
 };
+use super::varint::{Reader, put_signed, put_varint};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -71,18 +72,6 @@ pub enum Verdict {
     Clean,
     Changed,
     Unknown,
-}
-
-fn put_varint(out: &mut Vec<u8>, mut value: u64) {
-    while value >= 0x80 {
-        out.push((value as u8) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-fn put_signed(out: &mut Vec<u8>, value: i64) {
-    put_varint(out, ((value << 1) ^ (value >> 63)) as u64);
 }
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -316,46 +305,6 @@ pub(crate) fn remove(store_root: &Path, worktree: &str) {
     super::derived_cache::change_index_delete(store_root, &key(worktree));
 }
 
-/// Strict reader over a view's untrusted bytes.
-struct Reader<'a> {
-    bytes: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, length: usize) -> Option<&'a [u8]> {
-        let end = self.at.checked_add(length)?;
-        let taken = self.bytes.get(self.at..end)?;
-        self.at = end;
-        Some(taken)
-    }
-    fn u8(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
-    }
-    fn varint(&mut self) -> Option<u64> {
-        let mut value = 0_u64;
-        for shift in (0..64).step_by(7) {
-            let byte = self.u8()?;
-            value |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return Some(value);
-            }
-        }
-        None
-    }
-    fn signed(&mut self) -> Option<i64> {
-        let raw = self.varint()?;
-        Some(((raw >> 1) as i64) ^ -((raw & 1) as i64))
-    }
-    fn bytes(&mut self) -> Option<&'a [u8]> {
-        let length = usize::try_from(self.varint()?).ok()?;
-        self.take(length)
-    }
-    fn str(&mut self) -> Option<&'a str> {
-        std::str::from_utf8(self.bytes()?).ok()
-    }
-}
-
 /// One folder of a view: where its entries start, and how many.
 struct Folder {
     start: usize,
@@ -413,27 +362,24 @@ impl StatusView {
         if bytes.get(..MAGIC.len())? != MAGIC {
             return None;
         }
-        let mut reader = Reader {
-            bytes: &bytes,
-            at: MAGIC.len(),
-        };
-        let tree = reader.str()?.len();
-        let tree = (reader.at - tree, tree);
-        let step = reader.str()?.len();
-        let step = (reader.at - step, step);
+        let mut reader = Reader::starting_at(&bytes, MAGIC.len());
+        let tree = reader.text()?.len();
+        let tree = (reader.position() - tree, tree);
+        let step = reader.text()?.len();
+        let step = (reader.position() - step, step);
         let margin_nanos = reader.signed()?;
         let count = usize::try_from(reader.varint()?).ok()?;
         let mut folders = std::collections::HashMap::with_capacity(count.min(1 << 20));
         for _ in 0..count {
-            let path = reader.str()?.to_owned();
+            let path = reader.text()?.to_owned();
             let entries = usize::try_from(reader.varint()?).ok()?;
-            let start = reader.at;
+            let start = reader.position();
             // Walked once here: bounds and sizes are checked before use.
             let mut cursor = EntryCursor::new(&bytes[start..], entries);
             for _ in 0..entries {
                 cursor.next()?;
             }
-            reader.at = start + cursor.reader.at;
+            reader.take(cursor.reader.position())?;
             if folders
                 .insert(
                     path,
@@ -447,7 +393,7 @@ impl StatusView {
                 return None;
             }
         }
-        if reader.at != bytes.len() {
+        if reader.remaining() != 0 {
             return None;
         }
         Some(Self {
@@ -543,7 +489,7 @@ struct EntryCursor<'a> {
 impl<'a> EntryCursor<'a> {
     fn new(bytes: &'a [u8], count: usize) -> Self {
         Self {
-            reader: Reader { bytes, at: 0 },
+            reader: Reader::new(bytes),
             left: count,
             name: Vec::with_capacity(64),
             last_modified: 0,
@@ -566,7 +512,7 @@ impl<'a> EntryCursor<'a> {
         self.name.extend_from_slice(suffix);
         let entry = match self.reader.u8()? {
             TAG_FOLDER => Entry::Folder,
-            TAG_SYMLINK => Entry::Symlink(self.reader.str()?),
+            TAG_SYMLINK => Entry::Symlink(self.reader.text()?),
             tag @ (TAG_FILE | TAG_FILE_EQUAL | TAG_FILE_OTHER) => {
                 let length = self.reader.varint()?;
                 let executable = match self.reader.u8()? {
@@ -576,9 +522,7 @@ impl<'a> EntryCursor<'a> {
                 };
                 let mut file = None;
                 let proof = if tag == TAG_FILE {
-                    let mut digest = [0_u8; 32];
-                    digest.copy_from_slice(self.reader.take(32)?);
-                    file = Some(digest);
+                    file = Some(self.reader.array()?);
                     Proof::None
                 } else {
                     let stat = self.stat()?;
