@@ -92,10 +92,6 @@ async fn verify_existing<C: BindingCas>(
             "CAS head descriptor does not match the requested object".into(),
         ));
     }
-    match cas.scrub(descriptor).await? {
-        ScrubOutcome::Healthy => {}
-        ScrubOutcome::Corrupt(reason) => return Err(V3StoreError::CorruptObject(reason)),
-    }
     let binding = cas.backend_binding(descriptor).await?;
     if binding.storage_key.is_empty() {
         return Err(V3StoreError::Backend(
