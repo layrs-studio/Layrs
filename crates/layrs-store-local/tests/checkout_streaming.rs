@@ -1,6 +1,6 @@
 use layrs_store_local::scm_v1::checkout::*;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
 };
@@ -76,6 +76,65 @@ fn streaming_projection_matches_legacy_and_keeps_tracked_ignored_paths() {
         entries_tree_id(&legacy).unwrap()
     );
     assert!(manifests.iter().any(|m| m.byte_length() == 0));
+}
+/// Files hashed on a second thread, at the root and in parallel subtrees, get
+/// the ids of their content like the shorter ones; a failing observer still
+/// ends the capture.
+#[test]
+fn files_around_the_second_hash_thread_length_get_the_ids_of_their_content() {
+    let root = TestRoot::created("scan");
+    let beside = 4 * 1024 * 1024;
+    let mut expected = BTreeMap::new();
+    for (folder, step) in [("", 1), ("a/", 3), ("b/", 5)] {
+        fs::create_dir_all(root.0.join(folder)).unwrap();
+        for length in [beside - 1, beside, beside + 1, 2 * beside + 7] {
+            let bytes: Vec<u8> = (0..length).map(|n| (n * step % 251) as u8).collect();
+            let path = format!("{folder}{length}.bin");
+            fs::write(root.0.join(&path), &bytes).unwrap();
+            expected.insert(path, layrs_core::scm::FileId::from_bytes(&bytes));
+        }
+    }
+    let reader = CheckoutReader::open(&root.0, None).unwrap();
+    let bounds = CheckoutLimits {
+        max_file_bytes: 16 * 1024 * 1024,
+        max_total_bytes: 128 * 1024 * 1024,
+        ..limits()
+    };
+    let mut chunks = BTreeMap::new();
+    let (projection, manifests) = reader
+        .capture_streaming(
+            bounds,
+            &BTreeSet::new(),
+            &mut |chunk| {
+                chunks.insert(chunk.id().clone(), chunk.bytes().to_vec());
+                Ok(())
+            },
+            &mut || Ok(()),
+        )
+        .unwrap();
+    let ids: BTreeMap<_, _> = projection
+        .into_iter()
+        .map(|entry| match entry.content {
+            CheckoutProjectionContent::File { file_id, .. } => (entry.path, file_id),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(ids, expected);
+    assert_eq!(manifests.len(), expected.len());
+    for manifest in manifests {
+        manifest
+            .verify_chunks(|id| chunks.get(id).cloned())
+            .unwrap();
+    }
+    let error = reader
+        .capture_streaming(
+            bounds,
+            &BTreeSet::new(),
+            &mut |_| Err(io::Error::other("observer")),
+            &mut || Ok(()),
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "observer");
 }
 /// Several root subdirectories are walked as parallel subtrees: the result
 /// equals the sequential walk's, every subtree's chunks reach the observer,

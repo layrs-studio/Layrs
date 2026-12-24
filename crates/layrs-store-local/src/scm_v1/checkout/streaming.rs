@@ -34,6 +34,13 @@ impl HashSlots {
         *free -= 1;
         HashSlot(self)
     }
+
+    /// A slot that nothing waits for, or none.
+    fn try_acquire(&self) -> Option<HashSlot<'_>> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        *free = free.checked_sub(1)?;
+        Some(HashSlot(self))
+    }
 }
 
 /// One file being hashed; frees its slot when dropped.
@@ -914,9 +921,10 @@ impl StreamScan<'_> {
         if tasks.is_empty() {
             return Ok(());
         }
-        let threads = crate::parallelism()
-            .clamp(1, self.hash_threads.max(1))
-            .min(tasks.len());
+        let at_once = crate::parallelism().clamp(1, self.hash_threads.max(1));
+        let threads = at_once.min(tasks.len());
+        let own_slots = HashSlots::new(at_once);
+        let slots = self.hash_slots.unwrap_or(&own_slots);
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
         let observer_failed = self.observer_failed;
@@ -938,7 +946,6 @@ impl StreamScan<'_> {
         // Running total charged by each worker before it reads a file.
         let total = self.bytes;
         let directories = &self.directories;
-        let slots = self.hash_slots;
         let observe = &mut self.observe;
         let progress = &mut self.progress;
         // A subtree's chunks go straight to the walk's observer.
@@ -959,7 +966,7 @@ impl StreamScan<'_> {
                         while !stop.load(Ordering::Relaxed) {
                             let run = next.fetch_add(1, Ordering::Relaxed);
                             let Some(run) = runs.get(run) else { break };
-                            let _slot = slots.map(HashSlots::acquire);
+                            let _slot = slots.acquire();
                             let mut sink = ChunkSink {
                                 sender: &sender,
                                 chunks: Vec::new(),
@@ -979,6 +986,7 @@ impl StreamScan<'_> {
                                         total,
                                         &mut sink,
                                         observer_failed,
+                                        slots,
                                     ),
                                     None => Err(io::Error::other("walked directory closed early")),
                                 }
@@ -1069,6 +1077,11 @@ impl StreamScan<'_> {
     }
 }
 
+/// A file from this length on is hashed on a second thread when a slot is free:
+/// a capture of one file gains nothing at 1 MiB, a quarter at 4 and a third at 16
+/// (`FileManifestBuilder::hash_beside`).
+const HASH_BESIDE_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Bounds of a run of files hashed under one slot.
 const RUN_FILES: usize = 64;
 const RUN_BYTES: u64 = 1024 * 1024;
@@ -1115,6 +1128,7 @@ fn hash_file(
     total: &AtomicU64,
     sink: &mut ChunkSink<'_>,
     observer_failed: &AtomicBool,
+    slots: &HashSlots,
 ) -> io::Result<HashedFile> {
     let (mut file, identity, first) = directory
         .open_to_read(task.name.as_ref())
@@ -1133,8 +1147,16 @@ fn hash_file(
     // (council s13 Q5): one digest, computed once.
     let chunking = layrs_core::scm::capture_chunking(first.len(), whole_files);
     let whole = chunking.is_whole();
+    // Declared before the builder, which joins its thread when dropped.
+    let _beside;
     let mut builder = FileManifestBuilder::new(chunking, first.len(), chunks)
         .map_err(|e| invalid(&e.to_string()))?;
+    if first.len() >= HASH_BESIDE_BYTES {
+        _beside = slots.try_acquire();
+        if _beside.is_some() {
+            builder.hash_beside();
+        }
+    }
     let mut remaining = first.len();
     let mut only = None;
     while remaining != 0 {

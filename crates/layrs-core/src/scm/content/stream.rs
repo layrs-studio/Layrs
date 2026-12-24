@@ -1,6 +1,9 @@
 //! Incremental file identity construction/verification. Only chunk descriptors
-//! are retained; content bytes belong to the caller and are never accumulated.
+//! are retained; content bytes belong to the caller and are never accumulated
+//! (`hash_beside` shares at most two chunks with its thread).
 use super::*;
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::thread::{Builder, JoinHandle};
 
 fn hasher(domain: &str) -> blake3::Hasher {
     let mut value = blake3::Hasher::new();
@@ -14,11 +17,36 @@ fn invalid(reason: &str) -> ScmError {
         reason: reason.into(),
     }
 }
+fn hash_stopped() -> ScmError {
+    invalid("file hash stopped")
+}
+
+/// The thread of `hash_beside`. It never outlives its builder: dropping it
+/// joins the thread.
+struct HashThread {
+    chunks: Option<SyncSender<Arc<Vec<u8>>>>,
+    thread: Option<JoinHandle<blake3::Hasher>>,
+}
+impl HashThread {
+    fn update(&self, chunk: &Chunk) -> Option<()> {
+        self.chunks.as_ref()?.send(chunk.bytes.clone()).ok()
+    }
+    fn finish(&mut self) -> Option<blake3::Hasher> {
+        self.chunks = None;
+        self.thread.take()?.join().ok()
+    }
+}
+impl Drop for HashThread {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
 
 pub struct FileManifestBuilder {
     chunking: ChunkingDescriptor,
     chunks: Vec<FileChunk>,
     hash: blake3::Hasher,
+    beside: Option<HashThread>,
     bytes: u64,
     max_bytes: u64,
     max_chunks: usize,
@@ -31,11 +59,31 @@ impl FileManifestBuilder {
             chunking,
             chunks: Vec::new(),
             hash: hasher(FILE_DOMAIN),
+            beside: None,
             bytes: 0,
             max_bytes,
             max_chunks,
             failed: false,
         })
+    }
+    /// Hashes the file on another thread while the caller reads and names the
+    /// next chunk: its bytes are hashed twice (each chunk, and the file) in
+    /// about the time of once. To call before the first chunk. The hash stays on
+    /// the caller's thread if none can be started.
+    pub fn hash_beside(&mut self) {
+        let mut hash = self.hash.clone();
+        // One chunk waits while another one is hashed.
+        let (sender, chunks) = sync_channel::<Arc<Vec<u8>>>(1);
+        let work = move || {
+            for bytes in chunks {
+                hash.update(&bytes);
+            }
+            hash
+        };
+        self.beside = Builder::new().spawn(work).ok().map(|thread| HashThread {
+            chunks: Some(sender),
+            thread: Some(thread),
+        });
     }
     pub fn push_chunk(&mut self, chunk: &Chunk) -> Result<()> {
         if self.failed {
@@ -59,16 +107,24 @@ impl FileManifestBuilder {
         let entry = FileChunk::new(chunk.id().clone(), self.bytes, chunk.byte_length())?;
         // A whole chunk's id is already the FileId's digest.
         if !chunk.is_whole() {
-            self.hash.update(chunk.bytes());
+            match &self.beside {
+                Some(thread) => thread.update(chunk).ok_or_else(hash_stopped)?,
+                None => {
+                    self.hash.update(chunk.bytes());
+                }
+            }
         }
         self.chunks.push(entry);
         self.bytes = next;
         self.failed = false;
         Ok(())
     }
-    pub fn finish(self) -> Result<FileManifest> {
+    pub fn finish(mut self) -> Result<FileManifest> {
         if self.failed {
             return Err(invalid("builder previously failed"));
+        }
+        if let Some(mut thread) = self.beside.take() {
+            self.hash = thread.finish().ok_or_else(hash_stopped)?;
         }
         // Every chunk id and the FileId were hashed here from the same bytes
         // (a whole file's once: its chunk id is its FileId's digest).

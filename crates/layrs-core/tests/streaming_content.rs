@@ -135,11 +135,14 @@ fn hundred_mib_and_one_gib_identity_verification_keep_live_heap_below_sixteen_mi
     let mut bytes = (0..1024 * 1024)
         .map(|n| (n % 251) as u8)
         .collect::<Vec<_>>();
-    for count in [100, 1024] {
+    for (count, beside) in [(100, false), (100, true), (1024, false)] {
         let mut expected = blake3::Hasher::new();
         expected.update(b"layrs-file-v1\0");
         let mut builder =
             FileManifestBuilder::new(descriptor(), count * 1024 * 1024, count as usize).unwrap();
+        if beside {
+            builder.hash_beside();
+        }
         for index in 0..count {
             bytes[..8].copy_from_slice(&index.to_le_bytes());
             let chunk = Chunk::new(bytes.clone()).unwrap();

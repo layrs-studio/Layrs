@@ -4,6 +4,7 @@ use super::ids::{ChunkId, FileId, FileManifestId};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::sync::Arc;
 
 const CHUNK_DOMAIN: &str = "layrs-chunk-v1";
 const FILE_DOMAIN: &str = "layrs-file-v1";
@@ -59,7 +60,7 @@ pub fn capture_chunking(byte_length: u64, whole_files: bool) -> ChunkingDescript
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
     id: ChunkId,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     whole: bool,
 }
 
@@ -74,7 +75,7 @@ impl Chunk {
         let id = ChunkId::from_digest(domain_hash(CHUNK_DOMAIN, &bytes));
         Ok(Self {
             id,
-            bytes,
+            bytes: Arc::new(bytes),
             whole: false,
         })
     }
@@ -91,7 +92,7 @@ impl Chunk {
         let id = ChunkId::from_digest(domain_hash(FILE_DOMAIN, &bytes));
         Ok(Self {
             id,
-            bytes,
+            bytes: Arc::new(bytes),
             whole: true,
         })
     }
@@ -198,7 +199,7 @@ impl Serialize for Chunk {
             byte_length: self.byte_length(),
             content: Base64Content {
                 encoding: Base64Encoding::Base64,
-                bytes: STANDARD.encode(&self.bytes),
+                bytes: STANDARD.encode(self.bytes()),
             },
         }
         .serialize(serializer)
@@ -918,5 +919,38 @@ mod whole_tests {
         assert!(!capture_chunking(WHOLE_MAX_BYTES + 1, true).is_whole());
         assert!(!capture_chunking(0, true).is_whole());
         assert!(!capture_chunking(5, false).is_whole());
+    }
+
+    #[test]
+    fn a_file_hashed_on_a_second_thread_keeps_its_ids_and_the_thread_ends_with_its_builder() {
+        let chunks = [b"abc", b"def"].map(|bytes| Chunk::new(bytes.to_vec()).unwrap());
+        for pushed in 0..=chunks.len() {
+            let manifest = |beside: bool| {
+                let mut builder = FileManifestBuilder::new(fixed_chunking(6), 6, 2).unwrap();
+                if beside {
+                    builder.hash_beside();
+                }
+                for chunk in &chunks[..pushed] {
+                    builder.push_chunk(chunk).unwrap();
+                }
+                builder.finish().unwrap()
+            };
+            assert_eq!(manifest(true), manifest(false));
+        }
+        // An abandoned builder leaves neither a thread nor a chunk behind.
+        let mut builder = FileManifestBuilder::new(fixed_chunking(6), 6, 2).unwrap();
+        builder.hash_beside();
+        builder.push_chunk(&chunks[0]).unwrap();
+        assert!(
+            builder
+                .push_chunk(&Chunk::whole(b"def".to_vec()).unwrap())
+                .is_err()
+        );
+        drop(builder);
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| Arc::strong_count(&chunk.bytes) == 1)
+        );
     }
 }
