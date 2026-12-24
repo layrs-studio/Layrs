@@ -24,8 +24,9 @@ Un objet déjà admis dans le même Space du Store local n'est pas redemandé.
 principal et l'epoch du bootstrap en cours, sinon la copie locale est ignorée.
 Elle l'est aussi si la capacité est expirée. Le lecteur du Store vérifie
 l'identité de la copie, et le client compare type, identifiant et longueur
-canonique au descripteur. Une copie absente ou corrompue est remplacée par le
-téléchargement pour cette réception ; `fsck` continue de signaler le dommage.
+canonique au descripteur. Une copie absente ou corrompue arrête la réception
+avant toute écriture : le Store la croit présente et ne garderait pas celle
+qu'on téléchargerait. `fsck` signale le dommage.
 
 Pendant un objet, seul un refus404 `transfer_unavailable` avec date de capacité
 déjà passée selon l'horloge cliente permet une nouvelle requête du même claim.

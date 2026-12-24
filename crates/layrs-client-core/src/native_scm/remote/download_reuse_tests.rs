@@ -52,12 +52,17 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::after(|_| ()).0
+    }
+    /// The remote is one Step ahead of the project that `prepare` leaves.
+    fn after<T>(prepare: impl FnOnce(&NativeWorkspace) -> T) -> (Self, T) {
         let root = TempDir::new("transfer-reuse");
         let checkout = root.directory("checkout");
         for (name, byte) in [("a.bin", 1), ("b.bin", 2), ("c.bin", 3)] {
             std::fs::write(checkout.join(name), vec![byte; 32 * 1024]).unwrap();
         }
         let workspace = NativeWorkspace::initialize(&checkout, "Transfer reuse").unwrap();
+        let prepared = prepare(&workspace);
         let source = workspace.state().unwrap();
         let mut graph = GraphObjects::local(&workspace, &source).unwrap();
         let chunks = graph.chunk_descriptors();
@@ -142,14 +147,15 @@ impl Fixture {
             pending: None,
             last_receipt: None,
         };
-        Self {
+        let fixture = Self {
             workspace,
             remote,
             binding,
             state,
             _service: service,
             root,
-        }
+        };
+        (fixture, prepared)
     }
     fn bootstrap(&self) -> SpaceBootstrap {
         self.state.lock().unwrap().bootstrap.clone()
@@ -205,6 +211,19 @@ impl Fixture {
     }
     /// Publishes a descendant of the current head that adds `remote.txt`.
     fn advance_remote(&self) {
+        let chunk = Chunk::new(b"remote advance".to_vec()).unwrap();
+        let manifest =
+            FileManifest::from_chunks(ChunkingDescriptor::single(), std::slice::from_ref(&chunk))
+                .unwrap();
+        let file = TreeEntryTarget::file(manifest.file_id().clone());
+        self.state.lock().unwrap().objects.extend(by_id([
+            CanonicalObject::ChunkRaw(chunk),
+            CanonicalObject::FileManifest(manifest),
+        ]));
+        self.add_to_remote("remote.txt", file);
+    }
+    /// Publishes a descendant of the current head that adds `target`.
+    fn add_to_remote(&self, name: &str, target: TreeEntryTarget) {
         let mut state = self.state.lock().unwrap();
         let head = state.bootstrap.graph_root_step_ids[0].clone();
         let CanonicalObject::Step(step) = &state.objects[&ObjectId::parse(head.as_str()).unwrap()]
@@ -216,14 +235,10 @@ impl Fixture {
         else {
             panic!()
         };
-        let chunk = Chunk::new(b"remote advance".to_vec()).unwrap();
-        let manifest =
-            FileManifest::from_chunks(ChunkingDescriptor::single(), std::slice::from_ref(&chunk))
-                .unwrap();
         let mut entries = tree.entries().to_vec();
         entries.push(TreeEntry::new(
-            RepoPathComponent::parse("remote.txt").unwrap(),
-            TreeEntryTarget::file(manifest.file_id().clone()),
+            RepoPathComponent::parse(name).unwrap(),
+            target,
             false,
         ));
         let tree = Tree::new(entries).unwrap();
@@ -231,8 +246,6 @@ impl Fixture {
         move_head(&mut state.bootstrap, step.id());
         state.bootstrap.current_repository_view_generation += 1;
         state.objects.extend(by_id([
-            CanonicalObject::ChunkRaw(chunk),
-            CanonicalObject::FileManifest(manifest),
             CanonicalObject::Tree(tree),
             CanonicalObject::Step(step),
         ]));
@@ -835,70 +848,74 @@ fn local_bytes_require_same_space_admission_and_exact_descriptor() {
 }
 
 #[test]
-fn a_missing_or_corrupt_copy_is_downloaded_and_a_corrupt_download_refused() {
-    let fixture = Fixture::new();
-    fixture.state.lock().unwrap().corrupt_download = true;
-    assert!(fixture.graph(true).is_err());
-    fixture.state.lock().unwrap().corrupt_download = false;
-    let step = fixture.bootstrap().graph_root_step_ids[0].clone();
-    let cold = fixture.graph(false).unwrap();
-    let expected = cold.entries(&step).unwrap();
-    let base = &cold.steps[&cold.steps[&step].parent_step_ids()[0]];
-    let CanonicalObject::Tree(tree) =
-        &cold.objects[&StoreObjectId::Tree(base.root_tree_id().clone())]
-    else {
-        panic!()
+fn local_corruption_and_changed_final_byte_fail_without_admission() {
+    // A folder that only an older Step has: the project works without it.
+    let bytes = vec![7; 40 * 1024];
+    let (fixture, (step, folder)) = Fixture::after(|workspace| {
+        let folder = workspace.checkout_root().unwrap().join("old");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("x.bin"), &bytes).unwrap();
+        workspace.capture().unwrap();
+        let state = workspace.state().unwrap();
+        let graph = GraphObjects::local(workspace, &state).unwrap();
+        let step = &graph.steps[&state.view.layer_heads()[0].step_ids()[0]];
+        let CanonicalObject::Tree(root) =
+            &graph.objects[&StoreObjectId::Tree(step.root_tree_id().clone())]
+        else {
+            panic!()
+        };
+        std::fs::remove_dir_all(&folder).unwrap();
+        workspace.capture().unwrap();
+        let folder = root.entry_named("old").unwrap().target().tree_id();
+        (step.id().clone(), folder.unwrap().clone())
+    });
+    fixture.bind();
+    fixture.add_to_remote("again", TreeEntryTarget::tree(folder.clone()));
+    let before = fixture.workspace.state().unwrap().operation;
+    let root = fixture.workspace.checkout_root().unwrap();
+    let refused = |what: &str| {
+        let received = fixture.remote.receive(&fixture.workspace);
+        assert!(received.is_err(), "{what}");
+        assert_eq!(fixture.workspace.state().unwrap().operation, before);
+        assert!(!root.join("delta.txt").exists() && !root.join("again").exists());
     };
-    let chunk = Chunk::new(vec![1; 32 * 1024]).unwrap();
+    fixture.state.lock().unwrap().corrupt_download = true;
+    refused("download");
+    fixture.state.lock().unwrap().corrupt_download = false;
+    let chunk = Chunk::new(bytes.clone()).unwrap();
     let manifest =
         FileManifest::from_chunks(ChunkingDescriptor::single(), std::slice::from_ref(&chunk))
             .unwrap();
-    // A small file kept `whole` (format 7) has neither of the first two.
+    // A small file is kept as a chunk and its manifest, or `whole` (format 7).
+    let whole = ChunkId::parse(manifest.file_id().as_str()).unwrap();
+    let mut damaged = 0;
     for id in [
         StoreObjectId::ChunkRaw(chunk.id().clone()),
         StoreObjectId::FileManifest(manifest.id().clone()),
-        StoreObjectId::Tree(tree.id().clone()),
-        StoreObjectId::Step(base.id().clone()),
+        StoreObjectId::ChunkRaw(whole),
+        StoreObjectId::Tree(folder),
+        StoreObjectId::Step(step),
     ] {
         let located = {
             let store = fixture.workspace.open_store().unwrap();
             let cas = scm_v1::cas::NativeCas::open(&store).unwrap();
             cas.locate(&id).unwrap()
         };
-        let Some(location) = located else {
-            assert!(matches!(
-                id,
-                StoreObjectId::ChunkRaw(_) | StoreObjectId::FileManifest(_)
-            ));
-            continue;
-        };
-        let downloaded = || {
-            fixture.reset_counts();
-            let graph = fixture.graph(true).unwrap();
-            assert_eq!(graph.entries(&step).unwrap(), expected);
-            let events = fixture.counts().download_events;
-            let of_id = |cap: &DownloadCapability| cap.descriptor.object_id.as_str() == id.as_str();
-            assert!(events.iter().any(|(_, cap)| of_id(cap)), "{id}");
-            fixture.state.lock().unwrap().corrupt_download = true;
-            assert!(fixture.graph(true).is_err());
-            fixture.state.lock().unwrap().corrupt_download = false;
-        };
+        let Some(location) = located else { continue };
+        damaged += 1;
         location.flip_stored_byte().unwrap();
-        downloaded();
+        refused(&format!("corrupt {id}"));
         location.flip_stored_byte().unwrap();
         if let scm_v1::cas::CasLocation::Loose { path, .. } = &location {
-            let bytes = std::fs::read(path).unwrap();
+            let stored = std::fs::read(path).unwrap();
             std::fs::remove_file(path).unwrap();
-            downloaded();
-            std::fs::write(path, bytes).unwrap();
+            refused(&format!("missing {id}"));
+            std::fs::write(path, stored).unwrap();
         }
     }
-    assert!(!fixture
-        .workspace
-        .checkout_root()
-        .unwrap()
-        .join("delta.txt")
-        .exists());
+    assert!(damaged >= 3);
+    fixture.remote.receive(&fixture.workspace).unwrap();
+    assert_eq!(std::fs::read(root.join("again/x.bin")).unwrap(), bytes);
 }
 
 #[test]

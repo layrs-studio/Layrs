@@ -51,12 +51,7 @@ fn read_one(
             ))
         }
     };
-    // The download stands in for a copy that is missing or does not pass, here
-    // and in the reads below.
-    let Ok(admitted) = reader.object_admitted_to_space(&key, &cap.space_id) else {
-        return Ok(None);
-    };
-    if !admitted {
+    if !reader.object_admitted_to_space(&key, &cap.space_id)? {
         // A file this Store keeps `whole` is held by servers as the v1 file
         // of the same FileId (council s13 Q5): its chunk and manifest are
         // rebuilt from the admitted local bytes, and served only if they are
@@ -70,28 +65,29 @@ fn read_one(
         ) {
             return Ok(None);
         }
-        let object = super::super::graph::v1_equivalent(reader, file_id, &cap.space_id, &key);
-        return described(object.unwrap_or(None), descriptor);
+        let object = super::super::graph::v1_equivalent(reader, file_id, &cap.space_id, &key)?;
+        return described(object, descriptor);
     }
     // Typed readers verify CAS identity, durable verification and projections.
-    let object = || {
-        Ok::<_, layrs_store::scm::StoreError>(match key {
-            StoreObjectId::ChunkRaw(id) => reader.get_chunk(&id)?.map(CanonicalObject::ChunkRaw),
-            StoreObjectId::FileManifest(id) => reader
-                .get_file_manifest(&id)?
-                .map(CanonicalObject::FileManifest),
-            StoreObjectId::Tree(id) => reader.get_tree(&id)?.map(CanonicalObject::Tree),
-            StoreObjectId::Step(id) => reader.get_step(&id)?.map(CanonicalObject::Step),
-            StoreObjectId::Symlink(id) => reader.get_symlink(&id)?.map(CanonicalObject::Symlink),
-            StoreObjectId::Tombstone(id) => {
-                reader.get_tombstone(&id)?.map(CanonicalObject::Tombstone)
-            }
-            StoreObjectId::Conflict(id) => reader.get_conflict(&id)?.map(CanonicalObject::Conflict),
-            StoreObjectId::Product(id) => reader.get_product(&id)?.map(CanonicalObject::Product),
-            _ => unreachable!(),
-        })
+    // A missing or corrupt admitted object must fail, not silently repair the
+    // Store: its rows say it is held, so a downloaded copy would not be kept.
+    let object = match key {
+        StoreObjectId::ChunkRaw(id) => reader.get_chunk(&id)?.map(CanonicalObject::ChunkRaw),
+        StoreObjectId::FileManifest(id) => reader
+            .get_file_manifest(&id)?
+            .map(CanonicalObject::FileManifest),
+        StoreObjectId::Tree(id) => reader.get_tree(&id)?.map(CanonicalObject::Tree),
+        StoreObjectId::Step(id) => reader.get_step(&id)?.map(CanonicalObject::Step),
+        StoreObjectId::Symlink(id) => reader.get_symlink(&id)?.map(CanonicalObject::Symlink),
+        StoreObjectId::Tombstone(id) => reader.get_tombstone(&id)?.map(CanonicalObject::Tombstone),
+        StoreObjectId::Conflict(id) => reader.get_conflict(&id)?.map(CanonicalObject::Conflict),
+        StoreObjectId::Product(id) => reader.get_product(&id)?.map(CanonicalObject::Product),
+        _ => unreachable!(),
     };
-    described(object().unwrap_or(None), descriptor)
+    let object = object.ok_or(NativeRemoteError::Invalid(
+        "missing admitted transfer object",
+    ))?;
+    described(Some(object), descriptor)
 }
 
 /// `object`, which must be exactly the object `descriptor` names.
