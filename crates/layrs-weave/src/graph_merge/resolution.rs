@@ -87,7 +87,7 @@ pub fn resolve_conflicts(
     let input = Files::new(&objects.files, source, limits.max_input_bytes);
     input.charge(replacement_bytes)?;
     let mut validator = InputValidator::new(objects, &input, limits);
-    validator.tree(parent_step.root_tree_id(), "", 0)?;
+    validator.tree(parent_step.root_tree_id(), &mut String::new(), 0)?;
     let mut resolution = Resolution {
         objects,
         input: &input,

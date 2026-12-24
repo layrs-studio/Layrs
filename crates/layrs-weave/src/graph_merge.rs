@@ -407,7 +407,7 @@ fn plan_with(
     // Validate the complete selected closure before planning, including objects
     // a trivial rule would otherwise reuse without examining their contents.
     for step in heads.iter().chain(&bases) {
-        validator.tree(objects.steps[step].root_tree_id(), "", 0)?;
+        validator.tree(objects.steps[step].root_tree_id(), &mut String::new(), 0)?;
     }
     let empty = Tree::new(vec![]).map_err(invalid)?;
     let placeholder = Step::new(heads.clone(), empty.id().clone()).map_err(invalid)?;
@@ -505,7 +505,8 @@ impl<'a> InputValidator<'a> {
         }
         Ok(())
     }
-    fn tree(&mut self, id: &TreeId, prefix: &str, depth: usize) -> MergeResult<()> {
+    /// `path` is the Tree's own, extended in place for each entry.
+    fn tree(&mut self, id: &TreeId, path: &mut String, depth: usize) -> MergeResult<()> {
         if depth > self.limits.max_depth {
             return Err(GraphMergeError::Limit("depth"));
         }
@@ -521,6 +522,7 @@ impl<'a> InputValidator<'a> {
             return Err(GraphMergeError::Limit("paths"));
         }
         self.metadata(id.as_str(), tree.identity_len().map_err(invalid)?)?;
+        let prefix = path.len();
         for entry in tree.entries() {
             self.paths = self
                 .paths
@@ -529,8 +531,12 @@ impl<'a> InputValidator<'a> {
             if self.paths > self.limits.max_input_paths {
                 return Err(GraphMergeError::Limit("paths"));
             }
-            let path = joined(prefix, entry.name().as_str());
-            RepoPath::parse(path.as_str()).map_err(invalid)?;
+            path.truncate(prefix);
+            if prefix > 0 {
+                path.push('/');
+            }
+            path.push_str(entry.name().as_str());
+            RepoPath::check(path).map_err(invalid)?;
             if entry.executable() && !matches!(entry.target(), TreeEntryTarget::File { .. }) {
                 return Err(invalid("non-file executable bit"));
             }
@@ -538,7 +544,7 @@ impl<'a> InputValidator<'a> {
                 TreeEntryTarget::File { file_id } => {
                     self.files.require(file_id, "File content ID mismatch")?;
                 }
-                TreeEntryTarget::Tree { tree_id } => self.tree(tree_id, &path, depth + 1)?,
+                TreeEntryTarget::Tree { tree_id } => self.tree(tree_id, path, depth + 1)?,
                 TreeEntryTarget::Symlink { symlink_id } => {
                     let value = self
                         .objects
@@ -562,7 +568,7 @@ impl<'a> InputValidator<'a> {
                     if conflict.id() != *conflict_id
                         || !conflict
                             .anchor_paths()?
-                            .contains(&RepoPath::parse(&path).map_err(invalid)?)
+                            .contains(&RepoPath::parse(path.as_str()).map_err(invalid)?)
                     {
                         return Err(invalid("conflict map key/placement mismatch"));
                     }
@@ -577,7 +583,7 @@ impl<'a> InputValidator<'a> {
                                 TreeEntryTarget::file(file),
                                 false,
                             ),
-                            &path,
+                            path,
                             depth + 1,
                         )?;
                     }
@@ -613,6 +619,7 @@ impl<'a> InputValidator<'a> {
                 }
             }
         }
+        path.truncate(prefix);
         if depth == 0 {
             conflict_layout::validate_occurrences(self.objects, id, self.limits)?;
         }
@@ -628,7 +635,9 @@ impl<'a> InputValidator<'a> {
             return Err(GraphMergeError::Limit("depth"));
         }
         match entry.target() {
-            TreeEntryTarget::Tree { tree_id } => self.tree(tree_id, path, depth)?,
+            TreeEntryTarget::Tree { tree_id } => {
+                self.tree(tree_id, &mut path.to_owned(), depth)?;
+            }
             TreeEntryTarget::File { file_id } => {
                 self.files.require(file_id, "retained File ID mismatch")?;
             }
@@ -650,6 +659,29 @@ impl<'a> InputValidator<'a> {
 
 type TermEntry = (StepId, Option<TreeEntry>);
 type TermTree = (StepId, Option<TreeId>);
+
+/// The one entry (or absence) that every side holds, or that every side which
+/// changed the only base holds. A retained Conflict is never settled.
+fn settled<'a>(
+    bases: &[Option<&'a TreeEntry>],
+    sides: &[Option<&'a TreeEntry>],
+) -> Option<Option<&'a TreeEntry>> {
+    let mut terms = bases.iter().chain(sides).flatten();
+    if terms.any(|entry| entry.target().conflict_id().is_some()) {
+        return None;
+    }
+    if sides.iter().all(|side| *side == sides[0]) {
+        return Some(sides[0]);
+    }
+    if bases.len() > 1 {
+        return None;
+    }
+    let base = bases.first().copied().flatten();
+    let mut changed = sides.iter().copied().filter(|side| *side != base);
+    let first = changed.next()?;
+    changed.all(|side| side == first).then_some(first)
+}
+
 struct Planner<'a> {
     objects: &'a MergeObjects,
     files: &'a Files<'a>,
@@ -682,43 +714,53 @@ impl Planner<'_> {
         if depth > self.plan.limits.max_depth {
             return Err(GraphMergeError::Limit("depth"));
         }
-        let mut names = BTreeSet::new();
-        for (_, id) in bases.iter().chain(sides) {
-            if let Some(id) = id {
-                for entry in self.objects.trees[id].entries() {
-                    names.insert(entry.name().clone());
-                }
-            }
-        }
+        let objects = self.objects;
+        // Entries are sorted by name: the lists of all terms are read in step.
+        let mut lists: Vec<_> = bases
+            .iter()
+            .chain(sides)
+            .map(|(_, id)| {
+                id.as_ref()
+                    .map_or(&[][..], |id| objects.trees[id].entries())
+            })
+            .collect();
+        let mut row = vec![];
         let mut entries = vec![];
-        for name in names {
+        while let Some(name) = lists
+            .iter()
+            .filter_map(|l| l.first())
+            .map(|e| e.name())
+            .min()
+        {
             self.paths += 1;
             if self.paths > self.plan.limits.max_paths {
                 return Err(GraphMergeError::Limit("paths"));
             }
-            let terms = |trees: &[TermTree]| {
-                trees
-                    .iter()
-                    .map(|(step, tree)| {
-                        (
-                            step.clone(),
-                            tree.as_ref().and_then(|id| {
-                                // A binary search: a linear one per name was
-                                // quadratic in the folder's width.
-                                self.objects.trees[id]
-                                    .entry_named(name.as_str())
-                                    .filter(|entry| {
-                                        !matches!(entry.target(), TreeEntryTarget::Tombstone { .. })
-                                    })
-                                    .cloned()
-                            }),
-                        )
-                    })
-                    .collect::<Vec<_>>()
+            row.clear();
+            for list in &mut lists {
+                let entry = list.split_first().filter(|(entry, _)| entry.name() == name);
+                if let Some((_, rest)) = entry {
+                    *list = rest;
+                }
+                row.push(
+                    entry.map(|(entry, _)| entry).filter(|entry| {
+                        !matches!(entry.target(), TreeEntryTarget::Tombstone { .. })
+                    }),
+                );
+            }
+            let (b, s) = row.split_at(bases.len());
+            let renamed = !self.rename_overrides.is_empty()
+                && (self.rename_overrides).contains_key(&joined(prefix, name.as_str()));
+            if let Some(entry) = settled(b, s).filter(|_| !renamed) {
+                entries.extend(entry.cloned());
+                continue;
+            }
+            let terms = |trees: &[TermTree], row: &[Option<&TreeEntry>]| -> Vec<TermEntry> {
+                let steps = trees.iter().map(|(step, _)| step.clone());
+                steps.zip(row.iter().map(|entry| entry.cloned())).collect()
             };
-            let b = terms(bases);
-            let s = terms(sides);
-            if let Some(entry) = self.entry(&joined(prefix, name.as_str()), &name, &b, &s, depth)? {
+            let (b, s) = (terms(bases, b), terms(sides, s));
+            if let Some(entry) = self.entry(&joined(prefix, name.as_str()), name, &b, &s, depth)? {
                 entries.push(entry);
             }
         }
@@ -730,6 +772,7 @@ impl Planner<'_> {
         }
         Ok(id)
     }
+    /// The entry of a name that is not `settled`, or that a rename overrides.
     fn entry(
         &mut self,
         path: &str,
@@ -751,19 +794,6 @@ impl Planner<'_> {
                 .is_some_and(|e| e.target().conflict_id().is_some())
         }) {
             return self.expanded_conflict(path, name, bases, sides);
-        }
-        if sides.iter().all(|(_, entry)| entry == &sides[0].1) {
-            return Ok(sides[0].1.clone());
-        }
-        if bases.len() <= 1 {
-            let base = bases.first().and_then(|(_, entry)| entry.as_ref());
-            let changed: Vec<_> = sides
-                .iter()
-                .filter(|(_, entry)| entry.as_ref() != base)
-                .collect();
-            if changed.iter().all(|(_, entry)| entry == &changed[0].1) {
-                return Ok(changed[0].1.clone());
-            }
         }
         if sides.iter().all(|(_, e)| {
             e.as_ref()

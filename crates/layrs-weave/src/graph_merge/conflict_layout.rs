@@ -146,15 +146,15 @@ fn validate_root(
             if *paths > limits.max_input_paths {
                 return Err(GraphMergeError::Limit("conflict occurrences"));
             }
-            let path = joined(&prefix, entry.name().as_str());
+            let path = || joined(&prefix, entry.name().as_str());
             if let Some(id) = entry.target().tree_id() {
-                pending.push((id.clone(), path.clone(), depth + 1));
+                pending.push((id.clone(), path(), depth + 1));
             }
             if let Some(id) = entry.target().conflict_id() {
                 found
                     .entry(id.clone())
                     .or_default()
-                    .insert(RepoPath::parse(path).map_err(invalid)?);
+                    .insert(RepoPath::parse(path()).map_err(invalid)?);
             }
         }
     }

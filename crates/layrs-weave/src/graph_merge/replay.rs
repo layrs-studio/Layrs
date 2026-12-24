@@ -70,7 +70,7 @@ pub fn plan_replay(
             .steps
             .get(id)
             .ok_or_else(|| GraphMergeError::Missing(id.to_string()))?;
-        validator.tree(step.root_tree_id(), "", 0)?;
+        validator.tree(step.root_tree_id(), &mut String::new(), 0)?;
     }
     let placeholder = Step::new(
         vec![target.clone()],

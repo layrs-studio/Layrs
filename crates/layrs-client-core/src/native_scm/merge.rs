@@ -12,7 +12,7 @@ use layrs_weave::graph_merge::{
     MergeObjects, PlannedConflict,
 };
 use layrs_weave::reconciliation::FileMergePolicy;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[path = "merge_accept.rs"]
 mod accept;
 pub use accept::NativeAcceptedMerge;
@@ -420,7 +420,7 @@ pub(super) struct NativeFileSource<'r> {
     reader: &'r dyn ScmReader,
     space: SpaceId,
     max_bytes: usize,
-    available: BTreeSet<FileId>,
+    available: HashSet<FileId>,
 }
 
 impl NativeFileSource<'_> {
@@ -508,7 +508,7 @@ pub(super) fn load_objects<'r>(
         reader,
         space,
         objects: MergeObjects::default(),
-        available: BTreeSet::new(),
+        available: HashSet::new(),
         pending_steps: heads.clone(),
         pending_roots: vec![],
         rooted: BTreeSet::new(),
@@ -565,7 +565,7 @@ struct Loader<'a> {
     reader: &'a dyn ScmReader,
     space: &'a SpaceId,
     objects: MergeObjects,
-    available: BTreeSet<FileId>,
+    available: HashSet<FileId>,
     pending_steps: Vec<StepId>,
     /// Steps whose root Tree must be loaded (each queued once).
     pending_roots: Vec<StepId>,
