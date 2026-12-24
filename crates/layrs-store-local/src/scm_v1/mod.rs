@@ -116,6 +116,14 @@ pub fn warm_catalog(root: &std::path::Path) {
         .name("layrs-catalog".into())
         .spawn(move || {
             let _span = crate::perf::span("warm.catalog");
+            // Formats before 6 have no catalog: nothing to open for.
+            if !matches!(
+                inspect(&root),
+                Ok(NativeStoreInspection::NativeReady { marker, .. })
+                    if marker.format_version() >= COMPACT_FORMAT_VERSION
+            ) {
+                return;
+            }
             if let Ok(store) = open(&root) {
                 if let Ok(reader) = NativeScmReader::new(&store) {
                     let _ = reader.catalog_damaged();
