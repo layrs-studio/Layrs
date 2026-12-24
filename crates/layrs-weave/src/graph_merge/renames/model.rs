@@ -31,8 +31,9 @@ impl PlannedRenameConflict {
             .iter()
             .map(step)
             .collect::<MergeResult<Vec<_>>>()?;
-        let dag = StepDag::from_steps(objects.steps.values()).map_err(invalid)?;
-        if dag.merge_bases(&sides).map_err(invalid)? != [base.clone()] {
+        let bases = Ancestry::read(&sides, |id| objects.parents(id))?
+            .merge_bases(|id| objects.parents(id))?;
+        if bases != [base.clone()] {
             return Err(invalid("rename base does not match original side ancestry"));
         }
         let expected = analyze_validated(objects, &base, &sides, limits)?;

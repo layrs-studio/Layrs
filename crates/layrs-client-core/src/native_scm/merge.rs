@@ -2,7 +2,7 @@
 //! moves or fictitious accepted Weave receipts occur during preparation.
 use super::{NativeClientError, NativeWorkspace, Result, WorkspaceState};
 use layrs_core::scm::*;
-use layrs_graph::scm::StepDag;
+use layrs_graph::scm::Ancestry;
 use layrs_store::scm::*;
 #[cfg(test)]
 use layrs_store_local::scm_v1::open;
@@ -383,14 +383,14 @@ fn bundle_objects(bundle: InstallationBundle) -> Result<Vec<CanonicalObject>> {
     Ok(result)
 }
 
-/// Which Step root Trees the loader reads. Every ancestor Step object is always
-/// loaded (the Weave needs the complete DAG), and so are the root Trees of all
-/// Steps named by a loaded Conflict's terms, recursively.
+/// Which Step root Trees the loader reads. So are, recursively, those of all
+/// Steps named by a loaded Conflict's terms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TreeScope {
     /// Exactly the requested Steps (resolution parents, squash, displays).
     Heads,
-    /// The requested Steps and their DAG merge bases (Weave plan/acceptance).
+    /// The requested Steps and their merge bases (Weave plan/acceptance), with
+    /// the Steps between them.
     HeadsAndMergeBases,
     /// The requested Steps and their parents (replay/revert delta bases).
     HeadsAndParents,
@@ -456,6 +456,13 @@ fn admitted(reader: &dyn ScmReader, space: &SpaceId, object: StoreObjectId) -> R
     Ok(())
 }
 
+pub(super) fn admitted_step(reader: &dyn ScmReader, space: &SpaceId, id: &StepId) -> Result<Step> {
+    admitted(reader, space, StoreObjectId::Step(id.clone()))?;
+    reader
+        .get_step(id)?
+        .ok_or(NativeClientError::Missing("merge Step"))
+}
+
 fn read_admitted_file(
     reader: &dyn ScmReader,
     space: &SpaceId,
@@ -509,46 +516,31 @@ pub(super) fn load_objects<'r>(
         space,
         objects: MergeObjects::default(),
         available: HashSet::new(),
-        pending_steps: heads.clone(),
         pending_roots: vec![],
         rooted: BTreeSet::new(),
         limits,
         bytes: 0,
         paths: 0,
     };
-    loader.steps()?;
     let mut roots = heads.clone();
     match scope {
         TreeScope::Heads => {}
         TreeScope::HeadsAndParents => {
             for head in &heads {
-                roots.extend_from_slice(loader.objects.steps[head].parent_step_ids());
+                roots.extend(loader.parents(head)?);
             }
         }
         TreeScope::HeadsAndMergeBases => {
-            // Same set and DAG computation as the Weave. Invalid head sets are
-            // left for the Weave to reject with its own precise error.
-            let unique: Vec<_> = heads
-                .iter()
-                .cloned()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            if let Ok(bases) = StepDag::from_steps(loader.objects.steps.values())
-                .and_then(|dag| dag.merge_bases(&unique))
-            {
-                roots.extend(bases);
-            }
+            let unique: BTreeSet<_> = heads.into_iter().collect();
+            roots.extend(loader.merge_bases(&unique.into_iter().collect::<Vec<_>>())?);
         }
     }
     for step in roots {
         loader.root(step);
     }
     while let Some(step) = loader.pending_roots.pop() {
-        let root = loader.objects.steps[&step].root_tree_id().clone();
+        let root = loader.step(&step)?.root_tree_id().clone();
         loader.tree(&root, 0)?;
-        // Conflict terms may name Steps outside the requested ancestry.
-        loader.steps()?;
     }
     Ok(NativeMergeInput {
         objects: loader.objects,
@@ -566,7 +558,6 @@ struct Loader<'a> {
     space: &'a SpaceId,
     objects: MergeObjects,
     available: HashSet<FileId>,
-    pending_steps: Vec<StepId>,
     /// Steps whose root Tree must be loaded (each queued once).
     pending_roots: Vec<StepId>,
     rooted: BTreeSet<StepId>,
@@ -588,24 +579,25 @@ impl Loader<'_> {
         }
         Ok(())
     }
-    /// Complete admitted ancestry of every pending Step (objects only).
-    fn steps(&mut self) -> Result<()> {
-        while let Some(id) = self.pending_steps.pop() {
-            if self.objects.steps.contains_key(&id) {
-                continue;
+    fn step(&mut self, id: &StepId) -> Result<&Step> {
+        if !self.objects.steps.contains_key(id) {
+            let most = self.limits.max_steps;
+            if self.objects.steps.len() >= most {
+                return Err(merge_error(format!(
+                    "the merge base is more than {most} Steps away"
+                )));
             }
-            if self.objects.steps.len() >= self.limits.max_steps {
-                return Err(merge_error("Step input limit"));
-            }
-            self.admitted(StoreObjectId::Step(id.clone()))?;
-            let step = self
-                .reader
-                .get_step(&id)?
-                .ok_or(NativeClientError::Missing("merge Step"))?;
-            self.pending_steps.extend_from_slice(step.parent_step_ids());
-            self.objects.steps.insert(id, step);
+            let step = admitted_step(self.reader, self.space, id)?;
+            self.objects.steps.insert(id.clone(), step);
         }
-        Ok(())
+        Ok(&self.objects.steps[id])
+    }
+    fn parents(&mut self, id: &StepId) -> Result<Vec<StepId>> {
+        Ok(self.step(id)?.parent_step_ids().to_vec())
+    }
+    /// Loads the Steps that the Weave reads to find the same bases.
+    fn merge_bases(&mut self, heads: &[StepId]) -> Result<Vec<StepId>> {
+        Ancestry::read(heads, |id| self.parents(id))?.merge_bases(|id| self.parents(id))
     }
     fn root(&mut self, step: StepId) {
         if self.rooted.insert(step.clone()) {
@@ -687,9 +679,10 @@ impl Loader<'_> {
                     self.file(&id)?;
                 }
                 for role in ["bases", "sides"] {
+                    let mut origins = vec![];
                     for term in parsed.document()[role].as_array().expect("validated terms") {
                         let step = StepId::parse(term["provenance"]["stepId"].as_str().unwrap())?;
-                        self.pending_steps.push(step.clone());
+                        origins.push(step.clone());
                         self.root(step);
                         for placed in term["values"].as_array().expect("validated placed values") {
                             let value = &placed["value"];
@@ -707,6 +700,10 @@ impl Loader<'_> {
                                 _ => {}
                             }
                         }
+                    }
+                    // A rename is checked against the base of its sides.
+                    if role == "sides" && parsed.is_multi_placement() {
+                        self.merge_bases(&origins)?;
                     }
                 }
             }
@@ -846,18 +843,13 @@ mod tests {
             GraphMergeLimits::default(),
         )
         .unwrap();
-        // The complete Step DAG, but no File content and no historical Trees.
-        assert!(input.objects.steps.contains_key(&base));
-        assert!(input.objects.steps.contains_key(&older));
+        // No ancestor, no File content and no historical Trees.
+        assert!(input.objects.steps.keys().eq([&head]));
         assert!(input.objects.files.is_empty());
         assert!(input
             .objects
             .trees
             .contains_key(input.objects.steps[&head].root_tree_id()));
-        assert!(!input
-            .objects
-            .trees
-            .contains_key(input.objects.steps[&older].root_tree_id()));
         let current = FileId::from_bytes(b"head\n");
         assert!(input.files.contains(&current));
         assert!(!input.files.contains(&FileId::from_bytes(b"older\n")));
@@ -873,6 +865,33 @@ mod tests {
         .unwrap();
         assert!(input.files.contains(&FileId::from_bytes(b"older\n")));
         assert!(input.objects.files.is_empty());
+    }
+
+    #[test]
+    fn a_merge_is_bounded_by_the_way_to_its_base_and_not_by_the_history() {
+        let temp = Temp::new();
+        std::fs::write(temp.0.join("code.ts"), b"a\nb\nc\n").unwrap();
+        let workspace = NativeWorkspace::initialize(&temp.0, "long history").unwrap();
+        let layer = workspace.state().unwrap().view.layer_heads()[0]
+            .layer_id()
+            .clone();
+        for edit in 0..12 {
+            std::fs::write(temp.0.join("code.ts"), format!("a\nb\nc\n{edit}\n")).unwrap();
+            workspace.capture().unwrap();
+        }
+        let base = workspace.state().unwrap().view.layer_heads()[0].step_ids()[0].clone();
+        std::fs::write(temp.0.join("code.ts"), b"A\nb\nc\n11\n").unwrap();
+        workspace.capture().unwrap();
+        let near = fork(&workspace, base.clone(), b"a\nb\nC\n11\n");
+        let far = fork(&workspace, near.clone(), b"a\nb\nC\n12\n");
+        let limits = GraphMergeLimits {
+            max_steps: 3,
+            ..GraphMergeLimits::default()
+        };
+        let preview = |source| workspace.preview_merge(&[source], &layer, policy(), limits);
+        assert_eq!(preview(near).unwrap().plan().merge_bases(), [base]);
+        let error = preview(far).err().unwrap().to_string();
+        assert!(error.contains("more than 3 Steps away"), "{error}");
     }
 
     #[test]

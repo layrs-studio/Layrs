@@ -3,7 +3,7 @@
 
 use crate::reconciliation::{self, FileMergeOutcome, FileMergePolicy, NativeLens};
 use layrs_core::scm::*;
-use layrs_graph::scm::StepDag;
+use layrs_graph::scm::Ancestry;
 use layrs_lens_sdk::{
     LensReconcileLabelsContract, LensReconcileRequest, LensReconcileSideContract,
 };
@@ -66,8 +66,21 @@ pub struct MergeObjects {
     pub tombstones: BTreeMap<TombstoneId, Tombstone>,
 }
 
+impl MergeObjects {
+    fn step(&self, id: &StepId) -> MergeResult<&Step> {
+        self.steps
+            .get(id)
+            .ok_or_else(|| GraphMergeError::Missing(id.to_string()))
+    }
+    fn parents(&self, id: &StepId) -> MergeResult<Vec<StepId>> {
+        Ok(self.step(id)?.parent_step_ids().to_vec())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphMergeLimits {
+    /// Steps read to relate the heads (those above a merge base are not):
+    /// no more than a Space may hold on a server.
     pub max_steps: usize,
     /// Paths the planner visits and outputs (equal subtrees are skipped).
     /// Recorded in merge receipts, which the server bounds to 100,000.
@@ -90,7 +103,7 @@ pub struct GraphMergeLimits {
 impl Default for GraphMergeLimits {
     fn default() -> Self {
         Self {
-            max_steps: 10_000,
+            max_steps: 100_000,
             max_paths: 100_000,
             // A base and each head may hold a whole checkout.
             max_input_paths: 4 * layrs_core::scm::MAX_CHECKOUT_ENTRIES,
@@ -369,35 +382,23 @@ fn plan_with(
             return Err(GraphMergeError::Limit("input bytes"));
         }
     }
-    let dag = StepDag::from_steps(objects.steps.values()).map_err(invalid)?;
-    for head in &heads {
-        if !dag.contains(head) {
-            return Err(GraphMergeError::Missing(head.to_string()));
-        }
+    let ancestry = Ancestry::read(&heads, |id| objects.parents(id))?;
+    let related = |set: &[StepId]| {
+        set.iter()
+            .any(|a| set.iter().any(|b| ancestry.precedes(a, b)))
+    };
+    if related(&sources) || related(&targets) {
+        return Err(invalid("each input head set must be an antichain"));
     }
-    for set in [&sources, &targets] {
-        for (index, a) in set.iter().enumerate() {
-            for b in set.iter().skip(index + 1) {
-                if dag.is_ancestor(a, b).map_err(invalid)?
-                    || dag.is_ancestor(b, a).map_err(invalid)?
-                {
-                    return Err(invalid("each input head set must be an antichain"));
-                }
-            }
-        }
-    }
-    let mut contributes = false;
-    for source in &sources {
-        let mut present = false;
-        for target in &targets {
-            present |= dag.is_ancestor_or_equal(source, target).map_err(invalid)?;
-        }
-        contributes |= !present;
-    }
-    if !contributes && targets.len() == 1 {
+    let included = |source: &StepId| {
+        targets
+            .iter()
+            .any(|target| source == target || ancestry.precedes(source, target))
+    };
+    if targets.len() == 1 && sources.iter().all(included) {
         return Err(GraphMergeError::NoChanges);
     }
-    let bases = dag.merge_bases(&heads).map_err(invalid)?;
+    let bases = ancestry.merge_bases(|id| objects.parents(id))?;
     if bases.len() > 64 {
         return Err(GraphMergeError::Limit("conflict bases"));
     }
@@ -407,7 +408,7 @@ fn plan_with(
     // Validate the complete selected closure before planning, including objects
     // a trivial rule would otherwise reuse without examining their contents.
     for step in heads.iter().chain(&bases) {
-        validator.tree(objects.steps[step].root_tree_id(), &mut String::new(), 0)?;
+        validator.tree(objects.step(step)?.root_tree_id(), &mut String::new(), 0)?;
     }
     let empty = Tree::new(vec![]).map_err(invalid)?;
     let placeholder = Step::new(heads.clone(), empty.id().clone()).map_err(invalid)?;
@@ -593,9 +594,7 @@ impl<'a> InputValidator<'a> {
                         .into_iter()
                         .chain(conflict.placed_entries("sides")?)
                     {
-                        if !self.objects.steps.contains_key(&origin) {
-                            return Err(GraphMergeError::Missing(origin.to_string()));
-                        }
+                        self.objects.step(&origin)?;
                         if let Some(retained) = retained {
                             self.retained_entry(&retained, retained_path.as_str(), depth + 1)?;
                         }

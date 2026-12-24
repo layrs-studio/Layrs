@@ -77,10 +77,7 @@ pub fn resolve_conflicts(
             return Err(GraphMergeError::Limit("replacement bytes"));
         }
     }
-    let parent_step = objects
-        .steps
-        .get(parent)
-        .ok_or_else(|| GraphMergeError::Missing(parent.to_string()))?;
+    let parent_step = objects.step(parent)?;
     if parent_step.id() != parent {
         return Err(invalid("parent Step ID mismatch"));
     }

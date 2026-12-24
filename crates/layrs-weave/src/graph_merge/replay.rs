@@ -16,11 +16,7 @@ pub fn plan_replay(
     if objects.steps.len() > limits.max_steps {
         return Err(GraphMergeError::Limit("replay steps"));
     }
-    let source_step = objects
-        .steps
-        .get(source)
-        .ok_or_else(|| GraphMergeError::Missing(source.to_string()))?;
-    let parent = match (source_step.parent_step_ids(), selected_parent) {
+    let parent = match (objects.step(source)?.parent_step_ids(), selected_parent) {
         ([], None) if !inverse => None,
         ([parent], None) => Some(parent),
         (parents, Some(parent)) if parents.contains(parent) => Some(parent),
@@ -30,9 +26,6 @@ pub fn plan_replay(
             ));
         }
     };
-    if !objects.steps.contains_key(target) {
-        return Err(GraphMergeError::Missing(target.to_string()));
-    }
     let (bases, incoming) = if inverse {
         (
             vec![source.clone()],
@@ -61,16 +54,11 @@ pub fn plan_replay(
     if input_bytes > limits.max_input_bytes {
         return Err(GraphMergeError::Limit("replay bytes"));
     }
-    StepDag::from_steps(objects.steps.values()).map_err(invalid)?;
     let files = Files::new(&objects.files, file_source, limits.max_input_bytes);
     files.charge(input_bytes)?;
     let mut validator = InputValidator::new(objects, &files, limits);
     for id in sides.iter().chain(&bases) {
-        let step = objects
-            .steps
-            .get(id)
-            .ok_or_else(|| GraphMergeError::Missing(id.to_string()))?;
-        validator.tree(step.root_tree_id(), &mut String::new(), 0)?;
+        validator.tree(objects.step(id)?.root_tree_id(), &mut String::new(), 0)?;
     }
     let placeholder = Step::new(
         vec![target.clone()],

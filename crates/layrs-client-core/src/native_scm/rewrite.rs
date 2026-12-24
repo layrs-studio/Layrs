@@ -273,10 +273,7 @@ impl NativeWorkspace {
         let mut selected = vec![];
         let mut cursor = target.clone();
         let parents = loop {
-            let step = objects
-                .steps
-                .get(&cursor)
-                .ok_or(NativeClientError::Missing("squash Step"))?;
+            let step = merge::admitted_step(&reader, state.space.id(), &cursor)?;
             if step.parent_step_ids().len() > 1 {
                 return Err(NativeClientError::InvalidState(
                     "squash range must be linear; merge Steps unsupported",

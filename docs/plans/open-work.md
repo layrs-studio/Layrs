@@ -94,7 +94,6 @@ details in [store-format-8.md](store-format-8.md)):
   stream.
 - `consolidation_due` counts the skipped packs, so a batch may open the CAS for
   nothing.
-- The merge loader stops at 10,000 ancestor Steps.
 - Direct fast-forward: bound the open files, use the index proofs in the
   precheck, reuse prepared files between retries, add fault points.
 - One index per Worktree instead of the change index and the status view
