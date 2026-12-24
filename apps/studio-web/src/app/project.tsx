@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ProjectLensProvider, type SpaceCapabilities, type SpaceCatalogPage } from "@layrs/ui";
+import { ProjectLensProvider, navigate, segment, type SpaceCapabilities, type SpaceCatalogPage } from "@layrs/ui";
 import { administrationTransport, collaborationTransport, type Bootstrap, type Command } from "./transports";
 import { describeError, useSession } from "./session";
 import { useProjectContexts } from "./contexts";
@@ -13,6 +13,10 @@ const known = new Map<string, { spaceId: string; name: string; contextId?: strin
 export function rememberProject(spaceId: string, name?: string, contextId?: string) {
   const previous = known.get(spaceId);
   known.set(spaceId, { spaceId, name: name || previous?.name || spaceId, contextId: contextId || previous?.contextId });
+}
+
+export function openProject(spaceId: string) {
+  navigate(`/projects/${segment(spaceId)}/files`);
 }
 
 export function knownProjects(contextId?: string) {

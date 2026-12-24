@@ -15,13 +15,9 @@ import {
   type SpaceCatalogEntry,
   type SpaceCatalogPage,
 } from "@layrs/ui";
-import { rememberProject } from "../app/project";
+import { openProject, rememberProject } from "../app/project";
 import { useProjectContexts } from "../app/contexts";
 import { describeError, useSession } from "../app/session";
-
-export function openProject(spaceId: string) {
-  navigate(`/projects/${segment(spaceId)}/files`);
-}
 
 const roleLabels: Record<string, string> = {
   owner: "Propriétaire",

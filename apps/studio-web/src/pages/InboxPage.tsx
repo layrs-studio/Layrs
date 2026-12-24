@@ -20,7 +20,7 @@ import { administrationTransport } from "../app/transports";
 import { useProjectContexts } from "../app/contexts";
 import { rememberProject } from "../app/project";
 import { describeError, useSession } from "../app/session";
-import { openProject } from "./ProjectsPage";
+import { openProject } from "../app/project";
 
 type Tab = "invitations" | "activity";
 

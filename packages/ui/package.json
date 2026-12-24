@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "sideEffects": [
+    "*.css"
+  ],
   "description": "Shared React UI primitives for Layrs Studio.",
   "exports": {
     ".": {

@@ -20,8 +20,10 @@ import {
   StatusDot,
   ThemeSwitcher,
   ToastProvider,
+  lazyPage,
   matchRoute,
   navigate,
+  preloadPages,
   segment,
   setAppearance,
   useCommandPaletteShortcut,
@@ -29,25 +31,27 @@ import {
   type Command,
   type Crumb,
 } from "@layrs/ui";
-import { AccountPage } from "../pages/AccountPage";
 import { LoginPage } from "../pages/LoginPage";
-import { ProjectsPage, openProject } from "../pages/ProjectsPage";
-import { NewProjectPage } from "../pages/NewProjectPage";
-import { NewOrganisationPage } from "../pages/NewOrganisationPage";
-import { AccessPage } from "../pages/AccessPage";
-import { AdminPage } from "../pages/AdminPage";
-import { InboxPage } from "../pages/InboxPage";
-import { ProjectSettingsPage } from "../pages/ProjectSettingsPage";
-import { TeamPage } from "../pages/TeamPage";
-import { FilesPage } from "../pages/FilesPage";
-import { HistoryPage } from "../pages/HistoryPage";
-import { ReviewDetailPage } from "../pages/ReviewDetailPage";
-import { ReviewsPage } from "../pages/ReviewsPage";
-import { RunPage } from "../pages/RunPage";
-import { VersionsPage } from "../pages/VersionsPage";
-import { ProjectProvider, forgetKnownProjects, knownProjects, useProject } from "./project";
+import { ProjectsPage } from "../pages/ProjectsPage";
+import { ProjectProvider, forgetKnownProjects, knownProjects, openProject, useProject } from "./project";
 import { SessionProvider, useSession } from "./session";
 import { ContextSelector, ProjectContextsProvider, useProjectContexts } from "./contexts";
+
+// Loaded ahead of time in this order.
+const FilesPage = lazyPage(() => import("../pages/FilesPage").then((module) => module.FilesPage));
+const HistoryPage = lazyPage(() => import("../pages/HistoryPage").then((module) => module.HistoryPage));
+const ReviewsPage = lazyPage(() => import("../pages/ReviewsPage").then((module) => module.ReviewsPage));
+const ReviewDetailPage = lazyPage(() => import("../pages/ReviewDetailPage").then((module) => module.ReviewDetailPage));
+const VersionsPage = lazyPage(() => import("../pages/VersionsPage").then((module) => module.VersionsPage));
+const TeamPage = lazyPage(() => import("../pages/TeamPage").then((module) => module.TeamPage));
+const AccessPage = lazyPage(() => import("../pages/AccessPage").then((module) => module.AccessPage));
+const ProjectSettingsPage = lazyPage(() => import("../pages/ProjectSettingsPage").then((module) => module.ProjectSettingsPage));
+const RunPage = lazyPage(() => import("../pages/RunPage").then((module) => module.RunPage));
+const AccountPage = lazyPage(() => import("../pages/AccountPage").then((module) => module.AccountPage));
+const InboxPage = lazyPage(() => import("../pages/InboxPage").then((module) => module.InboxPage));
+const NewProjectPage = lazyPage(() => import("../pages/NewProjectPage").then((module) => module.NewProjectPage));
+const NewOrganisationPage = lazyPage(() => import("../pages/NewOrganisationPage").then((module) => module.NewOrganisationPage));
+const AdminPage = lazyPage(() => import("../pages/AdminPage").then((module) => module.AdminPage));
 
 type ProjectView = "files" | "history" | "reviews" | "versions" | "team" | "access" | "settings";
 
@@ -62,6 +66,7 @@ const projectPages: { view: ProjectView; label: string; icon: ReactNode }[] = [
 ];
 
 export function WebApp() {
+  useEffect(preloadPages, []);
   return (
     <ToastProvider>
       <SessionProvider>

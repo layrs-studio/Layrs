@@ -83,6 +83,17 @@ test("keeps an automatically captured document visible and cannot capture it twi
   expect(await workspaceActions(page)).toContainEqual(expect.objectContaining({ action: "stepDiff" }));
 });
 
+test("a page whose code cannot be loaded says so and opens on retry", async ({ page }) => {
+  let offline = true;
+  await page.route("**/src/pages/GitPage.tsx*", (route) => (offline ? route.abort() : route.continue()));
+  await installWorkStub(page, {});
+  await page.goto(projectPath("git-assistant"));
+  await expect(page.getByText("Cette page n’a pas pu être chargée")).toBeVisible();
+  offline = false;
+  await page.getByRole("button", { name: "Réessayer" }).click();
+  await expect(page.getByRole("heading", { name: "Git", exact: true })).toBeVisible();
+});
+
 test("a received capture is not presented as a local automatic capture", async ({ page }) => {
   await page.addInitScript(({ initial, root }) => {
     const step = `blake3:${"c".repeat(64)}`;

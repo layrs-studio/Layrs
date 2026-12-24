@@ -1,19 +1,21 @@
 import { useEffect, type ReactNode } from "react";
-import { AppearanceSettings, ToastProvider, matchRoute, navigate, segment, useLocation } from "@layrs/ui";
-import { NewProjectPage } from "../pages/NewProjectPage";
+import { AppearanceSettings, ToastProvider, lazyPage, matchRoute, navigate, preloadPages, segment, useLocation } from "@layrs/ui";
 import { ProjectsPage } from "../pages/ProjectsPage";
-import { NewOrganisationPage } from "../pages/NewOrganisationPage";
 import { Frame } from "./Frame";
 import { ProjectRoute } from "./ProjectFrame";
 import { readRecents } from "./recents";
 import { RemoteProvider } from "./remote";
 import { DesktopContextsProvider } from "./contexts";
 
+const NewProjectPage = lazyPage(() => import("../pages/NewProjectPage").then((module) => module.NewProjectPage));
+const NewOrganisationPage = lazyPage(() => import("../pages/NewOrganisationPage").then((module) => module.NewOrganisationPage));
+
 const noAcquire = () => false;
 const noRelease = () => undefined;
 const noChange = () => undefined;
 
 export function DesktopApp() {
+  useEffect(preloadPages, []);
   return (
     <ToastProvider>
       <RemoteProvider root="" acquire={noAcquire} release={noRelease} onChanged={noChange}>

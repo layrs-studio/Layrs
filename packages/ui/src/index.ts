@@ -19,6 +19,7 @@ export { AppShell, Breadcrumbs, NavItem, NavSection, PageHeader, SearchTrigger }
 export { AllProjectsNav, OrganisationSelector, PersonalProjectsNav } from "./shell/OrganisationSelector";
 export type { Crumb } from "./shell/AppShell";
 export { Brand } from "./shell/Brand";
+export { lazyPage, preloadPages } from "./shell/lazyPage";
 export { ThemeSwitcher } from "./shell/ThemeSwitcher";
 export { Button, IconButton } from "./components/Button";
 export type { ButtonProps, ButtonSize, ButtonVariant, IconButtonProps } from "./components/Button";

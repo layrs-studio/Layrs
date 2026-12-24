@@ -15,24 +15,9 @@ import {
   Tag,
   Users,
 } from "lucide-react";
-import { Banner, Button, EmptyState, Link, Loading, NavItem, NavSection, PageHeader, Spinner, ProjectLensProvider, navigate, segment, useLocation, type Command, type LensTransport, type SpaceCapabilities } from "@layrs/ui";
-import { MergePage } from "../merge/MergePage";
+import { Banner, Button, EmptyState, Link, Loading, NavItem, NavSection, PageHeader, Spinner, ProjectLensProvider, lazyPage, navigate, segment, useLocation, type Command, type LensTransport, type SpaceCapabilities } from "@layrs/ui";
 import { ChangesPage } from "../pages/ChangesPage";
-import { HealthPage } from "../pages/HealthPage";
-import { GitPage } from "../pages/GitPage";
-import { HistoryPage } from "../pages/HistoryPage";
-import { LayersPage } from "../pages/LayersPage";
-import { LimitedChanges } from "../pages/limited/LimitedChanges";
-import { LimitedFiles } from "../pages/limited/LimitedFiles";
-import { LimitedWorktrees } from "../pages/limited/LimitedWorktrees";
-import { ProjectSettingsPage } from "../pages/ProjectSettingsPage";
-import { TeamPage } from "../pages/TeamPage";
-import { VersionsPage } from "../pages/VersionsPage";
-import { WorktreesPage } from "../pages/WorktreesPage";
-import { GitBridgePage } from "../pages/GitBridgePage";
-import { ConnectFlow } from "../sync/ConnectFlow";
 import { SyncButton } from "../sync/SyncPanel";
-import { SyncPage } from "../sync/SyncPage";
 import { explainError } from "./errors";
 import { Frame, openProject } from "./Frame";
 import { PreviewDialog } from "./PreviewDialog";
@@ -42,6 +27,23 @@ import { RemoteProvider, useRemote } from "./remote";
 import { WorkspaceProvider, useWorkspace } from "./workspace";
 import { useDesktopContexts } from "./contexts";
 import { rememberRecentContext } from "./recentContext";
+
+// Loaded ahead of time in this order; Changes is the first page of a project.
+const HistoryPage = lazyPage(() => import("../pages/HistoryPage").then((module) => module.HistoryPage));
+const SyncPage = lazyPage(() => import("../sync/SyncPage").then((module) => module.SyncPage));
+const TeamPage = lazyPage(() => import("../pages/TeamPage").then((module) => module.TeamPage));
+const LayersPage = lazyPage(() => import("../pages/LayersPage").then((module) => module.LayersPage));
+const WorktreesPage = lazyPage(() => import("../pages/WorktreesPage").then((module) => module.WorktreesPage));
+const VersionsPage = lazyPage(() => import("../pages/VersionsPage").then((module) => module.VersionsPage));
+const MergePage = lazyPage(() => import("../merge/MergePage").then((module) => module.MergePage));
+const ConnectFlow = lazyPage(() => import("../sync/ConnectFlow").then((module) => module.ConnectFlow));
+const ProjectSettingsPage = lazyPage(() => import("../pages/ProjectSettingsPage").then((module) => module.ProjectSettingsPage));
+const HealthPage = lazyPage(() => import("../pages/HealthPage").then((module) => module.HealthPage));
+const GitPage = lazyPage(() => import("../pages/GitPage").then((module) => module.GitPage));
+const GitBridgePage = lazyPage(() => import("../pages/GitBridgePage").then((module) => module.GitBridgePage));
+const LimitedChanges = lazyPage(() => import("../pages/limited/LimitedChanges").then((module) => module.LimitedChanges));
+const LimitedFiles = lazyPage(() => import("../pages/limited/LimitedFiles").then((module) => module.LimitedFiles));
+const LimitedWorktrees = lazyPage(() => import("../pages/limited/LimitedWorktrees").then((module) => module.LimitedWorktrees));
 
 export type ProjectView = "changes" | "files" | "history" | "layers" | "worktrees" | "versions" | "team" | "merge" | "sync" | "connect" | "settings" | "health" | "git" | "git-assistant" | "reviews" | "published" | "access" | "admin" | "remote-settings";
 
