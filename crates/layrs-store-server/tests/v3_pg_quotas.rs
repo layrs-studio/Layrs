@@ -45,6 +45,17 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
         .execute(&pool)
         .await
         .unwrap();
+    let mut later: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    later.sort();
+    for path in &later[1..] {
+        sqlx::raw_sql(&std::fs::read_to_string(path).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    }
     let principal = seed(&pool).await;
     let root = std::env::temp_dir().join(format!("layrs-quota-{suffix}"));
     let cas = Arc::new(CatalogedFsCas::new(
@@ -385,6 +396,8 @@ async fn seed(pool: &PgPool) -> PrincipalContext {
     tx.execute("INSERT INTO principals(principal_id,actor_id,deployment_id,principal_kind,subject_digest,display_name) VALUES('principal:quota','actor:quota','deployment:quota','account','subject:quota','test')").await.unwrap();
     tx.execute("INSERT INTO workspaces(workspace_id,deployment_id,slug,display_name,created_by_principal_id) VALUES('workspace:quota','deployment:quota','quota','test','principal:quota')").await.unwrap();
     tx.execute("INSERT INTO workspace_memberships(workspace_id,principal_id,role) VALUES('workspace:quota','principal:quota','owner')").await.unwrap();
+    tx.execute("INSERT INTO layrs_collaboration.workspace_contexts VALUES('workspace:quota','deployment:quota','organisation',NULL)").await.unwrap();
+    tx.execute("INSERT INTO layrs_collaboration.deployment_project_contexts(deployment_id,primary_workspace_id,multi_organisation_enabled,personal_projects_enabled) VALUES('deployment:quota','workspace:quota',true,false) ON CONFLICT (deployment_id) DO UPDATE SET multi_organisation_enabled=true").await.unwrap();
     for (space, slug, v, p) in [
         ("space:quota", "quota", 'a', 'b'),
         ("space:quota-b", "quota-b", 'c', 'd'),
