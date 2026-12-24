@@ -1,7 +1,7 @@
 use super::types::ensure_strictly_sorted;
 use super::{
     CanonicalObject, EntityRecord, RequestDigest, Result, SpaceObjectAdmission, StoreError,
-    TransactionId,
+    StoreObjectKind, TransactionId,
 };
 use layrs_core::scm::{
     Operation, OperationId, OperationKind, RepositoryViewId, SpaceId, WorktreeId, canonical_json,
@@ -226,19 +226,19 @@ impl WriteBatch {
             return Err(StoreError::EmptyBatch);
         }
 
-        canonical_objects.sort_by_key(|value| {
+        canonical_objects.sort_by_cached_key(|value| {
             let id = value.object_id();
             (id.kind(), id.as_str().to_owned())
         });
-        entity_records.sort_by_key(|value| (value.kind(), value.id_str().to_owned()));
-        admissions.sort_by_key(|value| {
+        entity_records.sort_by_cached_key(|value| (value.kind(), value.id_str().to_owned()));
+        admissions.sort_by_cached_key(|value| {
             (
                 value.space_id().as_str().to_owned(),
                 value.object_id().kind(),
                 value.object_id().as_str().to_owned(),
             )
         });
-        mutations.sort_by_key(StoreMutation::target_key);
+        mutations.sort_by_cached_key(StoreMutation::target_key);
         let request_digest =
             checked_digest(&canonical_objects, &entity_records, &admissions, &mutations)?;
 
@@ -342,14 +342,10 @@ fn checked_digest(
             Ordering::Greater => return Err(out_of_order()),
         }
     }
-    let admission_key = |value: &SpaceObjectAdmission| {
+    fn admission_key(value: &SpaceObjectAdmission) -> (&str, StoreObjectKind, &str) {
         let object = value.object_id();
-        (
-            value.space_id().as_str().to_owned(),
-            object.kind(),
-            object.as_str().to_owned(),
-        )
-    };
+        (value.space_id().as_str(), object.kind(), object.as_str())
+    }
     for pair in admissions.windows(2) {
         match admission_key(&pair[0]).cmp(&admission_key(&pair[1])) {
             Ordering::Less => {}
@@ -385,17 +381,33 @@ fn checked_digest(
 
 /// `canonical_json(payload)`, byte for byte (keys in UTF-16 order:
 /// admissions, canonicalObjects, entityRecords, mutations, schemaVersion),
-/// each Tree written by its own canonical encoder instead of through a JSON
-/// value per entry: a capture of a folder of 10,000 files carries a Tree of
-/// that many entries (`batch_json_matches_the_general_encoder`).
+/// each Tree and FileManifest written by its own canonical encoder, and the
+/// admissions here, instead of through a JSON value per entry: a capture of
+/// 10,000 files carries that many of each
+/// (`batch_json_matches_the_general_encoder`).
 fn batch_canonical_json(payload: &BatchPayload<'_>) -> Result<Vec<u8>> {
     let serialization = |error: layrs_core::scm::ScmError| StoreError::Serialization {
         message: error.to_string(),
     };
     let mut out = Vec::new();
-    out.extend_from_slice(b"{\"admissions\":");
-    out.extend(canonical_json(&payload.admissions).map_err(serialization)?);
-    out.extend_from_slice(b",\"canonicalObjects\":[");
+    out.extend_from_slice(b"{\"admissions\":[");
+    for (index, admission) in payload.admissions.iter().enumerate() {
+        let object = admission.object_id();
+        let mut string = |before: &[u8], value: &str| {
+            out.extend_from_slice(before);
+            serde_json::to_writer(&mut out, value).map_err(|error| serialization(error.into()))
+        };
+        let open: &[u8] = if index == 0 {
+            b"{\"objectId\":{\"id\":"
+        } else {
+            b",{\"objectId\":{\"id\":"
+        };
+        string(open, object.as_str())?;
+        string(b",\"kind\":", &object.kind().to_string())?;
+        string(b"},\"spaceId\":", admission.space_id().as_str())?;
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"],\"canonicalObjects\":[");
     for (index, object) in payload.canonical_objects.iter().enumerate() {
         if index != 0 {
             out.push(b',');
@@ -404,6 +416,11 @@ fn batch_canonical_json(payload: &BatchPayload<'_>) -> Result<Vec<u8>> {
             CanonicalObject::Tree(tree) => {
                 out.extend_from_slice(b"{\"kind\":\"tree\",\"value\":");
                 out.extend(tree.canonical_json().map_err(serialization)?);
+                out.push(b'}');
+            }
+            CanonicalObject::FileManifest(manifest) => {
+                out.extend_from_slice(b"{\"kind\":\"file_manifest\",\"value\":");
+                out.extend(manifest.canonical_json().map_err(serialization)?);
                 out.push(b'}');
             }
             other => out.extend(canonical_json(other).map_err(serialization)?),
@@ -584,7 +601,8 @@ fn validate_operation_head_transition(
 mod tests {
     use super::*;
     use layrs_core::scm::{
-        FileId, RepoPathComponent, Symlink, Tree, TreeEntry, TreeEntryTarget, TreeId,
+        Chunk, ChunkingDescriptor, FileId, FileManifest, RepoPathComponent, Symlink, Tree,
+        TreeEntry, TreeEntryTarget, TreeId,
     };
 
     fn id(seed: &str) -> String {
@@ -619,12 +637,24 @@ mod tests {
             CanonicalObject::Symlink(Symlink::new("target \"quoted\"").unwrap()),
             tree("two"),
             CanonicalObject::Tree(Tree::new(Vec::new()).unwrap()),
+            CanonicalObject::FileManifest(
+                FileManifest::from_chunks(
+                    ChunkingDescriptor::deterministic_fixed(1024 * 1024).unwrap(),
+                    &[Chunk::new(b"content".to_vec()).unwrap()],
+                )
+                .unwrap(),
+            ),
         ];
+        let space = SpaceId::parse("space:01-batch.json").unwrap();
+        let admissions: Vec<_> = objects
+            .iter()
+            .map(|object| SpaceObjectAdmission::new(space.clone(), object.object_id()))
+            .collect();
         let payload = BatchPayload {
             schema_version: "layrs.store-write-batch.v1",
             canonical_objects: &objects,
             entity_records: &[],
-            admissions: &[],
+            admissions: &admissions,
             mutations: &[],
         };
         assert_eq!(
@@ -633,6 +663,7 @@ mod tests {
         );
         let empty = BatchPayload {
             canonical_objects: &[],
+            admissions: &[],
             ..payload
         };
         assert_eq!(

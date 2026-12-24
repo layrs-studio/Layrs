@@ -423,14 +423,40 @@ impl PartialEq for FileManifest {
 }
 impl Eq for FileManifest {}
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FileManifestPayload<'a> {
-    schema_version: &'static str,
-    file_id: &'a FileId,
+/// The canonical (JCS) JSON of a manifest's payload, written directly (as
+/// `tree_payload`): keys in UTF-16 order, ids ASCII. With `id`, that of the
+/// manifest as it serializes: byte for byte `canonical_json(manifest)`
+/// (pinned in `manifest_json_matches_the_general_encoder`).
+fn manifest_json(
+    file_id: &FileId,
     byte_length: u64,
-    chunking: &'a ChunkingDescriptor,
-    chunks: &'a [FileChunk],
+    chunking: &ChunkingDescriptor,
+    chunks: &[FileChunk],
+    id: Option<&FileManifestId>,
+) -> Result<Vec<u8>> {
+    use std::io::Write;
+    let io = |error: std::io::Error| ScmError::Serialization(error.to_string());
+    let mut out = Vec::with_capacity(384 + 136 * chunks.len());
+    write!(out, "{{\"byteLength\":{byte_length},\"chunking\":").map_err(io)?;
+    out.extend(canonical_json(chunking)?);
+    out.extend_from_slice(b",\"chunks\":[");
+    for (index, chunk) in chunks.iter().enumerate() {
+        let comma = if index == 0 { "" } else { "," };
+        write!(
+            out,
+            "{comma}{{\"byteLength\":{},\"chunkId\":\"{}\",\"offset\":{}}}",
+            chunk.byte_length,
+            chunk.chunk_id.as_str(),
+            chunk.offset
+        )
+        .map_err(io)?;
+    }
+    write!(out, "],\"fileId\":\"{}\"", file_id.as_str()).map_err(io)?;
+    if let Some(id) = id {
+        write!(out, ",\"manifestId\":\"{}\"", id.as_str()).map_err(io)?;
+    }
+    out.extend_from_slice(b",\"schemaVersion\":\"layrs.file-manifest.v1\"}");
+    Ok(out)
 }
 
 #[derive(Serialize)]
@@ -467,17 +493,8 @@ impl FileManifest {
         if chunking.is_whole() {
             validate_whole(&file_id, byte_length, &chunks)?;
         }
-        let payload = FileManifestPayload {
-            schema_version: "layrs.file-manifest.v1",
-            file_id: &file_id,
-            byte_length,
-            chunking: &chunking,
-            chunks: &chunks,
-        };
-        let id = FileManifestId::from_digest(domain_hash(
-            FILE_MANIFEST_DOMAIN,
-            &canonical_json(&payload)?,
-        ));
+        let payload = manifest_json(&file_id, byte_length, &chunking, &chunks, None)?;
+        let id = FileManifestId::from_digest(domain_hash(FILE_MANIFEST_DOMAIN, &payload));
         Ok(Self {
             id,
             file_id,
@@ -604,13 +621,22 @@ impl FileManifest {
     }
 
     pub fn canonical_payload(&self) -> Result<Vec<u8>> {
-        canonical_json(&FileManifestPayload {
-            schema_version: "layrs.file-manifest.v1",
-            file_id: &self.file_id,
-            byte_length: self.byte_length,
-            chunking: &self.chunking,
-            chunks: &self.chunks,
-        })
+        self.json(None)
+    }
+
+    /// The canonical (JCS) JSON of this manifest as it serializes.
+    pub fn canonical_json(&self) -> Result<Vec<u8>> {
+        self.json(Some(&self.id))
+    }
+
+    fn json(&self, id: Option<&FileManifestId>) -> Result<Vec<u8>> {
+        manifest_json(
+            &self.file_id,
+            self.byte_length,
+            &self.chunking,
+            &self.chunks,
+            id,
+        )
     }
 }
 
@@ -721,6 +747,42 @@ mod chunking_tests {
             fixed_chunking(5 * GIB),
             ChunkingDescriptor::deterministic_fixed(8 * MIB).unwrap()
         );
+    }
+
+    #[test]
+    fn manifest_json_matches_the_general_encoder() {
+        let chunk = |seed: u8, offset, length| {
+            FileChunk::new(ChunkId::from_digest(blake3::hash(&[seed])), offset, length).unwrap()
+        };
+        let file = |seed: u8| FileId::from_digest(blake3::hash(&[seed]));
+        let whole = file(9);
+        let manifests = [
+            FileManifest::empty(fixed_chunking(0)).unwrap(),
+            FileManifest::new(file(1), 7, fixed_chunking(7), vec![chunk(1, 0, 7)]).unwrap(),
+            FileManifest::whole(whole, 300).unwrap(),
+            // Sizes past a byte, and past the integers a double holds.
+            FileManifest::new(
+                file(2),
+                (1 << 60) + 1300,
+                fixed_chunking(u64::MAX),
+                vec![
+                    chunk(2, 0, 300),
+                    chunk(3, 300, 1000),
+                    chunk(4, 1300, 1 << 60),
+                ],
+            )
+            .unwrap(),
+        ];
+        for manifest in manifests {
+            let general = canonical_json(&manifest).unwrap();
+            assert_eq!(manifest.canonical_json().unwrap(), general);
+            let mut payload = serde_json::to_value(&manifest).unwrap();
+            payload.as_object_mut().unwrap().remove("manifestId");
+            assert_eq!(
+                manifest.canonical_payload().unwrap(),
+                canonical_json(&payload).unwrap()
+            );
+        }
     }
 
     #[test]

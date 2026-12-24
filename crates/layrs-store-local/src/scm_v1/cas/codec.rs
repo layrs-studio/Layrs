@@ -22,42 +22,33 @@ struct EnvelopeWire {
     value: serde_json::Value,
 }
 
-/// The canonical envelope of a Tree, written directly: byte for byte what
-/// `encode_envelope` gives (JCS key order: kind, objectId, schemaVersion,
-/// value; the value's keys entries, schemaVersion, treeId), the entries
-/// taken from the Tree's own canonical payload. Pinned by
-/// `tree_envelope_matches_the_general_encoder`.
-fn tree_envelope(tree: &Tree) -> CasResult<Vec<u8>> {
-    let id = tree.id().as_str();
-    let payload = tree
-        .canonical_payload()
-        .map_err(|error| CasError::Corruption {
-            kind: StoreObjectKind::Tree,
-            id: id.into(),
-            reason: format!("canonical envelope serialization failed: {error}"),
-        })?;
-    // The payload is `{"entries":[...],"schemaVersion":"layrs.tree.v1"}`.
-    let Some(open) = payload.strip_suffix(b"}") else {
-        return Err(corruption(
-            &StoreObjectId::Tree(tree.id().clone()),
-            "Tree payload shape",
-        ));
-    };
-    let mut out = Vec::with_capacity(payload.len() + 2 * id.len() + 96);
-    out.extend_from_slice(b"{\"kind\":\"tree\",\"objectId\":\"");
-    out.extend_from_slice(id.as_bytes());
-    out.extend_from_slice(b"\",\"schemaVersion\":");
-    serde_json::to_writer(&mut out, ENVELOPE_VERSION).map_err(|error| CasError::Corruption {
-        kind: StoreObjectKind::Tree,
+/// The canonical envelope of a Tree or a FileManifest from the canonical
+/// JSON its type writes directly: byte for byte what `encode_envelope` gives
+/// (JCS key order: kind, objectId, schemaVersion, value). Pinned by
+/// `direct_envelopes_match_the_general_encoder`.
+fn direct_envelope(
+    kind: StoreObjectKind,
+    id: &str,
+    value: layrs_core::scm::Result<Vec<u8>>,
+) -> CasResult<Vec<u8>> {
+    let value = value.map_err(|error| CasError::Corruption {
+        kind,
         id: id.into(),
         reason: format!("canonical envelope serialization failed: {error}"),
     })?;
-    out.extend_from_slice(b",\"value\":");
-    out.extend_from_slice(open);
-    out.extend_from_slice(b",\"treeId\":\"");
-    out.extend_from_slice(id.as_bytes());
-    out.extend_from_slice(b"\"}}");
-    Ok(out)
+    let head = format!(
+        "{{\"kind\":\"{}\",\"objectId\":\"{id}\",\"schemaVersion\":\"{ENVELOPE_VERSION}\",\"value\":",
+        kind_name(kind)
+    );
+    Ok([head.as_bytes(), &value, b"}"].concat())
+}
+
+fn tree_envelope(tree: &Tree) -> CasResult<Vec<u8>> {
+    direct_envelope(
+        StoreObjectKind::Tree,
+        tree.id().as_str(),
+        tree.canonical_json(),
+    )
 }
 
 fn put_varint(out: &mut Vec<u8>, mut value: u64) {
@@ -374,9 +365,11 @@ pub(super) fn validate_pack_record(
 pub(super) fn encode_object(object: &CanonicalObject) -> CasResult<Vec<u8>> {
     match object {
         CanonicalObject::ChunkRaw(value) => Ok(value.bytes().to_vec()),
-        CanonicalObject::FileManifest(value) => {
-            encode_envelope(StoreObjectKind::FileManifest, value.id().as_str(), value)
-        }
+        CanonicalObject::FileManifest(value) => direct_envelope(
+            StoreObjectKind::FileManifest,
+            value.id().as_str(),
+            value.canonical_json(),
+        ),
         CanonicalObject::Tree(value) => tree_envelope(value),
         CanonicalObject::Symlink(value) => {
             encode_envelope(StoreObjectKind::Symlink, value.id().as_str(), value)
@@ -653,7 +646,7 @@ mod tree_envelope_tests {
     use layrs_core::scm::{FileId, RepoPathComponent, TreeEntry, TreeEntryTarget, TreeId};
 
     #[test]
-    fn tree_envelope_matches_the_general_encoder() {
+    fn direct_envelopes_match_the_general_encoder() {
         let names = [
             "a",
             "B",
@@ -698,6 +691,24 @@ mod tree_envelope_tests {
             let mut spaced = general.clone();
             spaced.insert(1, b' ');
             assert!(validate_stored_bytes(&id, &spaced, false).is_err());
+        }
+        let chunks = [b"ab".as_slice(), b"c"].map(|bytes| Chunk::new(bytes.to_vec()).unwrap());
+        for count in 0..=2 {
+            let manifest = layrs_core::scm::FileManifest::from_chunks(
+                layrs_core::scm::ChunkingDescriptor::deterministic_fixed(1024 * 1024).unwrap(),
+                &chunks[..count],
+            )
+            .unwrap();
+            let general = encode_envelope(
+                StoreObjectKind::FileManifest,
+                manifest.id().as_str(),
+                &manifest,
+            )
+            .unwrap();
+            assert_eq!(
+                encode_object(&CanonicalObject::FileManifest(manifest)).unwrap(),
+                general
+            );
         }
     }
 }
