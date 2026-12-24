@@ -726,23 +726,26 @@ impl Packer {
 /// each publication would wait for the journal commits of the other files'
 /// syncs.
 fn publish_group(cas: &NativeCas, objects: impl Iterator<Item = Validated>) -> CasResult<()> {
-    let mut names = Vec::new();
+    let paths = Mutex::new(Vec::new());
     let published = (|| {
         let lease = Arc::new(StagingLease::shared(&cas.staging_lease_path)?);
-        let mut written = Vec::new();
-        for object in objects {
+        let written = in_parallel(FILE_THREADS, objects.collect(), |object| {
             let (prepared, file) = cas.write_staged(Arc::clone(&lease), object)?;
-            names.extend(prepared.path.file_name().map(OsStr::to_os_string));
+            if let Ok(mut paths) = paths.lock() {
+                paths.push(prepared.path.clone());
+            }
             start_writeback(file.file());
-            written.push((prepared, file));
-        }
-        let sealed = in_parallel(written, |(prepared, file)| cas.seal_staged(prepared, file))?;
-        in_parallel(sealed, |prepared| cas.install(prepared)).map(|_| ())
+            Ok((prepared, file))
+        })?;
+        let sealed = in_parallel(SYNC_THREADS, written, |(prepared, file)| {
+            cas.seal_staged(prepared, file)
+        })?;
+        in_parallel(FILE_THREADS, sealed, |prepared| cas.install(prepared)).map(|_| ())
     })();
     if published.is_err() {
         // The group's staged files are referenced by nothing.
-        if let Ok(staging) = cas.pinned_staging() {
-            for name in &names {
+        if let (Ok(staging), Ok(paths)) = (cas.pinned_staging(), paths.lock()) {
+            for name in paths.iter().filter_map(|path| path.file_name()) {
                 let _ = staging.unlink_file(name);
             }
         }

@@ -1591,7 +1591,7 @@ impl NativeCas {
         match state.mode {
             BatchDurability::Coalesced => {
                 let directories = state.directories.into_iter().collect();
-                in_parallel(directories, |(path, directory)| {
+                in_parallel(FILE_THREADS, directories, |(path, directory)| {
                     sync_directory_compatible(directory.sync())
                         .map_err(|error| io_error("sync batch directory", &path, error))
                 })?;
@@ -2382,18 +2382,22 @@ fn publish_no_clobber(
     Err(CasError::UnsupportedPublication)
 }
 
-/// `work` applied to every item, claimed in order by at most eight threads;
-/// the results keep the items' order. After a failure no further item is
-/// claimed, and a failure is returned.
+/// Threads that write or publish files.
+const FILE_THREADS: usize = 8;
+/// Threads that wait for syncs: the device merges the flushes of syncs made
+/// together, so a group of files pays for a few instead of one each.
+const SYNC_THREADS: usize = 32;
+
+/// `work` applied to every item, claimed in order by at most `threads`
+/// threads; the results keep the items' order. After a failure no further
+/// item is claimed, and a failure is returned.
 fn in_parallel<T: Send, R: Send>(
+    threads: usize,
     items: Vec<T>,
     work: impl Fn(T) -> CasResult<R> + Sync,
 ) -> CasResult<Vec<R>> {
     use std::sync::atomic::AtomicBool;
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .clamp(1, 8)
-        .min(items.len());
+    let threads = threads.min(items.len());
     let queue = std::sync::Mutex::new(items.into_iter().enumerate());
     let failed = AtomicBool::new(false);
     let mut done = Vec::new();
