@@ -92,6 +92,8 @@ struct Written<'a> {
     files: BTreeMap<&'a str, super::super::change_index::StatKey>,
     /// Exact children of each directory ("" is the root), `.layrs` included.
     children: BTreeMap<String, BTreeSet<String>>,
+    /// The volume refused the date of some file: no proof precedes a write.
+    undated: bool,
 }
 
 /// Writes the checkout in place, then commits the metadata and completes the
@@ -126,8 +128,9 @@ pub(super) fn write(
             "the new Worktree folder is no longer empty; nothing was written",
         ));
     }
-    // With a change index on a volume with a fine timestamp margin (NTFS,
-    // ReFS: 100 ms), each written file keeps its handle, which shares no
+    // With a change index on Windows and a volume with a fine timestamp
+    // margin (NTFS, ReFS: 100 ms), each written file keeps its handle, which
+    // shares no
     // write access, until that margin has passed since its last write
     // (council s11 r1): no other process can change it meanwhile, and any
     // later write stamps another modification time. Its proof is then not
@@ -136,18 +139,19 @@ pub(super) fn write(
     // a coarse margin would cost seconds, and on Unix no handle keeps other
     // writers out: there each file is dated before the margin, then read
     // back. Any write since that date stamps another one, so the bytes read
-    // back are proven as those of the metadata taken before reading them.
+    // back are proven as those of the metadata taken before reading them. A
+    // volume that refuses the date leaves every entry racy.
     let indexed =
         super::super::change_index::ChangeIndex::is_enabled(fresh.store_root, fresh.worktree_id);
     let margin = super::super::change_index::margin_nanos(root);
-    let settling = (indexed && (0..=250_000_000).contains(&margin)).then(|| {
+    let settling = (cfg!(windows) && indexed && (0..=250_000_000).contains(&margin)).then(|| {
         SettlingClose::new(std::time::Duration::from_nanos(
             u64::try_from(margin).unwrap_or(0),
         ))
     });
     let started = super::super::change_index::now();
     #[cfg(unix)]
-    let dated = (indexed && settling.is_none())
+    let dated = indexed
         .then(|| u64::try_from(started.saturating_sub(margin.saturating_mul(2))).ok())
         .flatten()
         .map(|nanos| std::time::UNIX_EPOCH + std::time::Duration::from_nanos(nanos));
@@ -222,7 +226,7 @@ pub(super) fn write(
         let _span = crate::perf::span("fresh.settle");
         settling.end(true)
     });
-    let proven_at = if dated.is_some() {
+    let proven_at = if dated.is_some() && !written.undated {
         Some(started)
     } else {
         settled.then(super::super::change_index::now)
@@ -352,6 +356,7 @@ fn write_tree<'a>(
         let (parent, name) = parent_of(job.path);
         parent.create_file_held_lean(name.as_ref())
     };
+    let undated = std::sync::atomic::AtomicBool::new(false);
     // Once its bytes are proven, each file's metadata is taken through the
     // writing handle, which is then closed on its writer thread: the scan an
     // antivirus runs at close overlaps the other writes. The final check
@@ -375,14 +380,12 @@ fn write_tree<'a>(
         };
         #[cfg(not(windows))]
         let stat = {
-            if let Some(dated) = dated {
-                file.set_modified(dated)?;
-            }
+            let dated = dated.is_some_and(|dated| date(&file, dated, &undated));
             let metadata = file.metadata()?;
             if metadata.len() != job.length {
                 return Err(error("fresh checkout file length changed"));
             }
-            if dated.is_some() {
+            if dated {
                 read_back(&file, job)?;
             }
             super::super::change_index::StatKey::of(&metadata)
@@ -417,7 +420,23 @@ fn write_tree<'a>(
         directories,
         files,
         children,
+        undated: undated.into_inner(),
     })
+}
+
+/// Whether `file` took the date `dated`. One refused is noted in `undated`:
+/// the file keeps its own, and the Room is as sound without the proof.
+#[cfg(not(windows))]
+fn date(
+    file: &fs::File,
+    dated: std::time::SystemTime,
+    undated: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let taken = file.set_modified(dated).is_ok();
+    if !taken {
+        undated.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    taken
 }
 
 /// Proves again, from the file, the bytes its writer proved.
@@ -981,6 +1000,31 @@ mod tests {
     }
 
     use super::*;
+
+    /// A volume that refuses the date (here, a handle that only names the
+    /// file) leaves the file its own, and no entry of the Room proven.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_date_is_noted_and_fails_nothing() {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_PATH: i32 = 0o10_000_000;
+        let path = std::env::temp_dir().join(format!("layrs-undated-{}", std::process::id()));
+        let file = fs::File::create(&path).unwrap();
+        let named = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH)
+            .open(&path)
+            .unwrap();
+        let own = file.metadata().unwrap().modified().unwrap();
+        let undated = std::sync::atomic::AtomicBool::new(false);
+        assert!(!date(&named, std::time::UNIX_EPOCH, &undated));
+        assert!(undated.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(named.metadata().unwrap().modified().unwrap(), own);
+        let undated = std::sync::atomic::AtomicBool::new(false);
+        assert!(date(&file, std::time::UNIX_EPOCH, &undated));
+        assert!(!undated.load(std::sync::atomic::Ordering::Relaxed));
+        fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn top_level_entries_are_sorted_and_unique() {
