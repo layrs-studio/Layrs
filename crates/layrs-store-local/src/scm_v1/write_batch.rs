@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn receipt_key_check_matches_the_schema() {
         let squash = |text: &str| text.split_whitespace().collect::<String>();
-        let schema = crate::scm_v1::schema::SCHEMA_V4_SQL;
+        let schema = crate::scm_v1::schema::SCHEMA_SQL;
         let at = schema
             .find("transaction_key BLOB PRIMARY KEY CHECK (")
             .unwrap();

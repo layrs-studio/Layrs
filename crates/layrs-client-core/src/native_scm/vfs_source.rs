@@ -470,7 +470,7 @@ impl BulkHolds {
     /// Holds `cas`'s pack files, releasing the hold on any previous view.
     fn hold(&mut self, cas: &scm_v1::NativeCas) {
         if !self.hold.as_ref().is_some_and(|hold| hold.holds(cas)) {
-            self.hold = cas.hold_pack_files();
+            self.hold = cas.hold_pack_files().ok();
         }
     }
 }
@@ -498,7 +498,7 @@ impl SnapshotSource for VerifiedVfsSnapshot {
 
     /// While a Room is populated, the current CAS view (and any view bound
     /// meanwhile) keeps the pack files it reads open: one open per pack
-    /// instead of one per block read (ADR 0026, council s9 r1).
+    /// instead of one per block read.
     fn bulk_reads(&self) -> Box<dyn std::any::Any + Send> {
         let mut bulk = self
             .bulk
@@ -713,7 +713,7 @@ mod bulk_tests {
     use super::*;
 
     /// A bulk read holds the pack files of the current view only, and the
-    /// last one releases them (council s9 r2, r3).
+    /// last one releases them.
     #[test]
     fn a_bulk_read_holds_only_the_current_view() {
         let root = std::env::temp_dir().join(format!(
@@ -731,26 +731,11 @@ mod bulk_tests {
         // Every pack a file, so reading it opens one.
         scm_v1::set_inline_pack_limit(&store_root, Some(0));
         let workspace = super::super::NativeWorkspace::initialize(&root, "Bulk").unwrap();
-        // The chunk the Store keeps: `whole` in format 7 (council s13 Q5).
-        let whole = scm_v1::open(workspace.store_root()).unwrap().whole_files();
-        let chunk = StoreObjectId::ChunkRaw(
-            if whole {
-                layrs_core::scm::Chunk::whole(bytes)
-            } else {
-                layrs_core::scm::Chunk::new(bytes)
-            }
-            .unwrap()
-            .id()
-            .clone(),
-        );
+        let chunk = layrs_core::scm::Chunk::whole(bytes).unwrap();
+        let chunk = StoreObjectId::ChunkRaw(chunk.id().clone());
         let view =
             || scm_v1::NativeCas::open(&scm_v1::open(workspace.store_root()).unwrap()).unwrap();
         let (first, second) = (view(), view());
-        if first.hold_pack_files().is_none() {
-            // Format 5: no catalog to hold.
-            let _ = std::fs::remove_dir_all(&root);
-            return;
-        }
         let bulk = std::sync::Arc::new(std::sync::Mutex::new(BulkHolds {
             readers: 1,
             hold: None,

@@ -31,6 +31,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const OBJECTS_DIR: &str = "objects";
 const STAGING_DIR: &str = "staging";
+const PACKS_DIR: &str = "packs";
 const ENVELOPE_VERSION: &str = "layrs.cas-envelope.v1";
 const STAGING_PREFIX: &str = "scm-v1-";
 const IO_BUFFER_SIZE: usize = 64 * 1024;
@@ -109,8 +110,8 @@ pub enum CasError {
         message: String,
     },
     UnsupportedPublication,
-    /// A registered pack v2 (format 6) is damaged: its bytes or metadata do
-    /// not match what SQLite registered. Corruption, never absence.
+    /// A registered pack is damaged: its bytes or metadata do not match what
+    /// SQLite registered. Corruption, never absence.
     PackCorruption {
         path: PathBuf,
         reason: String,
@@ -223,28 +224,21 @@ struct Validated {
     hash: blake3::Hash,
 }
 
+/// An object written to its staging file.
 #[derive(Debug)]
-pub struct PreparedObject {
+struct PreparedObject {
     object: Validated,
     path: PathBuf,
-    _lease: Arc<StagingLease>,
+    _lease: StagingLease,
 }
 
 impl PreparedObject {
-    pub fn object_id(&self) -> &StoreObjectId {
+    fn object_id(&self) -> &StoreObjectId {
         &self.object.object_id
     }
 
-    pub fn kind(&self) -> StoreObjectKind {
+    fn kind(&self) -> StoreObjectKind {
         self.object_id().kind()
-    }
-
-    pub fn staging_path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn bytes_len(&self) -> u64 {
-        self.object.bytes.len() as u64
     }
 }
 
@@ -278,6 +272,9 @@ impl CasScrubReport {
 #[derive(Clone)]
 pub struct NativeCas {
     root: PathBuf,
+    /// The Store this view was opened for: a scrub reopening the database
+    /// authenticates it.
+    store_id: layrs_core::scm::StoreId,
     root_identity: String,
     objects_dir: PathBuf,
     staging_dir: PathBuf,
@@ -300,29 +297,13 @@ pub struct NativeCas {
     /// Set for the duration of a `put_ordered` batch: how the whole batch is
     /// made durable at its end instead of object by object.
     batch: Arc<std::sync::Mutex<Option<BatchState>>>,
-    /// Format 5 only: the packs this process knows for this Store (ADR 0026).
-    packs: Option<Arc<std::sync::RwLock<PackCatalog>>>,
-    /// During a packing batch: its new small objects.
-    packer: Arc<std::sync::Mutex<Option<Packer>>>,
-    /// Format 6 (ADR 0028): this view reads only what SQLite registered.
-    compact_format: bool,
-    /// Format 7: small files are kept as `whole` records (council s13 Q5);
-    /// a `whole` object or a pack of version 2 belongs nowhere else.
-    whole_files: bool,
-    /// Format 8: every object kind is admitted by the pack bitmaps and
-    /// `space_loose_admissions` (no `space_object_admissions`).
-    bitmap_admissions: bool,
-    /// Schema v4: `applied_transactions` keeps compact receipts.
-    compact_receipts: bool,
-    /// Format 6: the Store id this view was opened for; a scrub reopening
-    /// the database authenticates it (council s8 r2).
-    store_id: Option<layrs_core::scm::StoreId>,
-    /// Format 6: the registered packs and loose objects of this view's
-    /// SQLite snapshot (the Store's read connection, or the snapshot a
-    /// writer took under its exclusive lock).
-    compact: Option<Arc<compact::RegisteredCatalog>>,
-    /// Format 6: the pack and loose objects of the running batch.
-    compact_batch: Arc<std::sync::Mutex<Option<compact::CompactBatch>>>,
+    /// The registered packs and loose objects of this view's SQLite snapshot
+    /// (the Store's read connection, or the snapshot a writer took under its
+    /// exclusive lock). `None` for a view opened without it (`open_lazy`),
+    /// which refuses every content operation of its own.
+    catalog: Option<Arc<RegisteredCatalog>>,
+    /// The pack and loose objects of the running batch.
+    pack_batch: Arc<std::sync::Mutex<Option<compact::PackBatch>>>,
 }
 
 /// How a `put_ordered` batch becomes durable before it returns (and so
@@ -349,13 +330,10 @@ struct BatchState {
     staging: PinnedDirectory,
     objects: PinnedDirectory,
     directories: std::collections::BTreeMap<PathBuf, PinnedDirectory>,
-    /// Coalesced: packs whose members the batch reuses; they are synced
-    /// with `objects/packs` before the batch is declared durable.
-    reused_packs: BTreeSet<std::ffi::OsString>,
-    /// Whether the batch published or reused a file (`defer_directory`):
-    /// without one, nothing outside SQLite needs ordering before the commit
-    /// of a format 6 batch (its pack is inline, council s7 Q1). Format 6
-    /// reuses only registered copies, durable before their registration.
+    /// Whether the batch published a file (`defer_directory`): without one,
+    /// nothing outside SQLite needs ordering before the commit (the batch's
+    /// pack is inline). Registered copies a batch reuses were durable before
+    /// their registration.
     files: bool,
 }
 
@@ -508,70 +486,33 @@ impl NativeCas {
 
     /// Opens a read-only CAS view under an authenticated audit capability.
     pub fn open_audit(store: &NativeStoreAudit) -> CasResult<NativeCasAudit> {
-        let packs = store.packs_enabled().then(|| store.store_id());
-        let mut cas = Self::open_layout(store.layout(), Arc::new(NoFaults), packs)?;
-        if store.compact() {
-            cas.compact_format = true;
-            cas.whole_files = store.whole_files();
-            cas.bitmap_admissions = store.bitmap_admissions();
-            cas.compact_receipts = super::schema::compact_receipts(store.format_version());
-            cas.store_id = Some(store.store_id().clone());
-            let connection = store.try_connection().map_err(|error| {
-                io_error(
-                    "open SQLite for the CAS catalog",
-                    store.layout().sqlite_path(),
-                    io::Error::other(error.to_string()),
-                )
-            })?;
-            // Audits read the metadata on disk now, never the process cache.
-            cas.compact = Some(Arc::new(compact::RegisteredCatalog::load_fresh(
-                &connection,
-                &cas,
-            )?));
-        }
+        let mut cas =
+            Self::open_layout(store.layout(), store.store_id(), Arc::new(NoFaults), None)?;
+        let connection = store
+            .try_connection()
+            .map_err(|error| catalog_connection_error(store.layout(), error))?;
+        // Audits read the metadata on disk now, never the process cache.
+        cas.catalog = Some(Arc::new(RegisteredCatalog::load_fresh(&connection, &cas)?));
         Ok(NativeCasAudit { cas })
     }
 
-    /// Format 6: the registered catalog of this view's snapshot.
-    pub(crate) fn compact_catalog(&self) -> Option<&Arc<compact::RegisteredCatalog>> {
-        self.compact.as_ref()
+    /// The registered catalog of this view's snapshot; an error for a view
+    /// opened without one.
+    pub(crate) fn catalog(&self) -> CasResult<&Arc<RegisteredCatalog>> {
+        self.catalog.as_ref().ok_or_else(|| {
+            io_error(
+                "read CAS",
+                &self.root,
+                io::Error::other("this CAS view has no registered catalog"),
+            )
+        })
     }
 
     /// For a bulk read through this view (a Room's population): its
     /// catalog keeps the pack files it reads open until the hold is dropped,
-    /// instead of opening one per block (ADR 0026). `None` without a format 6
-    /// catalog.
-    pub fn hold_pack_files(&self) -> Option<PackFileHold> {
-        self.compact
-            .as_ref()
-            .map(|catalog| PackFileHold(catalog.hold_pack_files()))
-    }
-
-    /// Whether every object kind is admitted by the bitmaps (format 8).
-    pub(crate) fn bitmap_admissions(&self) -> bool {
-        self.bitmap_admissions
-    }
-
-    /// Whether `applied_transactions` keeps compact receipts (schema v4).
-    pub(crate) fn compact_receipts(&self) -> bool {
-        self.compact_receipts
-    }
-
-    /// Whether this Store keeps object projections (`objects`, edges,
-    /// Steps, Views): every format but 8.
-    pub(crate) fn object_projections(&self) -> bool {
-        !self.bitmap_admissions
-    }
-
-    /// Whether `kind`'s admissions are bitmaps here: content in formats 6
-    /// to 8, every kind in format 8.
-    pub(crate) fn bitmap_admitted(&self, kind: StoreObjectKind) -> bool {
-        self.compact_format && (is_content(kind) || self.bitmap_admissions)
-    }
-
-    /// Whether this view belongs to a compact Store (formats 6 to 8).
-    pub(crate) fn is_compact(&self) -> bool {
-        self.compact_format
+    /// instead of opening one per block.
+    pub fn hold_pack_files(&self) -> CasResult<PackFileHold> {
+        Ok(PackFileHold(self.catalog()?.hold_pack_files()))
     }
 
     /// Opens CAS maintenance under an already-acquired exclusive Store
@@ -585,16 +526,13 @@ impl NativeCas {
         faults: Arc<dyn CasFaultInjector>,
     ) -> CasResult<Self> {
         let mut cas = Self::open_store(store, faults)?;
-        if store.compact() {
-            cas.compact = Some(cas.store_catalog(store)?);
-        }
+        cas.catalog = Some(cas.store_catalog(store)?);
         Ok(cas)
     }
 
-    /// A view of a Ready Store without its format 6 catalog: the SCM reader
-    /// loads that catalog only when it first needs content (`store_catalog`),
-    /// so a command that reads none (a clean `status`) never pays for it.
-    /// Such a view refuses every content operation of its own.
+    /// A view of a Ready Store without its catalog: the SCM reader loads that
+    /// catalog only when it first needs content (`store_catalog`), so a
+    /// command that reads none (a clean `status`) never pays for it.
     pub(crate) fn open_lazy(store: &NativeStoreOpen) -> CasResult<Self> {
         if let Some(view) = store.cas_view().get() {
             store
@@ -606,15 +544,14 @@ impl NativeCas {
         Ok(store.cas_view().get_or_init(|| view).session_copy())
     }
 
-    /// Another view of the same validated session: shared read pins, packs
-    /// and catalog; its own (empty) write and sync state.
+    /// Another view of the same validated session: shared read pins and
+    /// catalog; its own (empty) write and sync state.
     fn session_copy(&self) -> Self {
         Self {
             synced_shards: Arc::default(),
             ensured_shards: Arc::default(),
             batch: Arc::default(),
-            packer: Arc::default(),
-            compact_batch: Arc::default(),
+            pack_batch: Arc::default(),
             ..self.clone()
         }
     }
@@ -623,14 +560,12 @@ impl NativeCas {
         store
             .verify_filesystem_identity()
             .map_err(|error| io_error("verify Store binding", store.layout().root(), error))?;
-        let packs = store.packs_enabled().then(|| store.store_id());
-        let mut cas =
-            Self::open_layout_bound(store.layout(), faults, packs, store.bound_root_identity())?;
-        cas.compact_format = store.compact();
-        cas.whole_files = store.whole_files();
-        cas.bitmap_admissions = store.bitmap_admissions();
-        cas.compact_receipts = super::schema::compact_receipts(store.format_version());
-        cas.store_id = store.compact().then(|| store.store_id().clone());
+        let cas = Self::open_layout(
+            store.layout(),
+            store.store_id(),
+            faults,
+            store.bound_root_identity(),
+        )?;
         store
             .verify_filesystem_identity()
             .map_err(|error| io_error("verify Store binding", store.layout().root(), error))?;
@@ -638,16 +573,8 @@ impl NativeCas {
     }
 
     /// A hold on `store`'s catalog for a bulk read (`hold_pack_files`).
-    pub(crate) fn hold_store_pack_files(
-        &self,
-        store: &NativeStoreOpen,
-    ) -> CasResult<Option<PackFileHold>> {
-        if !store.compact() {
-            return Ok(None);
-        }
-        Ok(Some(PackFileHold(
-            self.store_catalog(store)?.hold_pack_files(),
-        )))
+    pub(crate) fn hold_store_pack_files(&self, store: &NativeStoreOpen) -> CasResult<PackFileHold> {
+        Ok(PackFileHold(self.store_catalog(store)?.hold_pack_files()))
     }
 
     /// The registered catalog of `store`'s immutable snapshot, loaded once
@@ -655,56 +582,28 @@ impl NativeCas {
     pub(crate) fn store_catalog(
         &self,
         store: &NativeStoreOpen,
-    ) -> CasResult<Arc<compact::RegisteredCatalog>> {
+    ) -> CasResult<Arc<RegisteredCatalog>> {
         if let Some(catalog) = store.registered_catalog().get() {
             return Ok(Arc::clone(catalog));
         }
-        let connection = store.connection().map_err(|error| {
-            io_error(
-                "open SQLite for the CAS catalog",
-                store.layout().sqlite_path(),
-                io::Error::other(error.to_string()),
-            )
-        })?;
-        let loaded = Arc::new(compact::RegisteredCatalog::load(&connection, self)?);
+        let connection = store
+            .connection()
+            .map_err(|error| catalog_connection_error(store.layout(), error))?;
+        let loaded = Arc::new(RegisteredCatalog::load(&connection, self)?);
         drop(connection);
         Ok(Arc::clone(
             store.registered_catalog().get_or_init(|| loaded),
         ))
     }
 
-    /// This view's own catalog: `None` outside format 6; an error for a
-    /// format 6 view opened without one, which must never fall back to the
-    /// format 5 paths.
-    fn compact_view(&self) -> CasResult<Option<&Arc<compact::RegisteredCatalog>>> {
-        match (&self.compact, self.compact_format) {
-            (Some(catalog), _) => Ok(Some(catalog)),
-            (None, false) => Ok(None),
-            (None, true) => Err(io_error(
-                "read format 6 CAS",
-                &self.root,
-                io::Error::other("this CAS view has no registered catalog"),
-            )),
-        }
-    }
-
-    /// `packs`: the Store id when its format holds packs (ADR 0026).
+    /// A view without a catalog. `bound`, for a session whose root is already
+    /// pinned (its identity, rechecked by the caller): the root is not pinned
+    /// again, and a Ready Store whose boundaries this process validated in
+    /// full is not walked for reparse points again.
     fn open_layout(
         layout: &NativeStoreLayout,
+        store_id: &layrs_core::scm::StoreId,
         faults: Arc<dyn CasFaultInjector>,
-        packs: Option<&layrs_core::scm::StoreId>,
-    ) -> CasResult<Self> {
-        Self::open_layout_bound(layout, faults, packs, None)
-    }
-
-    /// `open_layout` for a session whose root is already pinned (`bound`,
-    /// its identity, rechecked by the caller): the root is not pinned again,
-    /// and a Ready Store whose boundaries this process validated in full is
-    /// not walked for reparse points again.
-    fn open_layout_bound(
-        layout: &NativeStoreLayout,
-        faults: Arc<dyn CasFaultInjector>,
-        packs: Option<&layrs_core::scm::StoreId>,
         bound: Option<String>,
     ) -> CasResult<Self> {
         let root = layout.root().to_path_buf();
@@ -737,15 +636,9 @@ impl NativeCas {
         }
         open_read_write_no_follow(&staging_lease_path)
             .map_err(|error| io_error("validate staging lease", &staging_lease_path, error))?;
-        let packs = packs.map(|store_id| {
-            shared_catalog(&format!(
-                "{}|{root_identity}|{}",
-                store_id.as_str(),
-                root.display()
-            ))
-        });
         Ok(Self {
             root,
+            store_id: store_id.clone(),
             objects_dir,
             staging_dir,
             staging_lease_path,
@@ -755,15 +648,8 @@ impl NativeCas {
             pins: Arc::default(),
             ensured_shards: Arc::default(),
             batch: Arc::default(),
-            packs,
-            packer: Arc::default(),
-            compact_format: false,
-            whole_files: false,
-            bitmap_admissions: false,
-            compact_receipts: false,
-            store_id: None,
-            compact: None,
-            compact_batch: Arc::default(),
+            catalog: None,
+            pack_batch: Arc::default(),
         })
     }
 
@@ -783,15 +669,8 @@ impl NativeCas {
         Ok(self.objects_dir.join(object_relative_path(object_id)?))
     }
 
-    /// Encodes, writes, syncs, rereads, and validates one exclusive staging
-    /// file. No database reference should be created from a PreparedObject.
-    fn stage(&self, object: &CanonicalObject) -> CasResult<PreparedObject> {
-        self.refuse_whole_elsewhere(object)?;
-        self.stage_validated(self.validated(object.object_id(), encode_object(object)?)?)
-    }
-
     fn validated(&self, object_id: StoreObjectId, bytes: Vec<u8>) -> CasResult<Validated> {
-        validate_stored_bytes(&object_id, &bytes, self.whole_files)?;
+        validate_stored_bytes(&object_id, &bytes)?;
         Ok(Validated {
             hash: blake3::hash(&bytes),
             object_id,
@@ -799,9 +678,10 @@ impl NativeCas {
         })
     }
 
+    /// Writes, syncs and rereads one exclusive staging file.
     fn stage_validated(&self, object: Validated) -> CasResult<PreparedObject> {
         let _span = crate::perf::span("cas.stage");
-        let lease = Arc::new(StagingLease::shared(&self.staging_lease_path)?);
+        let lease = StagingLease::shared(&self.staging_lease_path)?;
         let (prepared, file) = self.write_staged(lease, object)?;
         self.seal_staged(prepared, file)
     }
@@ -810,7 +690,7 @@ impl NativeCas {
     /// object's bytes, not yet synced.
     fn write_staged(
         &self,
-        lease: Arc<StagingLease>,
+        lease: StagingLease,
         object: Validated,
     ) -> CasResult<(PreparedObject, PinnedFile)> {
         let staging = self.pinned_staging()?;
@@ -945,100 +825,6 @@ impl NativeCas {
         Ok(outcome(&prepared, target, existed))
     }
 
-    /// A `whole` chunk or manifest (council s13 Q5) belongs only in a Store
-    /// of format 7: elsewhere no reader verifies its chunk in the file
-    /// domain.
-    fn refuse_whole_elsewhere(&self, object: &CanonicalObject) -> CasResult<()> {
-        let whole = match object {
-            CanonicalObject::ChunkRaw(chunk) => chunk.is_whole(),
-            CanonicalObject::FileManifest(manifest) => manifest.chunks_are_whole(),
-            _ => false,
-        };
-        if whole && !self.whole_files {
-            return Err(corruption(
-                &object.object_id(),
-                "a whole file belongs only in a Store of format 7",
-            ));
-        }
-        Ok(())
-    }
-
-    fn put(&self, object: &CanonicalObject) -> CasResult<InstallOutcome> {
-        self.refuse_whole_elsewhere(object)?;
-        let object_id = object.object_id();
-        let bytes = encode_object(object)?;
-        if let Some(outcome) = self.verified_existing(object_id.clone(), &bytes)? {
-            return Ok(outcome);
-        }
-        let prepared = self.stage_validated(self.validated(object_id, bytes)?)?;
-        self.install(prepared)
-    }
-
-    /// One `put_ordered` item. Without a packer, exactly `put`. With one, a
-    /// verified pack copy or separate file is reused; a new object goes to the
-    /// packer (published by `Packer::finish`), except a large one past the
-    /// packer's memory bound, installed as by `put`.
-    fn put_in_batch(&self, object: &CanonicalObject) -> CasResult<Slot> {
-        self.refuse_whole_elsewhere(object)?;
-        if let Some(catalog) = self.compact_view()? {
-            return self.put_compact(catalog, object);
-        }
-        let packing = self
-            .packer
-            .lock()
-            .map_err(|_| io_error("lock CAS packer", &self.root, io::Error::other("poisoned")))?
-            .is_some();
-        if !packing {
-            return self.put(object).map(Slot::Done);
-        }
-        let object_id = object.object_id();
-        let bytes = encode_object(object)?;
-        let bytes_len = bytes.len() as u64;
-        let small = bytes.len() <= PACK_MAX_OBJECT_BYTES;
-        if small && self.reuse_packed(&object_id, &bytes)? {
-            return Ok(Slot::Done(InstallOutcome {
-                path: self.object_path(&object_id)?,
-                object_id,
-                existed: true,
-                bytes_len,
-            }));
-        }
-        if let Some(outcome) = self.verified_existing(object_id.clone(), &bytes)? {
-            return Ok(Slot::Done(outcome));
-        }
-        let key = PackKey::of(&object_id)?;
-        // Validated and hashed before taking the lock every worker shares.
-        let validated = self.validated(object_id.clone(), bytes)?;
-        let mut guard = self
-            .packer
-            .lock()
-            .map_err(|_| io_error("lock CAS packer", &self.root, io::Error::other("poisoned")))?;
-        let Some(packer) = guard.as_mut() else {
-            return Err(io_error(
-                "add to CAS pack",
-                &self.root,
-                io::Error::other("the batch's packer ended early"),
-            ));
-        };
-        let new = if small {
-            packer.add(self, key, validated)?
-        } else {
-            match packer.add_large(key, validated) {
-                Ok(new) => new,
-                Err(validated) => {
-                    drop(guard);
-                    let prepared = self.stage_validated(validated)?;
-                    return self.install(prepared).map(Slot::Done);
-                }
-            }
-        };
-        Ok(Slot::Packed {
-            object_id,
-            bytes_len,
-            new,
-        })
-    }
-
     /// An immutable object already published at its content address is
     /// verified byte-for-byte and reused without staging or file sync. Its
     /// shard directory is fsynced once per view (as `install`'s
@@ -1084,7 +870,7 @@ impl NativeCas {
             });
         }
         // Equal bytes: one validation covers both the encoding and the file.
-        validate_stored_bytes(&object_id, &stored, self.whole_files)?;
+        validate_stored_bytes(&object_id, &stored)?;
         let shard = target
             .parent()
             .map(Path::to_path_buf)
@@ -1112,133 +898,70 @@ impl NativeCas {
         }))
     }
 
-    /// Whether some copy exists (a pack member or a separate file). Presence
-    /// is not content proof.
+    /// Whether some copy is registered. Presence is not content proof.
     pub fn contains(&self, object_id: &StoreObjectId) -> CasResult<bool> {
-        if let Some(catalog) = self.compact_view()? {
-            // Content is present only when registered; another kind's loose
-            // file is authorized by its `objects` row, checked by the reader.
-            return Ok(catalog.contains(object_id)?
-                || (!is_content(object_id.kind()) && self.contains_loose(object_id)?));
-        }
-        self.contains_any(object_id, || self.contains_loose(object_id))
+        self.catalog()?.contains(object_id)
     }
 
-    fn contains_loose(&self, object_id: &StoreObjectId) -> CasResult<bool> {
-        let relative = object_relative_path(object_id)?;
-        let objects = self.pinned_objects()?;
-        match objects.open_relative_for_read(&relative) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(io_error(
-                "check CAS object",
-                &self.objects_dir.join(relative),
-                error,
-            )),
-        }
-    }
-
-    /// The first copy of `object_id` that verifies (see `with_copy`).
+    /// The first registered copy of `object_id` that verifies.
     pub fn read(&self, object_id: &StoreObjectId) -> CasResult<CanonicalObject> {
-        let Some(catalog) = self.compact_view()? else {
-            return self.read_sized(object_id).map(|(object, _)| object);
-        };
-        let object = self.read_registered(catalog, object_id)?;
-        self.refuse_whole_elsewhere(&object)?;
-        Ok(object)
+        self.read_registered(self.catalog()?, object_id)
     }
 
-    /// `read` in a Store without a catalog, with the length of the verified
-    /// bytes.
-    pub(crate) fn read_sized(
+    /// Verifies one object through its first sound registered copy.
+    pub fn verify(&self, object_id: &StoreObjectId) -> CasResult<()> {
+        self.read(object_id).map(|_| ())
+    }
+
+    /// Where the first registered copy of `object_id` is, from metadata.
+    pub fn locate(&self, object_id: &StoreObjectId) -> CasResult<Option<CasLocation>> {
+        self.catalog()?.locate(self, object_id)
+    }
+
+    /// `read` through `catalog` (a view's own, or a transaction's).
+    pub(crate) fn read_registered(
         &self,
+        catalog: &RegisteredCatalog,
         object_id: &StoreObjectId,
-    ) -> CasResult<(CanonicalObject, u64)> {
-        let (object, length) =
-            match self.with_copy(object_id, false, || self.read_loose_sized(object_id))? {
-                Found::Packed(bytes, object) => (object, bytes.len() as u64),
-                Found::Loose(sized) => sized,
-            };
-        // A whole object found outside format 7 was never written by this
-        // reader's rules: corruption, never content (council s16 r1).
-        self.refuse_whole_elsewhere(&object)?;
-        Ok((object, length))
+    ) -> CasResult<CanonicalObject> {
+        catalog
+            .read(self, object_id)?
+            .ok_or_else(|| CasError::NotFound {
+                kind: object_id.kind(),
+                id: object_id.to_string(),
+            })
     }
 
     fn read_loose(&self, object_id: &StoreObjectId) -> CasResult<CanonicalObject> {
-        self.read_loose_sized(object_id).map(|(object, _)| object)
+        let (mut file, path) = self.open_loose(object_id)?;
+        validate_stored_bytes(object_id, &read_pinned(&mut file, &path)?)
     }
 
-    fn read_loose_sized(&self, object_id: &StoreObjectId) -> CasResult<(CanonicalObject, u64)> {
+    /// Verifies the loose file at `object_id`'s derived path; a chunk is
+    /// hashed as it is streamed, never held whole.
+    fn verify_loose(&self, object_id: &StoreObjectId) -> CasResult<()> {
+        if object_id.kind() != StoreObjectKind::ChunkRaw {
+            return self.read_loose(object_id).map(|_| ());
+        }
+        let (mut file, path) = self.open_loose(object_id)?;
+        verify_chunk_stream(&mut file, object_id, &path)
+    }
+
+    /// The loose file at `object_id`'s derived path, opened through the
+    /// pinned objects directory.
+    fn open_loose(&self, object_id: &StoreObjectId) -> CasResult<(fs::File, PathBuf)> {
         let relative = object_relative_path(object_id)?;
         let path = self.objects_dir.join(&relative);
-        let objects = self.pinned_objects_for_read()?;
-        let mut file = match objects.open_relative_for_read(&relative) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(CasError::NotFound {
-                    kind: object_id.kind(),
-                    id: object_id.to_string(),
-                });
-            }
-            Err(error) => return Err(io_error("open CAS object", &path, error)),
-        };
-        let bytes = read_pinned(&mut file, &path)?;
-        let object = validate_stored_bytes(object_id, &bytes, self.whole_files)?;
-        Ok((object, bytes.len() as u64))
-    }
-
-    /// Verifies one object. Chunk hashing is streamed; JSON envelopes are
-    /// reread and decoded through Core constructors, which recompute claimed
-    /// identities and reject non-canonical bytes.
-    pub fn verify(&self, object_id: &StoreObjectId) -> CasResult<()> {
-        if let Some(catalog) = self.compact_view()? {
-            if catalog.placements(object_id)?.is_empty() && !is_content(object_id.kind()) {
-                return self.verify_loose(object_id);
-            }
-            return self.read_registered(catalog, object_id).map(|_| ());
-        }
-        self.with_copy(object_id, false, || self.verify_loose(object_id))
-            .map(|_| ())
-    }
-
-    /// Format 6 read through `catalog` (a view's own, or a transaction's):
-    /// a registered copy, or for kinds other than content the loose file an
-    /// `objects` row authorizes.
-    pub(crate) fn read_registered(
-        &self,
-        catalog: &compact::RegisteredCatalog,
-        object_id: &StoreObjectId,
-    ) -> CasResult<CanonicalObject> {
-        match catalog.read(self, object_id)? {
-            Some(object) => Ok(object),
-            None if is_content(object_id.kind()) => Err(CasError::NotFound {
+        match self
+            .pinned_objects_for_read()?
+            .open_relative_for_read(&relative)
+        {
+            Ok(file) => Ok((file, path)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(CasError::NotFound {
                 kind: object_id.kind(),
                 id: object_id.to_string(),
             }),
-            None => self.read_loose(object_id),
-        }
-    }
-
-    fn verify_loose(&self, object_id: &StoreObjectId) -> CasResult<()> {
-        let relative = object_relative_path(object_id)?;
-        let path = self.objects_dir.join(&relative);
-        let objects = self.pinned_objects_for_read()?;
-        let mut file = match objects.open_relative_for_read(&relative) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(CasError::NotFound {
-                    kind: object_id.kind(),
-                    id: object_id.to_string(),
-                });
-            }
-            Err(error) => return Err(io_error("open CAS object", &path, error)),
-        };
-        if object_id.kind() == StoreObjectKind::ChunkRaw {
-            verify_chunk_stream(&mut file, object_id, &path)
-        } else {
-            let bytes = read_pinned(&mut file, &path)?;
-            validate_stored_bytes(object_id, &bytes, self.whole_files).map(|_| ())
+            Err(error) => Err(io_error("open CAS object", &path, error)),
         }
     }
 
@@ -1250,50 +973,24 @@ impl NativeCas {
         chunk_id: &ChunkId,
         mut consume: impl FnMut(&[u8]),
     ) -> CasResult<u64> {
-        if let Some(catalog) = self.compact_view()? {
-            return catalog.stream_chunk(self, chunk_id, &mut consume);
-        }
-        let object_id = StoreObjectId::ChunkRaw(chunk_id.clone());
-        let found = self.with_copy(&object_id, true, || {
-            self.stream_loose_chunk(chunk_id, &object_id, &mut consume)
-        })?;
-        match found {
-            Found::Packed(bytes, _) => {
-                consume(&bytes);
-                Ok(bytes.len() as u64)
-            }
-            Found::Loose(length) => Ok(length),
-        }
+        self.catalog()?.stream_chunk(self, chunk_id, &mut consume)
     }
 
     fn stream_loose_chunk(
         &self,
-        chunk_id: &ChunkId,
         object_id: &StoreObjectId,
         consume: &mut impl FnMut(&[u8]),
     ) -> CasResult<u64> {
-        let relative = object_relative_path(object_id)?;
-        let path = self.objects_dir.join(&relative);
-        let objects = self.pinned_objects_for_read()?;
-        let mut file = match objects.open_relative_for_read(&relative) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(CasError::NotFound {
-                    kind: StoreObjectKind::ChunkRaw,
-                    id: chunk_id.to_string(),
-                });
-            }
-            Err(error) => return Err(io_error("open CAS Chunk", &path, error)),
-        };
+        let (mut file, path) = self.open_loose(object_id)?;
         stream_and_verify_chunk(&mut file, object_id, &path, consume)
     }
 
-    /// Iteratively checks every physical SCM V1 object without consulting any
-    /// Space admission table.
+    /// Iteratively checks every physical object without consulting any Space
+    /// admission table.
     ///
-    /// Format 6: the registered catalog is reread from the database now, so
-    /// the Store capability this view was opened from must still hold its
-    /// lock, outside any write in progress (an uncheckpointed WAL refuses).
+    /// The registered catalog is reread from the database now, so the Store
+    /// capability this view was opened from must still hold its lock, outside
+    /// any write in progress (an uncheckpointed WAL refuses).
     pub fn scrub(&self) -> CasResult<CasScrubReport> {
         reject_reparse_components(&self.objects_dir)
             .map_err(|error| io_error("validate objects directory", &self.objects_dir, error))?;
@@ -1309,13 +1006,10 @@ impl NativeCas {
                     .file_type()
                     .map_err(|error| io_error("inspect CAS entry", &path, error))?;
                 if file_type.is_dir() {
-                    // Packs are verified member by member below.
-                    if (self.packs.is_some() || self.compact_format)
-                        && path == self.objects_dir.join(PACKS_DIR)
-                    {
-                        continue;
+                    // Packs are verified record by record below.
+                    if path != self.objects_dir.join(PACKS_DIR) {
+                        pending.push(path);
                     }
-                    pending.push(path);
                     continue;
                 }
                 report.checked_objects += 1;
@@ -1348,61 +1042,50 @@ impl NativeCas {
                 }
             }
         }
-        if self.packs.is_some() {
-            self.scrub_packs(&mut report)?;
-        }
-        if let Some(view) = self.compact_view()? {
-            if view.is_fresh() {
-                // An audit view: its catalog was read from the database now.
-                self.scrub_registered(view, &mut report)?;
-            } else {
-                // From the database now (council s8 r1): an inline pack's
-                // image is reread, as a pack file is, never the one this view
-                // loaded. The root must still be this view's and the database
-                // this Store's (council s8 r2); the root and its metadata
-                // directory stay pinned and are checked at their paths again
-                // once the catalog is read (council s8 r3).
-                let root = self.pinned_root()?;
-                let metadata = root
-                    .open_child_for_traversal(std::ffi::OsStr::new(
-                        super::layout::METADATA_DIR_NAME,
-                    ))
-                    .map_err(|error| io_error("pin Store metadata", &self.root, error))?;
-                let path = self
-                    .root
-                    .join(super::layout::METADATA_DIR_NAME)
-                    .join(super::layout::SQLITE_FILE_NAME);
-                let database = |error: super::sqlite::ScmSchemaError| {
-                    io_error(
-                        "open Store database",
-                        &path,
-                        io::Error::other(error.to_string()),
-                    )
-                };
-                let connection =
-                    super::sqlite::open_read_only(&path, std::time::Duration::from_secs(5))
-                        .map_err(database)?;
-                let store_id = self.store_id.as_ref().ok_or_else(|| {
-                    io_error(
-                        "scrub format 6 CAS",
-                        &self.root,
-                        io::Error::other("this CAS view has no Store id"),
-                    )
-                })?;
-                super::sqlite::validate_store_identity(&connection, store_id).map_err(database)?;
-                let catalog = compact::RegisteredCatalog::load_fresh(&connection, self)?;
-                for pinned in [&root, &metadata] {
-                    pinned
-                        .verify_path_identity()
-                        .map_err(|error| io_error("verify Store binding", &self.root, error))?;
-                }
-                self.scrub_registered(&catalog, &mut report)?;
-            }
+        let catalog = self.catalog()?;
+        if catalog.is_fresh() {
+            // An audit view: its catalog was read from the database now.
+            self.scrub_registered(catalog, &mut report);
+        } else {
+            self.scrub_registered(&self.reread_catalog()?, &mut report);
         }
         report
             .issues
             .sort_by(|left, right| left.path.cmp(&right.path));
         Ok(report)
+    }
+
+    /// The registered catalog, read from the database now: an inline pack's
+    /// image is reread, as a pack file is, never the one this view loaded.
+    /// The root must still be this view's and the database this Store's; the
+    /// root and its metadata directory stay pinned and are checked at their
+    /// paths again once the catalog is read.
+    fn reread_catalog(&self) -> CasResult<RegisteredCatalog> {
+        let root = self.pinned_root()?;
+        let metadata = root
+            .open_child_for_traversal(OsStr::new(super::layout::METADATA_DIR_NAME))
+            .map_err(|error| io_error("pin Store metadata", &self.root, error))?;
+        let path = self
+            .root
+            .join(super::layout::METADATA_DIR_NAME)
+            .join(super::layout::SQLITE_FILE_NAME);
+        let database = |error: super::sqlite::ScmSchemaError| {
+            io_error(
+                "open Store database",
+                &path,
+                io::Error::other(error.to_string()),
+            )
+        };
+        let connection = super::sqlite::open_read_only(&path, std::time::Duration::from_secs(5))
+            .map_err(database)?;
+        super::sqlite::validate_store_identity(&connection, &self.store_id).map_err(database)?;
+        let catalog = RegisteredCatalog::load_fresh(&connection, self)?;
+        for pinned in [&root, &metadata] {
+            pinned
+                .verify_path_identity()
+                .map_err(|error| io_error("verify Store binding", &self.root, error))?;
+        }
+        Ok(catalog)
     }
 
     /// Removes orphaned exclusive staging files and durably syncs the staging
@@ -1537,16 +1220,8 @@ impl NativeCas {
                 staging,
                 objects,
                 directories: Default::default(),
-                reused_packs: BTreeSet::new(),
                 files: false,
             });
-        // Format 5: the batch packs its new small objects. Its inventory of
-        // packs is taken here once; its own packs join it as published.
-        if self.packs.is_some() && self.refresh_packs().is_ok() {
-            *self.packer.lock().map_err(|_| {
-                io_error("lock CAS packer", &self.root, io::Error::other("poisoned"))
-            })? = Some(Packer::default());
-        }
         Ok(())
     }
 
@@ -1555,10 +1230,8 @@ impl NativeCas {
     /// are synced (Coalesced) or the NTFS journal and device cache are
     /// flushed past every publication (JournalOrdered).
     fn end_batch(&self, durable: bool) -> CasResult<()> {
-        // A packer still here was abandoned: its staging packs are removed.
-        drop(self.packer.lock().ok().and_then(|mut packer| packer.take()));
         if !durable {
-            self.abandon_compact_batch();
+            self.abandon_pack_batch();
         }
         let Some(state) = self
             .batch
@@ -1571,11 +1244,7 @@ impl NativeCas {
         if !durable {
             return Ok(());
         }
-        // Format 6 only (council s8 r1, P1): a format 5 batch may reuse
-        // members of a pack published by an earlier batch that never reached
-        // its barrier, which JournalOrdered does not record; its barrier
-        // always runs, as before.
-        if self.compact_format && !state.files && state.reused_packs.is_empty() {
+        if !state.files {
             crate::perf::count("cas.batch_durability_skipped", 1);
             return Ok(());
         }
@@ -1595,19 +1264,6 @@ impl NativeCas {
                     sync_directory_compatible(directory.sync())
                         .map_err(|error| io_error("sync batch directory", &path, error))
                 })?;
-                if !state.reused_packs.is_empty() {
-                    let path = self.objects_dir.join(PACKS_DIR);
-                    let packs = state
-                        .objects
-                        .open_child(std::ffi::OsStr::new(PACKS_DIR))
-                        .map_err(|error| io_error("pin CAS packs", &path, error))?;
-                    for name in &state.reused_packs {
-                        sync_pack_file(&packs, name)
-                            .map_err(|error| io_error("sync reused CAS pack", &path, error))?;
-                    }
-                    sync_directory_compatible(packs.sync())
-                        .map_err(|error| io_error("sync CAS packs directory", &path, error))?;
-                }
             }
             BatchDurability::JournalOrdered => {
                 let name = staging_name();
@@ -1632,14 +1288,10 @@ impl NativeCas {
         Ok(())
     }
 
-    fn pinned_staging_for_batch(&self) -> CasResult<Option<PinnedDirectory>> {
-        self.batch_pin(|state| &state.staging)
-    }
-
     /// Objects directory for content-verified reads only (`read`, `verify`,
-    /// chunk streaming; `contains` and publication re-pin): every byte read is checked against its
-    /// content address, so the throttled path recheck cannot admit wrong
-    /// content. Publication and staging use `pinned_objects`/`pinned_staging`.
+    /// chunk streaming): every byte read is checked against its content
+    /// address, so the throttled path recheck cannot admit wrong content.
+    /// Publication and staging use `pinned_objects`/`pinned_staging`.
     fn pinned_objects_for_read(&self) -> CasResult<PinnedDirectory> {
         let poisoned = || io_error("lock CAS pins", &self.root, io::Error::other("poisoned"));
         let mut pins = self.pins.lock().map_err(|_| poisoned())?;
@@ -1668,7 +1320,7 @@ impl NativeCas {
     }
 
     fn pinned_staging(&self) -> CasResult<PinnedDirectory> {
-        if let Some(staging) = self.pinned_staging_for_batch()? {
+        if let Some(staging) = self.batch_pin(|state| &state.staging)? {
             return Ok(staging);
         }
         self.pinned_root()?
@@ -1843,8 +1495,8 @@ impl<'store> NativeCasWriter<'store> {
 
     /// `with_fault_injector` reading the registered catalog through
     /// `writer`, the session's own writer: a held materialization session
-    /// (council s10, Q1) has committed its journal there, and a read-only
-    /// open refuses a WAL not yet checkpointed.
+    /// has committed its journal there, and a read-only open refuses a WAL
+    /// not yet checkpointed.
     pub(crate) fn with_session_writer(
         store: &'store NativeStoreExclusive,
         faults: Arc<dyn CasFaultInjector>,
@@ -1861,38 +1513,23 @@ impl<'store> NativeCasWriter<'store> {
         store
             .verify_filesystem_identity()
             .map_err(|error| io_error("verify Store binding", store.layout().root(), error))?;
-        let packs = store.packs_enabled().then(|| store.store_id());
-        let mut cas = NativeCas::open_layout(store.layout(), faults, packs)?;
-        if store.compact() {
-            // The writer's snapshot of what is registered, taken under the
-            // exclusive lock: no other writer can register anything until
-            // this capability ends.
-            cas.compact_format = true;
-            cas.whole_files = store.whole_files();
-            cas.bitmap_admissions = store.bitmap_admissions();
-            cas.compact_receipts = super::schema::compact_receipts(store.format_version());
-            cas.store_id = Some(store.store_id().clone());
-            let catalog = match writer {
-                Some(writer) => compact::RegisteredCatalog::load(writer, &cas)?,
-                None => {
-                    let connection = super::sqlite::open_read_only(
-                        store.layout().sqlite_path(),
-                        std::time::Duration::from_secs(5),
-                    )
-                    .map_err(|error| {
-                        io_error(
-                            "open SQLite for the CAS catalog",
-                            store.layout().sqlite_path(),
-                            io::Error::other(error.to_string()),
-                        )
-                    })?;
-                    compact::RegisteredCatalog::load(&connection, &cas)?
-                }
-            };
-            let catalog = Arc::new(catalog);
-            cas.collect_orphan_packs(&catalog);
-            cas.compact = Some(catalog);
-        }
+        let mut cas = NativeCas::open_layout(store.layout(), store.store_id(), faults, None)?;
+        // The writer's snapshot of what is registered, taken under the
+        // exclusive lock: no other writer can register anything until this
+        // capability ends.
+        let catalog = Arc::new(match writer {
+            Some(writer) => RegisteredCatalog::load(writer, &cas)?,
+            None => {
+                let connection = super::sqlite::open_read_only(
+                    store.layout().sqlite_path(),
+                    std::time::Duration::from_secs(5),
+                )
+                .map_err(|error| catalog_connection_error(store.layout(), error))?;
+                RegisteredCatalog::load(&connection, &cas)?
+            }
+        });
+        cas.collect_orphan_packs(&catalog);
+        cas.catalog = Some(catalog);
         store
             .verify_filesystem_identity()
             .map_err(|error| io_error("verify Store binding", store.layout().root(), error))?;
@@ -1902,44 +1539,18 @@ impl<'store> NativeCasWriter<'store> {
         })
     }
 
-    /// Format 5 only. A format 6 object is present only once SQLite
-    /// registers it, which only `put_ordered` within a batch prepares: a
-    /// lone loose file would be reported installed yet never be present.
-    pub fn stage(&self, object: &CanonicalObject) -> CasResult<PreparedObject> {
-        self.refuse_unregistered()?;
-        self.cas.stage(object)
-    }
-
-    /// Format 5 only (see `stage`).
-    pub fn install(&self, prepared: PreparedObject) -> CasResult<InstallOutcome> {
-        self.refuse_unregistered()?;
-        self.cas.install(prepared)
-    }
-
-    /// Format 5 only (see `stage`).
-    pub fn put(&self, object: &CanonicalObject) -> CasResult<InstallOutcome> {
-        self.refuse_unregistered()?;
-        self.cas.put(object)
-    }
-
-    fn refuse_unregistered(&self) -> CasResult<()> {
-        if self.cas.compact_format {
-            return Err(CasError::UnsupportedPublication);
-        }
-        Ok(())
-    }
-
-    /// Installs a sequence of objects, each exactly as `put` (verified reuse,
-    /// or staged + synced, published without replacement, reread, shard
-    /// synced), on a few worker threads. `source` is drained on the caller's
+    /// Installs a sequence of objects on a few worker threads: each is a
+    /// verified registered copy, a record of the batch's pack, or (too large
+    /// for a pack) a loose file staged, published without replacement and
+    /// reread. Nothing is present until SQLite registers what
+    /// `take_publication` returns. `source` is drained on the caller's
     /// thread in order and may read external input; its first error stops
     /// submission and is returned after every submitted install finished.
     /// Results are in submission order. After the first failing install,
     /// later queued objects are not installed and report a synthetic
     /// `Corruption` ("not installed after an earlier install failed"); claims
     /// are FIFO, so the first error in order is always a real one. Fault
-    /// injectors are consulted from worker threads. Objects are independent
-    /// content-addressed files; only their device waits overlap.
+    /// injectors are consulted from worker threads.
     pub fn put_ordered<'o, E: Send>(
         &self,
         mut source: impl FnMut() -> Option<std::result::Result<PutItem<'o>, E>>,
@@ -2105,25 +1716,14 @@ impl<'store> NativeCasWriter<'store> {
             let mut complete = !incomplete && results.iter().all(|(_, slot)| slot.is_ok());
             // Packed objects are published once every worker finished
             // cleanly, before the batch's durability step.
-            let packer = cas.packer.lock().ok().and_then(|mut packer| packer.take());
             let mut finish_error = None;
-            if let Some(packer) = packer {
-                if complete {
-                    if let Err(error) = packer.finish(cas) {
-                        finish_error = Some(error);
-                        complete = false;
-                    }
+            if complete {
+                if let Err(error) = cas.finish_pack_batch() {
+                    finish_error = Some(error);
+                    complete = false;
                 }
-            }
-            if cas.compact.is_some() {
-                if complete {
-                    if let Err(error) = cas.finish_compact_batch() {
-                        finish_error = Some(error);
-                        complete = false;
-                    }
-                } else {
-                    cas.abandon_compact_batch();
-                }
+            } else {
+                cas.abandon_pack_batch();
             }
             let mut ordered: Vec<CasResult<InstallOutcome>> = results
                 .into_iter()
@@ -2182,14 +1782,14 @@ mod codec;
 pub(crate) mod compact;
 pub(crate) mod keys;
 
-/// A bulk read's hold on a format 6 catalog's pack files
+/// A bulk read's hold on a catalog's pack files
 /// (`NativeCas::hold_pack_files`): they stay open until it is dropped.
 pub struct PackFileHold(compact::CatalogHold);
 
 impl PackFileHold {
     /// Whether this hold is on `cas`'s catalog.
     pub fn holds(&self, cas: &NativeCas) -> bool {
-        cas.compact
+        cas.catalog
             .as_ref()
             .is_some_and(|catalog| self.0.holds(catalog))
     }
@@ -2198,19 +1798,20 @@ impl PackFileHold {
 mod pack2;
 pub(crate) use pack2::digest_text as pack2_digest_text;
 pub(crate) use pack2::{OBSERVATION_KIND, OPERATION_KIND, history_key, is_history_code};
-mod packs;
+mod location;
+pub use location::CasLocation;
 mod paths;
 pub(crate) use paths::{kind_name, parse_kind, valid_object_id};
 mod value_codec;
 use codec::*;
 pub(crate) use compact::{
-    AuditEvent, CompactPublication, DurableHorizon, FileManifestEntry, FileRecordPlan,
-    HistoryBounds, HistoryPut, HistoryStep, Placement, RegisteredCatalog, SpaceAdmissions,
-    check_bitmap, decode_history_record, set_bit,
+    AuditEvent, DurableHorizon, FileRecordPlan, HistoryBounds, HistoryPut, HistoryStep,
+    PackPublication, Placement, RegisteredCatalog, SpaceAdmissions, check_bitmap,
+    decode_history_record, set_bit,
 };
 use value_codec::*;
 
-/// Content kinds: in format 6 they have no `objects` row.
+/// The kinds that hold file content.
 pub(crate) fn is_content(kind: StoreObjectKind) -> bool {
     matches!(
         kind,
@@ -2218,7 +1819,7 @@ pub(crate) fn is_content(kind: StoreObjectKind) -> bool {
     )
 }
 
-/// The raw 32-byte digest of an object id (format 6 SQLite keys).
+/// The raw 32-byte digest of an object id (SQLite keys).
 pub(crate) fn raw_object_digest(object_id: &StoreObjectId) -> CasResult<[u8; 32]> {
     pack2::raw_digest(object_id)
 }
@@ -2233,24 +1834,6 @@ pub(crate) fn content_kind_code(kind: StoreObjectKind) -> u8 {
     pack2::kind_code(kind)
 }
 
-impl NativeCas {
-    /// Length of the loose file at `object_id`'s derived path, if any.
-    pub(crate) fn loose_length(&self, object_id: &StoreObjectId) -> CasResult<Option<u64>> {
-        let relative = object_relative_path(object_id)?;
-        let path = self.objects_dir.join(&relative);
-        match self
-            .pinned_objects_for_read()?
-            .open_relative_for_read(&relative)
-        {
-            Ok(file) => file
-                .metadata()
-                .map(|metadata| Some(metadata.len()))
-                .map_err(|error| io_error("inspect CAS object", &path, error)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(io_error("inspect CAS object", &path, error)),
-        }
-    }
-}
 #[cfg(any(test, feature = "test-support"))]
 pub use compact::{
     blocks_read_on_this_thread, forget_loaded_packs, set_cluster_max_raw, set_consolidation_budget,
@@ -2263,12 +1846,10 @@ pub use pack2::set_history_key_bytes;
 /// (`NativeCas::hold_pack_files`).
 #[cfg(any(test, feature = "test-support"))]
 pub fn held_pack_files(cas: &NativeCas) -> usize {
-    cas.compact
+    cas.catalog
         .as_ref()
         .map_or(0, |catalog| catalog.held_pack_count())
 }
-pub use packs::CasLocation;
-use packs::*;
 use paths::*;
 
 fn outcome(prepared: &PreparedObject, path: PathBuf, existed: bool) -> InstallOutcome {
@@ -2276,7 +1857,7 @@ fn outcome(prepared: &PreparedObject, path: PathBuf, existed: bool) -> InstallOu
         object_id: prepared.object.object_id.clone(),
         path,
         existed,
-        bytes_len: prepared.bytes_len(),
+        bytes_len: prepared.object.bytes.len() as u64,
     }
 }
 
@@ -2294,6 +1875,26 @@ fn io_error(operation: &'static str, path: &Path, error: io::Error) -> CasError 
         path: path.to_path_buf(),
         message: error.to_string(),
     }
+}
+
+fn catalog_connection_error(layout: &NativeStoreLayout, error: impl fmt::Display) -> CasError {
+    io_error(
+        "open SQLite for the CAS catalog",
+        layout.sqlite_path(),
+        io::Error::other(error.to_string()),
+    )
+}
+
+/// One `put_ordered` item once its worker is done.
+enum Slot {
+    Done(InstallOutcome),
+    /// Added to the batch's pack, which is published once every worker is
+    /// done.
+    Packed {
+        object_id: StoreObjectId,
+        bytes_len: u64,
+        new: bool,
+    },
 }
 
 fn staging_name() -> String {
@@ -2384,10 +1985,6 @@ fn publish_no_clobber(
 
 /// Threads that write or publish files.
 const FILE_THREADS: usize = 8;
-/// Threads that wait for syncs: the device merges the flushes of syncs made
-/// together, so a group of files pays for a few instead of one each.
-const SYNC_THREADS: usize = 32;
-
 /// `work` applied to every item, claimed in order by at most `threads`
 /// threads; the results keep the items' order. After a failure no further
 /// item is claimed, and a failure is returned.
@@ -2429,20 +2026,6 @@ fn claimed_in_parallel<T: Send, R: Send>(
     })?;
     done.sort_unstable_by_key(|(index, _)| *index);
     Ok(done.into_iter().map(|(_, result)| result).collect())
-}
-
-/// Starts writing a file's data to the device without waiting for it: the
-/// syncs of a group then share their journal commits. Advisory (Linux only):
-/// durability, and the report of any error, is each file's own sync.
-fn start_writeback(file: &std::fs::File) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: the descriptor is open for the call, which takes no pointer.
-        unsafe { libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = file;
 }
 
 /// The batch durability a Store on this volume supports: journal ordering

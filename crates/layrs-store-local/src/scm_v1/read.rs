@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
-use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use layrs_core::scm::{
@@ -14,14 +13,13 @@ use layrs_core::scm::{
 };
 use layrs_store::scm::{
     CanonicalConflict, CanonicalObject, CurrentRepositoryView, FileAvailability, Result, ScmReader,
-    StoreError, StoreObjectId, StoreObjectKind,
+    StoreError, StoreObjectId,
 };
-use rusqlite::{Connection, DatabaseName, OptionalExtension, TransactionState, params};
+use rusqlite::{Connection, DatabaseName, OptionalExtension, TransactionState};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::cas::kind_name;
 use super::sqlite::rfc3339_to_epoch_millis;
 use super::{CasError, NativeCas, NativeCasWriter, NativeStoreOpen};
 mod history;
@@ -41,12 +39,12 @@ pub struct NativeScmReader<'store> {
     identities: super::identity::IdentityRegistry,
     source: SqlReadSource<'store>,
     cas: CasReadSource<'store>,
-    /// Format 6, transactional reader: the transaction's registered catalog,
-    /// loaded on first use (`compact.rs`).
+    /// Transactional reader: the transaction's registered catalog, loaded on
+    /// first use (`catalog.rs`).
     transaction_catalog: std::sync::OnceLock<std::sync::Arc<super::cas::RegisteredCatalog>>,
     /// A writer's reader (`with_positive_evidence`).
     positive: bool,
-    /// Format 8, a batch's validating reader: what the batch registered
+    /// A batch's validating reader: what the batch registered
     /// (`with_durable_horizon`).
     horizon: Option<super::cas::DurableHorizon>,
 }
@@ -111,8 +109,8 @@ impl<'transaction> NativeTransactionalScmReader<'transaction> {
         self
     }
 
-    /// Format 8: records that are not content are read only from what was
-    /// registered before the batch being validated (council s25).
+    /// Records that are not content are read only from what was registered
+    /// before the batch being validated.
     pub(crate) fn with_durable_horizon(mut self, horizon: super::cas::DurableHorizon) -> Self {
         self.reader.horizon = Some(horizon);
         self
@@ -151,8 +149,8 @@ impl NativeStoreReading {
 
     /// For a bulk read through this session (a checkout's staging): its
     /// catalog keeps the pack files it reads open until the hold is dropped
-    /// (`NativeCas::hold_pack_files`). `None` outside format 6.
-    pub fn hold_pack_files(&self) -> Result<Option<super::PackFileHold>> {
+    /// (`NativeCas::hold_pack_files`).
+    pub fn hold_pack_files(&self) -> Result<super::PackFileHold> {
         self.cas
             .hold_store_pack_files(&self.store)
             .map_err(cas_open_backend)
@@ -186,9 +184,8 @@ impl<'store> NativeScmReader<'store> {
         })
     }
 
-    /// A writer's reader (council s17, B1a): in a format 6 Store with an
-    /// unreadable registered pack, its content answers are those of the
-    /// readable packs, positive evidence only. "Not found" then means "not
+    /// A writer's reader: in a Store with an unreadable registered pack, its
+    /// answers are those of the readable packs, positive evidence only. "Not found" then means "not
     /// proven", never "absent": a writer keeps or writes its own copy, and
     /// a closure only the lost pack could prove fails its batch. A sound
     /// catalog answers exactly as before.
@@ -284,42 +281,22 @@ impl<'store> NativeScmReader<'store> {
         Ok(value)
     }
 
-    fn root(&self) -> &Path {
-        match self.source {
-            SqlReadSource::Ready(store) => store.layout().root(),
-            SqlReadSource::Transaction(_) => self.cas.root(),
-        }
-    }
-
-    fn read_object(&self, id: &StoreObjectId) -> Result<Option<CanonicalObject>> {
-        if self.compact() {
-            return self.read_object_compact(id);
-        }
-        Ok(self.read_objects(std::slice::from_ref(id))?.pop().flatten())
-    }
-
-    /// Format 8: whether Operations and StepObservations are pack records
-    /// (council s27).
-    pub(super) fn history_in_packs(&self) -> bool {
-        !self.cas.object_projections()
-    }
-
-    /// Format 8: a history record's payload, read through the catalog with
-    /// the durable horizon. Complete: a record an unreadable pack may hold is
-    /// an error, never "absent". Its bytes must be the canonical encoding of
-    /// what they decode to; the caller checks the decoded id.
-    pub(super) fn history_payload<T>(
+    /// The history record of `id` (`id_of` names a decoded one), read through
+    /// the catalog with the durable horizon. Complete: a record an
+    /// unreadable pack may hold is an error, never "absent".
+    fn history_record<T>(
         &self,
         code: u8,
         id: &str,
         kind: &'static str,
+        id_of: impl Fn(&T) -> &str,
     ) -> Result<Option<T>>
     where
         T: DeserializeOwned + Serialize,
     {
-        let catalog = self.catalog()?;
         let key = super::cas::history_key(code, id);
-        let Some((body, _)) = catalog
+        let Some((body, _)) = self
+            .catalog()?
             .history_record(&self.cas, code, &key, self.horizon.as_ref())
             .map_err(cas_read_error)?
         else {
@@ -328,10 +305,29 @@ impl<'store> NativeScmReader<'store> {
         let payload = std::str::from_utf8(&body)
             .map_err(|_| corruption(format!("{kind} {id} is not UTF-8")))?;
         let value: T = decode_payload(payload, kind, id)?;
-        if canonical_json(&value).map_err(|error| corruption(error.to_string()))? != body {
-            return Err(corruption(format!("{kind} {id} is not canonical")));
+        let found = id_of(&value);
+        if found == id {
+            return Ok(Some(value));
         }
-        Ok(Some(value))
+        // Keys keep 16 bytes: another id that shares this one's key leaves
+        // it absent; a record filed under another key is corruption.
+        if super::cas::history_key(code, found) == key {
+            return Ok(None);
+        }
+        Err(corruption(format!("{kind} {id} decodes to another id")))
+    }
+
+    /// Whether some Operation or StepObservation names this `kind` ("actor"
+    /// or "device") of identity.
+    fn history_names(&self, kind: &str, id: &str) -> Result<bool> {
+        self.connection()?
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM history_identities \
+                 WHERE identity_kind = ?1 AND identity_id = ?2)",
+            )
+            .map_err(sqlite_backend)?
+            .query_row([kind, id], |row| row.get(0))
+            .map_err(sqlite_backend)
     }
 
     fn entity_payload<T>(
@@ -463,9 +459,8 @@ impl<'store> NativeScmReader<'store> {
 }
 
 mod availability;
-mod bulk;
-mod compact;
-pub use compact::FileRecordRefs;
+mod catalog;
+pub use catalog::FileRecordRefs;
 mod projections;
 mod reader;
 mod transactional;
@@ -503,22 +498,6 @@ fn projection_text(value: Option<&Value>) -> Option<String> {
         Some(Value::Bool(value)) => Some(if *value { "1" } else { "0" }.to_owned()),
         Some(value) => Some(value.to_string()),
     }
-}
-
-fn canonical_text(value: &impl Serialize) -> Result<String> {
-    String::from_utf8(canonical_json(value).map_err(core_corruption)?)
-        .map_err(|error| corruption(error.to_string()))
-}
-
-fn enum_name(value: impl Serialize) -> String {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_default()
-}
-
-fn normalize_storage_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
 }
 
 #[derive(Clone, Copy)]
@@ -583,12 +562,12 @@ fn file_budget_exceeded(resource: &'static str, limit: usize) -> StoreError {
 fn positive_usize(value: i64, kind: &str, id: &impl std::fmt::Display) -> Result<usize> {
     if value <= 0 {
         return Err(corruption(format!(
-            "objects.byte_length for {kind} {id} is not a positive platform length"
+            "stored length of {kind} {id} is not a positive platform length"
         )));
     }
     usize::try_from(value).map_err(|_| {
         corruption(format!(
-            "objects.byte_length for {kind} {id} is not a positive platform length"
+            "stored length of {kind} {id} is not a positive platform length"
         ))
     })
 }

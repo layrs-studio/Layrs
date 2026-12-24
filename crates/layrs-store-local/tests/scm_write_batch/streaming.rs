@@ -51,22 +51,7 @@ fn streamed_chunks_are_atomic_replayable_and_exclusively_staged() {
         .is_err()
     );
     assert_eq!(calls, 1);
-    let db = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    for table in [
-        "objects",
-        "spaces",
-        "operations",
-        "file_manifests",
-        "applied_transactions",
-    ] {
-        assert_eq!(
-            db.query_row::<i64, _, _>(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
-                .unwrap(),
-            0,
-            "rollback {table}"
-        );
-    }
-    drop(db);
+    assert_no_metadata(&root, "rollback");
     let mut repo = NativeScmRepository::new(&root);
     assert!(matches!(
         repo.apply_batch_with_chunks(&batch, &descriptors, |_| Ok(chunk.bytes().to_vec()))
@@ -118,12 +103,6 @@ fn streamed_descriptor_preflight_is_readonly_and_content_errors_never_publish() 
         assert!(fs::read_dir(root.join("objects")).unwrap().next().is_none());
     }
     assert!(repo.get_chunk(chunk.id()).unwrap().is_none());
-    let db = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    assert_eq!(
-        db.query_row::<i64, _, _>("SELECT count(*) FROM operations", [], |r| r.get(0))
-            .unwrap(),
-        0
-    );
-    drop(db);
+    assert_no_metadata(&root, "refused descriptors");
     cleanup(&root);
 }

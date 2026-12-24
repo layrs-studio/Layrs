@@ -139,7 +139,7 @@ impl NativeWorkspace {
                 return false;
             }
         }
-        let refs = reader.file_record_refs().ok().flatten();
+        let refs = reader.file_record_refs().ok();
         let refs = refs
             .as_ref()
             .map(|refs| refs as &dyn projection_cache::FileRefs);
@@ -491,7 +491,7 @@ pub(super) fn read_admitted_step_projection(
     use layrs_store_local::scm_v1::projection_cache;
     // Derived data only: without them, cached projections that name files
     // by their pack records are not read, and new ones name files by id.
-    let refs = cache.and_then(|_| reader.file_record_refs().ok()).flatten();
+    let refs = cache.and_then(|_| reader.file_record_refs().ok());
     let refs = refs
         .as_ref()
         .map(|refs| refs as &dyn projection_cache::FileRefs);

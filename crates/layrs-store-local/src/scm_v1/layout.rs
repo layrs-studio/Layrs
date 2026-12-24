@@ -301,14 +301,12 @@ pub struct NativeStoreOpen {
     bound_metadata: Option<crate::secure_fs::PinnedDirectory>,
     /// Last successful implicit identity check made by `connection()`.
     implicit_verified: Mutex<Option<std::time::Instant>>,
-    format_version: u32,
-    /// Format 6: the registered CAS catalog of this immutable snapshot,
-    /// loaded once by the first CAS view opened on it.
+    /// The registered CAS catalog of this immutable snapshot, loaded once by
+    /// the first CAS view opened on it.
     registered: std::sync::OnceLock<std::sync::Arc<super::cas::RegisteredCatalog>>,
-    /// Objects read and verified through this session (CAS bytes against
-    /// their id, `objects` row, edges). The shared Store lock excludes
-    /// writers for the session's life, so its rows cannot change and what
-    /// was verified once in it stays verified; nothing outlives the session.
+    /// Objects read and verified against their id through this session. The
+    /// shared Store lock excludes writers for the session's life, so what was
+    /// verified once in it stays verified; nothing outlives the session.
     pub(crate) verified_trees: SessionMemo<layrs_core::scm::TreeId, layrs_core::scm::Tree>,
     pub(crate) verified_steps: SessionMemo<layrs_core::scm::StepId, layrs_core::scm::Step>,
     pub(crate) verified_manifests:
@@ -349,7 +347,6 @@ impl NativeStoreOpen {
             bound_directory: None,
             bound_metadata: None,
             implicit_verified: Mutex::new(None),
-            format_version: super::FORMAT_VERSION,
             registered: std::sync::OnceLock::new(),
             verified_trees: SessionMemo::default(),
             verified_steps: SessionMemo::default(),
@@ -388,40 +385,6 @@ impl NativeStoreOpen {
 
     pub fn store_id(&self) -> &StoreId {
         &self.store_id
-    }
-
-    /// The validated format version of this Store (2, 5, 6, 7 or 8).
-    pub fn format_version(&self) -> u32 {
-        self.format_version
-    }
-
-    /// Whether this Store's CAS may hold packs v1 of small objects (ADR
-    /// 0026): format 5 only. Format 6 has packs v2 registered in SQLite.
-    pub fn packs_enabled(&self) -> bool {
-        self.format_version == super::PACKED_FORMAT_VERSION
-    }
-
-    /// Whether this Store has the compact format (ADR 0028): 6, or 7.
-    pub fn compact(&self) -> bool {
-        self.format_version == super::COMPACT_FORMAT_VERSION
-            || self.format_version == super::WHOLE_FILES_FORMAT_VERSION
-            || self.format_version == super::HISTORY_FORMAT_VERSION
-    }
-
-    /// Whether captures keep small files as `whole` records (format 7).
-    pub fn whole_files(&self) -> bool {
-        super::keeps_whole_files(self.format_version)
-    }
-
-    /// Whether every object kind is admitted by the pack bitmaps (format 8:
-    /// no `space_object_admissions`).
-    pub fn bitmap_admissions(&self) -> bool {
-        self.format_version == super::HISTORY_FORMAT_VERSION
-    }
-
-    pub(crate) fn with_format_version(mut self, format_version: u32) -> Self {
-        self.format_version = format_version;
-        self
     }
 
     pub(crate) fn connection(&self) -> Result<MutexGuard<'_, Connection>, ScmStoreError> {
@@ -520,7 +483,6 @@ pub struct NativeStoreAudit {
     _store_lock: StoreLock,
     layout: NativeStoreLayout,
     store_id: StoreId,
-    format_version: u32,
 }
 
 impl NativeStoreAudit {
@@ -529,42 +491,7 @@ impl NativeStoreAudit {
             _store_lock: store_lock,
             layout,
             store_id,
-            format_version: super::FORMAT_VERSION,
         }
-    }
-
-    /// The validated format version of this Store (2, 5, 6, 7 or 8).
-    pub fn format_version(&self) -> u32 {
-        self.format_version
-    }
-
-    /// Whether this Store's CAS may hold packs v1 of small objects (ADR
-    /// 0026): format 5 only. Format 6 has packs v2 registered in SQLite.
-    pub fn packs_enabled(&self) -> bool {
-        self.format_version == super::PACKED_FORMAT_VERSION
-    }
-
-    /// Whether this Store has the compact format (ADR 0028): 6, or 7.
-    pub fn compact(&self) -> bool {
-        self.format_version == super::COMPACT_FORMAT_VERSION
-            || self.format_version == super::WHOLE_FILES_FORMAT_VERSION
-            || self.format_version == super::HISTORY_FORMAT_VERSION
-    }
-
-    /// Whether captures keep small files as `whole` records (format 7).
-    pub fn whole_files(&self) -> bool {
-        super::keeps_whole_files(self.format_version)
-    }
-
-    /// Whether every object kind is admitted by the pack bitmaps (format 8:
-    /// no `space_object_admissions`).
-    pub fn bitmap_admissions(&self) -> bool {
-        self.format_version == super::HISTORY_FORMAT_VERSION
-    }
-
-    pub(crate) fn with_format_version(mut self, format_version: u32) -> Self {
-        self.format_version = format_version;
-        self
     }
 
     pub fn layout(&self) -> &NativeStoreLayout {
@@ -592,7 +519,6 @@ pub struct NativeStoreExclusive {
     store_id: StoreId,
     bound_directory: Option<crate::secure_fs::PinnedDirectory>,
     bound_metadata: Option<crate::secure_fs::PinnedDirectory>,
-    format_version: u32,
 }
 
 impl NativeStoreExclusive {
@@ -603,42 +529,7 @@ impl NativeStoreExclusive {
             store_id,
             bound_directory: None,
             bound_metadata: None,
-            format_version: super::FORMAT_VERSION,
         }
-    }
-
-    /// The validated format version of this Store (2, 5, 6, 7 or 8).
-    pub fn format_version(&self) -> u32 {
-        self.format_version
-    }
-
-    /// Whether this Store's CAS may hold packs v1 of small objects (ADR
-    /// 0026): format 5 only. Format 6 has packs v2 registered in SQLite.
-    pub fn packs_enabled(&self) -> bool {
-        self.format_version == super::PACKED_FORMAT_VERSION
-    }
-
-    /// Whether this Store has the compact format (ADR 0028): 6, or 7.
-    pub fn compact(&self) -> bool {
-        self.format_version == super::COMPACT_FORMAT_VERSION
-            || self.format_version == super::WHOLE_FILES_FORMAT_VERSION
-            || self.format_version == super::HISTORY_FORMAT_VERSION
-    }
-
-    /// Whether captures keep small files as `whole` records (format 7).
-    pub fn whole_files(&self) -> bool {
-        super::keeps_whole_files(self.format_version)
-    }
-
-    /// Whether every object kind is admitted by the pack bitmaps (format 8:
-    /// no `space_object_admissions`).
-    pub fn bitmap_admissions(&self) -> bool {
-        self.format_version == super::HISTORY_FORMAT_VERSION
-    }
-
-    pub(crate) fn with_format_version(mut self, format_version: u32) -> Self {
-        self.format_version = format_version;
-        self
     }
 
     pub fn layout(&self) -> &NativeStoreLayout {
@@ -697,6 +588,35 @@ impl NativeStoreExclusive {
             directory.verify_path_identity()?;
         }
         Ok(())
+    }
+}
+
+/// The Store's shared lock, its file opened and its path validated once
+/// (`open`), then held around each short read (`hold`) without the database
+/// or identity checks of a full open. A reader of immutable, admitted CAS
+/// objects thereby still waits for an exclusive writer like a shared open.
+pub struct SharedReadLocks {
+    lock: crate::lock::ReusableSharedLock,
+}
+
+/// One held shared read lock.
+pub struct SharedReadLock<'a> {
+    _hold: crate::lock::SharedHold<'a>,
+}
+
+impl SharedReadLocks {
+    pub fn open(root: &Path) -> Result<Self, crate::StoreError> {
+        let layout = NativeStoreLayout::new(root).map_err(crate::StoreError::Io)?;
+        Ok(Self {
+            lock: crate::lock::ReusableSharedLock::open(layout.lock_path())?,
+        })
+    }
+
+    /// `LockBusy` while an exclusive writer holds the Store.
+    pub fn hold(&self) -> Result<SharedReadLock<'_>, crate::StoreError> {
+        Ok(SharedReadLock {
+            _hold: self.lock.hold()?,
+        })
     }
 }
 

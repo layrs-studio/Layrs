@@ -1,8 +1,11 @@
+mod stored_object;
 mod temp_dir;
 
 use layrs_client_core::native_scm::*;
-use layrs_core::scm::{OperationKind, StepId};
+use layrs_core::scm::{Chunk, OperationKind, StepId};
+use layrs_store::scm::StoreObjectId;
 use std::fs;
+use stored_object::stored_object;
 use temp_dir::TempDir;
 
 struct Fixture(TempDir);
@@ -288,49 +291,15 @@ fn missing_or_corrupted_historical_chunk_refuses_preview_without_capturing_dirty
         workspace.capture().unwrap();
         fs::write(fixture.0.join("tracked"), b"dirty work must survive").unwrap();
         let before = workspace.state().unwrap().operation.id().clone();
-        // Format 6: the historical chunk is a pack v2 record; damaging (or
-        // removing) it means damaging (or removing) its block's pack.
-        let historical_chunk = layrs_store::scm::StoreObjectId::ChunkRaw(
-            stored_chunk(workspace.store_root(), b"original\0")
-                .id()
-                .clone(),
+        let historical = Chunk::whole(b"original\0".to_vec()).unwrap();
+        let stored = stored_object(
+            workspace.store_root(),
+            &StoreObjectId::ChunkRaw(historical.id().clone()),
         );
-        if let Some(location) = damage_compact_object(workspace.store_root(), &historical_chunk) {
-            if missing {
-                location.remove_stored_copy().unwrap();
-            }
-            assert!(workspace.preview_restore_step(&target, None).is_err());
-            assert_eq!(workspace.state().unwrap().operation.id(), &before);
-            assert_eq!(
-                fs::read(fixture.0.join("tracked")).unwrap(),
-                b"dirty work must survive"
-            );
-            assert!(!workspace.needs_repair().unwrap());
-            continue;
-        }
-        let mut directories = vec![workspace.store_root().join("objects")];
-        let mut historical = None;
-        while let Some(directory) = directories.pop() {
-            for entry in fs::read_dir(directory).unwrap() {
-                let entry = entry.unwrap();
-                if entry.file_type().unwrap().is_dir() {
-                    directories.push(entry.path());
-                } else if entry
-                    .path()
-                    .components()
-                    .any(|part| part.as_os_str() == "chunk_raw")
-                    && fs::read(entry.path()).unwrap() == b"original\0"
-                {
-                    historical = Some(entry.path());
-                }
-            }
-        }
-        let chunk = historical.expect("exact historical raw chunk");
-        assert!(chunk.starts_with(&fixture.0));
         if missing {
-            fs::remove_file(&chunk).unwrap();
+            stored.remove_stored_copy().unwrap();
         } else {
-            fs::write(&chunk, b"corruption").unwrap();
+            stored.flip_stored_byte().unwrap();
         }
         assert!(workspace.preview_restore_step(&target, None).is_err());
         assert_eq!(workspace.state().unwrap().operation.id(), &before);
@@ -340,41 +309,4 @@ fn missing_or_corrupted_historical_chunk_refuses_preview_without_capturing_dirty
         );
         assert!(!workspace.needs_repair().unwrap());
     }
-}
-
-/// The chunk a Store keeps for small `content`: one `whole` chunk named by
-/// its FileId in format 7 (council s13 Q5), else its v1 chunk.
-fn stored_chunk(store_root: &std::path::Path, content: &[u8]) -> layrs_core::scm::Chunk {
-    if layrs_store_local::scm_v1::open(store_root)
-        .unwrap()
-        .whole_files()
-    {
-        layrs_core::scm::Chunk::whole(content.to_vec()).unwrap()
-    } else {
-        layrs_core::scm::Chunk::new(content.to_vec()).unwrap()
-    }
-}
-
-/// Format 6 (ADR 0028) stores objects in compressed pack v2 blocks rather
-/// than one loose file each: this damages `object`'s stored bytes by
-/// flipping one byte of the block that holds it (every record of that block
-/// then fails verification) and returns that pack. `None` for other formats,
-/// whose tests damage the loose file as before.
-fn damage_compact_object(
-    store_root: &std::path::Path,
-    object: &layrs_store::scm::StoreObjectId,
-) -> Option<layrs_store_local::scm_v1::CasLocation> {
-    let store = layrs_store_local::scm_v1::open(store_root).unwrap();
-    if store.format_version() < layrs_store_local::scm_v1::COMPACT_FORMAT_VERSION {
-        return None;
-    }
-    let location = layrs_store_local::scm_v1::NativeCas::open(&store)
-        .unwrap()
-        .locate(object)
-        .unwrap()
-        .unwrap();
-    drop(store);
-    // A pack file or an inline pack image (council s7 Q1).
-    location.flip_stored_byte().unwrap();
-    Some(location)
 }

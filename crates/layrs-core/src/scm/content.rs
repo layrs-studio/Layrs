@@ -38,15 +38,14 @@ pub fn fixed_chunking(byte_length: u64) -> ChunkingDescriptor {
     })
 }
 
-/// Largest file the `whole` recipe holds (council s13 Q5): one chunk of at
-/// most a fixed chunk's size.
+/// Largest file the `whole` recipe holds: one chunk of at most a fixed
+/// chunk's size.
 pub const WHOLE_MAX_BYTES: u64 = BASE_CHUNK_BYTES;
 
 /// The recipe a capture uses for a file of `byte_length` bytes: `whole` for
-/// a non-empty file up to `WHOLE_MAX_BYTES` when the Store holds it
-/// (`whole_files`), else the fixed chunking.
-pub fn capture_chunking(byte_length: u64, whole_files: bool) -> ChunkingDescriptor {
-    if whole_files && (1..=WHOLE_MAX_BYTES).contains(&byte_length) {
+/// a non-empty file up to `WHOLE_MAX_BYTES`, else the fixed chunking.
+pub fn capture_chunking(byte_length: u64) -> ChunkingDescriptor {
+    if (1..=WHOLE_MAX_BYTES).contains(&byte_length) {
         ChunkingDescriptor::whole()
     } else {
         fixed_chunking(byte_length)
@@ -54,9 +53,9 @@ pub fn capture_chunking(byte_length: u64, whole_files: bool) -> ChunkingDescript
 }
 
 /// A chunk of content. Its id is a digest of its bytes in the chunk domain
-/// (`layrs-chunk-v1`), or, for the single chunk of a `whole` file (council
-/// s13 Q5), in the file domain: then it equals the file's FileId digest, so
-/// a Store keeps one digest for both.
+/// (`layrs-chunk-v1`), or, for the single chunk of a `whole` file, in the
+/// file domain: then it equals the file's FileId digest, so a Store keeps one
+/// digest for both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
     id: ChunkId,
@@ -914,11 +913,10 @@ mod whole_tests {
                 .is_err()
         );
         // The capture recipe.
-        assert!(capture_chunking(1, true).is_whole());
-        assert!(capture_chunking(WHOLE_MAX_BYTES, true).is_whole());
-        assert!(!capture_chunking(WHOLE_MAX_BYTES + 1, true).is_whole());
-        assert!(!capture_chunking(0, true).is_whole());
-        assert!(!capture_chunking(5, false).is_whole());
+        assert!(capture_chunking(1).is_whole());
+        assert!(capture_chunking(WHOLE_MAX_BYTES).is_whole());
+        assert!(!capture_chunking(WHOLE_MAX_BYTES + 1).is_whole());
+        assert!(!capture_chunking(0).is_whole());
     }
 
     #[test]

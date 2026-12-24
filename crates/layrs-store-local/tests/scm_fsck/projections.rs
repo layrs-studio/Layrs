@@ -19,7 +19,7 @@ fn missing_bootstrap_store_identity_is_corruption() {
     mutate(&root, |connection| {
         connection.execute("DELETE FROM stores", []).unwrap();
     });
-    assert!(codes(&root, 8).contains(&FsckFindingCode::StoreIdMismatch));
+    assert!(codes(&root).contains(&FsckFindingCode::StoreIdMismatch));
 }
 
 #[test]
@@ -35,7 +35,7 @@ fn store_projection_accepts_only_the_exact_canonical_format_payload() {
                 .execute("UPDATE stores SET payload_json=?1", [invalid])
                 .unwrap();
         });
-        let report = fsck_existing(root.path(), FsckOptions::default()).unwrap();
+        let report = audit(&root);
         assert!(report.findings.iter().any(|finding| {
             finding.code == FsckFindingCode::StoreIdMismatch
                 && finding
@@ -89,7 +89,7 @@ fn fractional_entity_timestamp_roundtrips_and_fsck_is_clean_for_its_projection()
     drop(reader);
     drop(store);
 
-    let report = fsck_existing(root.path(), FsckOptions::default()).unwrap();
+    let report = audit(&root);
     assert!(!report.findings.iter().any(|finding| {
         finding.code == FsckFindingCode::ProjectionDivergence
             && finding.entity_id.as_deref() == Some(space.id().as_str())
@@ -97,78 +97,57 @@ fn fractional_entity_timestamp_roundtrips_and_fsck_is_clean_for_its_projection()
 }
 
 #[test]
-fn operation_nullable_actor_and_device_projections_accept_none_and_some() {
-    let root = TestRoot::new("operation-nullable-identity");
+fn an_identity_named_by_history_needs_its_row() {
+    let root = TestRoot::new("history-identity");
     initialize(&root);
-    let space_id = SpaceId::parse("space:operation-nullable").unwrap();
-    let view = RepositoryView::new(
-        space_id.clone(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    )
-    .unwrap();
-    let timestamp = Timestamp::parse("2026-07-20T02:03:04.1239+02:00").unwrap();
-    let operations = [
-        Operation::new(
-            OperationId::parse("operation:null-identities").unwrap(),
-            space_id.clone(),
-            Vec::new(),
-            view.id().clone(),
-            OperationKind::CaptureWorktree,
-            "null identities",
-            Vec::new(),
-            None,
-            None,
-            timestamp.clone(),
-            Metadata::empty(),
+    let space = space("space:identities");
+    let view = view(&space, Vec::new(), Vec::new());
+    let captured = |id: &str, actor: Option<&str>, device: Option<&str>| {
+        EntityRecord::Operation(
+            Operation::new(
+                OperationId::parse(id).unwrap(),
+                space.id().clone(),
+                Vec::new(),
+                view.id().clone(),
+                OperationKind::CaptureWorktree,
+                "captured",
+                Vec::new(),
+                actor.map(|id| ActorId::parse(id).unwrap()),
+                device.map(|id| DeviceId::parse(id).unwrap()),
+                epoch(),
+                Metadata::empty(),
+            )
+            .unwrap(),
         )
-        .unwrap(),
-        Operation::new(
-            OperationId::parse("operation:present-identities").unwrap(),
-            space_id,
-            Vec::new(),
-            view.id().clone(),
-            OperationKind::CaptureWorktree,
-            "present identities",
-            Vec::new(),
-            Some(ActorId::parse("actor:fsck").unwrap()),
-            Some(DeviceId::parse("device:fsck").unwrap()),
-            timestamp,
-            Metadata::empty(),
-        )
-        .unwrap(),
-    ];
+    };
+    plant(
+        &root,
+        vec![CanonicalObject::RepositoryView(view.clone())],
+        vec![
+            EntityRecord::Space(space.clone()),
+            captured("operation:anonymous", None, None),
+            captured(
+                "operation:identified",
+                Some("actor:fsck"),
+                Some("device:fsck"),
+            ),
+        ],
+    );
+    let identity_findings = || -> Vec<_> {
+        audit(&root)
+            .findings
+            .into_iter()
+            .filter(|finding| finding.message.contains("identity row"))
+            .filter_map(|finding| finding.entity_id)
+            .collect()
+    };
+    assert_eq!(identity_findings(), Vec::<String>::new());
     mutate(&root, |connection| {
-        for operation in &operations {
-            let payload = String::from_utf8(canonical_json(operation).unwrap()).unwrap();
-            connection
-                .execute(
-                    "INSERT INTO operations(operation_id,space_id,resulting_view_id,operation_kind,actor_id,device_id,created_at,payload_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                    params![
-                        operation.id().as_str(),
-                        operation.space_id().as_str(),
-                        operation.resulting_view_id().as_str(),
-                        "capture_worktree",
-                        operation.actor_id().map(ActorId::as_str),
-                        operation.device_id().map(DeviceId::as_str),
-                        operation.created_at().as_str(),
-                        payload,
-                    ],
-                )
-                .unwrap();
-        }
+        connection
+            .execute("DELETE FROM history_identities", [])
+            .unwrap();
     });
-
-    let report = fsck_existing(root.path(), FsckOptions::default()).unwrap();
-    for operation in &operations {
-        assert!(!report.findings.iter().any(|finding| {
-            finding.code == FsckFindingCode::ProjectionDivergence
-                && finding.entity_id.as_deref() == Some(operation.id().as_str())
-                && (finding.message.contains("actor_id") || finding.message.contains("device_id"))
-        }));
-    }
+    assert_eq!(identity_findings(), ["actor:fsck", "device:fsck"]);
 }
 
 #[test]

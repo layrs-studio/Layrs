@@ -1,7 +1,11 @@
 //! `complete_in_transaction` inside a caller's transaction (the metadata
 //! batch of a materialization): refused leases roll back with the caller.
 use super::*;
-use layrs_core::scm::{OperationId, StoreId};
+use layrs_core::scm::{
+    Metadata, Operation, OperationId, OperationKind, RepositoryView, Space, SpaceId, StoreId,
+    Timestamp, Worktree,
+};
+use layrs_store::scm::{CanonicalObject, EntityRecord, TransactionId, WriteBatch};
 use serde_json::json;
 
 struct Root(std::path::PathBuf);
@@ -21,71 +25,59 @@ fn store() -> Root {
         SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     )));
     let store_id = StoreId::parse("store:batch-completion").unwrap();
-    // The rows below are those of the format 5 schema, whatever
-    // LAYRS_STORE_FORMAT selects.
-    drop(super::super::init_with_format(&root.0, store_id.clone(), 5).unwrap());
-    let connection = rusqlite::Connection::open(root.0.join("metadata/layrs.sqlite3")).unwrap();
-    let view = format!("blake3:{}", "1".repeat(64));
-    connection
-        .execute_batch("PRAGMA foreign_keys = ON;")
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO spaces(space_id, payload_json, created_at_ms) VALUES ('space:test', '{}', 0)",
-            [],
-        )
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO objects(object_id, object_kind, storage_path, byte_length, verified, created_at_ms)
-             VALUES (?1, 'repository_view', 'test/view', 1, 1, 0)",
-            [&view],
-        )
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO repository_views(repository_view_id, space_id) VALUES (?1, 'space:test')",
-            [&view],
-        )
-        .unwrap();
-    let operation = json!({
-        "schemaVersion": "layrs.operation.v1",
-        "operationId": "operation:base",
-        "spaceId": "space:test",
-        "parentOperationIds": [],
-        "resultingViewId": view.as_str(),
-        "kind": "initialize",
-        "summary": "batch completion baseline",
-        "rewriteMap": [],
-        "actorId": null,
-        "deviceId": null,
-        "createdAt": "2026-07-19T00:00:00Z",
-        "metadata": []
-    })
-    .to_string();
-    connection
-        .execute(
-            "INSERT INTO operations(operation_id, space_id, resulting_view_id, operation_kind,
-             actor_id, device_id, created_at, payload_json)
-             VALUES ('operation:base', 'space:test', ?1, 'initialize', NULL, NULL,
-             '2026-07-19T00:00:00Z', ?2)",
-            [&view, &operation],
-        )
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO worktrees(worktree_id, store_id, space_id, active_operation_id,
-             checkout_root, filesystem_identity, payload_json, created_at_ms)
-             VALUES ('worktree:one', ?1, 'space:test', 'operation:base', 'C:/checkout/one',
-             'identity:one', '{}', 0)",
-            [store_id.as_str()],
-        )
-        .unwrap();
+    drop(super::super::init(&root.0, store_id.clone()).unwrap());
+    let created = Timestamp::parse("2026-07-19T00:00:00Z").unwrap();
+    let space = Space::new(
+        SpaceId::parse("space:test").unwrap(),
+        "Test",
+        created.clone(),
+        Metadata::empty(),
+    )
+    .unwrap();
+    let view = RepositoryView::new(space.id().clone(), vec![], vec![], vec![], vec![]).unwrap();
+    let operation = Operation::new(
+        OperationId::parse("operation:base").unwrap(),
+        space.id().clone(),
+        vec![],
+        view.id().clone(),
+        OperationKind::Initialize,
+        "batch completion baseline",
+        vec![],
+        None,
+        None,
+        created.clone(),
+        Metadata::empty(),
+    )
+    .unwrap();
+    let worktree = Worktree::new(
+        WorktreeId::parse("worktree:one").unwrap(),
+        store_id,
+        space.id().clone(),
+        operation.id().clone(),
+        "C:/checkout/one",
+        "identity:one",
+        created,
+        Metadata::empty(),
+    )
+    .unwrap();
+    let batch = WriteBatch::new(
+        TransactionId::new("transaction:baseline").unwrap(),
+        vec![CanonicalObject::RepositoryView(view)],
+        vec![
+            EntityRecord::Space(space),
+            EntityRecord::Operation(operation),
+            EntityRecord::Worktree(worktree),
+        ],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    super::super::plant_records(&root.0, &batch).unwrap();
     root
 }
 
-/// Council s5 r1/r2: only a session that ends with a checked checkpoint
-/// uses NORMAL; every other writer, the recovery journal's included, is FULL.
+/// Only a session that ends with a checked checkpoint uses NORMAL; every
+/// other writer, the recovery journal's included, is FULL.
 #[test]
 fn only_checked_sessions_write_with_normal_synchronous() {
     let root = store();

@@ -1043,6 +1043,7 @@ dependencies = [
  "layrs-core",
  "layrs-git-bridge",
  "layrs-lens-sdk",
+ "layrs-store",
  "layrs-store-local",
  "rusqlite",
  "serde_json",

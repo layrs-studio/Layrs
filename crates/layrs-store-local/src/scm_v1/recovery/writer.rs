@@ -584,10 +584,9 @@ pub(crate) fn complete_in_transaction(
     Ok(())
 }
 
-/// Format 8 keeps no `operations` table, hence no foreign key from a
-/// journal to its Operation: the Operation a plan names must be a registered
-/// history record (complete: an unreadable pack that may hold it refuses;
-/// council s27, s28).
+/// No foreign key can guard a journal's Operation, kept in a pack: the
+/// Operation a plan names must be a registered history record (an unreadable
+/// pack that may hold it refuses).
 fn check_plan_operation(
     transaction: &rusqlite::Transaction<'_>,
     cas: &crate::scm_v1::cas::NativeCasWriter<'_>,
@@ -596,9 +595,6 @@ fn check_plan_operation(
     let Some(operation) = plan.operation_id.as_ref() else {
         return Ok(());
     };
-    if cas.reader().object_projections() {
-        return Ok(());
-    }
     let catalog = crate::scm_v1::cas::RegisteredCatalog::load(transaction, cas.reader())
         .map_err(RecoveryError::Cas)?;
     let key =

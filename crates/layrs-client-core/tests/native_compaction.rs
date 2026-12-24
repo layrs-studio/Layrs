@@ -20,18 +20,6 @@ fn compaction_retains_historical_targets_operations_views_dirty_state_and_observ
     let state_bytes = serde_jcs::to_vec(&state).unwrap();
     let marker_files = w.read_step_files(marker.target_step_id()).unwrap();
     let release_files = w.read_step_files(release.target_step_id()).unwrap();
-    // Format 8 keeps observations in packs, ordered by their history
-    // sequence: no rows to renumber, and cursors survive maintenance.
-    let history_in_packs =
-        scm_v1::open(w.store_root()).unwrap().format_version() == scm_v1::HISTORY_FORMAT_VERSION;
-    // Create legal physical rowid gaps, while all immutable observation IDs and
-    // their payloads remain untouched. Maintenance may renumber these rows.
-    if !history_in_packs {
-        let guard = scm_v1::open_exclusive(w.store_root()).unwrap();
-        let db = rusqlite::Connection::open(guard.layout().sqlite_path()).unwrap();
-        db.execute("UPDATE step_observations SET rowid=rowid+10000", [])
-            .unwrap();
-    }
     let reader = scm_v1::open(w.store_root()).unwrap();
     let before = NativeScmReader::new(&reader)
         .unwrap()
@@ -69,55 +57,21 @@ fn compaction_retains_historical_targets_operations_views_dirty_state_and_observ
         serde_jcs::to_vec(&after.by_step).unwrap(),
         serde_jcs::to_vec(&before.by_step).unwrap()
     );
-    // A reused rowid cursor either remains exactly valid or explicitly fails;
-    // it can never silently return a changed observation set.
-    let reused = typed.observation_projection(state.space.id(), Some(&before.snapshot));
-    if history_in_packs {
-        assert!(reused.is_ok(), "a sequence cursor survives compaction");
-    }
-    if let Ok(reused) = reused {
-        assert_eq!(reused.snapshot, before.snapshot);
-        assert_eq!(
-            serde_jcs::to_vec(&reused.by_step).unwrap(),
-            serde_jcs::to_vec(&before.by_step).unwrap()
-        );
-    }
+    // A cursor is a history sequence: it survives compaction.
+    let resumed = typed
+        .observation_projection(state.space.id(), Some(&before.snapshot))
+        .unwrap();
+    assert_eq!(resumed.snapshot, before.snapshot);
+    assert_eq!(
+        serde_jcs::to_vec(&resumed.by_step).unwrap(),
+        serde_jcs::to_vec(&before.by_step).unwrap()
+    );
     let mut invalid = before.snapshot.clone();
     invalid.digest = "0".repeat(64);
     assert!(typed
         .observation_projection(state.space.id(), Some(&invalid))
         .is_err());
     drop(reader);
-    // SQLite retained the explicit fixture gaps in this build. Also exercise
-    // the existing cursor guard against a physical renumbering, without
-    // changing any immutable observation or business identity.
-    if !history_in_packs {
-        let guard = scm_v1::open_exclusive(w.store_root()).unwrap();
-        let db = rusqlite::Connection::open(guard.layout().sqlite_path()).unwrap();
-        db.execute("UPDATE step_observations SET rowid=rowid+20000", [])
-            .unwrap();
-    }
-    {
-        let reader = scm_v1::open(w.store_root()).unwrap();
-        let typed = NativeScmReader::new(&reader).unwrap();
-        // A renumbered rowid cursor fails; a sequence cursor still holds.
-        assert_eq!(
-            typed
-                .observation_projection(state.space.id(), Some(&before.snapshot))
-                .is_ok(),
-            history_in_packs
-        );
-        assert_eq!(
-            serde_jcs::to_vec(
-                &typed
-                    .observation_projection(state.space.id(), None)
-                    .unwrap()
-                    .by_step
-            )
-            .unwrap(),
-            serde_jcs::to_vec(&before.by_step).unwrap()
-        );
-    }
     assert!(
         scm_v1::fsck_existing(w.store_root(), scm_v1::FsckOptions::default())
             .unwrap()

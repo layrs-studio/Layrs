@@ -1,8 +1,12 @@
-use layrs_core::scm::{OperationId, StoreId, WorktreeId};
+use layrs_core::scm::{
+    Metadata, Operation, OperationId, OperationKind, RepositoryView, Space, SpaceId, StoreId,
+    Timestamp, Worktree, WorktreeId,
+};
+use layrs_store::scm::{CanonicalObject, EntityRecord, TransactionId, WriteBatch};
 use layrs_store_local::scm_v1::{
     MutationOutcome, NativeRecovery, PathEvidence, RecoveryError, RecoveryFaultPoint, RecoveryId,
     RecoveryPathPlan, RecoveryPathResult, RecoveryPathRole, RecoveryPathState, RecoveryPlan,
-    RecoveryPreparation, RecoveryState, RecoveryType, open_exclusive,
+    RecoveryPreparation, RecoveryState, RecoveryType, init, open_exclusive, plant_records,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -10,61 +14,64 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod common;
-use common::{FailAt, TestRoot, init};
+use common::{FailAt, TestRoot};
 
 fn initialize(label: &str, worktrees: &[&str]) -> TestRoot {
     let root = TestRoot::new(label);
     let store_id = StoreId::parse(format!("store:{label}")).unwrap();
     drop(init(&root.0, store_id.clone()).unwrap());
-    let path = root.0.join("metadata").join("layrs.sqlite3");
-    let connection = Connection::open(path).unwrap();
-    connection
-        .pragma_update(None, "foreign_keys", "ON")
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO spaces(space_id, payload_json, created_at_ms) VALUES ('space:test', '{}', 0)",
-            [],
-        )
-        .unwrap();
-    let view_id = format!("blake3:{}", "1".repeat(64));
-    connection
-        .execute(
-            "INSERT INTO objects(object_id, object_kind, storage_path, byte_length, verified, created_at_ms)
-             VALUES (?1, 'repository_view', 'test/view', 1, 1, 0)",
-            [&view_id],
-        )
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO repository_views(repository_view_id, space_id) VALUES (?1, 'space:test')",
-            [&view_id],
-        )
-        .unwrap();
-    let operation_payload = json!({
-        "schemaVersion": "layrs.operation.v1",
-        "operationId": "operation:base",
-        "spaceId": "space:test",
-        "parentOperationIds": [],
-        "resultingViewId": view_id.as_str(),
-        "kind": "initialize",
-        "summary": "recovery test baseline",
-        "rewriteMap": [],
-        "actorId": null,
-        "deviceId": null,
-        "createdAt": "2026-07-19T00:00:00Z",
-        "metadata": []
-    })
-    .to_string();
-    connection
-        .execute(
-            "INSERT INTO operations(operation_id, space_id, resulting_view_id, operation_kind,
-             actor_id, device_id, created_at, payload_json)
-             VALUES ('operation:base', 'space:test', ?1, 'initialize', NULL, NULL,
-             '2026-07-19T00:00:00Z', ?2)",
-            [&view_id, &operation_payload],
-        )
-        .unwrap();
+    let created = Timestamp::parse("2026-07-19T00:00:00Z").unwrap();
+    let space = Space::new(
+        SpaceId::parse("space:test").unwrap(),
+        "Test",
+        created.clone(),
+        Metadata::empty(),
+    )
+    .unwrap();
+    let view = RepositoryView::new(space.id().clone(), vec![], vec![], vec![], vec![]).unwrap();
+    let operation = Operation::new(
+        OperationId::parse("operation:base").unwrap(),
+        space.id().clone(),
+        vec![],
+        view.id().clone(),
+        OperationKind::Initialize,
+        "recovery test baseline",
+        vec![],
+        None,
+        None,
+        created.clone(),
+        Metadata::empty(),
+    )
+    .unwrap();
+    let mut entities = vec![
+        EntityRecord::Space(space.clone()),
+        EntityRecord::Operation(operation.clone()),
+    ];
+    for worktree in worktrees {
+        entities.push(EntityRecord::Worktree(
+            Worktree::new(
+                WorktreeId::parse(*worktree).unwrap(),
+                store_id.clone(),
+                space.id().clone(),
+                operation.id().clone(),
+                format!("C:/checkout/{worktree}"),
+                format!("identity:{worktree}"),
+                created.clone(),
+                Metadata::empty(),
+            )
+            .unwrap(),
+        ));
+    }
+    let baseline = WriteBatch::new(
+        TransactionId::new("transaction:baseline").unwrap(),
+        vec![CanonicalObject::RepositoryView(view)],
+        entities,
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    plant_records(&root.0, &baseline).unwrap();
+    let connection = Connection::open(root.database()).unwrap();
     connection
         .execute(
             "INSERT INTO operation_heads(space_id, operation_id, ordinal, updated_by_transaction_id)
@@ -72,21 +79,6 @@ fn initialize(label: &str, worktrees: &[&str]) -> TestRoot {
             [],
         )
         .unwrap();
-    for worktree in worktrees {
-        connection
-            .execute(
-                "INSERT INTO worktrees(worktree_id, store_id, space_id, active_operation_id,
-                 checkout_root, filesystem_identity, payload_json, created_at_ms)
-                 VALUES (?1, ?2, 'space:test', 'operation:base', ?3, ?4, '{}', 0)",
-                [
-                    *worktree,
-                    store_id.as_str(),
-                    &format!("C:/checkout/{worktree}"),
-                    &format!("identity:{worktree}"),
-                ],
-            )
-            .unwrap();
-    }
     drop(connection);
     root
 }
@@ -140,39 +132,25 @@ fn applied(path: &str) -> RecoveryPathResult {
     .unwrap()
 }
 
+/// What a journal must leave alone: the history packs and the heads.
 fn operation_snapshot(root: &Path) -> Vec<Vec<String>> {
     let connection = Connection::open(root.join("metadata").join("layrs.sqlite3")).unwrap();
     [
-        (
-            "operations",
-            "operation_id, space_id, resulting_view_id, operation_kind, actor_id, device_id, created_at, payload_json",
-            "operation_id",
-        ),
-        (
-            "operation_parents",
-            "operation_id, parent_operation_id, ordinal",
-            "operation_id, ordinal",
-        ),
-        (
-            "operation_heads",
-            "space_id, operation_id, ordinal, updated_by_transaction_id",
-            "space_id, ordinal",
-        ),
+        "SELECT json_array(pack_seq, name, hex(index_digest)) FROM cas_packs ORDER BY pack_seq",
+        "SELECT json_array(next_sequence) FROM history_clock",
+        "SELECT json_array(space_id, operation_id, ordinal, updated_by_transaction_id)
+         FROM operation_heads ORDER BY space_id, ordinal",
     ]
-        .into_iter()
-        .map(|(table, columns, ordering)| {
-            let mut statement = connection
-                .prepare(&format!(
-                    "SELECT json_array({columns}) FROM {table} ORDER BY {ordering}"
-                ))
-                .unwrap();
-            statement
-                .query_map([], |row| row.get(0))
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
-        })
-        .collect()
+    .into_iter()
+    .map(|sql| {
+        let mut statement = connection.prepare(sql).unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    })
+    .collect()
 }
 
 #[path = "scm_recovery/journal.rs"]

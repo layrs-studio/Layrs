@@ -1,8 +1,9 @@
-//! Store format 6 (ADR 0028, `docs/plans/store-format-6.md`): packs v2
-//! registered in SQLite, per-Space admission bitmaps, file records.
+//! A complete Store through its public API: packs registered in SQLite,
+//! per-Space admission bitmaps, file records.
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use layrs_core::scm::{
     CaptureReason, Chunk, ChunkingDescriptor, FileId, FileManifest, Layer, LayerHeadSet, LayerId,
@@ -16,39 +17,25 @@ use layrs_store::scm::{
     TransactionId, WriteBatch,
 };
 use layrs_store_local::scm_v1::{
-    CasError, CasFaultInjector, CasFaultPoint, CasLocation, FsckFindingCode, FsckOptions,
-    MaintenanceOutcome, MetadataRewrite, NativeCas, NativeScmReader, NativeScmRepository,
-    RepositoryFaultPoint, blocks_read_on_this_thread, existence_proofs_on_this_thread,
-    forget_loaded_packs, fsck_existing, held_pack_files, init, maintain, maintain_with_pause,
-    maintenance_paused, open, open_exclusive, rewrite_metadata, set_cluster_max_raw,
-    set_consolidation_budget, set_inline_pack_limit, set_vacuum_min_pages, take_maintenance_due,
+    CasFaultPoint, CasLocation, FsckFindingCode, FsckOptions, MaintenanceOutcome, MetadataRewrite,
+    NativeCas, NativeScmReader, NativeScmRepository, RepositoryFaultPoint,
+    blocks_read_on_this_thread, existence_proofs_on_this_thread, forget_loaded_packs,
+    fsck_existing, held_pack_files, init, maintain, maintain_with_pause, maintenance_paused, open,
+    open_exclusive, rewrite_metadata, set_cluster_max_raw, set_consolidation_budget,
+    set_inline_pack_limit, set_vacuum_min_pages, take_maintenance_due,
 };
 use rusqlite::Connection;
 
 mod common;
-use common::{FailAt, TestRoot, assert_fsck_clean, copy_tree};
+use common::{FailAt, TestRoot, assert_fsck_clean};
 
 const MIB: usize = 1024 * 1024;
 
-/// `init` reads `LAYRS_STORE_FORMAT`; tests of this binary set it only
-/// under this lock.
-fn serial() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn create(root: &Path, label: &str, format: &str) {
-    let _guard = serial();
-    // These tests damage and count pack files: every pack is a file here.
-    // The inline packs of small batches (council s7 Q1) have tests of their
-    // own, which set the limit back.
+/// A new Store of which every pack is a file: these tests damage and count
+/// them. Tests of inline packs set the limit back.
+fn create(root: &Path, label: &str) {
     set_inline_pack_limit(root, Some(0));
-    // SAFETY: every reader of this variable in this binary holds `serial`.
-    unsafe { std::env::set_var("LAYRS_STORE_FORMAT", format) };
-    let opened = init(root, StoreId::parse(format!("store:{label}")).unwrap());
-    unsafe { std::env::remove_var("LAYRS_STORE_FORMAT") };
-    let opened = opened.unwrap();
-    assert_eq!(opened.format_version(), format.parse::<u32>().unwrap());
+    init(root, StoreId::parse(format!("store:{label}")).unwrap()).unwrap();
 }
 
 fn timestamp() -> Timestamp {
@@ -139,7 +126,7 @@ struct Lane {
 }
 
 fn dedup(objects: Vec<CanonicalObject>) -> Vec<CanonicalObject> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     objects
         .into_iter()
         .filter(|object| seen.insert(object.object_id()))
@@ -366,62 +353,61 @@ fn pack_counts(path: &Path) -> (u64, u64) {
     (word(16), word(24))
 }
 
-fn reader_answers(root: &Path, files: &[File], space: &SpaceId) -> Vec<String> {
+/// `files`, all the Store holds with their FileIds, are read back exactly
+/// and admitted to `space`.
+fn assert_answers(root: &Path, files: &[File], space: &SpaceId) {
     let store = open(root).unwrap();
     let reader = NativeScmReader::new(&store).unwrap();
-    let mut answers = Vec::new();
     for file in files {
         let id = file.manifest.file_id();
-        answers.push(format!(
-            "{} length={:?} manifests={:?} present={} admitted={:?} chunks={:?}",
-            file.name,
+        let same: Vec<&File> = files
+            .iter()
+            .filter(|other| other.manifest.file_id() == id)
+            .collect();
+        let manifests: BTreeSet<_> = same.iter().map(|file| file.manifest.id().clone()).collect();
+        let chunks: BTreeSet<_> = same
+            .iter()
+            .flat_map(|file| &file.chunks)
+            .map(|chunk| chunk.id().clone())
+            .collect();
+        assert_eq!(
             reader.file_length_metadata(id).unwrap(),
-            reader.file_manifest_ids_metadata(id).unwrap(),
-            reader.file_present_metadata(id).unwrap(),
-            NativeScmReader::admitted_manifests_metadata(&reader, [id], space).unwrap(),
+            Some(file.manifest.byte_length()),
+            "{}",
+            file.name
+        );
+        assert!(reader.file_present_metadata(id).unwrap());
+        let stored = reader.file_manifest_ids_metadata(id).unwrap();
+        assert_eq!(stored, manifests.iter().cloned().collect::<Vec<_>>());
+        let admitted = NativeScmReader::admitted_manifests_metadata(&reader, [id], space).unwrap();
+        assert!(manifests.contains(&admitted[id]), "{}", file.name);
+        assert_eq!(
             reader
                 .admitted_chunk_ids_of_files(space, [id], 100)
                 .unwrap(),
-        ));
-        answers.push(format!(
-            "manifest {:?} admitted={}",
+            Some(chunks)
+        );
+        let FileAvailability::Present(present) = reader.file_availability(id).unwrap() else {
+            panic!("{} is absent", file.name);
+        };
+        assert_eq!(present.verified_manifest_ids(), stored);
+        assert_eq!(
             reader
                 .get_file_manifest(file.manifest.id())
                 .unwrap()
-                .map(|m| m.id().clone()),
-            reader
-                .object_admitted_metadata(
-                    &StoreObjectId::FileManifest(file.manifest.id().clone()),
-                    space
-                )
-                .unwrap()
-        ));
+                .as_ref(),
+            Some(&file.manifest)
+        );
+        let manifest = StoreObjectId::FileManifest(file.manifest.id().clone());
+        assert!(reader.object_admitted_metadata(&manifest, space).unwrap());
         for chunk in &file.chunks {
+            assert_eq!(reader.get_chunk(chunk.id()).unwrap().as_ref(), Some(chunk));
+            assert!(reader.chunk_present_metadata(chunk.id()).unwrap());
             let object = StoreObjectId::ChunkRaw(chunk.id().clone());
-            answers.push(format!(
-                "chunk {} present={} read={} admitted={} admitted_to={}",
-                chunk.id(),
-                reader.chunk_present_metadata(chunk.id()).unwrap(),
-                reader.get_chunk(chunk.id()).unwrap().as_ref() == Some(chunk),
-                reader.object_admitted_metadata(&object, space).unwrap(),
-                reader.object_admitted_to_space(&object, space).unwrap(),
-            ));
+            assert!(reader.object_admitted_metadata(&object, space).unwrap());
+            assert!(reader.object_admitted_to_space(&object, space).unwrap());
         }
-        answers.push(format!(
-            "availability {:?}",
-            match reader.file_availability(id).unwrap() {
-                FileAvailability::Present(present) => present.verified_manifest_ids().to_vec(),
-                FileAvailability::Absent => Vec::new(),
-            }
-        ));
     }
-    answers
-}
-
-/// The pack version of a pack file (its header).
-fn pack_version(path: &Path) -> u32 {
-    let bytes = fs::read(path).unwrap();
-    u32::from_le_bytes(bytes[8..12].try_into().unwrap())
 }
 
 fn many(count: usize, recipe: Recipe) -> Vec<File> {
@@ -436,28 +422,26 @@ fn many(count: usize, recipe: Recipe) -> Vec<File> {
         .collect()
 }
 
-/// Format 7 keeps a small file as one `whole` record named by its FileId
-/// (council s13 Q5): a version 2 pack without a second digest, smaller than
-/// format 6's for the same content, read, admitted, closed and checked as
-/// format 6 answers.
+/// A small file kept whole is one record named by its FileId, without a
+/// second digest: a smaller pack than its v1 form's, answered alike.
 #[test]
-fn format_7_keeps_small_files_whole_in_smaller_packs() {
+fn small_files_kept_whole_make_smaller_packs() {
     let mut sizes = Vec::new();
-    for (format, recipe) in [("6", Recipe::Fixed), ("7", Recipe::Whole)] {
-        let root = TestRoot::new(&format!("whole-{format}"));
-        create(&root.0, &format!("whole-{format}"), format);
+    for recipe in [Recipe::Fixed, Recipe::Whole] {
+        let whole = matches!(recipe, Recipe::Whole);
+        let root = TestRoot::new("whole");
+        create(&root.0, "whole");
         let mut files = many(200, recipe);
-        // A file over 1 MiB keeps its chunks in both formats; a file of
-        // format 7 may still be v1 (received, or captured before).
+        // A file over 1 MiB is cut into chunks; a small one may still be v1
+        // (received, or captured from a VFS).
         let large: Vec<u8> = (0..(MIB + 300)).map(|i| (i * 7 % 253) as u8).collect();
         files.push(file("large.bin", &large, Recipe::Fixed));
-        files.push(file("v1.txt", b"a v1 file in any format", Recipe::Fixed));
+        files.push(file("v1.txt", b"a small v1 file", Recipe::Fixed));
         let (lane, batch) = Lane::begin("alpha", &files);
         NativeScmRepository::new(&root.0)
             .apply_batch(&batch)
             .unwrap();
         let [pack] = packs(&root.0).try_into().unwrap();
-        assert_eq!(pack_version(&pack), if format == "7" { 3 } else { 1 });
         sizes.push(fs::metadata(&pack).unwrap().len());
         let store = open(&root.0).unwrap();
         let reader = NativeScmReader::new(&store).unwrap();
@@ -471,7 +455,7 @@ fn format_7_keeps_small_files_whole_in_smaller_packs() {
             for chunk in &file.chunks {
                 let read = reader.get_chunk(chunk.id()).unwrap().unwrap();
                 assert_eq!(&read, chunk);
-                assert_eq!(read.is_whole(), format == "7" && file.name.starts_with('f'));
+                assert_eq!(read.is_whole(), whole && file.name.starts_with('f'));
             }
             assert_eq!(
                 reader.get_file_manifest(file.manifest.id()).unwrap(),
@@ -479,7 +463,7 @@ fn format_7_keeps_small_files_whole_in_smaller_packs() {
             );
         }
         // The v1 chunk of a whole file's bytes is not stored.
-        if format == "7" {
+        if whole {
             let v1 = Chunk::new(files[0].chunks[0].bytes().to_vec()).unwrap();
             assert!(reader.get_chunk(v1.id()).unwrap().is_none());
         }
@@ -499,7 +483,7 @@ fn format_7_keeps_small_files_whole_in_smaller_packs() {
 #[test]
 fn whole_records_survive_consolidation() {
     let root = TestRoot::new("whole-consolidation");
-    create(&root.0, "whole-consolidation", "7");
+    create(&root.0, "whole-consolidation");
     let mut files = vec![file("first.txt", b"first", Recipe::Whole)];
     let (mut lane, batch) = Lane::begin("alpha", &files);
     let mut repository = NativeScmRepository::new(&root.0);
@@ -519,16 +503,7 @@ fn whole_records_survive_consolidation() {
     }
     drop(repository);
     assert!(registered_packs(&root.0).len() < 8);
-    for pack in packs(&root.0) {
-        assert_eq!(pack_version(&pack), 3);
-    }
-    let answers = reader_answers(&root.0, &files, lane.space.id());
-    assert!(
-        answers
-            .iter()
-            .all(|answer| !answer.contains("admitted=false")),
-        "{answers:?}"
-    );
+    assert_answers(&root.0, &files, lane.space.id());
     assert_closure_matches(&root.0, &files, lane.space.id());
     assert_fsck_clean(&root.0);
 }
@@ -539,7 +514,7 @@ fn whole_records_survive_consolidation() {
 #[test]
 fn a_whole_and_a_v1_manifest_of_one_file_share_a_batch() {
     let root = TestRoot::new("whole-and-v1");
-    create(&root.0, "whole-and-v1", "7");
+    create(&root.0, "whole-and-v1");
     let whole = file("same.txt", b"the same bytes", Recipe::Whole);
     let v1 = file("same.txt", b"the same bytes", Recipe::Fixed);
     assert_eq!(whole.manifest.file_id(), v1.manifest.file_id());
@@ -589,53 +564,6 @@ fn a_whole_and_a_v1_manifest_of_one_file_share_a_batch() {
     assert_fsck_clean(&root.0);
 }
 
-/// A whole file belongs only in a Store of format 7, and a format 7 pack
-/// is never read by a Store that is not.
-#[test]
-fn whole_files_and_their_packs_stay_in_format_7() {
-    // A format 6 Store refuses a batch carrying a whole file.
-    let root = TestRoot::new("whole-in-6");
-    create(&root.0, "whole-in-6", "6");
-    let files = vec![file("a.txt", b"alpha", Recipe::Whole)];
-    let (_, batch) = Lane::begin("alpha", &files);
-    assert!(
-        NativeScmRepository::new(&root.0)
-            .apply_batch(&batch)
-            .is_err()
-    );
-    assert!(registered_packs(&root.0).is_empty());
-    // A format 7 Store whose marker is rewritten to format 6 reads its
-    // version 2 pack as corruption, never as format 6 content.
-    let root = TestRoot::new("whole-marker");
-    create(&root.0, "whole-marker", "7");
-    let (_, batch) = Lane::begin("alpha", &files);
-    NativeScmRepository::new(&root.0)
-        .apply_batch(&batch)
-        .unwrap();
-    let marker = root.0.join("FORMAT");
-    let text = fs::read_to_string(&marker).unwrap();
-    fs::write(
-        &marker,
-        text.replace("\"formatVersion\":7", "\"formatVersion\":6")
-            .replace("\"minReaderVersion\":7", "\"minReaderVersion\":6"),
-    )
-    .unwrap();
-    let store = open(&root.0).unwrap();
-    assert_eq!(store.format_version(), 6);
-    let reader = NativeScmReader::new(&store).unwrap();
-    // This process cached the pack while it wrote it.
-    assert!(reader.get_chunk(files[0].chunks[0].id()).is_err());
-    drop(reader);
-    drop(store);
-    // A copy elsewhere: the pack is loaded cold, from its file.
-    let cold = TestRoot::new("whole-marker-cold");
-    copy_tree(&root.0, &cold.0);
-    let store = open(&cold.0).unwrap();
-    assert_eq!(store.format_version(), 6);
-    let reader = NativeScmReader::new(&store).unwrap();
-    assert!(reader.get_chunk(files[0].chunks[0].id()).is_err());
-}
-
 /// A File kept whole in one pack and as a v1 file record in another (its
 /// v1 representation received after, or captured before): consolidation
 /// keeps both identities, in either order (council s16 r1).
@@ -644,7 +572,7 @@ fn a_whole_and_a_v1_record_of_one_file_consolidate_in_either_order() {
     for whole_first in [true, false] {
         let label = format!("mixed-{whole_first}");
         let root = TestRoot::new(&label);
-        create(&root.0, &label, "7");
+        create(&root.0, &label);
         let content = b"the same bytes, twice represented";
         let whole = file("whole.txt", content, Recipe::Whole);
         let v1 = file("v1.txt", content, Recipe::Fixed);
@@ -704,13 +632,7 @@ fn a_whole_and_a_v1_record_of_one_file_consolidate_in_either_order() {
         );
         drop(reader);
         drop(store);
-        let answers = reader_answers(&root.0, &files, lane.space.id());
-        assert!(
-            answers
-                .iter()
-                .all(|answer| !answer.contains("admitted=false")),
-            "{answers:?}"
-        );
+        assert_answers(&root.0, &files, lane.space.id());
         assert_closure_matches(&root.0, &files, lane.space.id());
         assert_fsck_clean(&root.0);
     }
@@ -722,16 +644,19 @@ fn a_whole_and_a_v1_record_of_one_file_consolidate_in_either_order() {
 #[test]
 fn a_whole_chunk_alone_or_replacing_a_damaged_record_gets_its_record() {
     let root = TestRoot::new("whole-alone");
-    create(&root.0, "whole-alone", "7");
+    create(&root.0, "whole-alone");
     let damaged = file(
         "damaged.txt",
         b"bytes whose block is damaged",
         Recipe::Whole,
     );
     let files = vec![damaged.clone()];
-    let (mut lane, batch) = Lane::begin("alpha", &files);
+    let (mut lane, batch) = Lane::begin("alpha", &[]);
     let mut repository = NativeScmRepository::new(&root.0);
     repository.apply_batch(&batch).unwrap();
+    // In a pack of its own: the block damaged holds no history.
+    let content = carrying("content", lane.space.id(), file_objects(&files), true);
+    repository.apply_batch(&content).unwrap();
     drop(repository);
     flip_located(
         &root.0,
@@ -787,7 +712,7 @@ fn a_whole_chunk_alone_or_replacing_a_damaged_record_gets_its_record() {
 #[test]
 fn a_v1_manifest_naming_a_whole_chunk_is_refused() {
     let root = TestRoot::new("v1-names-whole");
-    create(&root.0, "v1-names-whole", "7");
+    create(&root.0, "v1-names-whole");
     let whole = file("a.txt", b"alpha bytes", Recipe::Whole);
     let mut files = vec![whole.clone()];
     let (mut lane, batch) = Lane::begin("alpha", &files);
@@ -826,7 +751,7 @@ fn a_v1_manifest_naming_a_whole_chunk_is_refused() {
 #[test]
 fn a_whole_chunk_alone_and_the_v1_form_of_its_file_share_a_batch() {
     let root = TestRoot::new("whole-alone-v1");
-    create(&root.0, "whole-alone-v1", "7");
+    create(&root.0, "whole-alone-v1");
     let v1 = file("v1.txt", b"bytes in two forms at once", Recipe::Fixed);
     let whole = Chunk::whole(b"bytes in two forms at once".to_vec()).unwrap();
     let (lane, batch) = Lane::begin("alpha", std::slice::from_ref(&v1));
@@ -871,7 +796,7 @@ fn a_whole_chunk_alone_and_the_v1_form_of_its_file_share_a_batch() {
 #[test]
 fn an_external_whole_chunk_and_the_v1_form_of_its_file_share_a_batch() {
     let root = TestRoot::new("whole-external-v1");
-    create(&root.0, "whole-external-v1", "7");
+    create(&root.0, "whole-external-v1");
     let bytes = b"bytes whose whole record is damaged";
     let whole = file("whole.txt", bytes, Recipe::Whole);
     let (_lane, batch) = Lane::begin("alpha", std::slice::from_ref(&whole));
@@ -917,36 +842,6 @@ fn an_external_whole_chunk_and_the_v1_form_of_its_file_share_a_batch() {
     );
 }
 
-struct NoCasFault;
-impl CasFaultInjector for NoCasFault {
-    fn check(&self, _: CasFaultPoint) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-/// A Store that is not format 7 refuses a whole object on every write
-/// path, staging included (council s16 r1).
-#[test]
-fn a_store_before_format_7_refuses_to_stage_a_whole_object() {
-    let root = TestRoot::new("whole-stage-5");
-    create(&root.0, "whole-stage-5", "5");
-    let whole = file("a.txt", b"alpha", Recipe::Whole);
-    let exclusive = open_exclusive(&root.0).unwrap();
-    let cas = layrs_store_local::scm_v1::NativeCasWriter::with_fault_injector(
-        &exclusive,
-        Arc::new(NoCasFault),
-    )
-    .unwrap();
-    assert!(
-        cas.stage(&CanonicalObject::FileManifest(whole.manifest.clone()))
-            .is_err()
-    );
-    assert!(
-        cas.stage(&CanonicalObject::ChunkRaw(whole.chunks[0].clone()))
-            .is_err()
-    );
-}
-
 /// A batch carrying `objects`, admitted to `space` when `admit`.
 fn carrying(
     label: &str,
@@ -973,45 +868,34 @@ fn carrying(
 }
 
 /// The durable horizon (council s25): a batch's pack is registered before
-/// the batch is validated, and format 8 keeps no `objects` rows to tell its
-/// records from durable ones. A new Step whose parent is missing must still
+/// the batch is validated, so its records could be taken for durable ones. A
+/// new Step whose parent is missing must still
 /// be refused, not found in its own pack and taken as durable: admitted
 /// (the admission closure would refuse it too) or only carried (council
 /// s26 r1: then nothing but the Step's own validation looks at it).
 #[test]
 fn a_new_step_is_never_read_back_from_its_own_batch() {
-    for format in ["7", "8"] {
-        for admit in [true, false] {
-            let root = TestRoot::new("horizon");
-            create(&root.0, "horizon", format);
-            let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
-            let (lane, batch) = Lane::begin("horizon", &files);
-            let mut repository = NativeScmRepository::new(&root.0);
-            repository.apply_batch(&batch).unwrap();
-            let tree = Tree::new(vec![]).unwrap();
-            let missing =
-                layrs_core::scm::StepId::parse(format!("blake3:{}", "e".repeat(64))).unwrap();
-            let orphan = Step::new(vec![missing], tree.id().clone()).unwrap();
-            let objects = vec![
-                CanonicalObject::Tree(tree),
-                CanonicalObject::Step(orphan.clone()),
-            ];
-            let error = repository
-                .apply_batch(&carrying("horizon-orphan", lane.space.id(), objects, admit))
-                .unwrap_err();
-            assert_eq!(
-                error.code(),
-                "not_found",
-                "format {format}, admitted {admit}: {error:?}"
-            );
-            assert_eq!(
-                repository.get_step(orphan.id()).unwrap(),
-                None,
-                "format {format}"
-            );
-            drop(repository);
-            assert_fsck_clean(&root.0);
-        }
+    for admit in [true, false] {
+        let root = TestRoot::new("horizon");
+        create(&root.0, "horizon");
+        let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
+        let (lane, batch) = Lane::begin("horizon", &files);
+        let mut repository = NativeScmRepository::new(&root.0);
+        repository.apply_batch(&batch).unwrap();
+        let tree = Tree::new(vec![]).unwrap();
+        let missing = layrs_core::scm::StepId::parse(format!("blake3:{}", "e".repeat(64))).unwrap();
+        let orphan = Step::new(vec![missing], tree.id().clone()).unwrap();
+        let objects = vec![
+            CanonicalObject::Tree(tree),
+            CanonicalObject::Step(orphan.clone()),
+        ];
+        let error = repository
+            .apply_batch(&carrying("horizon-orphan", lane.space.id(), objects, admit))
+            .unwrap_err();
+        assert_eq!(error.code(), "not_found", "admitted {admit}: {error:?}");
+        assert_eq!(repository.get_step(orphan.id()).unwrap(), None);
+        drop(repository);
+        assert_fsck_clean(&root.0);
     }
 }
 
@@ -1019,20 +903,18 @@ fn a_new_step_is_never_read_back_from_its_own_batch() {
 /// receipt decides): the clock stays dense, as fsck checks (council s27).
 #[test]
 fn a_replay_takes_no_history_sequence() {
-    for format in ["7", "8"] {
-        let root = TestRoot::new("replay-sequence");
-        create(&root.0, "replay-sequence", format);
-        let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
-        let (mut lane, batch) = Lane::begin("replay-sequence", &files);
-        let mut repository = NativeScmRepository::new(&root.0);
-        repository.apply_batch(&batch).unwrap();
-        assert!(repository.apply_batch(&batch).unwrap().was_replay());
-        let capture = lane.capture(&files, vec![]);
-        repository.apply_batch(&capture).unwrap();
-        assert!(repository.apply_batch(&capture).unwrap().was_replay());
-        drop(repository);
-        assert_fsck_clean(&root.0);
-    }
+    let root = TestRoot::new("replay-sequence");
+    create(&root.0, "replay-sequence");
+    let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
+    let (mut lane, batch) = Lane::begin("replay-sequence", &files);
+    let mut repository = NativeScmRepository::new(&root.0);
+    repository.apply_batch(&batch).unwrap();
+    assert!(repository.apply_batch(&batch).unwrap().was_replay());
+    let capture = lane.capture(&files, vec![]);
+    repository.apply_batch(&capture).unwrap();
+    assert!(repository.apply_batch(&capture).unwrap().was_replay());
+    drop(repository);
+    assert_fsck_clean(&root.0);
 }
 
 /// Format 8: a replay is decided by its receipt, even when the pack holding
@@ -1041,7 +923,7 @@ fn a_replay_takes_no_history_sequence() {
 #[test]
 fn a_replay_beside_its_lost_history_pack_takes_no_sequence() {
     let root = TestRoot::new("replay-lost");
-    create(&root.0, "replay-lost", "8");
+    create(&root.0, "replay-lost");
     let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
     let (_lane, batch) = Lane::begin("replay-lost", &files);
     let mut repository = NativeScmRepository::new(&root.0);
@@ -1067,12 +949,11 @@ fn a_replay_beside_its_lost_history_pack_takes_no_sequence() {
 /// Phase 3e: the metadata database is rewritten (VACUUM) once it holds a
 /// quarter more pages than before its last rewrite, not before; an
 /// automatic run pauses after failures in a row, an explicit one does not;
-/// a Store of another format is never rewritten; receipts still replay and
-/// fsck stays clean.
+/// receipts still replay and fsck stays clean.
 #[test]
 fn the_metadata_is_rewritten_once_it_grew() {
     let root = TestRoot::new("vacuum");
-    create(&root.0, "vacuum", "8");
+    create(&root.0, "vacuum");
     set_vacuum_min_pages(&root.0, Some(1));
     let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
     let (mut lane, batch) = Lane::begin("vacuum", &files);
@@ -1158,23 +1039,9 @@ fn the_metadata_is_rewritten_once_it_grew() {
     drop(repository);
     set_vacuum_min_pages(&root.0, None);
     assert_fsck_clean(&root.0);
-    // A format 7 Store: never rewritten, no note.
-    let other = TestRoot::new("vacuum-7");
-    create(&other.0, "vacuum-7", "7");
-    set_vacuum_min_pages(&other.0, Some(1));
-    let (_lane, batch) = Lane::begin("vacuum-7", &files);
-    NativeScmRepository::new(&other.0)
-        .apply_batch(&batch)
-        .unwrap();
-    assert_eq!(
-        rewrite_metadata(&other.0, false).unwrap(),
-        MetadataRewrite::Unsupported
-    );
-    assert!(!other.0.join("metadata/metadata-rewritten").exists());
-    set_vacuum_min_pages(&other.0, None);
 }
 
-/// The format 8 receipt key of a transaction id that is not `transaction:`
+/// The receipt key of a transaction id that is not `transaction:`
 /// plus a canonical UUID (phase 3e): byte 0, then the id.
 fn text_receipt_key(id: &str) -> Vec<u8> {
     assert!(!id.contains('-') || !id.starts_with("transaction:") || id.len() != 48);
@@ -1185,9 +1052,9 @@ fn text_receipt_key(id: &str) -> Vec<u8> {
 /// its replay finds it, and fsck refuses the same id kept as text (a replay
 /// would never find it).
 #[test]
-fn format_8_keeps_uuid_transaction_keys_in_17_bytes() {
+fn uuid_transaction_keys_take_17_bytes() {
     let root = TestRoot::new("receipt-key");
-    create(&root.0, "receipt-key", "8");
+    create(&root.0, "receipt-key");
     let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
     let (_lane, batch) = Lane::begin("receipt-key", &files);
     let id = "transaction:6ccbc9ff-adb0-4197-9558-03206afcf1e5";
@@ -1290,7 +1157,7 @@ fn format_8_keeps_uuid_transaction_keys_in_17_bytes() {
         .unwrap();
     drop(connection);
     let report = fsck_existing(&root.0, FsckOptions::default()).unwrap();
-    let codes: std::collections::BTreeSet<&str> = report
+    let codes: BTreeSet<&str> = report
         .findings
         .iter()
         .map(|finding| finding.code.as_str())
@@ -1302,14 +1169,14 @@ fn format_8_keeps_uuid_transaction_keys_in_17_bytes() {
     );
 }
 
-/// Format 8 keeps compact receipts (phase 2c): a replay decodes them; another
+/// A replay decodes the stored receipt; another
 /// request digest is a replay mismatch even when the receipt does not decode; a
 /// receipt that does not decode exactly, or disagrees with the batch, is
 /// corruption.
 #[test]
-fn format_8_replays_from_compact_receipts_and_refuses_damaged_ones() {
+fn replays_decode_the_receipt_and_refuse_damaged_ones() {
     let root = TestRoot::new("compact-receipt");
-    create(&root.0, "compact-receipt", "8");
+    create(&root.0, "compact-receipt");
     let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
     let (_lane, batch) = Lane::begin("compact-receipt", &files);
     let mut repository = NativeScmRepository::new(&root.0);
@@ -1589,11 +1456,7 @@ fn replace_history_block(image: &mut [u8]) -> bool {
 
 /// The blocks of a pack v4 image holding records of `kind` (only the one
 /// of `key` when given), from its metadata.
-fn record_blocks(
-    image: &[u8],
-    kind: u8,
-    key: Option<&[u8; 32]>,
-) -> std::collections::BTreeSet<usize> {
+fn record_blocks(image: &[u8], kind: u8, key: Option<&[u8; 32]>) -> BTreeSet<usize> {
     read_pack(image)
         .1
         .into_iter()
@@ -1613,7 +1476,7 @@ fn a_replaced_history_block_of_the_same_geometry_is_refused() {
     // (inline packs, plain copy past the clustering bound)
     for (inline, plain) in [(false, false), (true, false), (false, true)] {
         let root = TestRoot::new("replaced-block");
-        create(&root.0, "replaced-block", "8");
+        create(&root.0, "replaced-block");
         // No batch consolidates until the block is damaged.
         set_consolidation_budget(&root.0, Some(1));
         if inline {
@@ -1882,7 +1745,7 @@ fn a_replaced_history_block_of_the_same_geometry_is_refused() {
 #[test]
 fn history_paging_decompresses_each_consolidated_block_once() {
     let root = TestRoot::new("paging-blocks");
-    create(&root.0, "paging-blocks", "8");
+    create(&root.0, "paging-blocks");
     set_consolidation_budget(&root.0, Some(1));
     let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
     let (mut lane, batch) = Lane::begin("paging-blocks", &files);
@@ -1992,7 +1855,7 @@ type BatchSpan = (String, (usize, usize), (usize, usize));
 /// registered packs hold, each once (a record written twice fails).
 fn consolidation_keeps_the_order_written(plain: bool) -> Vec<(u8, [u8; 32])> {
     let root = TestRoot::new("written-order");
-    create(&root.0, "written-order", "8");
+    create(&root.0, "written-order");
     if plain {
         set_cluster_max_raw(&root.0, Some(0));
     }
@@ -2086,8 +1949,7 @@ fn consolidation_keeps_the_order_written(plain: bool) -> Vec<(u8, [u8; 32])> {
     for name in registered_packs(&root.0) {
         let image = fs::read(root.0.join("objects/packs").join(&name)).unwrap();
         let (blocks, records) = read_pack(&image);
-        let mut kinds_of: std::collections::HashMap<usize, std::collections::BTreeSet<u8>> =
-            Default::default();
+        let mut kinds_of: std::collections::HashMap<usize, BTreeSet<u8>> = Default::default();
         for PackRecord {
             kind,
             key,
@@ -2199,7 +2061,7 @@ fn consolidation_keeps_the_order_written(plain: bool) -> Vec<(u8, [u8; 32])> {
 #[test]
 fn a_whole_read_of_a_batch_pack_decompresses_each_block_once() {
     let root = TestRoot::new("many-blocks");
-    create(&root.0, "many-blocks", "8");
+    create(&root.0, "many-blocks");
     let files: Vec<File> = (0..3000)
         .map(|n| {
             file(
@@ -2213,7 +2075,7 @@ fn a_whole_read_of_a_batch_pack_decompresses_each_block_once() {
     let mut repository = NativeScmRepository::new(&root.0);
     repository.apply_batch(&batch).unwrap();
     drop(repository);
-    let mut holding = std::collections::BTreeSet::new();
+    let mut holding = BTreeSet::new();
     for name in registered_packs(&root.0) {
         let image = fs::read(root.0.join("objects/packs").join(&name)).unwrap();
         for block in record_blocks(&image, 10, None) {
@@ -2254,7 +2116,7 @@ fn a_whole_read_of_a_batch_pack_decompresses_each_block_once() {
 #[test]
 fn rebuilding_keys_rows_stops_at_the_fsck_budget() {
     let root = TestRoot::new("keys-budget");
-    create(&root.0, "keys-budget", "8");
+    create(&root.0, "keys-budget");
     set_consolidation_budget(&root.0, Some(1));
     let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
     let (mut lane, batch) = Lane::begin("keys-budget", &files);
@@ -2364,49 +2226,39 @@ fn tree_codecs_of(root: &Path) -> Vec<u8> {
     codecs
 }
 
-/// Phase 3b (council s32): a format 8 Store writes its Tree records binary
-/// (codec 1); format 7 keeps them JCS (codec 0). A Tree put again is the
-/// copy already stored (compared in its binary form), not a second record.
+/// Tree records are binary (codec 1). A Tree put again is the copy already
+/// stored (compared in its binary form), not a second record.
 #[test]
-fn format_8_writes_binary_trees_and_reuses_them() {
-    for (format, codec) in [("7", 0_u8), ("8", 1_u8)] {
-        let root = TestRoot::new("tree-codec");
-        create(&root.0, "tree-codec", format);
-        let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
-        let (lane, batch) = Lane::begin("tree-codec", &files);
-        let mut repository = NativeScmRepository::new(&root.0);
-        repository.apply_batch(&batch).unwrap();
-        let codecs = tree_codecs_of(&root.0);
-        assert!(!codecs.is_empty(), "format {format}");
-        assert!(
-            codecs.iter().all(|found| *found == codec),
-            "format {format}: {codecs:?}"
-        );
-        let tree = batch
-            .canonical_objects()
-            .iter()
-            .find_map(|object| match object {
-                CanonicalObject::Tree(tree) => Some(tree.clone()),
-                _ => None,
-            })
-            .unwrap();
-        repository
-            .apply_batch(&carrying(
-                "tree-codec-again",
-                lane.space.id(),
-                vec![CanonicalObject::Tree(tree.clone())],
-                false,
-            ))
-            .unwrap();
-        assert_eq!(
-            tree_codecs_of(&root.0).len(),
-            codecs.len(),
-            "format {format}"
-        );
-        assert_eq!(repository.get_tree(tree.id()).unwrap(), Some(tree));
-        drop(repository);
-        assert_fsck_clean(&root.0);
-    }
+fn trees_are_stored_binary_and_reused() {
+    let root = TestRoot::new("tree-codec");
+    create(&root.0, "tree-codec");
+    let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
+    let (lane, batch) = Lane::begin("tree-codec", &files);
+    let mut repository = NativeScmRepository::new(&root.0);
+    repository.apply_batch(&batch).unwrap();
+    let codecs = tree_codecs_of(&root.0);
+    assert!(!codecs.is_empty());
+    assert!(codecs.iter().all(|found| *found == 1), "{codecs:?}");
+    let tree = batch
+        .canonical_objects()
+        .iter()
+        .find_map(|object| match object {
+            CanonicalObject::Tree(tree) => Some(tree.clone()),
+            _ => None,
+        })
+        .unwrap();
+    repository
+        .apply_batch(&carrying(
+            "tree-codec-again",
+            lane.space.id(),
+            vec![CanonicalObject::Tree(tree.clone())],
+            false,
+        ))
+        .unwrap();
+    assert_eq!(tree_codecs_of(&root.0).len(), codecs.len());
+    assert_eq!(repository.get_tree(tree.id()).unwrap(), Some(tree));
+    drop(repository);
+    assert_fsck_clean(&root.0);
 }
 
 /// Council s32: budgets charge a binary Tree's expanded size. A Tree of
@@ -2416,7 +2268,7 @@ fn format_8_writes_binary_trees_and_reuses_them() {
 #[test]
 fn fsck_charges_a_binary_tree_its_expanded_size() {
     let root = TestRoot::new("tree-expanded");
-    create(&root.0, "tree-expanded", "8");
+    create(&root.0, "tree-expanded");
     let (lane, batch) = Lane::begin("tree-expanded", &[]);
     let mut repository = NativeScmRepository::new(&root.0);
     repository.apply_batch(&batch).unwrap();
@@ -2475,7 +2327,7 @@ fn fsck_charges_a_binary_tree_its_expanded_size() {
 #[test]
 fn fsck_reads_a_binary_tree_through_its_sound_copy() {
     let root = TestRoot::new("tree-two-copies");
-    create(&root.0, "tree-two-copies", "8");
+    create(&root.0, "tree-two-copies");
     let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
     let (lane, batch) = Lane::begin("tree-two-copies", &files);
     let mut repository = NativeScmRepository::new(&root.0);
@@ -2540,7 +2392,7 @@ fn fsck_reads_a_binary_tree_through_its_sound_copy() {
 #[test]
 fn fsck_charges_every_copy_a_read_may_decode() {
     let root = TestRoot::new("tree-forged-copy");
-    create(&root.0, "tree-forged-copy", "8");
+    create(&root.0, "tree-forged-copy");
     let (lane, batch) = Lane::begin("tree-forged-copy", &[]);
     let mut repository = NativeScmRepository::new(&root.0);
     repository.apply_batch(&batch).unwrap();
@@ -2618,7 +2470,7 @@ fn fsck_charges_every_copy_a_read_may_decode() {
 #[test]
 fn fsck_reports_an_admitted_history_record() {
     let root = TestRoot::new("history-bit");
-    create(&root.0, "history-bit", "8");
+    create(&root.0, "history-bit");
     let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
     let (_lane, batch) = Lane::begin("history-bit", &files);
     let mut repository = NativeScmRepository::new(&root.0);
@@ -2674,7 +2526,7 @@ fn a_recovery_journal_names_a_stored_operation() {
         NativeRecovery, RecoveryId, RecoveryPathPlan, RecoveryPathRole, RecoveryPlan, RecoveryType,
     };
     let root = TestRoot::new("recovery-operation");
-    create(&root.0, "recovery-operation", "8");
+    create(&root.0, "recovery-operation");
     let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
     let (lane, batch) = Lane::begin("recovery-operation", &files);
     let mut repository = NativeScmRepository::new(&root.0);
@@ -2721,101 +2573,92 @@ fn a_recovery_journal_names_a_stored_operation() {
 /// history records' complete lookup, council s27).
 #[test]
 fn an_operation_id_keeps_its_payload() {
-    for format in ["7", "8"] {
-        let root = TestRoot::new("operation-payload");
-        create(&root.0, "operation-payload", format);
-        let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
-        let (lane, batch) = Lane::begin("operation-payload", &files);
-        let mut repository = NativeScmRepository::new(&root.0);
-        repository.apply_batch(&batch).unwrap();
-        let original = batch
-            .entity_records()
-            .iter()
-            .find_map(|record| match record {
-                EntityRecord::Operation(value) => Some(value.clone()),
-                _ => None,
-            })
-            .unwrap();
-        let other = Operation::new(
-            original.id().clone(),
-            lane.space.id().clone(),
-            vec![],
-            original.resulting_view_id().clone(),
-            OperationKind::Initialize,
-            "Another summary",
-            vec![],
-            None,
-            None,
-            timestamp(),
-            Metadata::empty(),
-        )
+    let root = TestRoot::new("operation-payload");
+    create(&root.0, "operation-payload");
+    let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
+    let (lane, batch) = Lane::begin("operation-payload", &files);
+    let mut repository = NativeScmRepository::new(&root.0);
+    repository.apply_batch(&batch).unwrap();
+    let original = batch
+        .entity_records()
+        .iter()
+        .find_map(|record| match record {
+            EntityRecord::Operation(value) => Some(value.clone()),
+            _ => None,
+        })
         .unwrap();
-        let conflicting = WriteBatch::new(
-            TransactionId::new("transaction:operation-payload-other").unwrap(),
-            vec![],
-            vec![EntityRecord::Operation(other)],
-            vec![],
-            vec![],
-        )
-        .unwrap();
-        assert!(
-            repository.apply_batch(&conflicting).is_err(),
-            "format {format}"
-        );
-        assert_eq!(
-            repository.get_operation(original.id()).unwrap(),
-            Some(original),
-            "format {format}"
-        );
-        drop(repository);
-        assert_fsck_clean(&root.0);
-    }
+    let other = Operation::new(
+        original.id().clone(),
+        lane.space.id().clone(),
+        vec![],
+        original.resulting_view_id().clone(),
+        OperationKind::Initialize,
+        "Another summary",
+        vec![],
+        None,
+        None,
+        timestamp(),
+        Metadata::empty(),
+    )
+    .unwrap();
+    let conflicting = WriteBatch::new(
+        TransactionId::new("transaction:operation-payload-other").unwrap(),
+        vec![],
+        vec![EntityRecord::Operation(other)],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    assert!(repository.apply_batch(&conflicting).is_err());
+    assert_eq!(
+        repository.get_operation(original.id()).unwrap(),
+        Some(original)
+    );
+    drop(repository);
+    assert_fsck_clean(&root.0);
 }
 
 /// fsck checks every reference those foreign keys guarded (council s26
-/// r1): a View naming a Layer whose row is gone is reported, in format 8
-/// as in format 7.
+/// r1): a View naming a Layer whose row is gone is reported.
 #[test]
 fn fsck_reports_a_view_naming_a_missing_layer() {
-    for format in ["7", "8"] {
-        let root = TestRoot::new("missing-layer");
-        create(&root.0, "missing-layer", format);
-        let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
-        let (lane, batch) = Lane::begin("missing-layer", &files);
-        let mut repository = NativeScmRepository::new(&root.0);
-        repository.apply_batch(&batch).unwrap();
-        drop(repository);
-        assert_fsck_clean(&root.0);
-        {
-            let connection = sql(&root.0);
-            connection.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
-            connection
-                .execute(
-                    "DELETE FROM layers WHERE layer_id=?1",
-                    [lane.layer.id().as_str()],
-                )
-                .unwrap();
-        }
-        let report = fsck_existing(&root.0, FsckOptions::default()).unwrap();
-        assert!(
-            report
-                .findings
-                .iter()
-                .any(|finding| finding.code == FsckFindingCode::ForeignKeyViolation),
-            "format {format}: {:#?}",
-            report.findings
-        );
+    let root = TestRoot::new("missing-layer");
+    create(&root.0, "missing-layer");
+    let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
+    let (lane, batch) = Lane::begin("missing-layer", &files);
+    let mut repository = NativeScmRepository::new(&root.0);
+    repository.apply_batch(&batch).unwrap();
+    drop(repository);
+    assert_fsck_clean(&root.0);
+    {
+        let connection = sql(&root.0);
+        connection.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        connection
+            .execute(
+                "DELETE FROM layers WHERE layer_id=?1",
+                [lane.layer.id().as_str()],
+            )
+            .unwrap();
     }
+    let report = fsck_existing(&root.0, FsckOptions::default()).unwrap();
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|finding| finding.code == FsckFindingCode::ForeignKeyViolation),
+        "{:#?}",
+        report.findings
+    );
 }
 
-/// Beside a lost pack, format 8's derived tables miss what it held: a Step
+/// Beside a lost pack, the audit's derived tables miss what it held: a Step
 /// parent, admission bits, the current View it held are unknown, not
 /// missing (council s26 r2). Either pack lost, fsck names only the pack.
 #[test]
-fn beside_a_lost_pack_format_8_reports_only_the_pack() {
+fn beside_a_lost_pack_fsck_reports_only_the_pack() {
     for lost in [0, 1] {
         let root = TestRoot::new("lost-history");
-        create(&root.0, "lost-history", "8");
+        create(&root.0, "lost-history");
         let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
         let (mut lane, batch) = Lane::begin("lost-history", &files);
         let first = Step::new(vec![], tree_of(&files).id().clone()).unwrap();
@@ -2842,13 +2685,13 @@ fn beside_a_lost_pack_format_8_reports_only_the_pack() {
     }
 }
 
-/// Format 8's admission projection is charged to fsck's budget as it is
+/// The admission projection is charged to fsck's budget as it is
 /// expanded: a small budget stops there, truncated, before any check
 /// (council s26 r2, r3).
 #[test]
 fn fsck_stops_the_admission_projection_at_its_budget() {
     let root = TestRoot::new("projection-budget");
-    create(&root.0, "projection-budget", "8");
+    create(&root.0, "projection-budget");
     let mut files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
     let (mut lane, batch) = Lane::begin("projection-budget", &files);
     let mut repository = NativeScmRepository::new(&root.0);
@@ -2886,7 +2729,7 @@ fn fsck_stops_the_admission_projection_at_its_budget() {
 #[test]
 fn a_record_carried_again_elsewhere_keeps_its_lost_admissions_unknown() {
     let root = TestRoot::new("lost-admission");
-    create(&root.0, "lost-admission", "8");
+    create(&root.0, "lost-admission");
     let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
     let (mut lane, batch) = Lane::begin("first", &files);
     let first = Step::new(vec![], tree_of(&files).id().clone()).unwrap();
@@ -2925,14 +2768,13 @@ fn a_record_carried_again_elsewhere_keeps_its_lost_admissions_unknown() {
     );
 }
 
-/// Beside a lost pack, format 8 has no `objects` row to answer for a record
-/// whose only copy was there: a reader cannot tell it present (an error,
-/// never a guess) and a writer does not count it (council s26 r1, fail
-/// closed; format 7 still answers from its row).
+/// Beside a lost pack, nothing answers for a record whose only copy was
+/// there: a reader cannot tell it present (an error, never a guess) and a
+/// writer does not count it.
 #[test]
-fn beside_a_lost_pack_format_8_does_not_answer_from_rows() {
+fn a_record_of_a_lost_pack_is_an_error_to_a_reader_and_absent_to_a_writer() {
     let root = TestRoot::new("lost-rows");
-    create(&root.0, "lost-rows", "8");
+    create(&root.0, "lost-rows");
     let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
     let (mut lane, batch) = Lane::begin("lost-rows", &files);
     let first_tree = tree_of(&files);
@@ -2971,7 +2813,7 @@ fn beside_a_lost_pack_format_8_does_not_answer_from_rows() {
 #[test]
 fn a_step_with_new_content_proves_its_other_files_by_existence() {
     let root = TestRoot::new("existence-step");
-    create(&root.0, "existence-step", "6");
+    create(&root.0, "existence-step");
     let mut files = vec![
         file("a.txt", b"alpha", Recipe::Fixed),
         file("b.txt", b"beta", Recipe::Fixed),
@@ -2992,33 +2834,30 @@ fn a_step_with_new_content_proves_its_other_files_by_existence() {
 }
 
 /// In a folder of many files, the parent Step's Tree proves the files a
-/// Step keeps, in every format; one it does not name is still asked for.
+/// Step keeps; one it does not name is still asked for.
 #[test]
 fn a_step_in_a_large_folder_is_proven_by_its_parent_tree() {
-    for format in ["5", "6", "8"] {
-        let label = format!("parent-tree-{format}");
-        let root = TestRoot::new(&label);
-        create(&root.0, &label, format);
-        let mut files = many(40, Recipe::Fixed);
-        let (mut lane, batch) = Lane::begin("alpha", &files);
-        let mut repository = NativeScmRepository::new(&root.0);
-        repository.apply_batch(&batch).unwrap();
-        let first = Step::new(vec![], tree_of(&files).id().clone()).unwrap();
-        files[7] = file(&files[7].name, b"edited", Recipe::Fixed);
-        let carried = file_objects(&files[7..8]);
-        let batch = lane.capture_on(&files, carried, vec![first.id().clone()]);
-        let before = existence_proofs_on_this_thread();
-        repository.apply_batch(&batch).unwrap();
-        assert_eq!(existence_proofs_on_this_thread() - before, 39);
-        // A File no Store object holds, beside 39 its parent proves.
-        let second = Step::new(vec![first.id().clone()], tree_of(&files).id().clone()).unwrap();
-        files[9] = file(&files[9].name, b"never stored", Recipe::Fixed);
-        let batch = lane.capture_on(&files, Vec::new(), vec![second.id().clone()]);
-        assert!(matches!(
-            repository.apply_batch(&batch),
-            Err(StoreError::AdmissionRejected { .. })
-        ));
-    }
+    let root = TestRoot::new("parent-tree");
+    create(&root.0, "parent-tree");
+    let mut files = many(40, Recipe::Fixed);
+    let (mut lane, batch) = Lane::begin("alpha", &files);
+    let mut repository = NativeScmRepository::new(&root.0);
+    repository.apply_batch(&batch).unwrap();
+    let first = Step::new(vec![], tree_of(&files).id().clone()).unwrap();
+    files[7] = file(&files[7].name, b"edited", Recipe::Fixed);
+    let carried = file_objects(&files[7..8]);
+    let batch = lane.capture_on(&files, carried, vec![first.id().clone()]);
+    let before = existence_proofs_on_this_thread();
+    repository.apply_batch(&batch).unwrap();
+    assert_eq!(existence_proofs_on_this_thread() - before, 39);
+    // A File no Store object holds, beside 39 its parent proves.
+    let second = Step::new(vec![first.id().clone()], tree_of(&files).id().clone()).unwrap();
+    files[9] = file(&files[9].name, b"never stored", Recipe::Fixed);
+    let batch = lane.capture_on(&files, Vec::new(), vec![second.id().clone()]);
+    assert!(matches!(
+        repository.apply_batch(&batch),
+        Err(StoreError::AdmissionRejected { .. })
+    ));
 }
 
 /// The Files the bitmaps prove closed (council s13 Q2) are exactly those
@@ -3030,7 +2869,7 @@ fn assert_closure_matches(root: &Path, files: &[File], space: &SpaceId) {
     let closed = reader
         .files_durably_closed_metadata(ids.iter().copied(), space)
         .unwrap();
-    let exact: std::collections::BTreeSet<FileId> =
+    let exact: BTreeSet<FileId> =
         NativeScmReader::admitted_manifests_metadata(&reader, ids.iter().copied(), space)
             .unwrap()
             .into_keys()
@@ -3059,21 +2898,14 @@ fn sizes_files() -> Vec<File> {
 #[test]
 fn content_round_trips_through_packs_file_records_and_loose_objects() {
     let root = TestRoot::new("round");
-    create(&root.0, "round", "6");
+    create(&root.0, "round");
     let files = sizes_files();
     let (lane, batch) = Lane::begin("round", &files);
     NativeScmRepository::new(&root.0)
         .apply_batch(&batch)
         .unwrap();
 
-    // No content row in SQLite; one registered pack; loose records > 1 MiB.
-    assert_eq!(
-        count(
-            &root.0,
-            "SELECT count(*) FROM objects WHERE object_kind IN ('chunk_raw','file_manifest')"
-        ),
-        0
-    );
+    // One registered pack; loose records over 1 MiB.
     assert_eq!(registered_packs(&root.0).len(), 1);
     assert_eq!(packs(&root.0).len(), 1);
     // Single-chunk Files of a carried recipe up to 1 MiB are file records:
@@ -3086,19 +2918,6 @@ fn content_round_trips_through_packs_file_records_and_loose_objects() {
         count(&root.0, "SELECT count(*) FROM space_pack_admissions") == 1,
         "one bitmap for (Space, pack)"
     );
-    for table in [
-        "file_availability",
-        "file_manifests",
-        "file_manifest_chunks",
-    ] {
-        assert_eq!(
-            count(
-                &root.0,
-                &format!("SELECT count(*) FROM sqlite_schema WHERE name='{table}'")
-            ),
-            0
-        );
-    }
 
     let repository = NativeScmRepository::new(&root.0);
     for file in &files {
@@ -3161,34 +2980,30 @@ fn content_round_trips_through_packs_file_records_and_loose_objects() {
 }
 
 #[test]
-fn format_5_and_format_6_answer_the_same_batch_sequence_alike() {
+fn a_later_batch_reusing_content_keeps_every_answer() {
     let files = sizes_files();
     let more = vec![
         file("added", b"added later", Recipe::Fixed),
         files[2].clone(),
         file("alt", b"x", Recipe::Single),
     ];
-    let mut answers = Vec::new();
-    for format in ["5", "6"] {
-        let root = TestRoot::new(&format!("differential-{format}"));
-        create(&root.0, "differential", format);
-        let (mut lane, batch) = Lane::begin("differential", &files);
-        let mut repository = NativeScmRepository::new(&root.0);
-        repository.apply_batch(&batch).unwrap();
-        let carried = file_objects(&more);
-        let batch = lane.capture(&more, carried);
-        repository.apply_batch(&batch).unwrap();
-        let all: Vec<File> = files.iter().chain(&more).cloned().collect();
-        answers.push(reader_answers(&root.0, &all, lane.space.id()));
-        assert_fsck_clean(&root.0);
-    }
-    assert_eq!(answers[0], answers[1]);
+    let root = TestRoot::new("differential");
+    create(&root.0, "differential");
+    let (mut lane, batch) = Lane::begin("differential", &files);
+    let mut repository = NativeScmRepository::new(&root.0);
+    repository.apply_batch(&batch).unwrap();
+    let carried = file_objects(&more);
+    let batch = lane.capture(&more, carried);
+    repository.apply_batch(&batch).unwrap();
+    let all: Vec<File> = files.iter().chain(&more).cloned().collect();
+    assert_answers(&root.0, &all, lane.space.id());
+    assert_fsck_clean(&root.0);
 }
 
 #[test]
 fn spaces_sharing_bytes_keep_exact_admissions_and_bitmaps_only_grow() {
     let root = TestRoot::new("spaces");
-    create(&root.0, "spaces", "6");
+    create(&root.0, "spaces");
     let shared = file("shared.txt", b"the same bytes", Recipe::Fixed);
     let other = file("other.txt", b"only in A", Recipe::Fixed);
     let (lane_a, batch) = Lane::begin("alpha", &[shared.clone(), other.clone()]);
@@ -3316,7 +3131,7 @@ fn spaces_sharing_bytes_keep_exact_admissions_and_bitmaps_only_grow() {
 #[test]
 fn alternative_manifests_of_one_file_and_a_shared_chunk_resolve_exactly() {
     let root = TestRoot::new("alternatives");
-    create(&root.0, "alternatives", "6");
+    create(&root.0, "alternatives");
     let bytes = b"one file, two recipes".to_vec();
     let fixed = file("fixed", &bytes, Recipe::Fixed);
     let single = file("single", &bytes, Recipe::Single);
@@ -3418,7 +3233,7 @@ fn crash_points_leave_the_old_state_and_orphan_packs_are_never_present() {
     ];
     for index in 0..cas_points.len() + repository_points.len() {
         let root = TestRoot::new("crash");
-        create(&root.0, "crash", "6");
+        create(&root.0, "crash");
         let (lane, batch) = Lane::begin("crash", &files);
         let mut faulty = if index < cas_points.len() {
             NativeScmRepository::with_cas_fault_injector(
@@ -3506,7 +3321,7 @@ fn flip(path: &Path, at: u64) {
 #[test]
 fn a_damaged_block_fails_only_its_records_and_scrub_names_them() {
     let root = TestRoot::new("block");
-    create(&root.0, "block", "6");
+    create(&root.0, "block");
     // Two blocks: the first holds small records, the second a 20 KiB one.
     let small = file("small.txt", b"small record", Recipe::Fixed);
     let big = file("big.txt", &vec![b'q'; 20 * 1024], Recipe::Fixed);
@@ -3561,7 +3376,7 @@ fn a_damaged_block_fails_only_its_records_and_scrub_names_them() {
 #[test]
 fn damaged_metadata_or_a_digest_mismatch_is_corruption_never_absence() {
     let root = TestRoot::new("digest");
-    create(&root.0, "digest", "6");
+    create(&root.0, "digest");
     let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
     let (lane, batch) = Lane::begin("digest", &files);
     NativeScmRepository::new(&root.0)
@@ -3617,10 +3432,7 @@ fn damaged_metadata_or_a_digest_mismatch_is_corruption_never_absence() {
     assert!(
         !report.findings.iter().any(|finding| matches!(
             finding.code,
-            FsckFindingCode::TreeClosureBroken
-                | FsckFindingCode::AdmissionClosureBroken
-                | FsckFindingCode::ObjectEdgeMismatch
-                | FsckFindingCode::MissingCasObject
+            FsckFindingCode::TreeClosureBroken | FsckFindingCode::AdmissionClosureBroken
         )),
         "{:#?}",
         report.findings
@@ -3633,15 +3445,8 @@ fn damaged_metadata_or_a_digest_mismatch_is_corruption_never_absence() {
 /// is still an error, and a row that does not check excludes nothing.
 #[test]
 fn keys_rows_answer_exactly_beside_a_lost_pack() {
-    // Format 8 too: its records have no `objects` rows (council s26 r1).
-    for format in ["7", "8"] {
-        keys_rows_answer_exactly_beside_a_lost_pack_in(format);
-    }
-}
-
-fn keys_rows_answer_exactly_beside_a_lost_pack_in(format: &str) {
     let root = TestRoot::new("keys");
-    create(&root.0, "keys", format);
+    create(&root.0, "keys");
     let kept = vec![file("kept.txt", b"kept bytes", Recipe::Whole)];
     let (mut lane, batch) = Lane::begin("keys", &kept);
     let mut repository = NativeScmRepository::new(&root.0);
@@ -3713,7 +3518,7 @@ fn keys_rows_answer_exactly_beside_a_lost_pack_in(format: &str) {
 #[test]
 fn beside_a_lost_pack_a_writer_needs_readable_evidence() {
     let root = TestRoot::new("evidence");
-    create(&root.0, "evidence", "7");
+    create(&root.0, "evidence");
     let half = 512 * 1024;
     let shared = vec![0xa_u8; half];
     let first = file(
@@ -3749,11 +3554,11 @@ fn beside_a_lost_pack_a_writer_needs_readable_evidence() {
             .is_empty()
     );
     let tree = StoreObjectId::Tree(first_tree.id().clone());
-    assert!(reader.tree_present_metadata(first_tree.id()).unwrap());
+    assert!(reader.tree_present_metadata(first_tree.id()).is_err());
     assert!(
         reader
             .object_admitted_metadata(&tree, lane.space.id())
-            .unwrap()
+            .is_err()
     );
     let writer = NativeScmReader::new(&store)
         .unwrap()
@@ -3817,15 +3622,8 @@ fn beside_a_lost_pack_a_writer_needs_readable_evidence() {
 /// File again.
 #[test]
 fn a_durable_tree_does_not_prove_content_lost_with_its_pack() {
-    // Format 8 too: its records have no `objects` rows (council s26 r1).
-    for format in ["7", "8"] {
-        a_durable_tree_does_not_prove_content_lost_with_its_pack_in(format);
-    }
-}
-
-fn a_durable_tree_does_not_prove_content_lost_with_its_pack_in(format: &str) {
     let root = TestRoot::new("induction");
-    create(&root.0, "induction", format);
+    create(&root.0, "induction");
     let lost = file("lost.txt", b"content only in the lost pack", Recipe::Whole);
     let (lane, batch) = Lane::begin("induction", &[]);
     let mut repository = NativeScmRepository::new(&root.0);
@@ -3886,15 +3684,8 @@ fn a_durable_tree_does_not_prove_content_lost_with_its_pack_in(format: &str) {
 /// only that pack held is accepted when everything it carries is provable.
 #[test]
 fn a_lost_content_only_pack_does_not_block_an_unrelated_step() {
-    // Format 8 too: its records have no `objects` rows (council s26 r1).
-    for format in ["7", "8"] {
-        a_lost_content_only_pack_does_not_block_an_unrelated_step_in(format);
-    }
-}
-
-fn a_lost_content_only_pack_does_not_block_an_unrelated_step_in(format: &str) {
     let root = TestRoot::new("history");
-    create(&root.0, "history", format);
+    create(&root.0, "history");
     let old = file("old.txt", b"old content in a lost pack", Recipe::Whole);
     let (mut lane, batch) = Lane::begin("history", &[]);
     let mut repository = NativeScmRepository::new(&root.0);
@@ -3949,16 +3740,8 @@ fn a_lost_content_only_pack_does_not_block_an_unrelated_step_in(format: &str) {
 /// consolidated by a batch (council s17, B2a), each of `files` captured in
 /// its own batch.
 fn store_of_unmerged_packs(label: &str, count: usize) -> (TestRoot, Lane, Vec<File>) {
-    store_of_unmerged_packs_in(label, count, "7")
-}
-
-fn store_of_unmerged_packs_in(
-    label: &str,
-    count: usize,
-    format: &str,
-) -> (TestRoot, Lane, Vec<File>) {
     let root = TestRoot::new(label);
-    create(&root.0, label, format);
+    create(&root.0, label);
     set_consolidation_budget(&root.0, Some(1));
     let (mut lane, batch) = Lane::begin(label, &[]);
     let mut repository = NativeScmRepository::new(&root.0);
@@ -3998,52 +3781,34 @@ fn maintenance_leftovers(root: &Path) -> usize {
 }
 
 /// A Tree larger than a record of 1 MiB (a folder of about 8,000 entries)
-/// stays in its pack, compressed, in format 7 (packs version 3, council
-/// s20); format 6 still keeps it as a loose file.
+/// stays in its pack, compressed.
 #[test]
-fn a_large_tree_stays_in_the_pack_in_format_7() {
-    for format in ["7", "6"] {
-        let label = format!("large-tree-{format}");
-        let root = TestRoot::new(&label);
-        create(&root.0, &label, format);
-        let files: Vec<File> = (0..8_000)
-            .map(|n| {
-                file(
-                    &format!("f{n:05}.txt"),
-                    format!("small file {n}").as_bytes(),
-                    if format == "7" {
-                        Recipe::Whole
-                    } else {
-                        Recipe::Fixed
-                    },
-                )
-            })
-            .collect();
-        let tree = tree_of(&files);
-        assert!(tree.canonical_payload().unwrap().len() > MIB);
-        let (_lane, batch) = Lane::begin(&label, &files);
-        NativeScmRepository::new(&root.0)
-            .apply_batch(&batch)
-            .unwrap();
-        let loose_trees = fs::read_dir(root.0.join("objects/tree"))
-            .map(|entries| entries.count())
-            .unwrap_or(0);
-        if format == "7" {
-            assert_eq!(loose_trees, 0, "a loose Tree in format 7");
-            for pack in packs(&root.0) {
-                assert_eq!(pack_version(&pack), 3);
-            }
-        } else {
-            assert!(loose_trees > 0, "format 6 keeps a large Tree loose");
-        }
-        forget_loaded_packs();
-        let store = open(&root.0).unwrap();
-        let reader = NativeScmReader::new(&store).unwrap();
-        assert_eq!(reader.get_tree(tree.id()).unwrap().as_ref(), Some(&tree));
-        drop(reader);
-        drop(store);
-        assert_fsck_clean(&root.0);
-    }
+fn a_large_tree_stays_in_its_pack() {
+    let root = TestRoot::new("large-tree");
+    create(&root.0, "large-tree");
+    let files: Vec<File> = (0..8_000)
+        .map(|n| {
+            file(
+                &format!("f{n:05}.txt"),
+                format!("small file {n}").as_bytes(),
+                Recipe::Whole,
+            )
+        })
+        .collect();
+    let tree = tree_of(&files);
+    assert!(tree.canonical_payload().unwrap().len() > MIB);
+    let (_lane, batch) = Lane::begin("large-tree", &files);
+    NativeScmRepository::new(&root.0)
+        .apply_batch(&batch)
+        .unwrap();
+    assert_eq!(count(&root.0, "SELECT count(*) FROM loose_objects"), 0);
+    forget_loaded_packs();
+    let store = open(&root.0).unwrap();
+    let reader = NativeScmReader::new(&store).unwrap();
+    assert_eq!(reader.get_tree(tree.id()).unwrap().as_ref(), Some(&tree));
+    drop(reader);
+    drop(store);
+    assert_fsck_clean(&root.0);
 }
 
 /// A maintenance pass writes the pack files batches leave out into one,
@@ -4052,13 +3817,7 @@ fn a_large_tree_stays_in_the_pack_in_format_7() {
 /// is clean, and a second pass has nothing to do.
 #[test]
 fn maintenance_consolidates_the_packs_batches_leave_out() {
-    for format in ["7", "8"] {
-        maintenance_consolidates_the_packs_batches_leave_out_in(format);
-    }
-}
-
-fn maintenance_consolidates_the_packs_batches_leave_out_in(format: &str) {
-    let (root, lane, files) = store_of_unmerged_packs_in("maintenance", 7, format);
+    let (root, lane, files) = store_of_unmerged_packs("maintenance", 7);
     let before = registered_packs(&root.0).len();
     let MaintenanceOutcome::Consolidated { packs } = maintain(&root.0).unwrap() else {
         panic!("nothing consolidated");
@@ -4298,13 +4057,7 @@ fn maintenance_waits_for_a_busy_store_to_publish() {
 /// pass is `Abandoned` and the next goes on).
 #[test]
 fn maintenance_goes_on_past_damaged_candidates() {
-    for format in ["7", "8"] {
-        maintenance_goes_on_past_damaged_candidates_in(format);
-    }
-}
-
-fn maintenance_goes_on_past_damaged_candidates_in(format: &str) {
-    let (root, lane, files) = store_of_unmerged_packs_in("maintenance-damaged", 7, format);
+    let (root, lane, files) = store_of_unmerged_packs("maintenance-damaged", 7);
     let rows: Vec<(i64, Vec<u8>)> = {
         let connection = sql(&root.0);
         let mut statement = connection
@@ -4397,7 +4150,7 @@ fn maintenance_runs_one_pass_at_a_time_and_cleans_a_crashed_one() {
 #[test]
 fn fsck_reports_a_missing_or_altered_keys_row() {
     let root = TestRoot::new("keys-fsck");
-    create(&root.0, "keys-fsck", "7");
+    create(&root.0, "keys-fsck");
     let files = vec![
         file("a.txt", b"alpha", Recipe::Whole),
         file("b.txt", b"beta beta", Recipe::Fixed),
@@ -4432,7 +4185,7 @@ fn fsck_reports_a_missing_or_altered_keys_row() {
 #[test]
 fn a_corrupt_file_record_fails_its_chunk_but_not_its_metadata() {
     let root = TestRoot::new("record");
-    create(&root.0, "record", "6");
+    create(&root.0, "record");
     let files = vec![file("a.txt", b"file record bytes", Recipe::Fixed)];
     let (_lane, batch) = Lane::begin("record", &files);
     NativeScmRepository::new(&root.0)
@@ -4459,40 +4212,9 @@ fn a_corrupt_file_record_fails_its_chunk_but_not_its_metadata() {
 }
 
 #[test]
-fn format_6_stores_reopen_and_refuse_a_v2_database() {
-    let root = TestRoot::new("reopen");
-    create(&root.0, "reopen", "6");
-    let store = open(&root.0).unwrap();
-    assert_eq!(store.format_version(), 6);
-    drop(store);
-    let version: u32 = sql(&root.0)
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(version, 3);
-    let page_size: u32 = sql(&root.0)
-        .query_row("PRAGMA page_size", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(page_size, 1024);
-    // A format 5 Store keeps its v2 database.
-    let five = TestRoot::new("reopen5");
-    create(&five.0, "reopen", "5");
-    let version: u32 = sql(&five.0)
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(version, 2);
-    // Swapping the databases is refused both ways.
-    fs::copy(
-        five.0.join("metadata/layrs.sqlite3"),
-        root.0.join("metadata/layrs.sqlite3"),
-    )
-    .unwrap();
-    assert!(open(&root.0).is_err());
-}
-
-#[test]
 fn a_replayed_batch_registers_nothing_new() {
     let root = TestRoot::new("replay");
-    create(&root.0, "replay", "6");
+    create(&root.0, "replay");
     let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
     let (_lane, batch) = Lane::begin("replay", &files);
     let mut repository = NativeScmRepository::new(&root.0);
@@ -4509,7 +4231,7 @@ fn a_replayed_batch_registers_nothing_new() {
 #[test]
 fn streamed_chunks_become_file_records_and_stay_atomic() {
     let root = TestRoot::new("streamed");
-    create(&root.0, "streamed", "6");
+    create(&root.0, "streamed");
     let small = file("small.txt", b"streamed small file", Recipe::Fixed);
     let large = file("large.bin", &vec![9_u8; MIB + 5], Recipe::Single);
     let files = vec![small.clone(), large.clone()];
@@ -4616,7 +4338,7 @@ fn flip_located(root: &Path, object: &StoreObjectId) -> PathBuf {
 #[test]
 fn audits_reread_pack_metadata_damaged_after_this_process_cached_it() {
     let root = TestRoot::new("stale-cache");
-    create(&root.0, "stale-cache", "6");
+    create(&root.0, "stale-cache");
     let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
     let (_lane, batch) = Lane::begin("stale-cache", &files);
     NativeScmRepository::new(&root.0)
@@ -4653,7 +4375,7 @@ fn audits_reread_pack_metadata_damaged_after_this_process_cached_it() {
 #[test]
 fn fsck_reports_a_damaged_copy_that_a_sound_duplicate_hides() {
     let root = TestRoot::new("duplicate");
-    create(&root.0, "duplicate", "6");
+    create(&root.0, "duplicate");
     let shared = file("shared.txt", b"bytes stored twice", Recipe::Fixed);
     let (_alpha, batch) = Lane::begin("alpha", std::slice::from_ref(&shared));
     let mut repository = NativeScmRepository::new(&root.0);
@@ -4694,144 +4416,103 @@ fn fsck_reports_a_damaged_copy_that_a_sound_duplicate_hides() {
     );
 }
 
-#[test]
-fn format_6_writers_refuse_unregistered_single_object_publication() {
-    let root = TestRoot::new("unregistered");
-    create(&root.0, "unregistered", "6");
-    let exclusive = open_exclusive(&root.0).unwrap();
-    let cas = NativeCas::open_exclusive(&exclusive).unwrap();
-    let chunk = CanonicalObject::ChunkRaw(Chunk::new(b"lone".to_vec()).unwrap());
-    assert_eq!(cas.put(&chunk), Err(CasError::UnsupportedPublication));
-    assert!(matches!(
-        cas.stage(&chunk),
-        Err(CasError::UnsupportedPublication)
-    ));
-    drop(cas);
-    drop(exclusive);
-    assert!(packs(&root.0).is_empty());
-}
-
 /// ADR 0028, section 6: past six registered packs, the smallest are written
 /// into one; every object stays readable and every Space admits exactly
-/// what it admitted (compared with format 5 on the same batches, and for a
-/// Space admitting only a shared chunk); retired files are removed.
+/// what it admitted (one of them only a shared chunk); retired files are
+/// removed.
 #[test]
 fn small_packs_are_consolidated_and_every_admission_is_kept() {
     let shared = file("shared.txt", b"the same bytes", Recipe::Fixed);
-    let mut answers = Vec::new();
-    for format in ["5", "6"] {
-        let root = TestRoot::new(&format!("consolidation-{format}"));
-        create(&root.0, "consolidation", format);
-        let mut files = vec![shared.clone(), file("alt", b"x", Recipe::Single)];
-        let (mut lane, batch) = Lane::begin("alpha", &files);
-        let mut repository = NativeScmRepository::new(&root.0);
-        repository.apply_batch(&batch).unwrap();
-        // Space B admits only the shared chunk (in A's first pack).
-        let (lane_b, batch) = Lane::begin("beta", &[]);
-        repository.apply_batch(&batch).unwrap();
-        let chunk = shared.chunks[0].clone();
-        repository
-            .apply_batch(
-                &WriteBatch::new(
-                    TransactionId::new("transaction:beta-chunk").unwrap(),
-                    vec![CanonicalObject::ChunkRaw(chunk.clone())],
-                    vec![],
-                    vec![SpaceObjectAdmission::new(
-                        lane_b.space.id().clone(),
-                        StoreObjectId::ChunkRaw(chunk.id().clone()),
-                    )],
-                    vec![],
-                )
-                .unwrap(),
+    let root = TestRoot::new("consolidation");
+    create(&root.0, "consolidation");
+    let mut files = vec![shared.clone(), file("alt", b"x", Recipe::Single)];
+    let (mut lane, batch) = Lane::begin("alpha", &files);
+    let mut repository = NativeScmRepository::new(&root.0);
+    repository.apply_batch(&batch).unwrap();
+    // Space B admits only the shared chunk (in A's first pack).
+    let (lane_b, batch) = Lane::begin("beta", &[]);
+    repository.apply_batch(&batch).unwrap();
+    let chunk = shared.chunks[0].clone();
+    repository
+        .apply_batch(
+            &WriteBatch::new(
+                TransactionId::new("transaction:beta-chunk").unwrap(),
+                vec![CanonicalObject::ChunkRaw(chunk.clone())],
+                vec![],
+                vec![SpaceObjectAdmission::new(
+                    lane_b.space.id().clone(),
+                    StoreObjectId::ChunkRaw(chunk.id().clone()),
+                )],
+                vec![],
             )
+            .unwrap(),
+        )
+        .unwrap();
+    let b_rows = |root: &Path| -> Vec<i64> {
+        let connection = sql(root);
+        let mut statement = connection
+            .prepare("SELECT pack_seq FROM space_pack_admissions WHERE space_id=?1")
             .unwrap();
-        let b_rows = |root: &Path| -> Vec<i64> {
-            let connection = sql(root);
-            let mut statement = connection
-                .prepare("SELECT pack_seq FROM space_pack_admissions WHERE space_id=?1")
-                .unwrap();
-            statement
-                .query_map([lane_b.space.id().as_str()], |row| row.get(0))
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap()
-        };
-        let b_before = if format == "6" {
-            b_rows(&root.0)
-        } else {
-            Vec::new()
-        };
-        let mut most = 0;
-        for step in 0..12 {
-            let added = file(
-                &format!("f{step}.txt"),
-                format!("content {step}").as_bytes(),
-                Recipe::Fixed,
-            );
-            let carried = file_objects(std::slice::from_ref(&added));
-            files.push(added);
-            let batch = lane.capture(&files, carried);
-            repository.apply_batch(&batch).unwrap();
-            if format == "6" {
-                most = most.max(registered_packs(&root.0).len());
-            }
-        }
-        let chunk_object = StoreObjectId::ChunkRaw(chunk.id().clone());
-        let manifest_object = StoreObjectId::FileManifest(shared.manifest.id().clone());
-        assert!(
-            repository
-                .object_admitted_metadata(&chunk_object, lane_b.space.id())
-                .unwrap()
+        statement
+            .query_map([lane_b.space.id().as_str()], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let b_before = b_rows(&root.0);
+    let first_pack = count(&root.0, "SELECT min(pack_seq) FROM cas_packs");
+    assert!(b_before.contains(&first_pack));
+    let mut most = 0;
+    for step in 0..12 {
+        let added = file(
+            &format!("f{step}.txt"),
+            format!("content {step}").as_bytes(),
+            Recipe::Fixed,
         );
-        assert!(
-            !repository
-                .object_admitted_metadata(&manifest_object, lane_b.space.id())
-                .unwrap()
-        );
-        drop(repository);
-        if format == "6" {
-            assert!(most <= 6, "consolidated along the way: {most} packs");
-            assert!(registered_packs(&root.0).len() < 6);
-            // Retired files are removed: on disk exactly what is registered.
-            assert_eq!(packs(&root.0).len(), registered_packs(&root.0).len());
-            assert_eq!(
-                count(
-                    &root.0,
-                    "SELECT count(*) FROM space_pack_admissions \
-                     WHERE pack_seq NOT IN (SELECT pack_seq FROM cas_packs)"
-                ),
-                0
-            );
-            // B's row moved to the new pack: its original pack_seq is gone,
-            // from its admissions and from the catalog.
-            assert_eq!(b_before.len(), 1);
-            let b_after = b_rows(&root.0);
-            assert_eq!(b_after.len(), 1);
-            assert_ne!(b_after, b_before);
-            assert_eq!(
-                count(
-                    &root.0,
-                    &format!(
-                        "SELECT count(*) FROM cas_packs WHERE pack_seq={}",
-                        b_before[0]
-                    )
-                ),
-                0
-            );
-            // Closure from the remapped bitmaps matches the exact path.
-            assert_closure_matches(&root.0, &files, lane.space.id());
-            assert_closure_matches(&root.0, std::slice::from_ref(&shared), lane_b.space.id());
-        }
-        let mut answer = reader_answers(&root.0, &files, lane.space.id());
-        answer.extend(reader_answers(
-            &root.0,
-            std::slice::from_ref(&shared),
-            lane_b.space.id(),
-        ));
-        answers.push(answer);
-        assert_fsck_clean(&root.0);
+        let carried = file_objects(std::slice::from_ref(&added));
+        files.push(added);
+        let batch = lane.capture(&files, carried);
+        repository.apply_batch(&batch).unwrap();
+        most = most.max(registered_packs(&root.0).len());
     }
-    assert_eq!(answers[0], answers[1]);
+    let chunk_object = StoreObjectId::ChunkRaw(chunk.id().clone());
+    let manifest_object = StoreObjectId::FileManifest(shared.manifest.id().clone());
+    assert!(
+        repository
+            .object_admitted_metadata(&chunk_object, lane_b.space.id())
+            .unwrap()
+    );
+    assert!(
+        !repository
+            .object_admitted_metadata(&manifest_object, lane_b.space.id())
+            .unwrap()
+    );
+    drop(repository);
+    assert!(most <= 6, "consolidated along the way: {most} packs");
+    assert!(registered_packs(&root.0).len() < 6);
+    // Retired files are removed: on disk exactly what is registered.
+    assert_eq!(packs(&root.0).len(), registered_packs(&root.0).len());
+    assert_eq!(
+        count(
+            &root.0,
+            "SELECT count(*) FROM space_pack_admissions \
+             WHERE pack_seq NOT IN (SELECT pack_seq FROM cas_packs)"
+        ),
+        0
+    );
+    // B's bits moved to the new pack: its first packs are gone, from its
+    // admissions and from the catalog.
+    let b_after = b_rows(&root.0);
+    for seq in b_before {
+        assert!(!b_after.contains(&seq));
+        let left = format!("SELECT count(*) FROM cas_packs WHERE pack_seq={seq}");
+        assert_eq!(count(&root.0, &left), 0);
+    }
+    // Closure from the remapped bitmaps matches the exact path.
+    assert_closure_matches(&root.0, &files, lane.space.id());
+    assert_closure_matches(&root.0, std::slice::from_ref(&shared), lane_b.space.id());
+    assert_answers(&root.0, &files, lane.space.id());
+    assert_fsck_clean(&root.0);
 }
 
 /// A batch carrying a Step whose stored copy is damaged stores a sound one:
@@ -4839,7 +4520,7 @@ fn small_packs_are_consolidated_and_every_admission_is_kept() {
 #[test]
 fn a_carried_step_replaces_its_damaged_copy() {
     let root = TestRoot::new("damaged-step");
-    create(&root.0, "damaged-step", "8");
+    create(&root.0, "damaged-step");
     let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
     let (_alpha, batch) = Lane::begin("alpha", &files);
     NativeScmRepository::new(&root.0)
@@ -4859,7 +4540,7 @@ fn a_carried_step_replaces_its_damaged_copy() {
 #[test]
 fn a_malformed_bitmap_of_another_space_is_never_consolidated_away() {
     let root = TestRoot::new("consolidation-malformed");
-    create(&root.0, "consolidation-malformed", "6");
+    create(&root.0, "consolidation-malformed");
     let shared = file("shared.txt", b"the same bytes", Recipe::Fixed);
     let mut files = vec![shared.clone()];
     let (mut lane, batch) = Lane::begin("alpha", &files);
@@ -4950,12 +4631,7 @@ fn a_malformed_bitmap_of_another_space_is_never_consolidated_away() {
             .is_err()
     );
     drop(repository);
-    let answers = reader_answers(&root.0, &files, lane.space.id());
-    assert!(
-        answers
-            .iter()
-            .all(|answer| !answer.contains("admitted=false"))
-    );
+    assert_answers(&root.0, &files, lane.space.id());
 }
 
 /// A candidate whose block is damaged is left out (named in the skip file,
@@ -4964,7 +4640,7 @@ fn a_malformed_bitmap_of_another_space_is_never_consolidated_away() {
 #[test]
 fn a_damaged_candidate_is_left_out_and_the_others_consolidate() {
     let root = TestRoot::new("consolidation-damaged");
-    create(&root.0, "consolidation-damaged", "6");
+    create(&root.0, "consolidation-damaged");
     let mut files = vec![file("first.txt", b"first", Recipe::Fixed)];
     let (mut lane, batch) = Lane::begin("alpha", &files);
     NativeScmRepository::new(&root.0)
@@ -5046,13 +4722,7 @@ fn a_damaged_candidate_is_left_out_and_the_others_consolidate() {
         .filter(|file| file.name != damaged.name)
         .cloned()
         .collect();
-    let answers = reader_answers(&root.0, &sound, lane.space.id());
-    assert!(
-        answers
-            .iter()
-            .all(|answer| !answer.contains("admitted=false") && !answer.contains("read=false")),
-        "{answers:?}"
-    );
+    assert_answers(&root.0, &sound, lane.space.id());
     let store = open(&root.0).unwrap();
     let reader = NativeScmReader::new(&store).unwrap();
     assert!(reader.get_chunk(damaged.chunks[0].id()).is_err());
@@ -5064,7 +4734,7 @@ fn a_damaged_candidate_is_left_out_and_the_others_consolidate() {
 #[test]
 fn a_record_in_two_candidates_and_explicit_manifests_survive_consolidation() {
     let root = TestRoot::new("consolidation-dedup");
-    create(&root.0, "consolidation-dedup", "6");
+    create(&root.0, "consolidation-dedup");
     let big: Vec<u8> = (0..MIB + MIB / 4).map(|i| (i % 251) as u8).collect();
     let shared = vec![
         file("big.bin", &big, Recipe::Half),
@@ -5110,10 +4780,6 @@ fn a_record_in_two_candidates_and_explicit_manifests_survive_consolidation() {
     };
     assert_eq!(first.len(), 2);
     assert_fsck_clean(&root.0);
-    let before = (
-        reader_answers(&root.0, &shared, alpha.space.id()),
-        reader_answers(&root.0, &shared, beta.space.id()),
-    );
     let mut files = shared.clone();
     for step in 0..5 {
         let added = file(
@@ -5141,13 +4807,9 @@ fn a_record_in_two_candidates_and_explicit_manifests_survive_consolidation() {
             "pack {seq} was not consolidated"
         );
     }
-    assert_eq!(
-        (
-            reader_answers(&root.0, &shared, alpha.space.id()),
-            reader_answers(&root.0, &shared, beta.space.id()),
-        ),
-        before
-    );
+    for space in [alpha.space.id(), beta.space.id()] {
+        assert_answers(&root.0, &shared, space);
+    }
     let store = open(&root.0).unwrap();
     let reader = NativeScmReader::new(&store).unwrap();
     for space in [alpha.space.id(), beta.space.id()] {
@@ -5177,53 +4839,45 @@ fn inline_rows(root: &Path) -> i64 {
 
 /// Small batches register their pack inline (council s7 Q1): no pack file,
 /// the image committed with the registration; a batch past the limit
-/// spills to a pack file. Every answer equals format 5's.
+/// spills to a pack file.
 #[test]
 fn small_batches_register_inline_packs_that_answer_like_files() {
     let big = file("big.bin", &noise(300 * 1024, 7), Recipe::Fixed);
-    let mut answers = Vec::new();
-    for format in ["5", "6"] {
-        let root = TestRoot::new(&format!("inline-{format}"));
-        create(&root.0, "inline", format);
-        set_inline_pack_limit(&root.0, None);
-        let mut files = vec![file("first.txt", b"first", Recipe::Fixed)];
-        let (mut lane, batch) = Lane::begin("alpha", &files);
-        let mut repository = NativeScmRepository::new(&root.0);
-        repository.apply_batch(&batch).unwrap();
-        for step in 0..3 {
-            let added = file(
-                &format!("f{step}.txt"),
-                format!("content {step}").as_bytes(),
-                Recipe::Fixed,
-            );
-            let carried = file_objects(std::slice::from_ref(&added));
-            files.push(added);
-            repository
-                .apply_batch(&lane.capture(&files, carried))
-                .unwrap();
-        }
-        if format == "6" {
-            // Four small batches: four inline packs, no file.
-            assert_eq!(registered_packs(&root.0).len(), 4);
-            assert_eq!(inline_rows(&root.0), 4);
-            assert!(packs(&root.0).is_empty());
-        }
-        // A batch past the limit is a pack file.
-        let carried = file_objects(std::slice::from_ref(&big));
-        files.push(big.clone());
+    let root = TestRoot::new("inline");
+    create(&root.0, "inline");
+    set_inline_pack_limit(&root.0, None);
+    let mut files = vec![file("first.txt", b"first", Recipe::Fixed)];
+    let (mut lane, batch) = Lane::begin("alpha", &files);
+    let mut repository = NativeScmRepository::new(&root.0);
+    repository.apply_batch(&batch).unwrap();
+    for step in 0..3 {
+        let added = file(
+            &format!("f{step}.txt"),
+            format!("content {step}").as_bytes(),
+            Recipe::Fixed,
+        );
+        let carried = file_objects(std::slice::from_ref(&added));
+        files.push(added);
         repository
             .apply_batch(&lane.capture(&files, carried))
             .unwrap();
-        drop(repository);
-        if format == "6" {
-            assert_eq!(registered_packs(&root.0).len(), 5);
-            assert_eq!(inline_rows(&root.0), 4);
-            assert_eq!(packs(&root.0).len(), 1);
-        }
-        answers.push(reader_answers(&root.0, &files, lane.space.id()));
-        assert_fsck_clean(&root.0);
     }
-    assert_eq!(answers[0], answers[1]);
+    // Four small batches: four inline packs, no file.
+    assert_eq!(registered_packs(&root.0).len(), 4);
+    assert_eq!(inline_rows(&root.0), 4);
+    assert!(packs(&root.0).is_empty());
+    // A batch past the limit is a pack file.
+    let carried = file_objects(std::slice::from_ref(&big));
+    files.push(big.clone());
+    repository
+        .apply_batch(&lane.capture(&files, carried))
+        .unwrap();
+    drop(repository);
+    assert_eq!(registered_packs(&root.0).len(), 5);
+    assert_eq!(inline_rows(&root.0), 4);
+    assert_eq!(packs(&root.0).len(), 1);
+    assert_answers(&root.0, &files, lane.space.id());
+    assert_fsck_clean(&root.0);
 }
 
 /// A damaged block of an inline pack fails its records as corruption,
@@ -5231,7 +4885,7 @@ fn small_batches_register_inline_packs_that_answer_like_files() {
 #[test]
 fn a_damaged_inline_block_is_corruption_never_absence() {
     let root = TestRoot::new("inline-damage");
-    create(&root.0, "inline-damage", "6");
+    create(&root.0, "inline-damage");
     set_inline_pack_limit(&root.0, None);
     let files = vec![file("a.txt", b"alpha bytes", Recipe::Fixed)];
     let (lane, batch) = Lane::begin("alpha", &files);
@@ -5276,7 +4930,7 @@ fn a_damaged_inline_block_is_corruption_never_absence() {
 #[test]
 fn inline_packs_consolidate_inline() {
     let root = TestRoot::new("inline-consolidation");
-    create(&root.0, "inline-consolidation", "6");
+    create(&root.0, "inline-consolidation");
     set_inline_pack_limit(&root.0, None);
     let mut files = vec![file("first.txt", b"first", Recipe::Fixed)];
     let (mut lane, batch) = Lane::begin("alpha", &files);
@@ -5302,19 +4956,14 @@ fn inline_packs_consolidate_inline() {
     assert!(registered_packs(&root.0).len() < 6);
     assert_eq!(inline_rows(&root.0), registered_packs(&root.0).len() as i64);
     assert!(packs(&root.0).is_empty());
-    let answers = reader_answers(&root.0, &files, lane.space.id());
-    assert!(
-        answers
-            .iter()
-            .all(|answer| !answer.contains("admitted=false"))
-    );
+    assert_answers(&root.0, &files, lane.space.id());
     assert_fsck_clean(&root.0);
 }
 
 /// One inline pack, its sequence number and its label, after one batch.
 fn one_inline_pack(label: &str) -> (TestRoot, Vec<File>, Lane, i64, PathBuf) {
     let root = TestRoot::new(label);
-    create(&root.0, label, "6");
+    create(&root.0, label);
     set_inline_pack_limit(&root.0, None);
     let files = vec![file("a.txt", b"alpha bytes", Recipe::Fixed)];
     let (lane, batch) = Lane::begin("alpha", &files);
@@ -5417,7 +5066,7 @@ fn scrub_rereads_inline_images_damaged_after_the_view_loaded() {
 #[test]
 fn inline_packs_that_outgrow_the_limit_merge_into_a_file() {
     let root = TestRoot::new("inline-spill");
-    create(&root.0, "inline-spill", "6");
+    create(&root.0, "inline-spill");
     // Each batch's pack fits, eight of them together do not.
     set_inline_pack_limit(&root.0, Some(2048));
     let mut files = vec![file("first.txt", b"first", Recipe::Fixed)];
@@ -5442,12 +5091,7 @@ fn inline_packs_that_outgrow_the_limit_merge_into_a_file() {
         ),
         1
     );
-    let answers = reader_answers(&root.0, &files, lane.space.id());
-    assert!(
-        answers
-            .iter()
-            .all(|answer| !answer.contains("admitted=false"))
-    );
+    assert_answers(&root.0, &files, lane.space.id());
     assert_fsck_clean(&root.0);
 }
 
@@ -5456,7 +5100,7 @@ fn inline_packs_that_outgrow_the_limit_merge_into_a_file() {
 #[test]
 fn large_inline_packs_merge_by_size_into_a_file() {
     let root = TestRoot::new("inline-bytes");
-    create(&root.0, "inline-bytes", "6");
+    create(&root.0, "inline-bytes");
     set_inline_pack_limit(&root.0, None);
     let mut files = vec![file("first.txt", b"first", Recipe::Fixed)];
     let (mut lane, batch) = Lane::begin("alpha", &files);
@@ -5487,12 +5131,7 @@ fn large_inline_packs_merge_by_size_into_a_file() {
     // Seven packs over 1 MiB: merged into one pack file.
     assert_eq!(packs(&root.0).len(), 1);
     assert_eq!(inline_rows(&root.0), 0);
-    let answers = reader_answers(&root.0, &files, lane.space.id());
-    assert!(
-        answers
-            .iter()
-            .all(|answer| !answer.contains("admitted=false"))
-    );
+    assert_answers(&root.0, &files, lane.space.id());
     assert_fsck_clean(&root.0);
 }
 
@@ -5501,7 +5140,7 @@ fn large_inline_packs_merge_by_size_into_a_file() {
 #[test]
 fn an_inline_pack_committed_before_a_stop_is_recovered() {
     let root = TestRoot::new("inline-stop");
-    create(&root.0, "inline-stop", "6");
+    create(&root.0, "inline-stop");
     set_inline_pack_limit(&root.0, None);
     let files = vec![file("a.txt", b"alpha bytes", Recipe::Fixed)];
     let (lane, batch) = Lane::begin("alpha", &files);
@@ -5511,13 +5150,7 @@ fn an_inline_pack_committed_before_a_stop_is_recovered() {
     );
     assert!(faulty.apply_batch(&batch).is_err());
     drop(faulty);
-    let answers = reader_answers(&root.0, &files, lane.space.id());
-    assert!(
-        answers
-            .iter()
-            .all(|answer| !answer.contains("admitted=false")),
-        "{answers:?}"
-    );
+    assert_answers(&root.0, &files, lane.space.id());
     assert_eq!(inline_rows(&root.0), 1);
     assert!(packs(&root.0).is_empty());
     assert_fsck_clean(&root.0);
@@ -5528,7 +5161,7 @@ fn an_inline_pack_committed_before_a_stop_is_recovered() {
 #[test]
 fn an_invalid_declared_form_is_never_read_as_a_file() {
     let root = TestRoot::new("invalid-form");
-    create(&root.0, "invalid-form", "6");
+    create(&root.0, "invalid-form");
     let files = vec![file("a.txt", b"alpha bytes", Recipe::Fixed)];
     let (lane, batch) = Lane::begin("alpha", &files);
     NativeScmRepository::new(&root.0)
@@ -5560,7 +5193,7 @@ fn an_invalid_declared_form_is_never_read_as_a_file() {
 #[test]
 fn recent_objects_read_from_recent_packs_and_damage_stays_corruption() {
     let root = TestRoot::new("recent-read");
-    create(&root.0, "recent-read", "6");
+    create(&root.0, "recent-read");
     let mut files = vec![file("first.txt", b"first", Recipe::Fixed)];
     let (mut lane, batch) = Lane::begin("alpha", &files);
     NativeScmRepository::new(&root.0)
@@ -5613,7 +5246,7 @@ fn recent_objects_read_from_recent_packs_and_damage_stays_corruption() {
 #[test]
 fn a_file_pack_declared_inline_by_damage_keeps_its_file() {
     let root = TestRoot::new("form-flip");
-    create(&root.0, "form-flip", "6");
+    create(&root.0, "form-flip");
     let mut files = vec![file("a.txt", b"alpha bytes", Recipe::Fixed)];
     let (mut lane, batch) = Lane::begin("alpha", &files);
     NativeScmRepository::new(&root.0)
@@ -5670,7 +5303,7 @@ fn an_oversized_inline_image_is_damage_without_being_read() {
 #[test]
 fn pack_files_stay_open_only_while_held() {
     let root = TestRoot::new("pack-holds");
-    create(&root.0, "pack-holds", "6");
+    create(&root.0, "pack-holds");
     let files = vec![
         file("a.txt", b"alpha bytes", Recipe::Fixed),
         file("b.txt", b"beta bytes", Recipe::Fixed),
@@ -5705,27 +5338,13 @@ fn pack_files_stay_open_only_while_held() {
     assert_eq!(held_pack_files(&cas), 0);
 }
 
-/// A format 6 database returns the pages a commit frees (auto_vacuum FULL);
-/// a format 5 one keeps SQLite's default.
-#[test]
-fn format_6_databases_return_freed_pages() {
-    for (format, mode) in [("6", 1), ("5", 0)] {
-        let root = TestRoot::new(&format!("vacuum-{format}"));
-        create(&root.0, "vacuum", format);
-        let auto_vacuum: i64 = sql(&root.0)
-            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
-            .unwrap();
-        assert_eq!(auto_vacuum, mode, "format {format}");
-    }
-}
-
 /// A general failure is retried by the next batch; after two in a row,
 /// consolidation pauses (as git pauses its automatic gc after a failure),
 /// and the batches themselves keep succeeding (council s6 r3).
 #[test]
 fn repeated_general_failures_pause_consolidation() {
     let root = TestRoot::new("consolidation-pause");
-    create(&root.0, "consolidation-pause", "6");
+    create(&root.0, "consolidation-pause");
     let mut files = vec![file("first.txt", b"first", Recipe::Fixed)];
     let (mut lane, batch) = Lane::begin("alpha", &files);
     NativeScmRepository::new(&root.0)
@@ -5782,12 +5401,7 @@ fn repeated_general_failures_pause_consolidation() {
         .unwrap();
     assert!(registered_packs(&root.0).len() < 6);
     assert!(!note.exists());
-    let answers = reader_answers(&root.0, &files, lane.space.id());
-    assert!(
-        answers
-            .iter()
-            .all(|answer| !answer.contains("admitted=false"))
-    );
+    assert_answers(&root.0, &files, lane.space.id());
     assert_fsck_clean(&root.0);
 }
 
@@ -5798,7 +5412,7 @@ fn repeated_general_failures_pause_consolidation() {
 fn a_stopped_consolidation_leaves_a_consistent_store() {
     for stop in ["after publication", "after commit"] {
         let root = TestRoot::new("consolidation-stop");
-        create(&root.0, "consolidation-stop", "6");
+        create(&root.0, "consolidation-stop");
         let mut files = vec![file("first.txt", b"first", Recipe::Fixed)];
         let (mut lane, batch) = Lane::begin("alpha", &files);
         NativeScmRepository::new(&root.0)
@@ -5847,13 +5461,7 @@ fn a_stopped_consolidation_leaves_a_consistent_store() {
             // Registered, the retired files not yet removed.
             _ => assert!(registered < 6 && on_disk > registered, "{stop}"),
         }
-        let answers = reader_answers(&root.0, &files, lane.space.id());
-        assert!(
-            answers
-                .iter()
-                .all(|answer| !answer.contains("admitted=false")),
-            "{stop}: {answers:?}"
-        );
+        assert_answers(&root.0, &files, lane.space.id());
         // The next session removes the unregistered files (and consolidates
         // if still due).
         let batch = next(&mut files, &mut lane);
@@ -5866,12 +5474,7 @@ fn a_stopped_consolidation_leaves_a_consistent_store() {
             registered_packs(&root.0).len(),
             "{stop}"
         );
-        let answers = reader_answers(&root.0, &files, lane.space.id());
-        assert!(
-            answers
-                .iter()
-                .all(|answer| !answer.contains("admitted=false"))
-        );
+        assert_answers(&root.0, &files, lane.space.id());
         assert_fsck_clean(&root.0);
     }
 }

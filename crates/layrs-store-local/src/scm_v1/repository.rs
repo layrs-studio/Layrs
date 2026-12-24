@@ -19,10 +19,11 @@ use serde::Serialize;
 
 use super::acquisition::{SHORT_WAIT, acquire};
 
-use super::cas::{CasFaultInjector, CasFaultPoint, NativeCasWriter, PutItem, kind_name};
-use super::sqlite::{
-    canonical_receipt_json, rfc3339_to_epoch_millis, validate_canonical_receipt_json,
+use super::cas::{
+    CasFaultInjector, CasFaultPoint, DurableHorizon, NativeCasWriter, PackPublication, PutItem,
+    RegisteredCatalog,
 };
+use super::sqlite::rfc3339_to_epoch_millis;
 use super::write_batch::{
     ApplyBatchReceipt, RepositoryFaultInjector, RepositoryFaultPoint, no_faults,
 };
@@ -30,7 +31,11 @@ use super::{
     CompositeAdmissionResolver, NativeScmReader, NativeTransactionalScmReader, open, open_exclusive,
 };
 
+#[cfg(any(test, feature = "test-support"))]
+mod planting;
 mod streaming;
+#[cfg(any(test, feature = "test-support"))]
+pub use planting::plant_records;
 pub(super) use streaming::preflight as streaming_preflight;
 
 /// Path-owned native repository. Store capabilities are deliberately short lived:
@@ -66,7 +71,7 @@ pub(crate) struct MaterializationCompletion {
 }
 
 /// A completion and the lease clock it reads when it runs, inside the
-/// batch's transaction (council s2 r3).
+/// batch's transaction.
 type Completing<'c> = Option<(&'c MaterializationCompletion, &'c dyn Fn() -> Result<i64>)>;
 
 struct NoCasFaults;
@@ -198,8 +203,7 @@ impl NativeScmRepository {
 
     /// `apply_batch_completing` on the exclusive capability `store` that the
     /// caller has held since it validated `batch` and committed its journal
-    /// on `writer` (council s10, Q1: one held session for a small
-    /// materialization). The batch's admission is not validated again: no
+    /// on `writer` (one held session for a small materialization). The batch's admission is not validated again: no
     /// other writer could run since. `locked_at_ms` is when `store` was
     /// taken. Ends with the checked checkpoint, as every writer session.
     #[allow(clippy::too_many_arguments)]
@@ -231,9 +235,9 @@ impl NativeScmRepository {
     /// `apply_batch_with_chunks`, running `before_commit` once with the
     /// exclusive Store held, after the batch was validated in its own
     /// transaction (admission, CAS expectations) and right before its
-    /// COMMIT; an error rolls the transaction back (council s21 r1: a
-    /// fast-forward writes its folder there, `materialize::direct`). Not
-    /// run when the batch was applied earlier (`AlreadyApplied`).
+    /// COMMIT; an error rolls the transaction back (a fast-forward writes its
+    /// folder there, `materialize::direct`). Not run when the batch was
+    /// applied earlier (`AlreadyApplied`).
     pub(crate) fn apply_batch_with_chunks_before_commit(
         &mut self,
         batch: &WriteBatch,
@@ -376,9 +380,8 @@ impl NativeScmRepository {
     }
 
     /// The batch applied under the exclusive capability `store`, taken at
-    /// `locked_at_ms`. `held`: the writer of a held session (council s10,
-    /// Q1), which already validated the batch's admission and holds a
-    /// committed journal; else a writer is opened here and the batch is
+    /// `locked_at_ms`. `held`: the writer of a held session, which already
+    /// validated the batch's admission and holds a committed journal; else a writer is opened here and the batch is
     /// validated in its transaction.
     #[allow(clippy::too_many_arguments)]
     fn apply_on_store(
@@ -412,8 +415,7 @@ impl NativeScmRepository {
         };
         let (held, has_receipt) = {
             let writer = Mutex::new(held);
-            let compact = super::schema::compact_receipts(store.format_version());
-            let has_receipt = Self::precheck_new(&writer, batch, compact)?;
+            let has_receipt = Self::precheck_new(&writer, batch)?;
             (writer.into_inner().map_err(|_| poisoned())?, has_receipt)
         };
         store.verify_filesystem_identity().map_err(native_backend)?;
@@ -424,27 +426,21 @@ impl NativeScmRepository {
         // A chunk a `whole` manifest of the batch names, or whose registered
         // record is whole, is checked in the file domain and planned as its
         // File's record.
-        let whole = whole_external_chunks(
-            batch,
-            chunks,
-            cas.compact_catalog().filter(|_| store.whole_files()),
-        );
-        let compact = store.compact();
-        if compact {
-            plan_file_records(&cas, batch, chunks, &whole)?;
-        }
-        // Format 8: the batch's new history records join its pack, with
-        // their sequences (council s27). A replay places none: its receipt
-        // decides, whatever the history packs' state.
-        if !cas.reader().object_projections() && !has_receipt {
-            let (records, clock) = plan_history(&held, &cas, batch)?;
+        let catalog = Arc::clone(cas.catalog().map_err(cas_backend)?);
+        let whole = whole_external_chunks(batch, chunks, &catalog);
+        plan_file_records(&cas, &catalog, batch, chunks, &whole)?;
+        // The batch's new history records join its pack, with their
+        // sequences. A replay places none: its receipt decides, whatever the
+        // history packs' state.
+        if !has_receipt {
+            let (records, clock) = plan_history(&held, &cas, &catalog, batch)?;
             cas.plan_history(records, clock).map_err(cas_backend)?;
         }
         drop(cas_span);
         let mut installed = Vec::with_capacity(batch.canonical_objects().len() + chunks.len());
         // External chunks are read and checked here in order, then every
-        // object is installed as by `put`, concurrently; outcomes and fault
-        // boundaries are consumed in the original order.
+        // object is installed, concurrently; outcomes and fault boundaries
+        // are consumed in the original order.
         let mut external = chunks.iter();
         let mut objects = batch.canonical_objects().iter();
         let outcomes = cas.put_ordered(|| {
@@ -472,13 +468,9 @@ impl NativeScmRepository {
             installed.push(outcome.map_err(cas_backend)?);
             self.hit(RepositoryFaultPoint::AfterEachCas)?;
         }
-        // Format 6: the pack and loose objects just published and made
-        // durable; SQLite registers them in the batch transaction below.
-        let publication = if compact {
-            Some(cas.take_compact_publication().map_err(cas_backend)?)
-        } else {
-            None
-        };
+        // The pack and loose objects just published and made durable; SQLite
+        // registers them in the batch transaction below.
+        let publication = cas.take_publication().map_err(cas_backend)?;
         self.hit(RepositoryFaultPoint::AfterAllCas)?;
 
         // Ends with a checked checkpoint below (durable before the caller
@@ -495,11 +487,9 @@ impl NativeScmRepository {
             .apply_inside_transaction(
                 &connection,
                 &cas,
-                store.layout().root(),
                 batch,
                 &installed,
-                chunks.len(),
-                publication.as_ref(),
+                &publication,
                 completing,
                 locked_at_ms,
                 &super::admission::memo_scope_of(store.store_id(), store.layout().root()),
@@ -527,24 +517,12 @@ impl NativeScmRepository {
                 )
                 .map_err(schema_backend)?;
                 // Best effort, still under the exclusive lock: a failed
-                // consolidation changes nothing (ADR 0028, section 6). Due
-                // is decided from this batch's catalog (no reopening).
+                // consolidation changes nothing. Due is decided from this
+                // batch's catalog (no reopening).
                 let added = publication
-                    .as_ref()
-                    .filter(|publication| publication.pack.is_some())
-                    .and_then(|publication| {
-                        publication
-                            .stats
-                            .map(|stats| (publication.inline.is_some(), stats))
-                    });
-                let catalog = if compact {
-                    cas.compact_catalog().cloned()
-                } else {
-                    None
-                };
-                let due = catalog.as_ref().is_some_and(|catalog| {
-                    catalog.consolidation_due(added, cas.consolidation_budget())
-                });
+                    .stats
+                    .map(|stats| (publication.inline.is_some(), stats));
+                let due = catalog.consolidation_due(added, cas.consolidation_budget());
                 drop(cas);
                 let mut consolidated = 0;
                 if due {
@@ -563,12 +541,9 @@ impl NativeScmRepository {
                 }
                 // A group only maintenance may write, when this batch wrote
                 // none (none due, paused, failed or found nothing): started
-                // detached by the CLI once its command is done (council
-                // s17, B2c; s19 r1).
+                // detached by the CLI once its command is done.
                 if consolidated == 0
-                    && catalog.as_ref().is_some_and(|catalog| {
-                        super::consolidation::maintenance_due(store, catalog, added)
-                    })
+                    && super::consolidation::maintenance_due(store, &catalog, added)
                 {
                     super::consolidation::note_maintenance_due(store.layout().root());
                 }
@@ -590,11 +565,9 @@ impl NativeScmRepository {
         &self,
         connection: &Mutex<Connection>,
         cas: &NativeCasWriter<'_>,
-        store_root: &Path,
         batch: &WriteBatch,
         installed: &[super::InstallOutcome],
-        external_chunks: usize,
-        publication: Option<&super::cas::CompactPublication>,
+        publication: &PackPublication,
         completing: Completing<'_>,
         locked_at_ms: i64,
         memo_scope: &str,
@@ -604,7 +577,7 @@ impl NativeScmRepository {
         // transaction-ID/digest mismatch may leave verified, unreferenced CAS
         // objects supplied by the losing request. This is safe by contract:
         // no metadata points at them and normal reachability GC may remove them.
-        if let Some(outcome) = replay(connection, batch, cas.reader().compact_receipts())? {
+        if let Some(outcome) = replay(connection, batch)? {
             return Ok(outcome);
         }
         self.hit(RepositoryFaultPoint::AfterReplayCheck)?;
@@ -612,59 +585,32 @@ impl NativeScmRepository {
         self.check_materializations(connection, batch, locked_at_ms)?;
 
         precheck_mutations(connection, batch)?;
-        // Debug builds: whether the GC roots match the full projection
-        // before this batch changes anything (council s23 review r1).
-        // Format 8 keeps no View projections for SQL to compare against:
-        // fsck checks its roots.
-        #[cfg(debug_assertions)]
-        let roots_complete = cas.reader().object_projections() && {
-            let guard = connection.lock().map_err(|_| poisoned())?;
-            gc_roots_complete(&guard, cas.reader().bitmap_admissions())?
-        };
-        #[cfg(not(debug_assertions))]
-        let roots_complete = false;
-        // These rows are visible only inside this transaction. The admission
-        // resolver can read and rehash streamed chunks without retaining their
-        // bytes in WriteBatch; any later failure rolls back all these rows.
-        let mut horizon = None;
-        if let Some(publication) = publication {
-            // Format 6: the batch's pack and loose objects are registered
-            // (present) before validation, as format 5 inserts the object
-            // rows of streamed chunks; admission bits come after it.
-            let guard = connection.lock().map_err(|_| poisoned())?;
-            horizon = Some(register_compact(&guard, publication)?);
-        } else if external_chunks != 0 {
-            let guard = connection.lock().map_err(|_| poisoned())?;
-            insert_object_rows(&guard, store_root, &installed[..external_chunks])?;
-        }
+        // The batch's pack and loose objects are registered (present) before
+        // validation, visible only inside this transaction: the admission
+        // resolver reads and rehashes streamed chunks without retaining
+        // their bytes in WriteBatch, and any later failure rolls back all
+        // these rows. Admission bits come after it.
+        let horizon =
+            register_publication(&*connection.lock().map_err(|_| poisoned())?, publication)?;
         let validation = crate::perf::span("batch.validate");
-        // A writer's reads: positive evidence only (council s17, B1a).
         let immutables = crate::perf::span("batch.immutables");
-        let mut reader =
-            NativeTransactionalScmReader::new(connection, cas)?.with_positive_evidence();
-        // Format 8 keeps no `objects` rows to tell the batch's own records
-        // from durable ones: they are read from earlier registrations only.
-        if !cas.reader().object_projections() {
-            if let Some(horizon) = horizon {
-                reader = reader.with_durable_horizon(horizon);
-            }
-        }
-        if publication.is_some() {
-            // Objects this batch just wrote (`existed == false`) had no
-            // registered copy to disagree with; rereading them from the new
-            // pack would only reread the batch.
-            let new: std::collections::HashSet<&StoreObjectId> = installed
-                .iter()
-                .filter(|outcome| !outcome.existed)
-                .map(|outcome| &outcome.object_id)
-                .collect();
-            ensure_immutables_except(&reader, batch, &new)?;
-        } else {
-            ensure_immutables(&reader, batch)?;
-        }
-        // A held session validated this batch under the same exclusive
-        // capability, before its journal (council s10, Q1).
+        // A writer's reads: positive evidence only; the batch's own records
+        // are told from durable ones by reading earlier registrations only.
+        let reader = NativeTransactionalScmReader::new(connection, cas)?
+            .with_positive_evidence()
+            .with_durable_horizon(horizon);
+        // Objects this batch just wrote (`existed == false`) had no
+        // registered copy to disagree with; rereading them from the new pack
+        // would only reread the batch.
+        let new: std::collections::HashSet<&StoreObjectId> = installed
+            .iter()
+            .filter(|outcome| !outcome.existed)
+            .map(|outcome| &outcome.object_id)
+            .collect();
+        ensure_immutables(&reader, batch, &new)?;
         drop(immutables);
+        // A held session validated this batch under the same exclusive
+        // capability, before its journal.
         if !validated {
             let resolver = {
                 let _span = crate::perf::span("batch.resolver_new");
@@ -673,103 +619,51 @@ impl NativeScmRepository {
             };
             resolver.validate_batch()?;
         }
-        // Format 8 keeps no View projections: the roots of the Worktrees
-        // this batch moves are resolved while the validation reader exists.
-        let moved_worktrees = if cas.reader().object_projections() {
-            None
-        } else {
-            Some((
-                moved_worktree_roots(&reader, batch)?,
-                moved_head_roots(&reader, batch)?,
-            ))
-        };
+        let moved = MovedRoots::resolve(&reader, batch)?;
         drop(reader);
         drop(validation);
         self.hit(RepositoryFaultPoint::AfterValidation)?;
 
         let rows = crate::perf::span("batch.insert_rows");
-        // Format 8 keeps no object projections (council s25).
-        let projections = cas.reader().object_projections();
         let guard = connection.lock().map_err(|_| poisoned())?;
-        if publication.is_some() {
-            insert_object_rows_compact(&guard, installed, projections)?;
-        } else {
-            // The external chunks' rows were inserted before the validation.
-            insert_object_rows(&guard, store_root, &installed[external_chunks..])?;
-        }
-        insert_object_projections_first(&guard, batch, publication.is_some(), projections)?;
+        insert_products(&guard, batch)?;
         self.hit(RepositoryFaultPoint::AfterObjects)?;
-        insert_entities(&guard, batch, projections)?;
-        insert_object_projections_views(&guard, batch, projections)?;
+        insert_entities(&guard, batch)?;
         self.hit(RepositoryFaultPoint::AfterEntitiesAndProjections)?;
-        let mut catalog = None;
-        if publication.is_some() {
-            let loaded =
-                super::cas::RegisteredCatalog::load(&guard, cas.reader()).map_err(cas_backend)?;
-            insert_admissions_compact(&guard, batch, &loaded, cas.reader().bitmap_admissions())?;
-            catalog = Some(loaded);
-        } else {
-            insert_admissions(&guard, batch)?;
-        }
+        let catalog = RegisteredCatalog::load(&guard, cas.reader()).map_err(cas_backend)?;
+        insert_admissions(&guard, batch, &catalog)?;
         self.hit(RepositoryFaultPoint::AfterAdmissions)?;
         apply_mutations(&guard, batch, self)?;
-        // Format 8: the references formats 5 to 7 check through the foreign
-        // keys of their projection rows, at the same point (council s26 r1).
-        if !projections {
-            let catalog = match catalog {
-                Some(catalog) => catalog,
-                None => super::cas::RegisteredCatalog::load(&guard, cas.reader())
-                    .map_err(cas_backend)?,
-            };
-            super::references::check_batch(
-                &guard,
-                batch,
-                |id| catalog.contains_with(id, false).map_err(cas_backend),
-                |code, id| {
-                    let key = super::cas::history_key(code, id);
-                    // The record under the key, if it is that id's: keys
-                    // keep 16 bytes (draft 12), two ids may share one.
-                    Ok(catalog
-                        .history_record(cas.reader(), code, &key, None)
-                        .map_err(cas_backend)?
-                        .is_some_and(|(body, _)| {
-                            history_body_id(code, &body).as_deref() == Some(id)
-                        }))
-                },
-            )?;
-        }
-        drop(rows);
-        let gc_roots = crate::perf::span("batch.update_gc_roots");
-        update_gc_roots(
+        super::references::check_batch(
             &guard,
             batch,
-            roots_complete,
-            cas.reader().bitmap_admissions(),
-            moved_worktrees
-                .as_ref()
-                .map(|(worktrees, heads)| (worktrees.as_slice(), heads.as_slice())),
+            |id| catalog.contains(id).map_err(cas_backend),
+            |code, id| {
+                let key = super::cas::history_key(code, id);
+                // The record under the key, if it is that id's: keys keep 16
+                // bytes, two ids may share one.
+                Ok(catalog
+                    .history_record(cas.reader(), code, &key, None)
+                    .map_err(cas_backend)?
+                    .is_some_and(|(body, _)| history_body_id(code, &body).as_deref() == Some(id)))
+            },
         )?;
+        drop(rows);
+        let gc_roots = crate::perf::span("batch.update_gc_roots");
+        update_mutable_roots(&guard, &moved)?;
+        insert_immutable_roots(&guard, batch)?;
         drop(gc_roots);
         self.hit(RepositoryFaultPoint::BeforeReceipt)?;
         let receipt = ApplyBatchReceipt::new(batch);
-        if !cas.reader().compact_receipts() {
-            let receipt_json = canonical_receipt_json(&receipt).map_err(schema_backend)?;
-            guard.execute(
-                "INSERT INTO applied_transactions(transaction_id,request_digest,receipt_json,applied_at_ms) VALUES(?1,?2,?3,CAST(unixepoch('subsec')*1000 AS INTEGER))",
-                params![batch.transaction_id().as_str(), batch.request_digest().to_string(), receipt_json],
-            ).map_err(sql_backend)?;
-        } else {
-            // Format 8: a compact receipt (council s25, phase 2c) under its
-            // transaction's key (phase 3e).
-            guard.execute(
-                "INSERT INTO applied_transactions(transaction_key,request_digest,receipt,applied_at_ms) VALUES(?1,?2,?3,CAST(unixepoch('subsec')*1000 AS INTEGER))",
-                params![
-                    super::write_batch::receipt_key(batch.transaction_id().as_str()),
-                    &batch.request_digest().as_bytes()[..],
-                    receipt.compact_bytes()
-                ],
-            ).map_err(sql_backend)?;
-        }
+        run(
+            &guard,
+            "INSERT INTO applied_transactions(transaction_key,request_digest,receipt,applied_at_ms) VALUES(?1,?2,?3,CAST(unixepoch('subsec')*1000 AS INTEGER))",
+            params![
+                super::write_batch::receipt_key(batch.transaction_id().as_str()),
+                &batch.request_digest().as_bytes()[..],
+                receipt.compact_bytes()
+            ],
+        )?;
         if let Some((completion, clock)) = completing {
             let (id, owner) = self
                 .materialization_permit
@@ -802,17 +696,18 @@ impl NativeScmRepository {
     /// Before any byte is installed: a batch with no receipt yet must still
     /// match every compare-and-swap target (a stale request installs
     /// nothing).
-    fn precheck_new(
-        connection: &Mutex<Connection>,
-        batch: &WriteBatch,
-        compact_receipts: bool,
-    ) -> Result<bool> {
-        let has_receipt: bool = has_receipt(
-            &*connection.lock().map_err(|_| poisoned())?,
-            batch.transaction_id().as_str(),
-            compact_receipts,
-        )
-        .map_err(sql_backend)?;
+    fn precheck_new(connection: &Mutex<Connection>, batch: &WriteBatch) -> Result<bool> {
+        let has_receipt: bool = connection
+            .lock()
+            .map_err(|_| poisoned())?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM applied_transactions WHERE transaction_key=?1)",
+                [super::write_batch::receipt_key(
+                    batch.transaction_id().as_str(),
+                )],
+                |row| row.get(0),
+            )
+            .map_err(sql_backend)?;
         if !has_receipt {
             precheck_mutations(connection, batch)?;
         }
@@ -944,15 +839,10 @@ pub(crate) fn precheck_mutations(connection: &Mutex<Connection>, batch: &WriteBa
     Ok(())
 }
 
-fn replay(
-    connection: &Mutex<Connection>,
-    batch: &WriteBatch,
-    compact_receipts: bool,
-) -> Result<Option<ApplyBatchOutcome>> {
+fn replay(connection: &Mutex<Connection>, batch: &WriteBatch) -> Result<Option<ApplyBatchOutcome>> {
     let guard = connection.lock().map_err(|_| poisoned())?;
     let Some((digest, receipt)) =
-        read_receipt(&guard, batch.transaction_id().as_str(), compact_receipts)
-            .map_err(sql_backend)?
+        read_receipt(&guard, batch.transaction_id().as_str()).map_err(sql_backend)?
     else {
         return Ok(None);
     };
@@ -973,86 +863,42 @@ fn replay(
 /// receipt, or why it does not decode.
 pub(super) type StoredReceipt = (String, std::result::Result<ApplyBatchReceipt, String>);
 
-/// Whether `transaction_id` has a receipt (format 8, `compact`: under its
-/// key).
-fn has_receipt(
-    connection: &Connection,
-    transaction_id: &str,
-    compact: bool,
-) -> rusqlite::Result<bool> {
-    if compact {
-        return connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM applied_transactions WHERE transaction_key=?1)",
-            [super::write_batch::receipt_key(transaction_id)],
-            |row| row.get(0),
-        );
-    }
-    connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM applied_transactions WHERE transaction_id=?1)",
-        [transaction_id],
-        |row| row.get(0),
-    )
-}
-
-/// The receipt of `transaction_id`: canonical JCS in formats 5 to 7, compact
-/// in format 8 (`compact`, under the transaction's key).
+/// The receipt of `transaction_id`, kept under its key.
 pub(super) fn read_receipt(
     connection: &Connection,
     transaction_id: &str,
-    compact: bool,
 ) -> rusqlite::Result<Option<StoredReceipt>> {
-    if compact {
-        let row: Option<(Vec<u8>, Vec<u8>)> = connection
-            .query_row(
-                "SELECT request_digest,receipt FROM applied_transactions WHERE transaction_key=?1",
-                [super::write_batch::receipt_key(transaction_id)],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let Some((digest, bytes)) = row else {
-            return Ok(None);
-        };
-        // The schema keeps 32 bytes; other lengths never equal a digest.
-        let digest = digest
-            .iter()
-            .fold(String::from("blake3:"), |mut text, byte| {
-                use std::fmt::Write as _;
-                let _ = write!(text, "{byte:02x}");
-                text
-            });
-        let receipt = ApplyBatchReceipt::from_compact(transaction_id, &digest, &bytes);
-        return Ok(Some((digest, receipt)));
-    }
-    let row: Option<(String, String)> = connection
+    let row: Option<(Vec<u8>, Vec<u8>)> = connection
         .query_row(
-            "SELECT request_digest,receipt_json FROM applied_transactions WHERE transaction_id=?1",
-            [transaction_id],
+            "SELECT request_digest,receipt FROM applied_transactions WHERE transaction_key=?1",
+            [super::write_batch::receipt_key(transaction_id)],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some((digest, receipt_json)) = row else {
+    let Some((digest, bytes)) = row else {
         return Ok(None);
     };
-    let receipt = validate_canonical_receipt_json(&receipt_json)
-        .map_err(|error| error.to_string())
-        .and_then(|value| {
-            serde_json::from_value(value)
-                .map_err(|error| format!("invalid typed applied transaction receipt: {error}"))
+    // The schema keeps 32 bytes; other lengths never equal a digest.
+    let digest = digest
+        .iter()
+        .fold(String::from("blake3:"), |mut text, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(text, "{byte:02x}");
+            text
         });
+    let receipt = ApplyBatchReceipt::from_compact(transaction_id, &digest, &bytes);
     Ok(Some((digest, receipt)))
 }
 
-fn ensure_immutables(reader: &dyn ScmReader, batch: &WriteBatch) -> Result<()> {
-    ensure_immutables_except(reader, batch, &std::collections::HashSet::new())
-}
-
-fn ensure_immutables_except(
+/// A record the Store already holds under an id of `batch` is that very
+/// record; the objects in `new` were not held.
+fn ensure_immutables(
     reader: &dyn ScmReader,
     batch: &WriteBatch,
     new: &std::collections::HashSet<&StoreObjectId>,
 ) -> Result<()> {
     for object in batch.canonical_objects() {
-        if !new.is_empty() && new.contains(&object.object_id()) {
+        if new.contains(&object.object_id()) {
             continue;
         }
         let differs = match object {
@@ -1107,328 +953,88 @@ fn ensure_immutables_except(
 }
 
 /// Runs one row-writing statement, prepared once per connection.
-fn run(c: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<usize> {
+pub(super) fn run(c: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<usize> {
     c.prepare_cached(sql)
         .and_then(|mut statement| statement.execute(params))
         .map_err(sql_backend)
 }
 
-fn insert_object_rows(
-    connection: &Connection,
-    store_root: &Path,
-    installed: &[super::InstallOutcome],
-) -> Result<()> {
-    for outcome in installed {
-        let relative = outcome
-            .path
-            .strip_prefix(store_root)
-            .map_err(|_| StoreError::Corruption {
-                message: format!(
-                    "installed CAS path {} escapes Store root {}",
-                    outcome.path.display(),
-                    store_root.display()
-                ),
-            })?
-            .to_string_lossy()
-            .replace('\\', "/");
-        let inserted = run(
-            connection,
-            "INSERT OR IGNORE INTO objects(object_id,object_kind,storage_path,byte_length,verified,created_at_ms) VALUES(?1,?2,?3,?4,1,CAST(unixepoch('subsec')*1000 AS INTEGER))",
-            params![
-                outcome.object_id.as_str(),
-                kind_name(outcome.object_id.kind()),
-                relative,
-                outcome.bytes_len
-            ],
-        )?;
-        if inserted == 0 {
-            // An existing row must describe exactly this object: a different
-            // kind, path or length is never silently kept.
-            let existing: (String, String, i64, i64) = connection
-                .query_row(
-                    "SELECT object_kind,storage_path,byte_length,verified FROM objects WHERE object_id=?1",
-                    params![outcome.object_id.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .map_err(sql_backend)?;
-            let same = existing.0 == kind_name(outcome.object_id.kind())
-                && existing.1.replace('\\', "/") == relative
-                && u64::try_from(existing.2).ok() == Some(outcome.bytes_len)
-                && existing.3 == 1;
-            if !same {
-                return Err(StoreError::Corruption {
-                    message: format!(
-                        "objects row for {} differs from the installed object",
-                        outcome.object_id
-                    ),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-fn insert_object_projections_first(
-    connection: &Connection,
-    batch: &WriteBatch,
-    compact: bool,
-    projections: bool,
-) -> Result<()> {
+/// The logical id of each Product the batch carries.
+fn insert_products(connection: &Connection, batch: &WriteBatch) -> Result<()> {
     for object in batch.canonical_objects() {
-        insert_object_projection(connection, object, compact, projections)?;
-    }
-    Ok(())
-}
-
-/// One object's projection rows (and, for a View, see
-/// `insert_view_projection`). Without `projections` (format 8) only a
-/// Product's `products` row: the canonical record is the only source of the
-/// rest, which fsck rebuilds into temporary tables from the same function.
-pub(super) fn insert_object_projection(
-    connection: &Connection,
-    object: &CanonicalObject,
-    compact: bool,
-    projections: bool,
-) -> Result<()> {
-    match object {
-        // Format 6: no file_* projections and no manifest_chunk edges;
-        // the FileId section and the manifest itself answer them.
-        CanonicalObject::FileManifest(_) if compact => {}
-        CanonicalObject::Product(value) => {
+        if let CanonicalObject::Product(value) = object {
             run(
                 connection,
                 "INSERT OR IGNORE INTO products(product_object_id,product_id) VALUES(?1,?2)",
                 params![value.id().as_str(), value.envelope().logical_id()],
             )?;
-            if projections {
-                insert_product_edges(connection, value)?;
-            }
         }
-        CanonicalObject::FileManifest(v) => {
-            run(
-                connection,
-                "INSERT OR IGNORE INTO file_availability(file_id,verified_at_ms) VALUES(?1,CAST(unixepoch('subsec')*1000 AS INTEGER))",
-                [v.file_id().as_str()],
-            )?;
-            run(
-                connection,
-                "INSERT OR IGNORE INTO file_manifests(manifest_id,file_id,file_byte_length,chunking_json) VALUES(?1,?2,?3,?4)",
-                params![
-                    v.id().as_str(),
-                    v.file_id().as_str(),
-                    v.byte_length(),
-                    json(v.chunking())?
-                ],
-            )?;
-            for (i, c) in v.chunks().iter().enumerate() {
-                run(
-                    connection,
-                    "INSERT OR IGNORE INTO file_manifest_chunks(manifest_id,ordinal,chunk_id,byte_offset,byte_length) VALUES(?1,?2,?3,?4,?5)",
-                    params![
-                        v.id().as_str(),
-                        i,
-                        c.chunk_id().as_str(),
-                        c.offset(),
-                        c.byte_length()
-                    ],
-                )?;
-                edge(
-                    connection,
-                    v.id().as_str(),
-                    "manifest_chunk",
-                    i,
-                    c.chunk_id().as_str(),
-                )?;
-            }
-        }
-        _ if !projections => {}
-        CanonicalObject::Tree(v) => {
-            for (i, e) in v.entries().iter().enumerate() {
-                let target = e.target();
-                let id = target
-                    .tree_id()
-                    .map(ToString::to_string)
-                    .or_else(|| target.conflict_id().map(ToString::to_string))
-                    .or_else(|| target.symlink_id().map(ToString::to_string))
-                    .or_else(|| target.tombstone_id().map(ToString::to_string));
-                if let Some(id) = id {
-                    edge(connection, v.id().as_str(), "tree_entry", i, &id)?;
-                }
-            }
-        }
-        CanonicalObject::Step(v) => {
-            run(
-                connection,
-                "INSERT OR IGNORE INTO steps(step_id,root_tree_id,parent_count) VALUES(?1,?2,?3)",
-                params![
-                    v.id().as_str(),
-                    v.root_tree_id().as_str(),
-                    v.parent_step_ids().len()
-                ],
-            )?;
-            for (i, p) in v.parent_step_ids().iter().enumerate() {
-                run(
-                    connection,
-                    "INSERT OR IGNORE INTO step_parents(step_id,parent_step_id,ordinal) VALUES(?1,?2,?3)",
-                    params![v.id().as_str(), p.as_str(), i],
-                )?;
-                edge(connection, v.id().as_str(), "step_parent", i, p.as_str())?;
-            }
-            edge(
-                connection,
-                v.id().as_str(),
-                "step_tree",
-                0,
-                v.root_tree_id().as_str(),
-            )?;
-        }
-        _ => {}
     }
     Ok(())
 }
 
-fn insert_product_edges(
-    connection: &Connection,
-    value: &layrs_store::scm::CanonicalProduct,
+fn insert_entities(connection: &Connection, batch: &WriteBatch) -> Result<()> {
+    // A record after those it references.
+    let mut records: Vec<&EntityRecord> = batch.entity_records().iter().collect();
+    records.sort_by_key(|record| match record {
+        EntityRecord::Space(_) => 0,
+        EntityRecord::Layer(_) => 1,
+        EntityRecord::Operation(_) => 2,
+        EntityRecord::Worktree(_) => 3,
+        EntityRecord::Marker(_) => 4,
+        EntityRecord::Release(_) => 5,
+        EntityRecord::ReleasePublication(_) => 6,
+        EntityRecord::StepObservation(_) => 7,
+    });
+    for record in records {
+        insert_entity(connection, record)?;
+    }
+    Ok(())
+}
+
+/// What an Operation or a StepObservation keeps in SQLite (its record is in
+/// the batch's pack): its actor and device.
+fn insert_identities(
+    c: &Connection,
+    actor: Option<&ActorId>,
+    device: Option<&DeviceId>,
 ) -> Result<()> {
-    for (index, dependency) in value.direct_dependencies().iter().enumerate() {
-        edge(
-            connection,
-            value.id().as_str(),
-            "product_dependency",
-            index,
-            dependency.as_str(),
-        )?;
-    }
-    Ok(())
-}
-
-fn insert_view_row(connection: &Connection, v: &RepositoryView) -> Result<()> {
-    run(
-        connection,
-        "INSERT OR IGNORE INTO repository_views(repository_view_id,space_id) VALUES(?1,?2)",
-        params![v.id().as_str(), v.space_id().as_str()],
-    )?;
-    Ok(())
-}
-
-/// Format 8's fsck: the projection rows formats 5 to 7 keep for `object`,
-/// rebuilt into the audit's temporary tables by the writer's own code
-/// (council s25). A Product's `products` row is kept by the Store itself.
-pub(super) fn insert_history_projection(
-    connection: &Connection,
-    object: &CanonicalObject,
-) -> Result<()> {
-    match object {
-        CanonicalObject::Product(value) => insert_product_edges(connection, value),
-        CanonicalObject::RepositoryView(view) => {
-            insert_view_row(connection, view)?;
-            insert_view_projection(connection, view)
-        }
-        _ => insert_object_projection(connection, object, true, true),
-    }
-}
-
-fn insert_entities(connection: &Connection, batch: &WriteBatch, projections: bool) -> Result<()> {
-    // Format 8 keeps Operations and StepObservations in the batch's pack.
-    let insert_entity = |connection: &Connection, e: &EntityRecord| -> Result<()> {
-        match e {
-            EntityRecord::Operation(_) | EntityRecord::StepObservation(_) if !projections => {
-                insert_history_rows(connection, e)
-            }
-            _ => insert_entity(connection, e),
-        }
-    };
-    for e in batch
-        .entity_records()
-        .iter()
-        .filter(|e| matches!(e, EntityRecord::Space(_)))
-    {
-        insert_entity(connection, e)?;
-    }
-    for e in batch
-        .entity_records()
-        .iter()
-        .filter(|e| matches!(e, EntityRecord::Layer(_)))
-    {
-        insert_entity(connection, e)?;
-    }
-    for object in batch.canonical_objects() {
-        if let CanonicalObject::RepositoryView(v) = object {
-            if projections {
-                insert_view_row(connection, v)?;
-            }
-        }
-    }
-    for kind in 0..6 {
-        for e in batch.entity_records() {
-            let order = match e {
-                EntityRecord::Operation(_) => 0,
-                EntityRecord::Worktree(_) => 1,
-                EntityRecord::Marker(_) => 2,
-                EntityRecord::Release(_) => 3,
-                EntityRecord::ReleasePublication(_) => 4,
-                EntityRecord::StepObservation(_) => 5,
-                _ => 99,
-            };
-            if order == kind {
-                insert_entity(connection, e)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Format 8: what an Operation or a StepObservation keeps in SQLite (its
-/// record is in the batch's pack): its Space's Initialize, its actor and
-/// device (council s27).
-fn insert_history_rows(c: &Connection, e: &EntityRecord) -> Result<()> {
-    let (actor, device) = match e {
-        EntityRecord::Operation(v) => {
-            if v.kind() == layrs_core::scm::OperationKind::Initialize {
-                run(
-                    c,
-                    "INSERT OR IGNORE INTO space_initializers(space_id,operation_id) VALUES(?1,?2)",
-                    params![v.space_id().as_str(), v.id().as_str()],
-                )?;
-                let stored: String = c
-                    .query_row(
-                        "SELECT operation_id FROM space_initializers WHERE space_id=?1",
-                        [v.space_id().as_str()],
-                        |row| row.get(0),
-                    )
-                    .map_err(sql_backend)?;
-                if stored != v.id().as_str() {
-                    return Err(StoreError::AdmissionRejected {
-                        kind: "Initialize Operation",
-                        id: v.id().to_string(),
-                    });
-                }
-            }
-            (v.actor_id(), v.device_id())
-        }
-        EntityRecord::StepObservation(v) => (v.actor_id(), v.device_id()),
-        _ => return Ok(()),
-    };
     for (kind, id) in [
         ("actor", actor.map(|id| id.as_str())),
         ("device", device.map(|id| id.as_str())),
     ] {
         if let Some(id) = id {
-            c.prepare_cached(
+            run(
+                c,
                 "INSERT OR IGNORE INTO history_identities(identity_kind,identity_id) VALUES(?1,?2)",
-            )
-            .and_then(|mut statement| statement.execute(params![kind, id]))
-            .map_err(sql_backend)?;
+                params![kind, id],
+            )?;
         }
     }
     Ok(())
 }
 
-/// Format 8's fsck: a history record's rows (formats 5 to 7's), written into
-/// the audit's temporary tables by the writer's own code (council s27).
-pub(super) fn insert_history_entity(c: &Connection, e: &EntityRecord) -> Result<()> {
-    insert_entity(c, e)
+/// The one Initialize Operation of a Space.
+fn insert_initializer(c: &Connection, operation: &Operation) -> Result<()> {
+    run(
+        c,
+        "INSERT OR IGNORE INTO space_initializers(space_id,operation_id) VALUES(?1,?2)",
+        params![operation.space_id().as_str(), operation.id().as_str()],
+    )?;
+    let stored: String = c
+        .query_row(
+            "SELECT operation_id FROM space_initializers WHERE space_id=?1",
+            [operation.space_id().as_str()],
+            |row| row.get(0),
+        )
+        .map_err(sql_backend)?;
+    if stored != operation.id().as_str() {
+        return Err(StoreError::AdmissionRejected {
+            kind: "Initialize Operation",
+            id: operation.id().to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn insert_entity(c: &Connection, e: &EntityRecord) -> Result<()> {
@@ -1466,41 +1072,10 @@ fn insert_entity(c: &Connection, e: &EntityRecord) -> Result<()> {
             }
         }
         EntityRecord::Operation(v) => {
-            run(
-                c,
-                "INSERT OR IGNORE INTO operations(operation_id,space_id,resulting_view_id,operation_kind,actor_id,device_id,created_at,payload_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![
-                    v.id().as_str(),
-                    v.space_id().as_str(),
-                    v.resulting_view_id().as_str(),
-                    enum_name(v.kind())?,
-                    v.actor_id().map(|x| x.as_str()),
-                    v.device_id().map(|x| x.as_str()),
-                    v.created_at().as_str(),
-                    json(v)?
-                ],
-            )?;
-            for (i, p) in v.parent_operation_ids().iter().enumerate() {
-                run(
-                    c,
-                    "INSERT OR IGNORE INTO operation_parents(operation_id,parent_operation_id,ordinal) VALUES(?1,?2,?3)",
-                    params![v.id().as_str(), p.as_str(), i],
-                )?;
+            if v.kind() == layrs_core::scm::OperationKind::Initialize {
+                insert_initializer(c, v)?;
             }
-            for (i, r) in v.rewrite_map().iter().enumerate() {
-                run(
-                    c,
-                    "INSERT OR IGNORE INTO operation_rewrites(operation_id,old_step_id,ordinal) VALUES(?1,?2,?3)",
-                    params![v.id().as_str(), r.old_step_id().as_str(), i],
-                )?;
-                for (j, n) in r.new_step_ids().iter().enumerate() {
-                    run(
-                        c,
-                        "INSERT OR IGNORE INTO operation_rewrite_targets(operation_id,old_step_id,new_step_id,ordinal) VALUES(?1,?2,?3,?4)",
-                        params![v.id().as_str(), r.old_step_id().as_str(), n.as_str(), j],
-                    )?;
-                }
-            }
+            insert_identities(c, v.actor_id(), v.device_id())?;
         }
         EntityRecord::Worktree(v) => {
             let created_at_ms =
@@ -1576,162 +1151,54 @@ fn insert_entity(c: &Connection, e: &EntityRecord) -> Result<()> {
                 ],
             )?;
         }
-        EntityRecord::StepObservation(v) => {
-            run(
-                c,
-                "INSERT OR IGNORE INTO step_observations(observation_id,step_id,space_id,operation_id,worktree_id,actor_id,device_id,observed_at,capture_reason,payload_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                params![
-                    v.id().as_str(),
-                    v.step_id().as_str(),
-                    v.space_id().map(|x| x.as_str()),
-                    v.operation_id().map(|x| x.as_str()),
-                    v.worktree_id().map(|x| x.as_str()),
-                    v.actor_id().map(|x| x.as_str()),
-                    v.device_id().map(|x| x.as_str()),
-                    v.observed_at().as_str(),
-                    enum_name(v.capture_reason())?,
-                    json(v)?
-                ],
-            )?;
-        }
+        EntityRecord::StepObservation(v) => insert_identities(c, v.actor_id(), v.device_id())?,
     };
     Ok(())
 }
 
-fn insert_object_projections_views(
-    c: &Connection,
-    b: &WriteBatch,
-    projections: bool,
-) -> Result<()> {
-    if !projections {
-        return Ok(());
-    }
-    for o in b.canonical_objects() {
-        if let CanonicalObject::RepositoryView(v) = o {
-            insert_view_projection(c, v)?;
-        }
-    }
-    Ok(())
-}
-
-/// A View's projection rows (formats 5 to 7; fsck's temporary tables in
-/// format 8).
-pub(super) fn insert_view_projection(
-    c: &Connection,
-    v: &layrs_core::scm::RepositoryView,
-) -> Result<()> {
-    let mut edge_ordinal = 0_usize;
-    for h in v.layer_heads() {
-        for (i, s) in h.step_ids().iter().enumerate() {
-            run(
-                c,
-                "INSERT OR IGNORE INTO repository_view_layer_heads(repository_view_id,layer_id,step_id,ordinal) VALUES(?1,?2,?3,?4)",
-                params![v.id().as_str(), h.layer_id().as_str(), s.as_str(), i],
-            )?;
-            edge(c, v.id().as_str(), "view_step", edge_ordinal, s.as_str())?;
-            edge_ordinal += 1;
-        }
-    }
-    for (i, m) in v.marker_ids().iter().enumerate() {
-        run(
-            c,
-            "INSERT OR IGNORE INTO repository_view_markers(repository_view_id,marker_id,ordinal) VALUES(?1,?2,?3)",
-            params![v.id().as_str(), m.as_str(), i],
-        )?;
-    }
-    for (i, r) in v.release_ids().iter().enumerate() {
-        run(
-            c,
-            "INSERT OR IGNORE INTO repository_view_releases(repository_view_id,release_id,ordinal) VALUES(?1,?2,?3)",
-            params![v.id().as_str(), r.as_str(), i],
-        )?;
-    }
-    for (i, w) in v.worktrees().iter().enumerate() {
-        run(
-            c,
-            "INSERT OR IGNORE INTO repository_view_worktrees(repository_view_id,worktree_id,active_layer_id,base_step_id,materialized_tree_id,status,ordinal) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                v.id().as_str(),
-                w.worktree_id().as_str(),
-                w.active_layer_id().map(|x| x.as_str()),
-                w.base_step_id().map(|x| x.as_str()),
-                w.materialized_tree_id().map(|x| x.as_str()),
-                enum_name(w.status())?,
-                i
-            ],
-        )?;
-    }
-    Ok(())
-}
-
 /// The external `chunks` of `batch` in the file domain: those its whole
-/// manifests name and, in a Store that keeps whole files (`catalog`), those
-/// no manifest of the batch names whose registered record is whole (the
-/// domain that record declares; council s16 r1, r2). Shared by every path
+/// manifests name, and those no manifest of the batch names whose registered
+/// record is whole (the domain that record declares). Shared by every path
 /// that installs external chunks.
 pub(super) fn whole_external_chunks(
     batch: &WriteBatch,
     chunks: &[(ChunkId, u64)],
-    catalog: Option<&std::sync::Arc<super::cas::RegisteredCatalog>>,
+    catalog: &RegisteredCatalog,
 ) -> std::collections::HashSet<ChunkId> {
-    let mut whole = whole_chunk_ids(batch);
-    if let Some(catalog) = catalog {
-        let named: std::collections::HashSet<&ChunkId> = batch
-            .canonical_objects()
-            .iter()
-            .filter_map(|object| match object {
-                CanonicalObject::FileManifest(manifest) => Some(manifest.chunks()),
-                _ => None,
-            })
-            .flatten()
-            .map(|chunk| chunk.chunk_id())
-            .collect();
-        for (id, _) in chunks {
-            if !named.contains(id) && catalog.whole_record(id) {
-                whole.insert(id.clone());
+    let mut whole = std::collections::HashSet::new();
+    let mut named = std::collections::HashSet::new();
+    for object in batch.canonical_objects() {
+        if let CanonicalObject::FileManifest(manifest) = object {
+            for chunk in manifest.chunks() {
+                named.insert(chunk.chunk_id());
+                if manifest.chunks_are_whole() {
+                    whole.insert(chunk.chunk_id().clone());
+                }
             }
+        }
+    }
+    for (id, _) in chunks {
+        if !named.contains(id) && catalog.whole_record(id) {
+            whole.insert(id.clone());
         }
     }
     whole
 }
 
-/// The chunks the `whole` manifests of `batch` name (council s13 Q5): their
-/// bytes are verified in the file domain.
-pub(super) fn whole_chunk_ids(batch: &WriteBatch) -> std::collections::HashSet<ChunkId> {
-    batch
-        .canonical_objects()
-        .iter()
-        .filter_map(|object| match object {
-            CanonicalObject::FileManifest(manifest) if manifest.chunks_are_whole() => Some(
-                manifest
-                    .chunks()
-                    .iter()
-                    .map(|chunk| chunk.chunk_id().clone()),
-            ),
-            _ => None,
-        })
-        .flatten()
-        .collect()
-}
-
 /// The history records a batch places, and the clock move they take.
 type PlannedHistory = (Vec<super::cas::HistoryPut>, Option<(u64, u64)>);
 
-/// Format 8: the batch's new history records (Operations, then
-/// StepObservations, in batch order), with consecutive sequences from the
-/// clock and the clock move (council s27). Complete: a record the Store
-/// holds with other bytes, or that an unreadable pack may hold, refuses the
-/// batch; one it holds with equal bytes keeps its sequence and is not placed
-/// again.
+/// The batch's new history records (Operations, then StepObservations, in
+/// batch order), with consecutive sequences from the clock and the clock
+/// move. Complete: a record the Store holds with other bytes, or that an
+/// unreadable pack may hold, refuses the batch; one it holds with equal
+/// bytes keeps its sequence and is not placed again.
 fn plan_history(
     connection: &Connection,
     cas: &NativeCasWriter<'_>,
+    catalog: &RegisteredCatalog,
     batch: &WriteBatch,
 ) -> Result<PlannedHistory> {
-    let catalog = cas
-        .compact_catalog()
-        .cloned()
-        .ok_or_else(|| native_backend("format 8 CAS writer has no registered catalog"))?;
     let mut records: Vec<(u8, &str, Vec<u8>, Option<String>)> = Vec::new();
     for record in batch.entity_records() {
         if let EntityRecord::Operation(value) = record {
@@ -1758,8 +1225,8 @@ fn plan_history(
         std::collections::HashMap::new();
     for (code, id, body, space) in records {
         let key = super::cas::history_key(code, id);
-        // Keys keep 16 bytes (draft 12): an id whose key another id holds,
-        // stored or in this batch, is refused, never merged (council s37).
+        // Keys keep 16 bytes: an id whose key another id holds, stored or in
+        // this batch, is refused, never merged.
         let collision = || StoreError::AdmissionRejected {
             kind: "history key collision",
             id: id.to_owned(),
@@ -1831,25 +1298,21 @@ fn plan_history(
     Ok((records, Some((from, to))))
 }
 
-/// Format 6 (ADR 0028): what a CAS item needs to be planned as a file
-/// record, from the writer's registered snapshot.
+/// Plans which objects of the batch become file records, from the writer's
+/// registered snapshot.
 fn plan_file_records(
     cas: &NativeCasWriter<'_>,
+    catalog: &RegisteredCatalog,
     batch: &WriteBatch,
     chunks: &[(ChunkId, u64)],
     whole_external: &std::collections::HashSet<ChunkId>,
 ) -> Result<()> {
-    let catalog = cas
-        .compact_catalog()
-        .cloned()
-        .ok_or_else(|| native_backend("format 6 CAS writer has no registered catalog"))?;
     let mut supplied: std::collections::HashSet<ChunkId> =
         chunks.iter().map(|(id, _)| id.clone()).collect();
     let mut manifests = Vec::new();
     // Files whose whole chunk the batch supplies: their file record is the
-    // whole one, even without its manifest (council s16 r2), and also when
-    // the chunk is external and takes its domain from its registered record
-    // (council s16 r3).
+    // whole one, even without its manifest, and also when the chunk is
+    // external and takes its domain from its registered record.
     let mut whole_files: std::collections::HashSet<[u8; 32]> =
         whole_external.iter().map(ChunkId::digest_bytes).collect();
     for object in batch.canonical_objects() {
@@ -1864,12 +1327,12 @@ fn plan_file_records(
             _ => {}
         }
     }
-    let plan = super::cas::FileRecordPlan::new(&catalog, manifests, &supplied, &whole_files)
+    let plan = super::cas::FileRecordPlan::new(catalog, manifests, &supplied, &whole_files)
         .map_err(cas_backend)?;
     cas.plan_file_records(plan).map_err(cas_backend)
 }
 
-/// Format 6: registers the batch's pack and loose content objects. Their
+/// Registers the batch's pack and loose objects. Their
 /// bytes were published and made durable by `put_ordered` before this
 /// transaction began (CAS before reference).
 ///
@@ -1879,11 +1342,8 @@ fn plan_file_records(
 /// be and is removed. Anything that would register a pack another session
 /// published (consolidation, receiving packs) must keep that rule, or give
 /// orphan collection a grace period first.
-fn register_compact(
-    c: &Connection,
-    publication: &super::cas::CompactPublication,
-) -> Result<super::cas::DurableHorizon> {
-    let mut horizon = super::cas::DurableHorizon::default();
+fn register_publication(c: &Connection, publication: &PackPublication) -> Result<DurableHorizon> {
+    let mut horizon = DurableHorizon::default();
     if let Some((name, digest, entries)) = &publication.pack {
         let name = name
             .to_str()
@@ -1900,8 +1360,8 @@ fn register_compact(
         )?;
         let seq = c.last_insert_rowid();
         horizon.pack_seq = Some(seq);
-        // Format 8: the clock moves with the pack holding the sequences it
-        // gave, by compare-and-set (council s27).
+        // The clock moves with the pack holding the sequences it gave, by
+        // compare-and-set.
         if let Some((from, to)) = publication.history_clock {
             let from = i64::try_from(from).map_err(native_backend)?;
             let to = i64::try_from(to).map_err(native_backend)?;
@@ -1916,8 +1376,8 @@ fn register_compact(
                 });
             }
         }
-        // A small pack's image commits with its registration (council s7
-        // Q1): durable with the batch, no file.
+        // A small pack's image commits with its registration: durable with
+        // the batch, no file.
         if let Some(image) = &publication.inline {
             run(
                 c,
@@ -1925,7 +1385,6 @@ fn register_compact(
                 params![seq, image],
             )?;
         }
-        // And its keys row (council s17, B1b).
         let keys = publication
             .keys
             .as_ref()
@@ -1974,63 +1433,9 @@ fn register_compact(
     Ok(horizon)
 }
 
-/// Format 6: `objects` rows of the kinds that keep one (never content).
-fn insert_object_rows_compact(
-    connection: &Connection,
-    installed: &[super::InstallOutcome],
-    projections: bool,
-) -> Result<()> {
-    // Format 8: no `objects` rows; a registered record is its own proof.
-    if !projections {
-        return Ok(());
-    }
-    for outcome in installed {
-        let kind = outcome.object_id.kind();
-        if super::cas::is_content(kind) {
-            continue;
-        }
-        let inserted = run(
-            connection,
-            "INSERT OR IGNORE INTO objects(object_id,object_kind,byte_length,verified,created_at_ms) VALUES(?1,?2,?3,1,CAST(unixepoch('subsec')*1000 AS INTEGER))",
-            params![
-                outcome.object_id.as_str(),
-                kind_name(kind),
-                outcome.bytes_len
-            ],
-        )?;
-        if inserted == 0 {
-            let (existing_kind, length, verified): (String, i64, i64) = connection
-                .query_row(
-                    "SELECT object_kind,byte_length,verified FROM objects WHERE object_id=?1",
-                    params![outcome.object_id.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .map_err(sql_backend)?;
-            if existing_kind != kind_name(kind)
-                || u64::try_from(length).ok() != Some(outcome.bytes_len)
-                || verified != 1
-            {
-                return Err(StoreError::Corruption {
-                    message: format!(
-                        "objects row for {} differs from the installed object",
-                        outcome.object_id
-                    ),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Format 6: admissions of content set the bit of each registered copy in
-/// its (Space, pack) bitmap (or a loose admission row); bitmaps only grow.
-/// Other kinds keep their `space_object_admissions` rows.
-fn insert_admissions_compact(
-    c: &Connection,
-    b: &WriteBatch,
-    catalog: &super::cas::RegisteredCatalog,
-    all_kinds: bool,
-) -> Result<()> {
+/// Admissions set the bit of each registered copy in its (Space, pack)
+/// bitmap (or a loose admission row); bitmaps only grow.
+fn insert_admissions(c: &Connection, b: &WriteBatch, catalog: &RegisteredCatalog) -> Result<()> {
     let entries: std::collections::HashMap<i64, u64> = catalog
         .packs()
         .iter()
@@ -2039,19 +1444,10 @@ fn insert_admissions_compact(
     let mut bitmaps: std::collections::BTreeMap<(String, i64), Vec<u8>> = Default::default();
     for a in b.admissions() {
         let object = a.object_id();
-        // Format 8: every kind by the bitmaps.
-        if !all_kinds && !super::cas::is_content(object.kind()) {
-            run(
-                c,
-                "INSERT OR IGNORE INTO space_object_admissions(space_id,object_id,admitted_by_operation_id,admitted_at_ms) VALUES(?1,?2,NULL,CAST(unixepoch('subsec')*1000 AS INTEGER))",
-                params![a.space_id().as_str(), object.as_str()],
-            )?;
-            continue;
-        }
         let (ordinals, loose) = catalog.logical_ordinals(object).map_err(cas_backend)?;
         if ordinals.is_empty() && !loose {
             return Err(StoreError::Corruption {
-                message: format!("admitted content {object} has no registered copy"),
+                message: format!("admitted object {object} has no registered copy"),
             });
         }
         for (seq, ordinal) in ordinals {
@@ -2099,17 +1495,6 @@ fn insert_admissions_compact(
             c,
             "INSERT INTO space_pack_admissions(space_id,pack_seq,bitmap) VALUES(?1,?2,?3) ON CONFLICT(space_id,pack_seq) DO UPDATE SET bitmap=excluded.bitmap",
             params![space, seq, bitmap],
-        )?;
-    }
-    Ok(())
-}
-
-fn insert_admissions(c: &Connection, b: &WriteBatch) -> Result<()> {
-    for a in b.admissions() {
-        run(
-            c,
-            "INSERT OR IGNORE INTO space_object_admissions(space_id,object_id,admitted_by_operation_id,admitted_at_ms) VALUES(?1,?2,NULL,CAST(unixepoch('subsec')*1000 AS INTEGER))",
-            params![a.space_id().as_str(), a.object_id().as_str()],
         )?;
     }
     Ok(())
@@ -2219,53 +1604,33 @@ fn apply_mutations(c: &Connection, b: &WriteBatch, repo: &NativeScmRepository) -
     Ok(())
 }
 
-/// The GC roots after `batch` (council s23): equal to `rebuild_gc_roots`,
-/// without rewriting every root of history on each write. Roots that follow
-/// mutable state (current Views, Operation heads, Worktrees, pins) are
-/// recomputed: their number follows the current state. Roots of immutable
-/// records (retained Operations and their rewrites, observations, markers,
-/// releases, admitted Products) never change once written: only this
-/// batch's are added. `fsck` checks the result against the full projection.
-fn update_gc_roots(
-    c: &Connection,
-    batch: &WriteBatch,
-    complete_before: bool,
-    bitmap_admissions: bool,
-    moved_worktrees: Option<(&[MovedWorktree], &[MovedHeads])>,
-) -> Result<()> {
-    if let Some((moved, heads)) = moved_worktrees {
-        update_mutable_roots_without_views(c, moved, heads)?;
-    } else {
-        update_mutable_roots(c)?;
-    }
-    update_immutable_roots(c, batch, bitmap_admissions)?;
-    // Debug builds check the result against the full projection, when the
-    // roots were complete before the batch (a test may seed rows without
-    // them).
-    #[cfg(debug_assertions)]
-    if complete_before {
-        assert!(
-            gc_roots_complete(c, bitmap_admissions)?,
-            "incremental GC roots differ from the full projection"
-        );
-    }
-    #[cfg(not(debug_assertions))]
-    let _ = complete_before;
-    Ok(())
-}
-
 /// A Worktree whose active Operation this batch sets, with the roots that
 /// Operation gives it: its resulting View, then the base Step and the
 /// materialized Tree that View records for the Worktree.
-pub(super) struct MovedWorktree {
+struct MovedWorktree {
     worktree: String,
     operation: String,
     roots: Vec<String>,
 }
 
-/// Format 8: the Operation heads a batch replaces in one Space (the expected
-/// ones), and the heads it sets with each one's resulting View.
-pub(super) type MovedHeads = (Vec<String>, Vec<(String, String)>);
+/// The Operation heads a batch replaces in one Space (the expected ones),
+/// and the heads it sets with each one's resulting View.
+type MovedHeads = (Vec<String>, Vec<(String, String)>);
+
+/// The GC roots of the mutable state a batch moves.
+struct MovedRoots {
+    worktrees: Vec<MovedWorktree>,
+    heads: Vec<MovedHeads>,
+}
+
+impl MovedRoots {
+    fn resolve(reader: &dyn ScmReader, batch: &WriteBatch) -> Result<Self> {
+        Ok(Self {
+            worktrees: moved_worktree_roots(reader, batch)?,
+            heads: moved_head_roots(reader, batch)?,
+        })
+    }
+}
 
 /// The Operation heads `batch` moves, each new head's View read from the
 /// batch or `reader`.
@@ -2384,42 +1749,12 @@ fn moved_worktree_roots(reader: &dyn ScmReader, batch: &WriteBatch) -> Result<Ve
     Ok(roots)
 }
 
-/// Formats 5 to 7: every root of mutable state, rebuilt from SQL.
-fn update_mutable_roots(c: &Connection) -> Result<()> {
-    c.execute_batch(
-        "DELETE FROM gc_roots WHERE root_kind IN ('current_view','operation_head','worktree','pin');
-         INSERT OR IGNORE INTO gc_roots(root_kind,root_id,object_id,created_at_ms)
-           SELECT 'current_view',space_id,repository_view_id,CAST(unixepoch('subsec')*1000 AS INTEGER) FROM current_repository_views;
-         INSERT OR IGNORE INTO gc_roots(root_kind,root_id,object_id,created_at_ms)
-           SELECT 'operation_head',operation_id,resulting_view_id,CAST(unixepoch('subsec')*1000 AS INTEGER) FROM operation_heads JOIN operations USING(operation_id);
-         INSERT OR IGNORE INTO gc_roots(root_kind,root_id,object_id,created_at_ms)
-           SELECT 'worktree',w.worktree_id,o.resulting_view_id,CAST(unixepoch('subsec')*1000 AS INTEGER) FROM worktrees w JOIN operations o ON o.operation_id=w.active_operation_id;
-         INSERT OR IGNORE INTO gc_roots(root_kind,root_id,object_id,created_at_ms)
-           SELECT 'worktree',w.worktree_id,rvw.base_step_id,CAST(unixepoch('subsec')*1000 AS INTEGER)
-             FROM worktrees w JOIN operations o ON o.operation_id=w.active_operation_id
-             JOIN repository_view_worktrees rvw ON rvw.repository_view_id=o.resulting_view_id AND rvw.worktree_id=w.worktree_id
-             WHERE rvw.base_step_id IS NOT NULL;
-         INSERT OR IGNORE INTO gc_roots(root_kind,root_id,object_id,created_at_ms)
-           SELECT 'worktree',w.worktree_id,rvw.materialized_tree_id,CAST(unixepoch('subsec')*1000 AS INTEGER)
-             FROM worktrees w JOIN operations o ON o.operation_id=w.active_operation_id
-             JOIN repository_view_worktrees rvw ON rvw.repository_view_id=o.resulting_view_id AND rvw.worktree_id=w.worktree_id
-             WHERE rvw.materialized_tree_id IS NOT NULL;
-         INSERT OR IGNORE INTO gc_roots(root_kind,root_id,object_id,created_at_ms)
-           SELECT 'pin',pin_id,object_id,CAST(unixepoch('subsec')*1000 AS INTEGER) FROM object_pins;",
-    )
-    .map_err(sql_backend)?;
-    Ok(())
-}
-
-/// Format 8: the roots of current Views, Operation heads and pins rebuilt
-/// from SQL; a Worktree's roots replaced only when this batch moved it (a
-/// Worktree's roots follow its active Operation alone, and Operations and
-/// Views never change).
-fn update_mutable_roots_without_views(
-    c: &Connection,
-    moved: &[MovedWorktree],
-    moved_heads: &[MovedHeads],
-) -> Result<()> {
+/// The GC roots that follow mutable state: current Views and pins rebuilt
+/// from SQL (their number follows the current state), Operation heads and
+/// Worktrees replaced when the batch moved them (their roots follow
+/// Operations and Views, which never change). `fsck` checks the result
+/// against the full projection.
+fn update_mutable_roots(c: &Connection, moved: &MovedRoots) -> Result<()> {
     c.execute_batch(
         "DELETE FROM gc_roots WHERE root_kind IN ('current_view','pin');
          INSERT OR IGNORE INTO gc_roots(root_kind,root_id,object_id,created_at_ms)
@@ -2428,25 +1763,19 @@ fn update_mutable_roots_without_views(
            SELECT 'pin',pin_id,object_id,CAST(unixepoch('subsec')*1000 AS INTEGER) FROM object_pins;",
     )
     .map_err(sql_backend)?;
-    // Operation heads: replaced for the Spaces whose heads the batch moves
-    // (an Operation's View never changes).
-    for (retired, heads) in moved_heads {
+    for (retired, heads) in &moved.heads {
         for operation in retired {
-            c.prepare_cached(
+            run(
+                c,
                 "DELETE FROM gc_roots WHERE root_kind='operation_head' AND root_id=?1",
-            )
-            .and_then(|mut statement| statement.execute(params![operation]))
-            .map_err(sql_backend)?;
+                [operation],
+            )?;
         }
         for (operation, view) in heads {
-            c.prepare_cached(
-                "INSERT OR IGNORE INTO gc_roots(root_kind,root_id,object_id,created_at_ms) VALUES('operation_head',?1,?2,CAST(unixepoch('subsec')*1000 AS INTEGER))",
-            )
-            .and_then(|mut statement| statement.execute(params![operation, view]))
-            .map_err(sql_backend)?;
+            insert_root(c, "operation_head", operation, view)?;
         }
     }
-    for worktree in moved {
+    for worktree in &moved.worktrees {
         // A Worktree record carried again does not replace the stored one:
         // its roots are those of the Operation it is now on.
         let active: Option<String> = c
@@ -2460,164 +1789,57 @@ fn update_mutable_roots_without_views(
         if active.as_deref() != Some(worktree.operation.as_str()) {
             continue;
         }
-        c.prepare_cached("DELETE FROM gc_roots WHERE root_kind='worktree' AND root_id=?1")
-            .and_then(|mut statement| statement.execute(params![worktree.worktree]))
-            .map_err(sql_backend)?;
+        run(
+            c,
+            "DELETE FROM gc_roots WHERE root_kind='worktree' AND root_id=?1",
+            [&worktree.worktree],
+        )?;
         for object in &worktree.roots {
-            c.prepare_cached(
-                "INSERT OR IGNORE INTO gc_roots(root_kind,root_id,object_id,created_at_ms) VALUES('worktree',?1,?2,CAST(unixepoch('subsec')*1000 AS INTEGER))",
-            )
-            .and_then(|mut statement| statement.execute(params![worktree.worktree, object]))
-            .map_err(sql_backend)?;
+            insert_root(c, "worktree", &worktree.worktree, object)?;
         }
     }
     Ok(())
 }
 
-/// Roots of immutable records: only this batch's are added.
-fn update_immutable_roots(
-    c: &Connection,
-    batch: &WriteBatch,
-    bitmap_admissions: bool,
-) -> Result<()> {
-    let now = "CAST(unixepoch('subsec')*1000 AS INTEGER)";
+/// Roots of the batch's immutable records and of the Products it admits.
+/// Those of Operations and StepObservations are derived when fsck or GC
+/// runs.
+fn insert_immutable_roots(c: &Connection, batch: &WriteBatch) -> Result<()> {
     for record in batch.entity_records() {
-        let (statements, id): (&[&str], &str) = match record {
-            // Format 8: history roots are derived when fsck or GC runs
-            // (council s25, s27); only mutable roots are stored.
-            EntityRecord::Operation(_) | EntityRecord::StepObservation(_) if bitmap_admissions => {
-                continue;
-            }
-            EntityRecord::Operation(value) => (
-                &[
-                    "SELECT 'retained_operation',operation_id,resulting_view_id,{now} FROM operations WHERE operation_id=?1",
-                    "SELECT 'retained_operation',operation_id,old_step_id,{now} FROM operation_rewrites WHERE operation_id=?1",
-                    "SELECT 'retained_operation',operation_id,new_step_id,{now} FROM operation_rewrite_targets WHERE operation_id=?1",
-                ],
+        match record {
+            EntityRecord::Marker(value) => insert_root(
+                c,
+                "marker",
                 value.id().as_str(),
-            ),
-            EntityRecord::StepObservation(value) => (
-                &[
-                    "SELECT 'observation',observation_id,step_id,{now} FROM step_observations WHERE observation_id=?1",
-                ],
+                value.target_step_id().as_str(),
+            )?,
+            EntityRecord::Release(value) => insert_root(
+                c,
+                "release",
                 value.id().as_str(),
-            ),
-            EntityRecord::Marker(value) => (
-                &["SELECT 'marker',marker_id,target_step_id,{now} FROM markers WHERE marker_id=?1"],
-                value.id().as_str(),
-            ),
-            EntityRecord::Release(value) => (
-                &[
-                    "SELECT 'release',release_id,target_step_id,{now} FROM releases WHERE release_id=?1",
-                ],
-                value.id().as_str(),
-            ),
-            _ => continue,
-        };
-        for select in statements {
-            c.prepare_cached(&format!(
-                "INSERT OR IGNORE INTO gc_roots(root_kind,root_id,object_id,created_at_ms) {}",
-                select.replace("{now}", now)
-            ))
-            .and_then(|mut statement| statement.execute(params![id]))
-            .map_err(sql_backend)?;
+                value.target_step_id().as_str(),
+            )?,
+            _ => {}
         }
     }
-    // An admitted Product: carried by the batch, or admitted by it.
-    let products: std::collections::BTreeSet<&str> = batch
-        .canonical_objects()
-        .iter()
-        .filter_map(|object| match object {
-            CanonicalObject::Product(value) => Some(value.id().as_str()),
-            _ => None,
-        })
-        .chain(
-            batch
-                .admissions()
-                .iter()
-                .filter_map(|admission| match admission.object_id() {
-                    StoreObjectId::Product(id) => Some(id.as_str()),
-                    _ => None,
-                }),
-        )
-        .collect();
-    // Format 8 admits by the bitmaps: a Product is rooted when this batch
-    // admits it (one carried again was rooted when it was admitted).
-    let admitted_here: std::collections::BTreeSet<&str> = batch
-        .admissions()
-        .iter()
-        .filter_map(|admission| match admission.object_id() {
-            StoreObjectId::Product(id) => Some(id.as_str()),
-            _ => None,
-        })
-        .collect();
-    for product in products {
-        if bitmap_admissions {
-            if admitted_here.contains(product) {
-                c.prepare_cached(&format!(
-                    "INSERT OR IGNORE INTO gc_roots(root_kind,root_id,object_id,created_at_ms) SELECT 'product',p.product_object_id,p.product_object_id,{now} FROM products p WHERE p.product_object_id=?1"
-                ))
-                .and_then(|mut statement| statement.execute(params![product]))
-                .map_err(sql_backend)?;
-            }
-            continue;
+    for admission in batch.admissions() {
+        if let StoreObjectId::Product(id) = admission.object_id() {
+            insert_root(c, "product", id.as_str(), id.as_str())?;
         }
-        c.prepare_cached(&format!(
-            "INSERT OR IGNORE INTO gc_roots(root_kind,root_id,object_id,created_at_ms) SELECT 'product',p.product_object_id,p.product_object_id,{now} FROM products p JOIN space_object_admissions a ON a.object_id=p.product_object_id WHERE p.product_object_id=?1"
-        ))
-        .and_then(|mut statement| statement.execute(params![product]))
-        .map_err(sql_backend)?;
     }
     Ok(())
 }
 
-/// Whether `gc_roots` holds exactly the full projection `fsck` expects
-/// (formats 5 to 7; format 8 keeps no View projections to compare with,
-/// and fsck checks its roots).
-#[cfg(debug_assertions)]
-fn gc_roots_complete(c: &Connection, bitmap_admissions: bool) -> Result<bool> {
-    let mut statement = c
-        .prepare("SELECT root_kind, root_id, object_id FROM gc_roots")
-        .map_err(sql_backend)?;
-    let actual: std::collections::BTreeSet<(String, String, String)> = statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .map_err(sql_backend)?
-        .collect::<rusqlite::Result<std::collections::BTreeSet<(String, String, String)>>>()
-        .map_err(sql_backend)?
-        .into_iter()
-        .filter(|(kind, ..)| !bitmap_admissions || kind != "product")
-        .collect();
-    let expected: std::collections::BTreeSet<_> =
-        super::fsck::query_gc_expected_with(c, !bitmap_admissions)
-            .map_err(sql_backend)?
-            .into_iter()
-            .collect();
-    Ok(actual == expected)
-}
-
-fn edge(c: &Connection, s: &str, k: &str, i: usize, t: &str) -> Result<()> {
-    let inserted = run(
+fn insert_root(c: &Connection, kind: &str, id: &str, object: &str) -> Result<()> {
+    run(
         c,
-        "INSERT OR IGNORE INTO object_edges(source_object_id,target_object_id,edge_kind,ordinal) VALUES(?1,?2,?3,?4)",
-        params![s, t, k, i],
+        "INSERT OR IGNORE INTO gc_roots(root_kind,root_id,object_id,created_at_ms) VALUES(?1,?2,?3,CAST(unixepoch('subsec')*1000 AS INTEGER))",
+        params![kind, id, object],
     )?;
-    if inserted == 0 {
-        // An existing edge must have this very target.
-        let existing: String = c
-            .prepare_cached(
-                "SELECT target_object_id FROM object_edges WHERE source_object_id=?1 AND edge_kind=?2 AND ordinal=?3",
-            )
-            .and_then(|mut statement| statement.query_row(params![s, k, i], |row| row.get(0)))
-            .map_err(sql_backend)?;
-        if existing != t {
-            return Err(StoreError::Corruption {
-                message: format!("object edge {s}:{k}[{i}] points to {existing}, expected {t}"),
-            });
-        }
-    }
     Ok(())
 }
-fn json<T: Serialize>(v: &T) -> Result<String> {
+
+pub(super) fn json<T: Serialize>(v: &T) -> Result<String> {
     String::from_utf8(canonical_json(v).map_err(|e| StoreError::Serialization {
         message: e.to_string(),
     })?)
@@ -2625,7 +1847,7 @@ fn json<T: Serialize>(v: &T) -> Result<String> {
         message: e.to_string(),
     })
 }
-fn enum_name<T: Serialize>(v: T) -> Result<String> {
+pub(super) fn enum_name<T: Serialize>(v: T) -> Result<String> {
     serde_json::to_value(v)
         .map_err(|e| StoreError::Serialization {
             message: e.to_string(),
@@ -2665,7 +1887,7 @@ fn schema_backend(e: impl std::fmt::Display) -> StoreError {
         message: e.to_string(),
     }
 }
-fn sql_backend(e: rusqlite::Error) -> StoreError {
+pub(super) fn sql_backend(e: rusqlite::Error) -> StoreError {
     StoreError::Backend {
         message: e.to_string(),
     }
@@ -2703,8 +1925,8 @@ impl ScmReader for NativeScmRepository {
 }
 
 /// The id a history record's canonical `body` (kind `code`) names, `None`
-/// when it does not decode: its key keeps 16 bytes of a derivation (draft
-/// 12), so another id's record may be filed under the same key.
+/// when it does not decode: its key keeps 16 bytes of a derivation, so
+/// another id's record may be filed under the same key.
 fn history_body_id(code: u8, body: &[u8]) -> Option<String> {
     if code == super::cas::OPERATION_KIND {
         serde_json::from_slice::<Operation>(body)
@@ -2723,7 +1945,7 @@ mod before_commit_tests {
     use std::cell::Cell;
 
     /// The folder write of a fast-forward runs once, for the batch's first
-    /// application only (council s21 r2): a replay never writes the folder.
+    /// application only: a replay never writes the folder.
     #[test]
     fn a_replayed_batch_never_runs_before_commit() {
         let nonce = std::time::SystemTime::now()

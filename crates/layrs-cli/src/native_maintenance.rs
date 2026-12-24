@@ -13,12 +13,12 @@ use std::path::Path;
 pub(super) fn maintain(store_root: &Path) -> Result<Rendered, CliError> {
     let passes = run_maintenance_passes(store_root, true);
     let consolidated = passes.as_ref().map_or(0, |passes| passes.consolidated);
-    // Format 8: the cached projections no Worktree or Room stands on are
+    // The cached projections no Worktree or Room stands on are
     // removed, and once a pass retired packs the others may name files in,
     // they are read again so the next command finds them (best effort,
     // reported in the data only).
     let projections = match trim_projections(store_root) {
-        Ok(ProjectionTrim::Unsupported) => None,
+        Ok(ProjectionTrim::NoCache) => None,
         Ok(ProjectionTrim::Trimmed { removed, bases }) => {
             if consolidated > 0 {
                 warm_step_projections(store_root, &bases);
@@ -28,26 +28,23 @@ pub(super) fn maintain(store_root: &Path) -> Result<Rendered, CliError> {
         Ok(ProjectionTrim::Skipped) => Some(serde_json::json!({ "status": "skipped" })),
         Err(error) => Some(serde_json::json!({ "status": "failed", "error": error })),
     };
-    // Format 8: the metadata database is rewritten once it has grown enough
+    // The metadata database is rewritten once it has grown enough
     // (any size when asked explicitly), even after a failed pass; a failure
-    // is reported, not fatal. Other formats have no rewrite and no field.
+    // is reported, not fatal.
     let (rewrite_human, rewrite_data) = match rewrite_metadata(store_root, false) {
-        Ok(MetadataRewrite::Unsupported) => (None, None),
         Ok(MetadataRewrite::Rewritten { before, after }) => (
             Some(format!(
                 "Rewrote the metadata database: {before} to {after} pages."
             )),
-            Some(
-                serde_json::json!({ "status": "rewritten", "beforePages": before, "afterPages": after }),
-            ),
+            serde_json::json!({ "status": "rewritten", "beforePages": before, "afterPages": after }),
         ),
-        Ok(MetadataRewrite::Busy) => (None, Some(serde_json::json!({ "status": "busy" }))),
+        Ok(MetadataRewrite::Busy) => (None, serde_json::json!({ "status": "busy" })),
         Ok(MetadataRewrite::NotDue | MetadataRewrite::Paused) => {
-            (None, Some(serde_json::json!({ "status": "notDue" })))
+            (None, serde_json::json!({ "status": "notDue" }))
         }
         Err(error) => (
             Some(format!("Rewriting the metadata database failed: {error}")),
-            Some(serde_json::json!({ "status": "failed", "error": error })),
+            serde_json::json!({ "status": "failed", "error": error }),
         ),
     };
     let with_rewrite = |human: String| match &rewrite_human {
@@ -60,9 +57,7 @@ pub(super) fn maintain(store_root: &Path) -> Result<Rendered, CliError> {
         failure,
     } = passes.map_err(|error| CliError::runtime(with_rewrite(error)))?;
     let with_data = |mut data: serde_json::Value| {
-        if let Some(metadata) = &rewrite_data {
-            data["metadata"] = metadata.clone();
-        }
+        data["metadata"] = rewrite_data.clone();
         if let Some(projections) = &projections {
             data["projections"] = projections.clone();
         }
@@ -132,7 +127,7 @@ pub(super) fn compact(start: &Path, resume: bool) -> Result<Rendered, CliError> 
     .map_err(super::error)?;
     Ok(Rendered {
         human: format!(
-            "Metadata compacted: {} -> {} bytes. {} rows retained.\nHistory preserved. Backup: {}\nRestart any active history traversal.",
+            "Metadata compacted: {} -> {} bytes. {} rows retained.\nHistory preserved. Backup: {}",
             report.before_bytes,
             report.after_bytes,
             report.retained_rows,

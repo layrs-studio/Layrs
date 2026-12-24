@@ -11,52 +11,12 @@ impl Context<'_> {
             return Ok(());
         }
         let step_adjacency = adjacency(&step_edges);
-        self.check_parent_graph(
+        self.check_parents_exist(
             &step_nodes,
             &step_edges,
             FsckFindingCode::StepParentMissing,
-            FsckFindingCode::StepCycle,
             "Step",
         );
-        let canonical_steps: Vec<_> = self
-            .objects
-            .iter()
-            .filter_map(|(id, object)| match object {
-                CanonicalObject::Step(step) => Some((id.clone(), step.clone())),
-                _ => None,
-            })
-            .collect();
-        for (id, step) in canonical_steps {
-            let projected = self
-                .connection
-                .query_row(
-                    "SELECT root_tree_id, parent_count FROM steps WHERE step_id=?1",
-                    [&id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)),
-                )
-                .optional()?;
-            let parents = query_strings(
-                self.connection,
-                "SELECT parent_step_id FROM step_parents WHERE step_id=?1 ORDER BY ordinal",
-                &id,
-            )?;
-            let expected_parents: Vec<_> = step
-                .parent_step_ids()
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            if projected.as_ref().is_none_or(|(root, count)| {
-                root != step.root_tree_id().as_str() || *count != expected_parents.len() as u64
-            }) || parents != expected_parents
-            {
-                self.projection_divergence(
-                    "steps/step_parents",
-                    &id,
-                    "Step projection differs from canonical CAS",
-                );
-            }
-        }
-
         let operation_nodes = query_node_spaces(
             self.connection,
             "SELECT operation_id, space_id FROM operations",
@@ -68,18 +28,24 @@ impl Context<'_> {
         if !self.consume_cpu(operation_nodes.len().saturating_add(operation_edges.len())) {
             return Ok(());
         }
-        self.check_parent_graph(
+        self.check_parents_exist(
             &operation_nodes,
             &operation_edges,
             FsckFindingCode::OperationParentMissing,
-            FsckFindingCode::OperationCycle,
             "Operation",
         );
+        for member in cyclic_nodes(operation_nodes.keys().cloned(), &operation_edges) {
+            self.error(
+                FsckFindingCode::OperationCycle,
+                Some(member),
+                "Operation parent graph contains a cycle",
+            );
+        }
         for (child, parent) in &operation_edges {
             if !self.consume_cpu(1) {
                 return Ok(());
             }
-            // Format 8: a parent an unreadable pack may hold is unknown.
+            // A parent an unreadable pack may hold is unknown.
             let unknown = !operation_nodes.contains_key(parent) && self.history_unknowable(parent);
             if operation_nodes.get(child) != operation_nodes.get(parent) && !unknown {
                 self.error(
@@ -185,9 +151,9 @@ impl Context<'_> {
         Ok(())
     }
 
-    /// Format 8 beside an unreadable pack: whether an observation's
-    /// reachability is unknown, its Step, its Operation's View or a Step
-    /// its walk meets being possibly held by that pack (council s26).
+    /// Beside an unreadable pack: whether an observation's reachability is
+    /// unknown, its Step, its Operation's View or a Step its walk meets
+    /// being possibly held by that pack.
     fn observation_unknowable(
         &mut self,
         operation: &str,
@@ -237,18 +203,17 @@ impl Context<'_> {
         Ok(false)
     }
 
-    pub(super) fn check_parent_graph(
+    fn check_parents_exist(
         &mut self,
         nodes: &BTreeMap<String, String>,
         edges: &[(String, String)],
         missing_code: FsckFindingCode,
-        cycle_code: FsckFindingCode,
         label: &str,
     ) {
         for (child, parent) in edges {
             if !nodes.contains_key(child) || !nodes.contains_key(parent) {
-                // Format 8 beside an unreadable pack: a parent it may hold is
-                // unknown, not missing (council s26).
+                // A parent an unreadable pack may hold is unknown, not
+                // missing.
                 if nodes.contains_key(child) && self.history_unknowable(parent) {
                     continue;
                 }
@@ -258,13 +223,6 @@ impl Context<'_> {
                     format!("{label} parent {parent} is missing"),
                 );
             }
-        }
-        for member in cyclic_nodes(nodes.keys().cloned(), edges) {
-            self.error(
-                cycle_code,
-                Some(member),
-                format!("{label} parent graph contains a cycle"),
-            );
         }
     }
 
@@ -380,8 +338,8 @@ impl Context<'_> {
             if !self.consume_cpu(1) {
                 return Ok(());
             }
-            // Format 8 beside an unreadable pack: a record it may hold has
-            // unknown admission bits, not absent ones (council s26).
+            // A record an unreadable pack may hold has unknown admission
+            // bits, not absent ones.
             if target.is_some_and(|target| self.admission_unknowable(&target)) {
                 continue;
             }
@@ -423,83 +381,33 @@ impl Context<'_> {
                 format!("Operation head {operation} is missing or cross-Space"),
             );
         }
-        let compact_receipts = crate::scm_v1::schema::compact_receipts(self.audit.format_version());
-        let missing_transactions = if compact_receipts {
-            // Format 8: receipts are found under their transaction's key
-            // (phase 3e).
-            let cited = query_pairs(
-                self.connection,
-                "SELECT space_id, updated_by_transaction_id FROM current_repository_views
-                 UNION ALL
-                 SELECT space_id, updated_by_transaction_id FROM operation_heads",
-            )?;
-            let mut missing = Vec::new();
-            for (space, transaction) in cited {
-                let present: bool = self.connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM applied_transactions WHERE transaction_key=?1)",
-                    [crate::scm_v1::write_batch::receipt_key(&transaction)],
-                    |row| row.get(0),
-                )?;
-                if !present {
-                    missing.push((space, transaction));
-                }
-            }
-            missing
-        } else {
-            query_pairs(
-                self.connection,
-                "SELECT c.space_id, c.updated_by_transaction_id FROM current_repository_views c
-                 WHERE NOT EXISTS (SELECT 1 FROM applied_transactions t WHERE t.transaction_id=c.updated_by_transaction_id)
-                 UNION ALL
-                 SELECT h.space_id, h.updated_by_transaction_id FROM operation_heads h
-                 WHERE NOT EXISTS (SELECT 1 FROM applied_transactions t WHERE t.transaction_id=h.updated_by_transaction_id)",
-            )?
-        };
-        if compact_receipts {
-            // Each key is its transaction id's one encoding: a UUID id kept
-            // as text would never be found by a replay.
-            // Only rows failing the schema's own check (forged past it) are
-            // read, a CPU unit each: the scan costs nothing in the budget
-            // of a sound Store. A key past the bound is reported by its
-            // length (the length test comes first, so the check's string
-            // functions never load it).
-            let mut statement = self.connection.prepare(&format!(
-                "SELECT length(transaction_key),
-                        CASE WHEN length(transaction_key) <= 256 THEN transaction_key END
-                 FROM applied_transactions
-                 WHERE length(transaction_key) NOT BETWEEN 2 AND 256 OR NOT ({})",
-                crate::scm_v1::write_batch::RECEIPT_KEY_CHECK
-            ))?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                if !self.consume_cpu(1) {
-                    break;
-                }
-                let length: i64 = row.get(0)?;
-                let key: Option<Vec<u8>> = row.get(1)?;
-                let readable = key
-                    .as_deref()
-                    .and_then(crate::scm_v1::write_batch::receipt_transaction);
-                if readable.is_none() {
-                    let shown = key.as_deref().map_or_else(
-                        || format!("of {length} bytes"),
-                        |key| {
-                            key.iter().fold(String::new(), |mut text, byte| {
-                                use std::fmt::Write as _;
-                                let _ = write!(text, "{byte:02x}");
-                                text
-                            })
-                        },
-                    );
-                    self.error(
-                        FsckFindingCode::SqliteIntegrityFailure,
-                        None,
-                        format!("receipt key {shown} is not a transaction id's one encoding"),
-                    );
-                }
-            }
-            drop(rows);
-            drop(statement);
+        self.check_receipt_keys()?;
+        let mut missing_transactions = query_pairs(
+            self.connection,
+            "SELECT space_id, updated_by_transaction_id FROM current_repository_views
+             UNION ALL
+             SELECT space_id, updated_by_transaction_id FROM operation_heads",
+        )?;
+        let mut receipt = self.connection.prepare(
+            "SELECT EXISTS(SELECT 1 FROM applied_transactions WHERE transaction_key=?1)",
+        )?;
+        let mut failure = None;
+        missing_transactions.retain(|(_, transaction)| {
+            receipt
+                .query_row(
+                    [crate::scm_v1::write_batch::receipt_key(transaction)],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_or_else(
+                    |error| {
+                        failure.get_or_insert(error);
+                        false
+                    },
+                    |present| !present,
+                )
+        });
+        if let Some(error) = failure {
+            return Err(error.into());
         }
         for (space, transaction) in missing_transactions {
             self.error(
@@ -578,6 +486,50 @@ impl Context<'_> {
         Ok(())
     }
 
+    /// Each receipt key is its transaction id's one encoding: a UUID id kept
+    /// as text would never be found by a replay. Only rows failing the
+    /// schema's own check (forged past it) are read, a CPU unit each. A key
+    /// past the bound is reported by its length (the length test comes
+    /// first, so the check's string functions never load it).
+    fn check_receipt_keys(&mut self) -> Result<(), FsckError> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT length(transaction_key),
+                    CASE WHEN length(transaction_key) <= 256 THEN transaction_key END
+             FROM applied_transactions
+             WHERE length(transaction_key) NOT BETWEEN 2 AND 256 OR NOT ({})",
+            crate::scm_v1::write_batch::RECEIPT_KEY_CHECK
+        ))?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            if !self.consume_cpu(1) {
+                break;
+            }
+            let length: i64 = row.get(0)?;
+            let key: Option<Vec<u8>> = row.get(1)?;
+            let readable = key
+                .as_deref()
+                .and_then(crate::scm_v1::write_batch::receipt_transaction);
+            if readable.is_none() {
+                let shown = key.as_deref().map_or_else(
+                    || format!("of {length} bytes"),
+                    |key| {
+                        key.iter().fold(String::new(), |mut text, byte| {
+                            use std::fmt::Write as _;
+                            let _ = write!(text, "{byte:02x}");
+                            text
+                        })
+                    },
+                );
+                self.error(
+                    FsckFindingCode::SqliteIntegrityFailure,
+                    None,
+                    format!("receipt key {shown} is not a transaction id's one encoding"),
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn compute_gc_reachability(&mut self) -> Result<(), FsckError> {
         let actual_rows = {
             let mut statement = self.connection.prepare(
@@ -592,29 +544,12 @@ impl Context<'_> {
             })?;
             rows.collect::<rusqlite::Result<BTreeSet<_>>>()?
         };
-        let mut expected_rows: BTreeSet<_> =
-            query_gc_expected(self.connection)?.into_iter().collect();
-        // Format 8 stores only mutable roots: the roots of history (every
-        // retained Operation's View and rewrite Steps, every observed Step)
-        // are derived here and seed the traversal (council s25, s27).
-        let history_roots: BTreeSet<String> = if self.audit.bitmap_admissions() {
-            let derived: Vec<_> = expected_rows
-                .iter()
-                .filter(|(kind, _, _)| kind == "retained_operation" || kind == "observation")
-                .cloned()
-                .collect();
-            for row in &derived {
-                expected_rows.remove(row);
-            }
-            derived.into_iter().map(|(_, _, object)| object).collect()
-        } else {
-            BTreeSet::new()
-        };
+        let expected_rows: BTreeSet<_> = expected_gc_roots(self.connection)?.into_iter().collect();
         for row in actual_rows.symmetric_difference(&expected_rows) {
             let (kind, root, object) = row;
-            // Format 8 beside an unreadable pack: a Worktree's expected roots
-            // come from its View, a Product's from its admission bits, and
-            // that pack may hold either (council s26).
+            // A Worktree's expected roots come from its View, a Product's
+            // from its admission bits, and an unreadable pack may hold
+            // either.
             if self.history_incomplete() && actual_rows.contains(row) {
                 let unknown = match kind.as_str() {
                     "product" => self.admission_unknowable(object),
@@ -623,7 +558,7 @@ impl Context<'_> {
                     }
                     "worktree" => {
                         // Its active Operation first: one an unreadable pack
-                        // or block may hold leaves its roots unknown (s28 r2).
+                        // or block may hold leaves its roots unknown.
                         let active = self
                             .connection
                             .query_row(
@@ -659,15 +594,14 @@ impl Context<'_> {
                 format!("GC root projection mismatch for {kind}"),
             );
         }
-        // `gc_roots` is the sole reachability inventory. Corrupt substitute
-        // rows must not accidentally retain arbitrary objects, and missing
-        // expected rows must remain visible as missing roots. Therefore only
-        // rows that exactly match the independently derived contract seed the
-        // traversal.
+        // Corrupt substitute rows must not accidentally retain arbitrary
+        // objects, and missing expected rows must remain visible as missing
+        // roots: only rows that exactly match the independently derived
+        // contract seed the traversal, with what history retains.
         let roots: Vec<_> = actual_rows
             .intersection(&expected_rows)
             .map(|(_, _, object)| object.clone())
-            .chain(history_roots)
+            .chain(history_roots(self.connection)?)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -694,10 +628,8 @@ impl Context<'_> {
         for root in &roots {
             if known.contains(root) {
                 queue.push_back(root.clone());
-            } else if self.unreadable_sources.contains(root) || self.history_unknowable(root) {
-                // Held only by an unreadable pack: unknown, not missing
-                // (council s18 r3); that pack is reported once.
-            } else {
+            } else if !self.history_unknowable(root) {
+                // Not held by an unreadable pack either (reported once).
                 self.finding(
                     FsckFindingCode::GcRootInvalid,
                     FsckSeverity::Error,
@@ -721,9 +653,8 @@ impl Context<'_> {
                 }
                 queue.extend(targets.iter().cloned());
             }
-            // Historical Views retain their Worktree states too. Older Stores
-            // have no projected edges for these canonical dependencies, and
-            // current Worktree roots cannot substitute for historical states.
+            // Historical Views retain their Worktree states too: current
+            // Worktree roots cannot substitute for them.
             let worktree_count = match self.objects.get(&object) {
                 Some(CanonicalObject::RepositoryView(view)) => view.worktrees().len(),
                 _ => 0,
@@ -752,9 +683,7 @@ impl Context<'_> {
             for dependency in view_dependencies {
                 if known.contains(&dependency) {
                     queue.push_back(dependency);
-                } else if self.history_unknowable(&dependency) {
-                    // Format 8: held by an unreadable pack, unknown.
-                } else {
+                } else if !self.history_unknowable(&dependency) {
                     self.finding(
                         FsckFindingCode::AdmissionClosureBroken,
                         FsckSeverity::Error,

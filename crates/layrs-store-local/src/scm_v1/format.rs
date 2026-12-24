@@ -10,34 +10,6 @@ use serde::{Deserialize, Serialize};
 
 use super::layout::{NativeStoreAudit, NativeStoreExclusive, NativeStoreLayout, NativeStoreOpen};
 
-/// The Store's shared lock, its file opened and its path validated once
-/// (`open`), then held around each short read (`hold`) without the database
-/// or identity checks of a full open. A reader of immutable, admitted CAS
-/// objects thereby still waits for an exclusive writer like a shared open.
-pub struct SharedReadLocks {
-    lock: crate::lock::ReusableSharedLock,
-}
-
-/// One held shared read lock.
-pub struct SharedReadLock<'a> {
-    _hold: crate::lock::SharedHold<'a>,
-}
-
-impl SharedReadLocks {
-    pub fn open(root: &Path) -> Result<Self, crate::StoreError> {
-        let layout = NativeStoreLayout::new(root).map_err(crate::StoreError::Io)?;
-        Ok(Self {
-            lock: crate::lock::ReusableSharedLock::open(layout.lock_path())?,
-        })
-    }
-
-    /// `LockBusy` while an exclusive writer holds the Store.
-    pub fn hold(&self) -> Result<SharedReadLock<'_>, crate::StoreError> {
-        Ok(SharedReadLock {
-            _hold: self.lock.hold()?,
-        })
-    }
-}
 use super::sqlite::{self, ScmSchemaError};
 use crate::StoreError;
 use crate::layout::{
@@ -47,57 +19,19 @@ use crate::lock::{SessionMode, StoreLock};
 
 pub const FORMAT_MAGIC: &str = "LAYRS_NATIVE_STORE";
 pub const FORMAT_SCHEMA: &str = "layrs.store-format.v1";
-/// The complete-Store format without packs (every object a loose file).
-pub const FORMAT_VERSION: u32 = 2;
-/// The complete-Store format whose CAS may hold packs of small objects (ADR
-/// 0026). 3 and 4 belong to projection Stores of the same magic.
-pub const PACKED_FORMAT_VERSION: u32 = 5;
-/// The compact complete-Store format (ADR 0028): content in packs v2
-/// registered in SQLite (schema v3), per-Space admission bitmaps. Opt-in
-/// with `LAYRS_STORE_FORMAT=6` until it becomes the default.
-pub const COMPACT_FORMAT_VERSION: u32 = 6;
-/// Format 6 whose captures keep a small file as one `whole` record, its
-/// chunk named by its FileId (council s13 Q5): packs v2 of version 2.
-/// Opt-in with `LAYRS_STORE_FORMAT=7`. A reader of format 6 refuses it.
-pub const WHOLE_FILES_FORMAT_VERSION: u32 = 7;
-/// Format 7 whose history leaves SQLite (council s24, s25), in drafts until
-/// it is frozen: draft 2 admits every object kind by the pack bitmaps and
-/// keeps no object projections (schema v4 draft 2). Opt-in with
-/// `LAYRS_STORE_FORMAT=8`; a Store of an earlier draft, or a reader of
-/// format 7, refuses it.
-pub const HISTORY_FORMAT_VERSION: u32 = 8;
-/// The newest complete-Store format this reader understands.
-pub const NEWEST_FORMAT_VERSION: u32 = HISTORY_FORMAT_VERSION;
+/// The one complete-Store format this Layrs creates and reads. Projection
+/// Stores of partial checkouts share the magic, with versions of their own.
+pub const FORMAT_VERSION: u32 = 8;
 pub const MAX_FORMAT_BYTES: u64 = 64 * 1024;
 
-/// The format `init` creates: packed (5), unless `LAYRS_STORE_FORMAT` asks
-/// for 2, for the compact format 6 or for 7. A caller that captures before
-/// creating the Store reads it once and passes it to `init_with_format`.
-pub fn creation_format_version() -> u32 {
-    match std::env::var("LAYRS_STORE_FORMAT").as_deref() {
-        Ok("2") => FORMAT_VERSION,
-        Ok("6") => COMPACT_FORMAT_VERSION,
-        Ok("7") => WHOLE_FILES_FORMAT_VERSION,
-        Ok("8") => HISTORY_FORMAT_VERSION,
-        _ => PACKED_FORMAT_VERSION,
-    }
-}
-
-/// Whether this reader reads complete Stores of `version` (3 and 4 belong
-/// to projection Stores of the same magic). Routing a checkout by its
-/// marker asks the same question (council s16 r3).
-pub fn supported_format(version: u64) -> bool {
-    version == u64::from(FORMAT_VERSION)
-        || version == u64::from(PACKED_FORMAT_VERSION)
-        || version == u64::from(COMPACT_FORMAT_VERSION)
-        || version == u64::from(WHOLE_FILES_FORMAT_VERSION)
-        || version == u64::from(HISTORY_FORMAT_VERSION)
-}
-
-/// Whether a Store of `version` keeps small files as `whole` records
-/// (formats 7 and 8).
-pub fn keeps_whole_files(version: u32) -> bool {
-    version == WHOLE_FILES_FORMAT_VERSION || version == HISTORY_FORMAT_VERSION
+/// What a Store of another complete format tells its user. Nothing converts
+/// one: its work leaves through the Layrs that created it.
+pub fn other_format_message(found_version: u64) -> String {
+    format!(
+        "this Store has format {found_version}, and this Layrs reads only format \
+         {FORMAT_VERSION}. Nothing was changed. With the Layrs that created it, publish its work \
+         or run `layrs git export`, then clone or import that with this one"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,30 +54,15 @@ pub struct FormatMarker {
 }
 
 impl FormatMarker {
-    /// A marker in the format `init` creates today.
     pub fn new(store_id: StoreId, state: FormatState) -> Self {
-        Self::with_version(store_id, state, creation_format_version())
-    }
-
-    /// A marker of an explicit supported version (2, 5 or 6); readers of an
-    /// older version refuse it.
-    pub fn with_version(store_id: StoreId, state: FormatState, format_version: u32) -> Self {
         Self {
             schema_version: FORMAT_SCHEMA.to_string(),
             magic: FORMAT_MAGIC.to_string(),
-            format_version,
-            min_reader_version: format_version,
+            format_version: FORMAT_VERSION,
+            min_reader_version: FORMAT_VERSION,
             state,
             store_id,
         }
-    }
-
-    pub fn format_version(&self) -> u32 {
-        self.format_version
-    }
-
-    pub fn min_reader_version(&self) -> u32 {
-        self.min_reader_version
     }
 
     pub fn state(&self) -> FormatState {
@@ -156,35 +75,6 @@ impl FormatMarker {
 
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, NativeStoreError> {
         canonical_json(self).map_err(|error| NativeStoreError::InvalidMarker(error.to_string()))
-    }
-
-    fn validate(&self) -> Result<(), NativeStoreError> {
-        if self.schema_version != FORMAT_SCHEMA {
-            return Err(NativeStoreError::InvalidMarker(format!(
-                "unsupported marker schema {}",
-                self.schema_version
-            )));
-        }
-        if self.magic != FORMAT_MAGIC {
-            return Err(NativeStoreError::InvalidMarker(
-                "native Store magic does not match".into(),
-            ));
-        }
-        if !supported_format(u64::from(self.format_version)) {
-            return Err(NativeStoreError::InvalidMarker(format!(
-                "native Store format {} is not supported by reader {}",
-                self.format_version, NEWEST_FORMAT_VERSION
-            )));
-        }
-        if self.min_reader_version > NEWEST_FORMAT_VERSION
-            || self.min_reader_version > self.format_version
-        {
-            return Err(NativeStoreError::InvalidMarker(format!(
-                "native Store requires reader {}",
-                self.min_reader_version
-            )));
-        }
-        Ok(())
     }
 }
 
@@ -201,25 +91,17 @@ pub enum NativeStoreInspection {
         layout: NativeStoreLayout,
         marker: FormatMarker,
     },
-    LegacySqlite {
-        layout: NativeStoreLayout,
-    },
-    LegacyClientDocuments {
-        layout: NativeStoreLayout,
-    },
-    LegacyJson {
-        layout: NativeStoreLayout,
-    },
-    FutureFormat {
+    /// A Store of another format, a projection Store included.
+    OtherFormat {
         layout: NativeStoreLayout,
         found_version: u64,
-        min_reader_version: Option<u64>,
     },
     InvalidNative {
         layout: NativeStoreLayout,
         reason: String,
     },
-    UnknownNonEmpty {
+    /// Files, but no format marker.
+    Unrecognized {
         layout: NativeStoreLayout,
     },
 }
@@ -230,26 +112,27 @@ impl NativeStoreInspection {
             Self::AbsentOrEmpty { layout }
             | Self::NativeReady { layout, .. }
             | Self::NativeInitializing { layout, .. }
-            | Self::LegacySqlite { layout }
-            | Self::LegacyClientDocuments { layout }
-            | Self::LegacyJson { layout }
-            | Self::FutureFormat { layout, .. }
+            | Self::OtherFormat { layout, .. }
             | Self::InvalidNative { layout, .. }
-            | Self::UnknownNonEmpty { layout } => layout,
+            | Self::Unrecognized { layout } => layout,
         }
     }
 
-    pub const fn kind(&self) -> &'static str {
+    /// Why an operation that needs the Store in another state refuses it.
+    pub fn refusal(&self) -> String {
         match self {
-            Self::AbsentOrEmpty { .. } => "absent_or_empty",
-            Self::NativeReady { .. } => "native_ready",
-            Self::NativeInitializing { .. } => "native_initializing",
-            Self::LegacySqlite { .. } => "legacy_sqlite",
-            Self::LegacyClientDocuments { .. } => "legacy_client_documents",
-            Self::LegacyJson { .. } => "legacy_json",
-            Self::FutureFormat { .. } => "future_format",
-            Self::InvalidNative { .. } => "invalid_native",
-            Self::UnknownNonEmpty { .. } => "unknown_nonempty",
+            Self::AbsentOrEmpty { .. } => "there is no Layrs Store here".into(),
+            Self::NativeReady { .. } => "a Layrs Store already exists here".into(),
+            Self::NativeInitializing { .. } => {
+                "the creation of this Layrs Store was interrupted".into()
+            }
+            Self::OtherFormat { found_version, .. } => other_format_message(*found_version),
+            Self::InvalidNative { reason, .. } => {
+                format!("the format marker of this Layrs Store is invalid: {reason}")
+            }
+            Self::Unrecognized { .. } => {
+                "this folder holds files that are not a Layrs Store; nothing was changed".into()
+            }
         }
     }
 }
@@ -282,11 +165,9 @@ impl fmt::Display for NativeStoreError {
                 formatter,
                 "native Store identity mismatch: expected {expected}, got {actual}"
             ),
-            Self::UnsupportedFormat { inspection } => write!(
-                formatter,
-                "unsupported local Store format: {}",
-                inspection.kind()
-            ),
+            Self::UnsupportedFormat { inspection } => {
+                write!(formatter, "local Store refused: {}", inspection.refusal())
+            }
         }
     }
 }
@@ -344,18 +225,7 @@ pub fn inspect(root: impl AsRef<Path>) -> Result<NativeStoreInspection, NativeSt
     if directory_is_empty(layout.root())? {
         return Ok(NativeStoreInspection::AbsentOrEmpty { layout });
     }
-
-    if layout.sqlite_path().exists() {
-        let bytes = read_regular_file(layout.sqlite_path())?;
-        if contains_ascii(&bytes, b"client_documents") {
-            return Ok(NativeStoreInspection::LegacyClientDocuments { layout });
-        }
-        return Ok(NativeStoreInspection::LegacySqlite { layout });
-    }
-    if has_legacy_json(layout.root())? {
-        return Ok(NativeStoreInspection::LegacyJson { layout });
-    }
-    Ok(NativeStoreInspection::UnknownNonEmpty { layout })
+    Ok(NativeStoreInspection::Unrecognized { layout })
 }
 
 /// Initializes only an absent/empty root or resumes this format's own marker.
@@ -363,12 +233,66 @@ pub fn init(
     root: impl AsRef<Path>,
     store_id: StoreId,
 ) -> Result<NativeStoreOpen, NativeStoreError> {
-    init_with_format(root, store_id, creation_format_version())
+    let inspection = inspect(root)?;
+    let layout = inspection.layout().clone();
+    match inspection {
+        NativeStoreInspection::AbsentOrEmpty { .. } => {
+            create_dir_all_durable(layout.root())?;
+            publish_marker(
+                &layout,
+                &FormatMarker::new(store_id.clone(), FormatState::Initializing),
+            )?;
+        }
+        NativeStoreInspection::NativeInitializing { marker, .. } => {
+            if marker.store_id() != &store_id {
+                return Err(NativeStoreError::StoreIdMismatch {
+                    expected: marker.store_id().clone(),
+                    actual: store_id,
+                });
+            }
+        }
+        other => {
+            return Err(NativeStoreError::UnsupportedFormat {
+                inspection: Box::new(other),
+            });
+        }
+    }
+
+    layout.ensure_lock_boundary()?;
+    let store_lock = StoreLock::acquire_existing(layout.lock_path(), SessionMode::Exclusive)?;
+    match inspect(layout.root())? {
+        NativeStoreInspection::NativeInitializing { marker, .. }
+            if marker.store_id() == &store_id => {}
+        NativeStoreInspection::NativeInitializing { marker, .. } => {
+            return Err(NativeStoreError::StoreIdMismatch {
+                expected: marker.store_id().clone(),
+                actual: store_id,
+            });
+        }
+        other => {
+            return Err(NativeStoreError::UnsupportedFormat {
+                inspection: Box::new(other),
+            });
+        }
+    }
+    layout.ensure_bootstrap_directories()?;
+    let connection = if layout.sqlite_path().exists() {
+        sqlite::open_existing(layout.sqlite_path(), Duration::from_secs(5))?
+    } else {
+        sqlite::create_fresh(layout.sqlite_path(), Duration::from_secs(5), &store_id)?
+    };
+    sqlite::validate_store_identity(&connection, &store_id)?;
+    drop(connection);
+    sync_directory(layout.metadata_dir())?;
+    publish_marker(
+        &layout,
+        &FormatMarker::new(store_id.clone(), FormatState::Ready),
+    )?;
+    layout.validate_ready_boundaries()?;
+    drop(store_lock);
+    open(layout.root())
 }
 
-/// `init` creating a Store of an explicit supported format (2, 5, 6 or 7)
-/// instead of the one `LAYRS_STORE_FORMAT` selects. Resuming an interrupted
-/// initialization still keeps the version of its marker.
 /// Removes the folder `parent/name`, which the caller created and gives up
 /// (a refused `init`), through pinned handles only (council s21 r1 to r3).
 /// The folder is pinned and must have identity `identity` when one is
@@ -401,91 +325,6 @@ pub fn remove_owned_folder(
     Ok(true)
 }
 
-pub fn init_with_format(
-    root: impl AsRef<Path>,
-    store_id: StoreId,
-    format_version: u32,
-) -> Result<NativeStoreOpen, NativeStoreError> {
-    if !supported_format(u64::from(format_version)) {
-        return Err(NativeStoreError::InvalidMarker(format!(
-            "native Store format {format_version} cannot be created"
-        )));
-    }
-    let inspection = inspect(root)?;
-    let layout = inspection.layout().clone();
-    match inspection {
-        NativeStoreInspection::AbsentOrEmpty { .. } => {
-            create_dir_all_durable(layout.root())?;
-            publish_marker(
-                &layout,
-                &FormatMarker::with_version(
-                    store_id.clone(),
-                    FormatState::Initializing,
-                    format_version,
-                ),
-            )?;
-        }
-        NativeStoreInspection::NativeInitializing { marker, .. } => {
-            if marker.store_id() != &store_id {
-                return Err(NativeStoreError::StoreIdMismatch {
-                    expected: marker.store_id().clone(),
-                    actual: store_id,
-                });
-            }
-        }
-        other => {
-            return Err(NativeStoreError::UnsupportedFormat {
-                inspection: Box::new(other),
-            });
-        }
-    }
-
-    layout.ensure_lock_boundary()?;
-    let store_lock = StoreLock::acquire_existing(layout.lock_path(), SessionMode::Exclusive)?;
-    // Resuming an interrupted initialization keeps its marker's version: a
-    // format-2 Store is never promoted implicitly.
-    let format_version = match inspect(layout.root())? {
-        NativeStoreInspection::NativeInitializing { marker, .. }
-            if marker.store_id() == &store_id =>
-        {
-            marker.format_version()
-        }
-        NativeStoreInspection::NativeInitializing { marker, .. } => {
-            return Err(NativeStoreError::StoreIdMismatch {
-                expected: marker.store_id().clone(),
-                actual: store_id,
-            });
-        }
-        other => {
-            return Err(NativeStoreError::UnsupportedFormat {
-                inspection: Box::new(other),
-            });
-        }
-    };
-    layout.ensure_bootstrap_directories()?;
-    let connection = if layout.sqlite_path().exists() {
-        sqlite::open_existing(layout.sqlite_path(), Duration::from_secs(5))?
-    } else {
-        sqlite::create_fresh_baseline(
-            layout.sqlite_path(),
-            Duration::from_secs(5),
-            &store_id,
-            super::schema::baseline_for_format(format_version),
-        )?
-    };
-    sqlite::validate_store_identity(&connection, &store_id)?;
-    sqlite::require_baseline_for_format(&connection, format_version)?;
-    drop(connection);
-    sync_directory(layout.metadata_dir())?;
-    publish_marker(
-        &layout,
-        &FormatMarker::with_version(store_id.clone(), FormatState::Ready, format_version),
-    )?;
-    layout.validate_ready_boundaries()?;
-    drop(store_lock);
-    open(layout.root())
-}
-
 /// Opens only a complete, ready native Store and never repairs or creates it.
 pub fn open(root: impl AsRef<Path>) -> Result<NativeStoreOpen, NativeStoreError> {
     let _span = crate::perf::span("store.open_shared");
@@ -508,12 +347,13 @@ pub fn open(root: impl AsRef<Path>) -> Result<NativeStoreOpen, NativeStoreError>
             let sqlite_span = crate::perf::span("open.sqlite");
             let connection = sqlite::open_read_only(layout.sqlite_path(), Duration::from_secs(5))?;
             sqlite::validate_store_identity(&connection, marker.store_id())?;
-            sqlite::require_baseline_for_format(&connection, marker.format_version())?;
             drop(sqlite_span);
-            Ok(
-                NativeStoreOpen::new(layout, marker.store_id().clone(), connection, store_lock)
-                    .with_format_version(marker.format_version()),
-            )
+            Ok(NativeStoreOpen::new(
+                layout,
+                marker.store_id().clone(),
+                connection,
+                store_lock,
+            ))
         }
         other => Err(NativeStoreError::UnsupportedFormat {
             inspection: Box::new(other),
@@ -527,10 +367,11 @@ pub fn open_audit(root: impl AsRef<Path>) -> Result<NativeStoreAudit, NativeStor
         NativeStoreInspection::NativeReady { layout, marker } => {
             let store_lock = StoreLock::acquire_existing(layout.lock_path(), SessionMode::Shared)?;
             let (layout, marker) = ready_under_lock(&layout, marker.store_id())?;
-            Ok(
-                NativeStoreAudit::new(layout, marker.store_id().clone(), store_lock)
-                    .with_format_version(marker.format_version()),
-            )
+            Ok(NativeStoreAudit::new(
+                layout,
+                marker.store_id().clone(),
+                store_lock,
+            ))
         }
         other => Err(NativeStoreError::UnsupportedFormat {
             inspection: Box::new(other),
@@ -551,12 +392,12 @@ pub fn open_exclusive(root: impl AsRef<Path>) -> Result<NativeStoreExclusive, Na
             }
             let connection = sqlite::open_read_only(layout.sqlite_path(), Duration::from_secs(5))?;
             sqlite::validate_store_identity(&connection, marker.store_id())?;
-            sqlite::require_baseline_for_format(&connection, marker.format_version())?;
             drop(connection);
-            Ok(
-                NativeStoreExclusive::new(layout, marker.store_id().clone(), store_lock)
-                    .with_format_version(marker.format_version()),
-            )
+            Ok(NativeStoreExclusive::new(
+                layout,
+                marker.store_id().clone(),
+                store_lock,
+            ))
         }
         other => Err(NativeStoreError::UnsupportedFormat {
             inspection: Box::new(other),
@@ -705,19 +546,13 @@ fn inspect_marker_uncached(
     let version = probe
         .get("formatVersion")
         .and_then(serde_json::Value::as_u64);
-    // Any version this complete-Store reader does not read is "future" to
-    // it: 3 and 4 (projection Stores, routed elsewhere) as well as 7+.
-    if magic == Some(FORMAT_MAGIC)
-        && version
-            .is_some_and(|value| value > u64::from(FORMAT_VERSION) && !supported_format(value))
-    {
-        return Ok(NativeStoreInspection::FutureFormat {
-            layout,
-            found_version: version.unwrap_or_default(),
-            min_reader_version: probe
-                .get("minReaderVersion")
-                .and_then(serde_json::Value::as_u64),
-        });
+    if let (Some(FORMAT_MAGIC), Some(found_version)) = (magic, version) {
+        if found_version != u64::from(FORMAT_VERSION) {
+            return Ok(NativeStoreInspection::OtherFormat {
+                layout,
+                found_version,
+            });
+        }
     }
 
     let marker: FormatMarker = match serde_json::from_value(probe) {
@@ -729,10 +564,10 @@ fn inspect_marker_uncached(
             });
         }
     };
-    if let Err(error) = marker.validate() {
+    if marker != FormatMarker::new(marker.store_id().clone(), marker.state()) {
         return Ok(NativeStoreInspection::InvalidNative {
             layout,
-            reason: error.to_string(),
+            reason: format!("not the fields of a format {FORMAT_VERSION} marker"),
         });
     }
     if marker.canonical_bytes()? != bytes {
@@ -820,13 +655,6 @@ fn directory_is_empty(path: &Path) -> io::Result<bool> {
     Ok(fs::read_dir(path)?.next().transpose()?.is_none())
 }
 
-fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
-    let mut file = open_read_no_follow(path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
 fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     let mut file = open_read_no_follow(path)?;
     let metadata = file.metadata()?;
@@ -857,45 +685,6 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>>
         ));
     }
     Ok(bytes)
-}
-
-fn contains_ascii(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
-}
-
-fn has_legacy_json(root: &Path) -> io::Result<bool> {
-    let mut directories = vec![root.to_path_buf()];
-    let metadata = root.join("metadata");
-    if metadata.is_dir() {
-        directories.push(metadata);
-    }
-    for directory in directories {
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            let metadata = fs::symlink_metadata(entry.path())?;
-            if metadata.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "legacy inspection refused a link: {}",
-                        entry.path().display()
-                    ),
-                ));
-            }
-            if metadata.is_file()
-                && entry
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
-            {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }
 
 #[cfg(test)]

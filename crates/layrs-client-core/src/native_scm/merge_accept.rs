@@ -245,7 +245,7 @@ impl NativeWorkspace {
                 )?),
             ],
         )?;
-        let refs = reader.file_record_refs().ok().flatten();
+        let refs = reader.file_record_refs().ok();
         drop(reader);
         if active {
             if clean {

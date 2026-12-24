@@ -1,15 +1,14 @@
 //! Bounded, strictly read-only integrity inspection for native SCM stores.
 
-use super::cas::{NativeCas, parse_kind, valid_object_id};
+use super::cas::{NativeCas, RegisteredCatalog, valid_object_id};
 use super::format::{
     MAX_FORMAT_BYTES, NativeStoreError, NativeStoreInspection, inspect, open_audit,
 };
 use super::layout::{NativeStoreAudit, NativeStoreLayout};
-use super::schema::{Baseline, SCHEMA_MAGIC, baseline_for_format};
+use super::schema::SCHEMA_MAGIC;
 use super::sqlite;
 use layrs_core::scm::{
-    Layer, Marker, Operation, Release, ReleasePublication, Space, StepObservation, Worktree,
-    canonical_json,
+    Layer, Marker, Release, ReleasePublication, Space, Worktree, canonical_json,
 };
 use layrs_store::scm::{CanonicalObject, StoreObjectId, StoreObjectKind};
 use rusqlite::{Connection, OptionalExtension};
@@ -38,20 +37,15 @@ pub enum FsckFindingCode {
     SchemaFingerprintMismatch,
     SqliteIntegrityFailure,
     ForeignKeyViolation,
-    MissingCasObject,
     CasCorruption,
     /// A registered pack's keys row is missing, unbound, or differs from
-    /// what its index gives (council s17, B1c): a wrong row would turn a
-    /// lost pack into a false "absent".
+    /// what its index gives: a wrong row would turn a lost pack into a false
+    /// "absent".
     CasPackKeysMismatch,
     ObjectKindMismatch,
-    ObjectPathMismatch,
-    ObjectLengthMismatch,
     ManifestReconstructionFailure,
-    ObjectEdgeMismatch,
     TreeClosureBroken,
     StepParentMissing,
-    StepCycle,
     OperationParentMissing,
     OperationCycle,
     OperationHistoryInvalid,
@@ -75,17 +69,12 @@ impl FsckFindingCode {
             Self::SchemaFingerprintMismatch => "schema_fingerprint_mismatch",
             Self::SqliteIntegrityFailure => "sqlite_integrity_failure",
             Self::ForeignKeyViolation => "foreign_key_violation",
-            Self::MissingCasObject => "missing_cas_object",
             Self::CasCorruption => "cas_corruption",
             Self::CasPackKeysMismatch => "cas_pack_keys_mismatch",
             Self::ObjectKindMismatch => "object_kind_mismatch",
-            Self::ObjectPathMismatch => "object_path_mismatch",
-            Self::ObjectLengthMismatch => "object_length_mismatch",
             Self::ManifestReconstructionFailure => "manifest_reconstruction_failure",
-            Self::ObjectEdgeMismatch => "object_edge_mismatch",
             Self::TreeClosureBroken => "tree_closure_broken",
             Self::StepParentMissing => "step_parent_missing",
-            Self::StepCycle => "step_cycle",
             Self::OperationParentMissing => "operation_parent_missing",
             Self::OperationCycle => "operation_cycle",
             Self::OperationHistoryInvalid => "operation_history_invalid",
@@ -230,7 +219,7 @@ impl NativeFsck {
             }
             Err(error) => return Err(FsckError::Native(error.to_string())),
         };
-        // Format 8 fills temporary tables row by row: in one transaction
+        // The temporary tables are filled row by row: in one transaction
         // instead of one for each row. It ends with this audit.
         let _temporary_rows = connection.unchecked_transaction()?;
         let mut context = Context::new(audit, &connection, options.max_findings);
@@ -239,11 +228,9 @@ impl NativeFsck {
         if !context.has_required_tables() {
             return Ok(context.finish());
         }
-        if audit.bitmap_admissions() {
-            context.project_bitmap_admissions()?;
-            if context.work_truncated {
-                return Ok(context.finish());
-            }
+        context.project_bitmap_admissions()?;
+        if context.work_truncated {
+            return Ok(context.finish());
         }
         context.check_work_budget()?;
         if context.work_truncated {
@@ -251,29 +238,19 @@ impl NativeFsck {
         }
         context.check_sqlite_integrity();
         context.check_foreign_keys();
-        if context.compact {
-            context.scan_objects_compact()?;
-        } else {
-            context.scan_objects()?;
-        }
+        context.scan_objects()?;
         if context.work_truncated {
             return Ok(context.finish());
         }
-        if audit.bitmap_admissions() {
-            context.project_history_records()?;
-            // A budget spent while history was read leaves its tables
-            // partial: nothing after may judge them (council s28 r2).
-            if context.work_truncated {
-                return Ok(context.finish());
-            }
-            context.check_history_references()?;
+        context.project_history_records()?;
+        // A budget spent while history was read leaves its tables partial:
+        // nothing after may judge them.
+        if context.work_truncated {
+            return Ok(context.finish());
         }
-        if context.compact {
-            context.check_manifest_projections_compact()?;
-        } else {
-            context.check_manifest_projections()?;
-        }
-        context.check_object_edges()?;
+        context.check_history_references()?;
+        context.check_manifests()?;
+        context.check_tree_closure()?;
         if context.work_truncated {
             return Ok(context.finish());
         }
@@ -282,9 +259,7 @@ impl NativeFsck {
             return Ok(context.finish());
         }
         context.check_admissions()?;
-        if context.compact {
-            context.check_content_admissions()?;
-        }
+        context.check_content_admissions()?;
         context.check_views_and_spaces()?;
         if context.work_truncated {
             return Ok(context.finish());
@@ -374,7 +349,7 @@ pub fn fsck_existing(
                     path: Some(inspection.layout().root().to_path_buf()),
                     object_id: None,
                     entity_id: None,
-                    message: format!("unsupported Store format: {}", inspection.kind()),
+                    message: inspection.refusal(),
                 });
             }
             Ok(report)
@@ -393,23 +368,17 @@ fn bounded_finding(report: &mut FsckReport, max_findings: usize, finding: FsckFi
 struct Context<'a> {
     audit: &'a NativeStoreAudit,
     connection: &'a Connection,
-    /// Format 6 (ADR 0028): content in registered packs, schema v3.
-    compact: bool,
-    baseline: &'static Baseline,
-    /// Format 6: the audit CAS view and catalog of this run (fresh
-    /// metadata), loaded once.
-    compact_audit: Option<(NativeCas, std::sync::Arc<super::cas::RegisteredCatalog>)>,
-    compact_audit_failed: bool,
-    /// Format 6: a registered pack is unreadable; answers that depend on
-    /// the whole catalog are not judged (the audit reports the pack once).
-    compact_damaged: bool,
-    /// Format 8: history records whose body cannot be read (code, key):
-    /// unknown, not missing (council s28).
+    /// This run's CAS view and catalog, loaded once from the metadata on
+    /// disk; none once loading them failed.
+    opened: Option<(NativeCas, std::sync::Arc<RegisteredCatalog>)>,
+    opening_failed: bool,
+    /// A registered pack is unreadable: answers that depend on the whole
+    /// catalog are not judged (the audit reports the pack once).
+    damaged: bool,
+    /// History records whose body cannot be read (code, key): unknown, not
+    /// missing.
     unknown_history: std::collections::HashSet<(u8, [u8; 32])>,
-    compact_lookup_reported: bool,
-    /// Format 6: objects rows whose only copy may be in an unreadable
-    /// pack; their edges are not compared (their sources are unknowable).
-    unreadable_sources: BTreeSet<String>,
+    lookup_reported: bool,
     max_findings: usize,
     report: FsckReport,
     objects: BTreeMap<String, CanonicalObject>,
@@ -429,14 +398,11 @@ impl<'a> Context<'a> {
         Self {
             audit,
             connection,
-            compact: audit.compact(),
-            baseline: baseline_for_format(audit.format_version()),
-            compact_audit: None,
-            compact_audit_failed: false,
-            compact_damaged: false,
+            opened: None,
+            opening_failed: false,
+            damaged: false,
             unknown_history: std::collections::HashSet::new(),
-            compact_lookup_reported: false,
-            unreadable_sources: BTreeSet::new(),
+            lookup_reported: false,
             max_findings,
             report: FsckReport::default(),
             objects: BTreeMap::new(),
@@ -560,41 +526,11 @@ impl<'a> Context<'a> {
 
     fn check_work_budget(&mut self) -> Result<(), FsckError> {
         const WORK_ROWS: &str = "
-            SELECT 1 FROM objects UNION ALL SELECT 1 FROM object_edges
-            UNION ALL SELECT 1 FROM file_manifests UNION ALL SELECT 1 FROM file_manifest_chunks
-            UNION ALL SELECT 1 FROM space_object_admissions UNION ALL SELECT 1 FROM steps
-            UNION ALL SELECT 1 FROM step_parents UNION ALL SELECT 1 FROM repository_views
-            UNION ALL SELECT 1 FROM repository_view_layer_heads
-            UNION ALL SELECT 1 FROM repository_view_markers
-            UNION ALL SELECT 1 FROM repository_view_releases
-            UNION ALL SELECT 1 FROM repository_view_worktrees
-            UNION ALL SELECT 1 FROM layers UNION ALL SELECT 1 FROM layer_parents
-            UNION ALL SELECT 1 FROM step_observations UNION ALL SELECT 1 FROM operations
-            UNION ALL SELECT 1 FROM operation_parents UNION ALL SELECT 1 FROM operation_rewrites
-            UNION ALL SELECT 1 FROM operation_rewrite_targets UNION ALL SELECT 1 FROM worktrees
-            UNION ALL SELECT 1 FROM markers UNION ALL SELECT 1 FROM marker_proofs
-            UNION ALL SELECT 1 FROM releases UNION ALL SELECT 1 FROM release_proofs
-            UNION ALL SELECT 1 FROM release_publications
-            UNION ALL SELECT 1 FROM current_repository_views UNION ALL SELECT 1 FROM operation_heads
-            UNION ALL SELECT 1 FROM object_pins UNION ALL SELECT 1 FROM gc_roots
-            UNION ALL SELECT 1 FROM recovery_operations UNION ALL SELECT 1 FROM recovery_paths
-        ";
-        // Format 6 has no per-file content rows: its registered packs,
-        // bitmaps and loose objects are counted instead.
-        const COMPACT_WORK_ROWS: &str = "
-            SELECT 1 FROM objects UNION ALL SELECT 1 FROM object_edges
-            UNION ALL SELECT 1 FROM cas_packs UNION ALL SELECT 1 FROM space_pack_admissions
+            SELECT 1 FROM cas_packs UNION ALL SELECT 1 FROM space_pack_admissions
             UNION ALL SELECT 1 FROM loose_objects UNION ALL SELECT 1 FROM space_loose_admissions
-            UNION ALL SELECT 1 FROM space_object_admissions UNION ALL SELECT 1 FROM steps
-            UNION ALL SELECT 1 FROM step_parents UNION ALL SELECT 1 FROM repository_views
-            UNION ALL SELECT 1 FROM repository_view_layer_heads
-            UNION ALL SELECT 1 FROM repository_view_markers
-            UNION ALL SELECT 1 FROM repository_view_releases
-            UNION ALL SELECT 1 FROM repository_view_worktrees
+            UNION ALL SELECT 1 FROM space_object_admissions
             UNION ALL SELECT 1 FROM layers UNION ALL SELECT 1 FROM layer_parents
-            UNION ALL SELECT 1 FROM step_observations UNION ALL SELECT 1 FROM operations
-            UNION ALL SELECT 1 FROM operation_parents UNION ALL SELECT 1 FROM operation_rewrites
-            UNION ALL SELECT 1 FROM operation_rewrite_targets UNION ALL SELECT 1 FROM worktrees
+            UNION ALL SELECT 1 FROM worktrees
             UNION ALL SELECT 1 FROM markers UNION ALL SELECT 1 FROM marker_proofs
             UNION ALL SELECT 1 FROM releases UNION ALL SELECT 1 FROM release_proofs
             UNION ALL SELECT 1 FROM release_publications
@@ -602,12 +538,7 @@ impl<'a> Context<'a> {
             UNION ALL SELECT 1 FROM object_pins UNION ALL SELECT 1 FROM gc_roots
             UNION ALL SELECT 1 FROM recovery_operations UNION ALL SELECT 1 FROM recovery_paths
         ";
-        let rows = if self.compact {
-            COMPACT_WORK_ROWS
-        } else {
-            WORK_ROWS
-        };
-        let sql = format!("SELECT 1 FROM ({rows}) LIMIT ?1");
+        let sql = format!("SELECT 1 FROM ({WORK_ROWS}) LIMIT ?1");
         let mut statement = self.connection.prepare(&sql)?;
         let count = statement
             .query_map([self.row_limit.saturating_add(1) as u64], |_| Ok(()))?
@@ -626,6 +557,7 @@ mod entities;
 mod graphs;
 mod integrity;
 mod projections;
+mod rows;
 
 fn decode_core_projection(
     table: &str,
@@ -640,8 +572,6 @@ fn decode_core_projection(
     match table {
         "spaces" => decode!(Space),
         "layers" => decode!(Layer),
-        "step_observations" => decode!(StepObservation),
-        "operations" => decode!(Operation),
         "worktrees" => decode!(Worktree),
         "markers" => decode!(Marker),
         "releases" => decode!(Release),
@@ -890,43 +820,14 @@ fn cross_space_violations(
     Ok(findings)
 }
 
-pub(super) fn query_gc_expected(
-    connection: &Connection,
-) -> rusqlite::Result<Vec<(String, String, String)>> {
-    query_gc_expected_with(connection, true)
-}
-
-/// `query_gc_expected`, without the Product roots unless `products` (a
-/// format 8 writer cannot read Product admissions in SQL).
-pub(super) fn query_gc_expected_with(
-    connection: &Connection,
-    products: bool,
-) -> rusqlite::Result<Vec<(String, String, String)>> {
-    let mut roots = query_gc_expected_except_products(connection)?;
-    if products {
-        roots.extend(query_triples(
-            connection,
-            "SELECT 'product',p.product_object_id,p.product_object_id FROM products p JOIN space_object_admissions a ON a.object_id=p.product_object_id",
-        )?);
-    }
-    Ok(roots)
-}
-
-fn query_gc_expected_except_products(
-    connection: &Connection,
-) -> rusqlite::Result<Vec<(String, String, String)>> {
+/// The rows `gc_roots` must have: (kind, id, object).
+fn expected_gc_roots(connection: &Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
     query_triples(
         connection,
         "SELECT 'current_view', space_id, repository_view_id FROM current_repository_views
          UNION ALL
          SELECT 'operation_head', h.operation_id, o.resulting_view_id
            FROM operation_heads h JOIN operations o ON o.operation_id=h.operation_id
-         UNION ALL
-         SELECT 'retained_operation', operation_id, resulting_view_id FROM operations
-         UNION ALL
-         SELECT 'retained_operation', operation_id, old_step_id FROM operation_rewrites
-         UNION ALL
-         SELECT 'retained_operation', operation_id, new_step_id FROM operation_rewrite_targets
          UNION ALL
          SELECT 'worktree', w.worktree_id, o.resulting_view_id
            FROM worktrees w JOIN operations o ON o.operation_id=w.active_operation_id
@@ -949,9 +850,22 @@ fn query_gc_expected_except_products(
          UNION ALL
          SELECT 'release', release_id, target_step_id FROM releases
          UNION ALL
-         SELECT 'observation', observation_id, step_id FROM step_observations
+         SELECT 'pin', pin_id, object_id FROM object_pins
          UNION ALL
-         SELECT 'pin', pin_id, object_id FROM object_pins",
+         SELECT 'product', p.product_object_id, p.product_object_id
+           FROM products p JOIN space_object_admissions a ON a.object_id=p.product_object_id",
+    )
+}
+
+/// What history retains, which `gc_roots` does not repeat: every Operation's
+/// View and rewritten Steps, every observed Step.
+fn history_roots(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+    query_strings_no_param(
+        connection,
+        "SELECT resulting_view_id FROM operations
+         UNION SELECT old_step_id FROM operation_rewrites
+         UNION SELECT new_step_id FROM operation_rewrite_targets
+         UNION SELECT step_id FROM step_observations",
     )
 }
 

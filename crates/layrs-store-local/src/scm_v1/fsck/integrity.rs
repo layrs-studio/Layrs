@@ -1,5 +1,9 @@
 //! Format, schema, SQLite and canonical object integrity.
 use super::*;
+use crate::scm_v1::schema::{
+    BASELINE_NAME, REQUIRED_TABLES, SCHEMA_CHECKSUM, SCHEMA_FINGERPRINT, SCHEMA_VERSION,
+};
+
 impl Context<'_> {
     pub(super) fn check_format(&mut self) -> Result<(), FsckError> {
         let format_path = self.audit.layout().format_path();
@@ -123,12 +127,11 @@ impl Context<'_> {
                 ))
             },
         );
-        let baseline = self.baseline;
         match meta {
             Ok((magic, version, checksum))
                 if magic == SCHEMA_MAGIC
-                    && version == baseline.version
-                    && checksum == baseline.checksum => {}
+                    && version == SCHEMA_VERSION
+                    && checksum == SCHEMA_CHECKSUM => {}
             Ok((magic, version, checksum)) => self.error(
                 FsckFindingCode::SchemaMetadataMismatch,
                 None,
@@ -142,10 +145,10 @@ impl Context<'_> {
         }
         let migration = self.connection.query_row(
             "SELECT name, checksum FROM migrations WHERE version = ?1",
-            [baseline.version],
+            [SCHEMA_VERSION],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         );
-        if !matches!(migration, Ok((ref name, ref checksum)) if name == baseline.name && checksum == baseline.checksum)
+        if !matches!(migration, Ok((ref name, ref checksum)) if name == BASELINE_NAME && checksum == SCHEMA_CHECKSUM)
         {
             self.error(
                 FsckFindingCode::SchemaMetadataMismatch,
@@ -154,14 +157,11 @@ impl Context<'_> {
             );
         }
         match sqlite::schema_fingerprint(self.connection) {
-            Ok(actual) if actual == baseline.fingerprint => {}
+            Ok(actual) if actual == SCHEMA_FINGERPRINT => {}
             Ok(actual) => self.error(
                 FsckFindingCode::SchemaFingerprintMismatch,
                 None,
-                format!(
-                    "schema fingerprint {actual} differs from {}",
-                    baseline.fingerprint
-                ),
+                format!("schema fingerprint {actual} differs from {SCHEMA_FINGERPRINT}"),
             ),
             Err(error) => self.error(
                 FsckFindingCode::SchemaFingerprintMismatch,
@@ -182,10 +182,7 @@ impl Context<'_> {
         let Ok(actual) = result else {
             return false;
         };
-        self.baseline
-            .required_tables
-            .iter()
-            .all(|table| actual.contains(*table))
+        REQUIRED_TABLES.iter().all(|table| actual.contains(*table))
     }
 
     pub(super) fn check_sqlite_integrity(&mut self) {
@@ -209,7 +206,7 @@ impl Context<'_> {
     }
 
     pub(super) fn check_foreign_keys(&mut self) {
-        // A WITHOUT ROWID table (format 6) reports no rowid.
+        // A WITHOUT ROWID table reports no rowid.
         type ForeignKeyRow = (String, Option<i64>, String, i64);
         let result = (|| -> rusqlite::Result<Vec<ForeignKeyRow>> {
             let mut statement = self.connection.prepare("PRAGMA foreign_key_check")?;
@@ -235,174 +232,5 @@ impl Context<'_> {
                 error.to_string(),
             ),
         }
-    }
-
-    pub(super) fn scan_objects(&mut self) -> Result<(), FsckError> {
-        let limit = self.row_limit.saturating_add(1);
-        let rows = {
-            let mut statement = self.connection.prepare(
-                "SELECT object_id, object_kind, storage_path, byte_length FROM objects ORDER BY object_id LIMIT ?1",
-            )?;
-            let rows = statement.query_map([limit as u64], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, u64>(3)?,
-                ))
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let mut rows = rows;
-        if rows.len() > self.row_limit {
-            rows.truncate(self.row_limit);
-            self.work_truncated = true;
-            self.report.truncated_count = self.report.truncated_count.saturating_add(1);
-        }
-        let cas = NativeCas::open_audit(self.audit)
-            .map_err(|error| FsckError::Native(error.to_string()))?;
-        for (id_text, kind_text, storage_path, byte_length) in rows {
-            self.report.checked_rows = self.report.checked_rows.saturating_add(1);
-            self.report.checked_objects = self.report.checked_objects.saturating_add(1);
-            let Some(kind) = parse_kind(&kind_text) else {
-                self.finding(
-                    FsckFindingCode::ObjectKindMismatch,
-                    FsckSeverity::Error,
-                    None,
-                    Some(id_text),
-                    None,
-                    format!("unknown object kind {kind_text}"),
-                );
-                continue;
-            };
-            let Some(object_id) = valid_object_id(kind, &id_text) else {
-                self.finding(
-                    FsckFindingCode::ObjectKindMismatch,
-                    FsckSeverity::Error,
-                    None,
-                    Some(id_text),
-                    None,
-                    "object ID cannot be parsed for its declared kind",
-                );
-                continue;
-            };
-            let expected_path = cas.object_path(&object_id).map_err(|error| {
-                FsckError::Native(format!("cannot derive CAS path for {id_text}: {error}"))
-            })?;
-            let expected_storage = expected_path
-                .strip_prefix(self.audit.layout().root())
-                .unwrap_or(&expected_path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if storage_path.replace('\\', "/") != expected_storage {
-                self.finding(
-                    FsckFindingCode::ObjectPathMismatch,
-                    FsckSeverity::Error,
-                    Some(expected_path.clone()),
-                    Some(id_text.clone()),
-                    None,
-                    format!("stored path {storage_path:?} differs from {expected_storage:?}"),
-                );
-            }
-            // The physical copy: a separate file or a pack member (ADR 0026).
-            let actual_length = match cas.locate(&object_id) {
-                Ok(None) => {
-                    self.finding(
-                        FsckFindingCode::MissingCasObject,
-                        FsckSeverity::Error,
-                        Some(expected_path),
-                        Some(id_text),
-                        None,
-                        "indexed CAS object is missing",
-                    );
-                    continue;
-                }
-                Err(error) => {
-                    self.finding(
-                        FsckFindingCode::CasCorruption,
-                        FsckSeverity::Error,
-                        Some(expected_path),
-                        Some(id_text),
-                        None,
-                        error.to_string(),
-                    );
-                    continue;
-                }
-                Ok(Some(location)) => {
-                    if location.length() != byte_length {
-                        self.finding(
-                            FsckFindingCode::ObjectLengthMismatch,
-                            FsckSeverity::Error,
-                            Some(location.path().to_path_buf()),
-                            Some(id_text.clone()),
-                            None,
-                            format!("indexed length {byte_length}, actual {}", location.length()),
-                        );
-                    }
-                    location.length()
-                }
-            };
-            let inspection_length = byte_length.max(actual_length);
-            if matches!(object_id, StoreObjectId::ChunkRaw(_)) {
-                if inspection_length > 64 * 1024 * 1024
-                    || inspection_length > self.chunk_byte_budget_remaining
-                {
-                    self.exhaust_bytes(&format!("streamed Chunk {id_text}"));
-                    break;
-                }
-                self.chunk_byte_budget_remaining -= inspection_length;
-            } else {
-                let object_budget = self.byte_budget_remaining;
-                if !self.reserve_bytes(
-                    inspection_length,
-                    object_budget,
-                    &format!("CAS object {id_text}"),
-                ) {
-                    break;
-                }
-            }
-            if matches!(object_id, StoreObjectId::ChunkRaw(_)) {
-                match cas.verify(&object_id) {
-                    Ok(()) => {
-                        self.object_ids.insert(id_text, object_id);
-                    }
-                    Err(error) => self.finding(
-                        FsckFindingCode::CasCorruption,
-                        FsckSeverity::Error,
-                        Some(expected_path),
-                        Some(id_text),
-                        None,
-                        format!("{}: {error}", error.code()),
-                    ),
-                }
-                continue;
-            }
-            match cas.read(&object_id) {
-                Ok(object) => {
-                    if object.kind() != kind || object.object_id() != object_id {
-                        self.finding(
-                            FsckFindingCode::ObjectKindMismatch,
-                            FsckSeverity::Error,
-                            Some(expected_path),
-                            Some(id_text.clone()),
-                            None,
-                            "decoded CAS kind or identity differs from the objects row",
-                        );
-                    } else {
-                        self.object_ids.insert(id_text.clone(), object_id);
-                        self.objects.insert(id_text, object);
-                    }
-                }
-                Err(error) => self.finding(
-                    FsckFindingCode::CasCorruption,
-                    FsckSeverity::Error,
-                    Some(expected_path),
-                    Some(id_text),
-                    None,
-                    format!("{}: {error}", error.code()),
-                ),
-            }
-        }
-        Ok(())
     }
 }

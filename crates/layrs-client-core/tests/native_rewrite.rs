@@ -140,15 +140,10 @@ fn a_revert_to_existing_content_stores_no_second_form() {
     );
     let store = scm_v1::open(workspace.store_root()).unwrap();
     let reader = NativeScmReader::new(&store).unwrap();
-    let compact = store.format_version() >= scm_v1::COMPACT_FORMAT_VERSION;
     for content in [&b"first content\n"[..], b"second content\n"] {
         let file = FileId::from_bytes(content);
         let forms = reader.file_manifest_ids_metadata(&file).unwrap().len();
-        if compact {
-            assert_eq!(forms, 1, "{file}");
-        } else {
-            assert!((1..=2).contains(&forms), "{file}: {forms}");
-        }
+        assert_eq!(forms, 1, "{file}");
     }
 }
 

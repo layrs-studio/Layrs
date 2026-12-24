@@ -3,8 +3,9 @@ use std::path::Path;
 
 use layrs_core::scm::StoreId;
 use layrs_store_local::scm_v1::{
-    FormatMarker, FormatState, NativeRecovery, NativeStoreInspection, NativeStoreLayout, init,
-    inspect, open, open_audit, open_exclusive,
+    FormatMarker, FormatState, FsckOptions, NativeRecovery, NativeStoreInspection,
+    NativeStoreLayout, compaction::compact_metadata, fsck_existing, init, inspect,
+    maintain_explicit, open, open_audit, open_exclusive, other_format_message,
 };
 use rusqlite::Connection;
 
@@ -254,80 +255,74 @@ fn initializing_resume_never_replaces_a_partial_final_database() {
     cleanup(&root);
 }
 
+/// A complete Store of another format, whole on disk, is refused by every
+/// entry point before any change, with what it is and the way out.
 #[test]
-fn legacy_development_sqlite_is_refused_without_mutation() {
-    let root = unique_root("legacy-current");
-    let metadata = root.join("metadata");
-    fs::create_dir_all(&metadata).unwrap();
-    rusqlite::Connection::open(metadata.join("layrs.sqlite3"))
+fn a_store_of_another_format_is_refused_everywhere_without_mutation() {
+    let root = unique_root("other-format");
+    drop(init(&root, store_id("other-format")).unwrap());
+    let marker = fs::read_to_string(root.join("FORMAT")).unwrap();
+    for version in [2, 7, 9] {
+        let other = marker
+            .replace(
+                "\"formatVersion\":8",
+                &format!("\"formatVersion\":{version}"),
+            )
+            .replace(
+                "\"minReaderVersion\":8",
+                &format!("\"minReaderVersion\":{version}"),
+            );
+        fs::write(root.join("FORMAT"), other).unwrap();
+        let before = snapshot(&root);
+        assert!(matches!(
+            inspect(&root).unwrap(),
+            NativeStoreInspection::OtherFormat { found_version, .. } if found_version == version
+        ));
+        let fsck = fsck_existing(&root, FsckOptions::default()).unwrap();
+        for (entry, refusal) in [
+            (
+                "init",
+                init(&root, store_id("other-format"))
+                    .unwrap_err()
+                    .to_string(),
+            ),
+            ("open", open(&root).unwrap_err().to_string()),
+            ("open_audit", open_audit(&root).unwrap_err().to_string()),
+            (
+                "open_exclusive",
+                open_exclusive(&root).unwrap_err().to_string(),
+            ),
+            ("maintain", maintain_explicit(&root).unwrap_err()),
+            ("compact", compact_metadata(&root).unwrap_err().to_string()),
+            ("fsck", fsck.findings[0].message.clone()),
+        ] {
+            assert!(
+                refusal.contains(&other_format_message(version)),
+                "{entry}: {refusal}"
+            );
+        }
+        assert!(other_format_message(version).contains(&format!("format {version}")));
+        assert_snapshot_eq(&snapshot(&root), &before);
+    }
+    cleanup(&root);
+}
+
+/// Files without a marker are never taken for a Store, whatever they are.
+#[test]
+fn a_folder_of_other_files_is_refused_without_mutation() {
+    let root = unique_root("unrecognized");
+    fs::create_dir_all(root.join("metadata")).unwrap();
+    rusqlite::Connection::open(root.join("metadata/layrs.sqlite3"))
         .unwrap()
         .execute_batch("CREATE TABLE spaces (space_id TEXT PRIMARY KEY, name TEXT NOT NULL);")
         .unwrap();
     let before = snapshot(&root);
-
     assert!(matches!(
         inspect(&root).unwrap(),
-        NativeStoreInspection::LegacySqlite { .. }
+        NativeStoreInspection::Unrecognized { .. }
     ));
     assert_refused_without_mutation(&root, &before);
     cleanup(&root);
-}
-
-#[test]
-fn client_documents_sqlite_is_classified_and_refused_without_mutation() {
-    let root = unique_root("legacy-documents");
-    let metadata = root.join("metadata");
-    fs::create_dir_all(&metadata).unwrap();
-    let database = metadata.join("layrs.sqlite3");
-    let connection = rusqlite::Connection::open(&database).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TABLE client_documents (path TEXT PRIMARY KEY, payload_json TEXT NOT NULL);",
-        )
-        .unwrap();
-    drop(connection);
-    let before = snapshot(&root);
-
-    assert!(matches!(
-        inspect(&root).unwrap(),
-        NativeStoreInspection::LegacyClientDocuments { .. }
-    ));
-    assert_refused_without_mutation(&root, &before);
-    cleanup(&root);
-}
-
-#[test]
-fn legacy_json_future_and_unknown_roots_are_refused_without_mutation() {
-    for (label, file, bytes, expected_kind) in [
-        (
-            "legacy-json",
-            "local-space.json",
-            br#"{"schemaVersion":1}"#.as_slice(),
-            "legacy_json",
-        ),
-        (
-            "future",
-            "FORMAT",
-            br#"{"formatVersion":999,"magic":"LAYRS_NATIVE_STORE","minReaderVersion":999}"#
-                .as_slice(),
-            "future_format",
-        ),
-        (
-            "unknown",
-            "owner-note.txt",
-            b"do not touch".as_slice(),
-            "unknown_nonempty",
-        ),
-    ] {
-        let root = unique_root(label);
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join(file), bytes).unwrap();
-        let before = snapshot(&root);
-        let inspection = inspect(&root).unwrap();
-        assert_eq!(inspection.kind(), expected_kind);
-        assert_refused_without_mutation(&root, &before);
-        cleanup(&root);
-    }
 }
 
 #[test]

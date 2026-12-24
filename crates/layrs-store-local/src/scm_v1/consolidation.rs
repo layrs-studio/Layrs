@@ -196,8 +196,6 @@ fn maintain_recorded(
 /// What a metadata rewrite did (`rewrite_metadata`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetadataRewrite {
-    /// Not a format 8 Store: nothing is read or locked.
-    Unsupported,
     /// The database has not grown enough, or it is past what automatic
     /// maintenance rewrites.
     NotDue,
@@ -225,20 +223,16 @@ pub fn rewrite_metadata(
     automatic: bool,
 ) -> Result<MetadataRewrite, String> {
     let root = root.as_ref();
-    let (format, layout) = match super::format::inspect(root).map_err(|error| error.to_string())? {
-        super::NativeStoreInspection::NativeReady { layout, marker } => {
-            (marker.format_version(), layout)
-        }
-        _ => return Ok(MetadataRewrite::Unsupported),
+    let layout = match super::format::inspect(root).map_err(|error| error.to_string())? {
+        super::NativeStoreInspection::NativeReady { layout, .. } => layout,
+        // The passes before this rewrite say why it cannot be read.
+        _ => return Ok(MetadataRewrite::NotDue),
     };
-    if !super::schema::compact_receipts(format) {
-        return Ok(MetadataRewrite::Unsupported);
-    }
     let metadata = layout.metadata_dir().to_path_buf();
     if automatic && rewrite_paused(&metadata) {
         return Ok(MetadataRewrite::Paused);
     }
-    let page_size = page_size_of(format);
+    let page_size = u64::from(super::schema::PAGE_SIZE);
     let length = std::fs::metadata(layout.sqlite_path())
         .map_err(|error| error.to_string())?
         .len();
@@ -253,8 +247,8 @@ pub fn rewrite_metadata(
 /// What trimming the projection cache did (`trim_projections`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectionTrim {
-    /// Not a format 8 Store, or no projection cache to trim.
-    Unsupported,
+    /// The Store has no projection cache.
+    NoCache,
     /// The Store stayed busy longer than the trim waits for it, or a
     /// Worktree transition is pending: nothing was removed.
     Skipped,
@@ -282,11 +276,6 @@ pub enum ProjectionTrim {
 pub fn trim_projections(root: impl AsRef<std::path::Path>) -> Result<ProjectionTrim, String> {
     use layrs_store::scm::ScmReader;
     let root = root.as_ref();
-    match super::format::inspect(root).map_err(|error| error.to_string())? {
-        super::NativeStoreInspection::NativeReady { marker, .. }
-            if marker.format_version() == super::format::HISTORY_FORMAT_VERSION => {}
-        _ => return Ok(ProjectionTrim::Unsupported),
-    }
     let store =
         match super::acquisition::acquire("projection trim", super::acquisition::SHORT_WAIT, || {
             super::open(root)
@@ -296,7 +285,7 @@ pub fn trim_projections(root: impl AsRef<std::path::Path>) -> Result<ProjectionT
             Err(error) => return Err(error.to_string()),
         };
     let Some(through) = super::projection_cache::newest_seq(root) else {
-        return Ok(ProjectionTrim::Unsupported);
+        return Ok(ProjectionTrim::NoCache);
     };
     let error = |error: layrs_store::scm::StoreError| error.to_string();
     let sql = |error: rusqlite::Error| error.to_string();
@@ -403,15 +392,6 @@ pub fn trim_projections(root: impl AsRef<std::path::Path>) -> Result<ProjectionT
     drop(reader);
     drop(store);
     Ok(ProjectionTrim::Trimmed { removed, bases })
-}
-
-/// The page size of the metadata database of a Store of `format`.
-fn page_size_of(format: u32) -> u64 {
-    u64::from(
-        super::schema::baseline_for_format(format)
-            .page_size
-            .unwrap_or(4096),
-    )
 }
 
 /// Whether automatic rewrites are paused after failures in a row.
@@ -610,9 +590,6 @@ fn maintain_pausing(
             Err(error) if timed_out(&error) => return Ok(MaintenanceOutcome::Busy),
             Err(error) => return Err(error.to_string()),
         };
-        if !store.compact() {
-            return Ok(MaintenanceOutcome::NothingToDo);
-        }
         let metadata = store.layout().metadata_dir().to_path_buf();
         let lock = open_maintenance_lock(&metadata, true)
             .map_err(|error| error.to_string())?
@@ -749,10 +726,7 @@ fn maintain_pausing(
     }
     drop(catalog);
     let writer = NativeCas::open_exclusive(&store).map_err(|error| error.to_string())?;
-    let current = writer
-        .compact_catalog()
-        .cloned()
-        .ok_or("a compact Store has no registered catalog")?;
+    let current = writer.catalog().map_err(|error| error.to_string())?;
     if !all_registered(current.packs(), &wanted) {
         crate::perf::count("store.maintenance_abandoned", 1);
         return Ok(MaintenanceOutcome::Abandoned);
@@ -907,9 +881,6 @@ pub(crate) fn consolidate_if_due(
     faults: Arc<dyn CasFaultInjector>,
     after_commit: &dyn Fn() -> Result<(), String>,
 ) -> Result<usize, String> {
-    if !store.compact() {
-        return Ok(0);
-    }
     let failures = recent_failures(store);
     if failures.is_some_and(|(count, at)| {
         count >= FAILURES_BEFORE_PAUSE && now_ms().saturating_sub(at) < FAILURE_PAUSE_MS
@@ -1009,9 +980,7 @@ fn consolidate(
 ) -> Result<usize, String> {
     let cas =
         NativeCasWriter::with_fault_injector(store, faults).map_err(|error| error.to_string())?;
-    let Some(catalog) = cas.compact_catalog().cloned() else {
-        return Ok(0);
-    };
+    let catalog = Arc::clone(cas.catalog().map_err(|error| error.to_string())?);
     let mut excluded = skipped_positions(&skipped_packs(store), &catalog);
     let remember = |position: usize| {
         if let Some(name) = catalog

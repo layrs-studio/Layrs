@@ -119,9 +119,9 @@ fn compact_metadata_impl(
         retained_rows: original.1,
         backup_directory: directory.clone(),
         history_deleted: false,
-        // Format 8 orders observations by their history sequence, which
-        // maintenance never changes: cursors stay valid (council s27).
-        restart_history_traversal: store.format_version() != super::HISTORY_FORMAT_VERSION,
+        // Observations are ordered by their history sequence, which no
+        // maintenance changes: cursors stay valid.
+        restart_history_traversal: false,
     };
     faults.check(CompactionFaultPoint::CandidateReady)?;
     if let Some(audit) = audit {

@@ -228,7 +228,7 @@ fn partial_format_isolated_and_generation_cas_preserves_physical_reserved_files(
     let store = ProjectionStore::create(&f.0, identity(), snapshot()).unwrap();
     assert!(matches!(
         crate::scm_v1::inspect(f.0.join(".layrs")).unwrap(),
-        crate::scm_v1::NativeStoreInspection::FutureFormat {
+        crate::scm_v1::NativeStoreInspection::OtherFormat {
             found_version: 3,
             ..
         }

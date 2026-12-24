@@ -8,7 +8,6 @@ use super::write_batch::ApplyBatchReceipt;
 use crate::secure_fs::{PinnedDirectory, PinnedFile};
 use layrs_core::scm::{OperationId, StepId, StoreId, WorktreeId};
 use layrs_store::scm::{StoreMutation, WriteBatch};
-use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
@@ -540,27 +539,13 @@ impl VfsRecovery {
         id: &layrs_core::scm::FileId,
     ) -> io::Result<u64> {
         use layrs_store::scm::ScmReader;
-        // Format 6 has no file_manifests rows: the smallest manifest id of
-        // the File comes from the registered catalog (FileId sections and
-        // file records), as the query below answers it for format 5.
-        let manifest_id: Option<String> = if store.compact() {
-            super::NativeScmReader::new(store)
-                .map_err(io::Error::other)?
-                .file_manifest_ids_metadata(id)
-                .map_err(io::Error::other)?
-                .into_iter()
-                .next()
-                .map(|manifest| manifest.to_string())
-        } else {
-            store.connection().map_err(io::Error::other)?
-                .query_row("SELECT manifest_id FROM file_manifests WHERE file_id=?1 ORDER BY manifest_id LIMIT 1",
-                    [id.as_str()], |row| row.get(0)).optional().map_err(io::Error::other)?
-        };
-        let manifest_id = layrs_core::scm::FileManifestId::parse(
-            manifest_id.ok_or_else(|| invalid("VFS file manifest metadata missing"))?,
-        )
-        .map_err(io::Error::other)?;
         let reader = super::NativeScmReader::new(store).map_err(io::Error::other)?;
+        let manifest_id = reader
+            .file_manifest_ids_metadata(id)
+            .map_err(io::Error::other)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| invalid("VFS file manifest metadata missing"))?;
         let manifest = reader
             .get_file_manifest(&manifest_id)
             .map_err(io::Error::other)?
@@ -1115,11 +1100,9 @@ fn acceptance_receipt_matches(
     expected_receipt: &ApplyBatchReceipt,
 ) -> io::Result<bool> {
     store.verify_filesystem_identity()?;
-    let compact = super::schema::compact_receipts(store.format_version());
     let row = super::repository::read_receipt(
         &*store.connection().map_err(io::Error::other)?,
         transaction_id,
-        compact,
     )
     .map_err(io::Error::other)
     .journal_context("read committed capture receipt")?;

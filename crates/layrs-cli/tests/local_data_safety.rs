@@ -1,5 +1,8 @@
 //! Native CLI data-safety contracts.
 mod support;
+use layrs_core::scm::Chunk;
+use layrs_store::scm::StoreObjectId;
+use layrs_store_local::scm_v1::{NativeCas, open};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -248,7 +251,7 @@ fn unsupported_layer_mutations_preserve_files_and_history() {
     // Native compaction is implemented and must retain exactly the same state.
     let report = cli(&s, &["compact"]);
     assert_eq!(report["historyDeleted"], false);
-    assert_eq!(report["restartHistoryTraversal"], true);
+    assert_eq!(report["restartHistoryTraversal"], false);
     assert_working_tree_snapshot(&s.space, &before);
     assert_eq!(cli(&s, &["timeline"]), timeline);
     assert_eq!(cli(&s, &["layers"]), layers);
@@ -369,39 +372,44 @@ fn timeline_limit_and_human_diff_flags_do_not_modify_history_or_files() {
     assert_working_tree_snapshot(&s.space, &before);
     s.pass();
 }
+/// Damages the only stored copy of `content`, one chunk too large to share a
+/// pack block: no other record is touched.
+fn damage_stored_chunk(s: &TestSpace, content: &str) {
+    let chunk = Chunk::whole(content.as_bytes().to_vec()).unwrap();
+    let store = open(s.space.join(".layrs")).unwrap();
+    NativeCas::open(&store)
+        .unwrap()
+        .locate(&StoreObjectId::ChunkRaw(chunk.id().clone()))
+        .unwrap()
+        .unwrap()
+        .flip_stored_byte()
+        .unwrap();
+}
 #[test]
-fn missing_target_chunk_refuses_switch_before_deleting_current_files() {
+fn damaged_target_chunk_refuses_switch_before_deleting_current_files() {
     let s = empty("native-corrupt-chunk");
     fs::write(s.space.join("story"), b"main safe\n").unwrap();
     step(&s);
     cli(&s, &["layer", "create", "broken"]);
     cli(&s, &["layer", "use", "broken"]);
-    let chunk_root = s.space.join(".layrs/objects/chunk_raw");
-    let old = files(&chunk_root);
-    fs::write(s.space.join("story"), b"unique broken target bytes\n").unwrap();
+    let target = "unique broken target bytes\n".repeat(1000);
+    fs::write(s.space.join("story"), &target).unwrap();
     step(&s);
-    let new = files(&chunk_root);
-    let added: Vec<_> = new.difference(&old).collect();
-    assert_eq!(added.len(), 1);
-    let missing = added[0].clone();
     cli(&s, &["layer", "use", "main"]);
     let before = snapshot_working_tree(&s.space);
     let state = cli(&s, &["status"])["state"].clone();
-    fs::remove_file(missing).unwrap();
+    damage_stored_chunk(&s, &target);
     run_err(&s, ["--json", "layer", "use", "broken"]);
     assert_working_tree_snapshot(&s.space, &before);
     assert_eq!(cli(&s, &["status"])["state"], state);
     s.pass();
 }
 #[test]
-fn missing_base_chunk_refuses_switch_before_moving_current_files() {
-    let s = empty("native-missing-base-chunk");
-    fs::write(s.space.join("story"), b"main bytes only in this base\n").unwrap();
+fn damaged_base_chunk_refuses_switch_before_moving_current_files() {
+    let s = empty("native-damaged-base-chunk");
+    let base = "main bytes only in this base\n".repeat(1000);
+    fs::write(s.space.join("story"), &base).unwrap();
     step(&s);
-    let chunk_root = s.space.join(".layrs/objects/chunk_raw");
-    let base_chunks = files(&chunk_root);
-    assert_eq!(base_chunks.len(), 1);
-    let missing = base_chunks.iter().next().unwrap().clone();
     cli(&s, &["layer", "create", "other"]);
     cli(&s, &["layer", "use", "other"]);
     fs::write(s.space.join("story"), b"other target bytes\n").unwrap();
@@ -410,8 +418,8 @@ fn missing_base_chunk_refuses_switch_before_moving_current_files() {
     let before = snapshot_working_tree(&s.space);
     let state = cli(&s, &["status"])["state"].clone();
     // The checkout copy is intact, but the Store copy of the file the switch
-    // would displace is gone: refuse before journaling or moving anything.
-    fs::remove_file(missing).unwrap();
+    // would displace is damaged: refuse before journaling or moving anything.
+    damage_stored_chunk(&s, &base);
     run_err(&s, ["--json", "layer", "use", "other"]);
     assert_working_tree_snapshot(&s.space, &before);
     assert_eq!(cli(&s, &["status"])["state"], state);

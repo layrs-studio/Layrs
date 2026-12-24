@@ -10,6 +10,16 @@ fn test_store_id() -> StoreId {
     StoreId::parse("store:sqlite-test").unwrap()
 }
 
+fn insert_space(connection: &Connection, id: &str) -> rusqlite::Result<usize> {
+    connection.execute("INSERT INTO spaces VALUES (?1, '{}', 0)", [id])
+}
+
+fn count_spaces(connection: &Connection) -> u32 {
+    connection
+        .query_row("SELECT count(*) FROM spaces", [], |row| row.get(0))
+        .unwrap()
+}
+
 #[test]
 fn rfc3339_epoch_millis_is_exact_and_offset_independent() {
     assert_eq!(
@@ -93,7 +103,8 @@ fn fresh_bootstrap_is_complete_and_publishes_no_partial_file() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(sql.ends_with("STRICT"), "{table} is not STRICT: {sql}");
+        let options = sql.rsplit(')').next().unwrap_or_default();
+        assert!(options.contains("STRICT"), "{table} is not STRICT: {sql}");
     }
     let violations: u32 = connection
         .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
@@ -131,14 +142,7 @@ fn reopen_validates_identity_and_read_only_open_does_not_mutate() {
 
     let before = directory_snapshot(&temporary.0);
     let reader = open_read_only(&path, Duration::from_millis(100)).unwrap();
-    assert!(
-        reader
-            .execute(
-                "INSERT INTO applied_transactions VALUES ('x', 'x', '{}', 0)",
-                [],
-            )
-            .is_err()
-    );
+    assert!(insert_space(&reader, "space:read-only").is_err());
     drop(reader);
     assert_eq!(directory_snapshot(&temporary.0), before);
 
@@ -174,15 +178,7 @@ fn a_finished_writer_session_leaves_no_frame_and_no_shared_memory_file() {
             synchronous, 1,
             "NORMAL: the checkpoint is the durability point"
         );
-        writer
-            .execute(
-                "INSERT INTO applied_transactions VALUES (?1, ?2, '{}', 0)",
-                [
-                    format!("transaction:{round}"),
-                    format!("blake3:{}", "0".repeat(64)),
-                ],
-            )
-            .unwrap();
+        insert_space(&writer, &format!("space:{round}")).unwrap();
         // During the session the WAL holds the commit, and no -shm exists.
         assert!(has_uncheckpointed_wal(&path).unwrap());
         assert!(!sidecar_path(&path, "-shm").exists());
@@ -191,12 +187,7 @@ fn a_finished_writer_session_leaves_no_frame_and_no_shared_memory_file() {
         assert!(!sidecar_path(&path, "-shm").exists());
         // An immutable reader sees the commit without any WAL.
         let reader = open_read_only(&path, Duration::from_millis(100)).unwrap();
-        let count: u32 = reader
-            .query_row("SELECT count(*) FROM applied_transactions", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(count, round + 1);
+        assert_eq!(count_spaces(&reader), round + 1);
     }
 }
 
@@ -216,22 +207,12 @@ fn a_writer_dropped_without_finishing_still_checkpoints_at_close() {
         .pragma_query_value(None, "synchronous", |row| row.get(0))
         .unwrap();
     assert_eq!(synchronous, 2, "FULL unless the session finishes checked");
-    writer
-        .execute(
-            "INSERT INTO applied_transactions VALUES ('transaction:dropped', ?1, '{}', 0)",
-            [format!("blake3:{}", "0".repeat(64))],
-        )
-        .unwrap();
+    insert_space(&writer, "space:dropped").unwrap();
     drop(writer);
     assert!(!has_uncheckpointed_wal(&path).unwrap());
     assert!(!sidecar_path(&path, "-shm").exists());
     let reader = open_read_only(&path, Duration::from_millis(100)).unwrap();
-    let count: u32 = reader
-        .query_row("SELECT count(*) FROM applied_transactions", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count_spaces(&reader), 1);
 }
 
 #[test]
@@ -316,7 +297,7 @@ fn metadata_foreign_and_real_schema_tampering_are_refused() {
 
     let index_path = temporary.database("missing-index.sqlite3");
     let index = create_fresh(&index_path, Duration::from_millis(50), &test_store_id()).unwrap();
-    index.execute("DROP INDEX objects_kind_idx", []).unwrap();
+    index.execute("DROP INDEX layers_space_idx", []).unwrap();
     drop(index);
     assert!(matches!(
         open_existing(&index_path, Duration::from_millis(50)),
@@ -341,14 +322,13 @@ fn metadata_foreign_and_real_schema_tampering_are_refused() {
     .unwrap();
     constraint
         .execute_batch(
-            "ALTER TABLE applied_transactions RENAME TO applied_transactions_old;
+            "DROP TABLE applied_transactions;
                  CREATE TABLE applied_transactions (
-                     transaction_id TEXT PRIMARY KEY,
-                     request_digest TEXT NOT NULL,
-                     receipt_json TEXT NOT NULL,
+                     transaction_key BLOB PRIMARY KEY,
+                     request_digest BLOB NOT NULL,
+                     receipt BLOB NOT NULL,
                      applied_at_ms INTEGER NOT NULL
-                 ) STRICT;
-                 DROP TABLE applied_transactions_old;",
+                 ) STRICT, WITHOUT ROWID;",
         )
         .unwrap();
     drop(constraint);
@@ -382,53 +362,11 @@ fn begin_immediate_is_atomic_and_observes_writer_timeout() {
     let mut second = open_existing(&path, Duration::from_millis(25)).unwrap();
 
     with_immediate_transaction(&mut second, |transaction| {
-        transaction.execute(
-            "INSERT INTO applied_transactions( \
-                     transaction_id, request_digest, receipt_json, applied_at_ms \
-                 ) VALUES ('transaction:test', ?1, ?2, 0)",
-            params![
-                format!("blake3:{}", "0".repeat(64)),
-                canonical_receipt_json(&serde_json::json!({
-                    "requestDigest": format!("blake3:{}", "0".repeat(64))
-                }))?
-            ],
-        )?;
+        insert_space(transaction, "space:test")?;
         Ok(())
     })
     .unwrap();
-    let count: u32 = second
-        .query_row("SELECT COUNT(*) FROM applied_transactions", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(count, 1);
-}
-
-#[test]
-fn applied_transaction_receipt_boundary_requires_canonical_jcs() {
-    let canonical = canonical_receipt_json(&serde_json::json!({
-        "requestDigest": format!("blake3:{}", "0".repeat(64)),
-        "result": {"generation": 1, "viewId": "view:test"}
-    }))
-    .unwrap();
-    assert_eq!(
-        validate_canonical_receipt_json(&canonical).unwrap(),
-        serde_json::from_str::<serde_json::Value>(&canonical).unwrap()
-    );
-
-    let noncanonical = format!(
-        "{{ \"result\": {{\"viewId\":\"view:test\", \"generation\":1}}, \
-             \"requestDigest\":\"blake3:{}\" }}",
-        "0".repeat(64)
-    );
-    assert!(matches!(
-        validate_canonical_receipt_json(&noncanonical),
-        Err(ScmSchemaError::InvalidMetadata(_))
-    ));
-    assert!(matches!(
-        validate_canonical_receipt_json("{not-json}"),
-        Err(ScmSchemaError::InvalidMetadata(_))
-    ));
+    assert_eq!(count_spaces(&second), 1);
 }
 
 #[test]
@@ -473,15 +411,7 @@ fn a_writer_never_replays_a_planted_journal_nor_writes_through_a_link() {
             WriterDurability::CheckedFinish,
         )
         .unwrap();
-        writer
-            .execute(
-                "INSERT INTO applied_transactions VALUES (?1, ?2, '{}', 0)",
-                [
-                    format!("transaction:{round}"),
-                    format!("blake3:{}", "0".repeat(64)),
-                ],
-            )
-            .unwrap();
+        insert_space(&writer, &format!("space:{round}")).unwrap();
         finish_writer(writer, &path).unwrap();
         checkpoint_orphaned_wal(&path, Duration::from_millis(100)).unwrap();
     }
@@ -533,12 +463,7 @@ fn a_writer_takes_back_a_linked_database_and_never_writes_through_it() {
         WriterDurability::CheckedFinish,
     )
     .unwrap();
-    writer
-        .execute(
-            "INSERT INTO applied_transactions VALUES ('transaction:linked', ?1, '{}', 0)",
-            [format!("blake3:{}", "0".repeat(64))],
-        )
-        .unwrap();
+    insert_space(&writer, "space:linked").unwrap();
     finish_writer(writer, &path).unwrap();
     assert_eq!(fs::read(&backup).unwrap(), before);
     assert_eq!(fs::read(&backup_wal).unwrap(), b"");
@@ -547,12 +472,7 @@ fn a_writer_takes_back_a_linked_database_and_never_writes_through_it() {
         Some(1)
     );
     let reader = open_read_only(&path, Duration::from_millis(100)).unwrap();
-    let count: u32 = reader
-        .query_row("SELECT count(*) FROM applied_transactions", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count_spaces(&reader), 1);
     drop(reader);
     // A linked WAL that holds frames is copied too: the other link keeps
     // its bytes, this Store folds in (here, discards as invalid) its own
@@ -650,12 +570,7 @@ fn unix_links_are_refused_before_sqlite_touches_them() {
         WriterDurability::EachCommit,
     )
     .unwrap();
-    writer
-        .execute(
-            "INSERT INTO applied_transactions VALUES ('transaction:unix', ?1, '{}', 0)",
-            [format!("blake3:{}", "0".repeat(64))],
-        )
-        .unwrap();
+    insert_space(&writer, "space:unix").unwrap();
     drop(writer);
     let mode = fs::metadata(&secret).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);

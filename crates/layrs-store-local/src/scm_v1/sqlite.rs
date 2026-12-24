@@ -1,9 +1,8 @@
-//! SQLite connection and bootstrap boundary for native SCM V1.
+//! SQLite connection and bootstrap boundary of the native SCM Store.
 
 use super::schema::{
-    BASELINE_V2, BASELINE_V3, BASELINE_V4, Baseline, REQUIRED_TABLES_V3, REQUIRED_TABLES_V4,
-    SCHEMA_CHECKSUM, SCHEMA_MAGIC, SCHEMA_V3_CHECKSUM, SCHEMA_V4_CHECKSUM, schema_checksum,
-    schema_v3_checksum, schema_v4_checksum,
+    BASELINE_NAME, PAGE_SIZE, REQUIRED_TABLES, SCHEMA_CHECKSUM, SCHEMA_FINGERPRINT, SCHEMA_MAGIC,
+    SCHEMA_SQL, SCHEMA_VERSION, schema_checksum,
 };
 use layrs_core::scm::{StoreId, canonical_json};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
@@ -37,37 +36,6 @@ pub(crate) fn rfc3339_to_epoch_millis(value: &str) -> Result<i64> {
     i64::try_from(millis).map_err(|_| {
         ScmSchemaError::InvalidMetadata("timestamp is outside the i64 millisecond range".into())
     })
-}
-
-/// Encodes a replay receipt as RFC 8785 JSON Canonicalization Scheme bytes.
-///
-/// `applied_transactions.receipt_json` stores this complete receipt so an
-/// idempotent retry can reconstruct the original outcome without recomputing
-/// it from mutable projections. SQLite guarantees that the value is JSON;
-/// this boundary guarantees its exact canonical representation. Format 8
-/// keeps a compact receipt instead (`ApplyBatchReceipt::compact_bytes`).
-pub(crate) fn canonical_receipt_json<T: serde::Serialize>(receipt: &T) -> Result<String> {
-    String::from_utf8(
-        canonical_json(receipt)
-            .map_err(|error| ScmSchemaError::InvalidMetadata(error.to_string()))?,
-    )
-    .map_err(|error| ScmSchemaError::InvalidMetadata(error.to_string()))
-}
-
-/// Validates a receipt loaded from SQLite before it is used for replay.
-pub(crate) fn validate_canonical_receipt_json(receipt_json: &str) -> Result<serde_json::Value> {
-    let value: serde_json::Value = serde_json::from_str(receipt_json).map_err(|error| {
-        ScmSchemaError::InvalidMetadata(format!(
-            "invalid applied transaction receipt JSON: {error}"
-        ))
-    })?;
-    let canonical = canonical_receipt_json(&value)?;
-    if canonical != receipt_json {
-        return Err(ScmSchemaError::InvalidMetadata(
-            "applied transaction receipt is not RFC 8785 canonical JSON".into(),
-        ));
-    }
-    Ok(value)
 }
 
 #[derive(Debug)]
@@ -148,7 +116,7 @@ impl fmt::Display for ScmSchemaError {
             ),
             Self::ForeignDatabase { path, tables } => write!(
                 formatter,
-                "database {} is not native SCM V1 (tables: {})",
+                "database {} is not a native SCM Store (tables: {})",
                 path.display(),
                 tables.join(", ")
             ),
@@ -228,21 +196,13 @@ impl From<rusqlite::Error> for ScmSchemaError {
 /// published without clobbering an existing final file. A retry removes and
 /// durably recreates only this exact authenticated staging path. This function
 /// never opens, upgrades, or replaces an existing final database.
-#[cfg(test)]
 pub fn create_fresh(path: &Path, busy_timeout: Duration, store_id: &StoreId) -> Result<Connection> {
-    create_fresh_baseline(path, busy_timeout, store_id, &BASELINE_V2)
-}
-
-/// `create_fresh` with an explicit baseline (format 6 creates v3).
-pub fn create_fresh_baseline(
-    path: &Path,
-    busy_timeout: Duration,
-    store_id: &StoreId,
-    baseline: &Baseline,
-) -> Result<Connection> {
-    validate_embedded_checksum()?;
-    if baseline.version == BASELINE_V4.version {
-        validate_v4_checksum()?;
+    let embedded = schema_checksum();
+    if embedded != SCHEMA_CHECKSUM {
+        return Err(ScmSchemaError::EmbeddedChecksumMismatch {
+            published: SCHEMA_CHECKSUM.into(),
+            actual: embedded,
+        });
     }
     if path.exists() {
         return Err(ScmSchemaError::AlreadyExists(path.to_path_buf()));
@@ -272,14 +232,11 @@ pub fn create_fresh_baseline(
     let journal: String =
         connection.query_row("PRAGMA journal_mode = MEMORY", [], |row| row.get(0))?;
     require_pragma("journal_mode", "memory", journal.to_ascii_lowercase())?;
-    if let Some(page_size) = baseline.page_size {
-        // Only an empty database takes a page size, before WAL is enabled.
-        connection.pragma_update(None, "page_size", page_size)?;
-    }
-    if baseline.auto_vacuum {
-        // Only an empty database takes a vacuum mode, before any table.
-        connection.pragma_update(None, "auto_vacuum", "FULL")?;
-    }
+    // Only an empty database takes these. The vacuum mode returns the pages
+    // a commit frees (retired inline packs, a dropped Room's rows) to the
+    // file system.
+    connection.pragma_update(None, "page_size", PAGE_SIZE)?;
+    connection.pragma_update(None, "auto_vacuum", "FULL")?;
     configure_writer(&connection, busy_timeout)?;
     if !schema_catalog(&connection)?.0.is_empty() {
         return Err(ScmSchemaError::InvalidStagedDatabase {
@@ -295,22 +252,22 @@ pub fn create_fresh_baseline(
     )
     .map_err(|error| ScmSchemaError::InvalidMetadata(error.to_string()))?;
     with_immediate_transaction(&mut connection, |transaction| {
-        transaction.execute_batch(baseline.sql)?;
+        transaction.execute_batch(SCHEMA_SQL)?;
         transaction.execute(
             "INSERT INTO meta(singleton, magic, schema_version, schema_checksum, created_at_ms)\
              VALUES (1, ?1, ?2, ?3, ?4)",
-            params![SCHEMA_MAGIC, baseline.version, baseline.checksum, now_ms],
+            params![SCHEMA_MAGIC, SCHEMA_VERSION, SCHEMA_CHECKSUM, now_ms],
         )?;
         transaction.execute(
             "INSERT INTO migrations(version, name, checksum, applied_at_ms) VALUES (?1, ?2, ?3, ?4)",
-            params![baseline.version, baseline.name, baseline.checksum, now_ms],
+            params![SCHEMA_VERSION, BASELINE_NAME, SCHEMA_CHECKSUM, now_ms],
         )?;
         transaction.execute(
             "INSERT INTO stores(store_id, payload_json, created_at_ms) VALUES (?1, ?2, ?3)",
             params![store_id.as_str(), store_payload, now_ms],
         )?;
         transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
-        transaction.pragma_update(None, "user_version", baseline.version)?;
+        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(())
     })?;
     validate_schema(&connection, &staged)?;
@@ -436,10 +393,9 @@ fn publish_no_clobber(staged: &Path, final_path: &Path) -> Result<()> {
     }
 }
 
-/// Opens an existing native SCM V1 database for writes without creating or
+/// Opens an existing native SCM database for writes without creating or
 /// migrating anything.
 pub fn open_existing(path: &Path, busy_timeout: Duration) -> Result<Connection> {
-    validate_embedded_checksum()?;
     require_existing_file(path)?;
     // A creation interrupted after publishing leaves the staged name as a
     // second link to the database, which the guarded VFS refuses to write.
@@ -621,7 +577,6 @@ pub(crate) fn finish_writer(connection: Connection, path: &Path) -> Result<()> {
 /// `journal_mode=delete`, persistent WAL is verified directly from the
 /// database header instead of issuing a mutating PRAGMA.
 pub fn open_read_only(path: &Path, busy_timeout: Duration) -> Result<Connection> {
-    validate_embedded_checksum()?;
     require_existing_file(path)?;
     refuse_uncheckpointed_wal(path)?;
     verify_persistent_wal(path)?;
@@ -736,7 +691,6 @@ pub(crate) fn has_uncheckpointed_wal(path: &Path) -> Result<bool> {
 /// as it would for the next writer. The caller must hold the Store's exclusive
 /// lock, so no live connection can own those frames.
 pub(crate) fn checkpoint_orphaned_wal(path: &Path, busy_timeout: Duration) -> Result<()> {
-    validate_embedded_checksum()?;
     require_existing_file(path)?;
     verify_persistent_wal(path)?;
     let connection = open_guarded_writer(
@@ -968,66 +922,6 @@ pub fn with_immediate_transaction<T>(
     Ok(value)
 }
 
-/// The frozen baselines (v2, v3) this binary embeds, checked before any
-/// Store is opened. The format 8 draft baseline (v4) is checked only for a
-/// Store that uses it (`validate_v4_checksum`): a draft must never stop
-/// formats 2 to 7 (council s26 r1).
-fn validate_embedded_checksum() -> Result<()> {
-    // A pure function of this binary's embedded SQL: computed once.
-    static VALID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *VALID.get_or_init(|| {
-        schema_checksum() == SCHEMA_CHECKSUM && schema_v3_checksum() == SCHEMA_V3_CHECKSUM
-    }) {
-        return Ok(());
-    }
-    for (actual, published) in [
-        (schema_checksum(), SCHEMA_CHECKSUM),
-        (schema_v3_checksum(), SCHEMA_V3_CHECKSUM),
-    ] {
-        if actual != published {
-            return Err(ScmSchemaError::EmbeddedChecksumMismatch {
-                published: published.into(),
-                actual,
-            });
-        }
-    }
-    Ok(())
-}
-
-/// The embedded v4 baseline, for a Store that uses it.
-fn validate_v4_checksum() -> Result<()> {
-    static VALID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *VALID.get_or_init(|| schema_v4_checksum() == SCHEMA_V4_CHECKSUM) {
-        return Ok(());
-    }
-    Err(ScmSchemaError::EmbeddedChecksumMismatch {
-        published: SCHEMA_V4_CHECKSUM.into(),
-        actual: schema_v4_checksum(),
-    })
-}
-
-/// The baseline version of a validated database (2, or 3 for format 6).
-pub(crate) fn schema_version(connection: &Connection) -> Result<u32> {
-    Ok(connection.pragma_query_value(None, "user_version", |row| row.get(0))?)
-}
-
-/// Refuses a database whose baseline is not the one of the Store format
-/// that names it: a format 6 Store holds v3, formats 2 and 5 hold v2.
-pub(crate) fn require_baseline_for_format(
-    connection: &Connection,
-    format_version: u32,
-) -> Result<()> {
-    let expected = super::schema::baseline_for_format(format_version).version;
-    let found = schema_version(connection)?;
-    if found != expected {
-        return Err(ScmSchemaError::UnsupportedSchema {
-            found,
-            supported: expected,
-        });
-    }
-    Ok(())
-}
-
 fn require_existing_file(path: &Path) -> Result<()> {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => Ok(()),
@@ -1096,35 +990,10 @@ fn validate_schema(connection: &Connection, path: &Path) -> Result<()> {
             tables,
         });
     }
-    // A database is checked against the baseline whose exact table set it
-    // has; anything else is checked (and refused) as v2, as before format 6.
-    let exactly = |required: &[&str]| {
-        tables.len() == required.len()
-            && required
-                .iter()
-                .all(|table| tables.iter().any(|actual| actual == table))
-    };
-    let baseline = if exactly(REQUIRED_TABLES_V4) {
-        validate_v4_checksum()?;
-        &BASELINE_V4
-    } else if exactly(REQUIRED_TABLES_V3) {
-        &BASELINE_V3
-    } else {
-        &BASELINE_V2
-    };
-    validate_schema_against(connection, &tables, fingerprint, baseline)
-}
-
-fn validate_schema_against(
-    connection: &Connection,
-    tables: &[String],
-    fingerprint: String,
-    baseline: &Baseline,
-) -> Result<()> {
-    validate_required_tables(tables, baseline.required_tables)?;
-    if fingerprint != baseline.fingerprint {
+    validate_required_tables(&tables)?;
+    if fingerprint != SCHEMA_FINGERPRINT {
         return Err(ScmSchemaError::SchemaFingerprintMismatch {
-            expected: baseline.fingerprint.into(),
+            expected: SCHEMA_FINGERPRINT.into(),
             actual: fingerprint,
         });
     }
@@ -1147,15 +1016,15 @@ fn validate_schema_against(
             actual: magic,
         });
     }
-    if version != baseline.version {
+    if version != SCHEMA_VERSION {
         return Err(ScmSchemaError::UnsupportedSchema {
             found: version,
-            supported: baseline.version,
+            supported: SCHEMA_VERSION,
         });
     }
-    if checksum != baseline.checksum {
+    if checksum != SCHEMA_CHECKSUM {
         return Err(ScmSchemaError::ChecksumMismatch {
-            expected: baseline.checksum.into(),
+            expected: SCHEMA_CHECKSUM.into(),
             actual: checksum,
         });
     }
@@ -1169,10 +1038,10 @@ fn validate_schema_against(
     )?;
     let user_version: u32 =
         connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if user_version != baseline.version {
+    if user_version != SCHEMA_VERSION {
         return Err(ScmSchemaError::UnsupportedSchema {
             found: user_version,
-            supported: baseline.version,
+            supported: SCHEMA_VERSION,
         });
     }
 
@@ -1180,15 +1049,15 @@ fn validate_schema_against(
         connection.query_row("SELECT COUNT(*) FROM migrations", [], |row| row.get(0))?;
     if migration_count != 1 {
         return Err(ScmSchemaError::InvalidMetadata(format!(
-            "migrations must contain only the V1 baseline, found {migration_count} rows"
+            "migrations must contain only the baseline, found {migration_count} rows"
         )));
     }
     let (name, migration_checksum): (String, String) = connection.query_row(
         "SELECT name, checksum FROM migrations WHERE version = ?1",
-        [baseline.version],
+        [SCHEMA_VERSION],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if name != baseline.name || migration_checksum != baseline.checksum {
+    if name != BASELINE_NAME || migration_checksum != SCHEMA_CHECKSUM {
         return Err(ScmSchemaError::InvalidMetadata(
             "baseline migration ledger does not match the embedded schema".into(),
         ));
@@ -1196,9 +1065,11 @@ fn validate_schema_against(
     Ok(())
 }
 
-fn validate_required_tables(actual: &[String], required: &[&str]) -> Result<()> {
-    let expected: std::collections::BTreeSet<_> =
-        required.iter().map(|name| (*name).to_owned()).collect();
+fn validate_required_tables(actual: &[String]) -> Result<()> {
+    let expected: std::collections::BTreeSet<_> = REQUIRED_TABLES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
     let actual: std::collections::BTreeSet<_> = actual.iter().cloned().collect();
     let missing_tables = expected.difference(&actual).cloned().collect::<Vec<_>>();
     let unexpected_tables = actual.difference(&expected).cloned().collect::<Vec<_>>();

@@ -1,3 +1,4 @@
+mod stored_object;
 mod temp_dir;
 
 use layrs_client_core::native_scm::{
@@ -13,6 +14,7 @@ use std::{
     sync::{mpsc, Arc},
     time::Duration,
 };
+use stored_object::stored_object;
 use temp_dir::TempDir;
 
 fn current_step(workspace: &NativeWorkspace) -> StepId {
@@ -511,24 +513,13 @@ fn corruption_after_preparation_is_not_served_as_verified_content() {
         &Cancellation::default(),
     )
     .unwrap();
-    let chunk = stored_chunk(workspace.store_root(), content);
-    let path = {
-        let store = workspace.open_store().unwrap();
-        layrs_store_local::scm_v1::cas::NativeCas::open(&store)
-            .unwrap()
-            .object_path(&layrs_store::scm::StoreObjectId::ChunkRaw(
-                chunk.id().clone(),
-            ))
-            .unwrap()
-    };
-    // Same length corruption must fail canonical verification, not merely a size check.
-    let compact_pack = damage_compact_object(
+    let chunk = Chunk::whole(content.to_vec()).unwrap();
+    let stored = stored_object(
         workspace.store_root(),
-        &layrs_store::scm::StoreObjectId::ChunkRaw(chunk.id().clone()),
+        &StoreObjectId::ChunkRaw(chunk.id().clone()),
     );
-    if compact_pack.is_none() {
-        fs::write(&path, vec![b'!'; content.len()]).unwrap();
-    }
+    // Same length corruption must fail canonical verification, not merely a size check.
+    stored.flip_stored_byte().unwrap();
     assert!(source
         .read_exact_at(
             &FileId::from_bytes(content),
@@ -537,12 +528,7 @@ fn corruption_after_preparation_is_not_served_as_verified_content() {
             &Cancellation::default()
         )
         .is_err());
-    // Preserve the corrupt object as evidence while making its canonical path missing
-    // (format 6: the registered pack holding it).
-    match &compact_pack {
-        Some(location) => location.remove_stored_copy().unwrap(),
-        None => fs::rename(&path, path.with_extension("missing-test")).unwrap(),
-    }
+    stored.remove_stored_copy().unwrap();
     assert!(source
         .read_exact_at(
             &FileId::from_bytes(content),
@@ -643,41 +629,4 @@ fn prepared_source_and_serialized_binding_reject_store_replacement() {
             &Cancellation::default()
         )
         .is_err());
-}
-
-/// Format 6 (ADR 0028) stores objects in compressed pack v2 blocks rather
-/// than one loose file each: this damages `object`'s stored bytes by
-/// flipping one byte of the block that holds it (every record of that block
-/// then fails verification) and returns that pack. `None` for other formats,
-/// whose tests damage the loose file as before.
-/// The chunk a Store keeps for small `content`: one `whole` chunk named by
-/// its FileId in format 7 (council s13 Q5), else its v1 chunk.
-fn stored_chunk(store_root: &std::path::Path, content: &[u8]) -> layrs_core::scm::Chunk {
-    if layrs_store_local::scm_v1::open(store_root)
-        .unwrap()
-        .whole_files()
-    {
-        layrs_core::scm::Chunk::whole(content.to_vec()).unwrap()
-    } else {
-        layrs_core::scm::Chunk::new(content.to_vec()).unwrap()
-    }
-}
-
-fn damage_compact_object(
-    store_root: &std::path::Path,
-    object: &layrs_store::scm::StoreObjectId,
-) -> Option<layrs_store_local::scm_v1::CasLocation> {
-    let store = layrs_store_local::scm_v1::open(store_root).unwrap();
-    if store.format_version() < layrs_store_local::scm_v1::COMPACT_FORMAT_VERSION {
-        return None;
-    }
-    let location = layrs_store_local::scm_v1::NativeCas::open(&store)
-        .unwrap()
-        .locate(object)
-        .unwrap()
-        .unwrap();
-    drop(store);
-    // A pack file or an inline pack image (council s7 Q1).
-    location.flip_stored_byte().unwrap();
-    Some(location)
 }

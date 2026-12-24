@@ -1,7 +1,8 @@
-//! Packs v2 of Store format 6 (ADR 0028, `docs/plans/store-format-6.md`).
+//! The pack: one immutable image of many small records.
 //!
-//! A pack is one immutable file `objects/packs/pack-<32 hex>.lp2`, written by
-//! one batch and published by one no-clobber rename:
+//! A pack is a file `objects/packs/pack-<32 hex>.lp2`, written by one batch
+//! and published by one no-clobber rename, or, when small, the same image in
+//! a row of `cas_pack_inline`:
 //!
 //! 1. header: magic `LYRSPAK2`, version, reserved;
 //! 2. blocks of records: at most 16 KiB of records each, a single record
@@ -10,8 +11,9 @@
 //!    zstd does not shrink them, flag bit 0) and an 8-byte checksum (blake3 of
 //!    the stored bytes, truncated). A record never spans blocks;
 //! 3. metadata: the block table, the explicit records sorted by (kind, id),
-//!    the file records (phase 3) with their ChunkId and manifest aliases, and
-//!    the FileId section of the explicit manifests;
+//!    the file records with their ChunkId and manifest aliases, the FileId
+//!    section of the explicit manifests, and the history section (each
+//!    Operation's and StepObservation's ordinal, sequence and Space);
 //! 4. footer: offset and size of the metadata, counts, blake3 of header and
 //!    metadata, end magic.
 //!
@@ -19,52 +21,35 @@
 //! live only in the metadata, whose blake3 SQLite registers (`cas_packs`).
 //! The metadata is still decoded as untrusted input (bounds, order,
 //! uniqueness, ranges within blocks) and every read verifies its content
-//! against the requested id (the caller does that, `compact.rs`).
+//! against the requested id (the caller does that).
+//!
+//! The block table holds the blake3 of each block's raw bytes, record headers
+//! included: the registered metadata digest commits to every record's bytes,
+//! and a history record (whose id is not a content address) is served only
+//! from a block checked against it.
+//!
+//! A `whole` file record's chunk is named by its FileId: it stores no ChunkId
+//! and is left out of the ChunkId order (its FileId order is that order).
 //!
 //! Admission ordinals: explicit record `i` (in metadata order) is logical
 //! object `i`; file record `f` carries two logical objects, its chunk
 //! (`explicit + 2f`) and its recipe manifest (`explicit + 2f + 1`).
-//!
-//! Version 4 (Store format 8, council s25, s27, s30) adds history records
-//! (Operations, StepObservations) and their section (ordinal, sequence,
-//! Space), and gives each block of the block table the blake3 of its raw
-//! bytes, record headers included: the registered index digest commits to
-//! every record's bytes, and a history record (whose id is not a content
-//! address) is served only from a block checked against it.
-//!
-//! Version 3 (Store format 7, council s20) holds a Tree record of up to
-//! `MAX_TREE_RECORD_BYTES` in a block of its own: a folder of more than
-//! about 7,000 entries no longer becomes a loose uncompressed file. Every
-//! other record keeps the 1 MiB bound. It holds `whole` records as version 2.
-//!
-//! Version 2 (Store format 7, council s13 Q5) adds the `whole` recipe: a
-//! file record whose chunk is named by its FileId stores no ChunkId and is
-//! left out of the ChunkId order (its FileId order is that order). Version 1
-//! never holds a `whole` record.
 use super::*;
 
 pub(super) const PACK2_SUFFIX: &str = ".lp2";
 const HEADER_MAGIC: &[u8; 8] = b"LYRSPAK2";
 const FOOTER_MAGIC: &[u8; 8] = b"LYRSP2EN";
-const PACK2_VERSION: u32 = 1;
-/// Packs of Store format 7: `whole` file records (council s13 Q5).
-const PACK2_VERSION_WHOLE: u32 = 2;
-/// Packs Store format 7 writes now: version 2 with large Tree records
-/// (council s20).
-const PACK2_VERSION_LARGE_TREES: u32 = 3;
-/// Packs of Store format 8: version 3 plus history records (Operations,
-/// StepObservations) and their section (council s25, s27).
-pub(super) const PACK2_VERSION_HISTORY: u32 = 4;
-/// Kind code of an Operation record (packs v4).
+const VERSION: u32 = 4;
+/// Kind code of an Operation record.
 pub(crate) const OPERATION_KIND: u8 = 11;
-/// Kind code of a StepObservation record (packs v4).
+/// Kind code of a StepObservation record.
 pub(crate) const OBSERVATION_KIND: u8 = 12;
 /// Longest Space id a history section names.
 const MAX_SPACE_ID_BYTES: u64 = 4096;
 
-/// Bytes of a history record's index key (draft 12, council s36 B): 128
-/// bits, as an id names one record (every read checks the decoded id), not
-/// content. A pack v4 stores only these; the rest of the key is zero.
+/// Bytes of a history record's index key: 128 bits, as an id names one
+/// record (every read checks the decoded id), not content. A pack stores
+/// only these; the rest of the key is zero.
 pub(crate) const HISTORY_KEY_BYTES: usize = 16;
 
 /// A history record's index key: derived from its kind and id, which are
@@ -107,9 +92,9 @@ fn history_key_bytes() -> usize {
     HISTORY_KEY_BYTES
 }
 
-/// The bytes a pack of `version` stores of a key of kind `code`.
-fn stored_key_bytes(version: u32, code: u8) -> usize {
-    if version >= PACK2_VERSION_HISTORY && is_history_code(code) {
+/// The bytes a pack stores of a key of kind `code`.
+fn stored_key_bytes(code: u8) -> usize {
+    if is_history_code(code) {
         HISTORY_KEY_BYTES
     } else {
         32
@@ -120,51 +105,30 @@ fn stored_key_bytes(version: u32, code: u8) -> usize {
 pub(crate) fn is_history_code(code: u8) -> bool {
     code == OPERATION_KIND || code == OBSERVATION_KIND
 }
+
 pub(super) const HEADER_LEN: u64 = 16;
 /// index offset, index length, explicit count, file count, digest, magic.
 const FOOTER_LEN: u64 = 8 + 8 + 8 + 8 + 32 + 8;
 /// Records whose header and body fit in this many bytes share blocks.
 pub(super) const BLOCK_TARGET: usize = 16 * 1024;
-/// Largest record body a pack holds; larger records stay loose files.
+/// Largest body of a content record; larger objects stay loose files.
 pub(super) const MAX_RECORD_BYTES: usize = 1024 * 1024;
-/// Largest Tree record body a version 3 pack holds (a folder of about
-/// 400,000 entries); larger Trees stay loose files.
+/// Largest body of a Tree (a folder of about 400,000 entries) or history
+/// record.
 pub(super) const MAX_TREE_RECORD_BYTES: usize = 64 * 1024 * 1024;
-/// A record header is at most 1 + 1 + a 3-byte varint for 1 MiB.
+/// Kind, codec and a varint length.
 const MAX_RECORD_HEADER: usize = 1 + 1 + 10;
-const MAX_RAW_BLOCK: usize = MAX_RECORD_BYTES + MAX_RECORD_HEADER;
-const MAX_LARGE_RAW_BLOCK: usize = MAX_TREE_RECORD_BYTES + MAX_RECORD_HEADER;
+const MAX_RAW_BLOCK: usize = MAX_TREE_RECORD_BYTES + MAX_RECORD_HEADER;
 
-/// Whether a pack of `version` holds `whole` records (2 and 3).
-fn holds_whole(version: u32) -> bool {
-    version >= PACK2_VERSION_WHOLE
-}
-
-/// The largest decompressed block a pack of `version` holds.
-fn max_raw_block(version: u32) -> usize {
-    if version >= PACK2_VERSION_LARGE_TREES {
-        MAX_LARGE_RAW_BLOCK
-    } else {
-        MAX_RAW_BLOCK
-    }
-}
-
-/// The largest body of a record of kind `code` in a pack of `version`.
-pub(super) fn max_record_body(version: u32, code: u8) -> usize {
-    if version >= PACK2_VERSION_LARGE_TREES
-        && (code == kind_code(StoreObjectKind::Tree) || is_history_code(code))
-    {
+/// The largest body of a record of kind `code`.
+pub(super) fn max_record_body(code: u8) -> usize {
+    if code == kind_code(StoreObjectKind::Tree) || is_history_code(code) {
         MAX_TREE_RECORD_BYTES
     } else {
         MAX_RECORD_BYTES
     }
 }
 
-/// The largest body of an object of `kind` the packs of a Store keeping
-/// `whole` records (format 7) or not hold; a larger one stays loose.
-pub(super) fn max_packed_bytes(kind: StoreObjectKind, whole_files: bool) -> usize {
-    max_record_body(version_for(whole_files), kind_code(kind))
-}
 const BLOCK_HEADER_LEN: u64 = 1 + 4;
 const BLOCK_CHECKSUM_LEN: usize = 8;
 /// Explicit records plus file records of one pack (a batch holds at most
@@ -172,34 +136,31 @@ const BLOCK_CHECKSUM_LEN: usize = 8;
 pub(super) const MAX_PACK_ENTRIES: u64 = 4_000_000;
 pub(super) const MAX_PACK_BLOCKS: u64 = 4_000_000;
 const MAX_METADATA_BYTES: u64 = 512 * 1024 * 1024;
+/// Kinds of explicit records: the nine `StoreObjectKind`s, Operations and
+/// StepObservations.
+const MAX_KINDS: u64 = 11;
 /// Kind code of a file record (codes 1..=9 are `StoreObjectKind`s).
 pub(super) const FILE_KIND: u8 = 10;
 const CODEC_CANONICAL: u8 = 0;
-/// Packs v4 (phases 3b and 3c, council s30): a record in its binary form
-/// (`codec::encode_tree_binary` for Trees, `value_codec` for Steps, Views
-/// and history records).
+/// A record in its binary form (`codec::encode_tree_binary` for Trees,
+/// `value_codec` for Steps, Views and history records).
 pub(super) const CODEC_BINARY: u8 = 1;
 
-/// The one codec a record of kind `code` has in a pack of `version`: in
-/// packs v4, binary for Trees (phase 3b) and for Steps, RepositoryViews,
-/// Operations and StepObservations (phase 3c); canonical JCS (or raw
+/// The one codec a record of kind `code` has: binary for Trees, Steps,
+/// RepositoryViews, Operations and StepObservations; canonical JCS (or raw
 /// bytes) for everything else.
-pub(super) fn record_codec(version: u32, code: u8) -> u8 {
+pub(super) fn record_codec(code: u8) -> u8 {
     let binary = code == kind_code(StoreObjectKind::Tree)
         || code == kind_code(StoreObjectKind::Step)
         || code == kind_code(StoreObjectKind::RepositoryView)
         || is_history_code(code);
-    if version >= PACK2_VERSION_HISTORY && binary {
+    if binary {
         CODEC_BINARY
     } else {
         CODEC_CANONICAL
     }
 }
 
-/// Whether a Tree record of a pack of `version` is binary.
-pub(super) fn binary_trees(version: u32) -> bool {
-    version >= PACK2_VERSION_HISTORY
-}
 const FLAG_RAW: u8 = 1;
 const ZSTD_LEVEL: i32 = 3;
 
@@ -226,20 +187,19 @@ pub(super) struct BlockInfo {
     pub(super) flags: u8,
     pub(super) stored_len: u32,
     pub(super) raw_len: u32,
-    /// Packs v4: the blake3 of the block's raw bytes (record headers
-    /// included), committed by the index digest (council s30). A history
-    /// record is served only from a block whose hash was checked.
-    pub(super) raw_hash: Option<[u8; 32]>,
+    /// The blake3 of the block's raw bytes (record headers included),
+    /// committed by the index digest. A history record is served only from a
+    /// block whose hash was checked.
+    pub(super) raw_hash: [u8; 32],
 }
 
-/// The two manifest recipes a file record can carry (phase 3): the standard
-/// fixed chunking of captures, and `single`. Any other recipe is stored as
-/// an explicit manifest record.
+/// The manifest recipes a file record can carry. Any other recipe is stored
+/// as an explicit manifest record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Recipe {
     Fixed,
     Single,
-    /// The chunk is named by the FileId (council s13 Q5; packs version 2).
+    /// The chunk is named by the FileId.
     Whole,
 }
 
@@ -337,11 +297,9 @@ struct KindRun {
     fanout: Box<[u32; 257]>,
 }
 
-/// A decoded and validated pack v2 metadata area.
+/// A decoded and validated pack metadata area.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Pack2Index {
-    /// 1, or 2 for a pack of Store format 7 (`whole` records).
-    pub(super) version: u32,
     pub(super) file_len: u64,
     pub(super) digest: [u8; 32],
     pub(super) blocks: Vec<BlockInfo>,
@@ -353,19 +311,18 @@ pub(super) struct Pack2Index {
     chunk_order: Vec<u32>,
     manifest_order: Vec<u32>,
     pub(super) fileid_section: Vec<FileIdEntry>,
-    /// Packs v4: one entry per history record, sorted by (Space, sequence).
+    /// One entry per history record, sorted by (Space, sequence).
     pub(super) history: Vec<HistoryEntry>,
-    /// Packs v4: the Space ids the history section names, sorted.
+    /// The Space ids the history section names, sorted.
     pub(super) spaces: Vec<String>,
-    /// Packs v4: each explicit record's entry in `history`, by ordinal
-    /// (`NO_HISTORY` for the others).
+    /// Each explicit record's entry in `history`, by ordinal (`NO_HISTORY`
+    /// for the others).
     history_by_ordinal: Vec<u32>,
 }
 
 /// A history record's section entry: its explicit ordinal, its sequence in
 /// the Store's history clock, and its Space (an index into `spaces`). Its
-/// bytes are committed by its block's hash (council s30; the per-record
-/// digest of s28 r2 is now only in the keys digest).
+/// bytes are committed by its block's hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HistoryEntry {
     pub(crate) ordinal: u32,
@@ -374,13 +331,12 @@ pub(crate) struct HistoryEntry {
 }
 
 /// A history record's logical digest, what the keys digest commits to: the
-/// blake3 of its canonical JCS form (its body, with codec 0).
+/// blake3 of its canonical JCS form.
 pub(crate) fn history_digest(body: &[u8]) -> [u8; 32] {
     *blake3::hash(body).as_bytes()
 }
 
-/// Checks a decompressed block against its registered hash (packs v4); a
-/// pack without block hashes passes.
+/// Checks a decompressed block against its registered hash.
 pub(super) fn check_block_hash(
     index: &Pack2Index,
     block: u32,
@@ -391,13 +347,13 @@ pub(super) fn check_block_hash(
         .blocks
         .get(block as usize)
         .ok_or_else(|| pack2_corruption(path, "pack block does not exist"))?;
-    match info.raw_hash {
-        Some(hash) if *blake3::hash(raw).as_bytes() != hash => Err(pack2_corruption(
+    if *blake3::hash(raw).as_bytes() != info.raw_hash {
+        return Err(pack2_corruption(
             path,
             format!("pack block {block} differs from its registered hash"),
-        )),
-        _ => Ok(()),
+        ));
     }
+    Ok(())
 }
 
 fn fanout_of<'a>(ids: impl Iterator<Item = &'a [u8; 32]>) -> Box<[u32; 257]> {
@@ -485,10 +441,7 @@ impl Pack2Index {
             .ok()
             .map(|position| self.chunk_order[position] as usize)
             .or_else(|| {
-                // Only a version 2 or 3 pack holds whole records.
-                holds_whole(self.version)
-                    .then(|| self.find_file(chunk_id))
-                    .flatten()
+                self.find_file(chunk_id)
                     .filter(|file| self.files[*file].recipe == Recipe::Whole)
             })
     }
@@ -765,30 +718,11 @@ fn write_location(out: &mut Vec<u8>, location: Location) {
     put_varint(out, u64::from(location.length));
 }
 
-fn header_bytes(version: u32) -> [u8; HEADER_LEN as usize] {
+fn header_bytes() -> [u8; HEADER_LEN as usize] {
     let mut header = [0_u8; HEADER_LEN as usize];
     header[..8].copy_from_slice(HEADER_MAGIC);
-    header[8..12].copy_from_slice(&version.to_le_bytes());
+    header[8..12].copy_from_slice(&VERSION.to_le_bytes());
     header
-}
-
-/// The pack version a Store writes: 4 in format 8 (`history`), 3 when it
-/// keeps `whole` records.
-pub(super) fn version_for_store(whole_files: bool, history: bool) -> u32 {
-    if history {
-        PACK2_VERSION_HISTORY
-    } else {
-        version_for(whole_files)
-    }
-}
-
-/// The pack version a Store writes: 3 when it keeps `whole` records.
-fn version_for(whole_files: bool) -> u32 {
-    if whole_files {
-        PACK2_VERSION_LARGE_TREES
-    } else {
-        PACK2_VERSION
-    }
 }
 
 fn le_u64(bytes: &[u8]) -> u64 {
@@ -806,15 +740,9 @@ fn decode(
     footer: &[u8],
     metadata: &[u8],
 ) -> CasResult<Pack2Index> {
-    let version = [
-        PACK2_VERSION,
-        PACK2_VERSION_WHOLE,
-        PACK2_VERSION_LARGE_TREES,
-        PACK2_VERSION_HISTORY,
-    ]
-    .into_iter()
-    .find(|version| header == header_bytes(*version))
-    .ok_or_else(|| pack2_corruption(path, "unknown pack header or version"))?;
+    if header != header_bytes() {
+        return Err(pack2_corruption(path, "unknown pack header or version"));
+    }
     if &footer[64..72] != FOOTER_MAGIC {
         return Err(pack2_corruption(path, "pack footer magic is missing"));
     }
@@ -830,8 +758,7 @@ fn decode(
                 *hasher.finalize().as_bytes()
             })
         });
-        let decoded =
-            (hashing.is_some()).then(|| decode_checked(path, file_len, version, footer, metadata));
+        let decoded = (hashing.is_some()).then(|| decode_checked(path, file_len, footer, metadata));
         let digest = match hashing {
             Some(hashing) => hashing.join().unwrap_or([0; 32]),
             None => {
@@ -848,7 +775,7 @@ fn decode(
     }
     match decoded {
         Some(decoded) => decoded,
-        None => decode_checked(path, file_len, version, footer, metadata),
+        None => decode_checked(path, file_len, footer, metadata),
     }
 }
 
@@ -856,7 +783,6 @@ fn decode(
 fn decode_checked(
     path: &Path,
     file_len: u64,
-    version: u32,
     footer: &[u8],
     metadata: &[u8],
 ) -> CasResult<Pack2Index> {
@@ -876,8 +802,8 @@ fn decode_checked(
     let mut offset = HEADER_LEN;
     for _ in 0..block_count {
         let flags = reader.u8()?;
-        let raw_len = reader.varint(max_raw_block(version) as u64)? as u32;
-        let stored_len = reader.varint(zstd_bound(max_raw_block(version)) as u64)? as u32;
+        let raw_len = reader.varint(MAX_RAW_BLOCK as u64)? as u32;
+        let stored_len = reader.varint(zstd_bound(MAX_RAW_BLOCK) as u64)? as u32;
         let valid = match flags {
             0 => raw_len > 0 && stored_len as usize <= zstd_bound(raw_len as usize),
             FLAG_RAW => raw_len > 0 && stored_len == raw_len,
@@ -886,11 +812,7 @@ fn decode_checked(
         if !valid {
             return Err(pack2_corruption(path, "pack block table entry is invalid"));
         }
-        let raw_hash = if version >= PACK2_VERSION_HISTORY {
-            Some(reader.id()?)
-        } else {
-            None
-        };
+        let raw_hash = reader.id()?;
         blocks.push(BlockInfo {
             offset,
             flags,
@@ -906,14 +828,13 @@ fn decode_checked(
             "pack blocks do not end where the metadata starts",
         ));
     }
-    let history_pack = version >= PACK2_VERSION_HISTORY;
-    let kind_count = reader.count(if history_pack { 11 } else { 9 })?;
+    let kind_count = reader.count(MAX_KINDS)?;
     let mut runs: Vec<KindRun> = Vec::with_capacity(kind_count);
     let mut ids: Vec<[u8; 32]> = Vec::new();
     let mut locations = Vec::new();
     for _ in 0..kind_count {
         let kind = reader.u8()?;
-        let known = kind_of_code(kind).is_some() || (history_pack && is_history_code(kind));
+        let known = kind_of_code(kind).is_some() || is_history_code(kind);
         if !known || runs.last().is_some_and(|run| run.kind >= kind) {
             return Err(pack2_corruption(path, "pack index kinds are invalid"));
         }
@@ -922,7 +843,7 @@ fn decode_checked(
             return Err(pack2_corruption(path, "pack index kind count is invalid"));
         }
         let start = ids.len();
-        let stored = stored_key_bytes(version, kind);
+        let stored = stored_key_bytes(kind);
         // The keys first: a count past the metadata is refused before
         // anything is reserved for it.
         let keys = reader.take(count * stored)?;
@@ -936,11 +857,7 @@ fn decode_checked(
         }
         locations.reserve(count);
         for _ in 0..count {
-            locations.push(read_location(
-                &mut reader,
-                &blocks,
-                max_record_body(version, kind),
-            )?);
+            locations.push(read_location(&mut reader, &blocks, max_record_body(kind))?);
         }
         let fanout = fanout_of(ids[start..].iter());
         runs.push(KindRun {
@@ -973,22 +890,12 @@ fn decode_checked(
         if location.length == 0 {
             return Err(pack2_corruption(path, "pack file record is empty"));
         }
-        let (chunk_id, recipe) = if version == PACK2_VERSION {
-            let chunk_id = reader.id()?;
-            let recipe = Recipe::from_code(reader.u8()?)
-                .filter(|recipe| *recipe != Recipe::Whole)
-                .ok_or_else(|| pack2_corruption(path, "pack file record has an unknown recipe"))?;
-            (chunk_id, recipe)
+        let recipe = Recipe::from_code(reader.u8()?)
+            .ok_or_else(|| pack2_corruption(path, "pack file record has an unknown recipe"))?;
+        let chunk_id = if recipe == Recipe::Whole {
+            file_id
         } else {
-            let recipe = Recipe::from_code(reader.u8()?)
-                .ok_or_else(|| pack2_corruption(path, "pack file record has an unknown recipe"))?;
-            // A whole record's chunk is named by its FileId.
-            let chunk_id = if recipe == Recipe::Whole {
-                file_id
-            } else {
-                reader.id()?
-            };
-            (chunk_id, recipe)
+            reader.id()?
         };
         let prefix = reader.take(4)?;
         files.push(FileRecord {
@@ -999,7 +906,6 @@ fn decode_checked(
             manifest_prefix: [prefix[0], prefix[1], prefix[2], prefix[3]],
         });
     }
-    // Version 2 orders the ChunkIds of the records that are not whole only.
     let ordered: Vec<bool> = files
         .iter()
         .map(|file| file.recipe != Recipe::Whole)
@@ -1025,11 +931,10 @@ fn decode_checked(
         .iter()
         .find(|run| run.kind == kind_code(StoreObjectKind::ChunkRaw))
         .map_or(&ids[0..0], |run| &ids[run.start..run.end]);
-    if holds_whole(version)
-        && (chunk_order
-            .iter()
-            .any(|file| whole_named(&files[*file as usize].chunk_id))
-            || explicit_chunks.iter().any(whole_named))
+    if chunk_order
+        .iter()
+        .any(|file| whole_named(&files[*file as usize].chunk_id))
+        || explicit_chunks.iter().any(whole_named)
     {
         return Err(pack2_corruption(
             path,
@@ -1081,17 +986,12 @@ fn decode_checked(
             byte_length,
         });
     }
-    let (history, history_by_ordinal, spaces) = if history_pack {
-        decode_history(&mut reader, &runs)?
-    } else {
-        (Vec::new(), Vec::new(), Vec::new())
-    };
+    let (history, history_by_ordinal, spaces) = decode_history(&mut reader, &runs)?;
     if reader.at != metadata.len() {
         return Err(pack2_corruption(path, "pack metadata has trailing bytes"));
     }
     let file_fanout = fanout_of(files.iter().map(|file| &file.file_id));
     Ok(Pack2Index {
-        version,
         file_len,
         digest,
         blocks,
@@ -1113,7 +1013,7 @@ fn decode_checked(
 /// history (a pack has at most `MAX_PACK_ENTRIES` entries).
 const NO_HISTORY: u32 = u32::MAX;
 
-/// Packs v4: the Space table, then one entry per history record (ordinal,
+/// The history section: the Space table, then one entry per history record (ordinal,
 /// sequence, Space), sorted by (Space, sequence). Every history record has
 /// exactly one entry, every entry names one, and sequences are positive and
 /// unique in the pack.
@@ -1192,8 +1092,7 @@ fn decode_history(
     Ok((history, by_ordinal, spaces))
 }
 
-/// A permutation of the records `ordered` marks (every record in version 1,
-/// those that are not whole in version 2).
+/// A permutation of the records `ordered` marks.
 fn read_order(reader: &mut Reader<'_>, ordered: &[bool]) -> CasResult<Vec<u32>> {
     let count = ordered.iter().filter(|listed| **listed).count();
     let mut seen = vec![false; ordered.len()];
@@ -1384,17 +1283,15 @@ pub(super) fn read_block_from(
     Ok(raw)
 }
 
-/// The body of the record at `location` in decompressed `block` of a pack
-/// of `version`, after checking its header against the index (kind, the
-/// kind's codec in that version, length).
+/// The body of the record at `location` in decompressed `block`, after
+/// checking its header against the index (kind, its codec, length).
 pub(super) fn record_body<'a>(
     block: &'a [u8],
     location: Location,
     kind: u8,
-    version: u32,
     path: &Path,
 ) -> CasResult<&'a [u8]> {
-    let expected = record_header(kind, record_codec(version, kind), location.length as usize);
+    let expected = record_header(kind, record_codec(kind), location.length as usize);
     let start = location.offset as usize;
     let body_start = start + expected.len();
     let end = body_start + location.length as usize;
@@ -1431,10 +1328,9 @@ impl EncodedBlock {
         })
     }
 
-    /// One record alone in its block (bodies larger than a shared block),
-    /// with the codec of its kind in a pack of `version`.
-    pub(super) fn single_record(kind: u8, version: u32, body: &[u8]) -> io::Result<Self> {
-        let mut raw = record_header(kind, record_codec(version, kind), body.len());
+    /// One record alone in its block (bodies larger than a shared block).
+    pub(super) fn single_record(kind: u8, body: &[u8]) -> io::Result<Self> {
+        let mut raw = record_header(kind, record_codec(kind), body.len());
         raw.extend_from_slice(body);
         Self::encode(&raw)
     }
@@ -1454,10 +1350,8 @@ pub(super) struct FileIdentity {
     pub(super) manifest_id: [u8; 32],
 }
 
-/// Streams a pack v2: records into blocks, then metadata and footer.
+/// Streams a pack: records into blocks, then metadata and footer.
 pub(super) struct Pack2Builder {
-    /// `PACK2_VERSION`, or `PACK2_VERSION_LARGE_TREES` in Store format 7.
-    version: u32,
     /// Raw bytes records share a block up to (`BLOCK_TARGET`, or more for a
     /// consolidated pack: `set_block_target`).
     block_target: usize,
@@ -1498,29 +1392,14 @@ pub(super) struct SealedPack2 {
     pub(super) explicit: u64,
     pub(super) files: u64,
     pub(super) block_hashes: Vec<blake3::Hash>,
-    /// Its keys row (council s17, B1b), registered with it.
+    /// Its keys row, registered with it.
     pub(super) keys: super::keys::PackKeys,
 }
 
 impl Pack2Builder {
-    /// A pack of a Store that keeps `whole` records (format 7) or not.
-    pub(super) fn start(out: &mut impl Write, whole_files: bool) -> io::Result<Self> {
-        Self::start_version(out, version_for(whole_files))
-    }
-
-    /// A pack of a Store of format 8 (`history`: packs v4) or not.
-    pub(super) fn start_for(
-        out: &mut impl Write,
-        whole_files: bool,
-        history: bool,
-    ) -> io::Result<Self> {
-        Self::start_version(out, version_for_store(whole_files, history))
-    }
-
-    fn start_version(out: &mut impl Write, version: u32) -> io::Result<Self> {
-        out.write_all(&header_bytes(version))?;
+    pub(super) fn start(out: &mut impl Write) -> io::Result<Self> {
+        out.write_all(&header_bytes())?;
         Ok(Self {
-            version,
             block_target: BLOCK_TARGET,
             block: Vec::with_capacity(BLOCK_TARGET),
             blocks: Vec::new(),
@@ -1537,11 +1416,11 @@ impl Pack2Builder {
         })
     }
 
-    /// One history record (packs v4): an Operation or a StepObservation,
-    /// keyed by its derived key, with its sequence and Space. A second copy
-    /// of a key is not written again when its sequence and bytes are equal
-    /// (`Ok(false)`), and is refused (`InvalidData`) when they differ
-    /// (council s27: never choose one of two conflicting copies).
+    /// One history record: an Operation or a StepObservation, keyed by its
+    /// derived key, with its sequence and Space. A second copy of a key is
+    /// not written again when its sequence and bytes are equal (`Ok(false)`),
+    /// and is refused (`InvalidData`) when they differ: one of two
+    /// conflicting copies is never chosen.
     pub(super) fn add_history_record(
         &mut self,
         out: &mut impl Write,
@@ -1551,33 +1430,26 @@ impl Pack2Builder {
         sequence: u64,
         space: Option<String>,
     ) -> io::Result<bool> {
-        if self.version < PACK2_VERSION_HISTORY || !is_history_code(code) {
-            return Err(io::Error::other("a history record belongs in a pack v4"));
+        if !is_history_code(code) {
+            return Err(io::Error::other("not a kind of history record"));
         }
         if sequence == 0 || sequence > i64::MAX as u64 {
             return Err(io::Error::other("a history sequence is positive"));
         }
         let digest = history_digest(body);
-        // Packs v4 store it binary (phase 3c), decoded back to `body` before
-        // it is written (council s30).
         // Readers refuse a canonical form past the record limit: so does the
-        // writer, before encoding (council s33).
-        let limit = max_record_body(self.version, code);
+        // writer, before encoding.
+        let limit = max_record_body(code);
         if body.len() > limit {
             return Err(io::Error::other(
                 "a history record exceeds the pack record limit",
             ));
         }
-        let stored = if record_codec(self.version, code) == CODEC_BINARY {
-            let binary = encode_value_binary(body, None)
-                .ok_or_else(|| io::Error::other("a history record is not JSON"))?;
-            if decode_value_binary(&binary, None, limit as u64).as_deref() != Some(body) {
-                return Err(io::Error::other("a history record does not decode back"));
-            }
-            std::borrow::Cow::Owned(binary)
-        } else {
-            std::borrow::Cow::Borrowed(body)
-        };
+        let stored = encode_value_binary(body, None)
+            .ok_or_else(|| io::Error::other("a history record is not JSON"))?;
+        if decode_value_binary(&stored, None, limit as u64).as_deref() != Some(body) {
+            return Err(io::Error::other("a history record does not decode back"));
+        }
         if let Some(copy) = self.history_copies.get(&(code, key)) {
             if *copy == (sequence, digest, space.clone()) {
                 return Ok(false);
@@ -1640,7 +1512,7 @@ impl Pack2Builder {
             flags: block.flags,
             stored_len,
             raw_len: block.raw_len,
-            raw_hash: (self.version >= PACK2_VERSION_HISTORY).then(|| *block.raw_hash.as_bytes()),
+            raw_hash: *block.raw_hash.as_bytes(),
         });
         self.block_hashes.push(block.raw_hash);
         self.written += BLOCK_HEADER_LEN + u64::from(stored_len) + BLOCK_CHECKSUM_LEN as u64;
@@ -1663,7 +1535,7 @@ impl Pack2Builder {
     /// Lets records share blocks of up to `target` raw bytes (at most a
     /// record's limit, which every reader accepts as a block): a
     /// consolidated pack whose versions of one folder sit together compresses
-    /// them against each other (council s24, phase 1).
+    /// them against each other.
     pub(super) fn set_block_target(&mut self, target: usize) {
         self.block_target = target.clamp(BLOCK_TARGET, MAX_RECORD_BYTES);
     }
@@ -1687,7 +1559,7 @@ impl Pack2Builder {
         body: &[u8],
         encoded: Option<EncodedBlock>,
     ) -> io::Result<Location> {
-        if body.len() > max_record_body(self.version, kind) {
+        if body.len() > max_record_body(kind) {
             return Err(io::Error::other("record exceeds the pack record limit"));
         }
         let length = body.len() as u32;
@@ -1696,13 +1568,13 @@ impl Pack2Builder {
             self.flush(out)?;
             let block = match encoded {
                 Some(block) => block,
-                None => EncodedBlock::single_record(kind, self.version, body)?,
+                None => EncodedBlock::single_record(kind, body)?,
             };
             let index = self.close_index()?;
             self.append_encoded(out, index, block)?;
             return Ok(location_of(index, 0, length));
         }
-        let header = record_header(kind, record_codec(self.version, kind), body.len());
+        let header = record_header(kind, record_codec(kind), body.len());
         if self.block.len() + header.len() + body.len() > self.block_target {
             self.flush(out)?;
         }
@@ -1710,11 +1582,6 @@ impl Pack2Builder {
         self.block.extend_from_slice(&header);
         self.block.extend_from_slice(body);
         Ok(location_of(self.open_index, offset, length))
-    }
-
-    /// This pack's version (its records' codecs follow from it).
-    pub(super) fn version(&self) -> u32 {
-        self.version
     }
 
     pub(super) fn add_record(
@@ -1753,11 +1620,9 @@ impl Pack2Builder {
         if body.is_empty() {
             return Err(io::Error::other("a file record holds at least one byte"));
         }
-        if identity.recipe == Recipe::Whole
-            && (!holds_whole(self.version) || identity.chunk_id != identity.file_id)
-        {
+        if identity.recipe == Recipe::Whole && identity.chunk_id != identity.file_id {
             return Err(io::Error::other(
-                "a whole file record is named by its FileId, in a format 7 pack",
+                "a whole file record is named by its FileId",
             ));
         }
         let location = self.place(out, FILE_KIND, body, encoded)?;
@@ -1833,9 +1698,7 @@ impl Pack2Builder {
             metadata.push(block.flags);
             put_varint(&mut metadata, u64::from(block.raw_len));
             put_varint(&mut metadata, u64::from(block.stored_len));
-            if let Some(hash) = &block.raw_hash {
-                metadata.extend_from_slice(hash);
-            }
+            metadata.extend_from_slice(&block.raw_hash);
         }
         let mut kinds: Vec<u8> = self.explicit.iter().map(|entry| entry.0).collect();
         kinds.dedup();
@@ -1848,7 +1711,7 @@ impl Pack2Builder {
                 .collect();
             metadata.push(kind);
             put_varint(&mut metadata, run.len() as u64);
-            let stored = stored_key_bytes(self.version, kind);
+            let stored = stored_key_bytes(kind);
             for entry in &run {
                 if entry.1[stored..].iter().any(|byte| *byte != 0) {
                     return Err(invalid("a history key longer than a pack stores"));
@@ -1863,18 +1726,12 @@ impl Pack2Builder {
         for (file, _) in &self.files {
             metadata.extend_from_slice(&file.file_id);
             write_location(&mut metadata, file.location);
-            if self.version == PACK2_VERSION {
+            metadata.push(file.recipe.code());
+            if file.recipe != Recipe::Whole {
                 metadata.extend_from_slice(&file.chunk_id);
-                metadata.push(file.recipe.code());
-            } else {
-                metadata.push(file.recipe.code());
-                if file.recipe != Recipe::Whole {
-                    metadata.extend_from_slice(&file.chunk_id);
-                }
             }
             metadata.extend_from_slice(&file.manifest_prefix);
         }
-        // Version 2 orders the ChunkIds of the records that are not whole.
         let mut chunk_order: Vec<u32> = (0..self.files.len() as u32)
             .filter(|file| self.files[*file as usize].0.recipe != Recipe::Whole)
             .collect();
@@ -1917,27 +1774,25 @@ impl Pack2Builder {
             put_varint(&mut metadata, u64::from(*position));
             put_varint(&mut metadata, *length);
         }
-        let history = self.history_entries()?;
-        if self.version >= PACK2_VERSION_HISTORY {
-            put_varint(&mut metadata, history.1.len() as u64);
-            for space in &history.1 {
-                put_varint(&mut metadata, space.len() as u64);
-                metadata.extend_from_slice(space.as_bytes());
-            }
-            put_varint(&mut metadata, history.0.len() as u64);
-            for entry in &history.0 {
-                put_varint(&mut metadata, u64::from(entry.ordinal));
-                put_varint(&mut metadata, entry.sequence);
-                put_varint(
-                    &mut metadata,
-                    entry.space.map_or(0, |space| u64::from(space) + 1),
-                );
-            }
+        let (history, spaces, digests) = self.history_entries()?;
+        put_varint(&mut metadata, spaces.len() as u64);
+        for space in &spaces {
+            put_varint(&mut metadata, space.len() as u64);
+            metadata.extend_from_slice(space.as_bytes());
         }
-        let keys = self.keys(&section, &history.0, &history.1, &history.2)?;
+        put_varint(&mut metadata, history.len() as u64);
+        for entry in &history {
+            put_varint(&mut metadata, u64::from(entry.ordinal));
+            put_varint(&mut metadata, entry.sequence);
+            put_varint(
+                &mut metadata,
+                entry.space.map_or(0, |space| u64::from(space) + 1),
+            );
+        }
+        let keys = self.keys(&section, &history, &spaces, &digests)?;
 
         let mut hasher = blake3::Hasher::new();
-        hasher.update(&header_bytes(self.version));
+        hasher.update(&header_bytes());
         hasher.update(&metadata);
         let digest = *hasher.finalize().as_bytes();
         let mut footer = Vec::with_capacity(FOOTER_LEN as usize);
@@ -2016,8 +1871,8 @@ impl Pack2Builder {
     /// The keys row of the sealed pack, from its records in index order:
     /// explicit records sorted by kind and id, then file records by FileId,
     /// each with its chunk and manifest aliases (the ordinals of the
-    /// admission bitmaps), the FileId section, and (packs v4) each history
-    /// record's sequence and Space, with one key per Space with history.
+    /// admission bitmaps), the FileId section, and each history record's
+    /// sequence and Space, with one key per Space with history.
     fn keys(
         &self,
         section: &[([u8; 32], u32, u64)],
@@ -2100,7 +1955,7 @@ pub(super) fn verify_written(
 }
 
 /// `verify_written` from either source: an inline image is validated as
-/// untrusted input exactly as a reread file (council s7 Q1).
+/// untrusted input exactly as a reread file.
 pub(super) fn verify_written_from(
     source: PackSource<'_>,
     path: &Path,
@@ -2172,15 +2027,6 @@ mod tests {
     }
 
     fn write(name: &str, build: impl FnOnce(&mut Pack2Builder, &mut fs::File)) -> Written {
-        write_version(name, false, build)
-    }
-
-    /// `write` of a pack version 2 (Store format 7) when `whole_files`.
-    fn write_version(
-        name: &str,
-        whole_files: bool,
-        build: impl FnOnce(&mut Pack2Builder, &mut fs::File),
-    ) -> Written {
         let path = temp_path(name);
         let mut file = fs::OpenOptions::new()
             .create_new(true)
@@ -2188,7 +2034,7 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        let mut builder = Pack2Builder::start(&mut file, whole_files).unwrap();
+        let mut builder = Pack2Builder::start(&mut file).unwrap();
         build(&mut builder, &mut file);
         let sealed = builder.finish(&mut file).unwrap();
         file.sync_all().unwrap();
@@ -2199,9 +2045,8 @@ mod tests {
         Chunk::new(text.as_bytes().to_vec()).unwrap()
     }
 
-    /// Packs v4 hold history records with their section: one entry per
-    /// record, sorted by (Space, sequence), Spaces in a sorted table; a pack
-    /// of another version refuses them (council s27).
+    /// History records and their section: one entry per record, sorted by
+    /// (Space, sequence), Spaces in a sorted table.
     #[test]
     fn history_records_round_trip_with_their_section() {
         let path = temp_path("history");
@@ -2211,11 +2056,10 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        let mut builder = Pack2Builder::start_for(&mut file, true, true).unwrap();
+        let mut builder = Pack2Builder::start(&mut file).unwrap();
         let empty = Tree::new(vec![]).unwrap();
         let tree = CanonicalObject::Tree(empty.clone());
         let tree_id = id_of(&tree.object_id());
-        // Packs v4 hold Trees in their binary form (phase 3b).
         builder
             .add_record(
                 &mut file,
@@ -2246,7 +2090,6 @@ mod tests {
         builder.finish(&mut file).unwrap();
         file.sync_all().unwrap();
         let index = load(&file, &path).unwrap();
-        assert_eq!(index.version, PACK2_VERSION_HISTORY);
         assert_eq!(index.spaces, ["space:a", "space:b"]);
         let listed: Vec<(u8, [u8; 32], u64, Option<&str>)> = index
             .history
@@ -2265,36 +2108,26 @@ mod tests {
                 (OPERATION_KIND, short(7), 5, Some("space:b")),
             ]
         );
-        // Every block's raw bytes are committed by the index (council s30):
-        // a record's bytes changed in its block fail the check.
+        // Every block's raw bytes are committed by the index: a record's bytes changed in its block fail the check.
         for entry in &index.history {
             let (code, _, location) = index.explicit(entry.ordinal as usize).unwrap();
             let mut block = read_block(&file, &path, &index, location.block).unwrap();
             check_block_hash(&index, location.block, &block, &path).unwrap();
-            let body = record_body(&block, location, code, index.version, &path).unwrap();
-            // Stored binary (phase 3c), its canonical bytes as written.
+            let body = record_body(&block, location, code, &path).unwrap();
+            // Stored binary, its canonical bytes as written.
             assert_eq!(
-                history_canonical(index.version, code, body, &path).unwrap(),
+                history_canonical(body, &path).unwrap(),
                 format!("{{\"n\":{}}}", entry.sequence).as_bytes()
             );
             let last = block.len() - 1;
             block[last] ^= 1;
             assert!(check_block_hash(&index, location.block, &block, &path).is_err());
         }
-        assert!(index.blocks.iter().all(|block| block.raw_hash.is_some()));
         let _ = fs::remove_file(&path);
 
-        // A pack v3 refuses a history record; two records may not share a
-        // sequence.
+        // Two records may not share a sequence.
         let mut sink = Vec::new();
-        let mut older = Pack2Builder::start_for(&mut sink, true, false).unwrap();
-        assert!(
-            older
-                .add_history_record(&mut sink, OPERATION_KIND, short(1), b"{\"x\":1}", 1, None)
-                .is_err()
-        );
-        let mut sink = Vec::new();
-        let mut twice = Pack2Builder::start_for(&mut sink, true, true).unwrap();
+        let mut twice = Pack2Builder::start(&mut sink).unwrap();
         twice
             .add_history_record(&mut sink, OPERATION_KIND, short(1), b"{\"x\":1}", 4, None)
             .unwrap();
@@ -2302,11 +2135,11 @@ mod tests {
             .add_history_record(&mut sink, OBSERVATION_KIND, short(2), b"{\"y\":1}", 4, None)
             .unwrap();
         assert!(twice.finish(&mut sink).is_err());
-        // A history key is stored in 16 bytes (draft 12): the index holds
-        // them, not 32, and a key with more is refused.
+        // A history key is stored in 16 bytes: the index holds them, not 32,
+        // and a key with more is refused.
         let metadata = |key: [u8; 32]| {
             let mut sink = Vec::new();
-            let mut builder = Pack2Builder::start_for(&mut sink, true, true).unwrap();
+            let mut builder = Pack2Builder::start(&mut sink).unwrap();
             builder
                 .add_history_record(&mut sink, OPERATION_KIND, key, b"{\"x\":1}", 1, None)
                 .unwrap();
@@ -2342,47 +2175,39 @@ mod tests {
         raw_digest(object).unwrap()
     }
 
-    /// Phases 3b and 3c: each record's header carries its kind's one codec
-    /// in its pack's version; Trees, Steps, Views and history records are
-    /// binary in packs v4, the other kinds JCS, and either spelling in the
-    /// other version is refused.
+    /// Each record's header carries its kind's one codec; the other spelling
+    /// is refused.
     #[test]
-    fn record_headers_carry_the_codec_of_their_version() {
-        let tree = kind_code(StoreObjectKind::Tree);
-        let step = kind_code(StoreObjectKind::Step);
-        let manifest = kind_code(StoreObjectKind::FileManifest);
+    fn record_headers_carry_the_codec_of_their_kind() {
         let path = Path::new("pack");
         let location = location_of(0, 0, 3);
         let block = |kind: u8, codec: u8| [vec![kind, codec, 3], b"abc".to_vec()].concat();
-        for (version, kind, codec, accepted) in [
-            (PACK2_VERSION_HISTORY, tree, CODEC_BINARY, true),
-            (PACK2_VERSION_HISTORY, tree, CODEC_CANONICAL, false),
-            (PACK2_VERSION_LARGE_TREES, tree, CODEC_CANONICAL, true),
-            (PACK2_VERSION_LARGE_TREES, tree, CODEC_BINARY, false),
-            (PACK2_VERSION_HISTORY, step, CODEC_BINARY, true),
-            (PACK2_VERSION_HISTORY, step, CODEC_CANONICAL, false),
-            (PACK2_VERSION_HISTORY, OPERATION_KIND, CODEC_BINARY, true),
+        for (kind, codec, other) in [
             (
-                PACK2_VERSION_HISTORY,
-                OPERATION_KIND,
+                kind_code(StoreObjectKind::Tree),
+                CODEC_BINARY,
                 CODEC_CANONICAL,
-                false,
             ),
-            (PACK2_VERSION_HISTORY, manifest, CODEC_CANONICAL, true),
-            (PACK2_VERSION_HISTORY, manifest, CODEC_BINARY, false),
-            (PACK2_VERSION_LARGE_TREES, step, CODEC_CANONICAL, true),
+            (
+                kind_code(StoreObjectKind::Step),
+                CODEC_BINARY,
+                CODEC_CANONICAL,
+            ),
+            (OPERATION_KIND, CODEC_BINARY, CODEC_CANONICAL),
+            (
+                kind_code(StoreObjectKind::FileManifest),
+                CODEC_CANONICAL,
+                CODEC_BINARY,
+            ),
         ] {
-            assert_eq!(
-                record_body(&block(kind, codec), location, kind, version, path).is_ok(),
-                accepted,
-                "version {version}, kind {kind}, codec {codec}"
-            );
+            assert!(record_body(&block(kind, codec), location, kind, path).is_ok());
+            assert!(record_body(&block(kind, other), location, kind, path).is_err());
         }
     }
 
     fn read(written: &Written, index: &Pack2Index, kind: u8, location: Location) -> Vec<u8> {
         let block = read_block(&written.file, &written.path, index, location.block).unwrap();
-        record_body(&block, location, kind, index.version, &written.path)
+        record_body(&block, location, kind, &written.path)
             .unwrap()
             .to_vec()
     }
@@ -2403,7 +2228,7 @@ mod tests {
                     .unwrap();
             }
             let id = id_of(&StoreObjectId::ChunkRaw(large.id().clone()));
-            let encoded = EncodedBlock::single_record(1, PACK2_VERSION, large.bytes()).unwrap();
+            let encoded = EncodedBlock::single_record(1, large.bytes()).unwrap();
             builder
                 .add_record(
                     file,
@@ -2600,7 +2425,7 @@ mod tests {
     #[test]
     fn untrusted_metadata_is_bounded_and_ordered() {
         let path = Path::new("pack");
-        let header = header_bytes(PACK2_VERSION);
+        let header = header_bytes();
         let footer = |metadata: &[u8], explicit: u64, files: u64| {
             let mut hasher = blake3::Hasher::new();
             hasher.update(&header);
@@ -2634,26 +2459,23 @@ mod tests {
         missing.extend_from_slice(&[0, 0, 1, 0, 0, 0, 0]);
         assert!(decode_with(missing, 1).is_err());
         // A non-minimal varint.
-        assert!(decode_with(vec![0x80, 0x00, 0, 0, 0, 0], 0).is_err());
-        // Empty but well formed: no block, no kind, no file, no FileId.
-        assert!(decode_with(vec![0, 0, 0, 0], 0).is_ok());
+        assert!(decode_with(vec![0x80, 0x00, 0, 0, 0, 0, 0], 0).is_err());
+        // Empty but well formed: no block, kind, file, FileId, Space or
+        // history record.
+        assert!(decode_with(vec![0; 6], 0).is_ok());
         // Trailing bytes.
-        assert!(decode_with(vec![0, 0, 0, 0, 0], 0).is_err());
+        assert!(decode_with(vec![0; 7], 0).is_err());
     }
 
-    /// `written`'s metadata decoded under `version`, after `patch`, with a
-    /// checksum that matches: only the structural refusals can catch it.
-    fn resealed(
-        written: &Written,
-        version: u32,
-        patch: impl FnOnce(&mut Vec<u8>),
-    ) -> CasResult<Pack2Index> {
+    /// `written`'s metadata decoded after `patch`, with a checksum that
+    /// matches: only the structural refusals can catch it.
+    fn resealed(written: &Written, patch: impl FnOnce(&mut Vec<u8>)) -> CasResult<Pack2Index> {
         let bytes = fs::read(&written.path).unwrap();
         let end = bytes.len() - FOOTER_LEN as usize;
         let mut footer = bytes[end..].to_vec();
         let mut metadata = bytes[le_u64(&footer[0..8]) as usize..end].to_vec();
         patch(&mut metadata);
-        let header = header_bytes(version);
+        let header = header_bytes();
         let mut hasher = blake3::Hasher::new();
         hasher.update(&header);
         hasher.update(&metadata);
@@ -2685,12 +2507,11 @@ mod tests {
         }
     }
 
-    /// Packs version 2 (council s13 Q5): a whole record, a single-chunk
-    /// record and an explicit chunk round-trip; a ChunkId equal to a whole
-    /// record's FileId, as a record's chunk or an explicit chunk, and a whole
-    /// recipe in a version 1 pack are refused (council s16 r3).
+    /// A whole record, a single-chunk record and an explicit chunk
+    /// round-trip; a ChunkId equal to a whole record's FileId, as a record's
+    /// chunk or an explicit chunk, is refused.
     #[test]
-    fn version_2_records_round_trip_and_ambiguous_ids_are_refused() {
+    fn whole_records_round_trip_and_ambiguous_ids_are_refused() {
         let id = |label: &str| *blake3::hash(label.as_bytes()).as_bytes();
         let (whole, single, single_chunk, explicit) = (
             id("whole"),
@@ -2698,7 +2519,7 @@ mod tests {
             id("single chunk"),
             id("explicit"),
         );
-        let written = write_version("whole", true, |builder, file| {
+        let written = write("whole", |builder, file| {
             builder
                 .add_file(
                     file,
@@ -2730,7 +2551,6 @@ mod tests {
                 .unwrap();
         });
         let index = verify_written(&written.file, &written.path, &written.sealed).unwrap();
-        assert_eq!(index.version, PACK2_VERSION_LARGE_TREES);
         let whole_file = index.find_file(&whole).unwrap();
         assert_eq!(index.files[whole_file].recipe, Recipe::Whole);
         assert_eq!(index.find_chunk_alias(&whole), Some(whole_file));
@@ -2739,40 +2559,24 @@ mod tests {
             index.find_file(&single)
         );
         assert!(index.find_chunk_alias(&explicit).is_none());
-        assert!(resealed(&written, PACK2_VERSION_WHOLE, |_| ()).is_ok());
+        assert!(resealed(&written, |_| ()).is_ok());
         refused(
-            resealed(&written, PACK2_VERSION_WHOLE, |metadata| {
+            resealed(&written, |metadata| {
                 replace_id(metadata, explicit, whole);
             }),
             "also a whole file record",
         );
         refused(
-            resealed(&written, PACK2_VERSION_WHOLE, |metadata| {
+            resealed(&written, |metadata| {
                 replace_id(metadata, single_chunk, whole);
             }),
             "also a whole file record",
         );
-        // Version 1: the record's chunk id, then its recipe code.
-        let written = write("whole-in-v1", |builder, file| {
-            builder
-                .add_file(
-                    file,
-                    FileIdentity {
-                        file_id: single,
-                        chunk_id: single_chunk,
-                        recipe: Recipe::Single,
-                        manifest_id: id("single manifest"),
-                    },
-                    b"single bytes",
-                    None,
-                )
-                .unwrap();
-        });
-        assert!(resealed(&written, PACK2_VERSION, |_| ()).is_ok());
         refused(
-            resealed(&written, PACK2_VERSION, |metadata| {
+            resealed(&written, |metadata| {
+                // The single record's recipe code precedes its chunk id.
                 let at = replace_id(metadata, single_chunk, single_chunk);
-                metadata[at + 32] = Recipe::Whole.code();
+                metadata[at - 1] = Recipe::Whole.code() + 1;
             }),
             "unknown recipe",
         );
@@ -2784,7 +2588,7 @@ mod tests {
             "pack-0123456789abcdef0123456789abcdef.lp2"
         )));
         assert!(!valid_pack2_name(OsStr::new(
-            "pack-0123456789abcdef0123456789abcdef.lpk"
+            "pack-0123456789abcdef0123456789abcdef.tmp"
         )));
         assert!(!valid_pack2_name(OsStr::new("pack-0123.lp2")));
         assert!(valid_pack2_name(&new_pack2_name()));

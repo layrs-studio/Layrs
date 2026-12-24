@@ -13,11 +13,10 @@ CREATE TABLE migrations (
     applied_at_ms INTEGER NOT NULL CHECK (applied_at_ms >= 0)
 ) STRICT;
 
--- Format 8 (council s25, phase 2c): compact replay receipts. The request
--- digest is its 32 bytes; the receipt is a version, the outcome, the four
--- counts as LEB128 and an 8-byte tag binding it to the row's transaction id
--- and digest (council s29). The key (phase 3e) is the transaction id: byte
--- 1 then the 16 bytes of the UUID of `transaction:` plus a canonical
+-- Replay receipts. The request digest is its 32 bytes; the receipt is a
+-- version, the outcome, the four counts as LEB128 and an 8-byte tag binding
+-- it to the row's transaction id and digest. The key is the transaction id:
+-- byte 1 then the 16 bytes of the UUID of `transaction:` plus a canonical
 -- lowercase UUID, else byte 0 then the id's text (1 to 255 bytes of the id
 -- alphabet, no NUL, never that UUID shape: one key per id).
 CREATE TABLE applied_transactions (
@@ -78,17 +77,13 @@ CREATE TABLE layer_parents (
 
 CREATE INDEX layer_parents_parent_idx ON layer_parents(parent_layer_id);
 
--- Store format 6: content (chunk_raw, file_manifest) never has a row here;
-
--- Admissions of non-content objects only; content admission is a bit of
--- space_pack_admissions or a space_loose_admissions row.
--- One row per pack v2 registered by the batch transaction that published it
--- (ADR 0028). A pack file without a row is never present to any reader; a
--- registered pack whose metadata blake3 differs from index_digest is
--- corruption. entries: logical objects of the pack (bitmap length in bits).
--- A sequence number is never reused (bitmaps and caches key by it).
--- stored_inline: the pack's bytes are its cas_pack_inline row (1), or its
--- file under objects/packs (0); a missing image is never read as a file.
+-- One row per pack, written by the transaction of the batch that published
+-- it. A pack file without a row is never present to any reader; a registered
+-- pack whose metadata blake3 differs from index_digest is corruption.
+-- entries: logical objects of the pack (bitmap length in bits). A sequence
+-- number is never reused (bitmaps and caches key by it). stored_inline: the
+-- pack's bytes are its cas_pack_inline row (1), or its file under
+-- objects/packs (0); a missing image is never read as a file.
 CREATE TABLE cas_packs (
     pack_seq INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE CHECK (length(name) = 41 AND name GLOB 'pack-*.lp2'),
@@ -96,24 +91,24 @@ CREATE TABLE cas_packs (
     entries INTEGER NOT NULL CHECK (entries >= 0),
     stored_inline INTEGER NOT NULL CHECK (stored_inline IN (0, 1)),
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-    -- Reserved for exact repair (council s17): when a pack proven
-    -- unrecoverable was declared lost. Never set yet.
+    -- Reserved for exact repair: when a pack proven unrecoverable was
+    -- declared lost. Never set.
     lost_at_ms INTEGER CHECK (lost_at_ms IS NULL OR lost_at_ms >= 0)
 ) STRICT;
 
--- A small pack registered inline (council s7 Q1): its whole pack v2 image,
--- byte for byte what its file would hold, committed with its registration.
--- A cas_packs row with an inline row has no file.
+-- A small pack registered inline: its whole image, byte for byte what its
+-- file would hold, committed with its registration. A cas_packs row with an
+-- inline row has no file.
 CREATE TABLE cas_pack_inline (
     pack_seq INTEGER PRIMARY KEY REFERENCES cas_packs(pack_seq) ON DELETE RESTRICT,
     image BLOB NOT NULL CHECK (length(image) BETWEEN 1 AND 1048576)
 ) STRICT;
 
--- The keys of a registered pack (council s17, B1b), written in the
--- transaction that registers it and bound to its index digest: a filter of
--- every key it answers for (read only for a pack found unreadable: a key it
--- excludes is absent from that pack) and its logical content in ordinal
--- order (`keys_digest`, one digest per 256 ordinals), for exact repair.
+-- The keys of a registered pack, written in the transaction that registers
+-- it and bound to its index digest: a filter of every key it answers for
+-- (read only for a pack found unreadable: a key it excludes is absent from
+-- that pack) and its logical content in ordinal order (`keys_digest`, one
+-- digest per 256 ordinals), for exact repair.
 CREATE TABLE cas_pack_keys (
     pack_seq INTEGER PRIMARY KEY REFERENCES cas_packs(pack_seq) ON DELETE RESTRICT,
     layout_digest BLOB NOT NULL CHECK (length(layout_digest) = 32),
@@ -125,8 +120,8 @@ CREATE TABLE cas_pack_keys (
     checksum BLOB NOT NULL CHECK (length(checksum) = 16)
 ) STRICT;
 
--- Exact content admission per Space: bit i (LSB first) of bitmap admits
--- logical object i of the pack. Updates only OR bits in.
+-- Exact admission per Space: bit i (LSB first) of bitmap admits logical
+-- object i of the pack. Updates only OR bits in.
 CREATE TABLE space_pack_admissions (
     space_id TEXT NOT NULL,
     pack_seq INTEGER NOT NULL,
@@ -136,11 +131,10 @@ CREATE TABLE space_pack_admissions (
     FOREIGN KEY (pack_seq) REFERENCES cas_packs(pack_seq) ON DELETE RESTRICT
 ) STRICT, WITHOUT ROWID;
 
--- Records over 1 MiB, each a loose file at its id-derived path: content,
--- and in format 8 every kind. object_kind: the pack kind code (1 chunk_raw,
--- 2 file_manifest, 3 to 9 the other kinds). A loose manifest keeps its
--- FileId and file length here: the FileId section of the content that is
--- not in a pack.
+-- Objects over a pack record's limit, each a loose file at its id-derived
+-- path. object_kind: the pack kind code (1 chunk_raw, 2 file_manifest, 3 to
+-- 9 the other kinds). A loose manifest keeps its FileId and file length
+-- here, as a pack does in its FileId section.
 CREATE TABLE loose_objects (
     object_id BLOB PRIMARY KEY CHECK (length(object_id) = 32),
     object_kind INTEGER NOT NULL CHECK (object_kind BETWEEN 1 AND 9),
@@ -295,8 +289,8 @@ CREATE TABLE recovery_paths (
         'pending', 'verified', 'applied', 'rolled_back', 'quarantined'
     )),
     PRIMARY KEY (recovery_operation_id, path, path_role),
-    -- expected_object_id may name content (no objects row): checked in code
-    -- inside the inserting transaction and by fsck.
+    -- expected_object_id is checked in code inside the inserting
+    -- transaction and by fsck: objects have no SQL row.
     FOREIGN KEY (recovery_operation_id)
         REFERENCES recovery_operations(recovery_operation_id) ON DELETE CASCADE
 ) STRICT;
@@ -341,7 +335,7 @@ CREATE TABLE object_pins (
     reason TEXT NOT NULL CHECK (length(reason) > 0),
     expires_at_ms INTEGER,
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-    -- object_id may name content (no objects row): checked by fsck.
+    -- object_id is checked by fsck: objects have no SQL row.
     CHECK (expires_at_ms IS NULL OR expires_at_ms > created_at_ms)
 ) STRICT;
 
@@ -355,7 +349,7 @@ CREATE TABLE gc_roots (
     root_id TEXT NOT NULL CHECK (length(root_id) > 0),
     object_id TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-    -- object_id may name content through a pin: checked by fsck.
+    -- object_id is checked by fsck: objects have no SQL row.
     PRIMARY KEY (root_kind, root_id, object_id)
 ) STRICT, WITHOUT ROWID;
 
@@ -367,9 +361,9 @@ CREATE TABLE products (
 ) STRICT;
 CREATE INDEX products_logical_id_idx ON products(product_id, product_object_id);
 
--- Format 8 (council s25, s27): Operations and StepObservations are records
--- of the packs; their sequence comes from this clock, moved by
--- compare-and-set in the transaction that registers the batch's pack.
+-- Operations and StepObservations are records of the packs; their sequence
+-- comes from this clock, moved by compare-and-set in the transaction that
+-- registers the batch's pack.
 CREATE TABLE history_clock (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     next_sequence INTEGER NOT NULL CHECK (next_sequence >= 1)

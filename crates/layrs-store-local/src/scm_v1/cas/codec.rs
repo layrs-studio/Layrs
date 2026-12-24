@@ -157,18 +157,9 @@ fn walk_tree_binary(
     (at == body.len()).then_some(count)
 }
 
-/// Whether a binary Tree body may be a pack record: its exact expansion
-/// (its JCS length) is within the pack Tree limit, which is what its
-/// decoder accepts (council s32 r2). A Tree past it is written loose.
-pub(super) fn binary_tree_fits_pack(body: &[u8]) -> bool {
-    tree_binary_expanded_len(body)
-        .is_some_and(|expanded| expanded <= pack2::MAX_TREE_RECORD_BYTES as u64)
-}
-
 /// The canonical (JCS) envelope a binary Tree record decodes to, its exact
 /// length: what budgets charge for it, and what decides whether it fits a
-/// pack, as its JCS length does in format 7 (council s32). `None` for a
-/// malformed body (an unknown tag among them).
+/// pack. `None` for a malformed body (an unknown tag among them).
 pub(super) fn tree_binary_expanded_len(body: &[u8]) -> Option<u64> {
     let mut expanded = TREE_ENVELOPE_BYTES;
     let count = walk_tree_binary(body, |name, tag, _| {
@@ -326,44 +317,29 @@ pub(super) fn binary_expanded_len(code: u8, own: Option<&str>, body: &[u8]) -> O
     }
 }
 
-/// A history record's canonical bytes from its body in a pack of
-/// `version` (binary in packs v4, phase 3c).
-pub(super) fn history_canonical(
-    version: u32,
-    code: u8,
-    body: &[u8],
-    path: &Path,
-) -> CasResult<Vec<u8>> {
-    if pack2::record_codec(version, code) == pack2::CODEC_BINARY {
-        let limit = pack2::max_record_body(version, code) as u64;
-        decode_value_binary(body, None, limit)
-            .ok_or_else(|| pack2::pack2_corruption(path, "binary history record does not decode"))
-    } else {
-        Ok(body.to_vec())
-    }
+/// A history record's canonical bytes from its body in a pack.
+pub(super) fn history_canonical(body: &[u8], path: &Path) -> CasResult<Vec<u8>> {
+    decode_value_binary(body, None, pack2::MAX_TREE_RECORD_BYTES as u64)
+        .ok_or_else(|| pack2::pack2_corruption(path, "binary history record does not decode"))
 }
 
-/// A pack record's object, decoded from its body as the kind's codec in a
-/// pack of `version` gives it (`pack2::record_codec`): a binary Tree in
-/// packs v4, canonical bytes otherwise.
+/// A pack record's object, decoded from its body as its kind's codec
+/// (`pack2::record_codec`) gives it.
 pub(super) fn validate_pack_record(
-    version: u32,
     expected: &StoreObjectId,
     body: &[u8],
-    whole_files: bool,
 ) -> CasResult<CanonicalObject> {
-    match pack2::record_codec(version, pack2::kind_code(expected.kind())) {
-        pack2::CODEC_BINARY if matches!(expected, StoreObjectId::Tree(_)) => {
-            decode_tree_binary(expected, body)
-        }
-        pack2::CODEC_BINARY => {
-            let limit = pack2::max_record_body(version, pack2::kind_code(expected.kind()));
-            let canonical = decode_value_binary(body, Some(expected.as_str()), limit as u64)
-                .ok_or_else(|| corruption(expected, "binary record does not decode"))?;
-            validate_stored_bytes(expected, &canonical, whole_files)
-        }
-        _ => validate_stored_bytes(expected, body, whole_files),
+    let code = pack2::kind_code(expected.kind());
+    if let StoreObjectId::Tree(_) = expected {
+        return decode_tree_binary(expected, body);
     }
+    if pack2::record_codec(code) != pack2::CODEC_BINARY {
+        return validate_stored_bytes(expected, body);
+    }
+    let limit = pack2::max_record_body(code) as u64;
+    let canonical = decode_value_binary(body, Some(expected.as_str()), limit)
+        .ok_or_else(|| corruption(expected, "binary record does not decode"))?;
+    validate_stored_bytes(expected, &canonical)
 }
 
 pub(super) fn encode_object(object: &CanonicalObject) -> CasResult<Vec<u8>> {
@@ -414,30 +390,12 @@ pub(super) fn encode_envelope<T: Serialize>(
     })
 }
 
-/// Decodes and checks stored bytes as `expected`. A `whole` manifest (council
-/// s13 Q5) is content only in a Store that keeps whole files
-/// (`whole_files`, format 7); anywhere else it is corruption (council s16
-/// r2). A raw chunk decoded here is always a v1 chunk.
+/// Decodes and checks stored bytes as `expected`. A raw chunk decoded here is
+/// always in the chunk domain, never a `whole` file's.
 pub(super) fn validate_stored_bytes(
     expected: &StoreObjectId,
     bytes: &[u8],
-    whole_files: bool,
 ) -> CasResult<CanonicalObject> {
-    let object = validate_stored_bytes_any(expected, bytes)?;
-    if !whole_files {
-        if let CanonicalObject::FileManifest(manifest) = &object {
-            if manifest.chunks_are_whole() {
-                return Err(corruption(
-                    expected,
-                    "a whole file belongs only in a Store of format 7",
-                ));
-            }
-        }
-    }
-    Ok(object)
-}
-
-fn validate_stored_bytes_any(expected: &StoreObjectId, bytes: &[u8]) -> CasResult<CanonicalObject> {
     if let StoreObjectId::ChunkRaw(expected_id) = expected {
         let chunk = Chunk::new(bytes.to_vec())
             .map_err(|error| corruption(expected, format!("invalid raw Chunk: {error}")))?;
@@ -697,13 +655,13 @@ mod tree_envelope_tests {
             assert_eq!(tree_envelope(&tree).unwrap(), general);
             let id = StoreObjectId::Tree(tree.id().clone());
             assert_eq!(
-                validate_stored_bytes(&id, &general, false).unwrap(),
+                validate_stored_bytes(&id, &general).unwrap(),
                 CanonicalObject::Tree(tree.clone())
             );
             // One altered byte (a space) is not canonical.
             let mut spaced = general.clone();
             spaced.insert(1, b' ');
-            assert!(validate_stored_bytes(&id, &spaced, false).is_err());
+            assert!(validate_stored_bytes(&id, &spaced).is_err());
         }
         let chunks = [b"ab".as_slice(), b"c"].map(|bytes| Chunk::new(bytes.to_vec()).unwrap());
         for count in 0..=2 {
@@ -727,36 +685,46 @@ mod tree_envelope_tests {
 }
 
 #[cfg(test)]
-mod whole_gate_tests {
+mod envelope_tests {
     use super::*;
+    use layrs_core::scm::Tombstone;
 
-    /// A whole manifest decodes as content only for a Store of format 7
-    /// (council s16 r2); any other read refuses it as corruption.
+    /// Bytes stored under an id are that object only in their canonical
+    /// envelope, with its kind, its id and its value.
     #[test]
-    fn a_whole_manifest_is_content_only_in_format_7() {
-        let chunk = Chunk::whole(b"alpha".to_vec()).unwrap();
-        let manifest = layrs_core::scm::FileManifest::from_chunks(
-            layrs_core::scm::ChunkingDescriptor::whole(),
-            std::slice::from_ref(&chunk),
-        )
-        .unwrap();
-        let object = CanonicalObject::FileManifest(manifest.clone());
-        let bytes = encode_object(&object).unwrap();
-        let id = object.object_id();
-        assert_eq!(validate_stored_bytes(&id, &bytes, true).unwrap(), object);
-        assert!(matches!(
-            validate_stored_bytes(&id, &bytes, false),
-            Err(CasError::Corruption { .. })
-        ));
-        // A v1 manifest is content everywhere.
-        let v1 = layrs_core::scm::FileManifest::from_chunks(
-            layrs_core::scm::fixed_chunking(5),
-            &[Chunk::new(b"alpha".to_vec()).unwrap()],
-        )
-        .unwrap();
-        let object = CanonicalObject::FileManifest(v1);
-        let bytes = encode_object(&object).unwrap();
-        assert!(validate_stored_bytes(&object.object_id(), &bytes, false).is_ok());
+    fn an_envelope_of_another_object_is_refused() {
+        let symlink = CanonicalObject::Symlink(Symlink::new("target").unwrap());
+        let tombstone = CanonicalObject::Tombstone(Tombstone::new(None).unwrap());
+        let tree = CanonicalObject::Tree(Tree::new(vec![]).unwrap());
+        for object in [&symlink, &tombstone, &tree] {
+            let id = object.object_id();
+            let bytes = encode_object(object).unwrap();
+            assert_eq!(validate_stored_bytes(&id, &bytes).unwrap(), *object);
+            let edited = |edit: &dyn Fn(&mut serde_json::Value)| {
+                let mut envelope = serde_json::from_slice(&bytes).unwrap();
+                edit(&mut envelope);
+                let bytes = serde_jcs::to_vec(&envelope).unwrap();
+                validate_stored_bytes(&id, &bytes).unwrap_err().code()
+            };
+            assert_eq!(edited(&|e| e["kind"] = "step".into()), "cas_kind_mismatch");
+            let other = format!("blake3:{}", "b".repeat(64));
+            assert_eq!(
+                edited(&|e| e["objectId"] = other.clone().into()),
+                "cas_id_mismatch"
+            );
+            assert_eq!(edited(&|e| e["value"] = 1.into()), "cas_corruption");
+            assert_eq!(
+                validate_stored_bytes(&id, b"{").unwrap_err().code(),
+                "cas_corruption"
+            );
+        }
+        let bytes = encode_object(&symlink).unwrap();
+        assert_eq!(
+            validate_stored_bytes(&tombstone.object_id(), &bytes)
+                .unwrap_err()
+                .code(),
+            "cas_kind_mismatch"
+        );
     }
 }
 

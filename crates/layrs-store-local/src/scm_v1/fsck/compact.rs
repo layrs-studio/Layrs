@@ -1,16 +1,15 @@
-//! Format 6 audits (ADR 0028): content lives in registered packs v2 and
-//! loose objects, not in SQL rows. Every registered copy is verified at its
-//! own place; FileId sections, file records and admission bitmaps are
-//! checked against the decoded content; references that may name content
-//! (pins, GC roots, recovery paths) are resolved through the catalog.
+//! What the registered packs and loose objects hold. Every registered copy
+//! is verified at its own place; FileId sections, file records and admission
+//! bitmaps are checked against the decoded content; references that may name
+//! content (pins, GC roots, recovery paths) are resolved through the catalog.
 use super::*;
-use crate::scm_v1::cas::{AuditEvent, RegisteredCatalog, is_content, kind_name};
+use crate::scm_v1::cas::AuditEvent;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// Format 8's derived tables: the format 7 projections it does not store,
-/// rebuilt per fsck run in this connection's temporary schema (no foreign
-/// keys: fsck reports what they would refuse).
+/// The relational form of what the packs hold, rebuilt for each run in this
+/// connection's temporary schema (no foreign keys: the audit reports what
+/// they would refuse).
 const DERIVED_TABLES: &str = "
 CREATE TEMP TABLE IF NOT EXISTS space_object_admissions (
     space_id TEXT NOT NULL,
@@ -18,13 +17,6 @@ CREATE TEMP TABLE IF NOT EXISTS space_object_admissions (
     admitted_by_operation_id TEXT,
     admitted_at_ms INTEGER NOT NULL,
     PRIMARY KEY (space_id, object_id)
-) WITHOUT ROWID;
-CREATE TEMP TABLE IF NOT EXISTS objects (
-    object_id TEXT PRIMARY KEY,
-    object_kind TEXT NOT NULL,
-    byte_length INTEGER NOT NULL,
-    verified INTEGER NOT NULL,
-    created_at_ms INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE TEMP TABLE IF NOT EXISTS object_edges (
     source_object_id TEXT NOT NULL,
@@ -75,9 +67,7 @@ CREATE TEMP TABLE IF NOT EXISTS operations (
     resulting_view_id TEXT NOT NULL,
     operation_kind TEXT NOT NULL,
     actor_id TEXT,
-    device_id TEXT,
-    created_at TEXT NOT NULL,
-    payload_json TEXT NOT NULL
+    device_id TEXT
 );
 CREATE TEMP TABLE IF NOT EXISTS operation_parents (
     operation_id TEXT NOT NULL,
@@ -105,10 +95,7 @@ CREATE TEMP TABLE IF NOT EXISTS step_observations (
     operation_id TEXT,
     worktree_id TEXT,
     actor_id TEXT,
-    device_id TEXT,
-    observed_at TEXT NOT NULL,
-    capture_reason TEXT NOT NULL,
-    payload_json TEXT NOT NULL
+    device_id TEXT
 );
 CREATE TEMP TABLE IF NOT EXISTS repository_view_worktrees (
     repository_view_id TEXT NOT NULL,
@@ -123,22 +110,18 @@ CREATE TEMP TABLE IF NOT EXISTS repository_view_worktrees (
 ";
 
 impl Context<'_> {
-    /// Format 8 keeps no `space_object_admissions`: its admissions of
-    /// objects that are not content are rebuilt from the bitmaps into a
-    /// temporary table of this connection, so every check that reads them
-    /// runs unchanged (council s25: fsck derives what the Store no longer
-    /// stores).
-    /// The other projections it no longer keeps (`objects`, edges, Steps,
-    /// Views) start empty here and are filled from the records the scan
-    /// reads (`project_history_records`).
+    /// Expands the admission bitmaps of objects that are not content into a
+    /// temporary table, so SQL checks can read them. The other temporary
+    /// tables start empty and are filled from the records the scan reads
+    /// (`project_history_records`).
     pub(super) fn project_bitmap_admissions(&mut self) -> Result<(), FsckError> {
         let sql = |error: rusqlite::Error| FsckError::Native(error.to_string());
         self.connection.execute_batch(DERIVED_TABLES).map_err(sql)?;
-        let Some((_, catalog)) = self.compact_catalog() else {
+        let Some((_, catalog)) = self.catalog() else {
             return Ok(());
         };
         // Charged to the row budget as it is expanded, before anything else
-        // reads it (council s26 r2).
+        // reads it.
         let mut work = self.cpu_budget_remaining;
         let mut history_bits = Vec::new();
         let admitted = catalog
@@ -177,43 +160,25 @@ impl Context<'_> {
         Ok(())
     }
 
-    /// Format 8: the projection rows of every record the scan read, written
-    /// by the writer's own projection code into this run's temporary tables,
-    /// so the edge, graph, View and GC checks run as in formats 6 and 7.
+    /// Fills the temporary tables from every record the scan read, then from
+    /// the history records.
     pub(super) fn project_history_records(&mut self) -> Result<(), FsckError> {
-        let native = |error: layrs_store::scm::StoreError| FsckError::Native(error.to_string());
-        let mut row = self.connection.prepare(
-            "INSERT OR IGNORE INTO temp.objects
-             (object_id, object_kind, byte_length, verified, created_at_ms)
-             VALUES (?1, ?2, 1, 1, 0)",
-        )?;
-        for (id, object) in &self.objects {
-            if is_content(object.object_id().kind()) {
-                continue;
-            }
-            row.execute(rusqlite::params![id, kind_name(object.object_id().kind())])?;
-        }
-        drop(row);
         for object in self.objects.values() {
-            if is_content(object.object_id().kind()) {
-                continue;
-            }
-            crate::scm_v1::repository::insert_history_projection(self.connection, object)
-                .map_err(native)?;
+            rows::insert_object(self.connection, object)
+                .map_err(|error| FsckError::Native(error.to_string()))?;
         }
         self.project_history_entities()
     }
 
-    /// Format 8: every history record (Operations, StepObservations) of the
-    /// readable packs, checked (its key is its id's, its bytes canonical)
-    /// and written into this run's temporary tables by the writer's own row
-    /// code, so the entity, graph and GC checks run as before (council s27).
+    /// Every history record (Operation, StepObservation) of the readable
+    /// packs, checked (its key is its id's, its bytes canonical) and written
+    /// into the temporary tables.
     fn project_history_entities(&mut self) -> Result<(), FsckError> {
         let native = |error: layrs_store::scm::StoreError| FsckError::Native(error.to_string());
-        let Some((cas, catalog)) = self.compact_catalog() else {
+        let Some((cas, catalog)) = self.catalog() else {
             return Ok(());
         };
-        // Streamed, each read authorized first (council s28).
+        // Streamed, each read authorized first.
         let mut sequences = Vec::new();
         let mut failure: Option<FsckError> = None;
         let completed = catalog.visit_history(&cas, |step| match step {
@@ -230,10 +195,7 @@ impl Context<'_> {
                 match crate::scm_v1::cas::decode_history_record(code, &key, &body, space.as_deref())
                 {
                     Ok(record) => {
-                        if let Err(error) = crate::scm_v1::repository::insert_history_entity(
-                            self.connection,
-                            &record,
-                        ) {
+                        if let Err(error) = rows::insert_history(self.connection, &record) {
                             failure.get_or_insert(native(error));
                         }
                     }
@@ -292,9 +254,9 @@ impl Context<'_> {
         self.check_history_tables()
     }
 
-    /// Format 8: sequences are unique and below the clock, and, when every
-    /// pack was read, dense from 1 (a lost registration or a dropped record
-    /// leaves a gap; council s27).
+    /// Sequences are unique and below the clock, and, when every pack was
+    /// read, dense from 1 (a lost registration or a dropped record leaves a
+    /// gap).
     fn check_history_clock(&mut self, mut sequences: Vec<u64>) -> Result<(), FsckError> {
         let next: i64 = self.connection.query_row(
             "SELECT next_sequence FROM history_clock WHERE singleton=1",
@@ -327,7 +289,7 @@ impl Context<'_> {
         Ok(())
     }
 
-    /// Format 8: `space_initializers` and `history_identities` equal what the
+    /// `space_initializers` and `history_identities` equal what the
     /// records say (the records read; beside an unreadable pack, a row whose
     /// record may be there is unknown).
     fn check_history_tables(&mut self) -> Result<(), FsckError> {
@@ -400,11 +362,10 @@ impl Context<'_> {
         Ok(())
     }
 
-    /// Format 8 keeps none of the foreign keys formats 5 to 7 check on their
-    /// projection rows (council s26 r1): every reference they guarded is
-    /// checked here, against the records this run read and the metadata
-    /// rows. A record an unreadable pack may hold is unknowable, not
-    /// missing (the pack is reported).
+    /// Every reference between records and metadata rows that SQLite's own
+    /// foreign keys cannot guard, checked against the records this run read.
+    /// A record an unreadable pack may hold is unknowable, not missing (the
+    /// pack is reported).
     pub(super) fn check_history_references(&mut self) -> Result<(), FsckError> {
         use crate::scm_v1::references::{self, Reference};
         let mut found: Vec<(String, Reference)> = Vec::new();
@@ -484,8 +445,8 @@ impl Context<'_> {
                 }
             }
         }
-        // Rows that name an Operation (format 8: a history record), and the
-        // Space and Worktree rows the history tables' keys guarded.
+        // Rows that name an Operation, and the Space and Worktree rows that
+        // history records name.
         const HISTORY_ROWS: &[(&str, &str, &str, &str, &str)] = &[
             (
                 "worktrees",
@@ -580,7 +541,7 @@ impl Context<'_> {
                 );
             }
         }
-        let catalog = self.compact_catalog().map(|(_, catalog)| catalog);
+        let catalog = self.catalog().map(|(_, catalog)| catalog);
         for (source, reference) in found {
             let present = match &reference {
                 Reference::Record(id) => self
@@ -599,7 +560,7 @@ impl Context<'_> {
             if let Reference::Record(id) = &reference {
                 let unknown = match &catalog {
                     Some(catalog) => {
-                        self.compact_damaged && catalog.may_hold_unreadably(id).unwrap_or(true)
+                        self.damaged && catalog.may_hold_unreadably(id).unwrap_or(true)
                     }
                     // No audit catalog: nothing could be read (reported).
                     None => true,
@@ -622,18 +583,14 @@ impl Context<'_> {
         Ok(())
     }
 
-    /// Format 8 beside an unreadable pack: its derived tables miss what that
-    /// pack holds, so a check whose expectation comes from them cannot tell
-    /// missing from unknown (council s18 r3, s26 r1).
+    /// Beside an unreadable pack, the temporary tables miss what that pack
+    /// holds: a check whose expectation comes from them cannot tell missing
+    /// from unknown.
     pub(super) fn history_incomplete(&self) -> bool {
-        self.audit.bitmap_admissions()
-            && (self.compact_damaged
-                || self.compact_audit_failed
-                || !self.unknown_history.is_empty())
+        self.damaged || self.opening_failed || !self.unknown_history.is_empty()
     }
 
-    /// Whether `id` may be a record of an unreadable pack, in format 8
-    /// (formats 6 and 7 answer from `unreadable_sources`).
+    /// Whether `id` may be a record of an unreadable pack.
     pub(super) fn history_unknowable(&mut self, id: &str) -> bool {
         // A record this run read, and its admission bits, are known.
         if !self.history_incomplete() || self.object_ids.contains_key(id) {
@@ -651,21 +608,20 @@ impl Context<'_> {
         }) {
             return true;
         }
-        match self.compact_catalog() {
+        match self.catalog() {
             Some((_, catalog)) => may_be_unreadable(&catalog, id),
             None => true,
         }
     }
 
-    /// Format 8 beside an unreadable pack: whether `id`'s admission bits
-    /// may be there. A copy readable elsewhere does not carry them (a
-    /// record republished to another Space after its pack was lost; council
-    /// s26 r3).
+    /// Whether `id`'s admission bits may be in an unreadable pack. A copy
+    /// readable elsewhere does not carry them (a record republished to
+    /// another Space after its pack was lost).
     pub(super) fn admission_unknowable(&mut self, id: &str) -> bool {
         if !self.history_incomplete() {
             return false;
         }
-        match self.compact_catalog() {
+        match self.catalog() {
             Some((_, catalog)) => may_be_unreadable(&catalog, id),
             None => true,
         }
@@ -674,29 +630,26 @@ impl Context<'_> {
     /// The audit CAS view and its registered catalog, loaded once per fsck
     /// run from the metadata on disk now (never the process cache) and
     /// reused by every check.
-    pub(super) fn compact_catalog(&mut self) -> Option<(NativeCas, Arc<RegisteredCatalog>)> {
-        if let Some((cas, catalog)) = &self.compact_audit {
+    pub(super) fn catalog(&mut self) -> Option<(NativeCas, Arc<RegisteredCatalog>)> {
+        if let Some((cas, catalog)) = &self.opened {
             return Some((cas.clone(), Arc::clone(catalog)));
         }
-        if self.compact_audit_failed {
+        if self.opening_failed {
             return None;
         }
         let opened = NativeCas::open_audit(self.audit).and_then(|audit| {
             let cas = audit.into_inner();
-            let catalog = cas
-                .compact_catalog()
-                .cloned()
-                .ok_or(crate::scm_v1::CasError::UnsupportedPublication)?;
+            let catalog = Arc::clone(cas.catalog()?);
             Ok((cas, catalog))
         });
         match opened {
             Ok((cas, catalog)) => {
-                self.compact_damaged = catalog.damage().is_some();
-                self.compact_audit = Some((cas.clone(), Arc::clone(&catalog)));
+                self.damaged = catalog.damage().is_some();
+                self.opened = Some((cas.clone(), Arc::clone(&catalog)));
                 Some((cas, catalog))
             }
             Err(error) => {
-                self.compact_audit_failed = true;
+                self.opening_failed = true;
                 self.finding(
                     FsckFindingCode::CasCorruption,
                     FsckSeverity::Error,
@@ -728,11 +681,11 @@ impl Context<'_> {
 
     /// One finding for a catalog answer that failed; later ones are the same
     /// damage and are not repeated.
-    fn compact_lookup_failed(&mut self, error: &crate::scm_v1::CasError) {
-        if self.compact_lookup_reported {
+    fn lookup_failed(&mut self, error: &crate::scm_v1::CasError) {
+        if self.lookup_reported {
             return;
         }
-        self.compact_lookup_reported = true;
+        self.lookup_reported = true;
         self.finding(
             FsckFindingCode::CasCorruption,
             FsckSeverity::Error,
@@ -743,29 +696,9 @@ impl Context<'_> {
         );
     }
 
-    /// Non-content `objects` rows (their bytes in a registered pack or a
-    /// loose file), then every registered content object.
-    pub(super) fn scan_objects_compact(&mut self) -> Result<(), FsckError> {
-        let limit = self.row_limit.saturating_add(1);
-        let mut rows = {
-            let mut statement = self.connection.prepare(
-                "SELECT object_id, object_kind, byte_length FROM objects ORDER BY object_id LIMIT ?1",
-            )?;
-            let rows = statement.query_map([limit as u64], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, u64>(2)?,
-                ))
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        if rows.len() > self.row_limit {
-            rows.truncate(self.row_limit);
-            self.work_truncated = true;
-            self.report.truncated_count = self.report.truncated_count.saturating_add(1);
-        }
-        let Some((cas, catalog)) = self.compact_catalog() else {
+    /// Reads every registered object, at each of its physical places.
+    pub(super) fn scan_objects(&mut self) -> Result<(), FsckError> {
+        let Some((cas, catalog)) = self.catalog() else {
             return Ok(());
         };
         // Unreadable registered packs first, once each, so the findings cap
@@ -780,10 +713,9 @@ impl Context<'_> {
                 format!("{}: {error}", error.code()),
             );
         }
-        // Every readable pack's keys row, against its index (council s17,
-        // B1c): a wrong row would turn a lost pack into a false "absent".
-        // Packs v4: rebuilding a row reads its history bodies, under the
-        // byte budget (council s31).
+        // Every readable pack's keys row, against its index: a wrong row
+        // would turn a lost pack into a false "absent". Rebuilding a row
+        // reads its history bodies, under the byte budget.
         let connection = self.connection;
         let checked = catalog.keys_row_problems(connection, &cas, &mut |bytes| {
             let budget = self.byte_budget_remaining;
@@ -817,103 +749,13 @@ impl Context<'_> {
                     return Ok(());
                 }
             }
-            Err(error) => self.compact_lookup_failed(&error),
-        }
-        for (id_text, kind_text, byte_length) in rows {
-            self.report.checked_rows = self.report.checked_rows.saturating_add(1);
-            self.report.checked_objects = self.report.checked_objects.saturating_add(1);
-            let Some(kind) = parse_kind(&kind_text).filter(|kind| !is_content(*kind)) else {
-                self.finding(
-                    FsckFindingCode::ObjectKindMismatch,
-                    FsckSeverity::Error,
-                    None,
-                    Some(id_text),
-                    None,
-                    format!("format 6 objects row of kind {kind_text}"),
-                );
-                continue;
-            };
-            let Some(object_id) = valid_object_id(kind, &id_text) else {
-                self.finding(
-                    FsckFindingCode::ObjectKindMismatch,
-                    FsckSeverity::Error,
-                    None,
-                    Some(id_text),
-                    None,
-                    "object ID cannot be parsed for its declared kind",
-                );
-                continue;
-            };
-            // An object whose only copy may be in an unreadable pack is
-            // unknowable, not missing: it is left out of every check that
-            // would read it (and of edge comparisons), the pack being
-            // reported above.
-            // Only when the unreadable pack's keys row does not exclude it
-            // (council s18 r1): otherwise it is missing, and reported.
-            if self.compact_damaged
-                && catalog
-                    .placements(&object_id)
-                    .is_ok_and(|placements| placements.is_empty())
-                && cas.loose_length(&object_id).ok().flatten().is_none()
-                && catalog.may_hold_unreadably(&object_id).unwrap_or(true)
-            {
-                self.unreadable_sources.insert(id_text);
-                continue;
-            }
-            let location = match cas.locate(&object_id) {
-                Ok(Some(location)) => location,
-                Ok(None) => {
-                    self.finding(
-                        FsckFindingCode::MissingCasObject,
-                        FsckSeverity::Error,
-                        None,
-                        Some(id_text),
-                        None,
-                        "indexed CAS object is missing",
-                    );
-                    continue;
-                }
-                Err(error) => {
-                    self.finding(
-                        FsckFindingCode::CasCorruption,
-                        FsckSeverity::Error,
-                        None,
-                        Some(id_text),
-                        None,
-                        error.to_string(),
-                    );
-                    continue;
-                }
-            };
-            if location.length() != byte_length {
-                self.finding(
-                    FsckFindingCode::ObjectLengthMismatch,
-                    FsckSeverity::Error,
-                    Some(location.path().to_path_buf()),
-                    Some(id_text.clone()),
-                    None,
-                    format!("indexed length {byte_length}, actual {}", location.length()),
-                );
-            }
-            let budget = self.byte_budget_remaining;
-            if !self.reserve_bytes(
-                byte_length.max(location.length()),
-                budget,
-                &format!("CAS object {id_text}"),
-            ) {
-                break;
-            }
-            self.read_into_objects(&cas, &catalog, object_id, id_text);
-        }
-        if self.work_truncated {
-            return Ok(());
+            Err(error) => self.lookup_failed(&error),
         }
         // Every registered physical copy, at its own place: a damaged copy is
         // reported even when a sound duplicate serves its logical reads. Each
         // block (or loose object) is authorized against the budgets before it
         // is read: one CPU unit, its envelope bytes against the object byte
-        // budget and its chunk bytes against the streamed chunk budget, as
-        // the format 5 scan charges objects.
+        // budget and its chunk bytes against the streamed chunk budget.
         let mut damaged_copies = HashSet::new();
         let mut stopped = false;
         catalog.audit_registered(&cas, true, |event| {
@@ -941,7 +783,7 @@ impl Context<'_> {
                 self.report.checked_objects = self.report.checked_objects.saturating_add(1);
             }
             // Reported before the envelope scan. A block that failed its
-            // registered hash is reported here (council s31 r3): its content
+            // registered hash is reported here: its content
             // records may all pass their ids.
             if copy.pack_level {
                 return true;
@@ -966,12 +808,9 @@ impl Context<'_> {
         // copy the audit verified is present without a second read; one with
         // a damaged copy is present only if another copy reads.
         let (mut content, mut errors) = catalog.content_objects();
-        // Format 8 keeps no `objects` rows: every registered record is read.
-        if self.audit.bitmap_admissions() {
-            let (history, history_errors) = catalog.history_objects();
-            content.extend(history);
-            errors.extend(history_errors);
-        }
+        let (records, record_errors) = catalog.history_objects();
+        content.extend(records);
+        errors.extend(record_errors);
         for error in errors {
             self.finding(
                 FsckFindingCode::CasCorruption,
@@ -994,7 +833,7 @@ impl Context<'_> {
                 self.object_ids.insert(id_text, object_id);
                 continue;
             }
-            // What decoding it costs (a binary Tree expands; council s32).
+            // What decoding it costs (a binary Tree expands).
             let length = match catalog.expanded_length(&cas, &object_id) {
                 Ok(length) => length.unwrap_or_default(),
                 Err(error) => {
@@ -1061,11 +900,11 @@ impl Context<'_> {
 
     /// The FileId-section projection of each manifest (file length, and the
     /// manifest listed for its FileId) and its streamed reconstruction.
-    pub(super) fn check_manifest_projections_compact(&mut self) -> Result<(), FsckError> {
-        let Some((_, catalog)) = self.compact_catalog() else {
+    pub(super) fn check_manifests(&mut self) -> Result<(), FsckError> {
+        let Some((_, catalog)) = self.catalog() else {
             return Ok(());
         };
-        let damaged = self.compact_damaged;
+        let damaged = self.damaged;
         let manifests: Vec<_> = self
             .objects
             .iter()
@@ -1087,7 +926,7 @@ impl Context<'_> {
             }
             // Beside an unreadable registered pack, a listing its keys row
             // does not exclude is unknown: that pack is reported once by the
-            // audit, and only that listing is skipped (council s18 r1).
+            // audit, and only that listing is skipped.
             let listed = match catalog.file_manifests(manifest.file_id()) {
                 Ok(entries) => entries
                     .into_iter()
@@ -1095,7 +934,7 @@ impl Context<'_> {
                     .map(|entry| entry.file_length),
                 Err(_) if damaged && catalog.file_may_be_unreadable(manifest.file_id()) => continue,
                 Err(error) => {
-                    self.compact_lookup_failed(&error);
+                    self.lookup_failed(&error);
                     continue;
                 }
             };
@@ -1111,21 +950,21 @@ impl Context<'_> {
     }
 
     /// Whether some registered manifest exists for a FileId.
-    pub(super) fn file_present_compact(
+    pub(super) fn file_present(
         &mut self,
         file_id: &layrs_core::scm::FileId,
     ) -> Result<bool, FsckError> {
-        let Some((_, catalog)) = self.compact_catalog() else {
+        let Some((_, catalog)) = self.catalog() else {
             return Ok(true);
         };
         // Beside an unreadable registered pack, presence its keys row does
         // not exclude is unknown, not absent: that pack is reported once,
-        // and Tree closure is not judged on it (council s18 r1).
+        // and Tree closure is not judged on it.
         match catalog.file_manifests(file_id) {
             Ok(entries) => Ok(!entries.is_empty()),
-            Err(_) if self.compact_damaged && catalog.file_may_be_unreadable(file_id) => Ok(true),
+            Err(_) if self.damaged && catalog.file_may_be_unreadable(file_id) => Ok(true),
             Err(error) => {
-                self.compact_lookup_failed(&error);
+                self.lookup_failed(&error);
                 Ok(true)
             }
         }
@@ -1134,15 +973,15 @@ impl Context<'_> {
     /// Content admission: every bitmap and loose admission valid, every
     /// chunk of an admitted manifest admitted to the same Space, and every
     /// reference that may name content (pins, GC roots, recovery paths)
-    /// resolving to a registered or `objects` row object.
+    /// resolving to a registered object.
     pub(super) fn check_content_admissions(&mut self) -> Result<(), FsckError> {
-        let Some((_, catalog)) = self.compact_catalog() else {
+        let Some((_, catalog)) = self.catalog() else {
             return Ok(());
         };
         // Beside an unreadable registered pack, an admission answer its keys
         // row does not exclude is unknown: that pack is reported once by the
-        // audit, and only that answer is skipped (council s18 r1).
-        let damaged = self.compact_damaged;
+        // audit, and only that answer is skipped.
+        let damaged = self.damaged;
         let spaces = query_strings_no_param(
             self.connection,
             "SELECT space_id FROM space_pack_admissions UNION SELECT space_id FROM space_loose_admissions",
@@ -1171,8 +1010,7 @@ impl Context<'_> {
                 }
             };
             // Index and bitmap lookups only, bounded by the manifests already
-            // budgeted by the scan: like format 5's SQL closure check, this
-            // check charges no CPU units of its own.
+            // budgeted by the scan: no CPU units of their own.
             for manifest in &manifests {
                 let object = StoreObjectId::FileManifest(manifest.id().clone());
                 match catalog.admitted(&admissions, &object) {
@@ -1182,7 +1020,7 @@ impl Context<'_> {
                         continue;
                     }
                     Err(error) => {
-                        self.compact_lookup_failed(&error);
+                        self.lookup_failed(&error);
                         continue;
                     }
                 }
@@ -1197,7 +1035,7 @@ impl Context<'_> {
                             continue;
                         }
                         Err(error) => {
-                            self.compact_lookup_failed(&error);
+                            self.lookup_failed(&error);
                             continue;
                         }
                     };
@@ -1230,21 +1068,16 @@ impl Context<'_> {
                     return Ok(());
                 }
                 // Beside an unreadable pack, an object it may hold is
-                // unknown, not absent (council s18 r2).
-                if !self.object_ids.contains_key(&id)
-                    && !(damaged
-                        && (self.unreadable_sources.contains(&id)
-                            || may_be_unreadable(&catalog, &id)))
-                {
+                // unknown, not absent.
+                let unknown = damaged && may_be_unreadable(&catalog, &id);
+                if !unknown && !self.object_ids.contains_key(&id) {
                     self.finding(
                         FsckFindingCode::ForeignKeyViolation,
                         FsckSeverity::Error,
                         None,
                         Some(id),
                         None,
-                        format!(
-                            "{table} references an object that is neither registered nor in objects"
-                        ),
+                        format!("{table} references an object that is not registered"),
                     );
                 }
             }
@@ -1254,7 +1087,7 @@ impl Context<'_> {
 }
 
 /// Whether an unreadable registered pack may hold the object or history
-/// record (packs v4) named `id`, whatever its kind: its keys row does not
+/// record named `id`, whatever its kind: its keys row does not
 /// exclude it as any of them.
 fn may_be_unreadable(catalog: &RegisteredCatalog, id: &str) -> bool {
     use layrs_store::scm::StoreObjectKind;

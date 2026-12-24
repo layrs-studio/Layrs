@@ -3,44 +3,25 @@ use super::*;
 impl ScmReader for NativeScmReader<'_> {
     fn products_in_space(&self, space: &SpaceId) -> Result<Vec<layrs_core::scm::ObjectId>> {
         let connection = self.connection()?;
-        // Format 8 admits Products by the bitmaps: every Product, then
-        // those admitted to `space`.
-        if self.cas.bitmap_admissions() {
-            let mut query = connection
-                .prepare("SELECT product_object_id FROM products ORDER BY product_object_id")
-                .map_err(sqlite_backend)?;
-            let all = query
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(sqlite_backend)?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(sqlite_backend)?;
-            drop(query);
-            drop(connection);
-            let mut ids = Vec::new();
-            for id in all {
-                let id =
-                    layrs_core::scm::ObjectId::parse(id).map_err(|e| corruption(e.to_string()))?;
-                if self.content_admitted_compact(&StoreObjectId::Product(id.clone()), space)? {
-                    ids.push(id);
-                    if ids.len() > 16384 {
-                        return Err(backend("Product listing limit exceeded"));
-                    }
-                }
-            }
-            return Ok(ids);
-        }
-        let mut query=connection.prepare("SELECT p.product_object_id FROM products p JOIN space_object_admissions a ON a.object_id=p.product_object_id WHERE a.space_id=?1 ORDER BY p.product_object_id LIMIT 16385").map_err(sqlite_backend)?;
-        let ids = query
-            .query_map([space.as_str()], |row| row.get::<_, String>(0))
+        let all = connection
+            .prepare("SELECT product_object_id FROM products ORDER BY product_object_id")
+            .map_err(sqlite_backend)?
+            .query_map([], |row| row.get::<_, String>(0))
             .map_err(sqlite_backend)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(sqlite_backend)?;
-        if ids.len() > 16384 {
-            return Err(backend("Product listing limit exceeded"));
+        drop(connection);
+        let mut ids = Vec::new();
+        for id in all {
+            let id = layrs_core::scm::ObjectId::parse(id).map_err(core_corruption)?;
+            if self.object_admitted(&StoreObjectId::Product(id.clone()), space)? {
+                ids.push(id);
+                if ids.len() > 16384 {
+                    return Err(backend("Product listing limit exceeded"));
+                }
+            }
         }
-        ids.into_iter()
-            .map(|id| layrs_core::scm::ObjectId::parse(id).map_err(|e| corruption(e.to_string())))
-            .collect()
+        Ok(ids)
     }
     fn get_product(
         &self,
@@ -61,13 +42,6 @@ impl ScmReader for NativeScmReader<'_> {
                 if logical.as_deref() != Some(value.envelope().logical_id()) {
                     return Err(corruption(format!("Product projection mismatch for {id}")));
                 }
-                let edges = value
-                    .direct_dependencies()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, id)| ("product_dependency".to_owned(), i as u64, id.to_string()))
-                    .collect();
-                self.validate_object_edges(&StoreObjectId::Product(id.clone()), edges)?;
                 Ok(Some(value))
             }
             Some(_) => Err(corruption(format!("CAS kind mismatch for Product {id}"))),
@@ -76,13 +50,7 @@ impl ScmReader for NativeScmReader<'_> {
     fn get_chunk(&self, id: &ChunkId) -> Result<Option<Chunk>> {
         match self.read_object(&StoreObjectId::ChunkRaw(id.clone()))? {
             None => Ok(None),
-            Some(CanonicalObject::ChunkRaw(value)) => {
-                // Format 6: content has no objects row, hence no edges.
-                if !self.compact() {
-                    self.validate_object_edges(&StoreObjectId::ChunkRaw(id.clone()), vec![])?;
-                }
-                Ok(Some(value))
-            }
+            Some(CanonicalObject::ChunkRaw(value)) => Ok(Some(value)),
             Some(_) => Err(corruption(format!("CAS kind mismatch for Chunk {id}"))),
         }
     }
@@ -94,14 +62,7 @@ impl ScmReader for NativeScmReader<'_> {
             |manifest| manifest.chunks().len(),
             || match self.read_object(&StoreObjectId::FileManifest(id.clone()))? {
                 None => Ok(None),
-                Some(CanonicalObject::FileManifest(value)) => {
-                    // Format 6 has no manifest projection to cross-check: the
-                    // manifest is decoded (or rebuilt) and verified against its id.
-                    if !self.compact() {
-                        self.validate_manifest_projections(std::slice::from_ref(&value))?;
-                    }
-                    Ok(Some(value))
-                }
+                Some(CanonicalObject::FileManifest(value)) => Ok(Some(value)),
                 Some(_) => Err(corruption(format!(
                     "CAS kind mismatch for FileManifest {id}"
                 ))),
@@ -116,10 +77,7 @@ impl ScmReader for NativeScmReader<'_> {
             |tree| tree.entries().len(),
             || match self.read_object(&StoreObjectId::Tree(id.clone()))? {
                 None => Ok(None),
-                Some(CanonicalObject::Tree(value)) => {
-                    self.validate_tree_projection(&value)?;
-                    Ok(Some(value))
-                }
+                Some(CanonicalObject::Tree(value)) => Ok(Some(value)),
                 Some(_) => Err(corruption(format!("CAS kind mismatch for Tree {id}"))),
             },
         )
@@ -128,10 +86,7 @@ impl ScmReader for NativeScmReader<'_> {
     fn get_symlink(&self, id: &SymlinkId) -> Result<Option<Symlink>> {
         match self.read_object(&StoreObjectId::Symlink(id.clone()))? {
             None => Ok(None),
-            Some(CanonicalObject::Symlink(value)) => {
-                self.validate_object_edges(&StoreObjectId::Symlink(id.clone()), vec![])?;
-                Ok(Some(value))
-            }
+            Some(CanonicalObject::Symlink(value)) => Ok(Some(value)),
             Some(_) => Err(corruption(format!("CAS kind mismatch for Symlink {id}"))),
         }
     }
@@ -139,10 +94,7 @@ impl ScmReader for NativeScmReader<'_> {
     fn get_tombstone(&self, id: &TombstoneId) -> Result<Option<Tombstone>> {
         match self.read_object(&StoreObjectId::Tombstone(id.clone()))? {
             None => Ok(None),
-            Some(CanonicalObject::Tombstone(value)) => {
-                self.validate_object_edges(&StoreObjectId::Tombstone(id.clone()), vec![])?;
-                Ok(Some(value))
-            }
+            Some(CanonicalObject::Tombstone(value)) => Ok(Some(value)),
             Some(_) => Err(corruption(format!("CAS kind mismatch for Tombstone {id}"))),
         }
     }
@@ -154,10 +106,7 @@ impl ScmReader for NativeScmReader<'_> {
             |step| step.parent_step_ids().len(),
             || match self.read_object(&StoreObjectId::Step(id.clone()))? {
                 None => Ok(None),
-                Some(CanonicalObject::Step(value)) => {
-                    self.validate_step_projection(&value)?;
-                    Ok(Some(value))
-                }
+                Some(CanonicalObject::Step(value)) => Ok(Some(value)),
                 Some(_) => Err(corruption(format!("CAS kind mismatch for Step {id}"))),
             },
         )
@@ -166,10 +115,7 @@ impl ScmReader for NativeScmReader<'_> {
     fn get_repository_view(&self, id: &RepositoryViewId) -> Result<Option<RepositoryView>> {
         match self.read_object(&StoreObjectId::RepositoryView(id.clone()))? {
             None => Ok(None),
-            Some(CanonicalObject::RepositoryView(value)) => {
-                self.validate_view_projection(&value)?;
-                Ok(Some(value))
-            }
+            Some(CanonicalObject::RepositoryView(value)) => Ok(Some(value)),
             Some(_) => Err(corruption(format!(
                 "CAS kind mismatch for RepositoryView {id}"
             ))),
@@ -179,14 +125,7 @@ impl ScmReader for NativeScmReader<'_> {
     fn get_conflict(&self, id: &ConflictId) -> Result<Option<CanonicalConflict>> {
         match self.read_object(&StoreObjectId::Conflict(id.clone()))? {
             None => Ok(None),
-            Some(CanonicalObject::Conflict(value)) => {
-                // Conflict structure remains opaque until Phase 5. Accepting a
-                // conflict_side projection that cannot yet be reconstructed
-                // from typed Core data would turn it into an authorization
-                // bypass, so the only valid V1 projection is currently empty.
-                self.validate_object_edges(&StoreObjectId::Conflict(id.clone()), vec![])?;
-                Ok(Some(value))
-            }
+            Some(CanonicalObject::Conflict(value)) => Ok(Some(value)),
             Some(_) => Err(corruption(format!("CAS kind mismatch for Conflict {id}"))),
         }
     }
@@ -236,77 +175,21 @@ impl ScmReader for NativeScmReader<'_> {
     }
 
     fn get_step_observation(&self, id: &ObservationId) -> Result<Option<StepObservation>> {
-        if self.history_in_packs() {
-            let value: Option<StepObservation> = self.history_payload(
-                crate::scm_v1::cas::OBSERVATION_KIND,
-                id.as_str(),
-                "StepObservation",
-            )?;
-            if let Some(found) = value.as_ref().filter(|value| value.id() != id) {
-                // Another id whose key it shares (keys keep 16 bytes, draft
-                // 12): this id is absent; under another key, corruption.
-                let code = crate::scm_v1::cas::OBSERVATION_KIND;
-                if crate::scm_v1::cas::history_key(code, found.id().as_str())
-                    == crate::scm_v1::cas::history_key(code, id.as_str())
-                {
-                    return Ok(None);
-                }
-                return Err(corruption(format!(
-                    "StepObservation {id} decodes to another id"
-                )));
-            }
-            return Ok(value);
-        }
-        let value = self.entity_payload(
-            "step_observations",
-            "observation_id",
+        self.history_record(
+            crate::scm_v1::cas::OBSERVATION_KIND,
             id.as_str(),
             "StepObservation",
-        )?;
-        if let Some(value) = &value {
-            self.validate_scalar_projections(
-                "step_observations",
-                "observation_id",
-                id.as_str(),
-                value,
-                &[
-                    ("observation_id", "observationId"),
-                    ("step_id", "stepId"),
-                    ("space_id", "spaceId"),
-                    ("operation_id", "operationId"),
-                    ("worktree_id", "worktreeId"),
-                    ("actor_id", "actorId"),
-                    ("device_id", "deviceId"),
-                    ("observed_at", "observedAt"),
-                    ("capture_reason", "captureReason"),
-                ],
-            )?;
-        }
-        Ok(value)
+            |value: &StepObservation| value.id().as_str(),
+        )
     }
 
     fn get_operation(&self, id: &OperationId) -> Result<Option<Operation>> {
-        if self.history_in_packs() {
-            let value: Option<Operation> =
-                self.history_payload(crate::scm_v1::cas::OPERATION_KIND, id.as_str(), "Operation")?;
-            if let Some(found) = value.as_ref().filter(|value| value.id() != id) {
-                // Another id whose key it shares (keys keep 16 bytes, draft
-                // 12): this id is absent; under another key, corruption.
-                let code = crate::scm_v1::cas::OPERATION_KIND;
-                if crate::scm_v1::cas::history_key(code, found.id().as_str())
-                    == crate::scm_v1::cas::history_key(code, id.as_str())
-                {
-                    return Ok(None);
-                }
-                return Err(corruption(format!("Operation {id} decodes to another id")));
-            }
-            return Ok(value);
-        }
-        let value = self.entity_payload("operations", "operation_id", id.as_str(), "Operation")?;
-        if let Some(value) = &value {
-            self.validate_operation_projection(value)?;
-        }
-        Ok(value)
+        self.history_record(
+            crate::scm_v1::cas::OPERATION_KIND,
+            id.as_str(),
+            "Operation",
+            |value: &Operation| value.id().as_str(),
+        )
     }
 
     fn get_worktree(&self, id: &WorktreeId) -> Result<Option<Worktree>> {
@@ -420,8 +303,6 @@ impl ScmReader for NativeScmReader<'_> {
         Ok(value)
     }
 
-    /// Installation verifies content before recording `present`
-    /// (`repository.rs` file_availability rows); answer from metadata.
     fn file_present_metadata(&self, id: &FileId) -> Result<bool> {
         Ok(self.file_length_metadata(id)?.is_some())
     }
@@ -448,18 +329,7 @@ impl ScmReader for NativeScmReader<'_> {
         object_id: &StoreObjectId,
         space_id: &SpaceId,
     ) -> Result<bool> {
-        let admitted = if self.cas.bitmap_admitted(object_id.kind()) {
-            self.content_admitted_compact(object_id, space_id)?
-        } else if self.unproven_copy(object_id)? {
-            false
-        } else {
-            self.exists(
-                "SELECT 1 FROM space_object_admissions WHERE object_id = ?1 AND space_id = ?2",
-                object_id.as_str(),
-                Some(space_id.as_str()),
-            )?
-        };
-        if !admitted {
+        if !self.object_admitted(object_id, space_id)? {
             return Ok(false);
         }
         if self.get_space(space_id)?.is_none() {
@@ -475,32 +345,8 @@ impl ScmReader for NativeScmReader<'_> {
         Ok(true)
     }
 
-    /// A verified `objects` row, as for chunks (`chunk_present_metadata`).
-    /// A writer's reader in a Store with an unreadable pack also needs a
-    /// readable copy (council s18 r1).
     fn tree_present_metadata(&self, id: &layrs_core::scm::TreeId) -> Result<bool> {
-        if self.unproven_copy(&StoreObjectId::Tree(id.clone()))? {
-            return Ok(false);
-        }
-        // Format 8: a registered copy, as for content.
-        if !self.cas.object_projections() {
-            let id = StoreObjectId::Tree(id.clone());
-            let catalog = self.catalog()?;
-            return match &self.horizon {
-                Some(horizon) => catalog.contains_before(&id, self.positive, horizon),
-                None => catalog.contains_with(&id, self.positive),
-            }
-            .map_err(cas_read_error);
-        }
-        let connection = self.connection()?;
-        let mut statement = connection
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM objects                  WHERE object_id = ?1 AND object_kind = 'tree' AND verified = 1)",
-            )
-            .map_err(sqlite_backend)?;
-        statement
-            .query_row([StoreObjectId::Tree(id.clone()).as_str()], |row| row.get(0))
-            .map_err(sqlite_backend)
+        self.object_present(&StoreObjectId::Tree(id.clone()))
     }
 
     fn files_present_metadata(
@@ -533,24 +379,8 @@ impl ScmReader for NativeScmReader<'_> {
         Ok(!(self.positive && self.catalog_damaged()?))
     }
 
-    /// Installation verifies a chunk's bytes against its id before writing
-    /// its `verified` object row (`repository.rs` insert_object_rows), and
-    /// every read verifies them again; presence is answered from that row.
     fn chunk_present_metadata(&self, id: &layrs_core::scm::ChunkId) -> Result<bool> {
-        if self.compact() {
-            return self.chunk_present_compact(id);
-        }
-        let connection = self.connection()?;
-        let mut statement = connection
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM objects WHERE object_id = ?1 AND verified = 1)",
-            )
-            .map_err(sqlite_backend)?;
-        statement
-            .query_row([StoreObjectId::ChunkRaw(id.clone()).as_str()], |row| {
-                row.get(0)
-            })
-            .map_err(sqlite_backend)
+        self.object_present(&StoreObjectId::ChunkRaw(id.clone()))
     }
 
     fn object_admitted_metadata(
@@ -558,29 +388,7 @@ impl ScmReader for NativeScmReader<'_> {
         object_id: &StoreObjectId,
         space_id: &SpaceId,
     ) -> Result<bool> {
-        if self.cas.bitmap_admitted(object_id.kind()) {
-            return self.content_admitted_compact(object_id, space_id);
-        }
-        // An admission row proves an object was admitted, not that a copy
-        // is still readable: a writer in a Store with an unreadable pack
-        // carries it again (council s18 r1).
-        if self.unproven_copy(object_id)? {
-            return Ok(false);
-        }
-        let connection = self.connection()?;
-        let mut statement = connection
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM space_object_admissions AS a \
-                 JOIN objects AS o ON o.object_id = a.object_id \
-                 WHERE a.object_id = ?1 AND a.space_id = ?2)",
-            )
-            .map_err(sqlite_backend)?;
-        statement
-            .query_row(
-                rusqlite::params![object_id.as_str(), space_id.as_str()],
-                |row| row.get(0),
-            )
-            .map_err(sqlite_backend)
+        self.object_admitted(object_id, space_id)
     }
 
     fn is_step_ancestor(&self, ancestor: &StepId, descendant: &StepId) -> Result<bool> {
@@ -589,9 +397,8 @@ impl ScmReader for NativeScmReader<'_> {
         }
         let descendant = match self.get_step(descendant)? {
             Some(value) => value,
-            // A writer's reader (council s17, B1a) cannot tell a Step it
-            // cannot read from one that is not there: never "not an
-            // ancestor" from it (council s18 r1).
+            // A writer's reader cannot tell a Step it cannot read from one
+            // that is not there: never "not an ancestor" from it.
             None if self.positive => {
                 return Err(corruption(format!(
                     "Step DAG references Step {descendant} that cannot be read"
@@ -694,35 +501,19 @@ impl ScmReader for NativeScmReader<'_> {
     }
 
     fn actor_exists(&self, id: &ActorId) -> Result<bool> {
-        if self.identities.actor_exists(id) {
+        if self.identities.actor_exists(id) || self.history_names("actor", id.as_str())? {
             return Ok(true);
         }
-        // Format 8: the history's actors are in `history_identities`.
-        let history = if self.history_in_packs() {
-            "SELECT 'identity', identity_id FROM history_identities \
-                    WHERE identity_kind = 'actor' AND identity_id = ?1"
-        } else {
-            "SELECT 'operation', operation_id FROM operations WHERE actor_id = ?1 \
-             UNION ALL SELECT 'observation', observation_id FROM step_observations WHERE actor_id = ?1"
-        };
         let sources = self.tagged_ids(
-            &format!("{history} \
-             UNION ALL SELECT 'marker', marker_id FROM markers WHERE json_extract(payload_json, '$.createdBy') = ?1 \
+            "SELECT 'marker', marker_id FROM markers WHERE json_extract(payload_json, '$.createdBy') = ?1 \
              UNION ALL SELECT 'release', release_id FROM releases WHERE json_extract(payload_json, '$.createdBy') = ?1 \
              UNION ALL SELECT 'publication', release_publication_id FROM release_publications \
                        WHERE json_extract(payload_json, '$.publishedBy') = ?1 \
-             ORDER BY 1, 2"),
+             ORDER BY 1, 2",
             id.as_str(),
         )?;
         for (kind, source) in sources {
             let matches = match kind.as_str() {
-                "identity" => source == id.as_str(),
-                "operation" => self
-                    .get_operation(&OperationId::parse(source).map_err(core_corruption)?)?
-                    .is_some_and(|value| value.actor_id() == Some(id)),
-                "observation" => self
-                    .get_step_observation(&ObservationId::parse(source).map_err(core_corruption)?)?
-                    .is_some_and(|value| value.actor_id() == Some(id)),
                 "marker" => self
                     .get_marker(&MarkerId::parse(source).map_err(core_corruption)?)?
                     .is_some_and(|value| value.created_by() == Some(id)),
@@ -744,42 +535,20 @@ impl ScmReader for NativeScmReader<'_> {
     }
 
     fn device_exists(&self, id: &DeviceId) -> Result<bool> {
-        if self.identities.device_exists(id) {
+        if self.identities.device_exists(id) || self.history_names("device", id.as_str())? {
             return Ok(true);
         }
-        let history = if self.history_in_packs() {
-            "SELECT 'identity', identity_id FROM history_identities \
-                    WHERE identity_kind = 'device' AND identity_id = ?1"
-        } else {
-            "SELECT 'operation', operation_id FROM operations WHERE device_id = ?1 \
-             UNION ALL SELECT 'observation', observation_id FROM step_observations WHERE device_id = ?1"
-        };
-        let sources = self.tagged_ids(
-            &format!(
-                "{history} \
-             UNION ALL SELECT 'publication', release_publication_id FROM release_publications \
-                       WHERE json_extract(payload_json, '$.deviceId') = ?1 \
-             ORDER BY 1, 2"
-            ),
+        let publications = self.tagged_ids(
+            "SELECT 'publication', release_publication_id FROM release_publications \
+             WHERE json_extract(payload_json, '$.deviceId') = ?1 ORDER BY 2",
             id.as_str(),
         )?;
-        for (kind, source) in sources {
-            let matches = match kind.as_str() {
-                "identity" => source == id.as_str(),
-                "operation" => self
-                    .get_operation(&OperationId::parse(source).map_err(core_corruption)?)?
-                    .is_some_and(|value| value.device_id() == Some(id)),
-                "observation" => self
-                    .get_step_observation(&ObservationId::parse(source).map_err(core_corruption)?)?
-                    .is_some_and(|value| value.device_id() == Some(id)),
-                "publication" => self
-                    .get_release_publication(
-                        &ReleasePublicationId::parse(source).map_err(core_corruption)?,
-                    )?
-                    .is_some_and(|value| value.device_id() == Some(id)),
-                _ => return Err(corruption("unknown Device source kind")),
-            };
-            if matches {
+        for (_, publication) in publications {
+            let publication = ReleasePublicationId::parse(publication).map_err(core_corruption)?;
+            if self
+                .get_release_publication(&publication)?
+                .is_some_and(|value| value.device_id() == Some(id))
+            {
                 return Ok(true);
             }
         }
@@ -853,35 +622,17 @@ impl ScmReader for NativeScmReader<'_> {
     }
 
     fn initializer_in_space(&self, space_id: &SpaceId) -> Result<Option<Operation>> {
-        let connection = self.connection()?;
-        // Format 8: one row per Space, complete beside any unreadable pack.
-        let sql = if self.history_in_packs() {
-            "SELECT operation_id FROM space_initializers WHERE space_id = ?1 LIMIT 2"
-        } else {
-            "SELECT operation_id FROM operations \
-                 WHERE (space_id = ?1 AND operation_kind = 'initialize') \
-                    OR (space_id = ?1 \
-                        AND json_extract(payload_json, '$.kind') = 'initialize') \
-                    OR (json_extract(payload_json, '$.spaceId') = ?1 \
-                        AND operation_kind = 'initialize') \
-                    OR (json_extract(payload_json, '$.spaceId') = ?1 \
-                        AND json_extract(payload_json, '$.kind') = 'initialize') \
-                 ORDER BY operation_id LIMIT 2"
-        };
-        let mut statement = connection.prepare(sql).map_err(sqlite_backend)?;
-        let ids = statement
-            .query_map([space_id.as_str()], |row| row.get::<_, String>(0))
-            .map_err(sqlite_backend)?
-            .collect::<std::result::Result<Vec<_>, _>>()
+        // One row per Space, complete beside any unreadable pack.
+        let id: Option<String> = self
+            .connection()?
+            .query_row(
+                "SELECT operation_id FROM space_initializers WHERE space_id = ?1",
+                [space_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
             .map_err(sqlite_backend)?;
-        drop(statement);
-        drop(connection);
-        if ids.len() > 1 {
-            return Err(corruption(format!(
-                "Space {space_id} has multiple durable Initialize Operations"
-            )));
-        }
-        let Some(id) = ids.into_iter().next() else {
+        let Some(id) = id else {
             return Ok(None);
         };
         let id = OperationId::parse(id).map_err(core_corruption)?;

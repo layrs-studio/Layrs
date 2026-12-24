@@ -91,13 +91,10 @@ impl NativeWorkspace {
     /// metadata is refused by init; it is never migrated or removed.
     pub fn initialize(root: impl AsRef<Path>, name: &str) -> Result<Self> {
         let root = std::path::absolute(root)?;
-        // The format is read once: the first capture runs before the Store
-        // exists, and must match it.
-        let format = scm_v1::creation_format_version();
         let (identity, snapshot, proven, entries) =
             super::filesystem::capture_checkout_streaming_indexed(
                 &root,
-                SnapshotLimits::streaming().with_whole_files(scm_v1::keeps_whole_files(format)),
+                SnapshotLimits::streaming(),
             )?;
         let root_tree = snapshot.root_tree_id().clone();
         let stamp = MutationStamp::fresh()?;
@@ -143,8 +140,8 @@ impl NativeWorkspace {
         // The Store this call creates holds no Step until the first capture
         // is accepted: on any failure it is removed, so the folder is as it
         // was. An existing `.layrs` is never touched, nor one that replaced
-        // this call's own meanwhile (council s21 r1).
-        let identity = match scm_v1::init_with_format(&store_path, store_id.clone(), format) {
+        // this call's own meanwhile.
+        let identity = match scm_v1::init(&store_path, store_id.clone()) {
             Ok(store) => {
                 drop(store);
                 layrs_store_local::scm_v1::checkout::CheckoutReader::open(&store_path, None)
@@ -193,7 +190,6 @@ impl NativeWorkspace {
                 .ok()?
                 .file_record_refs()
                 .ok()
-                .flatten()
         });
         scm_v1::projection_cache::save(
             &store_root,
@@ -700,7 +696,7 @@ impl NativeWorkspace {
             let reader = NativeScmReader::new(&store)?;
             // Derived data only: without them, the new projection names its
             // files by id.
-            let refs = reader.file_record_refs().ok().flatten();
+            let refs = reader.file_record_refs().ok();
             // An unreadable registered pack: an unchanged capture still
             // builds what it read, for the recovery batch (council s17, B1a).
             let damaged = reader.catalog_damaged()?;

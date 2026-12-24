@@ -5,8 +5,6 @@ impl Context<'_> {
         const TABLES: &[(&str, &str, &str)] = &[
             ("spaces", "space_id", "spaceId"),
             ("layers", "layer_id", "layerId"),
-            ("step_observations", "observation_id", "observationId"),
-            ("operations", "operation_id", "operationId"),
             ("worktrees", "worktree_id", "worktreeId"),
             ("markers", "marker_id", "markerId"),
             ("releases", "release_id", "releaseId"),
@@ -109,12 +107,6 @@ impl Context<'_> {
                 "layer_id",
                 "parentLayerIds",
             )),
-            "operations" => Some((
-                "operation_parents",
-                "parent_operation_id",
-                "operation_id",
-                "parentOperationIds",
-            )),
             "markers" => Some(("marker_proofs", "proof_id", "marker_id", "proofIds")),
             "releases" => Some(("release_proofs", "proof_id", "release_id", "proofIds")),
             _ => None,
@@ -140,69 +132,6 @@ impl Context<'_> {
                 &format!("projection differs from canonical {field}"),
             );
         }
-        if table == "operations" {
-            self.compare_operation_rewrites(id, payload)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn compare_operation_rewrites(
-        &mut self,
-        id: &str,
-        payload: &serde_json::Value,
-    ) -> Result<(), FsckError> {
-        let rewrites = payload
-            .get("rewriteMap")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten();
-        let expected_sources: Vec<_> = rewrites
-            .clone()
-            .filter_map(|rewrite| rewrite.get("oldStepId")?.as_str())
-            .map(str::to_owned)
-            .collect();
-        let expected_targets: Vec<_> = rewrites
-            .flat_map(|rewrite| {
-                let old = rewrite
-                    .get("oldStepId")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
-                rewrite
-                    .get("newStepIds")
-                    .and_then(serde_json::Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(move |new| format!("{old}:{new}"))
-            })
-            .collect();
-        let projected_sources = query_strings(
-            self.connection,
-            "SELECT old_step_id FROM operation_rewrites WHERE operation_id=?1 ORDER BY ordinal",
-            id,
-        )?;
-        let projected_targets = query_strings(
-            self.connection,
-            "SELECT r.old_step_id || ':' || t.new_step_id
-             FROM operation_rewrites r JOIN operation_rewrite_targets t
-               ON t.operation_id=r.operation_id AND t.old_step_id=r.old_step_id
-             WHERE r.operation_id=?1 ORDER BY r.ordinal, t.ordinal",
-            id,
-        )?;
-        if projected_sources != expected_sources {
-            self.projection_divergence(
-                "operation_rewrites",
-                id,
-                "projection differs from canonical rewriteMap sources",
-            );
-        }
-        if projected_targets != expected_targets {
-            self.projection_divergence(
-                "operation_rewrite_targets",
-                id,
-                "projection differs from canonical rewriteMap targets",
-            );
-        }
         Ok(())
     }
 
@@ -217,14 +146,6 @@ impl Context<'_> {
                 ("space_id", "spaceId"),
                 ("layer_kind", "kind"),
                 ("layer_status", "status"),
-            ],
-            "operations" => &[
-                ("space_id", "spaceId"),
-                ("resulting_view_id", "resultingViewId"),
-                ("operation_kind", "kind"),
-                ("actor_id", "actorId"),
-                ("device_id", "deviceId"),
-                ("created_at", "createdAt"),
             ],
             "worktrees" => &[
                 ("store_id", "storeId"),
@@ -251,27 +172,15 @@ impl Context<'_> {
                 ("operation_id", "operationId"),
                 ("published_at", "publishedAt"),
             ],
-            "step_observations" => &[
-                ("step_id", "stepId"),
-                ("space_id", "spaceId"),
-                ("operation_id", "operationId"),
-                ("worktree_id", "worktreeId"),
-                ("actor_id", "actorId"),
-                ("device_id", "deviceId"),
-                ("observed_at", "observedAt"),
-                ("capture_reason", "captureReason"),
-            ],
             _ => &[],
         };
         let id_column = match table {
             "spaces" => "space_id",
             "layers" => "layer_id",
-            "operations" => "operation_id",
             "worktrees" => "worktree_id",
             "markers" => "marker_id",
             "releases" => "release_id",
             "release_publications" => "release_publication_id",
-            "step_observations" => "observation_id",
             _ => return Ok(()),
         };
         for (column, field) in comparisons {

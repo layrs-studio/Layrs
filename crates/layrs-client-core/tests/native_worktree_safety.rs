@@ -1,8 +1,10 @@
+mod stored_object;
 mod worktree_support;
 use layrs_client_core::native_scm::*;
 use layrs_store::scm::StoreObjectId;
 use layrs_store_local::scm_v1::{self, materialize::NoMaterializationFaults};
 use std::{fs, io, path::Path};
+use stored_object::stored_object;
 
 #[test]
 fn metadata_directory_copy_is_rejected_by_open_workspace_and_locator() {
@@ -634,16 +636,9 @@ fn secondary_audit_resolves_registered_identity_when_selected_view_is_corrupt() 
     let secondary = fixture.secondary(&primary);
     let root = secondary.checkout_root().unwrap();
     let view = secondary.state().unwrap().view.id().clone();
-    let store = secondary.open_store().unwrap();
-    let path = scm_v1::NativeCas::open(&store)
-        .unwrap()
-        .object_path(&StoreObjectId::RepositoryView(view.clone()))
+    stored_object(secondary.store_root(), &StoreObjectId::RepositoryView(view))
+        .flip_stored_byte()
         .unwrap();
-    drop(store);
-    if damage_compact_object(secondary.store_root(), &StoreObjectId::RepositoryView(view)).is_none()
-    {
-        fs::write(path, b"corrupt selected View").unwrap();
-    }
     assert!(NativeWorkspace::open(&root).is_err());
     assert_eq!(
         NativeWorkspace::resolve_store_for_audit(&root).unwrap(),
@@ -722,28 +717,4 @@ fn different_volume_is_rejected_before_locator_even_for_an_empty_step() {
     assert!(fs::read_dir(&root).unwrap().next().is_none());
     assert_eq!(primary.list_worktrees().unwrap().len(), 1);
     fs::remove_dir(&root).unwrap();
-}
-
-/// Format 6 (ADR 0028) stores objects in compressed pack v2 blocks rather
-/// than one loose file each: this damages `object`'s stored bytes by
-/// flipping one byte of the block that holds it (every record of that block
-/// then fails verification) and returns that pack. `None` for other formats,
-/// whose tests damage the loose file as before.
-fn damage_compact_object(
-    store_root: &std::path::Path,
-    object: &layrs_store::scm::StoreObjectId,
-) -> Option<std::path::PathBuf> {
-    let store = layrs_store_local::scm_v1::open(store_root).unwrap();
-    if store.format_version() < layrs_store_local::scm_v1::COMPACT_FORMAT_VERSION {
-        return None;
-    }
-    let location = layrs_store_local::scm_v1::NativeCas::open(&store)
-        .unwrap()
-        .locate(object)
-        .unwrap()
-        .unwrap();
-    drop(store);
-    // A pack file or an inline pack image (council s7 Q1).
-    location.flip_stored_byte().unwrap();
-    Some(location.path().to_path_buf())
 }

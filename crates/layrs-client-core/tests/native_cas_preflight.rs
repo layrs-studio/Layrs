@@ -84,7 +84,6 @@ fn history(workspace: &NativeWorkspace) -> Vec<OperationId> {
 
 #[test]
 fn stale_independent_capture_installs_nothing_then_fresh_capture_preserves_both_histories() {
-    format_5_stores();
     let fixture = Fixture::new();
     let a = fixture.primary();
     let b = fixture.secondary(&a);
@@ -103,7 +102,7 @@ fn stale_independent_capture_installs_nothing_then_fresh_capture_preserves_both_
     let loser = prepare(&b);
     let digest = loser.batch().request_digest();
     let transaction = loser.batch().transaction_id().clone();
-    let chunk = Chunk::new(bytes_b.to_vec()).unwrap();
+    let chunk = Chunk::whole(bytes_b.to_vec()).unwrap();
     let descriptors: BTreeSet<_> = loser
         .batch()
         .canonical_objects()
@@ -223,8 +222,7 @@ fn stale_independent_capture_installs_nothing_then_fresh_capture_preserves_both_
         &a,
         &[base, winner.step_id().clone(), fresh.step_id().clone()],
     );
-    // Reconcile exact paths and lengths after the explicit recapture, without
-    // a cleanup pass or treating unindexed files as acceptable audit results.
+    // The explicit recapture leaves no file the Store does not register.
     let store = a.open_store().unwrap();
     let database = a.store_root().join("metadata/layrs.sqlite3");
     // Writers keep an empty WAL file between sessions: no frame remains.
@@ -237,36 +235,22 @@ fn stale_independent_capture_installs_nothing_then_fresh_capture_preserves_both_
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
     )
     .unwrap();
-    let indexed: BTreeMap<String, u64> = connection
-        .prepare("SELECT storage_path,byte_length FROM objects")
+    let registered: BTreeSet<String> = connection
+        .prepare(
+            "SELECT 'packs/' || name FROM cas_packs WHERE stored_inline=0
+             UNION ALL SELECT 'loose:' || hex(object_id) FROM loose_objects",
+        )
         .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_map([], |row| row.get(0))
         .unwrap()
         .collect::<std::result::Result<_, _>>()
         .unwrap();
-    let physical: BTreeMap<String, u64> = inventory(&a.store_root().join("objects"))
+    let physical: BTreeSet<String> = inventory(&a.store_root().join("objects"))
         .into_iter()
-        .filter_map(|(path, bytes)| {
-            bytes.map(|bytes| {
-                (
-                    format!("objects/{}", path.to_string_lossy().replace('\\', "/")),
-                    bytes.len() as u64,
-                )
-            })
-        })
+        .filter(|(_, bytes)| bytes.is_some())
+        .map(|(path, _)| path.to_string_lossy().replace('\\', "/"))
         .collect();
-    assert_eq!(physical, indexed);
+    assert_eq!(physical, registered);
     drop(connection);
     drop(store);
-}
-
-/// These tests read format 5 internals (each object's loose file and
-/// `objects.storage_path`): their Stores are format 5 whatever
-/// `LAYRS_STORE_FORMAT` the suite runs with (format 6 is covered by
-/// layrs-store-local `scm_format6.rs`). Every test of this binary calls this
-/// before touching a Store; the variable is set once, the other tests
-/// waiting for it, so no test reads the environment while it changes.
-fn format_5_stores() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| std::env::set_var("LAYRS_STORE_FORMAT", "5"));
 }

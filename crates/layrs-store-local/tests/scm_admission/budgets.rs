@@ -231,70 +231,16 @@ fn hostile_file_id_manifest_scan_stops_at_the_explicit_admission_budget() {
         })
         .collect();
 
-    let exclusive = open_exclusive(&root).unwrap();
-    let cas = NativeCas::open_exclusive(&exclusive).unwrap();
-    let mut rows = Vec::new();
-    for manifest in &manifests {
-        let outcome = cas
-            .put(&CanonicalObject::FileManifest(manifest.clone()))
-            .unwrap();
-        rows.push((
-            manifest.clone(),
-            outcome
-                .path
-                .strip_prefix(&root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/"),
-            outcome.bytes_len,
-        ));
-    }
-    drop(cas);
-    drop(exclusive);
-    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    for (manifest, path, bytes_len) in rows {
-        connection
-            .execute(
-                "INSERT INTO objects VALUES (?1, 'file_manifest', ?2, ?3, 1, 0)",
-                params![
-                    manifest.id().as_str(),
-                    path,
-                    i64::try_from(bytes_len).unwrap()
-                ],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO file_manifests VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    manifest.id().as_str(),
-                    manifest.file_id().as_str(),
-                    i64::try_from(manifest.byte_length()).unwrap(),
-                    json(manifest.chunking())
-                ],
-            )
-            .unwrap();
-        let entry = &manifest.chunks()[0];
-        connection
-            .execute(
-                "INSERT INTO file_manifest_chunks VALUES (?1, 0, ?2, ?3, ?4)",
-                params![
-                    manifest.id().as_str(),
-                    entry.chunk_id().as_str(),
-                    i64::try_from(entry.offset()).unwrap(),
-                    i64::try_from(entry.byte_length()).unwrap()
-                ],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO object_edges VALUES (?1, ?2, 'manifest_chunk', 0)",
-                params![manifest.id().as_str(), entry.chunk_id().as_str()],
-            )
-            .unwrap();
-    }
-    checkpoint(&connection);
-    drop(connection);
+    plant(
+        &root,
+        "manifests-of-one-file",
+        manifests
+            .into_iter()
+            .map(CanonicalObject::FileManifest)
+            .collect(),
+        vec![],
+        vec![],
+    );
 
     let store = open(&root).unwrap();
     let reader = NativeScmReader::new(&store).unwrap();
@@ -329,74 +275,24 @@ fn chunk_durable_size_is_budgeted_and_checked_before_any_chunk_cas_read() {
     )
     .unwrap();
 
-    let exclusive = open_exclusive(&root).unwrap();
-    let cas = NativeCas::open_exclusive(&exclusive).unwrap();
-    let chunk_outcome = cas
-        .put(&CanonicalObject::ChunkRaw(large_chunk.clone()))
-        .unwrap();
-    let manifest_outcome = cas
-        .put(&CanonicalObject::FileManifest(forged_manifest.clone()))
-        .unwrap();
-    drop(cas);
-    drop(exclusive);
-
-    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    for (outcome, kind) in [
-        (&chunk_outcome, "chunk_raw"),
-        (&manifest_outcome, "file_manifest"),
-    ] {
-        connection
-            .execute(
-                "INSERT INTO objects VALUES (?1, ?2, ?3, ?4, 1, 0)",
-                params![
-                    outcome.object_id.as_str(),
-                    kind,
-                    outcome
-                        .path
-                        .strip_prefix(&root)
-                        .unwrap()
-                        .to_string_lossy()
-                        .replace('\\', "/"),
-                    i64::try_from(outcome.bytes_len).unwrap()
-                ],
-            )
-            .unwrap();
-    }
-    connection
-        .execute(
-            "INSERT INTO file_availability VALUES (?1, 'present', 0)",
-            [forged_manifest.file_id().as_str()],
-        )
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO file_manifests VALUES (?1, ?2, 1, ?3)",
-            params![
-                forged_manifest.id().as_str(),
-                forged_manifest.file_id().as_str(),
-                json(forged_manifest.chunking())
-            ],
-        )
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO file_manifest_chunks VALUES (?1, 0, ?2, 0, 1)",
-            params![forged_manifest.id().as_str(), large_chunk.id().as_str()],
-        )
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO object_edges VALUES (?1, ?2, 'manifest_chunk', 0)",
-            params![forged_manifest.id().as_str(), large_chunk.id().as_str()],
-        )
-        .unwrap();
-    checkpoint(&connection);
-    drop(connection);
-
-    // If either path attempted to read the Chunk CAS, this sabotage would
-    // surface as corruption from `NativeCas::read` instead of the preflight
-    // decision asserted below.
-    fs::write(&chunk_outcome.path, b"sabotaged chunk CAS").unwrap();
+    let large_id = StoreObjectId::ChunkRaw(large_chunk.id().clone());
+    plant(
+        &root,
+        "large-chunk",
+        vec![CanonicalObject::ChunkRaw(large_chunk)],
+        vec![],
+        vec![],
+    );
+    plant(
+        &root,
+        "forged-manifest",
+        vec![CanonicalObject::FileManifest(forged_manifest.clone())],
+        vec![],
+        vec![],
+    );
+    // A read of the chunk's bytes would surface as corruption instead of the
+    // preflight decision asserted below.
+    located(&root, &large_id).flip_stored_byte().unwrap();
     let store = open(&root).unwrap();
     let reader = NativeScmReader::new(&store).unwrap();
     let budget_error = reader
@@ -408,11 +304,7 @@ fn chunk_durable_size_is_budgeted_and_checked_before_any_chunk_cas_read() {
         .file_availability_with_budget(forged_manifest.file_id(), 8, 1024 * 1024, 1, 1)
         .unwrap_err();
     assert_eq!(mismatch.code(), "corruption");
-    assert!(
-        mismatch
-            .to_string()
-            .contains("objects.byte_length for Chunk")
-    );
+    assert!(mismatch.to_string().contains("registered length of Chunk"));
     drop(reader);
     drop(store);
     cleanup(&root);

@@ -93,33 +93,17 @@ impl InstallFaults for StopAfterJournal {
     }
 }
 
-/// Every complete Store format the native reader reads routes as a
-/// complete checkout, the newest included (council s16 r3: format 7 was
-/// refused as unsupported).
 #[test]
-fn every_readable_complete_store_format_routes_as_complete() {
-    let fixture = TempDir::new("routing");
-    for version in [
-        layrs_store_local::scm_v1::FORMAT_VERSION,
-        layrs_store_local::scm_v1::PACKED_FORMAT_VERSION,
-        layrs_store_local::scm_v1::COMPACT_FORMAT_VERSION,
-        layrs_store_local::scm_v1::WHOLE_FILES_FORMAT_VERSION,
-    ] {
-        let root = fixture.directory(&format!("format-{version}"));
-        let opened = layrs_store_local::scm_v1::init_with_format(
+fn a_complete_store_routes_as_a_complete_checkout() {
+    let root = TempDir::new("routing").directory("complete");
+    drop(
+        layrs_store_local::scm_v1::init(
             root.join(".layrs"),
-            StoreId::parse(format!("store:routing-{version}")).unwrap(),
-            version,
+            StoreId::parse("store:routing").unwrap(),
         )
-        .unwrap();
-        assert_eq!(opened.format_version(), version);
-        drop(opened);
-        assert_eq!(
-            checkout_kind(&root).unwrap(),
-            "complete",
-            "format {version}"
-        );
-    }
+        .unwrap(),
+    );
+    assert_eq!(checkout_kind(&root).unwrap(), "complete");
 }
 
 #[test]

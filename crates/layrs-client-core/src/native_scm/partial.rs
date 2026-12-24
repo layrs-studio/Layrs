@@ -1,5 +1,6 @@
 //! Explicit partial-Store routing. Complete Workspaces never receive missing objects.
 use layrs_store_local::projection::{ProjectionStore, RecoveryBinding};
+use layrs_store_local::scm_v1;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{io::Read, path::Path};
@@ -109,10 +110,7 @@ pub fn checkout_kind(root: impl AsRef<Path>) -> Result<&'static str, String> {
         return Err("invalid_store_format: wrong magic".into());
     }
     match marker["formatVersion"].as_u64() {
-        // Every complete Store format the native reader reads (2, 5 with
-        // packs, ADR 0026; 6 and 7 compact, ADR 0028): one list, so a new
-        // format is never refused here (council s16 r3).
-        Some(version) if layrs_store_local::scm_v1::supported_format(version) => Ok("complete"),
+        Some(version) if version == u64::from(scm_v1::FORMAT_VERSION) => Ok("complete"),
         Some(3) => Ok("projection"),
         Some(4) => {
             // A family marker alone is not a checkout. Validate the locator,
@@ -121,7 +119,11 @@ pub fn checkout_kind(root: impl AsRef<Path>) -> Result<&'static str, String> {
                 .map_err(|error| format!("invalid_partial_worktree: {error}"))?;
             Ok("projection")
         }
-        _ => Err("unsupported_store_format: explicit migration required".into()),
+        Some(version) => Err(format!(
+            "unsupported_store_format: {}",
+            scm_v1::other_format_message(version)
+        )),
+        None => Err("invalid_store_format: no format version".into()),
     }
 }
 

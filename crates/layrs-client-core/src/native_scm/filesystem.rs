@@ -30,8 +30,7 @@ fn capture_checkout_tracked(
     limits: SnapshotLimits,
     tracked: &std::collections::BTreeSet<String>,
 ) -> Result<(String, PreparedSnapshot)> {
-    let checkout =
-        CheckoutReader::open(root, expected_identity)?.with_whole_files(limits.whole_files);
+    let checkout = CheckoutReader::open(root, expected_identity)?;
     let captured = checkout.capture_tracked(
         CheckoutLimits {
             max_entries: limits.max_entries,
@@ -68,7 +67,7 @@ pub(super) fn capture_checkout_streaming_indexed(
     Vec<CheckoutProjectionEntry>,
 )> {
     use scm_v1::change_index::{IndexEntry, StatKey};
-    let checkout = CheckoutReader::open(root, None)?.with_whole_files(limits.whole_files);
+    let checkout = CheckoutReader::open(root, None)?;
     let mut chunks = super::snapshot::SnapshotChunkSpool::new()?;
     let verified_at = scm_v1::change_index::now();
     // A first capture only records content: one stable pass (council r5, D4).
@@ -130,8 +129,7 @@ pub(super) fn capture_checkout_streaming_known(
     expected: Option<&[CheckoutProjectionEntry]>,
     cache: Option<&Path>,
 ) -> Result<(String, PreparedSnapshot)> {
-    let checkout =
-        CheckoutReader::open(root, expected_identity)?.with_whole_files(limits.whole_files);
+    let checkout = CheckoutReader::open(root, expected_identity)?;
     let mut chunks = super::snapshot::SnapshotChunkSpool::new()?;
     let (entries, manifests) = checkout.capture_streaming_expecting(
         CheckoutLimits {
@@ -170,7 +168,6 @@ impl super::NativeWorkspace {
         state: &super::WorkspaceState,
         limits: SnapshotLimits,
     ) -> Result<(String, PreparedSnapshot)> {
-        let limits = limits.with_whole_files(limits.whole_files || self.client.whole_files());
         let base = self.read_step_projection(&super::references::base_step(state)?)?;
         // Loaded before hashing; no Store lock is held during the scan. Only
         // the base files' chunks: unchanged content is what a capture re-reads.
@@ -298,7 +295,6 @@ impl super::NativeWorkspace {
             Some(state.worktree.filesystem_identity()),
         )?
         .with_listings(listings)
-        .with_whole_files(limits.whole_files || self.client.whole_files())
         // The base Step's Tree is admitted to this Space, so its files are.
         // What is read goes back in beside an unreadable pack, and with an
         // empty index (`step --full`).
@@ -445,7 +441,6 @@ impl super::NativeWorkspace {
         state: &super::WorkspaceState,
         limits: SnapshotLimits,
     ) -> Result<(String, PreparedSnapshot)> {
-        let limits = limits.with_whole_files(limits.whole_files || self.client.whole_files());
         let tracked = self
             .read_step_files(&super::references::base_step(state)?)?
             .into_iter()

@@ -620,7 +620,7 @@ pub fn apply_checkout_with_sources_bound_metadata(
         let whole = super::repository::whole_external_chunks(
             batch,
             sources.chunks,
-            cas.compact_catalog().filter(|_| store.whole_files()),
+            cas.catalog().map_err(io::Error::other)?,
         );
         let source = std::cell::RefCell::new(&mut sources.read_chunk);
         let resolve = |id: &layrs_core::scm::ChunkId| {

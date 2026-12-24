@@ -1,9 +1,12 @@
+mod stored_object;
 mod temp_dir;
 
 use layrs_client_core::native_scm::*;
-use layrs_core::scm::{OperationKind, StoreId};
+use layrs_core::scm::{Chunk, OperationKind, StoreId};
+use layrs_store::scm::StoreObjectId;
 use layrs_store_local::scm_v1;
 use std::{fs, path::PathBuf};
+use stored_object::stored_object;
 use temp_dir::TempDir;
 
 struct Checkout(TempDir);
@@ -107,40 +110,15 @@ fn repeated_file_content_keeps_each_path_and_is_revalidated_on_later_reads() {
     assert_eq!(fs::read(checkout.0.join("copy")).unwrap(), b"hello\0world");
     assert_eq!(fs::read(checkout.0.join("hello")).unwrap(), b"hello\0world");
     // A later read must not trust a process-global cache of previously valid CAS.
-    let shared = layrs_store::scm::StoreObjectId::ChunkRaw(
-        stored_chunk(workspace.store_root(), b"hello\0world")
-            .id()
-            .clone(),
-    );
-    let compact = damage_compact_object(workspace.store_root(), &shared).is_some();
-    let mut pending = if compact {
-        Vec::new()
-    } else {
-        vec![workspace.store_root().join("objects")]
-    };
-    while let Some(directory) = pending.pop() {
-        for entry in fs::read_dir(directory).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_type().unwrap().is_dir() {
-                pending.push(entry.path());
-            } else if entry
-                .path()
-                .components()
-                .any(|part| part.as_os_str() == "chunk_raw")
-            {
-                fs::write(entry.path(), b"tampered").unwrap();
-            }
-        }
-    }
+    let shared = Chunk::whole(b"hello\0world".to_vec()).unwrap();
+    stored_object(
+        workspace.store_root(),
+        &StoreObjectId::ChunkRaw(shared.id().clone()),
+    )
+    .flip_stored_byte()
+    .unwrap();
     assert!(workspace.read_step_files(marker.target_step_id()).is_err());
-    // Projections carry metadata only; every use that writes bytes re-verifies
-    // them, so a restore needing the tampered content refuses before writing.
-    // Format 6: this Step's Trees share the damaged block (ADR 0028: one
-    // damaged byte fails its whole block), so its projection fails as well.
-    let projection = workspace.read_step_projection(marker.target_step_id());
-    if !compact {
-        projection.unwrap();
-    }
+    // A restore needing the tampered content refuses before writing.
     fs::write(checkout.0.join("copy"), b"edited after tamper").unwrap();
     assert!(workspace
         .restore_step(marker.target_step_id(), None)
@@ -546,41 +524,4 @@ fn native_diff_preserves_newlines_and_distinguishes_empty_from_absence() {
     assert_eq!(empty.after_bytes, Some(0));
     assert!(changes.iter().find(|c| c.path == "binary").unwrap().binary);
     assert_eq!(workspace.operations(100).unwrap().len(), 1);
-}
-
-/// The chunk a Store keeps for small `content`: one `whole` chunk named by
-/// its FileId in format 7 (council s13 Q5), else its v1 chunk.
-fn stored_chunk(store_root: &std::path::Path, content: &[u8]) -> layrs_core::scm::Chunk {
-    if layrs_store_local::scm_v1::open(store_root)
-        .unwrap()
-        .whole_files()
-    {
-        layrs_core::scm::Chunk::whole(content.to_vec()).unwrap()
-    } else {
-        layrs_core::scm::Chunk::new(content.to_vec()).unwrap()
-    }
-}
-
-/// Format 6 (ADR 0028) stores objects in compressed pack v2 blocks rather
-/// than one loose file each: this damages `object`'s stored bytes by
-/// flipping one byte of the block that holds it (every record of that block
-/// then fails verification) and returns that pack. `None` for other formats,
-/// whose tests damage the loose file as before.
-fn damage_compact_object(
-    store_root: &std::path::Path,
-    object: &layrs_store::scm::StoreObjectId,
-) -> Option<std::path::PathBuf> {
-    let store = layrs_store_local::scm_v1::open(store_root).unwrap();
-    if store.format_version() < layrs_store_local::scm_v1::COMPACT_FORMAT_VERSION {
-        return None;
-    }
-    let location = layrs_store_local::scm_v1::NativeCas::open(&store)
-        .unwrap()
-        .locate(object)
-        .unwrap()
-        .unwrap();
-    drop(store);
-    // A pack file or an inline pack image (council s7 Q1).
-    location.flip_stored_byte().unwrap();
-    Some(location.path().to_path_buf())
 }

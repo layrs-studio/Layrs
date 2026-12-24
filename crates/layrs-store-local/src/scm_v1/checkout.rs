@@ -40,9 +40,6 @@ pub struct CheckoutEntry {
 pub struct CheckoutReader {
     root: PathBuf,
     directory: PinnedDirectory,
-    /// Captures keep a file of 1 byte to 1 MiB as one `whole` chunk named
-    /// by its FileId (Store format 7, council s13 Q5).
-    whole_files: bool,
     /// The Store holds the content of the projection a capture expects.
     expected_stored: bool,
     /// Listings the first pass takes instead of listing those folders.
@@ -129,12 +126,6 @@ impl CheckoutReader {
         self
     }
 
-    /// Captures for a Store that keeps small files `whole` (format 7).
-    pub fn with_whole_files(mut self, whole_files: bool) -> Self {
-        self.whole_files = whole_files;
-        self
-    }
-
     pub fn open(root: impl AsRef<Path>, expected_identity: Option<&str>) -> io::Result<Self> {
         let root = std::path::absolute(root)?;
         if root.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -168,7 +159,6 @@ impl CheckoutReader {
         Ok(Self {
             root,
             directory,
-            whole_files: false,
             expected_stored: false,
             listings: None,
         })

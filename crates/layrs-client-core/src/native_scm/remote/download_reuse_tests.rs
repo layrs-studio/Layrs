@@ -520,8 +520,8 @@ fn admitted_small_delta_reuses_bytes_and_batches_exact_path_claims() {
     .unwrap();
     assert!(audit.is_clean(), "{:?}", audit.findings);
     assert!(!audit.is_truncated());
-    // A file the Store already holds (whole in format 7) is not stored again
-    // in the v1 form the server holds (council s16 r1).
+    // A file the Store already holds is not stored again in the form the
+    // server holds.
     {
         let store = fixture.workspace.open_store().unwrap();
         let reader = scm_v1::NativeScmReader::new(&store).unwrap();
@@ -890,46 +890,43 @@ fn local_corruption_and_changed_final_byte_fail_without_admission() {
         error.to_string()
     };
     // The user is told which object, and what to do about it.
-    let explained = |id: &StoreObjectId, error: String| {
-        for expected in [id.as_str(), "`layrs doctor`", "clone the project again"] {
-            assert!(error.contains(expected), "{id}: {error}");
+    let explained = |object: &str, error: String| {
+        for expected in [
+            &format!("own copy of object {object}"),
+            "`layrs doctor`",
+            "clone the project again",
+        ] {
+            assert!(error.contains(expected), "{expected}: {error}");
         }
     };
     fixture.state.lock().unwrap().corrupt_download = true;
     refused("download");
     fixture.state.lock().unwrap().corrupt_download = false;
-    let chunk = Chunk::new(bytes.clone()).unwrap();
-    let manifest =
-        FileManifest::from_chunks(ChunkingDescriptor::single(), std::slice::from_ref(&chunk))
-            .unwrap();
-    // A small file is kept as a chunk and its manifest, or `whole` (format 7).
-    let whole = ChunkId::parse(manifest.file_id().as_str()).unwrap();
-    let mut damaged = 0;
-    for id in [
-        StoreObjectId::ChunkRaw(chunk.id().clone()),
-        StoreObjectId::FileManifest(manifest.id().clone()),
-        StoreObjectId::ChunkRaw(whole),
-        StoreObjectId::Tree(folder),
-        StoreObjectId::Step(step),
+    // The Store keeps a small file whole; the server names it by a manifest.
+    let whole = Chunk::whole(bytes.clone()).unwrap();
+    let manifest = FileManifest::from_chunks(
+        layrs_core::scm::fixed_chunking(bytes.len() as u64),
+        &[Chunk::new(bytes.clone()).unwrap()],
+    )
+    .unwrap();
+    for (stored, named) in [
+        (
+            StoreObjectId::ChunkRaw(whole.id().clone()),
+            manifest.id().as_str(),
+        ),
+        // Small records share a block: another one may be read first.
+        (StoreObjectId::Tree(folder), "blake3:"),
+        (StoreObjectId::Step(step), "blake3:"),
     ] {
-        let located = {
+        let location = {
             let store = fixture.workspace.open_store().unwrap();
             let cas = scm_v1::cas::NativeCas::open(&store).unwrap();
-            cas.locate(&id).unwrap()
+            cas.locate(&stored).unwrap().unwrap()
         };
-        let Some(location) = located else { continue };
-        damaged += 1;
         location.flip_stored_byte().unwrap();
-        explained(&id, refused(&format!("corrupt {id}")));
+        explained(named, refused(&format!("corrupt {stored}")));
         location.flip_stored_byte().unwrap();
-        if let scm_v1::cas::CasLocation::Loose { path, .. } = &location {
-            let stored = std::fs::read(path).unwrap();
-            std::fs::remove_file(path).unwrap();
-            explained(&id, refused(&format!("missing {id}")));
-            std::fs::write(path, stored).unwrap();
-        }
     }
-    assert!(damaged >= 3);
     fixture.remote.receive(&fixture.workspace).unwrap();
     assert_eq!(std::fs::read(root.join("again/x.bin")).unwrap(), bytes);
 }

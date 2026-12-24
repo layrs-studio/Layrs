@@ -1,8 +1,7 @@
-//! Fresh local-store baseline for the native SCM model.
+//! The local Store of the native SCM model.
 //!
-//! This module is intentionally independent from the development V1/V2
-//! layout. Detection is read-only and initialization never imports, migrates,
-//! deletes, or rewrites an unsupported store.
+//! Detection is read-only, and initialization never imports, migrates,
+//! deletes or rewrites a Store it does not support.
 
 mod acquisition;
 pub use acquisition::{open_for_read_with_retry, open_for_registration_with_retry};
@@ -41,7 +40,7 @@ pub use admission::{CompositeAdmissionResolver, preflight_batch_budgets};
 pub use cas::{
     CasError, CasFaultInjector, CasFaultPoint, CasLocation, CasResult, CasScrubIssue,
     CasScrubReport, InstallOutcome, NativeCas, NativeCasAudit, NativeCasWriter, PackFileHold,
-    PreparedObject, PutItem,
+    PutItem,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use cas::{
@@ -61,16 +60,14 @@ pub use fsck::{
 };
 
 pub use format::{
-    COMPACT_FORMAT_VERSION, FORMAT_MAGIC, FORMAT_SCHEMA, FORMAT_VERSION, FormatMarker, FormatState,
-    HISTORY_FORMAT_VERSION, NEWEST_FORMAT_VERSION, NativeStoreError, NativeStoreInspection,
-    PACKED_FORMAT_VERSION, SharedReadLock, SharedReadLocks, WHOLE_FILES_FORMAT_VERSION,
-    creation_format_version, init, init_with_format, inspect, keeps_whole_files, open, open_audit,
-    open_exclusive, remove_owned_folder, supported_format,
+    FORMAT_MAGIC, FORMAT_SCHEMA, FORMAT_VERSION, FormatMarker, FormatState, NativeStoreError,
+    NativeStoreInspection, init, inspect, open, open_audit, open_exclusive, other_format_message,
+    remove_owned_folder,
 };
 pub use layout::{
     FORMAT_FILE_NAME, LOCK_FILE_NAME, METADATA_DIR_NAME, NativeStoreAudit, NativeStoreExclusive,
     NativeStoreLayout, NativeStoreOpen, OBJECTS_DIR_NAME, REPAIR_BACKUPS_DIR_NAME,
-    SQLITE_FILE_NAME, STAGING_DIR_NAME, STAGING_LEASE_FILE_NAME,
+    SQLITE_FILE_NAME, STAGING_DIR_NAME, STAGING_LEASE_FILE_NAME, SharedReadLock, SharedReadLocks,
 };
 pub use read::{
     FileRecordRefs, NativeScmReader, NativeStoreReading, NativeTransactionalScmReader,
@@ -83,6 +80,8 @@ pub use recovery::{
     RecoveryRecord, RecoveryResult, RecoveryState, RecoveryType, ResourceLease,
 };
 pub use repository::NativeScmRepository;
+#[cfg(any(test, feature = "test-support"))]
+pub use repository::plant_records;
 pub use schema::{
     BASELINE_NAME, REQUIRED_TABLES, SCHEMA_CHECKSUM, SCHEMA_FINGERPRINT, SCHEMA_MAGIC, SCHEMA_SQL,
     SCHEMA_VERSION, schema_checksum,
@@ -116,14 +115,6 @@ pub fn warm_catalog(root: &std::path::Path) {
         .name("layrs-catalog".into())
         .spawn(move || {
             let _span = crate::perf::span("warm.catalog");
-            // Formats before 6 have no catalog: nothing to open for.
-            if !matches!(
-                inspect(&root),
-                Ok(NativeStoreInspection::NativeReady { marker, .. })
-                    if marker.format_version() >= COMPACT_FORMAT_VERSION
-            ) {
-                return;
-            }
             if let Ok(store) = open(&root) {
                 if let Ok(reader) = NativeScmReader::new(&store) {
                     let _ = reader.catalog_damaged();

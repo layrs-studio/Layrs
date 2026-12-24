@@ -691,8 +691,7 @@ mod tests {
     }
 
     /// The dictionaries, tag codes, varints and time layout are part of the
-    /// format (council s33): a change to any needs a new draft, and these
-    /// hashes with it.
+    /// Store format: a change to any is another format.
     #[test]
     fn tables_are_pinned() {
         let mut hasher = blake3::Hasher::new();
@@ -711,11 +710,6 @@ mod tests {
             hasher.update(&body);
         }
         assert_eq!(hasher.finalize().to_hex().as_str(), PINNED_ENCODINGS);
-        assert_eq!(
-            crate::scm_v1::schema::BASELINE_V4_NAME,
-            "native_scm_v4_history_out_draft12",
-            "a new draft pins its tables and encodings again"
-        );
     }
     const PINNED_TABLES: &str = "b3b858ffa5bed20f6aacd9abe6db78b448391872666f4f1030cbcd188bffadb9";
     const PINNED_ENCODINGS: &str =

@@ -1,10 +1,5 @@
 use super::*;
 
-/// Whether `store` keeps compact receipts (format 8, phase 2c).
-fn compact_receipts(store: &super::super::NativeStoreExclusive) -> bool {
-    super::super::schema::compact_receipts(store.format_version())
-}
-
 fn digest_bytes(digest: &str) -> Vec<u8> {
     let hex = digest.strip_prefix("blake3:").unwrap();
     (0..32)
@@ -14,82 +9,45 @@ fn digest_bytes(digest: &str) -> Vec<u8> {
 
 use super::super::write_batch::receipt_key;
 
-/// Seeds an accepted receipt in the store's own encoding.
+/// Seeds an accepted receipt.
 fn insert_receipt(
-    store: &super::super::NativeStoreExclusive,
     connection: &rusqlite::Connection,
     transaction_id: &str,
     request_digest: &str,
     receipt: &super::super::write_batch::ApplyBatchReceipt,
 ) {
-    if compact_receipts(store) {
-        connection
-            .execute(
-                "INSERT INTO applied_transactions(transaction_key,request_digest,receipt,applied_at_ms) VALUES(?1,?2,?3,0)",
-                rusqlite::params![receipt_key(transaction_id), digest_bytes(request_digest), receipt.compact_bytes()],
-            )
-            .unwrap();
-    } else {
-        connection
-            .execute(
-                "INSERT INTO applied_transactions(transaction_id,request_digest,receipt_json,applied_at_ms) VALUES(?1,?2,?3,0)",
-                rusqlite::params![
-                    transaction_id,
-                    request_digest,
-                    String::from_utf8(layrs_core::scm::canonical_json(receipt).unwrap()).unwrap(),
-                ],
-            )
-            .unwrap();
-    }
+    connection
+        .execute(
+            "INSERT INTO applied_transactions(transaction_key,request_digest,receipt,applied_at_ms) VALUES(?1,?2,?3,0)",
+            rusqlite::params![receipt_key(transaction_id), digest_bytes(request_digest), receipt.compact_bytes()],
+        )
+        .unwrap();
 }
 
 fn set_receipt_digest(
-    store: &super::super::NativeStoreExclusive,
     connection: &rusqlite::Connection,
     transaction_id: &str,
     request_digest: &str,
 ) {
-    if compact_receipts(store) {
-        connection
-            .execute(
-                "UPDATE applied_transactions SET request_digest=?1 WHERE transaction_key=?2",
-                rusqlite::params![digest_bytes(request_digest), receipt_key(transaction_id)],
-            )
-            .unwrap();
-    } else {
-        connection
-            .execute(
-                "UPDATE applied_transactions SET request_digest=?1 WHERE transaction_id=?2",
-                rusqlite::params![request_digest, transaction_id],
-            )
-            .unwrap();
-    }
+    connection
+        .execute(
+            "UPDATE applied_transactions SET request_digest=?1 WHERE transaction_key=?2",
+            rusqlite::params![digest_bytes(request_digest), receipt_key(transaction_id)],
+        )
+        .unwrap();
 }
 
 fn set_receipt(
-    store: &super::super::NativeStoreExclusive,
     connection: &rusqlite::Connection,
     transaction_id: &str,
     receipt: &super::super::write_batch::ApplyBatchReceipt,
 ) {
-    if compact_receipts(store) {
-        connection
-            .execute(
-                "UPDATE applied_transactions SET receipt=?1 WHERE transaction_key=?2",
-                rusqlite::params![receipt.compact_bytes(), receipt_key(transaction_id)],
-            )
-            .unwrap();
-    } else {
-        connection
-            .execute(
-                "UPDATE applied_transactions SET receipt_json=?1 WHERE transaction_id=?2",
-                rusqlite::params![
-                    String::from_utf8(layrs_core::scm::canonical_json(receipt).unwrap()).unwrap(),
-                    transaction_id,
-                ],
-            )
-            .unwrap();
-    }
+    connection
+        .execute(
+            "UPDATE applied_transactions SET receipt=?1 WHERE transaction_key=?2",
+            rusqlite::params![receipt.compact_bytes(), receipt_key(transaction_id)],
+        )
+        .unwrap();
 }
 
 #[test]
@@ -292,7 +250,6 @@ fn activation_replay_requires_exact_receipt_and_never_infers_legacy_baseline() {
     let committed = super::super::open_exclusive(&store_root).unwrap();
     let connection = committed.begin_write_connection().unwrap();
     insert_receipt(
-        &committed,
         &connection,
         &expected.transaction_id,
         &expected.request_digest,
@@ -330,7 +287,6 @@ fn activation_replay_requires_exact_receipt_and_never_infers_legacy_baseline() {
         format!("blake3:{}", "0".repeat(64))
     );
     set_receipt_digest(
-        &committed,
         &connection,
         &expected.transaction_id,
         &format!("blake3:{}", "0".repeat(64)),
@@ -407,7 +363,6 @@ fn legacy_capture_below_capacity_requires_receipt_for_replayed_lineage() {
     let committed = super::super::open_exclusive(&store_root).unwrap();
     let connection = committed.begin_write_connection().unwrap();
     insert_receipt(
-        &committed,
         &connection,
         &expected.transaction_id,
         &expected.request_digest,
@@ -435,7 +390,6 @@ fn legacy_capture_below_capacity_requires_receipt_for_replayed_lineage() {
         format!("blake3:{}", "0".repeat(64))
     );
     set_receipt_digest(
-        &committed,
         &connection,
         &expected.transaction_id,
         &format!("blake3:{}", "0".repeat(64)),
@@ -449,7 +403,6 @@ fn legacy_capture_below_capacity_requires_receipt_for_replayed_lineage() {
     let committed = super::super::open_exclusive(&store_root).unwrap();
     let connection = committed.begin_write_connection().unwrap();
     set_receipt_digest(
-        &committed,
         &connection,
         &expected.transaction_id,
         &expected.request_digest,
@@ -464,11 +417,10 @@ fn legacy_capture_below_capacity_requires_receipt_for_replayed_lineage() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Format 8 whatever `LAYRS_STORE_FORMAT` selects: a compact receipt that
-/// does not decode exactly fails closed and leaves the capture pending; the
-/// exact one resolves it (phase 2c).
+/// A receipt that does not decode exactly fails closed and leaves the capture
+/// pending; the exact one resolves it.
 #[test]
-fn a_damaged_compact_receipt_keeps_a_format_8_capture_pending() {
+fn a_damaged_receipt_keeps_a_capture_pending() {
     let root = std::env::temp_dir().join(format!(
         "layrs-vfs-compact-receipt-{}-{}",
         std::process::id(),
@@ -481,14 +433,7 @@ fn a_damaged_compact_receipt_keeps_a_format_8_capture_pending() {
     let store_root = root.join("store");
     let store_id = StoreId::parse("store:compact-receipt").unwrap();
     let worktree_id = WorktreeId::parse("worktree:compact-receipt").unwrap();
-    drop(
-        super::super::init_with_format(
-            &store_root,
-            store_id.clone(),
-            super::super::HISTORY_FORMAT_VERSION,
-        )
-        .unwrap(),
-    );
+    drop(super::super::init(&store_root, store_id.clone()).unwrap());
     let identity = PinnedDirectory::open(&store_root).unwrap().identity_token();
     let metadata = PinnedDirectory::open(&store_root.join("metadata"))
         .unwrap()
@@ -534,10 +479,8 @@ fn a_damaged_compact_receipt_keeps_a_format_8_capture_pending() {
     let mut versioned = exact.clone();
     versioned[0] = 2;
     let committed = super::super::open_exclusive(&store_root).unwrap();
-    assert!(compact_receipts(&committed));
     let connection = committed.begin_write_connection().unwrap();
     insert_receipt(
-        &committed,
         &connection,
         &expected.transaction_id,
         &expected.request_digest,
@@ -740,7 +683,6 @@ fn exhausted_legacy_pending_journal_reopens_and_resolves_exact_receipt_once() {
     bad_value["mutationCount"] = serde_json::json!(99);
     bad_receipt = serde_json::from_value(bad_value).unwrap();
     insert_receipt(
-        &committed,
         &connection,
         &intent.transaction_id,
         &intent.request_digest,
@@ -753,12 +695,7 @@ fn exhausted_legacy_pending_journal_reopens_and_resolves_exact_receipt_once() {
     assert!(journal.state().pending_capture.is_some());
     let committed = super::super::open_exclusive(&store_root).unwrap();
     let connection = committed.begin_write_connection().unwrap();
-    set_receipt(
-        &committed,
-        &connection,
-        &intent.transaction_id,
-        &intent.receipt,
-    );
+    set_receipt(&connection, &intent.transaction_id, &intent.receipt);
     drop(connection);
     drop(committed);
     assert_eq!(
@@ -805,7 +742,6 @@ fn exhausted_legacy_pending_journal_reopens_and_resolves_exact_receipt_once() {
     let connection = committed.begin_write_connection().unwrap();
     assert_ne!(intent.request_digest, format!("blake3:{}", "0".repeat(64)));
     set_receipt_digest(
-        &committed,
         &connection,
         &intent.transaction_id,
         &format!("blake3:{}", "0".repeat(64)),

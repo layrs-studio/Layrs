@@ -1,11 +1,9 @@
-//! What the Store test suites share: roots, format 5 Stores, whole-tree
-//! snapshots, clean checks and fault injectors.
+//! What the Store test suites share: roots, whole-tree snapshots, clean checks
+//! and fault injectors.
 #![allow(dead_code)] // Each suite uses its part of it.
-use layrs_core::scm::StoreId;
 use layrs_store_local::scm_v1::{
-    CasFaultInjector, CasFaultPoint, FsckOptions, NativeStoreError, NativeStoreOpen,
-    PACKED_FORMAT_VERSION, RecoveryFaultInjector, RecoveryFaultPoint, RepositoryFaultInjector,
-    RepositoryFaultPoint, fsck_existing, init_with_format,
+    CasFaultInjector, CasFaultPoint, FsckOptions, RecoveryFaultInjector, RecoveryFaultPoint,
+    RepositoryFaultInjector, RepositoryFaultPoint, fsck_existing,
 };
 use rusqlite::Connection;
 use std::collections::BTreeMap;
@@ -75,16 +73,6 @@ impl Drop for TestRoot {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
-}
-
-/// A Store in format 5 whatever `LAYRS_STORE_FORMAT` selects: for the tests of
-/// its internals (v2 SQL rows, the loose and packed v1 CAS layout). The later
-/// formats are covered by `scm_format6.rs`.
-pub fn init(
-    root: impl AsRef<Path>,
-    store_id: StoreId,
-) -> Result<NativeStoreOpen, NativeStoreError> {
-    init_with_format(root, store_id, PACKED_FORMAT_VERSION)
 }
 
 pub fn copy_tree(from: &Path, to: &Path) {

@@ -378,7 +378,6 @@ impl CheckoutReader {
         );
         let mut scan = StreamScan {
             limits,
-            whole_files: self.whole_files,
             stored,
             listings,
             tracked,
@@ -508,7 +507,6 @@ struct StreamScan<'a> {
     /// Shared by the parallel subtrees of one walk.
     hash_slots: Option<&'a HashSlots>,
     /// Small files are hashed as one `whole` chunk (Store format 7).
-    whole_files: bool,
     /// The expected projection, when the Store holds its content
     /// (`CheckoutReader::with_expected_stored`).
     stored: Option<SortedPaths<'a>>,
@@ -748,7 +746,7 @@ impl StreamScan<'_> {
         let stop = AtomicBool::new(false);
         let (limits, tracked, trust, ignored) =
             (self.limits, self.tracked, self.trust, self.ignored);
-        let (whole_files, stored, listings) = (self.whole_files, self.stored, self.listings);
+        let (stored, listings) = (self.stored, self.listings);
         let (visited, bytes, observer_failed, relist) =
             (self.visited, self.bytes, self.observer_failed, self.relist);
         let root = &self
@@ -788,7 +786,6 @@ impl StreamScan<'_> {
                             let mut quiet = || Ok(());
                             let mut scan = StreamScan {
                                 limits,
-                                whole_files,
                                 stored,
                                 listings,
                                 tracked,
@@ -940,7 +937,7 @@ impl StreamScan<'_> {
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
         let observer_failed = self.observer_failed;
-        let (limits, whole_files, stored) = (self.limits, self.whole_files, self.stored);
+        let (limits, stored) = (self.limits, self.stored);
         // Files are claimed in runs of up to a mebibyte: a slot, a claim and
         // a message per small file cost more than hashing it.
         let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
@@ -993,7 +990,6 @@ impl StreamScan<'_> {
                                         &directory.handle,
                                         task,
                                         limits,
-                                        whole_files,
                                         stored.and_then(|stored| stored.file_id(&task.path)),
                                         total,
                                         &mut sink,
@@ -1135,7 +1131,6 @@ fn hash_file(
     directory: &PinnedDirectory,
     task: &FileTask,
     limits: CheckoutLimits,
-    whole_files: bool,
     stored: Option<&layrs_core::scm::FileId>,
     total: &AtomicU64,
     sink: &mut ChunkSink<'_>,
@@ -1155,9 +1150,9 @@ fn hash_file(
     let chunk_bytes = layrs_core::scm::fixed_chunk_bytes(first.len());
     let chunks = usize::try_from(first.len().div_ceil(chunk_bytes))
         .map_err(|_| invalid("file chunk count exceeds this platform"))?;
-    // A small file of a format 7 Store is one chunk named by its FileId
-    // (council s13 Q5): one digest, computed once.
-    let chunking = layrs_core::scm::capture_chunking(first.len(), whole_files);
+    // A small file is one chunk named by its FileId: one digest, computed
+    // once.
+    let chunking = layrs_core::scm::capture_chunking(first.len());
     let whole = chunking.is_whole();
     // Declared before the builder, which joins its thread when dropped.
     let _beside;

@@ -147,14 +147,8 @@ fn cli_compacts_from_nested_checkout_and_resumes_a_fenced_store_without_losing_h
     fs::write(fixture.0.join("file"), b"unrecorded").unwrap();
     let report = run(&nested, &["compact"], true);
     assert_eq!(report["historyDeleted"], false);
-    // Format 8 cursors are history sequences, which compaction keeps.
-    let format = layrs_store_local::scm_v1::open(workspace.store_root())
-        .unwrap()
-        .format_version();
-    assert_eq!(
-        report["restartHistoryTraversal"],
-        format != layrs_store_local::scm_v1::HISTORY_FORMAT_VERSION
-    );
+    // Cursors are history sequences, which compaction keeps.
+    assert_eq!(report["restartHistoryTraversal"], false);
     assert!(report["retainedRows"].as_u64().unwrap() > 0);
     assert!(
         Path::new(report["backupDirectory"].as_str().unwrap())
@@ -214,24 +208,20 @@ fn cli_maintenance_runs_a_pass_on_the_checkout_store() {
     );
 }
 
-/// Phase 3e (council s35): in Store format 8, `layrs maintenance` rewrites
-/// the metadata database once it has grown (and says so), a second run finds
-/// it not due, and the detached run rewrites it too; in other formats the
-/// output has no `metadata` field.
+/// `layrs maintenance` rewrites the metadata database once it has grown (and
+/// says so), a second run finds it not due, and the detached run rewrites it
+/// too.
 #[test]
-fn format_8_maintenance_rewrites_the_metadata() {
+fn maintenance_rewrites_the_metadata() {
     let fixture = Fixture::new();
-    let checkout = fixture.0.directory("format-8");
+    let checkout = fixture.0.directory("project");
     fs::write(checkout.join("file"), b"base").unwrap();
-    let json_in = |dir: &Path, args: &[&str], format: &str| -> Value {
-        let mut command = layrs(dir, args);
-        command
-            .env("LAYRS_STORE_FORMAT", format)
-            .env("LAYRS_AUTO_MAINTENANCE", "0");
+    let json = |args: &[&str]| -> Value {
+        let mut command = layrs(&checkout, args);
+        command.env("LAYRS_AUTO_MAINTENANCE", "0");
         outcome(&mut command, true)
     };
-    let json = |args: &[&str]| json_in(&checkout, args, "8");
-    json(&["init", "Format 8"]);
+    json(&["init", "Project"]);
     for n in 0..3 {
         fs::write(checkout.join(format!("f{n}")), format!("content {n}")).unwrap();
         json(&["step"]);
@@ -246,7 +236,6 @@ fn format_8_maintenance_rewrites_the_metadata() {
     fs::remove_file(&note).unwrap();
     let detached = Command::new(env!("CARGO_BIN_EXE_layrs"))
         .current_dir(&checkout)
-        .env("LAYRS_STORE_FORMAT", "8")
         .env("LAYRS_AUTO_MAINTENANCE", "0")
         .arg(MAINTENANCE_COMMAND)
         .arg(&store)
@@ -256,46 +245,37 @@ fn format_8_maintenance_rewrites_the_metadata() {
     assert!(note.exists(), "the detached run rewrote nothing");
     let data = json(&["status"]);
     assert!(data.is_object(), "{data}");
-    // Format 7: no rewrite, no field.
-    let other = fixture.0.directory("format-7");
-    fs::write(other.join("file"), b"base").unwrap();
-    json_in(&other, &["init", "Format 7"], "7");
-    let data = json_in(&other, &["maintenance"], "7");
-    assert!(data.get("metadata").is_none(), "{data}");
-    assert!(!other.join(".layrs/metadata/metadata-rewritten").exists());
 }
 
-/// Format 8 (council s36): an explicit `layrs maintenance` consolidates
+/// An explicit `layrs maintenance` consolidates
 /// every pack, inline or not, into one, as `git gc` repacks all into one, and
 /// removes the cached projections no Worktree or Room stands on; the next
 /// Steps in the project and in a Room on an older Step still find theirs.
-/// The detached run trims too; format 7 has neither.
+/// The detached run trims too.
 #[test]
-fn format_8_explicit_maintenance_packs_all_into_one_and_trims_projections() {
+fn explicit_maintenance_packs_all_into_one_and_trims_projections() {
     let fixture = Fixture::new();
-    let checkout = fixture.0.directory("format-8");
+    let checkout = fixture.0.directory("project");
     fs::create_dir(checkout.join("src")).unwrap();
     for n in 0..5 {
         fs::write(checkout.join(format!("src/f{n}.txt")), format!("f{n}\n")).unwrap();
     }
-    let layrs_in = |dir: &Path, args: &[&str], format: &str, perf: Option<&Path>| {
+    let layrs_in = |dir: &Path, args: &[&str], perf: Option<&Path>| {
         let mut command = layrs(dir, args);
-        command
-            .env("LAYRS_STORE_FORMAT", format)
-            .env("LAYRS_AUTO_MAINTENANCE", "0");
+        command.env("LAYRS_AUTO_MAINTENANCE", "0");
         if let Some(perf) = perf {
             command.env("LAYRS_PERF", "1").env("LAYRS_PERF_OUT", perf);
         }
         outcome(&mut command, true)
     };
-    let json = |args: &[&str]| layrs_in(&checkout, args, "8", None);
+    let json = |args: &[&str]| layrs_in(&checkout, args, None);
     let append = |dir: &Path, n: usize, text: &str| {
         let path = dir.join(format!("src/f{n}.txt"));
         let mut bytes = fs::read(&path).unwrap();
         bytes.extend_from_slice(text.as_bytes());
         fs::write(&path, bytes).unwrap();
     };
-    json(&["init", "Format 8"]);
+    json(&["init", "Project"]);
     for k in 0..12 {
         append(&checkout, k % 5, &format!("e{k}\n"));
         json(&["step"]);
@@ -307,7 +287,7 @@ fn format_8_explicit_maintenance_packs_all_into_one_and_trims_projections() {
     // states from its own View), and the trim reads the Room's own (council
     // s37).
     append(&room, 2, "room before maintenance\n");
-    layrs_in(&room, &["room", "step"], "8", None);
+    layrs_in(&room, &["room", "step"], None);
     for k in 12..15 {
         append(&checkout, 1, &format!("e{k}\n"));
         json(&["step"]);
@@ -346,7 +326,7 @@ fn format_8_explicit_maintenance_packs_all_into_one_and_trims_projections() {
     ] {
         append(dir, 3, &format!("after maintenance, {label}\n"));
         let perf = fixture.0.join(format!("{label}.perf"));
-        layrs_in(dir, args, "8", Some(&perf));
+        layrs_in(dir, args, Some(&perf));
         let report = fs::read_to_string(&perf).unwrap();
         // A hit (debug builds check every hit against a walk).
         assert!(
@@ -369,12 +349,6 @@ fn format_8_explicit_maintenance_packs_all_into_one_and_trims_projections() {
         .unwrap();
     assert_eq!(detached.code(), Some(0));
     assert!(projections() < before);
-    // Format 7: no trim, no field.
-    let other = fixture.0.directory("format-7");
-    fs::write(other.join("file"), b"base").unwrap();
-    layrs_in(&other, &["init", "Format 7"], "7", None);
-    let data = layrs_in(&other, &["maintenance"], "7", None);
-    assert!(data.get("projections").is_none(), "{data}");
 }
 
 /// The detached maintenance run a batch starts takes the Store root as its

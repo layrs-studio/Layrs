@@ -1,5 +1,4 @@
-//! Store format 8, draft 12 (council s36, B): a history record's index key
-//! keeps 16 bytes of its derivation. Ids whose keys collide (forced here by
+//! A history record's index key keeps 16 bytes of its derivation. Ids whose keys collide (forced here by
 //! keeping one byte) are never merged and never served for one another: a
 //! batch carrying an id whose key a stored record already has is refused,
 //! two colliding ids in one batch are refused, and a read of a refused id
@@ -195,10 +194,7 @@ fn get(root: &Path, id: &str) -> Result<Option<StepObservation>, String> {
 fn colliding_history_keys_are_never_merged_nor_served_for_one_another() {
     set_history_key_bytes(Some(1));
     let root = TestRoot::new("collision");
-    // SAFETY: the only test of this binary.
-    unsafe { std::env::set_var("LAYRS_STORE_FORMAT", "8") };
     init(&root.0, StoreId::parse("store:collision").unwrap()).unwrap();
-    unsafe { std::env::remove_var("LAYRS_STORE_FORMAT") };
     let space = SpaceId::parse("space:collision").unwrap();
     let (step, view, batch) = initialize(&space);
     let mut repository = NativeScmRepository::new(&root.0);
@@ -238,7 +234,7 @@ fn colliding_history_keys_are_never_merged_nor_served_for_one_another() {
         .to_string();
     assert!(refused.contains("history key collision"), "{refused}");
     // A reference to an id whose key another id's record holds is missing,
-    // not found under that key (council s37): an Operation on the stored
+    // not found under that key: an Operation on the stored
     // Initialize's colliding twin is refused, on the Initialize itself it
     // lands.
     let initialize_id = "operation:collision-0";
@@ -294,8 +290,8 @@ fn colliding_history_keys_are_never_merged_nor_served_for_one_another() {
     drop(repository);
     assert_eq!(get(&root.0, &ids[0]).unwrap(), Some(first.clone()));
     assert_eq!(get(&root.0, &unrelated).unwrap(), Some(lands.clone()));
-    // A refused id is absent, its twin's record under its key or not
-    // (council s37): never another record, never Store damage.
+    // A refused id is absent, its twin's record under its key or not: never
+    // another record, never Store damage.
     for id in [&ids[1], &pair[0], &pair[1]] {
         let answer = get(&root.0, id);
         assert!(matches!(&answer, Ok(None)), "{id}: {answer:?}");
