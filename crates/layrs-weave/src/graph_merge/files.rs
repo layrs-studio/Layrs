@@ -10,6 +10,8 @@
 //! actually inspects content (multi-side content leaves, semantic payloads,
 //! block resolution), verified against the FileId on every load, cached so each
 //! File is loaded at most once per plan, and charged to the same input budget.
+//! The Lens calls started ahead of the walk read theirs early (`read_ahead`),
+//! within that budget; each File is charged when the walk reaches it.
 //! `max_input_bytes` therefore bounds resident bytes, never unread closure Files.
 use super::*;
 use std::cell::{Cell, RefCell};
@@ -46,6 +48,8 @@ pub(crate) struct Files<'a> {
     memory: &'a BTreeMap<FileId, Vec<u8>>,
     source: Option<&'a dyn MergeFileSource>,
     loaded: RefCell<BTreeMap<FileId, Rc<Vec<u8>>>>,
+    /// Verified content that planning has not asked for yet, not charged.
+    early: RefCell<BTreeMap<FileId, Rc<Vec<u8>>>>,
     /// In-memory Files already verified and charged.
     resident: RefCell<BTreeSet<FileId>>,
     bytes: Cell<usize>,
@@ -62,6 +66,7 @@ impl<'a> Files<'a> {
             memory,
             source,
             loaded: RefCell::new(BTreeMap::new()),
+            early: RefCell::new(BTreeMap::new()),
             resident: RefCell::new(BTreeSet::new()),
             bytes: Cell::new(0),
             limit,
@@ -121,6 +126,11 @@ impl<'a> Files<'a> {
         if let Some(bytes) = self.loaded.borrow().get(id) {
             return Ok(FileBytes::Shared(bytes.clone()));
         }
+        if let Some(bytes) = self.early.borrow_mut().remove(id) {
+            self.charge(bytes.len())?;
+            self.loaded.borrow_mut().insert(id.clone(), bytes.clone());
+            return Ok(FileBytes::Shared(bytes));
+        }
         let source = self
             .source
             .filter(|source| source.contains(id))
@@ -135,5 +145,26 @@ impl<'a> Files<'a> {
         let bytes = Rc::new(bytes);
         self.loaded.borrow_mut().insert(id.clone(), bytes.clone());
         Ok(FileBytes::Shared(bytes))
+    }
+
+    /// Content that `get` will be asked for later, which charges it then. `None`
+    /// if it cannot be loaded, is wrong or does not fit the budget with what is
+    /// resident: `get` decides and reports.
+    pub(crate) fn read_ahead(&self, id: &FileId) -> Option<FileBytes<'a>> {
+        if self.memory.contains_key(id) || self.loaded.borrow().contains_key(id) {
+            return self.get(id, "File content ID mismatch").ok();
+        }
+        let mut early = self.early.borrow_mut();
+        if let Some(bytes) = early.get(id) {
+            return Some(FileBytes::Shared(bytes.clone()));
+        }
+        let resident = early.values().map(|bytes| bytes.len()).sum::<usize>() + self.bytes.get();
+        let bytes = self.source?.load(id).ok()?;
+        if bytes.len() > self.limit.saturating_sub(resident) || FileId::from_bytes(&bytes) != *id {
+            return None;
+        }
+        let bytes = Rc::new(bytes);
+        early.insert(id.clone(), bytes.clone());
+        Some(FileBytes::Shared(bytes))
     }
 }

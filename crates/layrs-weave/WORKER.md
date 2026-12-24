@@ -58,6 +58,13 @@ instances, tables and table elements. Defaults: 256 MiB global committed memory,
 Errors, traps and quota violations reject without native fallback. The parent
 matches the canonical reply against the exact input, policy and module digest.
 
+One merge runs up to 8 invocations at once, never more than the machine has CPUs.
+Each has its own process and the full limits above, so a merge commits at most 8
+times the memory of one invocation. The plan is still made in path order: a result
+that arrives early waits for its file, and an invocation that fails beside others
+is made again alone, so that the outcome and the first error do not depend on
+timing. When planning stops, every process is killed and reaped before it returns.
+
 `plan_graph_merge` with `MergeMode::Sandboxed` records its private completed host configuration;
 `NativeWorkspace::preview_sandboxed_merge` exposes it to the native client.
 `accept_merge` persists its Step/View/Operation/Product in the same transaction.

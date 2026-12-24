@@ -99,6 +99,7 @@ pub fn plan_replay(
         output_bytes: 0,
         retained_trees: BTreeSet::new(),
         rename_overrides: BTreeMap::new(),
+        ahead: None,
     };
     let roots = |ids: &[StepId]| {
         ids.iter()

@@ -13,7 +13,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{OnceLock, atomic::AtomicBool},
 };
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
@@ -483,6 +483,15 @@ impl WasmHost {
         request: &LensReconcileRequest,
         policy: FileMergePolicy,
     ) -> Result<FileMergePlan, WorkerError> {
+        self.reconcile_unless(request, policy, &AtomicBool::new(false))
+    }
+    /// `reconcile` until `cancelled` is set (`worker::run_process`).
+    pub(crate) fn reconcile_unless(
+        &self,
+        request: &LensReconcileRequest,
+        policy: FileMergePolicy,
+        cancelled: &AtomicBool,
+    ) -> Result<FileMergePlan, WorkerError> {
         request.validate().map_err(protocol)?;
         layrs_core::scm::RepoPath::parse(&request.path).map_err(protocol)?;
         let native_pin = [NativeLens::Code, NativeLens::Text]
@@ -531,8 +540,13 @@ impl WasmHost {
         if bytes.len() > limits.process.input_bytes {
             return Err(WorkerError::InputLimit);
         }
-        let response =
-            worker::run_process(&self.executable, &["--wasm-v1"], &bytes, limits.process)?;
+        let response = worker::run_process(
+            &self.executable,
+            &["--wasm-v1"],
+            &bytes,
+            limits.process,
+            cancelled,
+        )?;
         let output = decode_reply(&response, &implementation_digest, limits)?;
         let inner: worker::Reply = serde_json::from_slice(&output).map_err(protocol)?;
         if worker::canonical(&inner)? != output || inner.protocol != worker::PROTOCOL {

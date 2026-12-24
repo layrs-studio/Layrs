@@ -48,6 +48,14 @@ fn probe_process() {
 mod linux_probes;
 #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 fn probe(mode: &str, limits: WorkerLimits) -> Result<Vec<u8>, WorkerError> {
+    probe_unless(mode, limits, &AtomicBool::new(false))
+}
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+fn probe_unless(
+    mode: &str,
+    limits: WorkerLimits,
+    cancelled: &AtomicBool,
+) -> Result<Vec<u8>, WorkerError> {
     run_process(
         &std::env::current_exe().unwrap(),
         &[
@@ -58,6 +66,7 @@ fn probe(mode: &str, limits: WorkerLimits) -> Result<Vec<u8>, WorkerError> {
         ],
         mode.as_bytes(),
         limits,
+        cancelled,
     )
 }
 
@@ -81,6 +90,27 @@ fn real_process_deadline_and_output_limit_are_enforced() {
         ),
         Err(WorkerError::OutputLimit)
     ));
+}
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+#[test]
+fn a_cancelled_process_is_ended_long_before_its_deadline() {
+    let limits = WorkerLimits {
+        deadline_ms: 25_000,
+        ..WorkerLimits::default()
+    };
+    let cancelled = AtomicBool::new(false);
+    let start = std::time::Instant::now();
+    let result = std::thread::scope(|scope| {
+        let call = scope.spawn(|| probe_unless("sleep", limits, &cancelled));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        cancelled.store(true, Ordering::Relaxed);
+        call.join().unwrap()
+    });
+    assert!(
+        matches!(&result, Err(WorkerError::Io(error)) if error.kind() == io::ErrorKind::Interrupted),
+        "{result:?}"
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
 }
 #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 #[test]
@@ -121,7 +151,8 @@ fn worker_environment_is_cleared_and_input_rejects_before_start() {
             WorkerLimits {
                 input_bytes: 1,
                 ..WorkerLimits::default()
-            }
+            },
+            &AtomicBool::new(false)
         ),
         Err(WorkerError::InputLimit)
     ));

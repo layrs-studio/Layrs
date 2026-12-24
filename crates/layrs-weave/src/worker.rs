@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -157,10 +158,24 @@ pub fn reconcile_in_worker(
     if payload.len() > limits.input_bytes {
         return Err(WorkerError::InputLimit);
     }
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+    let uncancelled = AtomicBool::new(false);
     #[cfg(windows)]
-    let bytes = windows::run(executable, &["--protocol-v1"], &payload, limits)?;
+    let bytes = windows::run(
+        executable,
+        &["--protocol-v1"],
+        &payload,
+        limits,
+        &uncancelled,
+    )?;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let bytes = linux::run(executable, &["--protocol-v1"], &payload, limits)?;
+    let bytes = linux::run(
+        executable,
+        &["--protocol-v1"],
+        &payload,
+        limits,
+        &uncancelled,
+    )?;
     #[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
     let bytes = unsupported_platform(executable, &payload, limits)?;
     let reply: Reply =
@@ -194,24 +209,27 @@ pub(crate) fn canonical(value: &impl Serialize) -> Result<Vec<u8>, WorkerError> 
     layrs_core::scm::canonical_json(value).map_err(|e| WorkerError::Protocol(e.to_string()))
 }
 
+/// Once `cancelled` is set, the process is killed and reaped, and the call
+/// fails.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn run_process(
     executable: &Path,
     args: &[&str],
     input: &[u8],
     limits: WorkerLimits,
+    cancelled: &AtomicBool,
 ) -> Result<Vec<u8>, WorkerError> {
     #[cfg(windows)]
     {
-        windows::run(executable, args, input, limits)
+        windows::run(executable, args, input, limits, cancelled)
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        linux::run(executable, args, input, limits)
+        linux::run(executable, args, input, limits, cancelled)
     }
     #[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
     {
-        let _ = (executable, args, input, limits);
+        let _ = (executable, args, input, limits, cancelled);
         Err(WorkerError::UnsupportedPlatform)
     }
 }

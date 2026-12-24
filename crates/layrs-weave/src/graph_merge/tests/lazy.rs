@@ -5,7 +5,7 @@ use super::*;
 use std::cell::RefCell;
 
 #[derive(Default)]
-struct Counting {
+pub(super) struct Counting {
     files: BTreeMap<FileId, Vec<u8>>,
     loads: RefCell<BTreeMap<FileId, usize>>,
     corrupt: BTreeSet<FileId>,
@@ -30,7 +30,7 @@ impl Counting {
 }
 
 /// Moves every File out of the in-memory map into a counting lazy source.
-fn lazy(objects: &MergeObjects) -> (MergeObjects, Counting) {
+pub(super) fn lazy(objects: &MergeObjects) -> (MergeObjects, Counting) {
     let mut without = objects.clone();
     let files = std::mem::take(&mut without.files);
     (
@@ -69,7 +69,7 @@ fn tree(objects: &mut MergeObjects, files: &BTreeMap<String, Vec<u8>>) -> TreeId
     id
 }
 
-fn snapshot(
+pub(super) fn snapshot(
     objects: &mut MergeObjects,
     files: &BTreeMap<String, Vec<u8>>,
     parents: &[StepId],

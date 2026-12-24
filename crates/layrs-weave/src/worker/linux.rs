@@ -164,6 +164,7 @@ pub(super) fn run(
     args: &[&str],
     input: &[u8],
     limits: WorkerLimits,
+    cancelled: &AtomicBool,
 ) -> Result<Vec<u8>, WorkerError> {
     limits.validate()?;
     if input.len() > limits.input_bytes {
@@ -234,6 +235,10 @@ pub(super) fn run(
         }
         if started.elapsed() >= Duration::from_millis(limits.deadline_ms.into()) {
             error = Some(WorkerError::Deadline);
+            break;
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            error = Some(io::Error::from(io::ErrorKind::Interrupted).into());
             break;
         }
         thread::sleep(Duration::from_millis(2));
