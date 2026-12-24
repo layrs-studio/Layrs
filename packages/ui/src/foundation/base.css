@@ -121,3 +121,13 @@ samp {
 .layrs-skip-link:focus {
   transform: none;
 }
+
+/*
+ * Long lists: the browser skips the layout and paint of the rows that are off
+ * screen. They stay in the page, so find-in-page and assistive tools see them.
+ * A row that shows a focus ring or a tooltip is not contained: both overflow.
+ */
+.layrs-rows > :not(:has(:focus-visible, .layrs-reason:hover)) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto var(--row-height, 60px);
+}

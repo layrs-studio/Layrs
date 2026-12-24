@@ -242,6 +242,10 @@
   list-style: none;
 }
 
+.collab-rows {
+  --row-height: 56px;
+}
+
 .collab-row {
   position: relative;
   display: flex;
@@ -409,6 +413,7 @@
 }
 
 .collab-timeline {
+  --row-height: 99px;
   display: flex;
   flex-direction: column;
 }
@@ -575,6 +580,7 @@
 }
 
 .collab-thread {
+  --row-height: 142px;
   display: flex;
   flex-direction: column;
   gap: var(--space-4);

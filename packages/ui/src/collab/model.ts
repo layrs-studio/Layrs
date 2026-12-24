@@ -229,10 +229,11 @@ export function folderChildren(entries: NativeProjectionPageEntry[], folder: str
 
 /** Name search bounded to what is loaded; the caller states that scope. */
 export function searchFiles(entries: NativeProjectionPageEntry[], query: string, limit = 200): FileRow[] {
-  const needle = query.trim().toLocaleLowerCase("fr");
+  // French has no casing rule of its own: the locale-free form gives the same text, much faster.
+  const needle = query.trim().toLowerCase();
   if (!needle) return [];
   return entries
-    .filter((entry) => fileName(entry.path).toLocaleLowerCase("fr").includes(needle))
+    .filter((entry) => fileName(entry.path).toLowerCase().includes(needle))
     .slice(0, limit)
     .map(row);
 }

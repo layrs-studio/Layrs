@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, File, FileWarning, Folder, FolderOpen, History, Link2, Lock, RefreshCw, Search } from "lucide-react";
 import { Button } from "../components/Button";
 import { Badge, Banner, EmptyState } from "../components/Feedback";
 import { SelectField, TextField } from "../components/Field";
+import { useGradual } from "../components/gradual";
+import { useStableCallback } from "../foundation/useStableCallback";
 import {
   validateNativeProjectionContext,
   validateNativeProjectionPage,
@@ -167,10 +169,19 @@ export function ProjectFiles({
 
   const loading = tasks.isBusy("read");
   const rows = useMemo(() => (query.trim() ? searchFiles(entries, query) : folderChildren(entries, folder)), [entries, folder, query]);
-  const file = selected ? findFile(entries, selected) : null;
+  const file = useMemo(() => (selected ? findFile(entries, selected) : null), [entries, selected]);
   const incomplete = Boolean(last?.nextCursor);
   const heads = context?.layers.flatMap((layer) => layer.headStepIds.map((head, index) => ({ layer, head, index }))) ?? [];
   const crumbs = folder ? folder.split("/") : [];
+
+  const open = useStableCallback((path: string, kind: FileRow["kind"]) => {
+    setLostSelection("");
+    if (kind === "tree") {
+      setFolder(path);
+      setQuery("");
+    }
+    setSelected(path);
+  });
 
   if (denied(capabilities, "browseFiles"))
     return (
@@ -180,15 +191,6 @@ export function ProjectFiles({
         </Banner>
       </section>
     );
-
-  function open(row: FileRow) {
-    setLostSelection("");
-    if (row.kind === "tree") {
-      setFolder(row.path);
-      setQuery("");
-      setSelected(row.path);
-    } else setSelected(row.path);
-  }
 
   return (
     <section className="collab-files" aria-label="Fichiers du projet">
@@ -249,25 +251,7 @@ export function ProjectFiles({
             <DelayedRows active={loading && !entries.length} label="Chargement des fichiers…" />
             {query.trim() && <p className="collab-muted">{rows.length ? `${rows.length} résultat${rows.length > 1 ? "s" : ""} parmi les chemins chargés.` : "Aucun nom correspondant parmi les chemins chargés."}</p>}
             {!query.trim() && entries.length > 0 && !rows.length && <EmptyState compact title="Dossier vide">Aucun élément chargé dans ce dossier.</EmptyState>}
-            <ul className="collab-rows" aria-label={query.trim() ? "Résultats de recherche" : "Contenu du dossier"}>
-              {rows.map((row) => {
-                const access = accessLabel(row);
-                return (
-                  <li key={row.path}>
-                    <button type="button" className="collab-row layrs-row-mark" aria-current={row.path === selected ? "true" : undefined} onClick={() => open(row)}>
-                      <span className="collab-row__icon" aria-hidden>
-                        {!row.readable ? <Lock size={18} /> : row.kind === "tree" ? <Folder size={18} /> : row.kind === "symlink" ? <Link2 size={18} /> : row.kind === "file" ? <File size={18} /> : <FileWarning size={18} />}
-                      </span>
-                      <span className="collab-row__text">
-                        <span className="collab-row__title">{row.name}</span>
-                        <span className="collab-row__meta">{query.trim() ? row.path : kindLabel(row.kind)}</span>
-                      </span>
-                      {!row.implicit && (row.kind !== "tree" || !row.readable) && <Badge tone={access.tone}>{access.label}</Badge>}
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
+            <EntryList key={query.trim() ? "search" : `folder:${folder}`} rows={rows} searching={Boolean(query.trim())} selected={selected} onOpen={open} />
             {last && (
               <div className="collab-pager">
                 <p className="collab-muted" role="status">
@@ -302,6 +286,37 @@ export function ProjectFiles({
     </section>
   );
 }
+
+type Open = (path: string, kind: FileRow["kind"]) => void;
+
+function EntryList({ rows, searching, selected, onOpen }: { rows: FileRow[]; searching: boolean; selected: string; onOpen: Open }) {
+  const shown = useGradual(rows.length, 50);
+  return (
+    <ul className="collab-rows layrs-rows" aria-label={searching ? "Résultats de recherche" : "Contenu du dossier"}>
+      {rows.slice(0, shown).map((row) => (
+        <EntryRow key={row.path} {...row} searching={searching} selected={row.path === selected} onOpen={onOpen} />
+      ))}
+    </ul>
+  );
+}
+
+const EntryRow = memo(function EntryRow({ path, name, kind, readable, writable, implicit, searching, selected, onOpen }: FileRow & { searching: boolean; selected: boolean; onOpen: Open }) {
+  const access = accessLabel({ readable, writable });
+  return (
+    <li>
+      <button type="button" className="collab-row layrs-row-mark" aria-current={selected ? "true" : undefined} onClick={() => onOpen(path, kind)}>
+        <span className="collab-row__icon" aria-hidden>
+          {!readable ? <Lock size={18} /> : kind === "tree" ? <Folder size={18} /> : kind === "symlink" ? <Link2 size={18} /> : kind === "file" ? <File size={18} /> : <FileWarning size={18} />}
+        </span>
+        <span className="collab-row__text">
+          <span className="collab-row__title">{name}</span>
+          <span className="collab-row__meta">{searching ? path : kindLabel(kind)}</span>
+        </span>
+        {!implicit && (kind !== "tree" || !readable) && <Badge tone={access.tone}>{access.label}</Badge>}
+      </button>
+    </li>
+  );
+});
 
 function FileDetail({ file, step, epoch, onOpenHistory, hasPreview }: { file: FileRow; step: string; epoch?: number; onOpenHistory?: (path: string) => void; hasPreview?: boolean }) {
   const access = accessLabel(file);

@@ -1,9 +1,11 @@
-import { useRef, useState } from "react";
+import { memo, useMemo, useRef, useState } from "react";
 import { Check, CornerDownRight, FileCode2, MessageSquare, PencilLine, RotateCcw, X, XCircle } from "lucide-react";
 import { Button } from "../components/Button";
 import { Avatar, Badge, Banner, EmptyState } from "../components/Feedback";
 import { TextAreaField, TextField } from "../components/Field";
+import { useGradual } from "../components/gradual";
 import { useToast } from "../components/Toast";
+import { useStableCallback } from "../foundation/useStableCallback";
 import { commentHistory, type CommentCorrection, type CommentCorrectionRequest, type ReviewCommentAction } from "../native-review-comment-history";
 import { useReviewCommentDraft } from "../native-review-draft-form";
 import type { ReviewDraftIdentity } from "../native-review-drafts";
@@ -12,6 +14,7 @@ import { CollabError, TechnicalDetails, When } from "./parts";
 import type { CollabCapabilities, CollabTransport, PeopleDirectory, ReviewDetailData, ReviewProposal } from "./types";
 import { useScopedTasks } from "./useScopedTasks";
 
+const none: CommentCorrection[] = [];
 const decisionToasts: Record<string, string> = {
   comment: "Commentaire publié",
   approve: "Approbation enregistrée",
@@ -55,6 +58,17 @@ export function ReviewDiscussion({
   const pending = useRef({ signature: "", key: "" });
   const draft = useReviewCommentDraft(scope, draftIdentity, { spaceId, reviewId: shown.reviewId, version: shown.version });
   const actions = detail.actions.filter((action) => !historical || action.version === shown.version);
+  const byId = useMemo(() => new Map(detail.actions.map((action) => [action.actionId, action])), [detail.actions]);
+  const corrections = useMemo(() => {
+    const byComment = new Map<string, CommentCorrection[]>();
+    for (const item of detail.commentCorrections ?? none) {
+      const known = byComment.get(item.record.actionId);
+      if (known) known.push(item);
+      else byComment.set(item.record.actionId, [item]);
+    }
+    return byComment;
+  }, [detail.commentCorrections]);
+  const visible = useGradual(actions.length, 20);
   const sending = tasks.isBusy("mutation");
   const integrated = detail.lifecycle === "integrated";
   const closed = detail.lifecycle === "closed";
@@ -91,7 +105,7 @@ export function ReviewDiscussion({
     );
   }
 
-  async function correct(comment: string, request: CommentCorrectionRequest) {
+  const correct = useStableCallback(async (comment: string, request: CommentCorrectionRequest) => {
     let failure: unknown = null;
     const ok = await tasks.run(
       "mutation",
@@ -104,7 +118,8 @@ export function ReviewDiscussion({
       },
     );
     if (!ok) throw failure ?? new Error("Une autre action est en cours.");
-  }
+  });
+  const reply = useStableCallback((comment: string) => draft.setReplyTo(comment));
 
   let reason: string | undefined;
   if (historical) reason = "Version historique en lecture seule.";
@@ -114,13 +129,13 @@ export function ReviewDiscussion({
     reason ??
     (denied(capabilities, "decideReviews") ? "Votre compte ne peut pas approuver ni demander de modifications dans ce projet." : undefined) ??
     (integrated ? "La revue est déjà intégrée." : closed ? "Rouvrez la revue avant de décider." : undefined);
-  const replyTarget = draft.replyTo ? detail.actions.find((item) => item.actionId === draft.replyTo) : null;
+  const replyTarget = draft.replyTo ? byId.get(draft.replyTo) : null;
 
   return (
     <div className="collab-discussion" role="region" aria-label="Discussion">
       {actions.length ? (
-        <ol className="collab-thread" aria-label="Fil de la revue">
-          {actions.map((action) => (
+        <ol className="collab-thread layrs-rows" aria-label="Fil de la revue">
+          {actions.slice(0, visible).map((action) => (
             <ThreadItem
               key={action.actionId}
               action={action}
@@ -128,12 +143,12 @@ export function ReviewDiscussion({
               shownVersion={shown.version}
               currentVersion={current.version}
               historical={historical}
-              actions={detail.actions}
-              corrections={detail.commentCorrections ?? []}
+              repliedTo={action.replyTo ? byId.get(action.replyTo) : undefined}
+              corrections={corrections.get(action.actionId) ?? none}
               people={people}
               busy={sending}
               canReply={draft.ready}
-              onReply={() => draft.setReplyTo(action.actionId)}
+              onReply={reply}
               onCorrect={correct}
             />
           ))}
@@ -251,13 +266,13 @@ export function ReviewDiscussion({
 
 type Editor = { expectedRevision: number; body: string; reason: string };
 
-function ThreadItem({
+const ThreadItem = memo(function ThreadItem({
   action,
   reviewId,
   shownVersion,
   currentVersion,
   historical,
-  actions,
+  repliedTo,
   corrections,
   people,
   busy,
@@ -270,12 +285,14 @@ function ThreadItem({
   shownVersion: number;
   currentVersion: number;
   historical: boolean;
-  actions: ReviewCommentAction[];
+  /** Comment this one answers. */
+  repliedTo?: ReviewCommentAction;
+  /** Audited corrections of this comment. */
   corrections: CommentCorrection[];
   people?: PeopleDirectory;
   busy: boolean;
   canReply: boolean;
-  onReply: () => void;
+  onReply: (comment: string) => void;
   onCorrect: (comment: string, request: CommentCorrectionRequest) => Promise<void>;
 }) {
   const [editor, setEditor] = useState<Editor | null>(null);
@@ -289,7 +306,6 @@ function ThreadItem({
   }
   const author = personLabel(action.actorPrincipalId, people);
   const superseded = decisionSuperseded(action, currentVersion);
-  const repliedTo = action.replyTo ? actions.find((item) => item.actionId === action.replyTo) : null;
   const own = Boolean(people?.currentPrincipalId) && people?.currentPrincipalId === action.actorPrincipalId;
 
   async function submit() {
@@ -357,7 +373,7 @@ function ThreadItem({
         {!historical && action.action === "comment" && (
           <div className="collab-actions">
             {action.version === shownVersion && (
-              <Button size="sm" variant="ghost" icon={<CornerDownRight aria-hidden size={14} />} disabledReason={busy || !canReply ? "Envoi ou brouillon en attente." : undefined} onClick={onReply}>
+              <Button size="sm" variant="ghost" icon={<CornerDownRight aria-hidden size={14} />} disabledReason={busy || !canReply ? "Envoi ou brouillon en attente." : undefined} onClick={() => onReply(action.actionId)}>
                 Répondre
               </Button>
             )}
@@ -401,4 +417,4 @@ function ThreadItem({
       </article>
     </li>
   );
-}
+});

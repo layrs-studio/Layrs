@@ -60,6 +60,9 @@
 
 .layrs-diff__table tbody {
   display: block;
+}
+
+.layrs-diff__table tbody:not(:has(:focus-visible)) {
   content-visibility: auto;
 }
 
