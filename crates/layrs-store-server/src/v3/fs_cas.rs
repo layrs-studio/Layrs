@@ -2,9 +2,11 @@ use super::{
     BackendObjectBinding, ByteRange, CasByteStream, CasHead, CasLimits, PutOutcome, ScrubOutcome,
     ServerCas, V3StoreError, V3StoreResult,
 };
-use crate::v3::cas::{file_stream, spool_encoded, validate_descriptor, verify_file};
+use crate::v3::cas::{
+    file_stream, spool_encoded, validate_descriptor, verify_and_hold, verify_file,
+};
 use async_trait::async_trait;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use layrs_sync::v3::{ObjectDescriptor, ObjectKind};
 use std::{
     path::{Path, PathBuf},
@@ -153,17 +155,8 @@ impl ServerCas for FsServerCas {
     }
 
     async fn verified_stream(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<CasByteStream> {
-        let path = self.object_path(descriptor);
-        if !tokio::fs::try_exists(&path).await? {
-            return Err(V3StoreError::NotFound);
-        }
-        verify_file(path.clone(), descriptor.clone(), self.limits).await?;
-        let range = if descriptor.encoded_byte_len == 0 {
-            return Ok(Box::pin(futures_util::stream::empty()));
-        } else {
-            ByteRange::full(descriptor.encoded_byte_len)?
-        };
-        Ok(self.retain_fence(file_stream(path, range).await?))
+        self.verified_range(descriptor, ByteRange::full(descriptor.encoded_byte_len)?)
+            .await
     }
 
     async fn verified_range(
@@ -175,11 +168,22 @@ impl ServerCas for FsServerCas {
             return Err(V3StoreError::InvalidRange);
         }
         let path = self.object_path(descriptor);
-        if !tokio::fs::try_exists(&path).await? {
-            return Err(V3StoreError::NotFound);
-        }
-        verify_file(path.clone(), descriptor.clone(), self.limits).await?;
-        Ok(self.retain_fence(file_stream(path, range).await?))
+        let held = verify_and_hold(path.clone(), descriptor.clone(), self.limits)
+            .await
+            .map_err(|error| match error {
+                V3StoreError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    V3StoreError::NotFound
+                }
+                error => error,
+            })?;
+        let stream = match held {
+            Some(bytes) => {
+                let bytes = bytes.slice(range.start as usize..range.end_exclusive as usize);
+                Box::pin(stream::iter((!bytes.is_empty()).then_some(Ok(bytes))))
+            }
+            None => file_stream(path, range).await?,
+        };
+        Ok(self.retain_fence(stream))
     }
 
     async fn scrub(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<ScrubOutcome> {

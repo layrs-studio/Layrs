@@ -7,6 +7,7 @@ use layrs_sync::v3::{AuthorizationSnapshot, PolicySet, ProductEnvelope, Validate
 use layrs_sync::v3::{Compression, ObjectDescriptor, ObjectKind};
 use serde::{Deserialize, Serialize};
 use std::{
+    io::Read,
     path::{Path, PathBuf},
     pin::Pin,
 };
@@ -179,13 +180,40 @@ pub(crate) async fn verify_file(
         .map_err(|error| V3StoreError::Backend(error.to_string()))?
 }
 
+/// Verifies the whole object. The bytes of a small one are returned, read once.
+pub(crate) async fn verify_and_hold(
+    path: PathBuf,
+    descriptor: ObjectDescriptor,
+    limits: CasLimits,
+) -> V3StoreResult<Option<Bytes>> {
+    const HELD: u64 = 256 * 1024;
+    if descriptor.encoded_byte_len > HELD {
+        verify_file(path, descriptor, limits).await?;
+        return Ok(None);
+    }
+    validate_descriptor(&descriptor, limits)?;
+    tokio::task::spawn_blocking(move || {
+        let mut encoded = Vec::with_capacity(descriptor.encoded_byte_len as usize);
+        open_object(&path, &descriptor)?.read_to_end(&mut encoded)?;
+        verify_encoded(encoded.as_slice(), &descriptor, limits)?;
+        Ok(Some(encoded.into()))
+    })
+    .await
+    .map_err(|error| V3StoreError::Backend(error.to_string()))?
+}
+
 fn verify_file_blocking(
     path: &Path,
     descriptor: &ObjectDescriptor,
     limits: CasLimits,
 ) -> V3StoreResult<()> {
-    use std::io::Read;
-    let file_len = std::fs::metadata(path)?.len();
+    verify_encoded(open_object(path, descriptor)?, descriptor, limits)
+}
+
+/// A file of exactly the encoded length.
+fn open_object(path: &Path, descriptor: &ObjectDescriptor) -> V3StoreResult<impl Read> {
+    let file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
     if file_len != descriptor.encoded_byte_len {
         return Err(V3StoreError::LengthMismatch {
             field: "encoded",
@@ -193,11 +221,18 @@ fn verify_file_blocking(
             actual: file_len,
         });
     }
-    let file = std::fs::File::open(path)?;
-    let mut input: Box<dyn Read> = match descriptor.compression {
-        Compression::Identity => Box::new(file),
+    Ok(file.take(file_len))
+}
+
+fn verify_encoded(
+    encoded: impl Read,
+    descriptor: &ObjectDescriptor,
+    limits: CasLimits,
+) -> V3StoreResult<()> {
+    let mut input: Box<dyn Read + '_> = match descriptor.compression {
+        Compression::Identity => Box::new(encoded),
         Compression::Zstd => Box::new(
-            zstd::stream::read::Decoder::new(file)
+            zstd::stream::read::Decoder::new(encoded)
                 .map_err(|e| V3StoreError::CorruptObject(e.to_string()))?,
         ),
     };
