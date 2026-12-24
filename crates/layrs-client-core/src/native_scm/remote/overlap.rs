@@ -154,16 +154,28 @@ mod tests {
     #[test]
     fn results_are_visited_in_order_and_nothing_follows_the_first_error() {
         let jobs: Vec<u64> = (0..50).collect();
-        let slow_first = |job: &u64| {
-            std::thread::sleep(Duration::from_millis(8 - job % 8));
+        let timeout = Duration::from_secs(30);
+        let ended = Mutex::new(0);
+        let changed = Condvar::new();
+        // The first ends after all those that fly beside it.
+        let first_last = |job: &u64| {
+            let mut now = ended.lock().unwrap();
+            if *job == 0 {
+                let beside = |ended: &mut usize| *ended < TRANSFERS - 1;
+                let waited = changed.wait_timeout_while(now, timeout, beside).unwrap();
+                assert!(!waited.1.timed_out(), "transfers do not overlap");
+                now = waited.0;
+            }
+            *now += 1;
+            changed.notify_all();
             Ok(*job)
         };
         let mut visited = vec![];
         overlapped(
-            Duration::ZERO,
+            timeout,
             &jobs,
             |_| 1,
-            slow_first,
+            first_last,
             |job| {
                 visited.push(job);
                 Ok(())
@@ -174,10 +186,10 @@ mod tests {
         visited.clear();
         let refused = |job: &u64| match job {
             20 => Err(NativeRemoteError::Http(403)),
-            job => slow_first(job),
+            job => first_last(job),
         };
         let error = overlapped(
-            Duration::ZERO,
+            timeout,
             &jobs,
             |_| 1,
             refused,
