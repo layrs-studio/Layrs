@@ -60,6 +60,8 @@ pub enum WorkerError {
     OutputLimit,
     FuelLimit,
     WasmGrowthLimit,
+    /// The Lens trapped, refused its input or gave an invalid output.
+    LensFailure,
     Deadline,
     ProcessExit(u32),
     Io(io::Error),
@@ -72,6 +74,9 @@ impl std::fmt::Display for WorkerError {
             Self::FuelLimit => return f.write_str("Lens WASM fuel budget exhausted"),
             Self::WasmGrowthLimit => {
                 return f.write_str("Lens WASM memory/table growth limit exceeded");
+            }
+            Self::LensFailure => {
+                return f.write_str("Lens trapped, refused its input or gave an invalid output");
             }
             _ => {}
         }

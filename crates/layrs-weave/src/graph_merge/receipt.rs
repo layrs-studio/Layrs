@@ -3,7 +3,6 @@
 //! deterministic byte/count/depth/work budgets.
 
 use super::*;
-use crate::reconciliation::FailureAction;
 use layrs_sync::v3::*;
 
 pub struct ReceiptContext {
@@ -18,6 +17,13 @@ pub struct ReceiptContext {
 /// alone cannot make that claim. This API does not perform authorization/admission.
 pub struct ReceiptHostAttestation {
     pub enforced_profile: DeterminismProfile,
+}
+
+fn recorded(action: FailureAction) -> ResolutionFailureAction {
+    match action {
+        FailureAction::Reject => ResolutionFailureAction::Reject,
+        FailureAction::StructuralFallback => ResolutionFailureAction::StructuralFallback,
+    }
 }
 
 impl GraphMergePlan {
@@ -124,6 +130,15 @@ impl GraphMergePlan {
         self.structural_receipt(context)
     }
 
+    /// Only the sandbox outlives a Lens that fails; the in-process engine ends
+    /// the merge.
+    fn on_lens_failure(&self) -> ResolutionFailureAction {
+        match self.enforced_host {
+            Some(_) => recorded(self.file_policy.unsupported),
+            None => ResolutionFailureAction::Reject,
+        }
+    }
+
     fn receipt_with_native_host(
         &self,
         context: ReceiptContext,
@@ -133,17 +148,16 @@ impl GraphMergePlan {
         fuel: Option<u64>,
     ) -> MergeResult<WeaveReceiptRecord> {
         let sha = self.execution_policy_digest()?;
-        let unsupported = match self.file_policy.unsupported {
-            FailureAction::Reject => "reject",
-            FailureAction::StructuralFallback => "structural_fallback",
-        };
+        let unsupported = recorded(self.file_policy.unsupported);
+        let quota = recorded(self.file_policy.quota);
+        let lens_failure = self.on_lens_failure();
         let mut value = json!({
             "canonicalization":{"id":"rfc8785","version":"RFC8785"},"contentHash":{"id":"blake3","version":"1"},
             "mergeAlgorithm":{"id":"layrs.native-tree-merge","version":"1"},"baseAlgorithm":{"id":"layrs.step-dag-bases","version":"1"},
             "hostPolicy":{"id":host_id,"version":"1","digest":sha,"ambientCapabilities":{"network":false,"wallClock":false,"randomness":false,"locale":false,"hostFilesystem":false,"environment":false}},
             "resolutionPolicy":{"id":"layrs.structural","version":"1","digest":sha,"allowedMethods":["select_term"],"automaticSideSelection":false,
                 "absentSemantics":"distinct_from_empty_file","combineOrder":"term_id_ascii","manualInput":"forbidden","renameResolution":"forbidden",
-                "onUnsupportedLens":unsupported,"onUnavailableLens":"reject","onTimeout":"reject","onQuotaExceeded":"reject","onTrap":"reject","onInvalidOutput":"reject","onInvalidSignature":"reject","onDigestMismatch":"reject"},
+                "onUnsupportedLens":unsupported,"onUnavailableLens":"reject","onTimeout":"reject","onQuotaExceeded":quota,"onTrap":lens_failure,"onInvalidOutput":lens_failure,"onInvalidSignature":"reject","onDigestMismatch":"reject"},
             "limits":{"maxMemoryBytes":memory_bytes,"maxExecutionMs":deadline_ms,"maxFuel":fuel,"maxInputBytes":self.limits.max_input_bytes,"maxOutputBytes":self.limits.max_output_bytes,
                 "maxBlocks":self.file_policy.limits.max_blocks,"maxSegments":self.file_policy.limits.max_segments,"maxPaths":self.limits.max_paths,"maxRecursionDepth":self.limits.max_depth}
         });
@@ -204,18 +218,11 @@ impl GraphMergePlan {
         {
             return Err(invalid("attested limits differ from the plan"));
         }
-        // The canonical profile has one quota failure action. This planner has
-        // mandatory graph quota rejection, so only a uniformly strict quota
-        // policy can presently be represented without misreporting execution.
         let resolution = &profile.resolution_policy;
-        let unsupported = match self.file_policy.unsupported {
-            FailureAction::Reject => ResolutionFailureAction::Reject,
-            FailureAction::StructuralFallback => ResolutionFailureAction::StructuralFallback,
-        };
-        if self.file_policy.quota != FailureAction::Reject
-            || resolution.on_quota_exceeded != ResolutionFailureAction::Reject
-            || resolution.on_unsupported_lens != unsupported
-            || resolution.on_invalid_output != ResolutionFailureAction::Reject
+        if resolution.on_quota_exceeded != recorded(self.file_policy.quota)
+            || resolution.on_unsupported_lens != recorded(self.file_policy.unsupported)
+            || resolution.on_trap != self.on_lens_failure()
+            || resolution.on_invalid_output != self.on_lens_failure()
             || resolution.on_invalid_signature != ResolutionFailureAction::Reject
             || resolution.on_digest_mismatch != ResolutionFailureAction::Reject
             || resolution.automatic_side_selection

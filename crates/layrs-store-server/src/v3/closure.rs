@@ -475,7 +475,7 @@ pub(crate) async fn verify_tree_closure(
     }
     for conflict in result.conflict_documents.values() {
         conflict
-            .validate_payload(&payload)
+            .validate_payload(&payload, None)
             .map_err(|e| V3StoreError::CorruptObject(e.to_string()))?;
     }
     renames::validate(

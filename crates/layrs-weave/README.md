@@ -8,8 +8,15 @@ semantic receipt: its native process is not an ambient-capability sandbox.
 
 `WasmHost::open(path, expected_sha256, limits)` supports Windows and Linux x86_64.
 The executable path and expected digest are trusted deployment inputs, never
-repository content. A mismatching pin, malformed protocol or changed request
-rejects execution; no integrity failure silently selects structural fallback.
+repository content. A mismatching pin or a malformed worker reply rejects
+execution; no integrity failure silently selects structural fallback.
+
+A file that its Lens cannot merge becomes a conflict of its own, with every
+version kept, and the other files merge. `FileMergePolicy::default()` asks for
+that wherever the same module, input and limits always end the same way: input,
+output, diff work, fuel, linear memory, a trap, an invalid output. A deadline or
+a killed process depends on the machine, so it ends the merge, which can be run
+again: two machines never record different results for the same heads.
 
 | Bound | Windows | Linux x86_64 |
 |---|---|---|
@@ -37,9 +44,10 @@ and system libraries remain part of the trusted installed host environment.
 The process memory bound is not an RSS reading and does not cover the parent
 application or executable-snapshot preparation. Linux address space also counts
 mapped images/libraries and reserved regions, so the same numeric ceiling can
-reject workloads accepted by Windows committed-memory accounting. Resource
-failures are refusals, not successful receipts. Fuel and guest growth failures
-have bounded typed replies; an OS-level termination can still be `ProcessExit`.
+reject workloads accepted by Windows committed-memory accounting. The guest's own
+linear-memory bound is far lower, and is met first. Fuel, guest growth and Lens
+failures have bounded typed replies; an OS-level termination can still be
+`ProcessExit`.
 
 Default fuel is 100 million, maximum configurable fuel one billion. Windows and
 Linux real-worker fixtures both accept 1 KiB lines at the default and 16/64 KiB

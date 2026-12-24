@@ -52,6 +52,17 @@ pub struct FileMergePolicy {
     pub limits: FileMergeLimits,
 }
 
+impl Default for FileMergePolicy {
+    /// A file that its Lens cannot merge becomes a conflict of its own.
+    fn default() -> Self {
+        Self {
+            unsupported: FailureAction::StructuralFallback,
+            quota: FailureAction::StructuralFallback,
+            limits: FileMergeLimits::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FallbackReason {
     UnsupportedLens,
@@ -60,6 +71,10 @@ pub enum FallbackReason {
     InputLimit,
     DiffWorkLimit,
     OutputLimit,
+    /// The Lens used up its fuel or its linear memory.
+    ExecutionLimit,
+    /// The Lens trapped, refused its input or gave an invalid output.
+    LensFailure,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -124,6 +139,25 @@ pub fn native_manifest(lens: NativeLens) -> LensManifest {
     manifest
 }
 
+/// What a request counts for `max_input_bytes`: labels and path included, so
+/// that markers cannot amplify unbounded caller-controlled labels.
+pub(crate) fn input_bytes(request: &LensReconcileRequest) -> Option<usize> {
+    [
+        request.base.bytes.len(),
+        request.existing.bytes.len(),
+        request.incoming.bytes.len(),
+        request.path.len(),
+        request.labels.existing.len(),
+        request.labels.incoming.len(),
+        request.media_type.as_ref().map_or(0, String::len),
+        request.lens.lens_id.len(),
+        request.lens.version.len(),
+        request.lens.digest.len(),
+    ]
+    .into_iter()
+    .try_fold(0usize, usize::checked_add)
+}
+
 /// Reuses canonical Lens request/result validation. Malformed values, wrong
 /// content digests and mismatching known pins always reject, even when fallback
 /// is enabled. Unknown Lenses may only produce structural output.
@@ -146,22 +180,8 @@ pub fn reconcile_file(
             return Err(FileMergeError::PinMismatch);
         }
     }
-    // Input bytes include labels and path; markers cannot amplify unbounded
-    // caller-controlled labels. Check before cloning any payload.
-    let input_size = [
-        request.base.bytes.len(),
-        request.existing.bytes.len(),
-        request.incoming.bytes.len(),
-        request.path.len(),
-        request.labels.existing.len(),
-        request.labels.incoming.len(),
-        request.media_type.as_ref().map_or(0, String::len),
-        request.lens.lens_id.len(),
-        request.lens.version.len(),
-        request.lens.digest.len(),
-    ]
-    .into_iter()
-    .try_fold(0usize, usize::checked_add);
+    // Checked before cloning any payload.
+    let input_size = input_bytes(request);
     if input_size.is_none_or(|size| size > policy.limits.max_input_bytes) {
         // A fallback would still clone an unbounded request. Admission must
         // reject this input rather than pretending a fallback meets its quota.

@@ -2,10 +2,7 @@ use super::{NativeClientError, NativeMergePreview, NativeWorkspace, Result};
 use layrs_core::scm::*;
 use layrs_store::scm::{ScmReader, StoreObjectId};
 use layrs_store_local::scm_v1::NativeScmReader;
-use layrs_weave::{
-    graph_merge::GraphMergeLimits,
-    reconciliation::{FailureAction, FileMergeLimits, FileMergePolicy},
-};
+use layrs_weave::{graph_merge::GraphMergeLimits, reconciliation::FileMergePolicy};
 use std::collections::BTreeSet;
 
 impl NativeWorkspace {
@@ -67,19 +64,15 @@ impl NativeWorkspace {
                 .as_str()
                 .ok_or(NativeClientError::Missing("variant File ID"))?,
         )?;
-        // Conflict term Files are loaded eagerly (verified) by the loader.
-        let bytes = input
-            .objects
-            .files
-            .get(&file)
-            .ok_or(NativeClientError::Missing("variant bytes"))?;
-        let text = if bytes.len() <= 1024 * 1024 && !bytes.contains(&0) {
-            std::str::from_utf8(bytes).ok()
+        let length = input.files.length(&file)?;
+        let text = if length <= 1024 * 1024 {
+            let text = String::from_utf8(input.file_bytes(&file)?).ok();
+            text.filter(|text| !text.contains('\0'))
         } else {
             None
         };
         Ok(
-            serde_json::json!({"conflictId":conflict,"termId":term,"path":path,"value":value,"byteLength":bytes.len(),"text":text}),
+            serde_json::json!({"conflictId":conflict,"termId":term,"path":path,"value":value,"byteLength":length,"text":text}),
         )
     }
     /// Bounded text comparison; omitted binary/large/structural content is never
@@ -271,11 +264,7 @@ impl NativeWorkspace {
                 .step_ids()
                 .to_vec()
         };
-        let policy = FileMergePolicy {
-            unsupported: FailureAction::StructuralFallback,
-            quota: FailureAction::Reject,
-            limits: FileMergeLimits::default(),
-        };
+        let policy = FileMergePolicy::default();
         match host {
             Some(host) => self.preview_sandboxed_merge(
                 &source_heads,

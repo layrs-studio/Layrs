@@ -1,7 +1,7 @@
 //! Native immutable-tree planning. All proposed objects are returned in memory;
 //! acceptance, authorization, recovery journaling and Worktree writes are external.
 
-use crate::reconciliation::{self, FileMergeOutcome, FileMergePolicy, NativeLens};
+use crate::reconciliation::{self, FailureAction, FileMergeOutcome, FileMergePolicy, NativeLens};
 use layrs_core::scm::*;
 use layrs_graph::scm::Ancestry;
 use layrs_lens_sdk::{
@@ -589,6 +589,7 @@ impl<'a> InputValidator<'a> {
                         )?;
                     }
                     conflict.validate_payload_in(self.files)?;
+                    self.files.release();
                     for (origin, retained_path, retained) in conflict
                         .placed_entries("bases")?
                         .into_iter()
@@ -759,9 +760,8 @@ impl Planner<'_> {
                 steps.zip(row.iter().map(|entry| entry.cloned())).collect()
             };
             let (b, s) = (terms(bases, b), terms(sides, s));
-            if let Some(entry) = self.entry(&joined(prefix, name.as_str()), name, &b, &s, depth)? {
-                entries.push(entry);
-            }
+            entries.extend(self.entry(&joined(prefix, name.as_str()), name, &b, &s, depth)?);
+            self.files.release();
         }
         let tree = Tree::new(entries).map_err(invalid)?;
         let id = tree.id().clone();
@@ -836,28 +836,27 @@ impl Planner<'_> {
             } else {
                 mode_b
             };
-            if let Some(pin) = self.lens_for(path) {
+            let steps = [&sides[0].0, &sides[1].0];
+            let ids = [&bases[0].1, &sides[0].1, &sides[1].1]
+                .map(|entry| entry.as_ref().unwrap().target().file_id().unwrap());
+            if let Some(request) = self.lens_call(path, ids, steps)? {
+                let pin = request.lens.clone();
                 let implementation_digest = self
                     .executor
                     .and_then(|executor| executor.implementation_digest(&pin))
                     .unwrap_or_else(|| pin.digest.clone());
                 // Only a content leaf changed on several sides reaches here;
                 // content of Files unchanged by a side is never read.
-                let content = |e: &Option<TreeEntry>| -> MergeResult<_> {
-                    let id = e.as_ref().unwrap().target().file_id().unwrap();
+                let content = |id| -> MergeResult<_> {
                     Ok(self.files.get(id, "File content ID mismatch")?.to_vec())
                 };
-                let contents = [
-                    content(&bases[0].1)?,
-                    content(&sides[0].1)?,
-                    content(&sides[1].1)?,
-                ];
-                let steps = [&sides[0].0, &sides[1].0];
-                let request = lens_request(pin.clone(), path, contents, steps);
+                let [base, existing, incoming] = ids;
+                let contents = [content(base)?, content(existing)?, content(incoming)?];
+                let request = with_contents(request, contents);
                 let ahead = self.ahead.as_mut();
                 let result = match self.executor {
                     Some(executor) => {
-                        match ahead.and_then(|ahead| ahead.take(&request, steps, self.files)) {
+                        match ahead.and_then(|ahead| ahead.take(&request, self.files)) {
                             Some(result) => result,
                             None => executor.reconcile(
                                 &request,
@@ -949,7 +948,33 @@ impl Planner<'_> {
             false,
         )))
     }
-    /// The Lens that reconciles a file changed on both sides, if any.
+    /// The call that reconciles a file changed on both sides, without the
+    /// contents. `None` keeps the file whole: no Lens is for it, or it is more
+    /// than one may read.
+    fn lens_call(
+        &self,
+        path: &str,
+        contents: [&FileId; 3],
+        sides: [&StepId; 2],
+    ) -> MergeResult<Option<LensReconcileRequest>> {
+        let Some(pin) = self.lens_for(path) else {
+            return Ok(None);
+        };
+        let request = lens_request(pin, path, sides);
+        let policy = self.plan.file_policy;
+        if policy.quota == FailureAction::StructuralFallback {
+            let mut size = reconciliation::input_bytes(&request);
+            for id in contents {
+                let length = self.files.length(id)?;
+                size = size.and_then(|size| size.checked_add(length));
+            }
+            if size.is_none_or(|size| size > policy.limits.max_input_bytes) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(request))
+    }
+    /// The Lens for files of that name, if any.
     fn lens_for(&self, path: &str) -> Option<layrs_lens_sdk::LensPin> {
         if let Some(pin) = self.executor.and_then(|e| e.package_for(path)) {
             return Some(pin);
@@ -1013,23 +1038,29 @@ impl Planner<'_> {
 fn lens_request(
     pin: layrs_lens_sdk::LensPin,
     path: &str,
-    contents: [Vec<u8>; 3],
     sides: [&StepId; 2],
 ) -> LensReconcileRequest {
-    let [base, existing, incoming] =
-        contents.map(|bytes| LensReconcileSideContract::present(bytes, None));
     LensReconcileRequest::new(
         pin,
         path,
         None,
-        base,
-        existing,
-        incoming,
+        LensReconcileSideContract::absent(),
+        LensReconcileSideContract::absent(),
+        LensReconcileSideContract::absent(),
         LensReconcileLabelsContract {
             existing: sides[0].to_string(),
             incoming: sides[1].to_string(),
         },
     )
+}
+
+fn with_contents(
+    mut request: LensReconcileRequest,
+    contents: [Vec<u8>; 3],
+) -> LensReconcileRequest {
+    [request.base, request.existing, request.incoming] =
+        contents.map(|bytes| LensReconcileSideContract::present(bytes, None));
+    request
 }
 
 fn joined(prefix: &str, name: &str) -> String {

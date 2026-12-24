@@ -55,7 +55,8 @@ Each invocation uses a fresh process and instance. Windows Job supervision caps
 the complete runtime process, while Wasmi additionally bounds fuel, linear memory,
 instances, tables and table elements. Defaults: 256 MiB global committed memory,
 32 MiB linear memory, 100 million fuel, 10 seconds, 16 MiB protocol input/output.
-Errors, traps and quota violations reject without native fallback. The parent
+There is no native fallback: the file policy decides whether a trap or a quota
+violation keeps the file whole or rejects, and other errors reject. The parent
 matches the canonical reply against the exact input, policy and module digest.
 
 One merge runs up to 8 invocations at once, never more than the machine has CPUs.

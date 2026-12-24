@@ -492,6 +492,21 @@ impl WasmHost {
         policy: FileMergePolicy,
         cancelled: &AtomicBool,
     ) -> Result<FileMergePlan, WorkerError> {
+        self.execute(request, policy, cancelled).or_else(|error| {
+            let reason = kept_whole(&error, policy).ok_or(error)?;
+            Ok(FileMergePlan {
+                request: request.clone(),
+                policy,
+                outcome: FileMergeOutcome::Structural(reason),
+            })
+        })
+    }
+    fn execute(
+        &self,
+        request: &LensReconcileRequest,
+        policy: FileMergePolicy,
+        cancelled: &AtomicBool,
+    ) -> Result<FileMergePlan, WorkerError> {
         request.validate().map_err(protocol)?;
         layrs_core::scm::RepoPath::parse(&request.path).map_err(protocol)?;
         let native_pin = [NativeLens::Code, NativeLens::Text]
@@ -548,20 +563,42 @@ impl WasmHost {
             cancelled,
         )?;
         let output = decode_reply(&response, &implementation_digest, limits)?;
-        let inner: worker::Reply = serde_json::from_slice(&output).map_err(protocol)?;
+        let inner: worker::Reply = serde_json::from_slice(&output).map_err(lens_failure)?;
         if worker::canonical(&inner)? != output || inner.protocol != worker::PROTOCOL {
-            return Err(protocol("guest response is not canonical"));
+            return Err(WorkerError::LensFailure);
         }
         let mut plan = inner.result.map_err(WorkerError::Reconciliation)?;
         if plan.request != native_request || plan.policy != policy {
-            return Err(protocol("guest changed exact input or policy"));
+            return Err(WorkerError::LensFailure);
         }
         if let FileMergeOutcome::Semantic(result) = &plan.outcome {
-            result.validate().map_err(protocol)?;
+            result.validate().map_err(lens_failure)?;
         }
         plan.request = request.clone();
         Ok(plan)
     }
+}
+
+/// Why the file of a failed call is kept whole, if `policy` lets it. Only for
+/// what the same module, input and limits always do again: a deadline, a killed
+/// process or a wrong pin tells nothing about the file.
+fn kept_whole(error: &WorkerError, policy: FileMergePolicy) -> Option<FallbackReason> {
+    use FileMergeError::{InvalidOutput, Rejected};
+    let (reason, action) = match error {
+        WorkerError::InputLimit
+        | WorkerError::Reconciliation(Rejected(FallbackReason::InputLimit)) => {
+            (FallbackReason::InputLimit, policy.quota)
+        }
+        WorkerError::OutputLimit => (FallbackReason::OutputLimit, policy.quota),
+        WorkerError::FuelLimit | WorkerError::WasmGrowthLimit => {
+            (FallbackReason::ExecutionLimit, policy.quota)
+        }
+        WorkerError::LensFailure | WorkerError::Reconciliation(InvalidOutput(_)) => {
+            (FallbackReason::LensFailure, policy.unsupported)
+        }
+        _ => return None,
+    };
+    (action == FailureAction::StructuralFallback).then_some(reason)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -598,6 +635,7 @@ enum SandboxFailure {
     Growth,
     Input,
     Output,
+    Lens,
 }
 impl SandboxFailure {
     fn from_error(error: WorkerError) -> Result<Self, WorkerError> {
@@ -606,6 +644,7 @@ impl SandboxFailure {
             WorkerError::WasmGrowthLimit => Ok(Self::Growth),
             WorkerError::InputLimit => Ok(Self::Input),
             WorkerError::OutputLimit => Ok(Self::Output),
+            WorkerError::LensFailure => Ok(Self::Lens),
             other => Err(other),
         }
     }
@@ -615,6 +654,7 @@ impl SandboxFailure {
             Self::Growth => WorkerError::WasmGrowthLimit,
             Self::Input => WorkerError::InputLimit,
             Self::Output => WorkerError::OutputLimit,
+            Self::Lens => WorkerError::LensFailure,
         }
     }
 }
@@ -707,8 +747,12 @@ fn execution_error(error: wasmi::Error) -> WorkerError {
     match error.as_trap_code() {
         Some(wasmi::core::TrapCode::OutOfFuel) => WorkerError::FuelLimit,
         Some(wasmi::core::TrapCode::GrowthOperationLimited) => WorkerError::WasmGrowthLimit,
-        _ => protocol(error),
+        _ => WorkerError::LensFailure,
     }
+}
+
+fn lens_failure(_: impl std::error::Error) -> WorkerError {
+    WorkerError::LensFailure
 }
 
 /// Check the only executable ABI this host can admit. The SDK's `wasi`
@@ -785,7 +829,7 @@ fn execute_module(
     let linker = Linker::<StoreLimits>::new(&engine);
     let instance = linker
         .instantiate(&mut store, &module)
-        .map_err(protocol)?
+        .map_err(execution_error)?
         .ensure_no_start(&mut store)
         .map_err(protocol)?;
     let memory = instance
@@ -801,17 +845,17 @@ fn execute_module(
         .call(&mut store, input.len() as u32)
         .map_err(execution_error)?;
     if pointer == 0 {
-        return Err(protocol("guest allocation refused"));
+        return Err(WorkerError::LensFailure);
     }
     memory
         .write(&mut store, pointer as usize, input)
-        .map_err(protocol)?;
+        .map_err(lens_failure)?;
     let packed = reconcile
         .call(&mut store, (pointer, input.len() as u32))
         .map_err(execution_error)?;
     let (pointer, length) = ((packed >> 32) as usize, (packed as u32) as usize);
     if pointer == 0 || length == 0 {
-        return Err(protocol("guest rejected request"));
+        return Err(WorkerError::LensFailure);
     }
     if length > limits.process.output_bytes {
         return Err(WorkerError::OutputLimit);
@@ -819,7 +863,7 @@ fn execute_module(
     let mut output = vec![0; length];
     memory
         .read(&store, pointer, &mut output)
-        .map_err(protocol)?;
+        .map_err(lens_failure)?;
     Ok(output)
 }
 

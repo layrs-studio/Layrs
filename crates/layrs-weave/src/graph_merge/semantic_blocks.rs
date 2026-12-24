@@ -231,8 +231,12 @@ impl PlannedConflict {
 
     /// Check that immutable fragments and spans reconstruct all three originals
     /// exactly. Never use a search for an ambiguous repeated substring.
-    pub fn validate_payload(&self, files: &BTreeMap<FileId, Vec<u8>>) -> MergeResult<()> {
-        self.validate_payload_in(&Files::memory_only(files))
+    pub fn validate_payload(
+        &self,
+        files: &BTreeMap<FileId, Vec<u8>>,
+        source: Option<&dyn MergeFileSource>,
+    ) -> MergeResult<()> {
+        self.validate_payload_in(&Files::new(files, source, usize::MAX))
     }
 
     /// [`PlannedConflict::validate_payload`] over resident and lazily loaded

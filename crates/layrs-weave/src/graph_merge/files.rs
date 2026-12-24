@@ -8,8 +8,8 @@
 //! (for a local Store: the File is reachable from an admitted Tree, and durable
 //! admission is closed by induction). Bytes are loaded only where planning
 //! actually inspects content (multi-side content leaves, semantic payloads,
-//! block resolution), verified against the FileId on every load, cached so each
-//! File is loaded at most once per plan, and charged to the same input budget.
+//! block resolution), verified against the FileId on every load, and charged to
+//! the same input budget until what needed them is settled (`release`).
 //! The Lens calls started ahead of the walk read theirs early (`read_ahead`),
 //! within that budget; each File is charged when the walk reaches it.
 //! `max_input_bytes` therefore bounds resident bytes, never unread closure Files.
@@ -23,6 +23,8 @@ pub trait MergeFileSource {
     /// exact File is durably available to [`MergeFileSource::load`], e.g.
     /// because it is reachable from a Tree admitted to the caller's Space.
     fn contains(&self, id: &FileId) -> bool;
+    /// The length of that content, without reading it.
+    fn length(&self, id: &FileId) -> std::result::Result<u64, String>;
     /// Exact content bytes. The planner re-derives and checks the FileId of
     /// every loaded value; a mismatch rejects the plan.
     fn load(&self, id: &FileId) -> std::result::Result<Vec<u8>, String>;
@@ -73,11 +75,6 @@ impl<'a> Files<'a> {
         }
     }
 
-    /// Unbounded in-memory view for standalone payload validation.
-    pub(crate) fn memory_only(memory: &'a BTreeMap<FileId, Vec<u8>>) -> Self {
-        Self::new(memory, None, usize::MAX)
-    }
-
     /// Charge resident input bytes (Steps, metadata, File content).
     pub(crate) fn charge(&self, bytes: usize) -> MergeResult<()> {
         let total = self
@@ -117,7 +114,27 @@ impl<'a> Files<'a> {
         Ok(())
     }
 
-    /// Verified content; loaded from the source at most once per plan.
+    /// The length of content that `require` proved present.
+    pub(crate) fn length(&self, id: &FileId) -> MergeResult<usize> {
+        if let Some(bytes) = self.memory.get(id) {
+            return Ok(bytes.len());
+        }
+        let source = self
+            .source
+            .ok_or_else(|| GraphMergeError::Missing(id.to_string()))?;
+        let length = source.length(id).map_err(invalid)?;
+        Ok(usize::try_from(length).unwrap_or(usize::MAX))
+    }
+
+    /// Lets go of the loaded content, once the file or the Conflict that needed
+    /// it is settled: few share theirs.
+    pub(crate) fn release(&self) {
+        let loaded = self.loaded.take();
+        let bytes: usize = loaded.values().map(|bytes| bytes.len()).sum();
+        self.bytes.set(self.bytes.get() - bytes);
+    }
+
+    /// Verified content, loaded from the source unless it still is.
     pub(crate) fn get(&self, id: &FileId, mismatch: &'static str) -> MergeResult<FileBytes<'a>> {
         if let Some(bytes) = self.memory.get(id) {
             self.admit_memory(id, bytes, mismatch)?;

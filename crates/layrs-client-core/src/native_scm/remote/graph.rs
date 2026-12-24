@@ -93,7 +93,7 @@ impl GraphObjects {
                 .ok_or(NativeRemoteError::Invalid("Conflict payload limit"))?;
             payload.insert(id.clone(), self.file_bytes(id)?);
         }
-        parsed.validate_payload(&payload).map_err(|_| {
+        parsed.validate_payload(&payload, None).map_err(|_| {
             NativeRemoteError::Invalid("Conflict payload does not reconstruct its origins")
         })
     }

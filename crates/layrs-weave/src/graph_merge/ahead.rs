@@ -26,8 +26,8 @@ pub(super) fn workers() -> usize {
 
 /// A file whose three contents the walk will hand to a Lens.
 pub(super) struct LensFile {
-    path: String,
-    pin: layrs_lens_sdk::LensPin,
+    /// Without the contents.
+    request: LensReconcileRequest,
     contents: [FileId; 3],
 }
 
@@ -103,10 +103,9 @@ impl Ahead {
     pub(super) fn take(
         &mut self,
         request: &LensReconcileRequest,
-        sides: [&StepId; 2],
         files: &Files,
     ) -> Option<FileMergePlan> {
-        self.start(sides, files);
+        self.start(files);
         let call = self.started.pop_front().flatten();
         let plan = call
             .and_then(|call| call.recv().ok())
@@ -117,13 +116,13 @@ impl Ahead {
         plan
     }
 
-    fn start(&mut self, sides: [&StepId; 2], files: &Files) {
+    fn start(&mut self, files: &Files) {
         // Enough for the other workers while one long call holds the walk.
         while self.started.len() < 2 * self.workers {
             let Some(file) = self.files.pop_front() else {
                 return;
             };
-            let call = self.request(file, sides, files).and_then(|request| {
+            let call = self.request(file, files).and_then(|request| {
                 let (result, receiver) = channel();
                 self.calls.send((request, result)).ok()?;
                 Some(receiver)
@@ -132,12 +131,7 @@ impl Ahead {
         }
     }
 
-    fn request(
-        &self,
-        file: LensFile,
-        sides: [&StepId; 2],
-        files: &Files,
-    ) -> Option<LensReconcileRequest> {
+    fn request(&self, file: LensFile, files: &Files) -> Option<LensReconcileRequest> {
         let mut contents = [vec![], vec![], vec![]];
         let mut left = self.max_request_bytes;
         for (content, id) in contents.iter_mut().zip(&file.contents) {
@@ -145,7 +139,7 @@ impl Ahead {
             left = left.checked_sub(bytes.len())?;
             *content = bytes.to_vec();
         }
-        Some(lens_request(file.pin, &file.path, contents, sides))
+        Some(with_contents(file.request, contents))
     }
 
     fn stop(&mut self) {
@@ -169,11 +163,18 @@ impl Planner<'_> {
     pub(super) fn lens_files(&self, steps: [&StepId; 3]) -> VecDeque<LensFile> {
         let mut found = VecDeque::new();
         let roots = steps.map(|id| self.objects.steps[id].root_tree_id());
-        self.find_lens_files("", roots, &mut found);
+        let [_, existing, incoming] = steps;
+        self.find_lens_files("", roots, [existing, incoming], &mut found);
         found
     }
 
-    fn find_lens_files(&self, prefix: &str, trees: [&TreeId; 3], found: &mut VecDeque<LensFile>) {
+    fn find_lens_files(
+        &self,
+        prefix: &str,
+        trees: [&TreeId; 3],
+        sides: [&StepId; 2],
+        found: &mut VecDeque<LensFile>,
+    ) {
         let [bases, existing, incoming] = trees.map(|id| &self.objects.trees[id]);
         for base in bases.entries() {
             let name = base.name().as_str();
@@ -187,14 +188,12 @@ impl Planner<'_> {
             }
             let targets = [base, a, b].map(TreeEntry::target);
             if let [Some(base), Some(a), Some(b)] = targets.map(TreeEntryTarget::tree_id) {
-                self.find_lens_files(&path, [base, a, b], found);
+                self.find_lens_files(&path, [base, a, b], sides, found);
             } else if let [Some(base), Some(a), Some(b)] = targets.map(TreeEntryTarget::file_id) {
-                if let Some(pin) = self.lens_for(&path) {
-                    found.push_back(LensFile {
-                        path,
-                        pin,
-                        contents: [base, a, b].map(FileId::clone),
-                    });
+                // The walk meets the same error, and reports it.
+                if let Ok(Some(request)) = self.lens_call(&path, [base, a, b], sides) {
+                    let contents = [base, a, b].map(FileId::clone);
+                    found.push_back(LensFile { request, contents });
                 }
             }
         }

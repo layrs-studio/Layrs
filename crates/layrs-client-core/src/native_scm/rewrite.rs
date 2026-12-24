@@ -13,7 +13,7 @@ use layrs_store_local::scm_v1::{
 };
 use layrs_weave::{
     graph_merge::{self, GraphMergeLimits, PlannedConflict},
-    reconciliation::{FailureAction, FileMergeLimits, FileMergePolicy},
+    reconciliation::FileMergePolicy,
 };
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -153,11 +153,7 @@ impl NativeWorkspace {
             mainline,
             &target,
             inverse,
-            FileMergePolicy {
-                unsupported: FailureAction::StructuralFallback,
-                quota: FailureAction::Reject,
-                limits: FileMergeLimits::default(),
-            },
+            FileMergePolicy::default(),
             limits,
         )
         .map_err(reconciliation_error)?;

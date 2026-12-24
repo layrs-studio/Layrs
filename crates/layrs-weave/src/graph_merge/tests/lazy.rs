@@ -14,6 +14,9 @@ impl MergeFileSource for Counting {
     fn contains(&self, id: &FileId) -> bool {
         self.files.contains_key(id)
     }
+    fn length(&self, id: &FileId) -> std::result::Result<u64, String> {
+        Ok(self.files.get(id).ok_or("absent")?.len() as u64)
+    }
     fn load(&self, id: &FileId) -> std::result::Result<Vec<u8>, String> {
         *self.loads.borrow_mut().entry(id.clone()).or_default() += 1;
         let mut bytes = self.files.get(id).cloned().ok_or("absent")?;
@@ -380,4 +383,57 @@ fn replay_and_resolution_with_source_read_no_unchanged_content() {
     assert!(resolved.conflicts.is_empty());
     assert_eq!(resolved.step, eager.step);
     assert_eq!(source.total_loads(), 0);
+}
+
+/// Every way to merge without a sandbox ends as well, and no version that is too
+/// large is read. A few files may share the whole input budget.
+#[test]
+fn a_file_too_large_for_a_lens_is_kept_whole_and_never_read() {
+    let mut objects = MergeObjects::default();
+    let mut sides = [(); 3].map(|()| BTreeMap::new());
+    let large = "text\n".repeat(300_000);
+    let some = "x".repeat(150 * 1024);
+    for (files, [large_end, first, last]) in
+        sides
+            .iter_mut()
+            .zip([["", "a", "z"], ["ours", "A", "z"], ["theirs", "a", "Z"]])
+    {
+        files.insert(
+            "large.txt".to_owned(),
+            format!("{large}{large_end}").into_bytes(),
+        );
+        for i in 0..4 {
+            let text = format!("{first}{i}\n{some}{i}\n{last}\n");
+            files.insert(format!("some{i}.txt"), text.into_bytes());
+        }
+    }
+    let base = snapshot(&mut objects, &sides[0], &[]);
+    let [a, b] = [1, 2].map(|i| snapshot(&mut objects, &sides[i], std::slice::from_ref(&base)));
+    let (without, source) = lazy(&objects);
+    let policy = FileMergePolicy::default();
+    let limits = GraphMergeLimits {
+        // One of the files at a time.
+        max_input_bytes: 1024 * 1024,
+        ..GraphMergeLimits::default()
+    };
+    let merged = plan_graph_merge(
+        &without,
+        Some(&source),
+        std::slice::from_ref(&a),
+        std::slice::from_ref(&b),
+        policy,
+        limits,
+        MergeMode::Native,
+    )
+    .unwrap();
+    let replayed =
+        plan_replay(&without, Some(&source), &a, None, &b, false, policy, limits).unwrap();
+    assert_eq!(merged.conflicts().len(), 1);
+    assert_eq!(replayed.conflicts.len(), 1);
+    assert_eq!(merged.files().len(), 4);
+    assert_eq!(replayed.step.root_tree_id(), merged.step().root_tree_id());
+    let read = source.loads.borrow();
+    for files in &sides {
+        assert!(!read.contains_key(&FileId::from_bytes(&files["large.txt"])));
+    }
 }

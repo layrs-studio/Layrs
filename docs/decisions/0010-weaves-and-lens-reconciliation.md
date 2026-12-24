@@ -182,7 +182,10 @@ A timeout, quota violation, unavailable implementation, invalid signature,
 digest mismatch, trap, or invalid output does not lose either side. It produces
 a structurally resolvable conflict when safe to do so. Security, authorization,
 or canonical-data violations reject the command instead of being hidden as a
-content conflict.
+content conflict. The native host records structural fallback for quota
+violations, traps and invalid output, which repeat for the same input, and
+rejection for a timeout, which depends on the machine: the merge changes nothing
+and can be run again.
 
 ### Structural fallback remains resolvable
 

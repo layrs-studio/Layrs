@@ -4,8 +4,7 @@ use layrs_lens_sdk::{
     LensReconcileSideContract as Side,
 };
 use layrs_weave::reconciliation::{
-    native_manifest, reconcile_file, FailureAction, FileMergeLimits, FileMergeOutcome,
-    FileMergePolicy, NativeLens,
+    native_manifest, reconcile_file, FileMergeOutcome, FileMergePolicy, NativeLens,
 };
 
 pub(super) fn reconcile(
@@ -87,15 +86,8 @@ pub(super) fn reconcile(
             incoming: "remote".into(),
         },
     );
-    let result = reconcile_file(
-        &request,
-        FileMergePolicy {
-            unsupported: FailureAction::StructuralFallback,
-            quota: FailureAction::StructuralFallback,
-            limits: FileMergeLimits::default(),
-        },
-    )
-    .map_err(|e| local_error(format!("partial reconciliation failed: {e:?}")))?;
+    let result = reconcile_file(&request, FileMergePolicy::default())
+        .map_err(|e| local_error(format!("partial reconciliation failed: {e:?}")))?;
     if let FileMergeOutcome::Semantic(result) = result.outcome {
         if result.status == LensReconcileResultStatus::AutoResolved {
             let resolved = result

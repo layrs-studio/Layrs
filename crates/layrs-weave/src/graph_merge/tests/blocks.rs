@@ -58,7 +58,7 @@ fn install_bundle(objects: &mut MergeObjects, bundle: &InstallationBundle) {
 fn blocks_partial_reopen_final_preserves_originals_anchors_and_exact_bytes() {
     let (mut objects, merged) = fixture();
     let original = merged.conflicts.values().next().unwrap().clone();
-    original.validate_payload(&objects.files).unwrap();
+    original.validate_payload(&objects.files, None).unwrap();
     let blocks = original.0["blocks"].as_array().unwrap();
     let ids: Vec<_> = blocks
         .iter()
@@ -97,7 +97,7 @@ fn blocks_partial_reopen_final_preserves_originals_anchors_and_exact_bytes() {
         PlannedConflict::from_canonical_bytes(&updated.canonical_bytes().unwrap()).unwrap();
     assert_eq!(&reopened, updated);
     install_bundle(&mut objects, &partial);
-    reopened.validate_payload(&objects.files).unwrap();
+    reopened.validate_payload(&objects.files, None).unwrap();
     let sources = original.0["bases"]
         .as_array()
         .unwrap()
@@ -207,7 +207,7 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
     );
     let mut missing = objects.files.clone();
     missing.remove(conflict.payload_file_ids().unwrap().iter().next().unwrap());
-    assert!(conflict.validate_payload(&missing).is_err());
+    assert!(conflict.validate_payload(&missing, None).is_err());
     let unknown = BTreeMap::from([(
         conflict.id(),
         BTreeMap::from([(
@@ -257,7 +257,7 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
     semantic_blocks::reidentify(&mut corrupt).unwrap();
     let corrupt =
         PlannedConflict::from_canonical_bytes(&canonical_json(&corrupt).unwrap()).unwrap();
-    assert!(corrupt.validate_payload(&objects.files).is_err());
+    assert!(corrupt.validate_payload(&objects.files, None).is_err());
     let choices = BTreeMap::from([(
         conflict.id(),
         BTreeMap::from([(

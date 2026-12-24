@@ -45,9 +45,6 @@ pub(super) async fn validate(
         || [
             resolution.on_unavailable_lens,
             resolution.on_timeout,
-            resolution.on_quota_exceeded,
-            resolution.on_trap,
-            resolution.on_invalid_output,
             resolution.on_invalid_signature,
             resolution.on_digest_mismatch,
         ]

@@ -397,9 +397,7 @@ pub(super) enum TreeScope {
 }
 
 /// Admitted merge input: Steps, Trees, Symlinks, Tombstones and Conflicts in
-/// memory; File content reachable from admitted Trees is only recorded as
-/// available and read on demand. Conflict-referenced File content is not
-/// covered by Tree admission closure, so it is loaded eagerly and verified.
+/// memory. File content is only recorded as available, and read on demand.
 pub(super) struct NativeMergeInput<'r> {
     pub(super) objects: MergeObjects,
     pub(super) files: NativeFileSource<'r>,
@@ -424,25 +422,52 @@ pub(super) struct NativeFileSource<'r> {
 }
 
 impl NativeFileSource<'_> {
+    /// The length of an admitted File, from its FileManifest.
+    pub(super) fn length(&self, id: &FileId) -> Result<u64> {
+        Ok(admitted_manifest(self.reader, &self.space, id)?.byte_length())
+    }
+
     /// Reads, reconstructs and verifies exact content from an admitted
     /// FileManifest whose chunks are admitted to the same Space.
     pub(super) fn read(&self, id: &FileId) -> Result<Vec<u8>> {
-        let max = self.max_bytes;
-        read_admitted_file(self.reader, &self.space, id, |bytes| {
-            if bytes > max {
-                return Err(merge_error("File exceeds the input byte limit"));
-            }
-            Ok(())
-        })
+        let (reader, space) = (self.reader, &self.space);
+        let manifest = admitted_manifest(reader, space, id)?;
+        if manifest.byte_length() > self.max_bytes as u64 {
+            return Err(merge_error("File exceeds the input byte limit"));
+        }
+        let mut chunks = BTreeMap::new();
+        for chunk in manifest.chunks() {
+            admitted(
+                reader,
+                space,
+                StoreObjectId::ChunkRaw(chunk.chunk_id().clone()),
+            )?;
+            chunks.insert(
+                chunk.chunk_id().clone(),
+                reader
+                    .get_chunk(chunk.chunk_id())?
+                    .ok_or(NativeClientError::Missing("merge Chunk"))?,
+            );
+        }
+        let bytes =
+            manifest.reconstruct(|id| chunks.get(id).map(|chunk| chunk.bytes().to_vec()))?;
+        if FileId::from_bytes(&bytes) != *id {
+            return Err(merge_error("File content mismatch"));
+        }
+        Ok(bytes)
     }
 }
 
 impl graph_merge::MergeFileSource for NativeFileSource<'_> {
-    /// Recorded only for Files reachable from a Tree admitted to this Space.
-    /// Durable admission is closed by induction (Tree -> FileManifest ->
-    /// Chunks), so such content is present; `load` still verifies it.
+    /// Recorded only for Files reachable from a Tree admitted to this Space, or
+    /// whose own FileManifest is. Durable admission is closed by induction (Tree
+    /// -> FileManifest -> Chunks), so such content is present; `load` still
+    /// verifies it.
     fn contains(&self, id: &FileId) -> bool {
         self.available.contains(id)
+    }
+    fn length(&self, id: &FileId) -> std::result::Result<u64, String> {
+        NativeFileSource::length(self, id).map_err(|error| error.to_string())
     }
     fn load(&self, id: &FileId) -> std::result::Result<Vec<u8>, String> {
         self.read(id).map_err(|error| error.to_string())
@@ -463,45 +488,18 @@ pub(super) fn admitted_step(reader: &dyn ScmReader, space: &SpaceId, id: &StepId
         .ok_or(NativeClientError::Missing("merge Step"))
 }
 
-fn read_admitted_file(
-    reader: &dyn ScmReader,
-    space: &SpaceId,
-    id: &FileId,
-    mut reserve: impl FnMut(usize) -> Result<()>,
-) -> Result<Vec<u8>> {
+fn admitted_manifest(reader: &dyn ScmReader, space: &SpaceId, id: &FileId) -> Result<FileManifest> {
     let FileAvailability::Present(available) = reader.file_availability(id)? else {
         return Err(NativeClientError::Missing("merge File"));
     };
-    let mut manifest = None;
     for id in available.verified_manifest_ids() {
         if reader.object_admitted_to_space(&StoreObjectId::FileManifest(id.clone()), space)? {
-            manifest = reader.get_file_manifest(id)?;
-            if manifest.is_some() {
-                break;
+            if let Some(manifest) = reader.get_file_manifest(id)? {
+                return Ok(manifest);
             }
         }
     }
-    let manifest = manifest.ok_or(NativeClientError::Missing("admitted FileManifest"))?;
-    reserve(usize::try_from(manifest.byte_length()).map_err(merge_error)?)?;
-    let mut chunks = BTreeMap::new();
-    for chunk in manifest.chunks() {
-        admitted(
-            reader,
-            space,
-            StoreObjectId::ChunkRaw(chunk.chunk_id().clone()),
-        )?;
-        chunks.insert(
-            chunk.chunk_id().clone(),
-            reader
-                .get_chunk(chunk.chunk_id())?
-                .ok_or(NativeClientError::Missing("merge Chunk"))?,
-        );
-    }
-    let bytes = manifest.reconstruct(|id| chunks.get(id).map(|chunk| chunk.bytes().to_vec()))?;
-    if FileId::from_bytes(&bytes) != *id {
-        return Err(merge_error("File content mismatch"));
-    }
-    Ok(bytes)
+    Err(NativeClientError::Missing("admitted FileManifest"))
 }
 
 pub(super) fn load_objects<'r>(
@@ -672,11 +670,10 @@ impl Loader<'_> {
                 self.objects
                     .conflicts
                     .insert(conflict_id.clone(), parsed.clone());
-                // Conflict admission has no File closure: read and verify the
-                // payload and term File values it references (bounded by the
-                // conflicts present, not by repository size).
+                // Conflict admission has no File closure: prove present the
+                // fragments and the terms it names.
                 for id in parsed.payload_file_ids().map_err(merge_error)? {
-                    self.file(&id)?;
+                    self.file(id)?;
                 }
                 for role in ["bases", "sides"] {
                     let mut origins = vec![];
@@ -688,7 +685,7 @@ impl Loader<'_> {
                             let value = &placed["value"];
                             let id = value["objectId"].as_str();
                             match value["kind"].as_str().unwrap() {
-                                "file" => self.file(&FileId::parse(id.unwrap())?)?,
+                                "file" => self.file(FileId::parse(id.unwrap())?)?,
                                 "tree" => self.target(
                                     &TreeEntryTarget::tree(TreeId::parse(id.unwrap())?),
                                     depth + 1,
@@ -710,14 +707,11 @@ impl Loader<'_> {
         }
         Ok(())
     }
-    /// Eager verified content, charged to the loader's input budget.
-    fn file(&mut self, id: &FileId) -> Result<()> {
-        if self.objects.files.contains_key(id) {
-            return Ok(());
+    fn file(&mut self, id: FileId) -> Result<()> {
+        if !self.available.contains(&id) {
+            admitted_manifest(self.reader, self.space, &id)?;
+            self.available.insert(id);
         }
-        let (reader, space) = (self.reader, self.space);
-        let bytes = read_admitted_file(reader, space, id, |bytes| self.charge(bytes))?;
-        self.objects.files.insert(id.clone(), bytes);
         Ok(())
     }
 }
