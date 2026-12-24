@@ -79,6 +79,8 @@ export function ProtectionsPanel({
 
   useEffect(() => {
     if (!layerId) return;
+    // The Layer shown before may still be read: its answer is no longer wanted.
+    task.invalidate();
     void task.run("load", async (live) => {
       const value = await administration<Protection | null>({ action: "protection", layer: layerId });
       if (!live()) return;

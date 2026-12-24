@@ -135,6 +135,15 @@ export function AccessPanel({
     [task, loadContext, readPaths, layerId, stepId],
   );
 
+  function showStep(step: string) {
+    // Another version may still be read: its paths are no longer wanted.
+    task.invalidate();
+    setStepId(step);
+    setPage(null);
+    setEntries([]);
+    if (context && step) void task.run("paths", (live) => readPaths(live, context, step, null));
+  }
+
   const initialLoad = useRef(open);
   initialLoad.current = open;
   useEffect(() => {
@@ -299,8 +308,7 @@ export function AccessPanel({
               onChange={(event) => {
                 const next = context.layers.find((item) => item.record.layerId === event.target.value);
                 setLayerId(event.target.value);
-                setStepId(next?.headStepIds[0] ?? "");
-                if (next?.headStepIds[0]) void task.run("paths", (live) => readPaths(live, context, next.headStepIds[0], null));
+                showStep(next?.headStepIds[0] ?? "");
               }}
             >
               {context.layers.map((item) => (
@@ -314,10 +322,7 @@ export function AccessPanel({
                 label="Version publiée"
                 hint="Ce Layer a plusieurs têtes : une intégration est nécessaire."
                 value={stepId}
-                onChange={(event) => {
-                  setStepId(event.target.value);
-                  void task.run("paths", (live) => readPaths(live, context, event.target.value, null));
-                }}
+                onChange={(event) => showStep(event.target.value)}
               >
                 {layer.headStepIds.map((id, index) => (
                   <option key={id} value={id}>

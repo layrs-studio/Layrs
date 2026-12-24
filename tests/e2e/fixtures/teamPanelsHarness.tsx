@@ -46,3 +46,29 @@ export function mountFailingPanels(host: HTMLElement) {
     createElement(AccessPanel, { ...props, self: null, canChange: true, loadContext: refuse, loadPage: refuse }),
   )));
 }
+
+/** Protections and file access, whose reads of a Layer are answered on demand. */
+export function mountLayerPanels(host: HTMLElement) {
+  const answers = new Map<string, () => void>();
+  const administration: TeamTransport = <T,>(command: { action: string; layer?: string }) => new Promise<T>((resolve) => {
+    const protection = { minimumApprovals: command.layer === "layer:main" ? 2 : 1, trustedRunnerPrincipalIds: [], maximumProofAgeSeconds: 3600 };
+    answers.set(`protection ${command.layer}`, () => resolve(protection as T));
+  });
+  const loadContext = async () => ({
+    principalId: "principal:alice", spaceId: "space:demo", currentPolicySetId: id("a"), authorizationEpoch: 1,
+    layers: layers.map(({ layerId, name, headStepIds }) => ({ record: { layerId, name }, headStepIds })),
+  });
+  const loadPage = (request: { stepId: string }) => new Promise((resolve) => {
+    const layer = layers.find((item) => item.headStepIds.includes(request.stepId))!;
+    answers.set(`access ${layer.layerId}`, () => resolve({
+      schemaVersion: "layrs.projection-page.v1", principalId: "principal:alice", spaceId: "space:demo", stepId: request.stepId, rootTreeId: id("f"),
+      policySetId: id("a"), authorizationEpoch: 1, offset: 0, nextCursor: null,
+      entries: [{ path: `${layer.name}.txt`, target: { kind: "file", fileId: id("1") }, executable: false, contentReadable: true, writable: true }],
+    }));
+  });
+  createRoot(host).render(createElement(ToastProvider, null,
+    createElement(ProtectionsPanel, { ...shared, administration, canConfigure: true }),
+    createElement(AccessPanel, { ...shared, self: { principalId: "principal:alice", displayName: "Alice" }, canChange: true, loadContext, loadPage }),
+  ));
+  return { answer: (layer: string) => ["protection", "access"].forEach((panel) => answers.get(`${panel} ${layer}`)?.()) };
+}

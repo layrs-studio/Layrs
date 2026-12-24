@@ -10,6 +10,7 @@ const scopedReviewsHarnessModule = `/@fs/${resolve("tests/e2e/fixtures/scopedRev
 declare global {
   interface Window {
     __layrsPolicyReplay?: { remount: () => void; state: () => { committed: boolean; applied: string[]; previews: number }; dispose: () => void; targetPolicy: string };
+    __layrsTeamPanels?: { answer: (layer: string) => void };
     __layrsAccessReplay?: { remount: () => void; state: () => { committed: boolean; acknowledged: boolean; actions: string[]; applied: string[] }; dispose: () => void };
   }
 }
@@ -265,4 +266,19 @@ test("a panel whose read failed says so, without loading for ever or claiming to
   const host = page.locator("#team-panels");
   await expect(host.getByText(/n’ont pas pu être lue?s|n’a pas pu être lue/)).toHaveCount(11);
   await expect(host.getByText(/^(Lecture|Chargement) de|^Aucun chemin|^Aucune (équipe|protection)/)).toHaveCount(0);
+});
+
+test("a Layer chosen while another is read shows its own protection and paths", async ({ page }) => {
+  await page.goto(projectPath("team"));
+  await page.evaluate(async (moduleUrl) => {
+    const host = document.body.appendChild(document.createElement("div"));
+    host.id = "team-panels";
+    window.__layrsTeamPanels = (await import(/* @vite-ignore */ moduleUrl)).mountLayerPanels(host);
+  }, teamPanelsHarnessModule);
+  const host = page.locator("#team-panels");
+  for (const layer of await host.getByRole("combobox", { name: "Layer" }).all()) await layer.selectOption({ label: "draft" });
+  await page.evaluate(() => window.__layrsTeamPanels?.answer("layer:main"));
+  await page.evaluate(() => window.__layrsTeamPanels?.answer("layer:draft"));
+  await expect(host.getByLabel("Approbations humaines requises")).toHaveValue("1");
+  await expect(host.getByRole("button", { name: "draft.txt" })).toBeVisible();
 });
