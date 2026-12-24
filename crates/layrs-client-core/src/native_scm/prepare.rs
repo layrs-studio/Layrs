@@ -704,8 +704,13 @@ fn admissions_with_chunks(
 /// install, validation and admission scale with the change, not the checkout.
 /// What a batch installing prepared content carries, from one admission
 /// lookup per object: the `objects` not yet admitted to `space` (a Step and
-/// a RepositoryView always), and which of them are redundant (see
-/// `redundant_file_objects`).
+/// a RepositoryView always), and which of them are redundant: the manifests of
+/// a File durably closed in `space` (an admitted manifest whose closure is
+/// admitted), and the chunks only those manifests name. A Store keeps one form
+/// of such a File (council s16 r1): a received v1 file it keeps whole, a whole
+/// capture of a file received v1, a VFS capture, a rewrite or a resolution
+/// rebuilding an existing File. Trees name FileIds, which the admitted
+/// manifest already closes.
 pub(super) struct NewObjects {
     pub(super) objects: Vec<CanonicalObject>,
     pub(super) redundant: std::collections::BTreeSet<layrs_store::scm::StoreObjectId>,
@@ -728,10 +733,10 @@ impl NewObjects {
 }
 
 /// `objects` reduced to what a batch carries (council s13 Q3; s16 r1-r3):
-/// a capture, a rewrite (revert, replay, squash), a merge or a resolution
+/// a capture, a receive, a rewrite (revert, replay, squash), a merge or a resolution
 /// (one taking a side rebuilds that side's File). An admitted object is
 /// durable, verified and closed already; a new manifest of a File the Space
-/// durably closes is redundant, like `redundant_file_objects` says.
+/// durably closes is redundant.
 pub(super) fn new_objects(
     reader: &NativeScmReader<'_>,
     space: &layrs_core::scm::SpaceId,
@@ -790,60 +795,7 @@ pub(super) fn new_objects(
     })
 }
 
-/// What a batch would add for Files the Space already holds: the new
-/// manifests of a File durably closed in `space` (an admitted manifest whose
-/// closure is admitted), and the chunks only those manifests name. A Store
-/// keeps one form of such a File (council s16 r1): a received v1 file it
-/// keeps whole, a whole capture of a file received v1, a VFS capture, a
-/// rewrite or a resolution rebuilding an existing File. Trees name FileIds,
-/// which the admitted manifest already closes. For objects that are all
-/// still to admit, `new_objects` answers it with one lookup per object.
-pub(super) fn redundant_file_objects(
-    reader: &NativeScmReader<'_>,
-    space: &layrs_core::scm::SpaceId,
-    objects: &[CanonicalObject],
-) -> Result<(
-    std::collections::BTreeSet<layrs_store::scm::StoreObjectId>,
-    std::collections::BTreeSet<layrs_core::scm::ChunkId>,
-)> {
-    use layrs_store::scm::StoreObjectId;
-    let manifests: Vec<&layrs_core::scm::FileManifest> = objects
-        .iter()
-        .filter_map(|object| match object {
-            CanonicalObject::FileManifest(manifest) => Some(manifest),
-            _ => None,
-        })
-        .collect();
-    let mut dropped = std::collections::BTreeSet::new();
-    let mut dropped_chunks = std::collections::BTreeSet::new();
-    if manifests.is_empty() {
-        return Ok((dropped, dropped_chunks));
-    }
-    let _span = layrs_store_local::perf::span("capture.redundant_files");
-    let files: std::collections::BTreeSet<&layrs_core::scm::FileId> = manifests
-        .iter()
-        .map(|manifest| manifest.file_id())
-        .collect();
-    let closed = reader.files_durably_closed_metadata(files.iter().copied(), space)?;
-    let mut kept_chunks = std::collections::BTreeSet::new();
-    for manifest in manifests {
-        let id = StoreObjectId::FileManifest(manifest.id().clone());
-        let chunks = manifest
-            .chunks()
-            .iter()
-            .map(|chunk| chunk.chunk_id().clone());
-        if closed.contains(manifest.file_id()) && !reader.object_admitted_metadata(&id, space)? {
-            dropped.insert(id);
-            dropped_chunks.extend(chunks);
-        } else {
-            kept_chunks.extend(chunks);
-        }
-    }
-    dropped_chunks.retain(|chunk| !kept_chunks.contains(chunk));
-    Ok((dropped, dropped_chunks))
-}
-
-/// Whether `object` is one of `redundant_file_objects`.
+/// Whether `object` is one of the redundant ones of `NewObjects`.
 pub(super) fn redundant_object(
     object: &CanonicalObject,
     manifests: &std::collections::BTreeSet<layrs_store::scm::StoreObjectId>,

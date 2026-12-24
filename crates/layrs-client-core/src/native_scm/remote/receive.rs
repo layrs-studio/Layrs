@@ -650,22 +650,28 @@ impl NativeRemote {
                 None => entities.push(EntityRecord::Release(release.record.clone())),
             }
         }
-        // Files this Store already holds (kept whole, the v1 form received or
-        // rebuilt from them) are not stored again (council s16 r1).
-        let graph_objects: Vec<CanonicalObject> = graph.objects.values().cloned().collect();
-        let (redundant, redundant_chunks) =
-            prepare::redundant_file_objects(&reader, source.space.id(), &graph_objects)?;
-        let external_chunks: Vec<_> = graph
-            .chunk_descriptors()
-            .into_iter()
-            .filter(|(id, _)| !redundant_chunks.contains(id))
-            .collect();
+        // As for a capture, what this Space already admits is not stored again,
+        // nor are Files this Store already holds in another form (kept whole,
+        // the v1 form received or rebuilt from them: council s16 r1).
+        let held = |id: &StoreObjectId| reader.object_admitted_metadata(id, source.space.id());
+        let mut received = Vec::new();
+        for (id, object) in &graph.objects {
+            if !matches!(object, CanonicalObject::Step(_)) || !held(id)? {
+                received.push(object.clone());
+            }
+        }
+        let received = prepare::new_objects(&reader, source.space.id(), received)?;
+        let mut external_chunks = Vec::new();
+        for (id, length) in chunks {
+            if !received.redundant_chunks.contains(&id)
+                && !held(&StoreObjectId::ChunkRaw(id.clone()))?
+            {
+                external_chunks.push((id, length));
+            }
+        }
         let next_operations =
             worktree_operations::advance_heads(&operations, source.operation.id(), operation.id());
-        let mut objects: Vec<_> = graph_objects
-            .into_iter()
-            .filter(|object| !prepare::redundant_object(object, &redundant, &redundant_chunks))
-            .collect();
+        let mut objects = received.in_one_form();
         objects.push(CanonicalObject::RepositoryView(view.clone()));
         let mut admissions = prepare::admissions(source.space.id(), &objects);
         admissions.extend(external_chunks.iter().map(|(id, _)| {
