@@ -549,7 +549,9 @@ fn partial_file_resolution_produces_descendant_and_preserves_other_conflicts() {
     assert_eq!(objects.conflicts.len(), 2);
     assert_ne!(resolved.step.root_tree_id(), merged.step.root_tree_id());
     let bundle = merged.installation_bundle().unwrap();
-    let persisted: Value = serde_json::from_slice(&bundle.canonical_bytes().unwrap()).unwrap();
+    let bytes = bundle.canonical_bytes().unwrap();
+    assert_eq!(bundle.canonical_len().unwrap(), bytes.len());
+    let persisted: Value = serde_json::from_slice(&bytes).unwrap();
     let recovered: Step = serde_json::from_value(persisted["step"].clone()).unwrap();
     assert_eq!(recovered, merged.step);
     for value in persisted["conflicts"].as_array().unwrap() {

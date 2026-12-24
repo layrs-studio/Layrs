@@ -137,7 +137,7 @@ pub fn resolve_conflicts(
         chunks: chunks.into_values().collect(),
         file_manifests: manifests.into_values().collect(),
     };
-    if bundle.canonical_bytes()?.len() > limits.max_output_bytes {
+    if bundle.canonical_len()? > limits.max_output_bytes {
         return Err(GraphMergeError::Limit("serialized output bytes"));
     }
     Ok(bundle)

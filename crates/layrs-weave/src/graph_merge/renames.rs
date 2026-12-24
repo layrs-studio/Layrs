@@ -96,6 +96,25 @@ pub(super) fn analyze_validated(
 ) -> MergeResult<RenameAnalysis> {
     let mut side_ids = sides.to_vec();
     side_ids.sort();
+    let mut result = RenameAnalysis {
+        policy: POLICY_ID,
+        exact: vec![],
+        ambiguous: vec![],
+        conflicts: vec![],
+    };
+    // A rename is a value at a removed path and at an added one. Without
+    // any, no path needs to be listed.
+    let mut moved = false;
+    for side in &side_ids {
+        let [base, side] = [base, side].map(|id| objects.steps[id].root_tree_id());
+        let (mut removed, mut added) = (BTreeSet::new(), BTreeSet::new());
+        values_only_in(objects, base, Some(side), 0, &mut removed, limits)?;
+        values_only_in(objects, side, Some(base), 0, &mut added, limits)?;
+        moved |= !removed.is_disjoint(&added);
+    }
+    if !moved {
+        return within_output(result, limits);
+    }
     let mut inventories = BTreeMap::new();
     for id in std::iter::once(base).chain(&side_ids) {
         let mut inventory = BTreeMap::new();
@@ -111,12 +130,6 @@ pub(super) fn analyze_validated(
     }
     let original = &inventories[base];
     let before = occurrences(original);
-    let mut result = RenameAnalysis {
-        policy: POLICY_ID,
-        exact: vec![],
-        ambiguous: vec![],
-        conflicts: vec![],
-    };
     let mut links = BTreeMap::<RepoPath, BTreeSet<RepoPath>>::new();
     let mut sources = BTreeSet::new();
     let mut destinations = BTreeSet::new();
@@ -257,6 +270,10 @@ pub(super) fn analyze_validated(
         (&a.step_id, &a.source, &a.destination).cmp(&(&b.step_id, &b.source, &b.destination))
     });
     result.conflicts.sort_by_key(PlannedRenameConflict::id);
+    within_output(result, limits)
+}
+
+fn within_output(result: RenameAnalysis, limits: GraphMergeLimits) -> MergeResult<RenameAnalysis> {
     if canonical_json(&serde_json::to_value(&result).map_err(invalid)?)
         .map_err(invalid)?
         .len()
@@ -265,6 +282,41 @@ pub(super) fn analyze_validated(
         return Err(GraphMergeError::Limit("rename analysis output"));
     }
     Ok(result)
+}
+
+/// Values of the leaves of `tree` whose paths `other` does not hold. Equal
+/// subtrees are not entered.
+fn values_only_in(
+    objects: &MergeObjects,
+    tree: &TreeId,
+    other: Option<&TreeId>,
+    depth: usize,
+    values: &mut BTreeSet<Identity>,
+    limits: GraphMergeLimits,
+) -> MergeResult<()> {
+    if Some(tree) == other {
+        return Ok(());
+    }
+    if depth > limits.max_depth {
+        return Err(GraphMergeError::Limit("rename depth"));
+    }
+    let load = |id: &TreeId| {
+        let tree = objects.trees.get(id);
+        tree.ok_or_else(|| GraphMergeError::Missing(id.to_string()))
+    };
+    let other = other.map(load).transpose()?;
+    for entry in load(tree)?.entries() {
+        let same_path = other
+            .and_then(|other| other.entry_named(entry.name().as_str()))
+            .filter(|entry| !matches!(entry.target(), TreeEntryTarget::Tombstone { .. }));
+        if let Some(tree) = entry.target().tree_id() {
+            let other = same_path.and_then(|entry| entry.target().tree_id());
+            values_only_in(objects, tree, other, depth + 1, values, limits)?;
+        } else if same_path.is_none() {
+            values.extend(identity(entry));
+        }
+    }
+    Ok(())
 }
 
 fn inventory_tree(

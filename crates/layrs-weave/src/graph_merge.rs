@@ -208,6 +208,22 @@ impl InstallationBundle {
     pub fn canonical_bytes(&self) -> MergeResult<Vec<u8>> {
         canonical_json(self).map_err(invalid)
     }
+    /// The length of `canonical_bytes`, which only orders the same tokens.
+    pub(crate) fn canonical_len(&self) -> MergeResult<usize> {
+        struct Length(usize);
+        impl std::io::Write for Length {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += bytes.len();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut length = Length(0);
+        serde_json::to_writer(&mut length, self).map_err(invalid)?;
+        Ok(length.0)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -393,7 +409,7 @@ pub fn plan_graph_merge(
     let root = planner.plan.step.root_tree_id().clone();
     planner.retain_conflicts(&root, 0)?;
     planner.charge(planner.plan.step.identity_bytes().len())?;
-    if planner.plan.installation_bundle()?.canonical_bytes()?.len() > limits.max_output_bytes {
+    if planner.plan.installation_bundle()?.canonical_len()? > limits.max_output_bytes {
         return Err(GraphMergeError::Limit("serialized output bytes"));
     }
     Ok(planner.plan)
