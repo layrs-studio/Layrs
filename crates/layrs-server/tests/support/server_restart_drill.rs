@@ -1,35 +1,31 @@
 //! Real server process death, with persistent PostgreSQL/CAS and exact receipt replay.
 //! Gates belong only to this fixture; production transaction code is unchanged.
-use crate::endpoint::applied;
+use crate::{endpoint::applied, installation};
 use axum::{
     extract::Request,
     middleware::{self, Next},
 };
 use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
-use layrs_server::{identity::PgIdentity, v3::*};
-use layrs_store_server::v3::{
-    CapabilityCodec, CasLimits, CatalogedFsCas, EventCursorCodec, FsServerCas, PgPolicyAuthorizer,
-    PgV3Repository,
-};
+use layrs_server::config::ServerConfig;
+use layrs_store_server::v3::CapabilityCodec;
 use layrs_sync::v3::LayerMutationMode;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     io::{BufRead, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, mpsc},
+    sync::mpsc,
     time::Duration,
 };
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub database_url: String,
+    /// The variables of the installation this server runs.
+    pub variables: BTreeMap<String, String>,
     pub origin: String,
     pub address: String,
-    pub cas_root: PathBuf,
-    pub deployment: String,
-    pub store: layrs_core::scm::StoreId,
-    pub signing_key: Vec<u8>,
     pub ca: String,
     pub tls_key: String,
     pub phase: u8,
@@ -139,36 +135,14 @@ pub async fn child() {
     .await
     .unwrap();
     assert!(!privileged);
-    let identity = Arc::new(
-        PgIdentity::new(pool.clone(), settings.deployment, settings.origin.clone())
-            .await
-            .unwrap(),
-    );
-    let cas = Arc::new(CatalogedFsCas::new(
-        settings.store,
-        FsServerCas::open(&settings.cas_root, CasLimits::default())
-            .await
-            .unwrap(),
-    ));
-    let repository = PgV3Repository::new(
-        pool.clone(),
-        cas.clone(),
-        CapabilityCodec::new(&settings.signing_key).unwrap(),
-        Arc::new(PgPolicyAuthorizer::new(pool, cas)),
-    );
+    let config = ServerConfig::parse(&settings.variables).unwrap();
+    let identity = installation::identity(&pool, &config).await;
+    let repository = installation::repository(&pool, &config).await;
     repository.verify_writer_membership().await.unwrap();
-    let policy = layrs_store_server::v3::TransferUrlPolicy::new([&settings.origin], []).unwrap();
-    let facade = ProductionV3Facade::new(
-        repository,
-        identity.clone(),
-        EventCursorCodec::new(&settings.signing_key).unwrap(),
-        policy.validate_base(&settings.origin).unwrap(),
-    );
     let phase = settings.phase;
-    let download_codec = CapabilityCodec::new(&settings.signing_key).unwrap();
-    let app = router(V3HttpState::new(Arc::new(facade), V3HttpLimits::default()))
-        .merge(identity.as_ref().clone().router())
-        .layer(middleware::from_fn(move |request: Request, next: Next| {
+    let download_codec = CapabilityCodec::new(&config.signing_key).unwrap();
+    let app = installation::router(&repository, &identity, &config).layer(middleware::from_fn(
+        move |request: Request, next: Next| {
             let download_codec = download_codec.clone();
             async move {
                 let transaction = request.uri().path().ends_with("/transactions");
@@ -221,7 +195,8 @@ pub async fn child() {
                 }
                 response
             }
-        }));
+        },
+    ));
     let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
         settings.ca.into_bytes(),
         settings.tls_key.into_bytes(),

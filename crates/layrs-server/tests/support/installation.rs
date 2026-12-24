@@ -174,6 +174,25 @@ pub fn facade(
     )
 }
 
+/// The synchronisation, identity and collaboration routes.
+pub fn router(
+    repository: &PgV3Repository,
+    identity: &Arc<PgIdentity>,
+    config: &ServerConfig,
+) -> Router {
+    let facade = Arc::new(facade(repository, identity, config));
+    layrs_server::v3::router(V3HttpState::new(facade, V3HttpLimits::default()))
+        .merge(identity.as_ref().clone().router())
+        .merge(collaboration(repository, identity))
+}
+
+pub fn collaboration(repository: &PgV3Repository, identity: &Arc<PgIdentity>) -> Router {
+    collaboration::router(CollaborationHttpState::new(
+        repository.clone(),
+        identity.clone(),
+    ))
+}
+
 pub struct Installation {
     database: Database,
     pub root: PathBuf,
@@ -257,19 +276,12 @@ impl Installation {
         facade(repository, &self.identity, &self.config)
     }
 
-    /// The synchronisation, identity and collaboration routes.
     pub fn router(&self, repository: &PgV3Repository) -> Router {
-        let state = V3HttpState::new(Arc::new(self.facade(repository)), V3HttpLimits::default());
-        layrs_server::v3::router(state)
-            .merge(self.identity.as_ref().clone().router())
-            .merge(self.collaboration(repository))
+        router(repository, &self.identity, &self.config)
     }
 
     pub fn collaboration(&self, repository: &PgV3Repository) -> Router {
-        collaboration::router(CollaborationHttpState::new(
-            repository.clone(),
-            self.identity.clone(),
-        ))
+        collaboration(repository, &self.identity)
     }
 
     pub async fn close(self) {

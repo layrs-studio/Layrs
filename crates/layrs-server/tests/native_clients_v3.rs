@@ -101,6 +101,37 @@ impl MaterializationFaults for FailAt {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires LAYRS_TEST_DATABASE_URL disposable PostgreSQL administrator endpoint"]
+async fn a_killed_server_process_loses_no_publication_and_resumes_a_download() {
+    // Each child server binds the same pinned TLS origin.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let origin = format!("https://{address}");
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let server = Installation::new("restart", &[("LAYRS_PUBLIC_URL", &origin)]).await;
+    let session = server.bootstrap().await;
+    let settings = server_restart_drill::Settings {
+        database_url: server.pool.connect_options().to_url_lossy().to_string(),
+        variables: server.variables.clone(),
+        origin,
+        address,
+        ca: cert.cert.pem(),
+        tls_key: cert.key_pair.serialize_pem(),
+        phase: 0,
+    };
+    let clients = server.root.with_extension("clients");
+    let root = clients.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        server_restart_drill::run(settings, session.access_token, &root)
+    })
+    .await;
+    server.close().await;
+    std::fs::remove_dir_all(clients).unwrap();
+    result.expect("server process restart fixture failed; child output withheld");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires LAYRS_TEST_DATABASE_URL disposable PostgreSQL administrator endpoint"]
 async fn two_native_clients_publish_clone_receive_divergence_and_local_operations() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -124,33 +155,6 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
     .await;
     let session = server.bootstrap().await;
     let clients = server.root.with_extension("clients");
-    if std::env::var_os("LAYRS_TEST_SERVER_RESTART_ONLY").is_some() {
-        // Release the fixture listener; each child binds the same pinned TLS origin.
-        drop(listener);
-        let settings = server_restart_drill::Settings {
-            database_url: server.pool.connect_options().to_url_lossy().to_string(),
-            origin: origin.clone(),
-            address: address.to_string(),
-            cas_root: server.root.clone(),
-            deployment: server.config.deployment_id.clone(),
-            store: server.config.store_id.clone(),
-            signing_key: server.config.signing_key.clone(),
-            ca: ca.clone(),
-            tls_key: cert.key_pair.serialize_pem(),
-            phase: 0,
-        };
-        let child_root = clients.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            server_restart_drill::run(settings, session.access_token, &child_root)
-        })
-        .await;
-        server.close().await;
-        if clients.exists() {
-            std::fs::remove_dir_all(clients).unwrap();
-        }
-        result.expect("server process restart fixture failed; child output withheld");
-        return;
-    }
     let repository = server.repository().await;
     let short_plans = router(V3HttpState::new(
         Arc::new(
