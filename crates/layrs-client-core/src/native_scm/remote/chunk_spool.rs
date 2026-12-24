@@ -6,7 +6,9 @@ use std::sync::Mutex;
 #[derive(Default)]
 pub(super) struct ChunkSpool {
     file: Mutex<Option<std::fs::File>>,
-    entries: BTreeMap<ChunkId, (u64, usize)>,
+    /// The length of each chunk, and where its bytes are once spooled: the
+    /// others are named only, and stay in the Store they were verified in.
+    entries: BTreeMap<ChunkId, (Option<u64>, u64)>,
     length: u64,
 }
 
@@ -21,18 +23,26 @@ impl ChunkSpool {
     pub(super) fn descriptors(&self) -> Vec<(ChunkId, u64)> {
         self.entries
             .iter()
-            .map(|(id, (_, length))| (id.clone(), *length as u64))
+            .map(|(id, (_, length))| (id.clone(), *length))
             .collect()
     }
 
+    pub(super) fn is_spooled(&self, id: &ChunkId) -> bool {
+        matches!(self.entries.get(id), Some((Some(_), _)))
+    }
+
+    pub(super) fn name(&mut self, id: ChunkId, length: u64) {
+        self.entries.entry(id).or_insert((None, length));
+    }
+
     pub(super) fn insert(&mut self, chunk: &Chunk) -> RemoteResult<()> {
-        if self.contains(chunk.id()) {
+        if self.is_spooled(chunk.id()) {
             return Ok(());
         }
-        let length = chunk.bytes().len();
+        let length = chunk.byte_length();
         let next = self
             .length
-            .checked_add(length as u64)
+            .checked_add(length)
             .ok_or(NativeRemoteError::Invalid("chunk spool length overflow"))?;
         let file = self.file.get_mut().map_err(interrupted)?;
         if file.is_none() {
@@ -42,20 +52,19 @@ impl ChunkSpool {
         file.seek(SeekFrom::Start(self.length))?;
         file.write_all(chunk.bytes())?;
         self.entries
-            .insert(chunk.id().clone(), (self.length, length));
+            .insert(chunk.id().clone(), (Some(self.length), length));
         self.length = next;
         Ok(())
     }
 
     pub(super) fn get(&self, id: &ChunkId) -> RemoteResult<Chunk> {
-        let &(offset, length) = self
-            .entries
-            .get(id)
-            .ok_or(NativeRemoteError::Invalid("missing spooled chunk"))?;
-        if length as u64 > MAX_OBJECT {
+        let Some(&(Some(offset), length)) = self.entries.get(id) else {
+            return Err(NativeRemoteError::Invalid("missing spooled chunk"));
+        };
+        if length > MAX_OBJECT {
             return Err(NativeRemoteError::Invalid("spooled chunk exceeds limit"));
         }
-        let mut bytes = vec![0; length];
+        let mut bytes = vec![0; length as usize];
         {
             let mut file = self.file.lock().map_err(interrupted)?;
             let file = file
@@ -69,12 +78,6 @@ impl ChunkSpool {
             return Err(NativeRemoteError::Invalid("chunk spool identity mismatch"));
         }
         Ok(chunk)
-    }
-
-    pub(super) fn iter(&self) -> impl Iterator<Item = RemoteResult<CanonicalObject>> + '_ {
-        self.entries
-            .keys()
-            .map(|id| self.get(id).map(CanonicalObject::ChunkRaw))
     }
 }
 

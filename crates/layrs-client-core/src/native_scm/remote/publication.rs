@@ -85,9 +85,9 @@ impl NativeRemote {
             None => self.bootstrap(state.space.id())?,
         };
         let products = super::remote_products::prepare(workspace, state, &remote)?;
-        let graph = GraphObjects::local(workspace, state)?;
+        let mut graph = GraphObjects::local(workspace, state)?;
         for objects in graph.uploads()? {
-            self.upload_missing(binding, &graph, &objects)?;
+            self.upload_missing(binding, workspace, &mut graph, &objects)?;
         }
         let dag = graph.dag()?;
         let steps = dag

@@ -136,7 +136,7 @@ impl NativeRemote {
                 return Ok(false);
             }
         }
-        graph.verify_all_files(|| self.transfer_check())?;
+        self.transfer_check()?;
         rename_validation::validate(&graph)?;
         for product in &bootstrap.product_roots {
             // These are the canonical Product roots consumed by download_graph.

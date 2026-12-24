@@ -290,15 +290,19 @@ impl GraphObjects {
         projection_tree_id(&entries)?;
         Ok(entries)
     }
-    pub(super) fn insert(&mut self, object: CanonicalObject) -> RemoteResult<()> {
-        if self.contains(&object.object_id()) {
-            return Ok(());
-        }
+    fn check_room(&self) -> RemoteResult<()> {
         if self.objects.len() + self.chunks.len() >= MAX_OBJECTS {
             return Err(NativeRemoteError::Invalid(
                 "native transfer closure exceeds bounded limits",
             ));
         }
+        Ok(())
+    }
+    pub(super) fn insert(&mut self, object: CanonicalObject) -> RemoteResult<()> {
+        if self.contains(&object.object_id()) {
+            return Ok(());
+        }
+        self.check_room()?;
         if let CanonicalObject::ChunkRaw(chunk) = object {
             if chunk.bytes().len() as u64 > MAX_OBJECT {
                 return Err(NativeRemoteError::Invalid("chunk exceeds limit"));
@@ -372,9 +376,6 @@ impl GraphObjects {
             }
         })
     }
-    pub(super) fn chunk_objects(&self) -> impl Iterator<Item = RemoteResult<CanonicalObject>> + '_ {
-        self.chunks.iter()
-    }
     pub(super) fn chunk_descriptors(&self) -> Vec<(ChunkId, u64)> {
         self.chunks.descriptors()
     }
@@ -386,12 +387,26 @@ impl GraphObjects {
                 message: error.to_string(),
             })
     }
-    pub(super) fn merge(&mut self, other: Self) -> RemoteResult<()> {
-        for chunk in other.chunk_objects() {
-            self.insert(chunk?)?;
+    /// Reads from the Store the chunks of `ids` that `add_local` only named.
+    pub(super) fn hold<'a>(
+        &mut self,
+        workspace: &NativeWorkspace,
+        ids: impl IntoIterator<Item = &'a ChunkId>,
+    ) -> RemoteResult<()> {
+        let named: Vec<_> = ids
+            .into_iter()
+            .filter(|id| !self.chunks.is_spooled(id))
+            .collect();
+        if named.is_empty() {
+            return Ok(());
         }
-        for object in other.objects.into_values() {
-            self.insert(object)?;
+        let store = workspace.open_store()?;
+        let reader = NativeScmReader::new(&store)?;
+        for id in named {
+            let chunk = reader
+                .get_chunk(id)?
+                .ok_or(NativeRemoteError::Invalid("missing local chunk"))?;
+            self.chunks.insert(&chunk)?;
         }
         Ok(())
     }
@@ -399,9 +414,20 @@ impl GraphObjects {
         StepDag::from_steps(self.steps.values()).map_err(graph_error)
     }
     pub(super) fn local(workspace: &NativeWorkspace, state: &WorkspaceState) -> RemoteResult<Self> {
+        let mut result = Self::default();
+        result.add_local(workspace, state)?;
+        Ok(result)
+    }
+    /// Adds what `state` names and this complete closure lacks. Every added
+    /// File is read and verified in the Store; its chunks are only named, and
+    /// `hold` reads those whose bytes are needed.
+    pub(super) fn add_local(
+        &mut self,
+        workspace: &NativeWorkspace,
+        state: &WorkspaceState,
+    ) -> RemoteResult<()> {
         let store = workspace.open_store()?;
         let reader = NativeScmReader::new(&store)?;
-        let mut result = Self::default();
         let mut verified_files = BTreeSet::new();
         let mut verification_bytes = 0u64;
         let mut pending: Vec<_> = state
@@ -431,7 +457,7 @@ impl GraphObjects {
             pending.push(StoreObjectId::Step(release.target_step_id().clone()));
         }
         while let Some(id) = pending.pop() {
-            if result.contains(&id) {
+            if self.contains(&id) {
                 continue;
             }
             let object = match id {
@@ -502,22 +528,17 @@ impl GraphObjects {
                             .get_chunk(part.chunk_id())?
                             .ok_or(NativeRemoteError::Invalid("missing local chunk"))?;
                         let (chunk, manifest) = v1_file(&whole, m.file_id())?;
-                        result.insert(CanonicalObject::ChunkRaw(chunk))?;
-                        result.insert(CanonicalObject::FileManifest(manifest))?;
+                        self.insert(CanonicalObject::ChunkRaw(chunk))?;
+                        self.insert(CanonicalObject::FileManifest(manifest))?;
                         continue;
                     }
-                    pending.extend(
-                        m.chunks()
-                            .iter()
-                            .map(|c| StoreObjectId::ChunkRaw(c.chunk_id().clone())),
-                    );
+                    for chunk in m.chunks() {
+                        self.check_room()?;
+                        self.chunks
+                            .name(chunk.chunk_id().clone(), chunk.byte_length());
+                    }
                     CanonicalObject::FileManifest(m)
                 }
-                StoreObjectId::ChunkRaw(id) => CanonicalObject::ChunkRaw(
-                    reader
-                        .get_chunk(&id)?
-                        .ok_or(NativeRemoteError::Invalid("missing local chunk"))?,
-                ),
                 StoreObjectId::Symlink(id) => CanonicalObject::Symlink(
                     reader
                         .get_symlink(&id)?
@@ -563,10 +584,10 @@ impl GraphObjects {
                 ),
                 _ => return Err(NativeRemoteError::Invalid("unsupported local object")),
             };
-            result.insert(object)?;
+            self.insert(object)?;
         }
-        result.dag()?;
-        Ok(result)
+        self.dag()?;
+        Ok(())
     }
     fn local_manifest(
         reader: &NativeScmReader<'_>,

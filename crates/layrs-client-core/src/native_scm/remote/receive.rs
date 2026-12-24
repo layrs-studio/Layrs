@@ -447,8 +447,9 @@ impl NativeRemote {
         clone_pending: bool,
         faults: &dyn scm_v1::materialize::MaterializationFaults,
     ) -> RemoteResult<ReceiveReport> {
-        let local = GraphObjects::local(workspace, source)?;
-        graph.merge(local)?;
+        graph.add_local(workspace, source)?;
+        let chunks: Vec<_> = graph.chunk_descriptors();
+        graph.hold(workspace, chunks.iter().map(|(id, _)| id))?;
         let dag = graph.dag()?;
         let mut heads: BTreeMap<LayerId, BTreeSet<StepId>> = BTreeMap::new();
         if !clone_pending {

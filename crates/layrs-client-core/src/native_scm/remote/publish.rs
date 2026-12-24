@@ -153,12 +153,21 @@ impl NativeRemote {
     pub(super) fn upload_missing(
         &self,
         binding: &Binding,
-        graph: &GraphObjects,
+        workspace: &NativeWorkspace,
+        graph: &mut GraphObjects,
         objects: &BTreeMap<ObjectDescriptor, StoreObjectId>,
     ) -> RemoteResult<()> {
         let descriptors: Vec<_> = objects.keys().cloned().collect();
         for descriptors in descriptors.chunks(UPLOAD_BATCH) {
             let plan = self.object_plan(binding, descriptors.to_vec())?;
+            let missing = plan.upload_capabilities.iter();
+            graph.hold(
+                workspace,
+                missing.filter_map(|capability| match &objects[&capability.descriptor] {
+                    StoreObjectId::ChunkRaw(id) => Some(id),
+                    _ => None,
+                }),
+            )?;
             overlapped(
                 &plan.upload_capabilities,
                 |capability| {

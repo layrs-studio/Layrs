@@ -58,6 +58,10 @@ impl Fixture {
         let workspace = NativeWorkspace::initialize(&checkout, "Transfer reuse").unwrap();
         let source = workspace.state().unwrap();
         let mut graph = GraphObjects::local(&workspace, &source).unwrap();
+        let chunks = graph.chunk_descriptors();
+        graph
+            .hold(&workspace, chunks.iter().map(|(id, _)| id))
+            .unwrap();
         let base = source.view.layer_heads()[0].step_ids()[0].clone();
         let base_step = graph.steps[&base].clone();
         let CanonicalObject::Tree(tree) =
@@ -92,13 +96,12 @@ impl Fixture {
         bootstrap["graphRootStepIds"] = json!([step.id()]);
         let bootstrap: SpaceBootstrap = serde_json::from_value(bootstrap).unwrap();
         bootstrap.validate_v3().unwrap();
-        let objects = by_id(
-            graph
-                .objects
-                .values()
-                .cloned()
-                .chain(graph.chunk_objects().map(|object| object.unwrap())),
-        )
+        let objects = by_id(graph.objects.values().cloned().chain(
+            graph.chunk_descriptors().iter().map(|(id, _)| {
+                let bytes = graph.read_chunk(id).unwrap();
+                CanonicalObject::ChunkRaw(Chunk::new(bytes).unwrap())
+            }),
+        ))
         .collect();
         let state = Arc::new(Mutex::new(Server {
             bootstrap,
