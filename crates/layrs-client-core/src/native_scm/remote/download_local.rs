@@ -1,10 +1,25 @@
 //! Read admitted canonical bytes, releasing all Store capabilities before HTTP.
 use super::*;
 
-pub(super) fn read(
+/// The bytes of each object this Store holds and a ranged request can check.
+pub(in crate::native_scm::remote) fn read(
     workspace: &NativeWorkspace,
-    cap: &DownloadCapability,
-) -> RemoteResult<Option<Vec<u8>>> {
+    caps: &[DownloadCapability],
+) -> RemoteResult<Vec<Option<Vec<u8>>>> {
+    let store = workspace.open_store()?;
+    let reader = NativeScmReader::new(&store)?;
+    caps.iter()
+        .map(|cap| {
+            if cap.accept_ranges && cap.descriptor.compression == Compression::Identity {
+                read_one(&reader, cap)
+            } else {
+                Ok(None)
+            }
+        })
+        .collect()
+}
+
+fn read_one(reader: &NativeScmReader, cap: &DownloadCapability) -> RemoteResult<Option<Vec<u8>>> {
     let descriptor = &cap.descriptor;
     let id = descriptor.object_id.as_str();
     let key = match descriptor.kind {
@@ -22,8 +37,6 @@ pub(super) fn read(
             ))
         }
     };
-    let store = workspace.open_store()?;
-    let reader = NativeScmReader::new(&store)?;
     if !reader.object_admitted_to_space(&key, &cap.space_id)? {
         // A file this Store keeps `whole` is held by servers as the v1 file
         // of the same FileId (council s13 Q5): its chunk and manifest are
@@ -39,7 +52,7 @@ pub(super) fn read(
             return Ok(None);
         }
         let Some(object) =
-            super::super::graph::v1_equivalent(&reader, file_id, &cap.space_id, &key)?
+            super::super::graph::v1_equivalent(reader, file_id, &cap.space_id, &key)?
         else {
             return Ok(None);
         };

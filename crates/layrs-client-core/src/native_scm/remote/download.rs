@@ -8,7 +8,7 @@ const MAX_FAILURES: usize = 3;
 const OBJECT_DEADLINE: Duration = Duration::from_secs(120);
 
 #[path = "download_local.rs"]
-mod local;
+pub(super) mod local;
 
 impl NativeRemote {
     #[cfg(test)]
@@ -23,7 +23,7 @@ impl NativeRemote {
     pub(super) fn download_object_from_store(
         &self,
         cap: &DownloadCapability,
-        local_workspace: Option<&NativeWorkspace>,
+        local: Option<&[u8]>,
         mut renew: impl FnMut(Duration) -> RemoteResult<DownloadCapability>,
     ) -> RemoteResult<CanonicalObject> {
         let mut cap = cap.clone();
@@ -36,21 +36,13 @@ impl NativeRemote {
         let mut spool = temporary_file()?;
         // Canonical identity bytes can seed the existing ranged verifier. Local
         // admission never substitutes for the fresh authorized response below.
-        let local = if cap.accept_ranges && cap.descriptor.compression == Compression::Identity {
-            local_workspace
-                .map(|workspace| local::read(workspace, &cap))
-                .transpose()?
-                .flatten()
-        } else {
-            None
-        };
         let mut resume = if local.is_some() {
             None
         } else {
             self.resume_download(&cap, &mut spool)?
         };
         let mut offset = if let Some(bytes) = local {
-            spool.write_all(&bytes)?;
+            spool.write_all(bytes)?;
             total
         } else {
             resume.as_ref().map_or(0, |r| r.offset)

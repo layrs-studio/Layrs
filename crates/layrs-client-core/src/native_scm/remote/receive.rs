@@ -36,6 +36,67 @@ fn is_empty_project(bootstrap: &SpaceBootstrap) -> bool {
             .all(|root| matches!(root, ProductRoot::Layer { .. } | ProductRoot::Policy { .. }))
 }
 
+/// What a Step places at a path, which is empty for its root Tree.
+struct Placed {
+    step: StepId,
+    path: String,
+    target: TreeEntryTarget,
+    /// Trees above it.
+    depth: usize,
+}
+impl Placed {
+    fn child(&self, path: String, target: TreeEntryTarget) -> Self {
+        Self {
+            step: self.step.clone(),
+            path,
+            depth: self.depth + usize::from(target.tree_id().is_some()),
+            target,
+        }
+    }
+    fn claim(&self) -> RemoteResult<FetchClaim> {
+        let root = AuthorizationRoot::Step {
+            step_id: self.step.clone(),
+        };
+        let (kind, id) = match &self.target {
+            TreeEntryTarget::File { file_id } => {
+                return Ok(FetchClaim::File {
+                    file_id: file_id.clone(),
+                    preferred_manifest_ids: vec![],
+                    root,
+                    repo_path: RepoPath::parse(self.path.as_str())?,
+                })
+            }
+            TreeEntryTarget::Tree { tree_id } => (ObjectKind::Tree, tree_id.as_str()),
+            TreeEntryTarget::Conflict { conflict_id } => {
+                (ObjectKind::Conflict, conflict_id.as_str())
+            }
+            TreeEntryTarget::Symlink { symlink_id } => (ObjectKind::Symlink, symlink_id.as_str()),
+            TreeEntryTarget::Tombstone { tombstone_id } => {
+                (ObjectKind::Tombstone, tombstone_id.as_str())
+            }
+        };
+        object_claim(kind, id, root, &self.path)
+    }
+}
+fn object_claim(
+    kind: ObjectKind,
+    id: &str,
+    root: AuthorizationRoot,
+    path: &str,
+) -> RemoteResult<FetchClaim> {
+    Ok(FetchClaim::Object {
+        object: ObjectReference {
+            kind,
+            object_id: ObjectId::parse(id)?,
+        },
+        root,
+        repo_path: match path {
+            "" => Nullable::null(),
+            path => Nullable::some(RepoPath::parse(path)?),
+        },
+    })
+}
+
 impl NativeRemote {
     /// Download rooted history, preserve concurrent heads, and record a local
     /// ReceiveRemoteState Operation. Only an unambiguous head is materialized.
@@ -234,271 +295,148 @@ impl NativeRemote {
         {
             pending.push((reference.clone(), reference.clone()));
         }
-        for product in bootstrap
+        let weaves = bootstrap
             .product_roots
             .iter()
             .filter(|p| matches!(p, ProductRoot::Weave { .. }))
-        {
-            self.fetch_visit_from_store(
-                binding,
-                &[FetchClaim::Object {
-                    object: ObjectReference {
-                        kind: ObjectKind::Product,
-                        object_id: product.object_id().clone(),
-                    },
-                    root: AuthorizationRoot::Product {
-                        product: product.clone(),
-                    },
-                    repo_path: Nullable::null(),
-                }],
-                local_workspace,
-                |object| {
-                    if let CanonicalObject::Product(value) = &object {
-                        pending.extend(
-                            value
-                                .envelope()
-                                .dependencies()
-                                .0
-                                .iter()
-                                .cloned()
-                                .map(|id| (id.clone(), id)),
-                        );
-                    }
-                    graph.insert(object)
-                },
-            )?;
-        }
-        while let Some((id, root)) = pending.pop() {
-            if graph.steps.contains_key(&id) {
-                continue;
+            .map(|product| {
+                let root = AuthorizationRoot::Product {
+                    product: product.clone(),
+                };
+                object_claim(ObjectKind::Product, product.object_id().as_str(), root, "")
+            })
+            .collect::<RemoteResult<Vec<_>>>()?;
+        self.fetch_visit_from_store(binding, &weaves, local_workspace, |object| {
+            if let CanonicalObject::Product(value) = &object {
+                pending.extend(
+                    value
+                        .envelope()
+                        .dependencies()
+                        .0
+                        .iter()
+                        .cloned()
+                        .map(|id| (id.clone(), id)),
+                );
             }
-            let claim = FetchClaim::Object {
-                object: ObjectReference {
-                    kind: ObjectKind::Step,
-                    object_id: ObjectId::parse(id.as_str())?,
-                },
-                root: AuthorizationRoot::Step {
-                    step_id: root.clone(),
-                },
-                repo_path: Nullable::null(),
-            };
-            self.fetch_visit_from_store(binding, &[claim], local_workspace, |object| {
+            graph.insert(object)
+        })?;
+        while !pending.is_empty() {
+            let mut named = BTreeSet::new();
+            pending.retain(|(id, _)| !graph.steps.contains_key(id) && named.insert(id.clone()));
+            let claims = pending
+                .iter()
+                .map(|(id, root)| {
+                    let root = AuthorizationRoot::Step {
+                        step_id: root.clone(),
+                    };
+                    object_claim(ObjectKind::Step, id.as_str(), root, "")
+                })
+                .collect::<RemoteResult<Vec<_>>>()?;
+            self.fetch_visit_from_store(binding, &claims, local_workspace, |object| {
                 graph.insert(object)
             })?;
-            let step = graph
-                .steps
-                .get(&id)
-                .ok_or(NativeRemoteError::Invalid("missing fetched Step"))?
-                .clone();
-            pending.extend(
-                step.parent_step_ids()
-                    .iter()
-                    .cloned()
-                    .map(|p| (p, root.clone())),
-            );
-            self.download_tree(binding, &step, &mut graph, local_workspace)?;
+            for (id, root) in std::mem::take(&mut pending) {
+                let step = graph
+                    .steps
+                    .get(&id)
+                    .ok_or(NativeRemoteError::Invalid("missing fetched Step"))?;
+                let parents = step.parent_step_ids().iter().cloned();
+                pending.extend(parents.map(|parent| (parent, root.clone())));
+            }
         }
+        self.download_trees(binding, &mut graph, local_workspace)?;
         graph.dag()?;
         // FileId is a reconstruction identity, not the manifest hash.
         graph.verify_all_files(|| self.transfer_check())?;
         rename_validation::validate(&graph)?;
         Ok(graph)
     }
-    pub(super) fn download_tree(
+    /// Downloads what the Steps of `graph` name, one level of all their Trees
+    /// at a time. Steps share most of their content: an object fetched for a
+    /// path under one Step is not requested again for that path under another.
+    fn download_trees(
         &self,
         binding: &Binding,
-        step: &Step,
         graph: &mut GraphObjects,
         local_workspace: Option<&NativeWorkspace>,
     ) -> RemoteResult<()> {
-        let root = AuthorizationRoot::Step {
-            step_id: step.id().clone(),
-        };
-        let mut pending = vec![(String::new(), step.root_tree_id().clone(), 0usize)];
+        let mut pending: Vec<_> = graph
+            .steps
+            .values()
+            .map(|step| Placed {
+                step: step.id().clone(),
+                path: String::new(),
+                target: TreeEntryTarget::tree(step.root_tree_id().clone()),
+                depth: 0,
+            })
+            .collect();
         let mut visited = BTreeSet::new();
-        while let Some((prefix, id, depth)) = pending.pop() {
-            if depth > 128 || visited.len() > MAX_OBJECTS {
-                return Err(NativeRemoteError::Invalid("Tree closure exceeds limits"));
-            }
-            if !visited.insert((prefix.clone(), id.clone())) {
-                continue;
-            }
-            let key = StoreObjectId::Tree(id.clone());
-            self.fetch_visit_from_store(
-                binding,
-                &[FetchClaim::Object {
-                    object: ObjectReference {
-                        kind: ObjectKind::Tree,
-                        object_id: ObjectId::parse(id.as_str())?,
-                    },
-                    root: root.clone(),
-                    repo_path: Nullable::null(),
-                }],
-                local_workspace,
-                |object| graph.insert(object),
-            )?;
-            let Some(CanonicalObject::Tree(tree)) = graph.objects.get(&key) else {
-                return Err(NativeRemoteError::Invalid("missing fetched Tree"));
-            };
-            let tree = tree.clone();
+        let mut trees = BTreeMap::new();
+        let mut conflicts = BTreeSet::new();
+        while !pending.is_empty() {
+            let mut level = Vec::new();
             let mut claims = Vec::new();
-            for entry in tree.entries() {
-                let path = if prefix.is_empty() {
-                    entry.name().as_str().to_owned()
-                } else {
-                    format!("{prefix}/{}", entry.name().as_str())
+            for placed in std::mem::take(&mut pending) {
+                let claim = placed.claim()?;
+                let id = match &claim {
+                    FetchClaim::File { file_id, .. } => file_id.as_str(),
+                    FetchClaim::Object { object, .. } => object.object_id.as_str(),
+                    _ => unreachable!("placed objects claim files and objects"),
                 };
-                let claim = match entry.target() {
-                    TreeEntryTarget::Tree { tree_id } => {
-                        pending.push((path, tree_id.clone(), depth + 1));
-                        continue;
-                    }
-                    TreeEntryTarget::File { file_id } => FetchClaim::File {
-                        file_id: file_id.clone(),
-                        preferred_manifest_ids: vec![],
-                        root: root.clone(),
-                        repo_path: RepoPath::parse(path)?,
-                    },
-                    TreeEntryTarget::Symlink { symlink_id } => FetchClaim::Object {
-                        object: ObjectReference {
-                            kind: ObjectKind::Symlink,
-                            object_id: ObjectId::parse(symlink_id.as_str())?,
-                        },
-                        root: root.clone(),
-                        repo_path: Nullable::some(RepoPath::parse(path)?),
-                    },
-                    TreeEntryTarget::Tombstone { tombstone_id } => FetchClaim::Object {
-                        object: ObjectReference {
-                            kind: ObjectKind::Tombstone,
-                            object_id: ObjectId::parse(tombstone_id.as_str())?,
-                        },
-                        root: root.clone(),
-                        repo_path: Nullable::some(RepoPath::parse(path)?),
-                    },
-                    TreeEntryTarget::Conflict { conflict_id } => {
-                        self.download_conflict(
-                            binding,
-                            &root,
-                            &path,
-                            conflict_id,
-                            depth,
-                            graph,
-                            &mut pending,
-                            local_workspace,
-                        )?;
-                        continue;
-                    }
-                };
-                claims.push(claim);
-                if claims.len() == download_refresh::CLAIM_BATCH {
-                    self.fetch_visit_from_store(binding, &claims, local_workspace, |object| {
-                        graph.insert(object)
-                    })?;
-                    claims.clear();
+                if visited.insert((placed.path.clone(), id.to_owned())) {
+                    claims.push(claim);
+                    level.push(placed);
                 }
             }
             self.fetch_visit_from_store(binding, &claims, local_workspace, |object| {
                 graph.insert(object)
             })?;
-        }
-        Ok(())
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn download_conflict(
-        &self,
-        binding: &Binding,
-        root: &AuthorizationRoot,
-        path: &str,
-        id: &ConflictId,
-        depth: usize,
-        graph: &mut GraphObjects,
-        pending: &mut Vec<(String, TreeId, usize)>,
-        local_workspace: Option<&NativeWorkspace>,
-    ) -> RemoteResult<()> {
-        self.fetch_visit_from_store(
-            binding,
-            &[FetchClaim::Object {
-                object: ObjectReference {
-                    kind: ObjectKind::Conflict,
-                    object_id: ObjectId::parse(id.as_str())?,
-                },
-                root: root.clone(),
-                repo_path: Nullable::some(RepoPath::parse(path)?),
-            }],
-            local_workspace,
-            |object| graph.insert(object),
-        )?;
-        let Some(CanonicalObject::Conflict(conflict)) =
-            graph.objects.get(&StoreObjectId::Conflict(id.clone()))
-        else {
-            return Err(NativeRemoteError::Invalid("missing fetched Conflict"));
-        };
-        let parsed = layrs_weave::graph_merge::PlannedConflict::from_canonical_bytes(
-            conflict.canonical_json(),
-        )
-        .map_err(|_| NativeRemoteError::Invalid("invalid Conflict"))?;
-        let (_, targets) = conflict_references(conflict)?;
-        let file_ids: BTreeSet<_> = targets
-            .iter()
-            .filter_map(|target| target.file_id().cloned())
-            .collect();
-        for target in targets {
-            let claim = match target {
-                TreeEntryTarget::Tree { tree_id } => {
-                    pending.push((path.into(), tree_id, depth + 1));
-                    continue;
-                }
-                TreeEntryTarget::File { file_id } => FetchClaim::File {
-                    file_id,
-                    preferred_manifest_ids: vec![],
-                    root: root.clone(),
-                    repo_path: RepoPath::parse(path)?,
-                },
-                TreeEntryTarget::Symlink { symlink_id } => FetchClaim::Object {
-                    object: ObjectReference {
-                        kind: ObjectKind::Symlink,
-                        object_id: ObjectId::parse(symlink_id.as_str())?,
-                    },
-                    root: root.clone(),
-                    repo_path: Nullable::some(RepoPath::parse(path)?),
-                },
-                _ => return Err(NativeRemoteError::Invalid("unsupported Conflict term")),
-            };
-            self.fetch_visit_from_store(binding, &[claim], local_workspace, |object| {
-                graph.insert(object)
-            })?;
-        }
-        if !parsed
-            .payload_file_ids()
-            .map_err(|_| NativeRemoteError::Invalid("invalid Conflict payload"))?
-            .is_empty()
-        {
-            let mut payload = BTreeMap::new();
-            let mut total = 0u64;
-            for id in file_ids {
-                let manifest = graph
-                    .objects
-                    .values()
-                    .find_map(|object| match object {
-                        CanonicalObject::FileManifest(manifest) if manifest.file_id() == &id => {
-                            Some(manifest)
+            for placed in level {
+                match &placed.target {
+                    TreeEntryTarget::Tree { tree_id } => {
+                        let trees = trees.entry(placed.step.clone()).or_insert(0usize);
+                        *trees += 1;
+                        if placed.depth > 128 || *trees > MAX_OBJECTS {
+                            return Err(NativeRemoteError::Invalid("Tree closure exceeds limits"));
                         }
-                        _ => None,
-                    })
-                    .ok_or(NativeRemoteError::Invalid("missing Conflict File"))?;
-                total = total
-                    .checked_add(manifest.byte_length())
-                    .ok_or(NativeRemoteError::Invalid("Conflict payload limit"))?;
-                if total > MAX_TOTAL as u64 {
-                    return Err(NativeRemoteError::Invalid("Conflict payload limit"));
+                        let Some(CanonicalObject::Tree(tree)) =
+                            graph.objects.get(&StoreObjectId::Tree(tree_id.clone()))
+                        else {
+                            return Err(NativeRemoteError::Invalid("missing fetched Tree"));
+                        };
+                        pending.extend(tree.entries().iter().map(|entry| {
+                            let name = entry.name().as_str();
+                            placed.child(
+                                match placed.path.as_str() {
+                                    "" => name.to_owned(),
+                                    parent => format!("{parent}/{name}"),
+                                },
+                                entry.target().clone(),
+                            )
+                        }));
+                    }
+                    TreeEntryTarget::Conflict { conflict_id } => {
+                        let Some(CanonicalObject::Conflict(conflict)) = graph
+                            .objects
+                            .get(&StoreObjectId::Conflict(conflict_id.clone()))
+                        else {
+                            return Err(NativeRemoteError::Invalid("missing fetched Conflict"));
+                        };
+                        let (_, terms) = conflict_references(conflict)?;
+                        pending.extend(
+                            terms
+                                .into_iter()
+                                .map(|term| placed.child(placed.path.clone(), term)),
+                        );
+                        conflicts.insert(conflict_id.clone());
+                    }
+                    _ => (),
                 }
-                payload.insert(id.clone(), graph.file_bytes(&id)?);
             }
-            parsed.validate_payload(&payload).map_err(|_| {
-                NativeRemoteError::Invalid("Conflict payload does not reconstruct its origins")
-            })?;
         }
-        Ok(())
+        conflicts
+            .iter()
+            .try_for_each(|id| graph.verify_conflict_payload(id))
     }
     pub(super) fn accept_remote(
         &self,

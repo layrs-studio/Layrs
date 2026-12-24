@@ -675,13 +675,14 @@ fn local_bytes_require_same_space_admission_and_exact_descriptor() {
         .iter()
         .find(|cap| cap.descriptor.kind == ObjectKind::Chunk)
         .unwrap();
-    assert!(local::read(&fixture.workspace, cap).unwrap().is_some());
+    let read = |cap| local::read(&fixture.workspace, std::slice::from_ref(cap));
+    assert!(read(cap).unwrap()[0].is_some());
     let mut foreign = cap.clone();
     foreign.space_id = SpaceId::parse("space:other").unwrap();
-    assert!(local::read(&fixture.workspace, &foreign).unwrap().is_none());
+    assert!(read(&foreign).unwrap()[0].is_none());
     let mut incorrect = cap.clone();
     incorrect.descriptor.canonical_byte_len += 1;
-    assert!(local::read(&fixture.workspace, &incorrect).is_err());
+    assert!(read(&incorrect).is_err());
     assert_eq!(fixture.counts().gets, 0);
 }
 

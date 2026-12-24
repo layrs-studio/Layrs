@@ -656,6 +656,7 @@ mod file;
 mod graph;
 pub(crate) mod lenses;
 mod observations;
+mod overlap;
 mod path_patch;
 mod projection;
 mod projection_namespace;

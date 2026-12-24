@@ -1,7 +1,11 @@
 //! Exact-authority capability renewal; never refresh a different epoch or closure.
+use super::overlap::overlapped;
 use super::*;
+use std::sync::Mutex;
 
-pub(super) const CLAIM_BATCH: usize = 32;
+const CLAIM_BATCH: usize = 32;
+/// Objects whose admitted bytes one Store session reads before their requests.
+const DOWNLOAD_WINDOW: usize = 64;
 
 #[allow(clippy::large_enum_variant)]
 enum BatchPlan {
@@ -21,8 +25,7 @@ impl NativeRemote {
         self.fetch_visit_from_store(binding, &[claim], None, visit)
     }
 
-    /// A complete batch is validated before visiting any of its objects. Pages
-    /// are retried as smaller complete batches, never admitted as a partial plan.
+    /// A complete batch is validated before visiting any of its objects.
     pub(super) fn fetch_visit_from_store(
         &self,
         binding: &Binding,
@@ -30,7 +33,26 @@ impl NativeRemote {
         local_workspace: Option<&NativeWorkspace>,
         mut visit: impl FnMut(CanonicalObject) -> RemoteResult<()>,
     ) -> RemoteResult<()> {
-        let mut pending: Vec<_> = claims.chunks(CLAIM_BATCH).rev().collect();
+        overlapped(
+            &claims.chunks(CLAIM_BATCH).collect::<Vec<_>>(),
+            |claims| self.complete_plans(binding, claims),
+            |plans| {
+                plans.into_iter().try_for_each(|(claims, plan)| {
+                    self.download_batch(binding, claims, &plan, local_workspace, &mut visit)
+                })
+            },
+        )
+    }
+
+    /// Pages are retried as smaller complete batches, never admitted as a
+    /// partial plan.
+    fn complete_plans<'a>(
+        &self,
+        binding: &Binding,
+        claims: &'a [FetchClaim],
+    ) -> RemoteResult<Vec<(&'a [FetchClaim], FetchPlanResponse)>> {
+        let mut pending = vec![claims];
+        let mut complete = Vec::new();
         while let Some(claims) = pending.pop() {
             let plan = match self.fetch_batch_plan(binding, claims, self.transfer_timeout()) {
                 // The server also bounds the complete persisted snapshot, so a
@@ -42,39 +64,94 @@ impl NativeRemote {
                 }
                 result => result?,
             };
-            let BatchPlan::Ready(plan) = plan else {
-                let (left, right) = claims.split_at(claims.len() / 2);
-                pending.extend([right, left]);
-                continue;
-            };
-            let mut active = capability_index(&plan)?;
-            for cap in &plan.download_capabilities {
-                self.transfer_check()?;
-                let key = capability_key(cap)?;
-                let current = active
-                    .get(&key)
-                    .ok_or(NativeRemoteError::Invalid("renewed download object absent"))?
-                    .clone();
-                let object =
-                    self.download_object_from_store(&current, local_workspace, |remaining| {
-                        let BatchPlan::Ready(renewed) =
-                            self.fetch_batch_plan(binding, claims, remaining)?
-                        else {
-                            return Err(NativeRemoteError::Invalid(
-                                "download renewal changed authority or object closure",
-                            ));
-                        };
-                        same_authority_and_objects(&plan, &renewed)?;
-                        active = capability_index(&renewed)?;
-                        let next = active
-                            .get(&key)
-                            .ok_or(NativeRemoteError::Invalid("renewed download object absent"))?
-                            .clone();
-                        Ok(next)
-                    })?;
-                self.transfer_check()?;
-                visit(object)?;
+            match plan {
+                BatchPlan::Ready(plan) => complete.push((claims, plan)),
+                BatchPlan::Split => {
+                    let (left, right) = claims.split_at(claims.len() / 2);
+                    pending.extend([right, left]);
+                }
             }
+        }
+        Ok(complete)
+    }
+
+    /// Downloads overlap in windows whose bytes stay within one object's limit;
+    /// admitted bytes are read before the requests of their window.
+    fn download_batch(
+        &self,
+        binding: &Binding,
+        claims: &[FetchClaim],
+        plan: &FetchPlanResponse,
+        local_workspace: Option<&NativeWorkspace>,
+        visit: &mut impl FnMut(CanonicalObject) -> RemoteResult<()>,
+    ) -> RemoteResult<()> {
+        let active = Mutex::new(capability_index(plan)?);
+        let current = |active: &BTreeMap<_, DownloadCapability>, key: &CapabilityKey| {
+            let absent = NativeRemoteError::Invalid("renewed download object absent");
+            active.get(key).cloned().ok_or(absent)
+        };
+        let locked = || {
+            let poisoned = |_| NativeRemoteError::Invalid("download renewal interrupted");
+            active.lock().map_err(poisoned)
+        };
+        let keys = plan
+            .download_capabilities
+            .iter()
+            .map(capability_key)
+            .collect::<RemoteResult<Vec<_>>>()?;
+        let mut keys = keys.as_slice();
+        while !keys.is_empty() {
+            let mut window = Vec::new();
+            let mut bytes = 0;
+            for key in &keys[..keys.len().min(DOWNLOAD_WINDOW)] {
+                let cap = current(&*locked()?, key)?;
+                bytes += cap.descriptor.canonical_byte_len;
+                // One renewal serves the rest of the batch: an expired
+                // capability goes alone.
+                let alone = expired(&cap);
+                if !window.is_empty() && (alone || bytes > MAX_OBJECT) {
+                    break;
+                }
+                window.push(cap);
+                if alone {
+                    break;
+                }
+            }
+            self.transfer_check()?;
+            let local = match local_workspace {
+                Some(workspace) => download::local::read(workspace, &window)?,
+                None => window.iter().map(|_| None).collect(),
+            };
+            let jobs: Vec<_> = keys.iter().zip(window.iter().zip(local)).collect();
+            keys = &keys[jobs.len()..];
+            overlapped(
+                &jobs,
+                |(key, (cap, local))| {
+                    let mut used = cap.token.clone();
+                    self.download_object_from_store(cap, local.as_deref(), |remaining| {
+                        let mut active = locked()?;
+                        let mut next = current(&active, key)?;
+                        if next.token == used {
+                            let BatchPlan::Ready(renewed) =
+                                self.fetch_batch_plan(binding, claims, remaining)?
+                            else {
+                                return Err(NativeRemoteError::Invalid(
+                                    "download renewal changed authority or object closure",
+                                ));
+                            };
+                            same_authority_and_objects(plan, &renewed)?;
+                            *active = capability_index(&renewed)?;
+                            next = current(&active, key)?;
+                        }
+                        used.clone_from(&next.token);
+                        Ok(next)
+                    })
+                },
+                |object| {
+                    self.transfer_check()?;
+                    visit(object)
+                },
+            )?;
         }
         Ok(())
     }
@@ -282,11 +359,15 @@ fn same_authority_and_objects(
 
 pub(super) fn expired_download(error: &NativeRemoteError, cap: &DownloadCapability) -> bool {
     matches!(error, NativeRemoteError::Service { status: 404, code } if code == "transfer_unavailable")
-        && time::OffsetDateTime::parse(
-            cap.expires_at.as_str(),
-            &time::format_description::well_known::Rfc3339,
-        )
-        .is_ok_and(|expiry| expiry <= time::OffsetDateTime::now_utc())
+        && expired(cap)
+}
+
+fn expired(cap: &DownloadCapability) -> bool {
+    time::OffsetDateTime::parse(
+        cap.expires_at.as_str(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .is_ok_and(|expiry| expiry <= time::OffsetDateTime::now_utc())
 }
 
 #[cfg(test)]

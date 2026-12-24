@@ -59,6 +59,44 @@ impl GraphObjects {
         };
         Ok(manifest)
     }
+    /// Refuses a Conflict whose payload does not reconstruct its origins.
+    pub(super) fn verify_conflict_payload(&self, id: &ConflictId) -> RemoteResult<()> {
+        let Some(CanonicalObject::Conflict(conflict)) =
+            self.objects.get(&StoreObjectId::Conflict(id.clone()))
+        else {
+            return Err(NativeRemoteError::Invalid("missing fetched Conflict"));
+        };
+        let parsed = layrs_weave::graph_merge::PlannedConflict::from_canonical_bytes(
+            conflict.canonical_json(),
+        )
+        .map_err(|_| NativeRemoteError::Invalid("invalid Conflict"))?;
+        if parsed
+            .payload_file_ids()
+            .map_err(|_| NativeRemoteError::Invalid("invalid Conflict payload"))?
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let mut payload = BTreeMap::new();
+        let mut total = 0u64;
+        for id in conflict_references(conflict)?
+            .1
+            .iter()
+            .filter_map(TreeEntryTarget::file_id)
+        {
+            if payload.contains_key(id) {
+                continue;
+            }
+            total = total
+                .checked_add(self.manifest(id)?.byte_length())
+                .filter(|total| *total <= MAX_TOTAL as u64)
+                .ok_or(NativeRemoteError::Invalid("Conflict payload limit"))?;
+            payload.insert(id.clone(), self.file_bytes(id)?);
+        }
+        parsed.validate_payload(&payload).map_err(|_| {
+            NativeRemoteError::Invalid("Conflict payload does not reconstruct its origins")
+        })
+    }
     pub(super) fn write_file(
         &self,
         id: &FileId,
