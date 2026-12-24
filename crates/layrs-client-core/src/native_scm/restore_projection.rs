@@ -4,7 +4,8 @@ use super::*;
 use layrs_core::scm::*;
 use layrs_store::scm::{CanonicalObject, ScmReader};
 use layrs_store_local::scm_v1::checkout::{CheckoutProjectionContent, CheckoutProjectionEntry};
-use std::{collections::BTreeMap, io::Write};
+use layrs_store_local::scm_v1::materialize::StageContent;
+use std::collections::BTreeMap;
 
 pub(super) fn limits() -> SnapshotLimits {
     SnapshotLimits {
@@ -176,91 +177,110 @@ where
     }
 }
 
-pub(super) fn write_file(
-    reader: &layrs_store_local::scm_v1::NativeScmReader,
-    overlay: &[CanonicalObject],
-    entry: &CheckoutProjectionEntry,
-    output: &mut dyn Write,
-) -> std::io::Result<()> {
-    write_file_from(reader, overlay, None, entry, output)
-}
+/// Files up to this size are read with their neighbours; larger ones are
+/// streamed chunk by chunk.
+const TOGETHER_BYTES: u64 = 64 * 1024;
 
-fn write_file_from(
+/// Stages every entry of `entries` (files), from `overlay` and `spool` (a
+/// batch's own new objects) or the Store.
+pub(super) fn write_files(
     reader: &layrs_store_local::scm_v1::NativeScmReader,
     overlay: &[CanonicalObject],
     spool: Option<&super::snapshot::SnapshotChunkSpool>,
-    entry: &CheckoutProjectionEntry,
-    output: &mut dyn Write,
+    entries: &[&CheckoutProjectionEntry],
+    stage: &mut StageContent<'_>,
 ) -> std::io::Result<()> {
     fn error(value: impl std::fmt::Display) -> std::io::Error {
         std::io::Error::other(value.to_string())
     }
-    let CheckoutProjectionContent::File {
-        file_id,
-        byte_length,
-        ..
-    } = &entry.content
-    else {
-        return Err(error("file source is not a file"));
-    };
-    let overlaid = overlay.iter().find_map(|object| match object {
-        CanonicalObject::FileManifest(manifest) if manifest.file_id() == file_id => {
-            Some(manifest.clone())
-        }
-        _ => None,
-    });
-    // A capture spools only chunks the Store does not already admit; every
-    // other chunk of an overlaid manifest comes from the Store. Either source
-    // is proven by `manifest.verifier()` below.
-    let spool = spool.filter(|_| overlaid.is_some());
-    let manifest = match overlaid {
-        Some(manifest) => manifest,
-        None => {
-            // Manifest from metadata only: every streamed chunk below goes
-            // through `manifest.verifier()`, which proves the FileId, so a
-            // separate full pre-read and re-hash of the file is redundant.
-            let _span = layrs_store_local::perf::span("restore.manifest");
-            let ids = reader.file_manifest_ids_metadata(file_id).map_err(error)?;
-            let first = ids.first().ok_or_else(|| error("missing admitted file"))?;
-            reader
-                .get_file_manifest(first)
-                .map_err(error)?
-                .ok_or_else(|| error("missing file manifest"))?
-        }
-    };
-    if manifest.file_id() != file_id || manifest.byte_length() != *byte_length {
-        return Err(error("file source identity mismatch"));
-    }
-    let mut verifier = manifest.verifier();
-    for part in manifest.chunks() {
-        let chunk = match overlay.iter().find_map(|object| match object {
-            CanonicalObject::ChunkRaw(chunk) if chunk.id() == part.chunk_id() => {
-                Some(chunk.clone())
+    let mut files = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let CheckoutProjectionContent::File {
+            file_id,
+            byte_length,
+            ..
+        } = &entry.content
+        else {
+            return Err(error("file source is not a file"));
+        };
+        let overlaid = overlay.iter().find_map(|object| match object {
+            CanonicalObject::FileManifest(manifest) if manifest.file_id() == file_id => {
+                Some(manifest)
             }
             _ => None,
-        }) {
-            Some(chunk) => chunk,
-            None if spool.is_some_and(|spool| spool.contains(part.chunk_id())) => manifest
-                .chunk(
-                    part,
-                    spool
-                        .expect("checked spool")
-                        .read(part.chunk_id())
-                        .map_err(error)?,
-                )
-                .map_err(error)?,
-            None => {
-                let _span = layrs_store_local::perf::span("restore.chunk");
-                reader
-                    .get_chunk(part.chunk_id())
-                    .map_err(error)?
-                    .ok_or_else(|| error("missing file chunk"))?
-            }
-        };
-        verifier.push(chunk.bytes()).map_err(error)?;
-        output.write_all(chunk.bytes())?;
+        });
+        files.push((file_id, *byte_length, overlaid));
     }
-    verifier.finish().map_err(error)
+    // Manifests from metadata only: every chunk below goes through
+    // `manifest.verifier()`, which proves the FileId, so a separate full
+    // pre-read and re-hash of the file is redundant.
+    let span = layrs_store_local::perf::span("restore.manifest");
+    let stored: Vec<&FileId> = files
+        .iter()
+        .filter_map(|(file_id, _, overlaid)| overlaid.is_none().then_some(*file_id))
+        .collect();
+    let stored = reader.first_file_manifests(&stored).map_err(error)?;
+    drop(span);
+    let mut stored = stored.iter();
+    let mut manifests = Vec::with_capacity(files.len());
+    for (file_id, byte_length, overlaid) in &files {
+        let manifest = overlaid
+            .or_else(|| stored.next())
+            .ok_or_else(|| error("missing admitted file"))?;
+        if manifest.file_id() != *file_id || manifest.byte_length() != *byte_length {
+            return Err(error("file source identity mismatch"));
+        }
+        manifests.push((manifest, overlaid.is_some()));
+    }
+    let together = |(manifest, overlaid): &(&FileManifest, bool)| {
+        !overlaid && manifest.chunks().len() == 1 && manifest.byte_length() <= TOGETHER_BYTES
+    };
+    let small: Vec<&ChunkId> = manifests
+        .iter()
+        .filter(|file| together(file))
+        .map(|(manifest, _)| manifest.chunks()[0].chunk_id())
+        .collect();
+    let span = layrs_store_local::perf::span("restore.chunk");
+    let mut small = reader.stored_chunks(&small).map_err(error)?.into_iter();
+    drop(span);
+    for (position, file) in manifests.iter().enumerate() {
+        let (manifest, overlaid) = *file;
+        let mut ready = if together(file) { small.next() } else { None };
+        // A capture spools only chunks the Store does not already admit; every
+        // other chunk of an overlaid manifest comes from the Store. Either
+        // source is proven by `manifest.verifier()` below.
+        let spool = spool.filter(|_| overlaid);
+        stage(position, &mut |output| {
+            let mut verifier = manifest.verifier();
+            for part in manifest.chunks() {
+                let chunk = overlay.iter().find_map(|object| match object {
+                    CanonicalObject::ChunkRaw(chunk) if chunk.id() == part.chunk_id() => {
+                        Some(chunk.clone())
+                    }
+                    _ => None,
+                });
+                let spooled = spool.filter(|spool| spool.contains(part.chunk_id()));
+                let chunk = match (chunk.or_else(|| ready.take()), spooled) {
+                    (Some(chunk), _) => chunk,
+                    (None, Some(spool)) => {
+                        let bytes = spool.read(part.chunk_id()).map_err(error)?;
+                        manifest.chunk(part, bytes).map_err(error)?
+                    }
+                    (None, None) => {
+                        let _span = layrs_store_local::perf::span("restore.chunk");
+                        reader
+                            .get_chunk(part.chunk_id())
+                            .map_err(error)?
+                            .ok_or_else(|| error("missing file chunk"))?
+                    }
+                };
+                verifier.push(chunk.bytes()).map_err(error)?;
+                output.write_all(chunk.bytes())?;
+            }
+            verifier.finish().map_err(error)
+        })?;
+    }
+    Ok(())
 }
 
 pub(super) fn preview_changes(
@@ -287,7 +307,7 @@ pub(super) fn preview_changes(
             let content=match &entry.content {
                 CheckoutProjectionContent::File {executable,..}=>{
                     let mut bytes=Vec::new();
-                    write_file_from(&reader,snapshot.objects(),snapshot.chunks.as_deref(),entry,&mut bytes)?;
+                    write_files(&reader,snapshot.objects(),snapshot.chunks.as_deref(),&[entry],&mut |_, content| content(&mut bytes))?;
                     CheckoutContent::File {bytes,executable:*executable}
                 }
                 CheckoutProjectionContent::Symlink {target}=>CheckoutContent::Symlink {target:target.clone()},

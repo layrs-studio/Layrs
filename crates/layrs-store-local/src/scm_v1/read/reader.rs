@@ -98,7 +98,7 @@ impl ScmReader for NativeScmReader<'_> {
                     // Format 6 has no manifest projection to cross-check: the
                     // manifest is decoded (or rebuilt) and verified against its id.
                     if !self.compact() {
-                        self.validate_manifest_projection(&value)?;
+                        self.validate_manifest_projections(std::slice::from_ref(&value))?;
                     }
                     Ok(Some(value))
                 }

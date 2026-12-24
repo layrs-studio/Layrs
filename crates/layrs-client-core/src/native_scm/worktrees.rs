@@ -6,7 +6,7 @@ use layrs_core::scm::*;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{self, NativeScmReader};
 use scm_v1::checkout::{projection_tree_id, CheckoutReader};
-use scm_v1::materialize::{MaterializationFaults, NoMaterializationFaults};
+use scm_v1::materialize::{MaterializationFaults, NoMaterializationFaults, StageContent};
 use scm_v1::worktrees::WorktreeCreationLease;
 use std::{collections::BTreeMap, path::Path};
 
@@ -547,16 +547,20 @@ impl NativeWorkspace {
         // journal phases. Every byte is proven by the manifest verifier and
         // by the materializer's `VerifiedWriter`.
         let staging_store = restore_projection::SharedStagingStore::new(|| self.open_store());
-        let write_shared = |path: &str, output: &mut dyn std::io::Write| {
-            let entry = files
-                .get(path)
+        let write_shared = |paths: &[&str], stage: &mut StageContent<'_>| {
+            let entries = paths
+                .iter()
+                .map(|path| files.get(path).copied())
+                .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| std::io::Error::other("Worktree file missing"))?;
             staging_store.with_reader(|reader| {
-                restore_projection::write_file(reader, batch.canonical_objects(), entry, output)
+                let overlay = batch.canonical_objects();
+                restore_projection::write_files(reader, overlay, None, &entries, stage)
             })
         };
-        let mut write_file =
-            |path: &str, output: &mut dyn std::io::Write| write_shared(path, output);
+        let mut write_file = |path: &str, output: &mut dyn std::io::Write| {
+            write_shared(&[path], &mut |_, content| content(&mut *output))
+        };
         let mut end_staging = || staging_store.end();
         let mut read_chunk = |_: &ChunkId| {
             Err(StoreError::Corruption {

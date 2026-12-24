@@ -353,59 +353,7 @@ impl NativeScmReader<'_> {
         if self.compact() {
             return self.file_manifest_ids_metadata_compact(id);
         }
-        let connection = self.connection()?;
-        let state: Option<String> = connection
-            .prepare_cached("SELECT availability FROM file_availability WHERE file_id = ?1")
-            .map_err(sqlite_backend)?
-            .query_row([id.as_str()], |row| row.get(0))
-            .optional()
-            .map_err(sqlite_backend)?;
-        match state.as_deref() {
-            None => return Ok(Vec::new()),
-            Some("present") => {}
-            Some(other) => {
-                return Err(corruption(format!(
-                    "file_availability for {id} has invalid state {other}"
-                )));
-            }
-        }
-        // Same row set and corruption checks as `file_availability_with_budget`
-        // (LEFT JOIN: a manifest without its objects row is corruption, not
-        // silently skipped), bounded like the full read's 1024-manifest limit.
-        let mut statement = connection
-            .prepare_cached(
-                "SELECT fm.manifest_id, o.object_id IS NOT NULL FROM file_manifests AS fm \
-                 LEFT JOIN objects AS o ON o.object_id = fm.manifest_id \
-                 WHERE fm.file_id = ?1 ORDER BY fm.manifest_id LIMIT 1025",
-            )
-            .map_err(sqlite_backend)?;
-        let rows = statement
-            .query_map([id.as_str()], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
-            })
-            .map_err(sqlite_backend)?;
-        let mut ids = Vec::new();
-        for row in rows {
-            let (manifest, stored) = row.map_err(sqlite_backend)?;
-            let manifest = FileManifestId::parse(manifest).map_err(core_corruption)?;
-            if !stored {
-                return Err(corruption(format!(
-                    "file {id} references manifest {manifest} without an objects row"
-                )));
-            }
-            ids.push(manifest);
-        }
-        if ids.is_empty() {
-            return Err(corruption(format!(
-                "present file {id} has no verified manifest"
-            )));
-        }
-        if ids.len() > 1024 {
-            return Err(corruption(format!(
-                "present file {id} exceeds the 1024 verified manifest bound"
-            )));
-        }
-        Ok(ids)
+        Ok(self.manifest_ids_of(&[id])?.pop().unwrap_or_default())
     }
 
     /// Resolves and verifies File availability under explicit deterministic

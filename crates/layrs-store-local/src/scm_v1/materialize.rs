@@ -117,7 +117,7 @@ impl<'a> ByPath<'a> {
     }
 }
 use lease::{LEASE_MS, LeaseKeeper};
-pub use sources::CheckoutSources;
+pub use sources::{CheckoutSources, SharedSource, StageContent, WriteContent};
 
 pub trait MaterializationFaults {
     fn check(&self, point: MaterializationPoint) -> io::Result<()>;

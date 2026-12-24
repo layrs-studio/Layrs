@@ -89,6 +89,12 @@ pub(super) struct PackEntry {
     pub(super) length: u32,
 }
 
+impl PackEntry {
+    fn end(&self) -> u64 {
+        self.offset + RECORD_HEADER_LEN + u64::from(self.length)
+    }
+}
+
 /// A validated pack index. The file it describes is immutable.
 #[derive(Debug)]
 pub(super) struct PackIndex {
@@ -959,30 +965,90 @@ impl NativeCas {
     /// The exact canonical bytes of one pack member, unvalidated.
     fn read_pack_member(&self, index: &PackIndex, entry: &PackEntry) -> CasResult<Vec<u8>> {
         let path = self.packs_path().join(&index.name);
+        read_member_shared(self.pack_reader(index, &path)?.file(), &path, entry)
+    }
+
+    /// The pack of `index`, opened once for the process.
+    fn pack_reader<'i>(&self, index: &'i PackIndex, path: &Path) -> CasResult<&'i PinnedFile> {
         if let Some(file) = index.reader.get() {
-            return read_member_shared(file.file(), &path, entry);
+            return Ok(file);
         }
         let packs = self
             .pinned_objects_for_read()?
             .open_child(OsStr::new(PACKS_DIR))
-            .map_err(|error| io_error("pin CAS packs", &path, error))?;
+            .map_err(|error| io_error("pin CAS packs", path, error))?;
         let file = packs
             .open_file(&index.name)
-            .map_err(|error| io_error("open CAS pack", &path, error))?;
+            .map_err(|error| io_error("open CAS pack", path, error))?;
         let length = file
             .file()
             .metadata()
-            .map_err(|error| io_error("stat CAS pack", &path, error))?
+            .map_err(|error| io_error("stat CAS pack", path, error))?
             .len();
         if length != index.file_len {
             return Err(invalid_pack(
-                &path,
+                path,
                 "pack length changed since its index was read",
             ));
         }
-        let bytes = read_member_shared(file.file(), &path, entry)?;
-        let _ = index.reader.set(file);
-        Ok(bytes)
+        Ok(index.reader.get_or_init(|| file))
+    }
+
+    /// Objects of known lengths, each from its first pack copy, neighbouring
+    /// records in one read and every object validated as `read` does. `None`
+    /// for one that no such copy answers: `read` then finds it, or says why.
+    pub(crate) fn read_packed(
+        &self,
+        wanted: &[(&StoreObjectId, u64)],
+    ) -> CasResult<Vec<Option<CanonicalObject>>> {
+        /// Bytes between two records worth reading over, and bytes per read.
+        const MAX_GAP: u64 = 16 * 1024;
+        const MAX_RUN: u64 = 1024 * 1024;
+        let mut found: Vec<_> = wanted.iter().map(|_| None).collect();
+        let mut copies = Vec::with_capacity(wanted.len());
+        for (position, (id, length)) in wanted.iter().enumerate() {
+            let first = self.pack_candidates(id, None)?.into_iter().next();
+            if let Some((index, entry)) = first.filter(|(_, e)| u64::from(e.length) == *length) {
+                copies.push((index, entry, position));
+            }
+        }
+        copies.sort_by(|(pack, entry, _), (other, next, _)| {
+            (&pack.name, entry.offset).cmp(&(&other.name, next.offset))
+        });
+        let mut rest = &copies[..];
+        while let Some((index, first, _)) = rest.first() {
+            let mut end = first.end();
+            let mut count = 1;
+            for (pack, entry, _) in &rest[1..] {
+                if pack.name != index.name
+                    || entry.offset > end + MAX_GAP
+                    || entry.end() - first.offset > MAX_RUN
+                {
+                    break;
+                }
+                end = end.max(entry.end());
+                count += 1;
+            }
+            let (run, next) = rest.split_at(count);
+            rest = next;
+            let path = self.packs_path().join(&index.name);
+            let mut bytes = vec![0_u8; (end - first.offset) as usize];
+            let read = self.pack_reader(index, &path).and_then(|file| {
+                read_exact_at_shared(file.file(), &path, first.offset, &mut bytes)
+            });
+            if read.is_err() {
+                continue;
+            }
+            for (_, entry, position) in run {
+                let record = &bytes[(entry.offset - first.offset) as usize..];
+                let (header, body) = record.split_at(RECORD_HEADER_LEN as usize);
+                if header == record_header(&entry.key, entry.length) {
+                    let body = &body[..entry.length as usize];
+                    found[*position] = validate_stored_bytes(wanted[*position].0, body, false).ok();
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// The first pack copy of `object_id` that validates; the others' errors

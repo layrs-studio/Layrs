@@ -1,6 +1,13 @@
 use super::*;
 use layrs_core::scm::{ChunkId, FileId};
 
+/// Writes one file's bytes into its staged file.
+pub type WriteContent<'c> = dyn FnMut(&mut dyn Write) -> io::Result<()> + 'c;
+/// Stages the file at a position of the paths asked, from its content.
+pub type StageContent<'s> = dyn FnMut(usize, &mut WriteContent<'_>) -> io::Result<()> + 's;
+/// Thread-safe source of several files at once: calls back once per path.
+pub type SharedSource<'a> = dyn Fn(&[&str], &mut StageContent<'_>) -> io::Result<()> + Sync + 'a;
+
 /// All callbacks are local prepared I/O, never network operations.
 #[allow(clippy::type_complexity)]
 pub struct CheckoutSources<'a> {
@@ -11,9 +18,10 @@ pub struct CheckoutSources<'a> {
     /// phase: a source may hold a shared Store capability while staging and
     /// must release it here (never across exclusive phases).
     pub end_staging: Option<&'a mut dyn FnMut()>,
-    /// Optional thread-safe equivalent of `write_file`. When present, files
-    /// are staged concurrently (reads, verification and writes overlap).
-    pub write_file_shared: Option<&'a (dyn Fn(&str, &mut dyn Write) -> io::Result<()> + Sync)>,
+    /// Optional thread-safe equivalent of `write_file`, for a few files at a
+    /// time. When present, files are staged concurrently (reads, verification
+    /// and writes overlap).
+    pub write_file_shared: Option<&'a SharedSource<'a>>,
     /// A shared session on this Store the caller hands over (the one its
     /// reads for this transition held), or an empty slot: the
     /// materializer's first reads use it instead of opening the Store, and
@@ -100,49 +108,59 @@ pub(super) fn write_files<H: CreatedFile, T: Send>(
     sources: &mut CheckoutSources<'_>,
 ) -> io::Result<std::collections::BTreeMap<usize, T>> {
     let _span = crate::perf::span("stage.files");
-    let stage_one = |job: &StageJob<'_>,
-                     write: &mut dyn FnMut(&str, &mut dyn Write) -> io::Result<()>|
-     -> io::Result<T> {
+    let stage_one = |job: &StageJob<'_>, write: &mut WriteContent<'_>| -> io::Result<T> {
         let created = crate::perf::span("stage.create");
         let mut file = create(job)?;
         drop(created);
         let _write = crate::perf::span("stage.write");
         let mut verified = VerifiedWriter::new(file.output(), job.file_id, job.length);
-        write(job.path, &mut verified)?;
+        write(&mut verified)?;
         verified.finish()?;
         finish(job, file)
     };
     let mut staged = std::collections::BTreeMap::new();
     let Some(shared) = sources.write_file_shared else {
         for job in jobs {
-            staged.insert(job.index, stage_one(job, &mut *sources.write_file)?);
+            let file = stage_one(job, &mut |output| (sources.write_file)(job.path, output))?;
+            staged.insert(job.index, file);
         }
         return Ok(staged);
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let batches = batches(jobs);
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .clamp(1, 8)
-        .min(jobs.len().max(1));
+        .min(batches.len().max(1));
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
+    let stage_batch = |batch: &[StageJob<'_>]| -> io::Result<Vec<(usize, T)>> {
+        let paths: Vec<&str> = batch.iter().map(|job| job.path).collect();
+        let mut done = Vec::with_capacity(batch.len());
+        shared(&paths, &mut |position, content| {
+            let job = &batch[position];
+            done.push((job.index, stage_one(job, content)?));
+            Ok(())
+        })?;
+        Ok(done)
+    };
     // Concurrent workers write into different directories: files created
     // at once in one NTFS directory serialize on it (8 threads, 1,000 files
     // each: about 3.7 times slower than in separate directories).
-    let order = spread_by_directory(jobs.iter().map(|job| parent_of(job.path)));
+    let order = spread_by_directory(batches.iter().map(|batch| parent_of(batch[0].path)));
     let mut results = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
-                let (next, stop, stage_one, order) = (&next, &stop, &stage_one, &order);
+                let (next, stop, stage_batch) = (&next, &stop, &stage_batch);
+                let (order, batches) = (&order, &batches);
                 scope.spawn(move || {
                     let mut done = Vec::new();
-                    let mut write = |path: &str, output: &mut dyn Write| shared(path, output);
                     while !stop.load(Ordering::Relaxed) {
                         let claimed = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&position) = order.get(claimed) else {
                             break;
                         };
-                        let result = stage_one(&jobs[position], &mut write);
+                        let result = stage_batch(batches[position]);
                         if result.is_err() {
                             stop.store(true, Ordering::Relaxed);
                         }
@@ -152,7 +170,7 @@ pub(super) fn write_files<H: CreatedFile, T: Send>(
                 })
             })
             .collect::<Vec<_>>();
-        let mut results = Vec::with_capacity(jobs.len());
+        let mut results = Vec::with_capacity(batches.len());
         let mut panicked = false;
         for worker in workers {
             match worker.join() {
@@ -166,8 +184,8 @@ pub(super) fn write_files<H: CreatedFile, T: Send>(
         Ok(results)
     })?;
     results.sort_by_key(|(position, _)| *position);
-    for (position, result) in results {
-        staged.insert(jobs[position].index, result?);
+    for (_, result) in results {
+        staged.extend(result?);
     }
     if staged.len() != jobs.len() {
         return Err(error(
@@ -175,6 +193,31 @@ pub(super) fn write_files<H: CreatedFile, T: Send>(
         ));
     }
     Ok(staged)
+}
+
+/// Runs of consecutive files a worker stages together: neighbours in path
+/// order were stored together, so one read answers many of them.
+fn batches<'j, 'a>(jobs: &'j [StageJob<'a>]) -> Vec<&'j [StageJob<'a>]> {
+    const FILES: usize = 64;
+    const BYTES: u64 = 1024 * 1024;
+    let mut batches = Vec::new();
+    let mut rest = jobs;
+    while !rest.is_empty() {
+        let mut bytes = 0u64;
+        let count = rest
+            .iter()
+            .take(FILES)
+            .take_while(|job| {
+                let first = bytes == 0;
+                bytes = bytes.saturating_add(job.length.max(1));
+                first || bytes <= BYTES
+            })
+            .count();
+        let (batch, next) = rest.split_at(count);
+        batches.push(batch);
+        rest = next;
+    }
+    batches
 }
 
 pub(super) struct VerifiedWriter<'a> {

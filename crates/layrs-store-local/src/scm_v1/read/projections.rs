@@ -6,117 +6,120 @@ impl NativeScmReader<'_> {
         source: &StoreObjectId,
         expected: Vec<(String, u64, String)>,
     ) -> Result<()> {
+        self.validate_edges(vec![(source.as_str(), expected)])
+    }
+
+    /// `validate_object_edges` of many objects.
+    pub(super) fn validate_edges(
+        &self,
+        expected: Vec<(&str, Vec<(String, u64, String)>)>,
+    ) -> Result<()> {
         // Format 8 keeps no object projections: the record read was
         // verified against its id, and is the only source (council s25).
         if !self.cas.object_projections() {
             return Ok(());
         }
-        let connection = self.connection()?;
-        let mut statement = connection
-            .prepare_cached(
-                "SELECT edge_kind, ordinal, target_object_id FROM object_edges \
-                 WHERE source_object_id = ?1 ORDER BY edge_kind, ordinal",
-            )
-            .map_err(sqlite_backend)?;
-        let actual = statement
-            .query_map([source.as_str()], |row| {
+        let sources: Vec<&str> = expected.iter().map(|(source, _)| *source).collect();
+        let mut actual = self.rows_by_id(
+            "SELECT source_object_id, edge_kind, ordinal, target_object_id FROM object_edges \
+             WHERE source_object_id IN ({ids})",
+            &sources,
+            |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, u64>(1)?,
-                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u64>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
-            })
-            .map_err(sqlite_backend)?
-            .map(|row| row.map_err(sqlite_backend))
-            .collect::<Result<Vec<_>>>()?;
-        let mut expected = expected;
-        expected.sort();
-        if actual != expected {
-            return Err(corruption(format!(
-                "object_edges for {source} disagree with canonical CAS"
-            )));
+            },
+        )?;
+        actual.values_mut().for_each(|edges| edges.sort());
+        for (source, mut expected) in expected {
+            expected.sort();
+            if actual.get(source).map_or(&[][..], Vec::as_slice) != expected {
+                return Err(corruption(format!(
+                    "object_edges for {source} disagree with canonical CAS"
+                )));
+            }
         }
         Ok(())
     }
 
-    pub(super) fn validate_manifest_projection(&self, manifest: &FileManifest) -> Result<()> {
-        let connection = self.connection()?;
-        let row: Option<(String, u64, String)> = connection
-            .prepare_cached(
-                "SELECT file_id, file_byte_length, chunking_json FROM file_manifests \
-                 WHERE manifest_id = ?1",
-            )
-            .map_err(sqlite_backend)?
-            .query_row([manifest.id().as_str()], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .optional()
-            .map_err(sqlite_backend)?;
-        let chunking = canonical_text(manifest.chunking())?;
-        if row.as_ref().is_none_or(|(file_id, length, projected)| {
-            file_id != manifest.file_id().as_str()
-                || *length != manifest.byte_length()
-                || projected != &chunking
-        }) {
-            return Err(corruption(format!(
-                "file_manifests projection for {} disagrees with canonical CAS",
-                manifest.id()
-            )));
-        }
-        let mut statement = connection
-            .prepare_cached(
-                "SELECT ordinal, chunk_id, byte_offset, byte_length FROM file_manifest_chunks \
-                 WHERE manifest_id = ?1 ORDER BY ordinal",
-            )
-            .map_err(sqlite_backend)?;
-        let actual = statement
-            .query_map([manifest.id().as_str()], |row| {
+    /// Each manifest's rows and edges, against its canonical object.
+    pub(super) fn validate_manifest_projections(&self, manifests: &[FileManifest]) -> Result<()> {
+        let ids: Vec<&str> = manifests.iter().map(|m| m.id().as_str()).collect();
+        let files = self.rows_by_id(
+            "SELECT manifest_id, file_id, file_byte_length, chunking_json FROM file_manifests \
+             WHERE manifest_id IN ({ids})",
+            &ids,
+            |row| {
                 Ok((
-                    row.get::<_, u64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, u64>(2)?,
-                    row.get::<_, u64>(3)?,
+                    row.get::<_, String>(3)?,
                 ))
-            })
-            .map_err(sqlite_backend)?
-            .map(|row| row.map_err(sqlite_backend))
-            .collect::<Result<Vec<_>>>()?;
-        let expected: Vec<_> = manifest
-            .chunks()
-            .iter()
-            .enumerate()
-            .map(|(ordinal, chunk)| {
-                (
-                    ordinal as u64,
-                    chunk.chunk_id().to_string(),
-                    chunk.offset(),
-                    chunk.byte_length(),
-                )
-            })
-            .collect();
-        drop(statement);
-        drop(connection);
-        if actual != expected {
-            return Err(corruption(format!(
-                "file_manifest_chunks projection for {} disagrees with canonical CAS",
-                manifest.id()
-            )));
-        }
-        self.validate_object_edges(
-            &StoreObjectId::FileManifest(manifest.id().clone()),
-            manifest
+            },
+        )?;
+        let mut chunks = self.rows_by_id(
+            "SELECT manifest_id, ordinal, chunk_id, byte_offset, byte_length \
+             FROM file_manifest_chunks WHERE manifest_id IN ({ids})",
+            &ids,
+            |row| {
+                Ok((
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, u64>(3)?,
+                    row.get::<_, u64>(4)?,
+                ))
+            },
+        )?;
+        chunks.values_mut().for_each(|chunks| chunks.sort());
+        for manifest in manifests {
+            let id = manifest.id().as_str();
+            let chunking = canonical_text(manifest.chunking())?;
+            let row = files.get(id).and_then(|rows| rows.first());
+            if row.is_none_or(|(file_id, length, projected)| {
+                file_id != manifest.file_id().as_str()
+                    || *length != manifest.byte_length()
+                    || projected != &chunking
+            }) {
+                return Err(corruption(format!(
+                    "file_manifests projection for {id} disagrees with canonical CAS"
+                )));
+            }
+            let expected = manifest
                 .chunks()
                 .iter()
                 .enumerate()
                 .map(|(ordinal, chunk)| {
                     (
-                        "manifest_chunk".to_owned(),
                         ordinal as u64,
-                        chunk.chunk_id().to_string(),
+                        chunk.chunk_id().as_str(),
+                        chunk.offset(),
+                        chunk.byte_length(),
                     )
+                });
+            let actual = chunks.get(id).map_or(&[][..], Vec::as_slice).iter();
+            if !actual
+                .map(|(ordinal, chunk, offset, length)| {
+                    (*ordinal, chunk.as_str(), *offset, *length)
                 })
-                .collect(),
-        )
+                .eq(expected)
+            {
+                return Err(corruption(format!(
+                    "file_manifest_chunks projection for {id} disagrees with canonical CAS"
+                )));
+            }
+        }
+        let edges = |manifest: &FileManifest| {
+            let chunks = manifest.chunks().iter().enumerate();
+            chunks
+                .map(|(ordinal, chunk)| {
+                    let target = chunk.chunk_id().to_string();
+                    ("manifest_chunk".to_owned(), ordinal as u64, target)
+                })
+                .collect()
+        };
+        self.validate_edges(ids.into_iter().zip(manifests.iter().map(edges)).collect())
     }
 
     pub(super) fn validate_tree_projection(&self, tree: &Tree) -> Result<()> {

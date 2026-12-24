@@ -5,7 +5,9 @@ use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{
     self,
     checkout::{CheckoutContent, CheckoutEntry, CheckoutProjectionEntry},
-    materialize::{FastForwardContract, MaterializationFaults, NoMaterializationFaults},
+    materialize::{
+        FastForwardContract, MaterializationFaults, NoMaterializationFaults, StageContent,
+    },
     NativeScmReader,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -764,15 +766,20 @@ impl NativeWorkspace {
                 drop(slot.take());
             }
         };
-        let write_shared = |path: &str, output: &mut dyn std::io::Write| {
-            let entry =
-                find(path).ok_or_else(|| std::io::Error::other("prepared restore file absent"))?;
+        let write_shared = |paths: &[&str], stage: &mut StageContent<'_>| {
+            let entries = paths
+                .iter()
+                .map(|path| find(path))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| std::io::Error::other("prepared restore file absent"))?;
             staging_store.with_reader(|reader| {
-                restore_projection::write_file(reader, batch.canonical_objects(), entry, output)
+                let overlay = batch.canonical_objects();
+                restore_projection::write_files(reader, overlay, None, &entries, stage)
             })
         };
-        let mut write_file =
-            |path: &str, output: &mut dyn std::io::Write| write_shared(path, output);
+        let mut write_file = |path: &str, output: &mut dyn std::io::Write| {
+            write_shared(&[path], &mut |_, content| content(&mut *output))
+        };
         let mut read_chunk = |_: &ChunkId| {
             Err(StoreError::Corruption {
                 message: "unexpected restore chunk source".into(),

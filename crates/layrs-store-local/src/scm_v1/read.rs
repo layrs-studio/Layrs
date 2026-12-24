@@ -295,54 +295,7 @@ impl<'store> NativeScmReader<'store> {
         if self.compact() {
             return self.read_object_compact(id);
         }
-        let connection = self.connection()?;
-        let row: Option<(String, String, i64, i64)> = connection
-            .prepare_cached(
-                "SELECT object_kind, storage_path, byte_length, verified \
-                 FROM objects WHERE object_id = ?1",
-            )
-            .map_err(sqlite_backend)?
-            .query_row([id.as_str()], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .optional()
-            .map_err(sqlite_backend)?;
-        drop(connection);
-        let Some((kind, storage_path, byte_length, verified)) = row else {
-            return Ok(None);
-        };
-        if kind != kind_name(id.kind()) || verified != 1 || byte_length <= 0 {
-            return Err(corruption(format!(
-                "objects row for {id} disagrees with requested kind or verification state"
-            )));
-        }
-        let expected_path = self.cas.object_path(id).map_err(cas_read_error)?;
-        let expected_relative = expected_path
-            .strip_prefix(self.root())
-            .map_err(|_| corruption(format!("CAS path for {id} escapes Store root")))?;
-        if normalize_storage_path(expected_relative) != storage_path.replace('\\', "/") {
-            return Err(corruption(format!(
-                "objects.storage_path for {id} does not match its canonical CAS path"
-            )));
-        }
-        // A separate file or a pack member (ADR 0026), verified against its
-        // content address. Anything else is told apart below.
-        if let Ok((object, length)) = self.cas.read_sized(id) {
-            if i64::try_from(length) == Ok(byte_length) {
-                return Ok(Some(object));
-            }
-        }
-        let location = self
-            .cas
-            .locate(id)
-            .map_err(cas_read_error)?
-            .ok_or_else(|| corruption(format!("verified CAS object {id} is missing")))?;
-        if location.length() != u64::try_from(byte_length).unwrap_or_default() {
-            return Err(corruption(format!(
-                "objects.byte_length for {id} does not match stored bytes"
-            )));
-        }
-        self.cas.read(id).map(Some).map_err(cas_read_error)
+        Ok(self.read_objects(std::slice::from_ref(id))?.pop().flatten())
     }
 
     /// Format 8: whether Operations and StepObservations are pack records
@@ -510,6 +463,7 @@ impl<'store> NativeScmReader<'store> {
 }
 
 mod availability;
+mod bulk;
 mod compact;
 pub use compact::FileRecordRefs;
 mod projections;
