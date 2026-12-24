@@ -17,7 +17,6 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
-use store::RootedFetchAvailability;
 
 pub struct ProductionV3Facade {
     repository: store::PgV3Repository,
@@ -126,10 +125,9 @@ impl ProductionV3Facade {
             transfer_base_url: self.transfer_base_url.clone(),
         })
     }
-    async fn transfer_authority(
+    async fn transfer_identity(
         &self,
         actor: &store::CapabilityActor,
-        action: store::V3Action,
     ) -> Result<(store::PrincipalContext, store::SpaceAuthority), V3ServiceError> {
         let principal = store::load_principal_context(self.repository.pool(), &actor.principal_id)
             .await
@@ -138,6 +136,14 @@ impl ProductionV3Facade {
         if authority.authorization_epoch != actor.authorization_epoch {
             return Err(V3ServiceError::AuthorizationEpochChanged);
         }
+        Ok((principal, authority))
+    }
+    async fn transfer_authority(
+        &self,
+        actor: &store::CapabilityActor,
+        action: store::V3Action,
+    ) -> Result<(store::PrincipalContext, store::SpaceAuthority), V3ServiceError> {
+        let (principal, authority) = self.transfer_identity(actor).await?;
         let decision = self
             .repository
             .authorizer()
@@ -561,9 +567,7 @@ impl V3Facade for ProductionV3Facade {
             .capabilities()
             .authenticate_download(token, now()?)
             .map_err(map_error)?;
-        let (principal, authority) = self
-            .transfer_authority(&grant.actor, store::V3Action::FetchObject)
-            .await?;
+        let (principal, authority) = self.transfer_identity(&grant.actor).await?;
         let row=sqlx::query("SELECT c.claim_canonical_jcs FROM fetch_capabilities cap JOIN fetch_plans p ON p.plan_id=cap.plan_id JOIN fetch_plan_claims c ON c.plan_id=cap.plan_id AND c.ordinal=cap.claim_ordinal WHERE cap.token_digest=$1 AND cap.plan_id=$2 AND cap.object_id=$3 AND cap.resume_token_digest=$4 AND p.plan_state='finalized' AND c.decision='allowed' AND cap.expires_at>clock_timestamp() AND p.expires_at>clock_timestamp()")
             .bind(token_digest(token)).bind(grant.actor.plan_id.as_str()).bind(grant.descriptor.object_id.as_str()).bind(token_digest(&grant.resume_token)).fetch_optional(self.repository.pool()).await.map_err(|_|V3ServiceError::Unavailable)?.ok_or(V3ServiceError::TransferUnavailable)?;
         let claim: store::FetchClaim =
@@ -576,7 +580,7 @@ impl V3Facade for ProductionV3Facade {
             authority.authorization_epoch,
         );
         let resolved = resolver
-            .resolve(&grant.actor.space_id, &claim)
+            .resolve_transfer(&grant.actor.space_id, &claim)
             .await
             .map_err(map_error)?;
         if !matches!(resolved,store::ClaimResolution::Available {descriptors,..} if descriptors.contains(&grant.descriptor))

@@ -7,6 +7,9 @@ pub(super) async fn descriptors(
     space: &SpaceId,
     manifests: &[&str],
 ) -> V3StoreResult<BTreeMap<String, Vec<ObjectDescriptor>>> {
+    if manifests.is_empty() {
+        return Ok(BTreeMap::new());
+    }
     // The canonical manifest retains occurrence order and offsets. Capabilities
     // describe unique immutable objects, never one copy per occurrence.
     let rows = sqlx::query(

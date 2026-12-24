@@ -262,12 +262,13 @@ impl PgRootedFetchResolver {
         }
     }
 
-    /// Every claim needs the Space first, then its own target.
+    /// Every claim needs the Space first, then its own target. Also tells
+    /// whether the Space itself is allowed.
     async fn authorize_claims(
         &self,
         space_id: &SpaceId,
         claims: &[FetchClaim],
-    ) -> V3StoreResult<Vec<bool>> {
+    ) -> V3StoreResult<(bool, Vec<bool>)> {
         let authorizer = self.repository.authorizer();
         let space = AuthorizationTarget::Space(space_id.clone());
         let mut check = AuthorizationCheck {
@@ -328,7 +329,7 @@ impl PgRootedFetchResolver {
                 _ => decision.allowed,
             });
         }
-        Ok(allowed)
+        Ok((general.allowed, allowed))
     }
 
     async fn resolve_root(
@@ -405,6 +406,9 @@ impl PgRootedFetchResolver {
         space_id: &SpaceId,
         files: &[(&str, &[FileManifestId])],
     ) -> V3StoreResult<BTreeMap<usize, FileManifestId>> {
+        if files.is_empty() {
+            return Ok(BTreeMap::new());
+        }
         let file_ids: Vec<_> = files.iter().map(|(file_id, _)| *file_id).collect();
         let preferred: Vec<_> = files
             .iter()
@@ -451,41 +455,31 @@ impl PgRootedFetchResolver {
             })
             .collect()
     }
-}
 
-fn denied(claim: &FetchClaim) -> DeniedCode {
-    match claim {
-        FetchClaim::AuthorizationSnapshot { .. } => DeniedCode::AuditDenied,
-        FetchClaim::Object {
-            repo_path: Some(_), ..
-        }
-        | FetchClaim::File { .. } => DeniedCode::PathDenied,
-        _ => DeniedCode::NotReachable,
-    }
-}
-
-#[async_trait]
-impl RootedFetchAvailability for PgRootedFetchResolver {
-    async fn resolve(
+    /// Resolves the claim of one transfer, refused as a whole when the Space
+    /// itself is no longer allowed.
+    pub async fn resolve_transfer(
         &self,
         space_id: &SpaceId,
         claim: &FetchClaim,
     ) -> V3StoreResult<ClaimResolution> {
-        let mut resolved = self
-            .resolve_all(space_id, std::slice::from_ref(claim))
-            .await?;
-        Ok(resolved.remove(0))
+        match self
+            .resolve_claims(space_id, std::slice::from_ref(claim))
+            .await?
+        {
+            (true, mut resolved) => Ok(resolved.remove(0)),
+            (false, _) => Err(V3StoreError::InvalidCapability),
+        }
     }
 
-    async fn resolve_all(
+    async fn resolve_claims(
         &self,
         space_id: &SpaceId,
         claims: &[FetchClaim],
-    ) -> V3StoreResult<Vec<ClaimResolution>> {
+    ) -> V3StoreResult<(bool, Vec<ClaimResolution>)> {
         let pool = self.repository.pool();
-        let mut refused: Vec<_> = self
-            .authorize_claims(space_id, claims)
-            .await?
+        let (space_allowed, allowed) = self.authorize_claims(space_id, claims).await?;
+        let mut refused: Vec<_> = allowed
             .into_iter()
             .zip(claims)
             .map(|(allowed, claim)| (!allowed).then(|| denied(claim)))
@@ -636,7 +630,40 @@ impl RootedFetchAvailability for PgRootedFetchResolver {
                 _ => ClaimResolution::Denied(DeniedCode::NotAvailable),
             });
         }
-        Ok(resolutions)
+        Ok((space_allowed, resolutions))
+    }
+}
+
+fn denied(claim: &FetchClaim) -> DeniedCode {
+    match claim {
+        FetchClaim::AuthorizationSnapshot { .. } => DeniedCode::AuditDenied,
+        FetchClaim::Object {
+            repo_path: Some(_), ..
+        }
+        | FetchClaim::File { .. } => DeniedCode::PathDenied,
+        _ => DeniedCode::NotReachable,
+    }
+}
+
+#[async_trait]
+impl RootedFetchAvailability for PgRootedFetchResolver {
+    async fn resolve(
+        &self,
+        space_id: &SpaceId,
+        claim: &FetchClaim,
+    ) -> V3StoreResult<ClaimResolution> {
+        let mut resolved = self
+            .resolve_all(space_id, std::slice::from_ref(claim))
+            .await?;
+        Ok(resolved.remove(0))
+    }
+
+    async fn resolve_all(
+        &self,
+        space_id: &SpaceId,
+        claims: &[FetchClaim],
+    ) -> V3StoreResult<Vec<ClaimResolution>> {
+        Ok(self.resolve_claims(space_id, claims).await?.1)
     }
 }
 
