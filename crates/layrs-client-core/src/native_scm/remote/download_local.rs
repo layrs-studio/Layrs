@@ -51,7 +51,12 @@ fn read_one(
             ))
         }
     };
-    if !reader.object_admitted_to_space(&key, &cap.space_id)? {
+    // The download stands in for a copy that is missing or does not pass, here
+    // and in the reads below.
+    let Ok(admitted) = reader.object_admitted_to_space(&key, &cap.space_id) else {
+        return Ok(None);
+    };
+    if !admitted {
         // A file this Store keeps `whole` is held by servers as the v1 file
         // of the same FileId (council s13 Q5): its chunk and manifest are
         // rebuilt from the admitted local bytes, and served only if they are
@@ -69,7 +74,6 @@ fn read_one(
         return described(object.unwrap_or(None), descriptor);
     }
     // Typed readers verify CAS identity, durable verification and projections.
-    // The download stands in for a copy that is missing or does not pass.
     let object = || {
         Ok::<_, layrs_store::scm::StoreError>(match key {
             StoreObjectId::ChunkRaw(id) => reader.get_chunk(&id)?.map(CanonicalObject::ChunkRaw),

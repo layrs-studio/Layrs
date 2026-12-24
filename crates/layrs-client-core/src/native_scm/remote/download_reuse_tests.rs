@@ -776,38 +776,58 @@ fn a_missing_or_corrupt_copy_is_downloaded_and_a_corrupt_download_refused() {
     fixture.state.lock().unwrap().corrupt_download = true;
     assert!(fixture.graph(true).is_err());
     fixture.state.lock().unwrap().corrupt_download = false;
-    let chunk = Chunk::new(vec![1; 32 * 1024]).unwrap();
-    // The rest corrupts the chunk's own file: format 6 keeps no file per
-    // object (its pack corruption is covered by the Store's format 6 tests).
-    if fixture.workspace.open_store().unwrap().format_version() != 5 {
-        return;
-    }
-    let path = {
-        let store = fixture.workspace.open_store().unwrap();
-        scm_v1::cas::NativeCas::open(&store)
-            .unwrap()
-            .object_path(&StoreObjectId::ChunkRaw(chunk.id().clone()))
-            .unwrap()
-    };
     let step = fixture.bootstrap().graph_root_step_ids[0].clone();
-    let expected = fixture.graph(false).unwrap().entries(&step).unwrap();
-    // Same-size corruption must be detected by the safe CAS reader's digest.
-    let corrupt = || std::fs::write(&path, vec![9; 32 * 1024]).unwrap();
-    let missing = || std::fs::remove_file(&path).unwrap();
-    for spoil in [&corrupt as &dyn Fn(), &missing] {
-        spoil();
-        fixture.reset_counts();
-        let graph = fixture.graph(true).unwrap();
-        assert_eq!(graph.entries(&step).unwrap(), expected);
-        let counts = fixture.counts();
-        assert_eq!(counts.gets, 5);
-        assert!(counts
-            .download_events
-            .iter()
-            .any(|(_, cap)| cap.descriptor.object_id.as_str() == chunk.id().as_str()));
-        fixture.state.lock().unwrap().corrupt_download = true;
-        assert!(fixture.graph(true).is_err());
-        fixture.state.lock().unwrap().corrupt_download = false;
+    let cold = fixture.graph(false).unwrap();
+    let expected = cold.entries(&step).unwrap();
+    let base = &cold.steps[&cold.steps[&step].parent_step_ids()[0]];
+    let CanonicalObject::Tree(tree) =
+        &cold.objects[&StoreObjectId::Tree(base.root_tree_id().clone())]
+    else {
+        panic!()
+    };
+    let chunk = Chunk::new(vec![1; 32 * 1024]).unwrap();
+    let manifest =
+        FileManifest::from_chunks(ChunkingDescriptor::single(), std::slice::from_ref(&chunk))
+            .unwrap();
+    // A small file kept `whole` (format 7) has neither of the first two.
+    for id in [
+        StoreObjectId::ChunkRaw(chunk.id().clone()),
+        StoreObjectId::FileManifest(manifest.id().clone()),
+        StoreObjectId::Tree(tree.id().clone()),
+        StoreObjectId::Step(base.id().clone()),
+    ] {
+        let located = {
+            let store = fixture.workspace.open_store().unwrap();
+            let cas = scm_v1::cas::NativeCas::open(&store).unwrap();
+            cas.locate(&id).unwrap()
+        };
+        let Some(location) = located else {
+            assert!(matches!(
+                id,
+                StoreObjectId::ChunkRaw(_) | StoreObjectId::FileManifest(_)
+            ));
+            continue;
+        };
+        let downloaded = || {
+            fixture.reset_counts();
+            let graph = fixture.graph(true).unwrap();
+            assert_eq!(graph.entries(&step).unwrap(), expected);
+            let events = fixture.counts().download_events;
+            let of_id = |cap: &DownloadCapability| cap.descriptor.object_id.as_str() == id.as_str();
+            assert!(events.iter().any(|(_, cap)| of_id(cap)), "{id}");
+            fixture.state.lock().unwrap().corrupt_download = true;
+            assert!(fixture.graph(true).is_err());
+            fixture.state.lock().unwrap().corrupt_download = false;
+        };
+        location.flip_stored_byte().unwrap();
+        downloaded();
+        location.flip_stored_byte().unwrap();
+        if let scm_v1::cas::CasLocation::Loose { path, .. } = &location {
+            let bytes = std::fs::read(path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            downloaded();
+            std::fs::write(path, bytes).unwrap();
+        }
     }
     assert!(!fixture
         .workspace
