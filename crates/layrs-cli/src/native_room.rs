@@ -211,7 +211,14 @@ pub fn run(cli: &Cli, command: &RoomCommand) -> Result<Rendered, CliError> {
             name,
             physical,
             dir,
-        } => new(cli, &context.project, name, *physical, dir.as_deref()),
+        } => new(
+            cli,
+            &context.project,
+            &context.project_state,
+            name,
+            *physical,
+            dir.as_deref(),
+        ),
         RoomCommand::Status { name } => {
             let mut room = selected(&context, name.as_ref())?;
             let status = status(cli, &context.project, &mut room)?;
@@ -313,6 +320,7 @@ fn list(workspace: &NativeWorkspace) -> Result<Rendered, CliError> {
 fn new(
     cli: &Cli,
     workspace: &NativeWorkspace,
+    state: &layrs_client_core::native_scm::WorkspaceState,
     name: &str,
     physical: bool,
     dir: Option<&Path>,
@@ -321,7 +329,6 @@ fn new(
     if workspace.room(name).is_ok() {
         return Err(CliError::usage(format!("Room {name} already exists")));
     }
-    let state = workspace.state().map_err(error)?;
     let source_layer_id = state
         .view
         .worktrees()
@@ -546,7 +553,8 @@ fn status(cli: &Cli, project: &NativeWorkspace, room: &mut RoomRecord) -> Result
         }
         RoomKind::Physical => {
             let _ = cli;
-            let (room_workspace, _) = project.open_room(room).map_err(error)?;
+            let (room_workspace, session, _) = project.open_room(room).map_err(error)?;
+            drop(session);
             let dirty = room_workspace.is_dirty().map_err(error)?;
             Ok(json!({ "stepId": own_base_step(&room_workspace)?, "dirty": dirty }))
         }
@@ -583,8 +591,8 @@ fn step(cli: &Cli, project: &NativeWorkspace, room: &mut RoomRecord) -> Result<V
         }
         RoomKind::Physical => {
             let _ = cli;
-            let (room_workspace, _) = project.open_room(room).map_err(error)?;
-            let plan = room_workspace.capture().map_err(error)?;
+            let (room_workspace, session, state) = project.open_room(room).map_err(error)?;
+            let plan = room_workspace.capture_in(session, state).map_err(error)?;
             let (changed, step_id) = match &plan {
                 layrs_client_core::native_scm::CapturePlan::Unchanged { step_id } => {
                     (false, step_id.as_str().to_owned())
@@ -1386,13 +1394,16 @@ fn verify_all(
         }
         RoomKind::Physical => {
             let _ = cli;
-            let (workspace, identity) = project.open_room(room).map_err(error)?;
+            let (workspace, session, state) = project.open_room(room).map_err(error)?;
+            let identity = state.worktree.filesystem_identity().to_owned();
             let reason = layrs_core::scm::CaptureReason::BeforeOperation;
             if full {
-                workspace.capture_verifying_all(reason).map_err(error)?;
+                drop(session);
+                workspace.capture_verifying_all(reason)
             } else {
-                workspace.capture_before_deletion(reason).map_err(error)?;
+                workspace.capture_before_deletion_in(reason, session, state)
             }
+            .map_err(error)?;
             // What the capture kept out is listed by the drop, once the
             // folder is set aside.
             Ok((own_base_step(&workspace)?, Some(identity), Vec::new()))

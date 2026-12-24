@@ -207,7 +207,9 @@ impl super::NativeWorkspace {
     /// and paths that are no longer files are forgotten; none when `index`
     /// already says all of it. The projection of a new Tree is returned for the caller to record
     /// (`PendingProjection::save`), possibly while it accepts the capture.
-    #[allow(clippy::too_many_arguments)]
+    /// Last comes the session the new Trees were read in after the scan, for
+    /// the plan's own reads.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(super) fn capture_projection_indexed_from(
         &self,
         state: &super::WorkspaceState,
@@ -222,6 +224,7 @@ impl super::NativeWorkspace {
         PreparedSnapshot,
         Option<NextIndex>,
         Option<PendingProjection>,
+        Option<scm_v1::NativeStoreOpen>,
     )> {
         use scm_v1::change_index::StatKey;
         let _span = layrs_store_local::perf::span("capture.indexed");
@@ -373,7 +376,7 @@ impl super::NativeWorkspace {
                     next.bind(&step_root, &base);
                     NextIndex::Ready(next)
                 });
-                return Ok((PreparedSnapshot::unchanged(root), next, None));
+                return Ok((PreparedSnapshot::unchanged(root), next, None, None));
             }
         }
         // Only the changed folders are built (council s20) when the base is
@@ -387,7 +390,7 @@ impl super::NativeWorkspace {
         let incremental = base_root.filter(|root| {
             !damaged && scm_v1::checkout::known_projection_tree_id(&base).as_ref() == Some(*root)
         });
-        let snapshot = match incremental {
+        let (snapshot, session) = match incremental {
             Some(base_root) => {
                 let store = self.open_store()?;
                 let reader = layrs_store_local::scm_v1::NativeScmReader::new(&store)?;
@@ -409,14 +412,17 @@ impl super::NativeWorkspace {
                         "an incremental capture builds the Tree of its projection"
                     );
                 }
-                snapshot
+                (snapshot, Some(store))
             }
-            None => PreparedSnapshot::from_streaming_referencing(
-                &captured.entries,
-                captured.manifests,
-                chunks,
-                limits,
-            )?,
+            None => (
+                PreparedSnapshot::from_streaming_referencing(
+                    &captured.entries,
+                    captured.manifests,
+                    chunks,
+                    limits,
+                )?,
+                None,
+            ),
         };
         // `next` is bound by the caller to `pending`'s projection, the Tree
         // this capture builds (council s3, D1), while it accepts the capture.
@@ -433,6 +439,7 @@ impl super::NativeWorkspace {
                 verified_at,
             }),
             Some(pending),
+            session,
         ))
     }
 
@@ -500,7 +507,7 @@ impl NativeClient {
             held: Default::default(),
         };
         let (_, snapshot) = workspace.capture_projection_streaming(&workspace.state()?, limits)?;
-        self.prepare_capture_recovering(&base, snapshot, stamp, reason, recovery_required)
+        self.prepare_capture_recovering(None, &base, snapshot, stamp, reason, recovery_required)
     }
 }
 

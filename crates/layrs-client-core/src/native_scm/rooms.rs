@@ -3,7 +3,8 @@
 //! A Room is a Worktree with its own Layer, recorded in the Store's room
 //! registry (`.layrs/rooms/<name>.json`). Its folder lives outside the project
 //! tree by default so tools scanning the project never see Room copies.
-use super::{NativeClientError, NativeWorkspace, Result};
+use super::{NativeClientError, NativeWorkspace, Result, WorkspaceState};
+use layrs_store_local::scm_v1::NativeStoreOpen;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -200,14 +201,17 @@ impl NativeWorkspace {
 
     /// Opens a physical Room's folder for a command that reads, captures or
     /// deletes it: exactly its recorded path (no search upwards), holding the
-    /// Room's own Worktree of this Store. Returns it with the folder's
-    /// filesystem identity, which binds any later step (a rename, a purge)
-    /// to this very folder. Anything else found there refuses: a Room moved
+    /// Room's own Worktree of this Store. Returns it with the session that
+    /// opened it (`NativeWorkspace::open_session`) and its state, whose
+    /// folder identity binds any later step (a rename, a purge) to this very
+    /// folder. Anything else found there refuses: a Room moved
     /// away and another project created at its path may share its Steps,
     /// never its Store and Worktree.
-    pub fn open_room(&self, room: &RoomRecord) -> Result<(NativeWorkspace, String)> {
+    pub fn open_room(
+        &self,
+        room: &RoomRecord,
+    ) -> Result<(NativeWorkspace, NativeStoreOpen, WorkspaceState)> {
         let (workspace, session, state) = NativeWorkspace::open_session(&room.path)?;
-        drop(session);
         if room.worktree_id.as_deref() != Some(workspace.worktree_id().as_str())
             || workspace.store_identity() != self.store_identity()
             || workspace.metadata_identity() != self.metadata_identity()
@@ -216,8 +220,7 @@ impl NativeWorkspace {
                 "the Room's folder holds another Worktree or project (moved or replaced?): nothing was changed",
             ));
         }
-        let identity = state.worktree.filesystem_identity().to_owned();
-        Ok((workspace, identity))
+        Ok((workspace, session, state))
     }
 
     pub fn room(&self, name: &str) -> Result<RoomRecord> {

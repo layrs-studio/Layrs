@@ -174,6 +174,9 @@ impl NativeClient {
     pub fn metadata_identity(&self) -> &str {
         &self.metadata_identity
     }
+    pub(super) fn store_id(&self) -> &layrs_core::scm::StoreId {
+        &self.store_id
+    }
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         Ok(Self::open_with_store(root)?.0)
     }
@@ -340,15 +343,17 @@ impl NativeClient {
         stamp: MutationStamp,
         reason: CaptureReason,
     ) -> Result<CapturePlan> {
-        self.prepare_capture_recovering(expected, snapshot, stamp, reason, false)
+        self.prepare_capture_recovering(None, expected, snapshot, stamp, reason, false)
     }
 
     /// `prepare_capture_with_reason`; with `recovery_required` (a capture
     /// that read every file, as before a deletion), the recovery batch of a
     /// Store with an unreadable pack must succeed: its failure fails the
-    /// capture (council s18 r2).
+    /// capture (council s18 r2). `session`, opened after the snapshot's scan,
+    /// serves its reads; else it opens one.
     pub(super) fn prepare_capture_recovering(
         &self,
+        session: Option<layrs_store_local::scm_v1::NativeStoreOpen>,
         expected: &CaptureBase,
         mut snapshot: PreparedSnapshot,
         stamp: MutationStamp,
@@ -356,7 +361,10 @@ impl NativeClient {
         recovery_required: bool,
     ) -> Result<CapturePlan> {
         let worktree_id = &expected.worktree_id;
-        let store = self.open_store()?;
+        let store = match session {
+            Some(store) => store,
+            None => self.open_store()?,
+        };
         let reader = NativeScmReader::new(&store)?.with_positive_evidence();
         let worktree = reader
             .get_worktree(worktree_id)?

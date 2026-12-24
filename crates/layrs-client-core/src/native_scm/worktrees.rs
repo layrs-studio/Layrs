@@ -143,7 +143,7 @@ impl NativeWorkspace {
         let checkout = CheckoutReader::open(root, None)?;
         let root = checkout.root().to_path_buf();
         creation_faults.before_creation_lease()?;
-        let store_id = self.open_store()?.store_id().clone();
+        let store_id = self.client.store_id().clone();
         let lease = WorktreeCreationLease::acquire(
             self.store_root(),
             self.store_identity(),
@@ -158,15 +158,15 @@ impl NativeWorkspace {
                 "secondary Worktree directory must be empty",
             ));
         }
-        let source = self.state()?;
+        let store = self.open_store()?;
+        let source = self.state_with(&store)?;
         // Verifies admission, recorded availability and platform representation
         // of every file before reserving or registering anything; content
         // bytes are proven while staged (a damaged Store copy fails staging
         // with the checkout untouched). Conflict Steps fail explicitly if not
         // representable.
-        let after = self.read_step_projection(step_id)?;
+        let after = self.read_step_projection_with(&store, source.space.id(), step_id)?;
         scm_v1::checkout::validate_streaming_projection(&after)?;
-        let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
         if reader.get_layer(layer_id)?.as_ref().map(Layer::space_id) != Some(source.space.id()) {
             return Err(NativeClientError::Missing("Layer in source Space"));
@@ -443,7 +443,8 @@ impl NativeWorkspace {
         lease: &WorktreeCreationLease,
     ) -> Result<()> {
         lease.verify()?;
-        let source = self.state()?;
+        let store = self.open_store()?;
+        let source = self.state_with(&store)?;
         CheckoutReader::open(
             source.worktree.checkout_root(),
             Some(lease.checkout_identity()),
@@ -461,13 +462,13 @@ impl NativeWorkspace {
                 "Worktree is not a pending creation",
             ));
         }
-        if self.needs_repair()? {
+        if scm_v1::materialize::recovery_pending(&store, self.worktree_id())? {
             return Err(NativeClientError::NeedsRepair);
         }
         let step_id = state
             .base_step_id()
             .ok_or(NativeClientError::Missing("Worktree base Step"))?;
-        let after = self.read_step_projection(step_id)?;
+        let after = self.read_step_projection_with(&store, source.space.id(), step_id)?;
         let tree_id = projection_tree_id(&after)?;
         let states = source
             .view
@@ -503,7 +504,6 @@ impl NativeWorkspace {
             OperationKind::Restore,
             "Materialize Worktree",
         )?;
-        let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
         let current = reader
             .current_repository_view(source.space.id())?

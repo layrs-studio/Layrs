@@ -484,13 +484,22 @@ impl NativeWorkspace {
             drop(opened);
             return self.capture_using(reason, None);
         }
-        // The index file is decoded on another thread while the capture
-        // reads the Store (joined before the scan).
+        self.capture_loading_index(reason, true, opened)
+    }
+
+    /// The index file is decoded on another thread while the capture reads
+    /// the Store (joined before the scan).
+    fn capture_loading_index(
+        &self,
+        reason: CaptureReason,
+        single_pass: bool,
+        opened: Option<(scm_v1::NativeStoreOpen, WorkspaceState)>,
+    ) -> Result<CapturePlan> {
         let (store_root, worktree_id) = (self.store_root(), &self.worktree_id);
         std::thread::scope(|scope| {
             let loading = scope
                 .spawn(move || scm_v1::change_index::ChangeIndex::load(store_root, worktree_id));
-            self.capture_using_passes_opened(reason, None, Some(loading), true, opened)
+            self.capture_using_passes_opened(reason, None, Some(loading), single_pass, opened)
         })
     }
 
@@ -535,8 +544,18 @@ impl NativeWorkspace {
         // Beside an unreadable pack its index is cleared (every file read)
         // and its recovery required, as for every verifying capture
         // (`capture_using_passes_opened`, council s18 r2, r3).
-        let index = scm_v1::change_index::ChangeIndex::load(self.store_root(), &self.worktree_id);
-        self.capture_using_passes(reason, index, None, false)
+        self.capture_loading_index(reason, false, None)
+    }
+
+    /// `capture_before_deletion` continuing the session that opened this
+    /// Workspace, as `capture_in` does.
+    pub fn capture_before_deletion_in(
+        &self,
+        reason: CaptureReason,
+        store: scm_v1::NativeStoreOpen,
+        state: WorkspaceState,
+    ) -> Result<CapturePlan> {
+        self.capture_loading_index(reason, false, Some((store, state)))
     }
 
     fn capture_using(
@@ -730,7 +749,7 @@ impl NativeWorkspace {
                                 if index.is_empty() {
                                     index.restore_margin(&self.checkout_root()?);
                                 }
-                                let (snapshot, next, pending) = self
+                                let (snapshot, next, pending, session) = self
                                     .capture_projection_indexed_from(
                                         &state,
                                         base_projection,
@@ -742,6 +761,7 @@ impl NativeWorkspace {
                                         damaged,
                                     )?;
                                 let plan = self.client.prepare_capture_recovering(
+                                    session,
                                     &base,
                                     snapshot,
                                     MutationStamp::fresh()?,
