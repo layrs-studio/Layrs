@@ -9,13 +9,14 @@ export function chunk<T>(items: T[], size = 100): T[][] {
 
 /**
  * How many of `total` groups of a long view to render: the first screen at
- * once, then all of them in a render that lets input and paint go first.
- * Every group ends up in the page, so find-in-page and assistive tools see it.
+ * once, then ten more at a time in renders that let input and paint go first,
+ * so that no layout is long. Every group ends up in the page, so find-in-page
+ * and assistive tools see it.
  */
 export function useGradual(total: number) {
-  const [complete, setComplete] = useState(false);
+  const [shown, setShown] = useState(1);
   useEffect(() => {
-    if (!complete && total > 1) startTransition(() => setComplete(true));
-  }, [complete, total]);
-  return complete ? total : 1;
+    if (shown < total) startTransition(() => setShown(shown + 10));
+  }, [shown, total]);
+  return Math.min(shown, total);
 }
