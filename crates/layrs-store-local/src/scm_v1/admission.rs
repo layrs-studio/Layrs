@@ -41,6 +41,9 @@ const MAX_ADMISSION_VISITS: usize = 524_288;
 const MAX_ADMISSION_EDGE_VISITS: usize = 1_048_576;
 /// Files of one Tree asked for by id rather than by reading its base Tree.
 const FILES_WORTH_A_BASE: usize = 16;
+/// What a Tree and its base hold under one name: Files, and folders (the
+/// Tree's, the base's).
+type SharedWithBase<'a> = (Vec<&'a FileId>, Vec<(TreeId, TreeId)>);
 #[path = "product_admission.rs"]
 mod products;
 
@@ -669,58 +672,91 @@ impl<'a> CompositeAdmissionResolver<'a> {
                 let Ok(Some(CanonicalObject::Step(parent))) = self.object(&parent) else {
                     continue;
                 };
-                // Each Tree of the batch is compared once per parent.
+                // Each Tree of the batch is compared once per parent, those of
+                // one depth together.
                 let mut compared = HashSet::new();
                 let mut pending =
                     vec![(step.root_tree_id().clone(), parent.root_tree_id().clone())];
-                while let Some((id, base)) = pending.pop() {
-                    let Some(tree) = tree_of(&id).filter(|_| id != base) else {
-                        continue;
-                    };
-                    // Asking for a few Files costs less than reading a base.
-                    let (mut unproven, mut folders) = (0, false);
-                    for entry in tree.entries() {
-                        let target = entry.target();
-                        unproven +=
-                            usize::from(target.file_id().is_some_and(|f| !proven.contains(f)));
-                        folders |= target.tree_id().is_some_and(|id| tree_of(id).is_some());
-                    }
-                    if unproven <= FILES_WORTH_A_BASE && !folders {
-                        continue;
-                    }
-                    let admitted = StoreObjectId::Tree(base.clone());
-                    if !compared.insert(id)
-                        || !matches!(
-                            self.reader.object_admitted_metadata(&admitted, space),
-                            Ok(true)
-                        )
-                    {
-                        continue;
-                    }
-                    let Ok(Some(base)) = self.reader.get_tree(&base) else {
-                        continue;
-                    };
-                    for entry in tree.entries() {
-                        let target = entry.target();
-                        let Some(old) = base.entry_named(entry.name().as_str()) else {
+                while !pending.is_empty() {
+                    let mut asked = Vec::new();
+                    for (id, base) in std::mem::take(&mut pending) {
+                        let Some(tree) = tree_of(&id).filter(|_| id != base) else {
                             continue;
                         };
-                        if let Some(file) = target.file_id() {
-                            if old.target().file_id() == Some(file)
-                                && !self.manifests_by_file.contains_key(file)
-                            {
-                                proven.insert(file);
-                            }
-                        } else if let (Some(id), Some(old)) =
-                            (target.tree_id(), old.target().tree_id())
-                        {
-                            pending.push((id.clone(), old.clone()));
+                        // Asking for a few Files costs less than reading a base.
+                        let (mut unproven, mut folders) = (0, false);
+                        for entry in tree.entries() {
+                            let target = entry.target();
+                            unproven +=
+                                usize::from(target.file_id().is_some_and(|f| !proven.contains(f)));
+                            folders |= target.tree_id().is_some_and(|id| tree_of(id).is_some());
                         }
+                        if unproven <= FILES_WORTH_A_BASE && !folders {
+                            continue;
+                        }
+                        let admitted = StoreObjectId::Tree(base.clone());
+                        if compared.insert(id)
+                            && matches!(
+                                self.reader.object_admitted_metadata(&admitted, space),
+                                Ok(true)
+                            )
+                        {
+                            asked.push((tree, base));
+                        }
+                    }
+                    for (files, folders) in self.shared_with_bases(&asked) {
+                        proven.extend(files);
+                        pending.extend(folders);
                     }
                 }
             }
         }
         proven
+    }
+
+    /// For each Tree and its base, read from the Store: the Files both hold
+    /// under one name (without those with a manifest in this batch), and the
+    /// folders both have there. On a few threads: reading a base is mostly
+    /// hashing and decoding it.
+    fn shared_with_bases(
+        &self,
+        asked: &[(&'a layrs_core::scm::Tree, TreeId)],
+    ) -> Vec<SharedWithBase<'a>> {
+        let (reader, carried) = (self.reader, &self.manifests_by_file);
+        let compare = |(tree, base): &(&'a layrs_core::scm::Tree, TreeId)| {
+            let base = reader.get_tree(base).ok().flatten()?;
+            let (mut files, mut folders) = (Vec::new(), Vec::new());
+            for entry in tree.entries() {
+                let target = entry.target();
+                let Some(old) = base.entry_named(entry.name().as_str()) else {
+                    continue;
+                };
+                if let Some(file) = target.file_id() {
+                    if old.target().file_id() == Some(file) && !carried.contains_key(file) {
+                        files.push(file);
+                    }
+                } else if let (Some(id), Some(old)) = (target.tree_id(), old.target().tree_id()) {
+                    folders.push((id.clone(), old.clone()));
+                }
+            }
+            Some((files, folders))
+        };
+        let threads = crate::parallelism().clamp(1, 8).min(asked.len());
+        if threads <= 1 {
+            return asked.iter().filter_map(compare).collect();
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = asked
+                .chunks(asked.len().div_ceil(threads))
+                .map(|part| {
+                    scope.spawn(move || part.iter().filter_map(compare).collect::<Vec<_>>())
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().unwrap_or_default())
+                .collect()
+        })
     }
 
     /// Caches, in one batched metadata query, the durably admitted manifest
