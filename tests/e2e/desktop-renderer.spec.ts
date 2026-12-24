@@ -423,6 +423,18 @@ test("resolves a conflict in the merge workspace through a preview bound to the 
   expect(applied).toMatchObject({ layer: "layer:main", choices: { "conflict:code": "term:topic" }, expectedOperation: "op:1", expectedStep: hash("9") });
 });
 
+test("a merge that ends once its page was left does not bring it back", async ({ page }) => {
+  await installWorkStub(page, { conflicted: true, holdConflicts: true });
+  await page.goto(projectPath("merge"));
+  await page.getByRole("listitem", { name: "Variante 1" }).getByRole("button", { name: "Prévisualiser cette variante" }).click();
+  await page.getByRole("region", { name: "Aperçu de fusion" }).getByRole("button", { name: "Appliquer cet aperçu" }).click();
+  await expect.poll(() => page.evaluate(() => Boolean(window.__layrsReleaseConflicts))).toBe(true);
+  await page.getByRole("link", { name: "Historique", exact: true }).click();
+  await page.evaluate(() => window.__layrsReleaseConflicts?.());
+  await expect(page.getByText("Fusion terminée")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Historique", exact: true })).toBeVisible();
+});
+
 test("refuses a merge preview that became stale and keeps the conflicts", async ({ page }) => {
   await installWorkStub(page, { conflicted: true, stale: true });
   await page.goto(projectPath("merge"));

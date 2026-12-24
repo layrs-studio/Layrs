@@ -21,6 +21,8 @@ export type Scenario = {
   signedIn?: boolean;
   publish?: "hold" | "unconfirmed" | "ok";
   stale?: boolean;
+  /** After an applied resolution, the conflicts are answered once released. */
+  holdConflicts?: boolean;
   bootstrapDenied?: boolean;
   instanceAdmin?: boolean;
   multiContexts?: boolean;
@@ -43,6 +45,7 @@ declare global {
     __layrsDispatched?: string[];
     __layrsSetMultiOrganisation?: (enabled: boolean) => void;
     __layrsReleaseDestination?: () => void;
+    __layrsReleaseConflicts?: () => void;
   }
 }
 
@@ -170,6 +173,7 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
               case "status":
                 return reply(status());
               case "conflicts":
+                if (scenario.holdConflicts && !conflicted) await new Promise<void>((resolve) => { window.__layrsReleaseConflicts = resolve; });
                 return reply({ conflicts: conflicts() });
               case "compareConflictVariants":
                 return reply({ available: true, beforeTerm: request.before, afterTerm: request.after, changes: [{ path: "code.ts", executableChanged: false, textOmitted: false, textDiff: [{ op: "delete", text: 'const value = "base";\n' }, { op: "insert", text: 'const value = "topic";\n' }] }] });
