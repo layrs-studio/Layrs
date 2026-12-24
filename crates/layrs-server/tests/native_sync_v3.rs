@@ -521,3 +521,86 @@ async fn real_service_provision_upload_advance_replay_concurrency_fetch_and_revo
     );
     server.close().await;
 }
+
+/// The look-ahead of a path history never spends what its page may read.
+#[tokio::test]
+#[ignore = "requires LAYRS_TEST_DATABASE_URL disposable PostgreSQL administrator endpoint"]
+async fn a_short_path_history_page_over_large_trees_stays_within_its_limit() {
+    let server = Installation::new("history", &[]).await;
+    let repository = server.repository().await;
+    let facade = server.facade(&repository);
+    let alice = Account::new(&server.router(&repository), server.bootstrap().await);
+    let principal = facade.authenticate_bearer(alice.token()).await.unwrap();
+    let space = facade
+        .provision_space(&principal, new_space("team", "project", "Project"))
+        .await
+        .unwrap()
+        .space_id;
+    let bootstrap = facade.bootstrap(&principal, &space).await.unwrap();
+    let mut objects = vec![];
+    let links = ["one", "two"].map(|target| Symlink::new(target.to_owned()).unwrap());
+    for link in &links {
+        let bytes = serde_jcs::to_vec(link).unwrap();
+        objects.push((ObjectKind::Symlink, link.id().to_string(), bytes));
+    }
+    // 600 KiB, different in each Step.
+    let mut tree = |step: usize, name: &str, target: TreeEntryTarget| {
+        let entry = |name: String, target| {
+            TreeEntry::new(RepoPathComponent::parse(name).unwrap(), target, false)
+        };
+        let filler = |n| {
+            let name = format!("{step:03}-{n:04}-{}", "x".repeat(200));
+            entry(name, TreeEntryTarget::symlink(links[0].id().clone()))
+        };
+        let mut entries: Vec<_> = (0..1_800).map(filler).collect();
+        entries.push(entry(name.to_owned(), target));
+        let tree = Tree::new(entries).unwrap();
+        let bytes = serde_jcs::to_vec(&tree).unwrap();
+        assert!((600 * 1024..1024 * 1024).contains(&bytes.len()));
+        objects.push((ObjectKind::Tree, tree.id().to_string(), bytes));
+        tree.id().clone()
+    };
+    let mut steps: Vec<Step> = vec![];
+    for step in 0..64 {
+        let link = TreeEntryTarget::symlink(links[step % 2].id().clone());
+        let child = tree(step, "link", link);
+        let root = tree(step, "docs", TreeEntryTarget::tree(child));
+        let parents = steps.last().map(|parent| parent.id().clone());
+        steps.push(Step::new(parents.into_iter().collect(), root).unwrap());
+    }
+    stream::iter(objects.into_iter().enumerate())
+        .for_each_concurrent(8, |(n, (kind, id, bytes))| {
+            let (facade, principal, space) = (&facade, &principal, &space);
+            async move {
+                let label = format!("large-{n}");
+                upload(facade, principal, space, kind, &id, bytes, &label).await
+            }
+        })
+        .await;
+    let head = steps.last().unwrap().clone();
+    let mut publication = request(&bootstrap, &head, "large", LayerMutationMode::Advance);
+    publication.steps = steps.clone();
+    publication.request_digest = publication.computed_request_digest().unwrap();
+    let published = facade.transact(&principal, publication).await.unwrap();
+    assert_eq!(published.receipt().status, ReceiptStatus::Applied);
+    let mut cursor = None;
+    for step in steps.iter().rev().take(3) {
+        let page = facade
+            .step_history(
+                &principal,
+                &space,
+                layrs_store_server::v3::StepHistoryRequest {
+                    filter: Default::default(),
+                    path: Some(RepoPath::parse("docs/link").unwrap()),
+                    anchor: head.id().clone(),
+                    cursor,
+                    limit: 1,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.steps, [step.clone()]);
+        cursor = page.next;
+    }
+    server.close().await;
+}

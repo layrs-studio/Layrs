@@ -49,6 +49,10 @@ fn invalid() -> V3StoreError {
 
 /// Steps a page authorizes and reads together.
 const READ_TOGETHER: usize = 64;
+/// Canonical bytes a page may read.
+pub(super) const PAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// Canonical bytes read for Steps the page has not reached, on top of these.
+pub(super) const AHEAD_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(super) fn history_objects(
     authority: &SpaceAuthority,
@@ -127,7 +131,8 @@ impl PgV3Repository {
         let mut observations = BTreeMap::new();
         let mut pending = vec![request.anchor.clone()];
         let mut visited = BTreeSet::new();
-        let mut ahead = BTreeMap::new();
+        let mut ahead: BTreeMap<StepId, (Step, u64)> = BTreeMap::new();
+        let mut read_ahead = true;
         let mut steps = Vec::new();
         let mut has_next = false;
         let mut total_bytes = 0u64;
@@ -152,26 +157,33 @@ impl PgV3Repository {
                     Some(_) => READ_TOGETHER,
                     None => (offset + usize::from(request.limit) + 1 - matched).min(READ_TOGETHER),
                 };
-                let unread = |id: &StepId| !visited.contains(id) && !ahead.contains_key(id);
-                // A failure further back counts once the page reaches it.
-                let read = match self
-                    .read_ancestry(principal, authority, &id, needed, unread)
-                    .await
-                {
-                    Err(_) if needed > 1 => {
-                        self.read_ancestry(principal, authority, &id, 1, |_| false)
-                            .await
-                    }
-                    read => read,
-                };
-                ahead.extend(read?);
+                let mut read = None;
+                if read_ahead && needed > 1 {
+                    let unread = |id: &StepId| !visited.contains(id) && !ahead.contains_key(id);
+                    let held: u64 = ahead.values().map(|(_, bytes)| bytes).sum();
+                    let room = AHEAD_BYTES.saturating_sub(held);
+                    // A failure further back counts once the page reaches it.
+                    read = self
+                        .read_ancestry(principal, authority, &id, needed, unread, room)
+                        .await
+                        .ok();
+                    read_ahead = read.is_some();
+                }
+                if read.is_none() {
+                    let room = PAGE_BYTES - total_bytes;
+                    read = Some(
+                        self.read_ancestry(principal, authority, &id, 1, |_| false, room)
+                            .await?,
+                    );
+                }
+                ahead.extend(read.into_iter().flatten());
             }
             let (step, step_bytes) = ahead.remove(&id).ok_or(V3StoreError::NotFound)?;
             total_bytes += step_bytes;
-            if total_bytes > 64 * 1024 * 1024 {
+            if total_bytes > PAGE_BYTES {
                 return Err(V3StoreError::LimitExceeded {
                     resource: "history bytes",
-                    limit: 64 * 1024 * 1024,
+                    limit: PAGE_BYTES,
                 });
             }
             pending.extend(step.parent_step_ids().iter().rev().cloned());
@@ -182,10 +194,10 @@ impl PgV3Repository {
                 let changed = reader
                     .changed(&step, ahead.values().map(|(step, _)| step))
                     .await?;
-                if total_bytes + reader.byte_count() > 64 * 1024 * 1024 {
+                if total_bytes + reader.byte_count() > PAGE_BYTES {
                     return Err(V3StoreError::LimitExceeded {
                         resource: "history bytes",
-                        limit: 64 * 1024 * 1024,
+                        limit: PAGE_BYTES,
                     });
                 }
                 if !changed {
@@ -273,7 +285,7 @@ impl PgV3Repository {
     }
 
     /// Reads `first` and the nearest of its `unread` ancestors, `limit` Steps
-    /// at most.
+    /// and `room` bytes at most.
     async fn read_ancestry(
         &self,
         principal: &PrincipalContext,
@@ -281,6 +293,7 @@ impl PgV3Repository {
         first: &StepId,
         limit: usize,
         unread: impl Fn(&StepId) -> bool,
+        mut room: u64,
     ) -> V3StoreResult<Vec<(StepId, (Step, u64))>> {
         let rows: Vec<(String, bool)> = sqlx::query_as(
             "WITH RECURSIVE ancestry(step_id,depth) AS (
@@ -313,27 +326,40 @@ impl PgV3Repository {
         if ancestry.values().any(|admitted| !admitted) {
             return Err(V3StoreError::NotFound);
         }
-        let read: Vec<(Step, u64)> = self.read_history(authority, ObjectKind::Step, &ids).await?;
+        let read: Vec<(Step, u64)> = self
+            .read_history(authority, ObjectKind::Step, &ids, &mut room)
+            .await?;
         if ancestry.keys().ne(read.iter().map(|(step, _)| step.id())) {
             return Err(V3StoreError::IdentityMismatch);
         }
         Ok(ancestry.into_keys().zip(read).collect())
     }
 
-    /// The canonical objects `ids` of one kind with their lengths, in order.
+    /// The canonical objects `ids` of one kind with their lengths, in order,
+    /// once `room` holds them all.
     pub(super) async fn read_history<T: serde::de::DeserializeOwned>(
         &self,
         authority: &SpaceAuthority,
         kind: ObjectKind,
         ids: &[&str],
+        room: &mut u64,
     ) -> V3StoreResult<Vec<(T, u64)>> {
         let mut found = load_space_descriptors(self.pool(), &authority.space_id, ids).await?;
-        let mut read = Vec::with_capacity(ids.len());
+        let mut descriptors = Vec::with_capacity(ids.len());
         for id in ids {
             let descriptor = found.remove(*id).ok_or(V3StoreError::NotFound)?;
             if descriptor.kind != kind {
                 return Err(V3StoreError::IdentityMismatch);
             }
+            let left = room.checked_sub(descriptor.canonical_byte_len);
+            *room = left.ok_or(V3StoreError::LimitExceeded {
+                resource: "history bytes",
+                limit: PAGE_BYTES,
+            })?;
+            descriptors.push(descriptor);
+        }
+        let mut read = Vec::with_capacity(ids.len());
+        for descriptor in descriptors {
             let bytes =
                 read_canonical_object(self.cas().as_ref(), &descriptor, 1024 * 1024).await?;
             let object =
