@@ -494,11 +494,14 @@ impl StatusView {
             ready: Condvar::new(),
             verdict: AtomicU8::new(CLEAN),
         };
-        let threads = crate::parallelism().clamp(1, 16);
+        // A thread compares whole folders: never more threads than folders,
+        // this one included.
+        let threads = crate::parallelism().min(16).min(self.folders.len());
         std::thread::scope(|scope| {
-            for _ in 0..threads {
+            for _ in 1..threads {
                 scope.spawn(|| walk.work());
             }
+            walk.work();
         });
         Ok(match walk.verdict.load(Ordering::Acquire) {
             CLEAN => Verdict::Clean,
