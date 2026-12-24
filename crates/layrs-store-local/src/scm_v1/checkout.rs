@@ -85,10 +85,7 @@ impl Listings {
     /// before listing it. `None` when it would not be kept: no room is left,
     /// or (Windows) naming the folder costs more than listing it again.
     pub(crate) fn identify(&self, disk: &Path) -> Option<crate::secure_fs::FileIdentity> {
-        if cfg!(windows) || self.is_full() {
-            return None;
-        }
-        Some(PinnedDirectory::open(disk).ok()?.identity())
+        (!self.is_full()).then(|| crate::secure_fs::path_identity(disk))?
     }
 
     pub(crate) fn is_full(&self) -> bool {

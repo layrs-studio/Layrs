@@ -30,6 +30,20 @@ impl FileIdentity {
     }
 }
 
+/// The identity of what `path` names (a link: its own), without opening it.
+/// `None` where only an open handle tells it.
+pub(crate) fn path_identity(path: &Path) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        FileIdentity::from_metadata(&std::fs::symlink_metadata(path).ok()?).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PinnedDirectory {
     file: File,

@@ -488,34 +488,24 @@ impl StatusView {
 
     /// Whether every listed entry is proven to equal the base: `Clean`, with
     /// no file read, so that a capture would read none either and find the
-    /// base. Otherwise the capture must scan the folder: `difference` is
-    /// called as soon as that is known, and the walk goes on to spare it
-    /// listing again the folders kept in `listings`.
-    pub fn proves_clean(
-        &self,
-        checkout: &CheckoutReader,
-        listings: &Listings,
-        difference: &(dyn Fn() + Sync),
-    ) -> io::Result<bool> {
+    /// base. Otherwise the capture must scan the folder: once that is known,
+    /// the walk only goes on to spare it listing again the folders kept in
+    /// `listings`.
+    pub fn proves_clean(&self, checkout: &CheckoutReader, listings: &Listings) -> io::Result<bool> {
         let _span = crate::perf::span("status_view.proves_clean");
-        let clean = self.walk(checkout, Some((listings, difference)))? == Verdict::Clean;
+        let clean = self.walk(checkout, Some(listings))? == Verdict::Clean;
         // As a scan ends: the path still names the folder walked.
         checkout.pinned().verify_path_identity()?;
         Ok(clean)
     }
 
-    fn walk(
-        &self,
-        checkout: &CheckoutReader,
-        capture: Option<(&Listings, &(dyn Fn() + Sync))>,
-    ) -> io::Result<Verdict> {
+    fn walk(&self, checkout: &CheckoutReader, listings: Option<&Listings>) -> io::Result<Verdict> {
         let ignored = super::checkout_ignore::IgnoreRules::load(checkout.pinned())?;
         let walk = Walk {
             view: self,
             root: checkout.root(),
             ignored: &ignored,
-            listings: capture.map(|(listings, _)| listings),
-            difference: capture.map(|(_, difference)| difference),
+            listings,
             work: Mutex::new(Queue {
                 folders: vec![String::new()],
                 pending: 1,
@@ -672,8 +662,6 @@ struct Walk<'a> {
     /// For a capture (`proves_clean`): only `Clean` matters, no content is
     /// read, and once it is excluded the walk only goes on to keep listings.
     listings: Option<&'a Listings>,
-    /// Called when `Clean` is excluded.
-    difference: Option<&'a (dyn Fn() + Sync)>,
     work: Mutex<Queue>,
     /// Signalled when folders are queued, or when the walk ends.
     ready: Condvar,
@@ -696,14 +684,11 @@ impl Walk<'_> {
             CHANGED => 2,
             _ => 3,
         };
-        let before = self
+        let _ = self
             .verdict
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (rank(verdict) > rank(current)).then_some(verdict)
             });
-        if let (Ok(CLEAN), Some(difference)) = (before, self.difference) {
-            difference();
-        }
     }
 
     /// Whether nothing found later can change the verdict: the walk stops.

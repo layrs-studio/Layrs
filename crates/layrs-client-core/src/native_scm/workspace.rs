@@ -50,6 +50,8 @@ pub struct WorkspaceState {
 /// What a capture reads before it scans the folder (`read_for_scan`).
 pub(super) struct BeforeScan {
     pub(super) projection: Vec<scm_v1::checkout::CheckoutProjectionEntry>,
+    /// The Tree it is the projection of, when known without computing it.
+    pub(super) tree: Option<TreeId>,
     pub(super) refs: Option<scm_v1::FileRecordRefs>,
     pub(super) damaged: bool,
     index: Option<scm_v1::change_index::ChangeIndex>,
@@ -651,73 +653,49 @@ impl NativeWorkspace {
         )))
     }
 
-    /// Sends whether the status view proves the folder still equal to `step`,
-    /// the base just read, as soon as it knows. Returns what it listed to
-    /// tell. No view, one bound to another Step, or any error proves nothing:
-    /// the scan decides.
+    /// Whether the status view proves the folder still equal to `step`, the
+    /// base just read, and what it listed to tell. No view, one bound to
+    /// another Step, or any error proves nothing: the scan decides.
     fn view_proves_clean(
         &self,
         worktree: &Worktree,
         step: &StepId,
-        proven: std::sync::mpsc::Sender<bool>,
-    ) -> Option<scm_v1::checkout::Listings> {
+    ) -> (bool, Option<scm_v1::checkout::Listings>) {
         use scm_v1::{checkout, status_view::StatusView};
-        let answer = |clean| {
-            // Only the first answer counts: the capture has gone on.
-            let _ = proven.send(clean);
-        };
-        let view = StatusView::load(self.store_root(), self.worktree_id.as_str())
-            .filter(|view| view.step() == Some(step.as_str()));
-        let Some(view) = view else {
-            answer(false);
-            return None;
+        let view = StatusView::load(self.store_root(), self.worktree_id.as_str());
+        let Some(view) = view.filter(|view| view.step() == Some(step.as_str())) else {
+            return (false, None);
         };
         let listings = checkout::Listings::default();
         let clean = checkout::CheckoutReader::open(
             worktree.checkout_root(),
             Some(worktree.filesystem_identity()),
         )
-        .and_then(|checkout| view.proves_clean(&checkout, &listings, &|| answer(false)));
-        answer(clean.unwrap_or(false));
-        Some(listings)
+        .and_then(|checkout| view.proves_clean(&checkout, &listings))
+        .unwrap_or(false);
+        (clean, Some(listings))
     }
 
     /// What a capture reads before its scan, or `None` if there is nothing to
-    /// scan: without `store`, the status view is asked first, and it proved
-    /// the folder unchanged. The rest is read only once it did not, while its
-    /// walk goes on listing for the scan. `load_index`: read it too.
+    /// scan: `viewed`, the status view is asked meanwhile, and it proved the
+    /// folder unchanged. `load_index`: read it too.
     fn read_for_scan(
         &self,
-        store: Option<scm_v1::NativeStoreOpen>,
+        store: scm_v1::NativeStoreOpen,
         state: &WorkspaceState,
         step: &StepId,
         base_root: &TreeId,
+        viewed: bool,
         load_index: bool,
     ) -> Result<Option<BeforeScan>> {
         std::thread::scope(|scope| {
-            let viewing = store.is_none().then(|| {
-                let (proven, clean) = std::sync::mpsc::channel();
-                let viewing =
-                    scope.spawn(move || self.view_proves_clean(&state.worktree, step, proven));
-                (viewing, clean)
-            });
-            if let Some((_, clean)) = &viewing {
-                // The scan would then find the projection's Tree: nothing
-                // changed if that is the base's.
-                let tree = scm_v1::projection_cache::projection_tree(self.store_root(), base_root);
-                if tree.as_ref() == Some(base_root) && clean.recv() == Ok(true) {
-                    return Ok(None);
-                }
-            }
+            let viewing =
+                viewed.then(|| scope.spawn(|| self.view_proves_clean(&state.worktree, step)));
             let loading = load_index.then(|| {
                 scope.spawn(|| {
                     scm_v1::change_index::ChangeIndex::load(self.store_root(), &self.worktree_id)
                 })
             });
-            let store = match store {
-                Some(store) => store,
-                None => self.open_store()?,
-            };
             let projection = self.read_step_projection_once_with(&store, state.space.id(), step)?;
             let reader = NativeScmReader::new(&store)?;
             // Derived data only: without them, the new projection names its
@@ -729,12 +707,24 @@ impl NativeWorkspace {
             drop(reader);
             // No Store lock is held while the folder is read.
             drop(store);
+            let tree = scm_v1::checkout::known_projection_tree_id(&projection);
+            let (clean, listings) = viewing
+                .and_then(|viewing| viewing.join().ok())
+                .unwrap_or_default();
+            // The scan would find the projection's Tree: nothing changed if
+            // that is the base's.
+            if clean && !damaged && tree.as_ref() == Some(base_root) {
+                // As after a scan that finds the base: `room new` reads it.
+                self.memoize_projection(state.space.id(), step, projection);
+                return Ok(None);
+            }
             Ok(Some(BeforeScan {
                 projection,
+                tree,
                 refs,
                 damaged,
                 index: loading.and_then(|loading| loading.join().ok().flatten()),
-                listings: viewing.and_then(|(viewing, _)| viewing.join().ok().flatten()),
+                listings,
             }))
         })
     }
@@ -771,9 +761,9 @@ impl NativeWorkspace {
                         drop(opened.take());
                         disk()?
                     } else {
-                        // Everything read before the scan comes from shared
-                        // sessions, released before the folder is read (no
-                        // Store lock is held while hashing).
+                        // Everything read before the scan comes from one
+                        // shared session, released before the folder is
+                        // read (no Store lock is held while hashing).
                         let (store, read) = match opened.take() {
                             Some((store, state)) => (store, Some(state)),
                             None => (self.open_store()?, None),
@@ -790,14 +780,18 @@ impl NativeWorkspace {
                             .ok_or(NativeClientError::Missing("base Step"))?
                             .root_tree_id()
                             .clone();
-                        // A capture that only records content first asks the
-                        // status view, beside a sound catalog and with no
-                        // repair pending (`capture_base_with`).
-                        let viewed = single_pass && !before_rewrite && !reader.catalog_damaged()?;
                         drop(reader);
-                        let store = (!viewed).then_some(store);
-                        let read =
-                            self.read_for_scan(store, &state, &step, &base_root, index.is_none())?;
+                        // Only a capture that just records content, with no
+                        // repair pending (`capture_base_with`), asks the
+                        // status view.
+                        let read = self.read_for_scan(
+                            store,
+                            &state,
+                            &step,
+                            &base_root,
+                            single_pass && !before_rewrite,
+                            index.is_none(),
+                        )?;
                         let captured = match read {
                             None => {
                                 layrs_store_local::perf::count("status_view.decided", 1);

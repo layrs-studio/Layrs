@@ -228,6 +228,7 @@ impl super::NativeWorkspace {
         let _span = layrs_store_local::perf::span("capture.indexed");
         let super::workspace::BeforeScan {
             projection: base,
+            tree: base_tree,
             refs,
             damaged,
             listings,
@@ -356,7 +357,10 @@ impl super::NativeWorkspace {
         // and carry. A Store with an unreadable registered pack gets the
         // full snapshot: what it can no longer prove goes back in.
         if captured.entries == base && !damaged {
-            let root = scm_v1::checkout::projection_tree_id(&base)?;
+            let root = match &base_tree {
+                Some(tree) => tree.clone(),
+                None => scm_v1::checkout::projection_tree_id(&base)?,
+            };
             if *base_root == root {
                 // Every entry trusted and bound to this very projection: the
                 // index built here would be this one.
@@ -385,8 +389,7 @@ impl super::NativeWorkspace {
         // the projection cache Layrs wrote with that computed Tree, as git
         // trusts its index): release builds trust it, debug builds check it
         // against `projection_tree_id` (council s21 r1).
-        let incremental = !damaged
-            && scm_v1::checkout::known_projection_tree_id(&base).as_ref() == Some(base_root);
+        let incremental = !damaged && base_tree.as_ref() == Some(base_root);
         let (snapshot, session) = if incremental {
             let store = self.open_store()?;
             let reader = layrs_store_local::scm_v1::NativeScmReader::new(&store)?;
