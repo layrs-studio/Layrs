@@ -452,3 +452,49 @@ fn public_integration_api_is_the_only_atomic_exact_head_admission_path() {
         vec![second.id().clone()]
     );
 }
+
+/// A Room that never saw the integration still records on its old parent, and
+/// its id may sort before the integration's.
+#[test]
+fn an_operation_recorded_beside_an_integration_never_hides_it() {
+    let target_space = space("stale-room");
+    let kind = OperationKind::CaptureWorktree;
+    let root = operation("init", &target_space, &[], OperationKind::Initialize, 80);
+    let left = operation("left", &target_space, &[&root], kind, 81);
+    let right = operation("right", &target_space, &[&root], kind, 82);
+    let integration = operation(
+        "integrate",
+        &target_space,
+        &[&left, &right],
+        OperationKind::IntegrateOperations,
+        83,
+    );
+    let beside = operation("beside", &target_space, &[&left], kind, 84);
+    let second = operation(
+        "again",
+        &target_space,
+        &[&integration, &beside],
+        OperationKind::IntegrateOperations,
+        85,
+    );
+
+    let graph =
+        OperationDag::from_history([&second, &beside, &integration, &right, &left, &root]).unwrap();
+    assert_eq!(
+        graph.heads_in_space(&target_space),
+        vec![second.id().clone()]
+    );
+
+    // Two integrations that ignore each other never were one history.
+    let rival = operation(
+        "rival",
+        &target_space,
+        &[&beside, &right],
+        OperationKind::IntegrateOperations,
+        86,
+    );
+    assert!(matches!(
+        OperationDag::from_history([&root, &left, &right, &beside, &integration, &rival]),
+        Err(ScmGraphError::IntegrationParentsMismatch { .. })
+    ));
+}

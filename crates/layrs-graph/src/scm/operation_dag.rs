@@ -1,7 +1,7 @@
 use super::dag::{Dag, DagId, distinct_parents};
 use super::error::{GraphObjectKind, ScmGraphError};
 use layrs_core::scm::{Operation, OperationId, OperationKind, SpaceId};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 /// What the graph knows about one Operation besides its edges.
 #[derive(Debug, Clone)]
@@ -35,7 +35,8 @@ impl OperationDag {
     ) -> Result<Self, ScmGraphError> {
         let mut graph = Self::new();
         let incoming = graph.collect(operations)?;
-        let order = graph.insert(incoming)?;
+        let mut order = graph.insert(incoming)?;
+        graph.sort_by_integration(&mut order)?;
         let mut heads = BTreeMap::<SpaceId, BTreeSet<OperationId>>::new();
         for id in order {
             let node = graph.node(&id)?;
@@ -53,6 +54,27 @@ impl OperationDag {
             current.insert(id);
         }
         Ok(graph)
+    }
+
+    /// Reorders a topological order as the Spaces recorded it: an integration
+    /// takes every head of its time, so whatever it does not descend from came
+    /// after it.
+    fn sort_by_integration(&self, order: &mut [OperationId]) -> Result<(), ScmGraphError> {
+        let mut ranks = BTreeMap::<OperationId, usize>::new();
+        for (rank, id) in order.iter().enumerate() {
+            if self.node(id)?.data.kind != OperationKind::IntegrateOperations {
+                continue;
+            }
+            let mut pending = vec![id.clone()];
+            while let Some(id) = pending.pop() {
+                if let Entry::Vacant(unranked) = ranks.entry(id) {
+                    pending.extend(self.node(unranked.key())?.parents.iter().cloned());
+                    unranked.insert(rank);
+                }
+            }
+        }
+        order.sort_by_key(|id| ranks.get(id).copied().unwrap_or(usize::MAX));
+        Ok(())
     }
 
     /// Atomically inserts non-integration Operations. References may point
