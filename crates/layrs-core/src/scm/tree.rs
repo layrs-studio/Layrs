@@ -178,18 +178,23 @@ struct TreeWire {
 /// a JSON value per entry. `tree_payload_matches_the_general_encoder` pins it.
 fn tree_payload(entries: &[TreeEntry]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(48 + entries.len() * 140);
-    out.extend_from_slice(b"{\"entries\":[");
+    write_payload(entries, &mut out)?;
+    Ok(out)
+}
+
+fn write_payload(entries: &[TreeEntry], out: &mut impl PayloadSink) -> Result<()> {
+    out.put(b"{\"entries\":[");
     for (index, entry) in entries.iter().enumerate() {
         if index != 0 {
-            out.push(b',');
+            out.put(b",");
         }
-        out.extend_from_slice(if entry.executable {
+        out.put(if entry.executable {
             b"{\"executable\":true,\"name\":"
         } else {
             b"{\"executable\":false,\"name\":"
         });
-        serde_json::to_writer(&mut out, entry.name.as_str())?;
-        out.extend_from_slice(b",\"target\":");
+        out.put_name(entry.name.as_str())?;
+        out.put(b",\"target\":");
         let (before, id, after): (&[u8], &str, &[u8]) = match &entry.target {
             TreeEntryTarget::File { file_id } => (
                 b"{\"fileId\":\"",
@@ -217,13 +222,49 @@ fn tree_payload(entries: &[TreeEntry]) -> Result<Vec<u8>> {
                 b"\"}",
             ),
         };
-        out.extend_from_slice(before);
-        out.extend_from_slice(id.as_bytes());
-        out.extend_from_slice(after);
-        out.push(b'}');
+        out.put(before);
+        out.put(id.as_bytes());
+        out.put(after);
+        out.put(b"}");
     }
-    out.extend_from_slice(b"],\"schemaVersion\":\"layrs.tree.v1\"}");
-    Ok(out)
+    out.put(b"],\"schemaVersion\":\"layrs.tree.v1\"}");
+    Ok(())
+}
+
+/// What a payload is written to: its bytes, or their count.
+trait PayloadSink {
+    fn put(&mut self, bytes: &[u8]);
+    fn put_name(&mut self, name: &str) -> Result<()>;
+}
+
+impl PayloadSink for Vec<u8> {
+    fn put(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+    fn put_name(&mut self, name: &str) -> Result<()> {
+        Ok(serde_json::to_writer(self, name)?)
+    }
+}
+
+impl PayloadSink for usize {
+    fn put(&mut self, bytes: &[u8]) {
+        *self += bytes.len();
+    }
+    fn put_name(&mut self, name: &str) -> Result<()> {
+        *self += if name.bytes().any(|b| matches!(b, b'"' | b'\\' | 0..=0x1f)) {
+            serde_json::to_string(name)?.len()
+        } else {
+            name.len() + 2
+        };
+        Ok(())
+    }
+}
+
+/// The text of the content id `bytes` begin with, `rest` left after it.
+fn take_id<'a>(bytes: &'a [u8], rest: &mut &'a [u8]) -> Option<&'a str> {
+    let (id, after) = bytes.split_at_checked(71)?;
+    *rest = after;
+    std::str::from_utf8(id).ok()
 }
 
 impl Tree {
@@ -284,11 +325,83 @@ impl Tree {
         Ok(out)
     }
 
+    /// The Tree whose `canonical_json` is exactly `bytes`, in one pass: the
+    /// strict inverse of that writer, so what it accepts is canonical without
+    /// being written again. `None` for anything else, and for a name JSON
+    /// escapes: a general parser then tells what the bytes are.
+    pub fn from_canonical_json(bytes: &[u8]) -> Option<Self> {
+        let mut rest = bytes.strip_prefix(b"{\"entries\":[")?;
+        let mut entries: Vec<TreeEntry> = Vec::with_capacity(bytes.len() / 128);
+        while !rest.starts_with(b"]") {
+            if !entries.is_empty() {
+                rest = rest.strip_prefix(b",")?;
+            }
+            rest = rest.strip_prefix(b"{\"executable\":")?;
+            let executable = rest.starts_with(b"true");
+            rest = rest.strip_prefix(if executable {
+                b"true".as_slice()
+            } else {
+                b"false"
+            })?;
+            rest = rest.strip_prefix(b",\"name\":\"")?;
+            let end = rest
+                .iter()
+                .position(|byte| matches!(byte, b'"' | b'\\' | 0..=0x1f))?;
+            let name = std::str::from_utf8(&rest[..end]).ok()?;
+            // Sorted by name bytes, each once.
+            if entries
+                .last()
+                .is_some_and(|last| last.name.as_str().as_bytes() >= name.as_bytes())
+            {
+                return None;
+            }
+            let name = RepoPathComponent::parse(name).ok()?;
+            rest = rest[end..].strip_prefix(b"\",\"target\":{\"")?;
+            let target = if let Some(id) = rest.strip_prefix(b"fileId\":\"") {
+                TreeEntryTarget::file(FileId::parse(take_id(id, &mut rest)?).ok()?)
+            } else if let Some(id) = rest.strip_prefix(b"kind\":\"tree\",\"treeId\":\"") {
+                TreeEntryTarget::tree(TreeId::parse(take_id(id, &mut rest)?).ok()?)
+            } else if let Some(id) = rest.strip_prefix(b"kind\":\"symlink\",\"symlinkId\":\"") {
+                TreeEntryTarget::symlink(SymlinkId::parse(take_id(id, &mut rest)?).ok()?)
+            } else if let Some(id) = rest.strip_prefix(b"kind\":\"tombstone\",\"tombstoneId\":\"") {
+                TreeEntryTarget::tombstone(TombstoneId::parse(take_id(id, &mut rest)?).ok()?)
+            } else {
+                let id = rest.strip_prefix(b"conflictId\":\"")?;
+                TreeEntryTarget::conflict(ConflictId::parse(take_id(id, &mut rest)?).ok()?)
+            };
+            rest = rest.strip_prefix(match target {
+                TreeEntryTarget::File { .. } => b"\",\"kind\":\"file\"}}".as_slice(),
+                TreeEntryTarget::Conflict { .. } => b"\",\"kind\":\"conflict\"}}",
+                _ => b"\"}}",
+            })?;
+            entries.push(TreeEntry::new(name, target, executable));
+        }
+        rest = rest.strip_prefix(b"],\"schemaVersion\":\"layrs.tree.v1\"")?;
+        // The payload the id is of: the bytes so far, closed.
+        let mut payload = bytes[..bytes.len() - rest.len()].to_vec();
+        payload.push(b'}');
+        let id = TreeId::from_digest(domain_hash(TREE_DOMAIN, &payload));
+        let claimed = rest.strip_prefix(b",\"treeId\":\"")?.strip_suffix(b"\"}")?;
+        (claimed == id.as_str().as_bytes()).then_some(Self { id, entries })
+    }
+
     pub fn identity_bytes(&self) -> Result<Vec<u8>> {
         Ok(domain_separated_bytes(
             TREE_DOMAIN,
             &self.canonical_payload()?,
         ))
+    }
+
+    /// The length of `canonical_payload`, without writing it.
+    pub fn payload_len(&self) -> Result<usize> {
+        let mut length = 0_usize;
+        write_payload(&self.entries, &mut length)?;
+        Ok(length)
+    }
+
+    /// The length of `identity_bytes`, without writing them.
+    pub fn identity_len(&self) -> Result<usize> {
+        Ok(TREE_DOMAIN.len() + 1 + self.payload_len()?)
     }
 }
 
@@ -558,6 +671,10 @@ mod payload_tests {
             assert_eq!(tree_payload(&slice).unwrap(), general);
             let tree = Tree::new(slice.clone()).unwrap();
             assert_eq!(
+                tree.identity_len().unwrap(),
+                tree.identity_bytes().unwrap().len()
+            );
+            assert_eq!(
                 tree.canonical_json().unwrap(),
                 canonical_json(&tree).unwrap()
             );
@@ -565,6 +682,80 @@ mod payload_tests {
                 tree.id(),
                 &TreeId::from_digest(blake3::hash(&domain_separated_bytes(TREE_DOMAIN, &general)))
             );
+        }
+    }
+
+    /// Every canonical Tree without an escaped name parses back, and whatever
+    /// else the parser accepts, its id made right, is canonical too.
+    #[test]
+    fn only_canonical_json_parses_directly() {
+        let entries: Vec<_> = ["B", "a", "caf\u{e9}", "z\u{7f}", "\u{1f600}x"]
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let target = match index {
+                    0 => TreeEntryTarget::file(FileId::parse(id(name)).unwrap()),
+                    1 => TreeEntryTarget::tree(TreeId::parse(id(name)).unwrap()),
+                    2 => TreeEntryTarget::conflict(ConflictId::parse(id(name)).unwrap()),
+                    3 => TreeEntryTarget::symlink(SymlinkId::parse(id(name)).unwrap()),
+                    _ => TreeEntryTarget::tombstone(TombstoneId::parse(id(name)).unwrap()),
+                };
+                TreeEntry::new(
+                    RepoPathComponent::parse(*name).unwrap(),
+                    target,
+                    index % 2 == 0,
+                )
+            })
+            .collect();
+        for count in 0..=entries.len() {
+            let tree = Tree::new(entries[..count].to_vec()).unwrap();
+            let json = tree.canonical_json().unwrap();
+            assert_eq!(Tree::from_canonical_json(&json), Some(tree.clone()));
+            // The id is checked.
+            let other = Tree::new(vec![entries[count % 5].clone()]).unwrap();
+            let mut claimed = json.clone();
+            let at = claimed.len() - 73;
+            claimed[at..at + 71].copy_from_slice(other.id().as_str().as_bytes());
+            assert_eq!(
+                Tree::from_canonical_json(&claimed),
+                (other.id() == tree.id()).then_some(tree)
+            );
+        }
+        let payload = tree_payload(&entries).unwrap();
+        let accepted = |payload: &[u8]| {
+            let id = TreeId::from_digest(domain_hash(TREE_DOMAIN, payload));
+            let mut json = payload[..payload.len() - 1].to_vec();
+            json.extend_from_slice(format!(",\"treeId\":\"{id}\"}}").as_bytes());
+            let Some(tree) = Tree::from_canonical_json(&json) else {
+                return false;
+            };
+            assert_eq!(tree.canonical_json().unwrap(), json);
+            assert_eq!(Tree::new(tree.entries.clone()).unwrap(), tree);
+            true
+        };
+        assert!(accepted(&payload));
+        let mut others = 0;
+        for at in 0..payload.len() {
+            for byte in [b' ', b'"', b'\\', b',', b'0', b'a', b'Z', b'}', 0, 0xff] {
+                let mut changed = payload.clone();
+                changed[at] = byte;
+                others += usize::from(accepted(&changed) && changed != payload);
+                let mut longer = payload.clone();
+                longer.insert(at, byte);
+                accepted(&longer);
+            }
+            let mut shorter = payload.clone();
+            shorter.remove(at);
+            accepted(&shorter);
+        }
+        assert!(others > 0, "other names and ids are canonical as well");
+        // Out of order, twice the same name, an escaped name.
+        let write = |entries: &[TreeEntry]| tree_payload(entries).unwrap();
+        assert!(!accepted(&write(&[entries[1].clone(), entries[0].clone()])));
+        assert!(!accepted(&write(&[entries[0].clone(), entries[0].clone()])));
+        if let Ok(name) = RepoPathComponent::parse("quo\"te") {
+            let quoted = TreeEntry::new(name, entries[0].target.clone(), false);
+            assert!(!accepted(&write(&[quoted])));
         }
     }
 

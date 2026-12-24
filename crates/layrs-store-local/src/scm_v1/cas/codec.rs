@@ -36,11 +36,15 @@ fn direct_envelope(
         id: id.into(),
         reason: format!("canonical envelope serialization failed: {error}"),
     })?;
-    let head = format!(
+    Ok([envelope_head(kind, id).as_bytes(), &value, b"}"].concat())
+}
+
+/// What precedes the value in the canonical envelope of `id`.
+fn envelope_head(kind: StoreObjectKind, id: &str) -> String {
+    format!(
         "{{\"kind\":\"{}\",\"objectId\":\"{id}\",\"schemaVersion\":\"{ENVELOPE_VERSION}\",\"value\":",
         kind_name(kind)
-    );
-    Ok([head.as_bytes(), &value, b"}"].concat())
+    )
 }
 
 fn tree_envelope(tree: &Tree) -> CasResult<Vec<u8>> {
@@ -511,11 +515,20 @@ struct TreeEnvelopeWire {
     value: Tree,
 }
 
-/// `validate_stored_bytes` for a Tree, with the same checks in the same
-/// order: the envelope header is read without building the value, then the
+/// `validate_stored_bytes` for a Tree. The canonical envelope of `expected`
+/// is recognized in one pass (`Tree::from_canonical_json`); any other bytes
+/// take the same checks in the same order: the envelope header is read without building the value, then the
 /// value is decoded straight into a Tree (which recomputes its id) and the
 /// bytes must be exactly its canonical envelope.
 fn validate_tree_bytes(expected: &StoreObjectId, bytes: &[u8]) -> CasResult<CanonicalObject> {
+    let canonical = bytes
+        .strip_prefix(envelope_head(expected.kind(), expected.as_str()).as_bytes())
+        .and_then(|value| value.strip_suffix(b"}"))
+        .and_then(Tree::from_canonical_json)
+        .filter(|tree| tree.id().as_str() == expected.as_str());
+    if let Some(tree) = canonical {
+        return Ok(CanonicalObject::Tree(tree));
+    }
     let header: EnvelopeHeader = serde_json::from_slice(bytes)
         .map_err(|error| corruption(expected, format!("invalid JSON envelope: {error}")))?;
     if header.schema_version != ENVELOPE_VERSION {

@@ -624,7 +624,7 @@ impl Loader<'_> {
             .reader
             .get_tree(id)?
             .ok_or(NativeClientError::Missing("merge Tree"))?;
-        self.charge(tree.canonical_payload()?.len())?;
+        self.charge(tree.payload_len()?)?;
         self.objects.trees.insert(id.clone(), tree.clone());
         for entry in tree.entries() {
             self.paths += 1;

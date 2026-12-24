@@ -255,7 +255,7 @@ impl Resolution<'_> {
         if !self.trees.contains_key(&id) {
             self.bytes = self
                 .bytes
-                .checked_add(tree.identity_bytes().map_err(invalid)?.len())
+                .checked_add(tree.identity_len().map_err(invalid)?)
                 .ok_or(GraphMergeError::Limit("output bytes"))?;
             if self.bytes > self.limits.max_output_bytes {
                 return Err(GraphMergeError::Limit("output bytes"));

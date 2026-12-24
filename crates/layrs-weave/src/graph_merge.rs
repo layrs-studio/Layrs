@@ -520,7 +520,7 @@ impl<'a> InputValidator<'a> {
         if tree.entries().len() > self.limits.max_input_paths {
             return Err(GraphMergeError::Limit("paths"));
         }
-        self.metadata(id.as_str(), tree.identity_bytes().map_err(invalid)?.len())?;
+        self.metadata(id.as_str(), tree.identity_len().map_err(invalid)?)?;
         for entry in tree.entries() {
             self.paths = self
                 .paths
@@ -725,7 +725,7 @@ impl Planner<'_> {
         let tree = Tree::new(entries).map_err(invalid)?;
         let id = tree.id().clone();
         if !self.plan.trees.contains_key(&id) {
-            self.charge(tree.identity_bytes().map_err(invalid)?.len())?;
+            self.charge(tree.identity_len().map_err(invalid)?)?;
             self.plan.trees.insert(id.clone(), tree);
         }
         Ok(id)

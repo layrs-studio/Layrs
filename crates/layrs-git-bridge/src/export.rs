@@ -809,7 +809,7 @@ impl Loader<'_> {
             .get_tree(id)
             .map_err(invalid)?
             .ok_or_else(|| invalid("export Tree missing"))?;
-        self.charge(tree.canonical_payload().map_err(invalid)?.len())?;
+        self.charge(tree.payload_len().map_err(invalid)?)?;
         let mut conflicted = false;
         for entry in tree.entries() {
             self.paths += 1;
