@@ -471,8 +471,7 @@ fn read_entries(
         Some((path, content))
     };
     const PER_THREAD: usize = 16_384;
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
+    let threads = crate::parallelism()
         .clamp(1, 8)
         .min(count.div_ceil(PER_THREAD));
     if threads <= 1 {
@@ -963,9 +962,7 @@ fn well_formed(entries: &[CheckoutProjectionEntry]) -> bool {
     if entries.len() <= SLICE {
         return well_formed_slice(entries, entries, None);
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .clamp(1, 8);
+    let threads = crate::parallelism().clamp(1, 8);
     let size = entries.len().div_ceil(threads).max(SLICE);
     std::thread::scope(|scope| {
         let handles: Vec<_> = entries

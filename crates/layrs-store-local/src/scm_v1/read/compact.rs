@@ -492,8 +492,7 @@ fn in_parallel<T: Send>(
     answer: impl Fn(&FileId) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
     const PER_THREAD: usize = 2_048;
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
+    let threads = crate::parallelism()
         .clamp(1, 8)
         .min(files.len().div_ceil(PER_THREAD));
     if threads <= 1 {

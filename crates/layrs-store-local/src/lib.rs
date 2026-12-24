@@ -14,5 +14,12 @@ pub mod scm_v1;
 pub use secure_fs::private_spool_file;
 mod secure_fs;
 
+/// The CPUs this process may use, asked once: on Linux each question reads
+/// every cgroup file above the process again.
+pub(crate) fn parallelism() -> usize {
+    static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CPUS.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+}
+
 pub use error::{StoreError, StoreResult};
 pub use lock::SessionMode;

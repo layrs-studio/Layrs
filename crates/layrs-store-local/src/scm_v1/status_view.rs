@@ -135,8 +135,7 @@ pub(crate) fn encode_sections(
     put_varint(&mut out, folders.len() as u64);
     let folders: Vec<(&str, Vec<Child<'_>>)> = folders.into_iter().collect();
     const PER_THREAD: usize = 8_192;
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
+    let threads = crate::parallelism()
         .clamp(1, 8)
         .min(projection.len().div_ceil(PER_THREAD));
     if threads <= 1 {
@@ -495,9 +494,7 @@ impl StatusView {
             ready: Condvar::new(),
             verdict: AtomicU8::new(CLEAN),
         };
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .clamp(1, 16);
+        let threads = crate::parallelism().clamp(1, 16);
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| walk.work());

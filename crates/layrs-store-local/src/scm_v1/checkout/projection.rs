@@ -196,10 +196,7 @@ pub fn validate_observed_projection_beside(
 fn projection_fingerprint(entries: &[CheckoutProjectionEntry]) -> [u8; 32] {
     const SLICE: usize = 8_192;
     let slices: Vec<&[CheckoutProjectionEntry]> = entries.chunks(SLICE).collect();
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .clamp(1, 8)
-        .min(slices.len());
+    let threads = crate::parallelism().clamp(1, 8).min(slices.len());
     let digests: Vec<[u8; 32]> = if threads <= 1 {
         slices
             .iter()

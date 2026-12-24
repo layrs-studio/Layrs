@@ -208,10 +208,7 @@ pub fn projection_digest(projection: &[CheckoutProjectionEntry]) -> [u8; 32] {
     // each FileId's digest is most of the work) and hashed in order.
     const SLICE: usize = 8_192;
     let slices: Vec<&[CheckoutProjectionEntry]> = projection.chunks(SLICE).collect();
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .clamp(1, 8)
-        .min(slices.len());
+    let threads = crate::parallelism().clamp(1, 8).min(slices.len());
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"layrs.change-index.projection.v1\0");
     if threads <= 1 {

@@ -52,12 +52,7 @@ impl Drop for HashSlot<'_> {
 /// and a few files open; all walks together stay within half the limit
 /// (council s5 r2). Windows handles have no such low limit.
 fn subtree_threads(subtrees: usize, max_depth: usize) -> usize {
-    walkers_within(
-        std::thread::available_parallelism().map_or(4, |n| n.get()),
-        subtrees,
-        max_depth,
-        open_file_limit(),
-    )
+    walkers_within(crate::parallelism(), subtrees, max_depth, open_file_limit())
 }
 
 /// `subtree_threads` for `available` threads and an open-file `limit`
@@ -919,8 +914,7 @@ impl StreamScan<'_> {
         if tasks.is_empty() {
             return Ok(());
         }
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
+        let threads = crate::parallelism()
             .clamp(1, self.hash_threads.max(1))
             .min(tasks.len());
         let next = AtomicUsize::new(0);
