@@ -385,6 +385,36 @@ fn a_fast_forward_writes_directly_without_a_journal() {
     assert_eq!(left, 0, "attempt folders left in {}", backups.display());
 }
 
+/// A step in an unchanged folder is decided by the status view, without a
+/// scan; a changed one is scanned.
+#[test]
+fn an_unchanged_step_is_decided_by_the_status_view() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    // Past the trust margin, a step proves the files `init` read too soon.
+    std::thread::sleep(std::time::Duration::from_millis(2_100));
+    run(&project, &["step"], true);
+    let step = |name: &str| {
+        let perf = fixture.0.join(name);
+        let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
+            .current_dir(&project)
+            .env("LAYRS_PERF", "1")
+            .env("LAYRS_PERF_OUT", &perf)
+            .args(["--json", "step"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report = fs::read_to_string(&perf).unwrap();
+        (
+            report.contains("\"status_view.decided\""),
+            report.contains("\"capture.indexed\""),
+        )
+    };
+    assert_eq!(step("unchanged.perf"), (true, false));
+    fs::write(project.join("src/a.txt"), b"A\n").unwrap();
+    assert_eq!(step("changed.perf"), (false, true));
+}
+
 /// A fast-forward removes the folders it empties, as git does (council s21
 /// r2), so the next `status` is still decided by the status view.
 #[test]

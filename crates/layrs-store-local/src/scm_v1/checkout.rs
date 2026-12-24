@@ -45,6 +45,72 @@ pub struct CheckoutReader {
     whole_files: bool,
     /// The Store holds the content of the projection a capture expects.
     expected_stored: bool,
+    /// Listings the first pass takes instead of listing those folders.
+    listings: Option<Listings>,
+}
+
+/// The listings a status view compared just before a capture reads the same
+/// checkout: the scan takes one for a folder it pinned at that path, when
+/// the folder listed had that very identity.
+#[derive(Debug)]
+pub struct Listings {
+    /// Taken before the first listing.
+    since: i64,
+    folders: std::sync::Mutex<std::collections::HashMap<String, Listing>>,
+    /// Entries that may still be kept.
+    room: std::sync::atomic::AtomicUsize,
+}
+
+type Listing = (crate::secure_fs::FileIdentity, Vec<(String, fs::Metadata)>);
+
+impl Default for Listings {
+    fn default() -> Self {
+        // About 50 MiB of names and metadata.
+        const MAX_KEPT_ENTRIES: usize = 262_144;
+        Self {
+            since: super::change_index::now(),
+            folders: Default::default(),
+            room: MAX_KEPT_ENTRIES.into(),
+        }
+    }
+}
+
+impl Listings {
+    /// When what these listings show was last known not to be observed yet.
+    pub fn since(&self) -> i64 {
+        self.since
+    }
+
+    /// The identity to keep a listing of the folder at `disk` under, taken
+    /// before listing it. `None` when it would not be kept: no room is left,
+    /// or (Windows) naming the folder costs more than listing it again.
+    pub(crate) fn identify(&self, disk: &Path) -> Option<crate::secure_fs::FileIdentity> {
+        if cfg!(windows) || self.is_full() {
+            return None;
+        }
+        Some(PinnedDirectory::open(disk).ok()?.identity())
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.room.load(std::sync::atomic::Ordering::Relaxed) == 0
+    }
+
+    pub(crate) fn keep(&self, folder: &str, listing: Listing) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let kept = listing.1.len();
+        let _ = self
+            .room
+            .fetch_update(Relaxed, Relaxed, |room| Some(room.saturating_sub(kept)));
+        if let Ok(mut folders) = self.folders.lock() {
+            folders.insert(folder.to_owned(), listing);
+        }
+    }
+
+    /// The listing of `folder`, if it was one of `pinned`.
+    fn take(&self, folder: &str, pinned: &PinnedDirectory) -> Option<Vec<(String, fs::Metadata)>> {
+        let (identity, listed) = self.folders.lock().ok()?.remove(folder)?;
+        (identity == pinned.identity()).then_some(listed)
+    }
 }
 
 impl CheckoutReader {
@@ -54,6 +120,12 @@ impl CheckoutReader {
     /// already admitted, like a trusted file's.
     pub fn with_expected_stored(mut self, stored: bool) -> Self {
         self.expected_stored = stored;
+        self
+    }
+
+    /// `listings`, taken since the capture read its base, for its first pass.
+    pub fn with_listings(mut self, listings: Option<Listings>) -> Self {
+        self.listings = listings;
         self
     }
 
@@ -98,6 +170,7 @@ impl CheckoutReader {
             directory,
             whole_files: false,
             expected_stored: false,
+            listings: None,
         })
     }
 
@@ -515,7 +588,10 @@ fn list(path: &Path, limit: usize) -> io::Result<Vec<String>> {
 }
 /// Sorted names with the entry's own (non-following) metadata from the
 /// directory enumeration: on Windows no extra open per entry.
-fn list_with_metadata(path: &Path, limit: usize) -> io::Result<Vec<(String, fs::Metadata)>> {
+pub(super) fn list_with_metadata(
+    path: &Path,
+    limit: usize,
+) -> io::Result<Vec<(String, fs::Metadata)>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(path)? {
         let entry = entry?;

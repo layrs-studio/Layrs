@@ -47,6 +47,15 @@ pub struct WorkspaceState {
     pub layers: Vec<Layer>,
 }
 
+/// What a capture reads before it scans the folder (`read_for_scan`).
+pub(super) struct BeforeScan {
+    pub(super) projection: Vec<scm_v1::checkout::CheckoutProjectionEntry>,
+    pub(super) refs: Option<scm_v1::FileRecordRefs>,
+    pub(super) damaged: bool,
+    index: Option<scm_v1::change_index::ChangeIndex>,
+    pub(super) listings: Option<scm_v1::checkout::Listings>,
+}
+
 impl MutationStamp {
     pub fn fresh() -> Result<Self> {
         let id = uuid::Uuid::new_v4();
@@ -484,23 +493,7 @@ impl NativeWorkspace {
             drop(opened);
             return self.capture_using(reason, None);
         }
-        self.capture_loading_index(reason, true, opened)
-    }
-
-    /// The index file is decoded on another thread while the capture reads
-    /// the Store (joined before the scan).
-    fn capture_loading_index(
-        &self,
-        reason: CaptureReason,
-        single_pass: bool,
-        opened: Option<(scm_v1::NativeStoreOpen, WorkspaceState)>,
-    ) -> Result<CapturePlan> {
-        let (store_root, worktree_id) = (self.store_root(), &self.worktree_id);
-        std::thread::scope(|scope| {
-            let loading = scope
-                .spawn(move || scm_v1::change_index::ChangeIndex::load(store_root, worktree_id));
-            self.capture_using_passes_opened(reason, None, Some(loading), single_pass, opened)
-        })
+        self.capture_using_passes_opened(reason, None, true, true, opened)
     }
 
     /// Every physical folder, the project's own included, keeps a change
@@ -531,7 +524,7 @@ impl NativeWorkspace {
                 index.clear();
                 index
             });
-        self.capture_using_passes(reason, index, None, false)
+        self.capture_using_passes(reason, index, false, false)
     }
 
     /// Before a physical Room's folder is deleted (council s10, Q4): the
@@ -544,7 +537,7 @@ impl NativeWorkspace {
         // Beside an unreadable pack its index is cleared (every file read)
         // and its recovery required, as for every verifying capture
         // (`capture_using_passes_opened`, council s18 r2, r3).
-        self.capture_loading_index(reason, false, None)
+        self.capture_using_passes(reason, None, true, false)
     }
 
     /// `capture_before_deletion` continuing the session that opened this
@@ -555,7 +548,7 @@ impl NativeWorkspace {
         store: scm_v1::NativeStoreOpen,
         state: WorkspaceState,
     ) -> Result<CapturePlan> {
-        self.capture_loading_index(reason, false, Some((store, state)))
+        self.capture_using_passes_opened(reason, None, true, false, Some((store, state)))
     }
 
     fn capture_using(
@@ -563,24 +556,21 @@ impl NativeWorkspace {
         reason: CaptureReason,
         index: Option<scm_v1::change_index::ChangeIndex>,
     ) -> Result<CapturePlan> {
-        self.capture_using_passes(reason, index, None, true)
+        self.capture_using_passes(reason, index, false, true)
     }
 
     /// single_pass for a capture that only records content (council r5,
     /// D4); the verification before a deletion keeps two equal passes.
-    /// `loading`, when given, yields the index (`index` is then `None`): it
-    /// is joined once the first Store session is read; if it yields none,
-    /// the capture reads every file.
+    /// `indexed`: this folder's change index is loaded (`index` is then
+    /// `None`) if the capture needs it; without one, every file is read.
     fn capture_using_passes(
         &self,
         reason: CaptureReason,
         index: Option<scm_v1::change_index::ChangeIndex>,
-        loading: Option<
-            std::thread::ScopedJoinHandle<'_, Option<scm_v1::change_index::ChangeIndex>>,
-        >,
+        indexed: bool,
         single_pass: bool,
     ) -> Result<CapturePlan> {
-        self.capture_using_passes_opened(reason, index, loading, single_pass, None)
+        self.capture_using_passes_opened(reason, index, indexed, single_pass, None)
     }
 
     /// `opened`, a shared session and the state read in it, serves the
@@ -589,9 +579,7 @@ impl NativeWorkspace {
         &self,
         reason: CaptureReason,
         index: Option<scm_v1::change_index::ChangeIndex>,
-        loading: Option<
-            std::thread::ScopedJoinHandle<'_, Option<scm_v1::change_index::ChangeIndex>>,
-        >,
+        indexed: bool,
         single_pass: bool,
         opened: Option<(scm_v1::NativeStoreOpen, WorkspaceState)>,
     ) -> Result<CapturePlan> {
@@ -612,7 +600,7 @@ impl NativeWorkspace {
         let result = self.capture_attempts(
             reason,
             index,
-            loading,
+            indexed,
             single_pass,
             opened,
             before_rewrite,
@@ -663,14 +651,100 @@ impl NativeWorkspace {
         )))
     }
 
+    /// Sends whether the status view proves the folder still equal to `step`,
+    /// the base just read, as soon as it knows. Returns what it listed to
+    /// tell. No view, one bound to another Step, or any error proves nothing:
+    /// the scan decides.
+    fn view_proves_clean(
+        &self,
+        worktree: &Worktree,
+        step: &StepId,
+        proven: std::sync::mpsc::Sender<bool>,
+    ) -> Option<scm_v1::checkout::Listings> {
+        use scm_v1::{checkout, status_view::StatusView};
+        let answer = |clean| {
+            // Only the first answer counts: the capture has gone on.
+            let _ = proven.send(clean);
+        };
+        let view = StatusView::load(self.store_root(), self.worktree_id.as_str())
+            .filter(|view| view.step() == Some(step.as_str()));
+        let Some(view) = view else {
+            answer(false);
+            return None;
+        };
+        let listings = checkout::Listings::default();
+        let clean = checkout::CheckoutReader::open(
+            worktree.checkout_root(),
+            Some(worktree.filesystem_identity()),
+        )
+        .and_then(|checkout| view.proves_clean(&checkout, &listings, &|| answer(false)));
+        answer(clean.unwrap_or(false));
+        Some(listings)
+    }
+
+    /// What a capture reads before its scan, or `None` if there is nothing to
+    /// scan: without `store`, the status view is asked first, and it proved
+    /// the folder unchanged. The rest is read only once it did not, while its
+    /// walk goes on listing for the scan. `load_index`: read it too.
+    fn read_for_scan(
+        &self,
+        store: Option<scm_v1::NativeStoreOpen>,
+        state: &WorkspaceState,
+        step: &StepId,
+        base_root: &TreeId,
+        load_index: bool,
+    ) -> Result<Option<BeforeScan>> {
+        std::thread::scope(|scope| {
+            let viewing = store.is_none().then(|| {
+                let (proven, clean) = std::sync::mpsc::channel();
+                let viewing =
+                    scope.spawn(move || self.view_proves_clean(&state.worktree, step, proven));
+                (viewing, clean)
+            });
+            if let Some((_, clean)) = &viewing {
+                // The scan would then find the projection's Tree: nothing
+                // changed if that is the base's.
+                let tree = scm_v1::projection_cache::projection_tree(self.store_root(), base_root);
+                if tree.as_ref() == Some(base_root) && clean.recv() == Ok(true) {
+                    return Ok(None);
+                }
+            }
+            let loading = load_index.then(|| {
+                scope.spawn(|| {
+                    scm_v1::change_index::ChangeIndex::load(self.store_root(), &self.worktree_id)
+                })
+            });
+            let store = match store {
+                Some(store) => store,
+                None => self.open_store()?,
+            };
+            let projection = self.read_step_projection_once_with(&store, state.space.id(), step)?;
+            let reader = NativeScmReader::new(&store)?;
+            // Derived data only: without them, the new projection names its
+            // files by id.
+            let refs = reader.file_record_refs().ok().flatten();
+            // An unreadable registered pack: an unchanged capture still
+            // builds what it read, for the recovery batch (council s17, B1a).
+            let damaged = reader.catalog_damaged()?;
+            drop(reader);
+            // No Store lock is held while the folder is read.
+            drop(store);
+            Ok(Some(BeforeScan {
+                projection,
+                refs,
+                damaged,
+                index: loading.and_then(|loading| loading.join().ok().flatten()),
+                listings: viewing.and_then(|(viewing, _)| viewing.join().ok().flatten()),
+            }))
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn capture_attempts(
         &self,
         reason: CaptureReason,
         mut index: Option<scm_v1::change_index::ChangeIndex>,
-        mut loading: Option<
-            std::thread::ScopedJoinHandle<'_, Option<scm_v1::change_index::ChangeIndex>>,
-        >,
+        indexed: bool,
         single_pass: bool,
         mut opened: Option<(scm_v1::NativeStoreOpen, WorkspaceState)>,
         before_rewrite: bool,
@@ -693,73 +767,74 @@ impl NativeWorkspace {
                             None,
                         ))
                     };
-                    if index.is_none() && loading.is_none() {
+                    if index.is_none() && !indexed {
                         drop(opened.take());
                         disk()?
                     } else {
-                        // Everything read before the scan comes from one
-                        // shared session, released before the folder is
-                        // read (no Store lock is held while hashing).
-                        let (base, state, base_projection, base_root, refs, damaged) = {
-                            let (store, read) = match opened.take() {
-                                Some((store, state)) => (store, Some(state)),
-                                None => (self.open_store()?, None),
-                            };
-                            let base = self.client.capture_base_with(&store, &self.worktree_id)?;
-                            let state = match read {
-                                Some(state) => state,
-                                None => self.state_with(&store)?,
-                            };
-                            let step = super::references::base_step(&state)?;
-                            let projection = self.read_step_projection_once_with(
-                                &store,
-                                state.space.id(),
-                                &step,
-                            )?;
-                            let reader = NativeScmReader::new(&store)?;
-                            let root = reader
-                                .get_step(&step)?
-                                .ok_or(NativeClientError::Missing("base Step"))?
-                                .root_tree_id()
-                                .clone();
-                            // Derived data only: without them, the new
-                            // projection names its files by id.
-                            let refs = reader.file_record_refs().ok().flatten();
-                            // An unreadable registered pack: an unchanged
-                            // capture still builds what it read, for the
-                            // recovery batch (council s17, B1a).
-                            let damaged = reader.catalog_damaged()?;
-                            (base, state, projection, root, refs, damaged)
+                        // Everything read before the scan comes from shared
+                        // sessions, released before the folder is read (no
+                        // Store lock is held while hashing).
+                        let (store, read) = match opened.take() {
+                            Some((store, state)) => (store, Some(state)),
+                            None => (self.open_store()?, None),
                         };
-                        if let Some(loading) = loading.take() {
-                            index = loading.join().ok().flatten();
-                        }
-                        // Before an operation rewrites the folder, beside an
-                        // unreadable pack, the index does not prove that the
-                        // Store holds what it vouches for: every file is read,
-                        // and what the Store cannot prove must be stored again
-                        // first (council s18 r2).
-                        if damaged && before_rewrite {
-                            if let Some(index) = index.as_mut() {
-                                index.clear();
+                        let base = self.client.capture_base_with(&store, &self.worktree_id)?;
+                        let state = match read {
+                            Some(state) => state,
+                            None => self.state_with(&store)?,
+                        };
+                        let step = super::references::base_step(&state)?;
+                        let reader = NativeScmReader::new(&store)?;
+                        let base_root = reader
+                            .get_step(&step)?
+                            .ok_or(NativeClientError::Missing("base Step"))?
+                            .root_tree_id()
+                            .clone();
+                        // A capture that only records content first asks the
+                        // status view, beside a sound catalog and with no
+                        // repair pending (`capture_base_with`).
+                        let viewed = single_pass && !before_rewrite && !reader.catalog_damaged()?;
+                        drop(reader);
+                        let store = (!viewed).then_some(store);
+                        let read =
+                            self.read_for_scan(store, &state, &step, &base_root, index.is_none())?;
+                        let captured = match read {
+                            None => {
+                                layrs_store_local::perf::count("status_view.decided", 1);
+                                Some((PreparedSnapshot::unchanged(base_root), None, None, None))
                             }
-                        }
-                        match index.as_mut() {
-                            Some(index) => {
-                                if index.is_empty() {
-                                    index.restore_margin(&self.checkout_root()?);
+                            Some(mut read) => {
+                                index = index.take().or(read.index.take());
+                                match index.as_mut() {
+                                    Some(index) => {
+                                        // Before an operation rewrites the
+                                        // folder, beside an unreadable pack,
+                                        // the index does not prove that the
+                                        // Store holds what it vouches for:
+                                        // every file is read, and what the
+                                        // Store cannot prove must be stored
+                                        // again first (council s18 r2).
+                                        if read.damaged && before_rewrite {
+                                            index.clear();
+                                        }
+                                        if index.is_empty() {
+                                            index.restore_margin(&self.checkout_root()?);
+                                        }
+                                        Some(self.capture_projection_indexed_from(
+                                            &state,
+                                            &base_root,
+                                            read,
+                                            SnapshotLimits::streaming(),
+                                            index,
+                                            single_pass,
+                                        )?)
+                                    }
+                                    None => None,
                                 }
-                                let (snapshot, next, pending, session) = self
-                                    .capture_projection_indexed_from(
-                                        &state,
-                                        base_projection,
-                                        Some(&base_root),
-                                        SnapshotLimits::streaming(),
-                                        index,
-                                        single_pass,
-                                        refs,
-                                        damaged,
-                                    )?;
+                            }
+                        };
+                        match captured {
+                            Some((snapshot, next, pending, session)) => {
                                 let plan = self.client.prepare_capture_recovering(
                                     session,
                                     &base,

@@ -209,17 +209,15 @@ impl super::NativeWorkspace {
     /// (`PendingProjection::save`), possibly while it accepts the capture.
     /// Last comes the session the new Trees were read in after the scan, for
     /// the plan's own reads.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::type_complexity)]
     pub(super) fn capture_projection_indexed_from(
         &self,
         state: &super::WorkspaceState,
-        base: Vec<CheckoutProjectionEntry>,
-        base_root: Option<&layrs_core::scm::TreeId>,
+        base_root: &layrs_core::scm::TreeId,
+        read: super::workspace::BeforeScan,
         limits: SnapshotLimits,
         index: &mut scm_v1::change_index::ChangeIndex,
         single_pass: bool,
-        refs: Option<scm_v1::FileRecordRefs>,
-        damaged: bool,
     ) -> Result<(
         PreparedSnapshot,
         Option<NextIndex>,
@@ -228,6 +226,13 @@ impl super::NativeWorkspace {
     )> {
         use scm_v1::change_index::StatKey;
         let _span = layrs_store_local::perf::span("capture.indexed");
+        let super::workspace::BeforeScan {
+            projection: base,
+            refs,
+            damaged,
+            listings,
+            ..
+        } = read;
         // Entries written against a projection trust nothing until it is
         // supplied again (council s3, D1).
         let bound = self.resolve_change_index(
@@ -282,19 +287,22 @@ impl super::NativeWorkspace {
             }
         };
         drop(tracked_span);
+        // Taken before the listing: no hashed content is credited later than
+        // the metadata observed for it.
+        let verified_at = listings
+            .as_ref()
+            .map_or_else(scm_v1::change_index::now, |listings| listings.since());
         let checkout = CheckoutReader::open(
             Path::new(state.worktree.checkout_root()),
             Some(state.worktree.filesystem_identity()),
         )?
+        .with_listings(listings)
         .with_whole_files(limits.whole_files || self.client.whole_files())
         // The base Step's Tree is admitted to this Space, so its files are.
         // What is read goes back in beside an unreadable pack, and with an
         // empty index (`step --full`).
         .with_expected_stored(!damaged && !index.is_empty());
         let mut chunks = super::snapshot::SnapshotChunkSpool::new()?;
-        // Taken before the listing: no hashed content is credited later than
-        // the metadata observed for it.
-        let verified_at = scm_v1::change_index::now();
         let trust =
             |path: &str, listed: &std::fs::Metadata| -> Option<scm_v1::checkout::TrustedFile> {
                 let stat = StatKey::of(listed)?;
@@ -349,31 +357,17 @@ impl super::NativeWorkspace {
         // full snapshot: what it can no longer prove goes back in.
         if captured.entries == base && !damaged {
             let root = scm_v1::checkout::projection_tree_id(&base)?;
-            let step_root = match base_root {
-                Some(step_root) => step_root.clone(),
-                None => {
-                    let store = self.open_store()?;
-                    let reader = layrs_store_local::scm_v1::NativeScmReader::new(&store)?;
-                    layrs_store::scm::ScmReader::get_step(
-                        &reader,
-                        &super::references::base_step(state)?,
-                    )?
-                    .ok_or(super::NativeClientError::Missing("base Step"))?
-                    .root_tree_id()
-                    .clone()
-                }
-            };
-            if step_root == root {
+            if *base_root == root {
                 // Every entry trusted and bound to this very projection: the
                 // index built here would be this one.
                 let same = bound
                     && hashed.is_empty()
                     && trusted == index.len()
-                    && index.bound_tree() == Some(&step_root)
+                    && index.bound_tree() == Some(base_root)
                     && index.every_entry_bound();
                 let next = (!same).then(|| {
                     let mut next = build_next_index(index, &base, &hashed, trusted, verified_at);
-                    next.bind(&step_root, &base);
+                    next.bind(base_root, &base);
                     NextIndex::Ready(next)
                 });
                 // What follows an unchanged capture often reads its base
@@ -391,42 +385,38 @@ impl super::NativeWorkspace {
         // the projection cache Layrs wrote with that computed Tree, as git
         // trusts its index): release builds trust it, debug builds check it
         // against `projection_tree_id` (council s21 r1).
-        let incremental = base_root.filter(|root| {
-            !damaged && scm_v1::checkout::known_projection_tree_id(&base).as_ref() == Some(*root)
-        });
-        let (snapshot, session) = match incremental {
-            Some(base_root) => {
-                let store = self.open_store()?;
-                let reader = layrs_store_local::scm_v1::NativeScmReader::new(&store)?;
-                let snapshot = PreparedSnapshot::incremental(
-                    &base,
-                    base_root,
-                    &captured.entries,
-                    captured.manifests,
-                    chunks,
-                    &mut |id| {
-                        layrs_store::scm::ScmReader::get_tree(&reader, id)?
-                            .ok_or(super::NativeClientError::Missing("base Tree"))
-                    },
-                )?;
-                if cfg!(debug_assertions) {
-                    assert_eq!(
-                        &scm_v1::checkout::projection_tree_id(&captured.entries)?,
-                        snapshot.root_tree_id(),
-                        "an incremental capture builds the Tree of its projection"
-                    );
-                }
-                (snapshot, Some(store))
+        let incremental = !damaged
+            && scm_v1::checkout::known_projection_tree_id(&base).as_ref() == Some(base_root);
+        let (snapshot, session) = if incremental {
+            let store = self.open_store()?;
+            let reader = layrs_store_local::scm_v1::NativeScmReader::new(&store)?;
+            let snapshot = PreparedSnapshot::incremental(
+                &base,
+                base_root,
+                &captured.entries,
+                captured.manifests,
+                chunks,
+                &mut |id| {
+                    layrs_store::scm::ScmReader::get_tree(&reader, id)?
+                        .ok_or(super::NativeClientError::Missing("base Tree"))
+                },
+            )?;
+            if cfg!(debug_assertions) {
+                assert_eq!(
+                    &scm_v1::checkout::projection_tree_id(&captured.entries)?,
+                    snapshot.root_tree_id(),
+                    "an incremental capture builds the Tree of its projection"
+                );
             }
-            None => (
-                PreparedSnapshot::from_streaming_referencing(
-                    &captured.entries,
-                    captured.manifests,
-                    chunks,
-                    limits,
-                )?,
-                None,
-            ),
+            (snapshot, Some(store))
+        } else {
+            let snapshot = PreparedSnapshot::from_streaming_referencing(
+                &captured.entries,
+                captured.manifests,
+                chunks,
+                limits,
+            )?;
+            (snapshot, None)
         };
         // `next` is bound by the caller to `pending`'s projection, the Tree
         // this capture builds (council s3, D1), while it accepts the capture.

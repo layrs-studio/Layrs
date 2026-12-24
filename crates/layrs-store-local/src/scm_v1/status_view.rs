@@ -19,7 +19,8 @@
 //! true for its base: a stale view only answers `Unknown` more often.
 use super::change_index::StatKey;
 use super::checkout::{
-    CheckoutProjectionContent, CheckoutProjectionEntry, CheckoutReader, executable,
+    CheckoutProjectionContent, CheckoutProjectionEntry, CheckoutReader, Listings, executable,
+    list_with_metadata,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -482,11 +483,39 @@ impl StatusView {
     /// each folder, in parallel; never reads a file's content.
     pub fn verdict(&self, checkout: &CheckoutReader) -> io::Result<Verdict> {
         let _span = crate::perf::span("status_view.verdict");
+        self.walk(checkout, None)
+    }
+
+    /// Whether every listed entry is proven to equal the base: `Clean`, with
+    /// no file read, so that a capture would read none either and find the
+    /// base. Otherwise the capture must scan the folder: `difference` is
+    /// called as soon as that is known, and the walk goes on to spare it
+    /// listing again the folders kept in `listings`.
+    pub fn proves_clean(
+        &self,
+        checkout: &CheckoutReader,
+        listings: &Listings,
+        difference: &(dyn Fn() + Sync),
+    ) -> io::Result<bool> {
+        let _span = crate::perf::span("status_view.proves_clean");
+        let clean = self.walk(checkout, Some((listings, difference)))? == Verdict::Clean;
+        // As a scan ends: the path still names the folder walked.
+        checkout.pinned().verify_path_identity()?;
+        Ok(clean)
+    }
+
+    fn walk(
+        &self,
+        checkout: &CheckoutReader,
+        capture: Option<(&Listings, &(dyn Fn() + Sync))>,
+    ) -> io::Result<Verdict> {
         let ignored = super::checkout_ignore::IgnoreRules::load(checkout.pinned())?;
         let walk = Walk {
             view: self,
             root: checkout.root(),
             ignored: &ignored,
+            listings: capture.map(|(listings, _)| listings),
+            difference: capture.map(|(_, difference)| difference),
             work: Mutex::new(Queue {
                 folders: vec![String::new()],
                 pending: 1,
@@ -640,6 +669,11 @@ struct Walk<'a> {
     view: &'a StatusView,
     root: &'a Path,
     ignored: &'a super::checkout_ignore::IgnoreRules,
+    /// For a capture (`proves_clean`): only `Clean` matters, no content is
+    /// read, and once it is excluded the walk only goes on to keep listings.
+    listings: Option<&'a Listings>,
+    /// Called when `Clean` is excluded.
+    difference: Option<&'a (dyn Fn() + Sync)>,
     work: Mutex<Queue>,
     /// Signalled when folders are queued, or when the walk ends.
     ready: Condvar,
@@ -662,22 +696,35 @@ impl Walk<'_> {
             CHANGED => 2,
             _ => 3,
         };
-        let _ = self
+        let before = self
             .verdict
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (rank(verdict) > rank(current)).then_some(verdict)
             });
+        if let (Ok(CLEAN), Some(difference)) = (before, self.difference) {
+            difference();
+        }
     }
 
     /// Whether nothing found later can change the verdict: the walk stops.
     fn settled(&self) -> bool {
-        self.verdict.load(Ordering::Acquire) == FALLBACK
+        match self.verdict.load(Ordering::Acquire) {
+            CLEAN => false,
+            FALLBACK => true,
+            _ => self
+                .listings
+                .is_some_and(|listings| cfg!(windows) || listings.is_full()),
+        }
     }
 
     /// Whether a change was found: content need not be read any more, but
     /// every entry is still listed, for what would make the scan refuse.
     fn changed(&self) -> bool {
-        matches!(self.verdict.load(Ordering::Relaxed), CHANGED | FALLBACK)
+        match self.verdict.load(Ordering::Relaxed) {
+            CLEAN => false,
+            UNKNOWN => self.listings.is_some(),
+            _ => true,
+        }
     }
 
     fn work(&self) {
@@ -726,22 +773,14 @@ impl Walk<'_> {
         } else {
             self.root.join(folder)
         };
-        let mut listed: Vec<(String, fs::Metadata)> = Vec::new();
-        for entry in fs::read_dir(&disk)? {
-            let entry = entry?;
-            let Ok(name) = entry.file_name().into_string() else {
-                self.decide(FALLBACK);
-                return Ok(Vec::new());
-            };
-            listed.push((name, entry.metadata()?));
-        }
-        listed.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let identity = self.listings.and_then(|listings| listings.identify(&disk));
+        let entries = list_with_metadata(&disk, layrs_core::scm::MAX_CHECKOUT_ENTRIES)?;
         let Some(mut base) = self.view.folder(folder) else {
             self.decide(FALLBACK);
             return Ok(Vec::new());
         };
         let mut children = Vec::new();
-        let mut listed = listed.into_iter().peekable();
+        let mut listed = entries.iter().peekable();
         let mut next_base = base.next();
         loop {
             if self.settled() {
@@ -759,7 +798,7 @@ impl Walk<'_> {
                 // On disk only.
                 std::cmp::Ordering::Less => {
                     let (name, metadata) = listed.next().expect("peeked");
-                    self.untracked(folder, &name, &metadata);
+                    self.untracked(folder, name, metadata);
                 }
                 // In the base only: a tracked path is gone. The rest of the
                 // folder is still listed.
@@ -770,7 +809,7 @@ impl Walk<'_> {
                 std::cmp::Ordering::Equal => {
                     let (name, metadata) = listed.next().expect("peeked");
                     let (_, entry) = next_base.take().expect("compared");
-                    if let Some(child) = self.tracked(folder, &name, &metadata, entry)? {
+                    if let Some(child) = self.tracked(folder, name, metadata, entry)? {
                         children.push(child);
                     }
                     next_base = base.next();
@@ -780,6 +819,9 @@ impl Walk<'_> {
         if base.left != 0 {
             // A malformed folder: decided by the full path.
             self.decide(FALLBACK);
+        }
+        if let Some((listings, identity)) = self.listings.zip(identity) {
+            listings.keep(folder, (identity, entries));
         }
         Ok(children)
     }
@@ -817,6 +859,8 @@ impl Walk<'_> {
         // anything else is left to the full path.
         if metadata.is_file() && !reparse(metadata) {
             self.decide(CHANGED);
+        } else if self.listings.is_some() && self.changed() {
+            // Not clean already: the scan reads it.
         } else if metadata.is_dir() && !reparse(metadata) {
             let mut budget = UNTRACKED_FOLDER_ENTRIES;
             self.untracked_folder(&path, &mut budget);
@@ -950,6 +994,8 @@ impl Walk<'_> {
                             self.decide(CHANGED);
                         } else if self.changed() {
                             // Already changed: its content does not matter.
+                        } else if self.listings.is_some() {
+                            self.decide(UNKNOWN);
                         } else if let Some(base) = file.filter(|_| length <= MAX_HASHED_BYTES) {
                             let disk = self.root.join(Self::path(folder, name));
                             match read_regular(&disk, length)? {

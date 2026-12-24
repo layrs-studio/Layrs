@@ -408,6 +408,10 @@ impl PinnedDirectory {
         )
     }
 
+    pub(crate) fn identity(&self) -> FileIdentity {
+        self.identity
+    }
+
     pub(crate) fn verify_path_identity(&self) -> io::Result<()> {
         let _span = crate::perf::span("fs.verify_path_identity");
         #[cfg(windows)]

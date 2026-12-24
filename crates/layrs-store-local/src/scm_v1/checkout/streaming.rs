@@ -317,6 +317,7 @@ impl CheckoutReader {
                 progress,
                 relist,
                 stored,
+                self.listings.as_ref().filter(|_| attempt == 0 && !relist),
             ) {
                 Ok(current) => {
                     let same = previous.as_ref().is_some_and(|previous| {
@@ -349,7 +350,7 @@ impl CheckoutReader {
         progress: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<(Vec<CheckoutProjectionEntry>, Vec<FileManifest>)> {
         let scanned = self.scan_streaming_listed(
-            limits, tracked, observe, trust, expected, progress, true, None,
+            limits, tracked, observe, trust, expected, progress, true, None, None,
         )?;
         Ok((scanned.entries, scanned.manifests))
     }
@@ -365,6 +366,7 @@ impl CheckoutReader {
         progress: &mut dyn FnMut() -> io::Result<()>,
         relist: bool,
         stored: Option<SortedPaths<'_>>,
+        listings: Option<&Listings>,
     ) -> io::Result<TrustedCapture> {
         let _span = crate::perf::span("checkout.scan_pass");
         self.directory.verify_path_identity()?;
@@ -378,6 +380,7 @@ impl CheckoutReader {
             limits,
             whole_files: self.whole_files,
             stored,
+            listings,
             tracked,
             observe,
             trust,
@@ -509,6 +512,8 @@ struct StreamScan<'a> {
     /// The expected projection, when the Store holds its content
     /// (`CheckoutReader::with_expected_stored`).
     stored: Option<SortedPaths<'a>>,
+    /// Folders already listed (`CheckoutReader::with_listings`).
+    listings: Option<&'a Listings>,
 }
 
 struct ScannedDirectory {
@@ -558,12 +563,18 @@ impl StreamScan<'_> {
         }
         directory.verify_path_identity()?;
         let list_span = crate::perf::span("scan.list");
-        let listed = list_with_metadata(
-            &disk,
-            self.limits
-                .max_entries
-                .min(layrs_core::scm::MAX_CHECKOUT_ENTRIES),
-        )?;
+        let kept = self
+            .listings
+            .and_then(|listings| listings.take(relative, &directory));
+        let listed = match kept {
+            Some(listed) => listed,
+            None => list_with_metadata(
+                &disk,
+                self.limits
+                    .max_entries
+                    .min(layrs_core::scm::MAX_CHECKOUT_ENTRIES),
+            )?,
+        };
         drop(list_span);
         let _entries_span = crate::perf::span("scan.entries");
         let index = self.directories.len();
@@ -737,7 +748,7 @@ impl StreamScan<'_> {
         let stop = AtomicBool::new(false);
         let (limits, tracked, trust, ignored) =
             (self.limits, self.tracked, self.trust, self.ignored);
-        let (whole_files, stored) = (self.whole_files, self.stored);
+        let (whole_files, stored, listings) = (self.whole_files, self.stored, self.listings);
         let (visited, bytes, observer_failed, relist) =
             (self.visited, self.bytes, self.observer_failed, self.relist);
         let root = &self
@@ -779,6 +790,7 @@ impl StreamScan<'_> {
                                 limits,
                                 whole_files,
                                 stored,
+                                listings,
                                 tracked,
                                 observe: &mut unused,
                                 trust,

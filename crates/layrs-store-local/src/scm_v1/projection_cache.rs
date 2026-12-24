@@ -169,6 +169,24 @@ pub fn load(
     Some(entries)
 }
 
+/// The Tree that the cached projection of `root_tree` builds, read from the
+/// binding of an intact value (its entries are not decoded).
+pub fn projection_tree(store_root: &Path, root_tree: &TreeId) -> Option<TreeId> {
+    if quarantined(root_tree) {
+        return None;
+    }
+    let cache = Projections::open(store_root, Access::Read)?;
+    let bytes = cache.fetch(root_tree.as_str(), MAX_BYTES).ok()??;
+    checked(&bytes)?;
+    binding(
+        &mut Reader {
+            bytes: &bytes,
+            at: 0,
+        },
+        root_tree,
+    )
+}
+
 enum Form {
     Complete(Vec<CheckoutProjectionEntry>),
     Delta {
@@ -220,22 +238,31 @@ fn verified(
     generation: u64,
     decoding: &Decoding<'_>,
 ) -> Option<Parsed> {
-    if bytes.len() < 40 {
-        return None;
-    }
-    let (body, trailer) = bytes.split_at(bytes.len() - 32);
-    let checksum = {
-        let _span = crate::perf::span("projection_cache.checksum");
-        *blake3::hash(body).as_bytes()
-    };
-    if checksum != trailer {
-        return None;
-    }
+    let (body, checksum) = checked(&bytes)?;
     let parsed = parse(body, root_tree, checksum, decoding)?;
     if matches!(parsed.form, Form::Complete(_)) {
         remember_complete(root_tree, checksum, bytes, generation);
     }
     Some(parsed)
+}
+
+/// A value's body and its checksum, if that holds.
+fn checked(bytes: &[u8]) -> Option<(&[u8], [u8; 32])> {
+    let (body, trailer) = bytes.split_at(bytes.len().checked_sub(32)?);
+    let _span = crate::perf::span("projection_cache.checksum");
+    let checksum = *blake3::hash(body).as_bytes();
+    (checksum == trailer).then_some((body, checksum))
+}
+
+/// Reads a value's start: bound to `root_tree`, and to the Tree returned.
+fn binding(reader: &mut Reader<'_>, root_tree: &TreeId) -> Option<TreeId> {
+    if reader.take(8)? != MAGIC
+        || reader.u32()? != VERSION
+        || reader.string()? != root_tree.as_str()
+    {
+        return None;
+    }
+    TreeId::parse(reader.string()?).ok()
 }
 
 /// The verified bytes of the last complete projection this process read,
@@ -333,13 +360,7 @@ fn parse(
 ) -> Option<Parsed> {
     let _span = crate::perf::span("projection_cache.parse");
     let mut reader = Reader { bytes: body, at: 0 };
-    if reader.take(8)? != MAGIC || reader.u32()? != VERSION {
-        return None;
-    }
-    if reader.string()? != root_tree.as_str() {
-        return None;
-    }
-    let projection_tree = TreeId::parse(reader.string()?).ok()?;
+    let projection_tree = binding(&mut reader, root_tree)?;
     let pack_count = usize::try_from(reader.u32()?).ok()?;
     if pack_count > MAX_PACKS {
         return None;

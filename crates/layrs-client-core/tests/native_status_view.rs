@@ -1,6 +1,8 @@
 //! The status view (council s20): `status` decides from it alone, in clear
-//! cases, and its answer never differs from the full comparison.
+//! cases, and its answer never differs from the full comparison. Nor does a
+//! step's, which asks it before scanning.
 use layrs_client_core::native_scm::{CapturePlan, NativeWorkspace};
+use layrs_core::scm::CaptureReason;
 use layrs_store_local::scm_v1::checkout::CheckoutReader;
 use layrs_store_local::scm_v1::status_view::{StatusView, Verdict};
 use std::fs;
@@ -168,5 +170,70 @@ fn files_captured_right_after_their_write_are_hashed() {
     // Same length, other bytes: the hash finds it.
     fs::write(root.join("b.txt"), b"BETA 2\n").unwrap();
     assert_eq!(verdict(&root, &workspace), (Verdict::Changed, true));
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A step the view proves unchanged records nothing, and one it does not
+/// prove misses no change: right after each, a capture that reads every file
+/// (and never asks the view) finds the Step's Tree.
+#[test]
+fn a_step_concludes_what_a_full_capture_would() {
+    let (root, workspace) = workspace("step");
+    let step = |case: &str, changed: bool| {
+        let plan = workspace.capture().unwrap();
+        assert_eq!(matches!(plan, CapturePlan::Change(_)), changed, "{case}");
+        let base = base_step(&workspace);
+        match workspace
+            .capture_verifying_all(CaptureReason::ManualSnapshot)
+            .unwrap()
+        {
+            CapturePlan::Unchanged { step_id } => assert_eq!(step_id.as_str(), base, "{case}"),
+            CapturePlan::Change(_) => panic!("{case}: the step missed a change"),
+        }
+    };
+    let deep = root.join("d/e/deep.txt");
+    step("nothing", false);
+    fs::write(&deep, b"DEEP\n").unwrap();
+    step("the same length", true);
+    fs::write(&deep, b"deeP\n").unwrap();
+    step("the same length, just after a step", true);
+    fs::write(&deep, b"deeP\n").unwrap();
+    step("the base bytes", false);
+    std::thread::sleep(std::time::Duration::from_millis(2_100));
+    step("the base bytes, no longer racy", false);
+    step("nothing, proven by the step before", false);
+    let modified = fs::metadata(&deep).unwrap().modified().unwrap();
+    fs::write(&deep, b"Deep\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&deep)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    // Windows lists no change time: there, as for git, this is not seen.
+    #[cfg(unix)]
+    step("the same length and modification time", true);
+    fs::write(root.join("d/new.txt"), b"new\n").unwrap();
+    step("a new file", true);
+    fs::create_dir_all(root.join("empty/deeper")).unwrap();
+    step("an empty folder", false);
+    fs::write(root.join("empty/deeper/x.txt"), b"x\n").unwrap();
+    step("a new folder", true);
+    fs::remove_file(&deep).unwrap();
+    step("a deleted file", true);
+    fs::write(root.join(".layrsignore"), b"*.log\n").unwrap();
+    fs::write(root.join("d/a.log"), b"log\n").unwrap();
+    step("new ignore rules", true);
+    std::thread::sleep(std::time::Duration::from_millis(2_100));
+    step("an ignored file", false);
+    step("an ignored file, proven by the step before", false);
+    fs::write(root.join(".layrsignore"), b"*.tmp\n").unwrap();
+    step("a file no longer ignored", true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.join("b.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+        step("an executable bit", true);
+    }
     let _ = fs::remove_dir_all(&root);
 }
