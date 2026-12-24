@@ -286,7 +286,7 @@ fn write_tree<'a>(
     next: &ByPath<'a>,
     sources: &mut CheckoutSources<'_>,
     settling: Option<&SettlingClose>,
-    dated: Option<std::time::SystemTime>,
+    #[cfg_attr(windows, allow(unused_variables))] dated: Option<std::time::SystemTime>,
 ) -> io::Result<Written<'a>> {
     let mut children: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     children

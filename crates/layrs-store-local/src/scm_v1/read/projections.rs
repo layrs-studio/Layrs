@@ -1,19 +1,20 @@
 //! Canonical objects and their relational projections.
 use super::*;
+
+/// An `object_edges` row of one source: kind, ordinal, target.
+type Edge = (String, u64, String);
+
 impl NativeScmReader<'_> {
     pub(super) fn validate_object_edges(
         &self,
         source: &StoreObjectId,
-        expected: Vec<(String, u64, String)>,
+        expected: Vec<Edge>,
     ) -> Result<()> {
         self.validate_edges(vec![(source.as_str(), expected)])
     }
 
     /// `validate_object_edges` of many objects.
-    pub(super) fn validate_edges(
-        &self,
-        expected: Vec<(&str, Vec<(String, u64, String)>)>,
-    ) -> Result<()> {
+    pub(super) fn validate_edges(&self, expected: Vec<(&str, Vec<Edge>)>) -> Result<()> {
         // Format 8 keeps no object projections: the record read was
         // verified against its id, and is the only source (council s25).
         if !self.cas.object_projections() {
