@@ -113,13 +113,7 @@ impl PgCollaborationStore {
     ) -> V3StoreResult<AuthorizationDecision> {
         self.repository
             .authorizer()
-            .authorize(&AuthorizationCheck {
-                principal: principal.clone(),
-                action,
-                target: AuthorizationTarget::Space(authority.space_id.clone()),
-                policy_set_id: authority.policy_set_id.clone(),
-                authorization_epoch: authority.authorization_epoch,
-            })
+            .authorize(&authority.check(principal, action))
             .await
     }
     async fn locked<'a>(

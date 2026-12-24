@@ -47,13 +47,7 @@ impl PgV3Repository {
         }
         require_allowed(
             self.authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: principal.clone(),
-                    action: V3Action::ReadProjection,
-                    target: AuthorizationTarget::Space(authority.space_id.clone()),
-                    policy_set_id: authority.policy_set_id.clone(),
-                    authorization_epoch: authority.authorization_epoch,
-                })
+                .authorize(&authority.check(principal, V3Action::ReadProjection))
                 .await?,
         )?;
         let admitted: bool = sqlx::query_scalar(
@@ -88,7 +82,7 @@ impl PgV3Repository {
             false,
         )];
         let mut traversed = 0u32;
-        let mut entries = Vec::new();
+        let mut entries: Vec<ProjectionEntry> = Vec::new();
         let mut has_next = false;
         while let Some((path, target, executable)) = pending.pop() {
             if !path.is_empty() {
@@ -104,36 +98,12 @@ impl PgV3Repository {
                         has_next = true;
                         break;
                     }
-                    let repo_path = RepoPath::parse(&path).map_err(|_| invalid())?;
-                    let scoped = AuthorizationTarget::ScopedPath {
-                        space_id: authority.space_id.clone(),
-                        base_step_id: step.id().clone(),
-                        root_tree_id: step.root_tree_id().clone(),
-                        repo_path: repo_path.clone(),
-                    };
-                    let mut decisions = Vec::new();
-                    for action in [V3Action::ReadProjection, V3Action::ScopedPathWrite] {
-                        decisions.push(
-                            self.authorizer()
-                                .authorize(&AuthorizationCheck {
-                                    principal: principal.clone(),
-                                    action,
-                                    target: scoped.clone(),
-                                    policy_set_id: authority.policy_set_id.clone(),
-                                    authorization_epoch: authority.authorization_epoch,
-                                })
-                                .await?
-                                .allowed,
-                        );
-                    }
-                    // Directory metadata is structural; this is never a claim
-                    // that all descendants are readable or writable.
                     entries.push(ProjectionEntry {
-                        path: repo_path,
+                        path: RepoPath::parse(&path).map_err(|_| invalid())?,
                         target: target.clone(),
                         executable,
-                        content_readable: decisions[0],
-                        writable: decisions[0] && decisions[1],
+                        content_readable: false,
+                        writable: false,
                     });
                 }
             }
@@ -174,6 +144,14 @@ impl PgV3Repository {
         if traversed < offset {
             return Err(invalid());
         }
+        let paths = entries.iter().map(|entry| &entry.path);
+        let grants = self.path_grants(principal, authority, &step, paths).await?;
+        for (entry, [read, write]) in entries.iter_mut().zip(grants) {
+            // Directory metadata is structural; this is never a claim
+            // that all descendants are readable or writable.
+            entry.content_readable = read;
+            entry.writable = read && write;
+        }
         // A policy or membership change during traversal invalidates the page.
         let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready'")
             .bind(authority.space_id.as_str()).fetch_optional(self.pool()).await?
@@ -186,13 +164,7 @@ impl PgV3Repository {
         }
         require_allowed(
             self.authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: principal.clone(),
-                    action: V3Action::ReadProjection,
-                    target: AuthorizationTarget::Space(authority.space_id.clone()),
-                    policy_set_id: authority.policy_set_id.clone(),
-                    authorization_epoch: authority.authorization_epoch,
-                })
+                .authorize(&authority.check(principal, V3Action::ReadProjection))
                 .await?,
         )?;
         let next_cursor = if has_next {
@@ -226,6 +198,35 @@ impl PgV3Repository {
             entries,
             next_cursor,
         })
+    }
+
+    /// Whether each path of `step` may be read, and written.
+    async fn path_grants(
+        &self,
+        principal: &PrincipalContext,
+        authority: &SpaceAuthority,
+        step: &Step,
+        paths: impl Iterator<Item = &RepoPath>,
+    ) -> V3StoreResult<Vec<[bool; 2]>> {
+        let grants = [V3Action::ReadProjection, V3Action::ScopedPathWrite]
+            .map(|action| authority.check(principal, action));
+        let checks: Vec<_> = paths
+            .flat_map(|path| {
+                grants.each_ref().map(|check| {
+                    check.at(AuthorizationTarget::ScopedPath {
+                        space_id: authority.space_id.clone(),
+                        base_step_id: step.id().clone(),
+                        root_tree_id: step.root_tree_id().clone(),
+                        repo_path: path.clone(),
+                    })
+                })
+            })
+            .collect();
+        let decisions = self.authorizer().authorize_all(&checks).await?;
+        Ok(decisions
+            .chunks(2)
+            .map(|pair| [pair[0].allowed, pair[1].allowed])
+            .collect())
     }
 
     async fn projection_metadata(

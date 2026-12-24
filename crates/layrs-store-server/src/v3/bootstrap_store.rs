@@ -23,6 +23,23 @@ pub struct SpaceAuthority {
     pub watermark_sequence: u64,
 }
 
+impl SpaceAuthority {
+    /// The check of `action` on the whole Space, under this authority.
+    pub(crate) fn check(
+        &self,
+        principal: &PrincipalContext,
+        action: V3Action,
+    ) -> AuthorizationCheck {
+        AuthorizationCheck {
+            principal: principal.clone(),
+            action,
+            target: AuthorizationTarget::Space(self.space_id.clone()),
+            policy_set_id: self.policy_set_id.clone(),
+            authorization_epoch: self.authorization_epoch,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct PgBootstrapStore<C> {
     repository: PgV3Repository,

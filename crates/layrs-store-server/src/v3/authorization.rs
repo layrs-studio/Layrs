@@ -152,6 +152,16 @@ pub struct AuthorizationCheck {
     pub authorization_epoch: u64,
 }
 
+impl AuthorizationCheck {
+    /// The same check for another target.
+    pub(crate) fn at(&self, target: AuthorizationTarget) -> Self {
+        Self {
+            target,
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizationDecision {
     pub allowed: bool,
@@ -181,19 +191,14 @@ impl AuthorizationDecision {
 pub trait PolicyAuthorizer: Send + Sync {
     async fn authorize(&self, check: &AuthorizationCheck) -> V3StoreResult<AuthorizationDecision>;
 
-    /// The same check for several targets of its Space, in their order.
-    async fn authorize_targets(
+    /// Several checks of one principal, Space and policy epoch, in their order.
+    async fn authorize_all(
         &self,
-        check: &AuthorizationCheck,
-        targets: &[AuthorizationTarget],
+        checks: &[AuthorizationCheck],
     ) -> V3StoreResult<Vec<AuthorizationDecision>> {
-        let mut decisions = Vec::with_capacity(targets.len());
-        for target in targets {
-            let check = AuthorizationCheck {
-                target: target.clone(),
-                ..check.clone()
-            };
-            decisions.push(self.authorize(&check).await?);
+        let mut decisions = Vec::with_capacity(checks.len());
+        for check in checks {
+            decisions.push(self.authorize(check).await?);
         }
         Ok(decisions)
     }

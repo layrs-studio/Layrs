@@ -230,23 +230,25 @@ impl PgCatalogStore {
             )?;
         }
 
-        let targets: Vec<_> = descriptors
-            .iter()
-            .map(|descriptor| AuthorizationTarget::Object {
-                space_id: actor.space_id.clone(),
-                object_id: descriptor.object_id.clone(),
-            })
-            .collect();
         let check = AuthorizationCheck {
             principal: principal.clone(),
             action: V3Action::CompleteUpload,
-            target: targets[0].clone(),
+            target: AuthorizationTarget::Space(actor.space_id.clone()),
             policy_set_id: ObjectId::parse(bindings[0].get::<String, _>("current_policy_set_id"))
                 .map_err(|_| V3StoreError::InvalidCapability)?,
             authorization_epoch: actor.authorization_epoch,
         };
+        let checks: Vec<_> = descriptors
+            .iter()
+            .map(|descriptor| {
+                check.at(AuthorizationTarget::Object {
+                    space_id: actor.space_id.clone(),
+                    object_id: descriptor.object_id.clone(),
+                })
+            })
+            .collect();
         let authorizer = self.repository.authorizer();
-        for decision in authorizer.authorize_targets(&check, &targets).await? {
+        for decision in authorizer.authorize_all(&checks).await? {
             require_allowed(decision)?;
         }
 

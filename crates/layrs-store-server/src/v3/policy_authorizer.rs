@@ -150,20 +150,27 @@ impl PgPolicyAuthorizer {
 #[async_trait]
 impl PolicyAuthorizer for PgPolicyAuthorizer {
     async fn authorize(&self, check: &AuthorizationCheck) -> V3StoreResult<AuthorizationDecision> {
-        let targets = std::slice::from_ref(&check.target);
-        Ok(self.authorize_targets(check, targets).await?.remove(0))
+        let checks = std::slice::from_ref(check);
+        Ok(self.authorize_all(checks).await?.remove(0))
     }
 
-    async fn authorize_targets(
+    async fn authorize_all(
         &self,
-        check: &AuthorizationCheck,
-        targets: &[AuthorizationTarget],
+        checks: &[AuthorizationCheck],
     ) -> V3StoreResult<Vec<AuthorizationDecision>> {
+        let Some(check) = checks.first() else {
+            return Ok(Vec::new());
+        };
         let space = check.target.space_id();
-        if targets.iter().any(|target| target.space_id() != space) {
+        if checks.iter().any(|other| {
+            other.target.space_id() != space
+                || other.principal != check.principal
+                || other.policy_set_id != check.policy_set_id
+                || other.authorization_epoch != check.authorization_epoch
+        }) {
             return Err(V3StoreError::InvalidCapability);
         }
-        let deny_all = |reason| vec![AuthorizationDecision::deny(reason); targets.len()];
+        let deny_all = |reason| vec![AuthorizationDecision::deny(reason); checks.len()];
         let mut db = self.pool.acquire().await?;
         let row=sqlx::query("SELECT s.authorization_epoch,s.current_policy_set_id,p.status AS principal_status,wm.state AS membership_state,s.lifecycle_state,d.status AS deployment_status,c.kind AS context_kind,c.owner_principal_id AS context_owner,w.workspace_id,dc.multi_organisation_enabled,dc.personal_projects_enabled,dc.primary_workspace_id FROM principals p JOIN spaces s ON s.space_id=$2 JOIN workspaces w ON w.workspace_id=s.workspace_id AND w.deployment_id=p.deployment_id LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id JOIN deployments d ON d.deployment_id=p.deployment_id JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=d.deployment_id JOIN workspace_memberships wm ON wm.workspace_id=w.workspace_id AND wm.principal_id=p.principal_id WHERE p.principal_id=$1 AND p.actor_id=$3 AND p.deployment_id=$4 AND p.subject_digest=$5")
             .bind(check.principal.principal_id.as_str()).bind(space.as_str()).bind(check.principal.actor_id.as_str()).bind(&check.principal.deployment_id).bind(&check.principal.subject_digest).fetch_optional(&mut *db).await?;
@@ -209,13 +216,9 @@ impl PolicyAuthorizer for PgPolicyAuthorizer {
         let content_rules = self
             .rules(&descriptors, space, &check.policy_set_id)
             .await?;
-        let mut decisions = Vec::with_capacity(targets.len());
-        for target in targets {
-            let check = AuthorizationCheck {
-                target: target.clone(),
-                ..check.clone()
-            };
-            decisions.push(self.decide(&check, &content_rules).await?);
+        let mut decisions = Vec::with_capacity(checks.len());
+        for check in checks {
+            decisions.push(self.decide(check, &content_rules).await?);
         }
         Ok(decisions)
     }

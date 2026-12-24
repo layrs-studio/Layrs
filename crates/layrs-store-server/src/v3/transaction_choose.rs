@@ -39,13 +39,7 @@ pub(crate) async fn authorize(
 ) -> V3StoreResult<super::AuthorizationDecision> {
     let mut decision = repository
         .authorizer()
-        .authorize(&AuthorizationCheck {
-            principal: principal.clone(),
-            action: V3Action::AdministerPolicy,
-            target: AuthorizationTarget::Space(authority.space_id.clone()),
-            policy_set_id: authority.policy_set_id.clone(),
-            authorization_epoch: authority.authorization_epoch,
-        })
+        .authorize(&authority.check(principal, V3Action::AdministerPolicy))
         .await?;
     let mut tx = repository.pool().begin().await?;
     let role_allowed = if choosing_heads {

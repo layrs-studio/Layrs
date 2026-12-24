@@ -46,7 +46,7 @@ impl PgV3Repository {
             return Err(V3StoreError::IdentityMismatch);
         }
         let mut trees = BTreeMap::<TreeId, Tree>::new();
-        let mut entries = Vec::with_capacity(request.paths.len());
+        let mut entries: Vec<ProjectionAccessEntry> = Vec::with_capacity(request.paths.len());
         for path in request.paths {
             let parts: Vec<_> = path.as_str().split('/').collect();
             let mut tree_id = step.root_tree_id().clone();
@@ -91,41 +91,24 @@ impl PgV3Repository {
                     ));
                 }
             }
-            let scoped = AuthorizationTarget::ScopedPath {
-                space_id: authority.space_id.clone(),
-                base_step_id: step.id().clone(),
-                root_tree_id: step.root_tree_id().clone(),
-                repo_path: path.clone(),
-            };
-            let mut grants = [false; 2];
-            for (index, action) in [V3Action::ReadProjection, V3Action::ScopedPathWrite]
-                .into_iter()
-                .enumerate()
-            {
-                grants[index] = self
-                    .authorizer()
-                    .authorize(&AuthorizationCheck {
-                        principal: principal.clone(),
-                        action,
-                        target: scoped.clone(),
-                        policy_set_id: authority.policy_set_id.clone(),
-                        authorization_epoch: authority.authorization_epoch,
-                    })
-                    .await?
-                    .allowed;
-            }
             entries.push(ProjectionAccessEntry {
-                // Store metadata names can never become application file slots.
-                writable: grants[0]
-                    && grants[1]
-                    && !path.as_str().split('/').any(|part| {
-                        part.eq_ignore_ascii_case(".layrs") || part.eq_ignore_ascii_case(".git")
-                    }),
+                writable: false,
                 path,
                 target: Nullable(target),
                 executable,
-                content_readable: grants[0],
+                content_readable: false,
             });
+        }
+        let paths = entries.iter().map(|entry| &entry.path);
+        let grants = self.path_grants(principal, authority, &step, paths).await?;
+        for (entry, [read, write]) in entries.iter_mut().zip(grants) {
+            entry.content_readable = read;
+            // Store metadata names can never become application file slots.
+            entry.writable = read
+                && write
+                && !entry.path.as_str().split('/').any(|part| {
+                    part.eq_ignore_ascii_case(".layrs") || part.eq_ignore_ascii_case(".git")
+                });
         }
         // Re-read current authority and identity after traversal; no stale grants.
         self.access_envelope(principal, authority).await?;
@@ -157,13 +140,7 @@ impl PgV3Repository {
         }
         require_allowed(
             self.authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: principal.clone(),
-                    action: V3Action::ReadProjection,
-                    target: AuthorizationTarget::Space(authority.space_id.clone()),
-                    policy_set_id: authority.policy_set_id.clone(),
-                    authorization_epoch: authority.authorization_epoch,
-                })
+                .authorize(&authority.check(principal, V3Action::ReadProjection))
                 .await?,
         )
     }

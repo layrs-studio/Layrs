@@ -127,13 +127,7 @@ impl PgCollaborationStore {
     ) -> V3StoreResult<Option<String>> {
         self.repository
             .authorizer()
-            .read_visibility_fingerprint(&AuthorizationCheck {
-                principal: principal.clone(),
-                action,
-                target: AuthorizationTarget::Space(authority.space_id.clone()),
-                policy_set_id: authority.policy_set_id.clone(),
-                authorization_epoch: authority.authorization_epoch,
-            })
+            .read_visibility_fingerprint(&authority.check(principal, action))
             .await
     }
 

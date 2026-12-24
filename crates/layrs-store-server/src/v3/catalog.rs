@@ -278,23 +278,25 @@ impl PgRootedFetchResolver {
             policy_set_id: self.policy_set_id.clone(),
             authorization_epoch: self.authorization_epoch,
         };
-        let mut targets = vec![space.clone()];
-        targets.extend(claims.iter().map(|claim| match claim {
-            FetchClaim::Object {
-                repo_path: Some(repo_path),
-                ..
-            }
-            | FetchClaim::File { repo_path, .. } => AuthorizationTarget::Path {
-                space_id: space_id.clone(),
-                repo_path: repo_path.clone(),
-            },
-            FetchClaim::Object { object, .. } => AuthorizationTarget::Object {
-                space_id: space_id.clone(),
-                object_id: object.object_id.clone(),
-            },
-            FetchClaim::AuthorizationSnapshot { .. } => space.clone(),
+        let mut checks = vec![check.clone()];
+        checks.extend(claims.iter().map(|claim| {
+            check.at(match claim {
+                FetchClaim::Object {
+                    repo_path: Some(repo_path),
+                    ..
+                }
+                | FetchClaim::File { repo_path, .. } => AuthorizationTarget::Path {
+                    space_id: space_id.clone(),
+                    repo_path: repo_path.clone(),
+                },
+                FetchClaim::Object { object, .. } => AuthorizationTarget::Object {
+                    space_id: space_id.clone(),
+                    object_id: object.object_id.clone(),
+                },
+                FetchClaim::AuthorizationSnapshot { .. } => space.clone(),
+            })
         }));
-        let decisions = authorizer.authorize_targets(&check, &targets).await?;
+        let decisions = authorizer.authorize_all(&checks).await?;
         let general = &decisions[0];
         let mut allowed = Vec::with_capacity(claims.len());
         for (claim, decision) in claims.iter().zip(&decisions[1..]) {
