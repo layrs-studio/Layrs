@@ -33,8 +33,11 @@ pub(super) fn new_batch_steps(
         .collect();
     let mut new_steps = BTreeMap::new();
     for (id, step) in &carried {
-        if reader.get_step(id)?.is_some() {
-            continue;
+        match reader.get_step(id) {
+            Ok(Some(_)) => continue,
+            // The carried Step replaces a copy that does not read.
+            Ok(None) | Err(StoreError::Corruption { .. }) => {}
+            Err(error) => return Err(error),
         }
         let mut seen = BTreeSet::new();
         for parent in step.parent_step_ids() {

@@ -4834,6 +4834,26 @@ fn small_packs_are_consolidated_and_every_admission_is_kept() {
     assert_eq!(answers[0], answers[1]);
 }
 
+/// A batch carrying a Step whose stored copy is damaged stores a sound one:
+/// the carried Step answers for it.
+#[test]
+fn a_carried_step_replaces_its_damaged_copy() {
+    let root = TestRoot::new("damaged-step");
+    create(&root.0, "damaged-step", "8");
+    let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
+    let (_alpha, batch) = Lane::begin("alpha", &files);
+    NativeScmRepository::new(&root.0)
+        .apply_batch(&batch)
+        .unwrap();
+    let step = Step::new(vec![], tree_of(&files).id().clone()).unwrap();
+    flip_located(&root.0, &StoreObjectId::Step(step.id().clone()));
+    // Another Space starts from the same content: the same Step.
+    let (_beta, batch) = Lane::begin("beta", &files);
+    let mut repository = NativeScmRepository::new(&root.0);
+    repository.apply_batch(&batch).unwrap();
+    assert_eq!(repository.get_step(step.id()).unwrap(), Some(step));
+}
+
 /// A malformed admission bitmap of another Space is corruption: a
 /// consolidation never rewrites it into a narrower answer (council s6 r1).
 #[test]
