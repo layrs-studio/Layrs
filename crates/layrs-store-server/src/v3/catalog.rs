@@ -3,11 +3,12 @@ mod content_acl;
 mod reachable;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use layrs_core::scm::{ObjectId, SpaceId};
+use layrs_core::scm::{FileManifestId, ObjectId, SpaceId};
 use layrs_sync::v3::{AuthorizationRoot, Compression, ObjectDescriptor, ObjectKind};
-use reachable::rooted_reachable;
+use reachable::{PathClaim, rooted_reachable, rooted_reachable_paths};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     AuditPurpose, AuthorizationCheck, AuthorizationTarget, CapabilityActor, ClaimResolution,
@@ -483,32 +484,23 @@ impl SpaceObjectAvailability for PgCatalogStore {
         space_id: &SpaceId,
         descriptor: &ObjectDescriptor,
     ) -> V3StoreResult<bool> {
-        sqlx::query_scalar(
-            r#"
-            SELECT EXISTS (
-                SELECT 1
-                FROM space_object_availability soa
-                JOIN canonical_objects o ON o.object_id = soa.object_id
-                WHERE soa.space_id = $1
-                  AND soa.object_id = $2
-                  AND soa.availability_state = 'available'
-                  AND o.verification_state = 'verified'
-                  AND o.object_kind = $3
-                  AND o.canonical_byte_length = $4
-                  AND o.encoded_byte_length = $5
-                  AND o.compression = $6
-            )
-            "#,
-        )
-        .bind(space_id.as_str())
-        .bind(descriptor.object_id.as_str())
-        .bind(object_kind(descriptor.kind))
-        .bind(i64_from_u64(descriptor.canonical_byte_len)?)
-        .bind(i64_from_u64(descriptor.encoded_byte_len)?)
-        .bind(compression(descriptor.compression))
-        .fetch_one(self.repository.pool())
-        .await
-        .map_err(V3StoreError::from)
+        let available = self
+            .are_verified_available(space_id, std::slice::from_ref(descriptor))
+            .await?;
+        Ok(available[0])
+    }
+
+    async fn are_verified_available(
+        &self,
+        space_id: &SpaceId,
+        descriptors: &[ObjectDescriptor],
+    ) -> V3StoreResult<Vec<bool>> {
+        let ids: Vec<_> = descriptors.iter().map(|d| d.object_id.as_str()).collect();
+        let stored = super::load_space_descriptors(self.repository.pool(), space_id, &ids).await?;
+        Ok(descriptors
+            .iter()
+            .map(|descriptor| stored.get(descriptor.object_id.as_str()) == Some(descriptor))
+            .collect())
     }
 }
 
@@ -535,99 +527,73 @@ impl PgRootedFetchResolver {
         }
     }
 
-    async fn authorize_claim(&self, space_id: &SpaceId, claim: &FetchClaim) -> V3StoreResult<bool> {
-        if !matches!(claim, FetchClaim::AuthorizationSnapshot { .. }) {
-            let general = self
-                .repository
-                .authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: self.principal.clone(),
-                    action: V3Action::FetchObject,
-                    target: AuthorizationTarget::Space(space_id.clone()),
-                    policy_set_id: self.policy_set_id.clone(),
-                    authorization_epoch: self.authorization_epoch,
-                })
-                .await?;
-            if !general.allowed {
-                return Ok(false);
-            }
-            if general.content_restricted
-                && matches!(
-                    claim,
-                    FetchClaim::File { .. }
-                        | FetchClaim::Object {
-                            repo_path: Some(_),
-                            ..
-                        }
-                )
-            {
-                let Some(target) = self.restricted_target(space_id, claim).await? else {
-                    return Ok(false);
-                };
-                return Ok(self
-                    .repository
-                    .authorizer()
-                    .authorize(&AuthorizationCheck {
-                        principal: self.principal.clone(),
-                        action: V3Action::FetchObject,
-                        target,
-                        policy_set_id: self.policy_set_id.clone(),
-                        authorization_epoch: self.authorization_epoch,
-                    })
-                    .await?
-                    .allowed);
-            }
-        }
-        let (action, target) = match claim {
-            FetchClaim::Object {
-                object, repo_path, ..
-            } => (
-                V3Action::FetchObject,
-                match repo_path {
-                    Some(path) => AuthorizationTarget::Path {
-                        space_id: space_id.clone(),
-                        repo_path: path.clone(),
-                    },
-                    None => AuthorizationTarget::Object {
-                        space_id: space_id.clone(),
-                        object_id: object.object_id.clone(),
-                    },
-                },
-            ),
-            FetchClaim::File { repo_path, .. } => (
-                V3Action::FetchObject,
-                AuthorizationTarget::Path {
-                    space_id: space_id.clone(),
-                    repo_path: repo_path.clone(),
-                },
-            ),
-            FetchClaim::AuthorizationSnapshot {
-                authorization_snapshot_id,
-                purpose,
-            } => (
-                match purpose {
-                    AuditPurpose::Audit | AuditPurpose::Administration => {
-                        V3Action::ReadAuditEvidence
-                    }
-                },
-                AuthorizationTarget::Object {
-                    space_id: space_id.clone(),
-                    object_id: authorization_snapshot_id.clone(),
-                },
-            ),
+    /// Every claim needs the Space first, then its own target.
+    async fn authorize_claims(
+        &self,
+        space_id: &SpaceId,
+        claims: &[FetchClaim],
+    ) -> V3StoreResult<Vec<bool>> {
+        let authorizer = self.repository.authorizer();
+        let space = AuthorizationTarget::Space(space_id.clone());
+        let mut check = AuthorizationCheck {
+            principal: self.principal.clone(),
+            action: V3Action::FetchObject,
+            target: space.clone(),
+            policy_set_id: self.policy_set_id.clone(),
+            authorization_epoch: self.authorization_epoch,
         };
-        Ok(self
-            .repository
-            .authorizer()
-            .authorize(&AuthorizationCheck {
-                principal: self.principal.clone(),
-                action,
-                target,
-                policy_set_id: self.policy_set_id.clone(),
-                authorization_epoch: self.authorization_epoch,
-            })
-            .await?
-            .allowed)
+        let mut targets = vec![space.clone()];
+        targets.extend(claims.iter().map(|claim| match claim {
+            FetchClaim::Object {
+                repo_path: Some(repo_path),
+                ..
+            }
+            | FetchClaim::File { repo_path, .. } => AuthorizationTarget::Path {
+                space_id: space_id.clone(),
+                repo_path: repo_path.clone(),
+            },
+            FetchClaim::Object { object, .. } => AuthorizationTarget::Object {
+                space_id: space_id.clone(),
+                object_id: object.object_id.clone(),
+            },
+            FetchClaim::AuthorizationSnapshot { .. } => space.clone(),
+        }));
+        let decisions = authorizer.authorize_targets(&check, &targets).await?;
+        let general = &decisions[0];
+        let mut allowed = Vec::with_capacity(claims.len());
+        for (claim, decision) in claims.iter().zip(&decisions[1..]) {
+            allowed.push(match claim {
+                FetchClaim::AuthorizationSnapshot {
+                    authorization_snapshot_id,
+                    purpose: AuditPurpose::Audit | AuditPurpose::Administration,
+                } => {
+                    let check = AuthorizationCheck {
+                        action: V3Action::ReadAuditEvidence,
+                        target: AuthorizationTarget::Object {
+                            space_id: space_id.clone(),
+                            object_id: authorization_snapshot_id.clone(),
+                        },
+                        ..check.clone()
+                    };
+                    authorizer.authorize(&check).await?.allowed
+                }
+                _ if !general.allowed => false,
+                FetchClaim::File { .. }
+                | FetchClaim::Object {
+                    repo_path: Some(_), ..
+                } if general.content_restricted => {
+                    match self.restricted_target(space_id, claim).await? {
+                        Some(target) => {
+                            check.target = target;
+                            authorizer.authorize(&check).await?.allowed
+                        }
+                        None => false,
+                    }
+                }
+                _ => decision.allowed,
+            });
+        }
+        Ok(allowed)
     }
 
     async fn resolve_root(
@@ -697,58 +663,71 @@ impl PgRootedFetchResolver {
             .transpose()
     }
 
-    async fn reachable_object(
+    /// The newest verified reconstruction of each file, or the first preferred
+    /// one, whose chunks are all available in this Space.
+    async fn select_manifests(
         &self,
         space_id: &SpaceId,
-        root_id: &ObjectId,
-        target: &ObjectId,
-        repo_path: Option<&layrs_core::scm::RepoPath>,
-    ) -> V3StoreResult<bool> {
-        rooted_reachable(
-            self.repository.pool(),
-            space_id,
-            root_id,
-            target.as_str(),
-            repo_path.map(|path| path.as_str()),
-            false,
-        )
-        .await
-    }
-
-    async fn descriptor(
-        &self,
-        space_id: &SpaceId,
-        object_id: &ObjectId,
-    ) -> V3StoreResult<Option<ObjectDescriptor>> {
-        let row = sqlx::query(
+        files: &[(&str, &[FileManifestId])],
+    ) -> V3StoreResult<BTreeMap<usize, FileManifestId>> {
+        let file_ids: Vec<_> = files.iter().map(|(file_id, _)| *file_id).collect();
+        let preferred: Vec<_> = files
+            .iter()
+            .map(|(_, ids)| {
+                ids.iter()
+                    .map(|id| id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect();
+        let rows = sqlx::query(
             r#"
-            SELECT o.object_kind, o.canonical_byte_length, o.encoded_byte_length, o.compression
-            FROM canonical_objects o
-            JOIN space_object_availability a ON a.object_id=o.object_id
-            WHERE a.space_id=$1 AND a.object_id=$2 AND a.availability_state='available'
-              AND o.verification_state='verified'
+            SELECT f.ordinal, selected.file_manifest_id
+            FROM UNNEST($2::TEXT[],$3::TEXT[]) WITH ORDINALITY AS f(file_id,preferred,ordinal)
+            CROSS JOIN LATERAL (
+                SELECT m.file_manifest_id
+                FROM file_manifests m
+                JOIN space_object_availability a
+                  ON a.space_id=$1 AND a.object_id=m.file_manifest_id
+                 AND a.availability_state='available'
+                WHERE m.file_id=f.file_id
+                  AND NOT EXISTS (
+                      SELECT 1 FROM file_manifest_chunks mc
+                      LEFT JOIN space_object_availability ca
+                        ON ca.space_id=$1 AND ca.object_id=mc.chunk_id
+                       AND ca.availability_state='available'
+                      WHERE mc.file_manifest_id=m.file_manifest_id AND ca.object_id IS NULL
+                  )
+                ORDER BY CASE WHEN f.preferred='' THEN 0
+                              ELSE array_position(string_to_array(f.preferred,','), m.file_manifest_id) END NULLS LAST,
+                         m.reconstruction_verified_at DESC, m.file_manifest_id COLLATE "C"
+                LIMIT 1
+            ) selected
             "#,
         )
         .bind(space_id.as_str())
-        .bind(object_id.as_str())
-        .fetch_optional(self.repository.pool())
+        .bind(file_ids)
+        .bind(preferred)
+        .fetch_all(self.repository.pool())
         .await?;
-        row.map(|row| {
-            Ok(ObjectDescriptor {
-                kind: super::plan_store::parse_kind(&row.get::<String, _>("object_kind"))?,
-                object_id: object_id.clone(),
-                canonical_byte_len: u64::try_from(row.get::<i64, _>("canonical_byte_length"))
-                    .map_err(|_| V3StoreError::CorruptObject("invalid length".into()))?,
-                encoded_byte_len: u64::try_from(row.get::<i64, _>("encoded_byte_length"))
-                    .map_err(|_| V3StoreError::CorruptObject("invalid length".into()))?,
-                compression: match row.get::<String, _>("compression").as_str() {
-                    "identity" => Compression::Identity,
-                    "zstd" => Compression::Zstd,
-                    _ => return Err(V3StoreError::CorruptObject("invalid compression".into())),
-                },
+        rows.iter()
+            .map(|row| {
+                let id = FileManifestId::parse(row.get::<String, _>("file_manifest_id"))
+                    .map_err(|_| V3StoreError::CorruptObject("invalid FileManifestId".into()))?;
+                Ok((row.get::<i64, _>("ordinal") as usize - 1, id))
             })
-        })
-        .transpose()
+            .collect()
+    }
+}
+
+fn denied(claim: &FetchClaim) -> DeniedCode {
+    match claim {
+        FetchClaim::AuthorizationSnapshot { .. } => DeniedCode::AuditDenied,
+        FetchClaim::Object {
+            repo_path: Some(_), ..
+        }
+        | FetchClaim::File { .. } => DeniedCode::PathDenied,
+        _ => DeniedCode::NotReachable,
     }
 }
 
@@ -759,134 +738,161 @@ impl RootedFetchAvailability for PgRootedFetchResolver {
         space_id: &SpaceId,
         claim: &FetchClaim,
     ) -> V3StoreResult<ClaimResolution> {
-        if !self.authorize_claim(space_id, claim).await? {
-            return Ok(ClaimResolution::Denied(match claim {
-                FetchClaim::AuthorizationSnapshot { .. } => DeniedCode::AuditDenied,
+        let mut resolved = self
+            .resolve_all(space_id, std::slice::from_ref(claim))
+            .await?;
+        Ok(resolved.remove(0))
+    }
+
+    async fn resolve_all(
+        &self,
+        space_id: &SpaceId,
+        claims: &[FetchClaim],
+    ) -> V3StoreResult<Vec<ClaimResolution>> {
+        let pool = self.repository.pool();
+        let mut refused: Vec<_> = self
+            .authorize_claims(space_id, claims)
+            .await?
+            .into_iter()
+            .zip(claims)
+            .map(|(allowed, claim)| (!allowed).then(|| denied(claim)))
+            .collect();
+
+        let mut roots = BTreeMap::new();
+        let mut paths = BTreeMap::<ObjectId, Vec<(usize, PathClaim)>>::new();
+        for (index, claim) in claims.iter().enumerate() {
+            let (FetchClaim::Object { root, .. } | FetchClaim::File { root, .. }) = claim else {
+                continue;
+            };
+            if refused[index].is_some() {
+                continue;
+            }
+            let key = serde_json::to_vec(root).map_err(|e| V3StoreError::Backend(e.to_string()))?;
+            if !roots.contains_key(&key) {
+                roots.insert(key.clone(), self.resolve_root(space_id, root).await?);
+            }
+            let Some(root) = &roots[&key] else {
+                refused[index] = Some(DeniedCode::InvalidRoot);
+                continue;
+            };
+            let claimed = match claim {
                 FetchClaim::Object {
-                    repo_path: Some(_), ..
+                    object,
+                    repo_path: Some(path),
+                    ..
+                } => PathClaim {
+                    target: object.object_id.as_str(),
+                    path: path.as_str(),
+                    file: false,
+                },
+                FetchClaim::File {
+                    file_id, repo_path, ..
+                } => PathClaim {
+                    target: file_id.as_str(),
+                    path: repo_path.as_str(),
+                    file: true,
+                },
+                FetchClaim::Object { object, .. } => {
+                    if !rooted_reachable(pool, space_id, root, object.object_id.as_str()).await? {
+                        refused[index] = Some(DeniedCode::NotReachable);
+                    }
+                    continue;
                 }
-                | FetchClaim::File { .. } => DeniedCode::PathDenied,
-                _ => DeniedCode::NotReachable,
-            }));
+                FetchClaim::AuthorizationSnapshot { .. } => continue,
+            };
+            paths
+                .entry(root.clone())
+                .or_default()
+                .push((index, claimed));
         }
-        match claim {
+        for (root, claimed) in paths {
+            let (indexes, claimed): (Vec<_>, Vec<_>) = claimed.into_iter().unzip();
+            let found = rooted_reachable_paths(pool, space_id, &root, &claimed).await?;
+            for (position, index) in indexes.into_iter().enumerate() {
+                if !found.contains(&position) {
+                    refused[index] = Some(DeniedCode::NotReachable);
+                }
+            }
+        }
+
+        let (file_indexes, files): (Vec<_>, Vec<_>) = claims
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| refused[*index].is_none())
+            .filter_map(|(index, claim)| match claim {
+                FetchClaim::File {
+                    file_id,
+                    preferred_manifest_ids,
+                    ..
+                } => Some((index, (file_id.as_str(), preferred_manifest_ids.as_slice()))),
+                _ => None,
+            })
+            .unzip();
+        let manifests: BTreeMap<_, _> = self
+            .select_manifests(space_id, &files)
+            .await?
+            .into_iter()
+            .map(|(position, manifest)| (file_indexes[position], manifest))
+            .collect();
+        let manifest_ids: Vec<_> = manifests.values().map(|id| id.as_str()).collect();
+        let mut wanted = manifest_ids.clone();
+        wanted.extend(claims.iter().filter_map(|claim| match claim {
+            FetchClaim::Object { object, .. } => Some(object.object_id.as_str()),
             FetchClaim::AuthorizationSnapshot {
                 authorization_snapshot_id,
                 ..
-            } => Ok(
-                match self.descriptor(space_id, authorization_snapshot_id).await? {
-                    Some(descriptor) if descriptor.kind == ObjectKind::AuthorizationSnapshot => {
-                        ClaimResolution::Available {
-                            descriptors: vec![descriptor],
-                            file_manifest_selection: None,
-                        }
-                    }
-                    _ => ClaimResolution::Denied(DeniedCode::NotAvailable),
+            } => Some(authorization_snapshot_id.as_str()),
+            FetchClaim::File { .. } => None,
+        }));
+        let descriptors = super::load_space_descriptors(pool, space_id, &wanted).await?;
+        let chunks = chunks::descriptors(pool, space_id, &manifest_ids).await?;
+
+        let mut resolutions = Vec::with_capacity(claims.len());
+        for (index, claim) in claims.iter().enumerate() {
+            if let Some(code) = refused[index] {
+                resolutions.push(ClaimResolution::Denied(code));
+                continue;
+            }
+            let (object_id, kind) = match claim {
+                FetchClaim::Object { object, .. } => (&object.object_id, object.kind),
+                FetchClaim::AuthorizationSnapshot {
+                    authorization_snapshot_id,
+                    ..
+                } => (authorization_snapshot_id, ObjectKind::AuthorizationSnapshot),
+                FetchClaim::File { file_id, .. } => {
+                    let Some(manifest) = manifests.get(&index) else {
+                        resolutions.push(ClaimResolution::Denied(DeniedCode::NoVerifiedManifest));
+                        continue;
+                    };
+                    let manifest_descriptor = descriptors
+                        .get(manifest.as_str())
+                        .cloned()
+                        .ok_or_else(|| V3StoreError::CorruptObject("missing manifest".into()))?;
+                    let chunk_descriptors =
+                        chunks.get(manifest.as_str()).cloned().unwrap_or_default();
+                    let mut descriptors = vec![manifest_descriptor.clone()];
+                    descriptors.extend(chunk_descriptors.iter().cloned());
+                    resolutions.push(ClaimResolution::Available {
+                        descriptors,
+                        file_manifest_selection: Some(FileManifestSelection {
+                            file_id: file_id.clone(),
+                            file_manifest_id: manifest.clone(),
+                            manifest_descriptor,
+                            chunk_descriptors,
+                        }),
+                    });
+                    continue;
+                }
+            };
+            resolutions.push(match descriptors.get(object_id.as_str()) {
+                Some(descriptor) if descriptor.kind == kind => ClaimResolution::Available {
+                    descriptors: vec![descriptor.clone()],
+                    file_manifest_selection: None,
                 },
-            ),
-            FetchClaim::Object {
-                object,
-                root,
-                repo_path,
-            } => {
-                let Some(root_id) = self.resolve_root(space_id, root).await? else {
-                    return Ok(ClaimResolution::Denied(DeniedCode::InvalidRoot));
-                };
-                if !self
-                    .reachable_object(space_id, &root_id, &object.object_id, repo_path.as_ref())
-                    .await?
-                {
-                    return Ok(ClaimResolution::Denied(DeniedCode::NotReachable));
-                }
-                Ok(match self.descriptor(space_id, &object.object_id).await? {
-                    Some(descriptor) if descriptor.kind == object.kind => {
-                        ClaimResolution::Available {
-                            descriptors: vec![descriptor],
-                            file_manifest_selection: None,
-                        }
-                    }
-                    _ => ClaimResolution::Denied(DeniedCode::NotAvailable),
-                })
-            }
-            FetchClaim::File {
-                file_id,
-                preferred_manifest_ids,
-                root,
-                repo_path,
-            } => {
-                let Some(root_id) = self.resolve_root(space_id, root).await? else {
-                    return Ok(ClaimResolution::Denied(DeniedCode::InvalidRoot));
-                };
-                let reachable = rooted_reachable(
-                    self.repository.pool(),
-                    space_id,
-                    &root_id,
-                    file_id.as_str(),
-                    Some(repo_path.as_str()),
-                    true,
-                )
-                .await?;
-                if !reachable {
-                    return Ok(ClaimResolution::Denied(DeniedCode::NotReachable));
-                }
-                let preferred = preferred_manifest_ids
-                    .iter()
-                    .map(|id| id.as_str().to_owned())
-                    .collect::<Vec<_>>();
-                let row = sqlx::query(
-                    r#"
-                    SELECT m.file_manifest_id
-                    FROM file_manifests m
-                    JOIN space_object_availability a
-                      ON a.space_id=$1 AND a.object_id=m.file_manifest_id
-                     AND a.availability_state='available'
-                    WHERE m.file_id=$2
-                      AND NOT EXISTS (
-                          SELECT 1 FROM file_manifest_chunks mc
-                          LEFT JOIN space_object_availability ca
-                            ON ca.space_id=$1 AND ca.object_id=mc.chunk_id
-                           AND ca.availability_state='available'
-                          WHERE mc.file_manifest_id=m.file_manifest_id AND ca.object_id IS NULL
-                      )
-                    ORDER BY CASE WHEN cardinality($3::TEXT[]) = 0 THEN 0
-                                  ELSE array_position($3::TEXT[], m.file_manifest_id) END NULLS LAST,
-                             m.reconstruction_verified_at DESC, m.file_manifest_id COLLATE "C"
-                    LIMIT 1
-                    "#,
-                )
-                .bind(space_id.as_str())
-                .bind(file_id.as_str())
-                .bind(&preferred)
-                .fetch_optional(self.repository.pool())
-                .await?;
-                let Some(row) = row else {
-                    return Ok(ClaimResolution::Denied(DeniedCode::NoVerifiedManifest));
-                };
-                let manifest_id = layrs_core::scm::FileManifestId::parse(
-                    row.get::<String, _>("file_manifest_id"),
-                )
-                .map_err(|_| V3StoreError::CorruptObject("invalid FileManifestId".into()))?;
-                let manifest_object_id = ObjectId::parse(manifest_id.as_str())
-                    .map_err(|_| V3StoreError::CorruptObject("invalid manifest ObjectId".into()))?;
-                let manifest_descriptor = self
-                    .descriptor(space_id, &manifest_object_id)
-                    .await?
-                    .ok_or_else(|| V3StoreError::CorruptObject("missing manifest".into()))?;
-                let chunk_descriptors =
-                    chunks::descriptors(self.repository.pool(), space_id, &manifest_id).await?;
-                let mut descriptors = vec![manifest_descriptor.clone()];
-                descriptors.extend(chunk_descriptors.iter().cloned());
-                Ok(ClaimResolution::Available {
-                    descriptors,
-                    file_manifest_selection: Some(FileManifestSelection {
-                        file_id: file_id.clone(),
-                        file_manifest_id: manifest_id,
-                        manifest_descriptor,
-                        chunk_descriptors,
-                    }),
-                })
-            }
+                _ => ClaimResolution::Denied(DeniedCode::NotAvailable),
+            });
         }
+        Ok(resolutions)
     }
 }
 

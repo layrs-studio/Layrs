@@ -10,10 +10,8 @@ impl PgRootedFetchResolver {
         kind: ObjectKind,
     ) -> V3StoreResult<Vec<u8>> {
         let id = ObjectId::parse(id).map_err(|_| V3StoreError::IdentityMismatch)?;
-        let descriptor = self
-            .descriptor(space, &id)
-            .await?
-            .ok_or(V3StoreError::NotFound)?;
+        let descriptor =
+            super::super::load_space_descriptor(self.repository.pool(), space, &id).await?;
         if descriptor.kind != kind {
             return Err(V3StoreError::IdentityMismatch);
         }

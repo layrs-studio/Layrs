@@ -143,6 +143,19 @@ pub trait SpaceObjectAvailability: Send + Sync {
         space_id: &SpaceId,
         descriptor: &ObjectDescriptor,
     ) -> V3StoreResult<bool>;
+
+    /// The same answers for several objects, in their order.
+    async fn are_verified_available(
+        &self,
+        space_id: &SpaceId,
+        descriptors: &[ObjectDescriptor],
+    ) -> V3StoreResult<Vec<bool>> {
+        let mut available = Vec::with_capacity(descriptors.len());
+        for descriptor in descriptors {
+            available.push(self.is_verified_available(space_id, descriptor).await?);
+        }
+        Ok(available)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,12 +223,13 @@ impl<'a> ObjectPlanBuilder<'a> {
 
         let mut present_objects = Vec::new();
         let mut missing_objects = Vec::new();
-        for descriptor in unique {
-            if self
-                .availability
-                .is_verified_available(&context.actor.space_id, &descriptor)
-                .await?
-            {
+        let unique: Vec<_> = unique.into_iter().collect();
+        let available = self
+            .availability
+            .are_verified_available(&context.actor.space_id, &unique)
+            .await?;
+        for (descriptor, available) in unique.into_iter().zip(available) {
+            if available {
                 present_objects.push(descriptor);
             } else {
                 missing_objects.push(descriptor);
@@ -316,6 +330,19 @@ pub trait RootedFetchAvailability: Send + Sync {
         space_id: &SpaceId,
         claim: &FetchClaim,
     ) -> V3StoreResult<ClaimResolution>;
+
+    /// The same decisions for several claims, in their order.
+    async fn resolve_all(
+        &self,
+        space_id: &SpaceId,
+        claims: &[FetchClaim],
+    ) -> V3StoreResult<Vec<ClaimResolution>> {
+        let mut resolutions = Vec::with_capacity(claims.len());
+        for claim in claims {
+            resolutions.push(self.resolve(space_id, claim).await?);
+        }
+        Ok(resolutions)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -346,6 +373,9 @@ pub struct FetchPlan {
     pub next_page_cursor: Option<String>,
     pub has_more: bool,
 }
+
+/// Bounds the work done before the size of a page is known.
+const RESOLVED_TOGETHER: usize = 64;
 
 pub struct FetchPlanBuilder<'a> {
     availability: &'a dyn RootedFetchAvailability,
@@ -434,11 +464,19 @@ impl<'a> FetchPlanBuilder<'a> {
         let mut download_capabilities = Vec::new();
         let mut denied_claims = Vec::new();
         let mut next_index = start;
+        let mut resolved = Vec::new().into_iter();
         for (claim_index, claim) in claims.iter().enumerate().skip(start) {
-            let resolution = self
-                .availability
-                .resolve(&context.actor.space_id, claim)
-                .await?;
+            if resolved.len() == 0 {
+                let end = claims.len().min(claim_index + RESOLVED_TOGETHER);
+                resolved = self
+                    .availability
+                    .resolve_all(&context.actor.space_id, &claims[claim_index..end])
+                    .await?
+                    .into_iter();
+            }
+            let resolution = resolved
+                .next()
+                .ok_or_else(|| V3StoreError::Backend("missing claim resolution".into()))?;
             let cost = match &resolution {
                 ClaimResolution::Available { descriptors, .. } => descriptors.len().max(1),
                 ClaimResolution::Denied(_) => 1,

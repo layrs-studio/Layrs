@@ -51,48 +51,71 @@ struct SnapshotAvailability<'a> {
     entries: Mutex<SnapshotEntries>,
     max_objects: usize,
 }
+impl SnapshotAvailability<'_> {
+    fn entries(&self) -> V3StoreResult<std::sync::MutexGuard<'_, SnapshotEntries>> {
+        self.entries
+            .lock()
+            .map_err(|_| V3StoreError::Backend("fetch snapshot lock poisoned".into()))
+    }
+}
 #[async_trait]
 impl RootedFetchAvailability for SnapshotAvailability<'_> {
     async fn resolve(&self, space: &SpaceId, claim: &FetchClaim) -> V3StoreResult<ClaimResolution> {
-        let key = serde_json::to_vec(claim).map_err(|e| V3StoreError::Backend(e.to_string()))?;
-        if let Some(value) = self
-            .entries
-            .lock()
-            .map_err(|_| V3StoreError::Backend("fetch snapshot lock poisoned".into()))?
-            .values
-            .get(&key)
-            .cloned()
-        {
-            return Ok(value);
-        }
-        let value = self.source.resolve(space, claim).await?;
-        if matches!(&value,ClaimResolution::Available{descriptors,..} if descriptors.len()>self.max_objects)
-        {
-            return Err(V3StoreError::LimitExceeded {
-                resource: "single fetch claim expansion",
-                limit: self.max_objects as u64,
-            });
-        }
-        let cost = match &value {
-            ClaimResolution::Available { descriptors, .. } => descriptors.len().max(1),
-            ClaimResolution::Denied(_) => 1,
+        let mut resolved = self.resolve_all(space, std::slice::from_ref(claim)).await?;
+        Ok(resolved.remove(0))
+    }
+    async fn resolve_all(
+        &self,
+        space: &SpaceId,
+        claims: &[FetchClaim],
+    ) -> V3StoreResult<Vec<ClaimResolution>> {
+        let keys = claims
+            .iter()
+            .map(serde_json::to_vec)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| V3StoreError::Backend(e.to_string()))?;
+        let (new_keys, new_claims): (Vec<_>, Vec<_>) = {
+            let entries = self.entries()?;
+            keys.iter()
+                .cloned()
+                .zip(claims.iter().cloned())
+                .filter(|(key, _)| !entries.values.contains_key(key))
+                .unzip()
         };
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| V3StoreError::Backend("fetch snapshot lock poisoned".into()))?;
-        if entries
-            .objects
-            .checked_add(cost)
-            .is_none_or(|count| count > self.max_objects)
-        {
-            return Err(V3StoreError::LimitExceeded {
-                resource: "complete fetch snapshot objects",
-                limit: self.max_objects as u64,
-            });
+        let resolved = self.source.resolve_all(space, &new_claims).await?;
+        let mut entries = self.entries()?;
+        for (key, value) in new_keys.into_iter().zip(resolved) {
+            let cost = match &value {
+                ClaimResolution::Available { descriptors, .. } => descriptors.len().max(1),
+                ClaimResolution::Denied(_) => 1,
+            };
+            if cost > self.max_objects {
+                return Err(V3StoreError::LimitExceeded {
+                    resource: "single fetch claim expansion",
+                    limit: self.max_objects as u64,
+                });
+            }
+            if entries
+                .objects
+                .checked_add(cost)
+                .is_none_or(|count| count > self.max_objects)
+            {
+                return Err(V3StoreError::LimitExceeded {
+                    resource: "complete fetch snapshot objects",
+                    limit: self.max_objects as u64,
+                });
+            }
+            entries.objects += cost;
+            entries.values.insert(key, value);
         }
-        entries.objects += cost;
-        entries.values.insert(key, value.clone());
-        Ok(value)
+        keys.iter()
+            .map(|key| {
+                entries
+                    .values
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| V3StoreError::Backend("missing claim resolution".into()))
+            })
+            .collect()
     }
 }

@@ -4,7 +4,7 @@ use futures_util::StreamExt;
 use layrs_core::scm::{ActorId, ObjectId, SpaceId};
 use layrs_sync::v3::{Compression, ObjectDescriptor, PrincipalId};
 use sqlx::{PgPool, Row};
-use std::io::Read;
+use std::{collections::BTreeMap, io::Read};
 
 pub async fn load_principal_context(
     pool: &PgPool,
@@ -26,9 +26,23 @@ pub async fn load_space_descriptor(
     space: &SpaceId,
     id: &ObjectId,
 ) -> V3StoreResult<ObjectDescriptor> {
-    let row = sqlx::query("SELECT o.object_id, o.object_kind, o.canonical_byte_length, o.encoded_byte_length, o.compression FROM canonical_objects o JOIN space_object_availability a ON a.object_id=o.object_id WHERE a.space_id=$1 AND a.object_id=$2 AND a.availability_state='available' AND o.verification_state='verified'")
-        .bind(space.as_str()).bind(id.as_str()).fetch_optional(pool).await?.ok_or(V3StoreError::NotFound)?;
-    super::plan_store::descriptor_from_row(&row)
+    load_space_descriptors(pool, space, &[id.as_str()])
+        .await?
+        .remove(id.as_str())
+        .ok_or(V3StoreError::NotFound)
+}
+
+/// Verified objects available in this Space, by ObjectId; others are absent.
+pub(crate) async fn load_space_descriptors(
+    db: impl sqlx::PgExecutor<'_>,
+    space: &SpaceId,
+    ids: &[&str],
+) -> V3StoreResult<BTreeMap<String, ObjectDescriptor>> {
+    sqlx::query("SELECT o.object_id, o.object_kind, o.canonical_byte_length, o.encoded_byte_length, o.compression FROM canonical_objects o JOIN space_object_availability a ON a.object_id=o.object_id WHERE a.space_id=$1 AND a.object_id=ANY($2) AND a.availability_state='available' AND o.verification_state='verified'")
+        .bind(space.as_str()).bind(ids).fetch_all(db).await?
+        .iter()
+        .map(|row| Ok((row.get("object_id"), super::plan_store::descriptor_from_row(row)?)))
+        .collect()
 }
 
 /// Collects only explicitly bounded metadata/content. Large transfers use CAS streams.

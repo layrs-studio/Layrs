@@ -181,6 +181,23 @@ impl AuthorizationDecision {
 pub trait PolicyAuthorizer: Send + Sync {
     async fn authorize(&self, check: &AuthorizationCheck) -> V3StoreResult<AuthorizationDecision>;
 
+    /// The same check for several targets of its Space, in their order.
+    async fn authorize_targets(
+        &self,
+        check: &AuthorizationCheck,
+        targets: &[AuthorizationTarget],
+    ) -> V3StoreResult<Vec<AuthorizationDecision>> {
+        let mut decisions = Vec::with_capacity(targets.len());
+        for target in targets {
+            let check = AuthorizationCheck {
+                target: target.clone(),
+                ..check.clone()
+            };
+            decisions.push(self.authorize(&check).await?);
+        }
+        Ok(decisions)
+    }
+
     /// Equality means two restricted principals have the same complete read
     /// permission footprint in this policy. None is deliberately non-shareable.
     async fn read_visibility_fingerprint(
