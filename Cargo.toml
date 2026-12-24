@@ -29,6 +29,11 @@ version = "0.0.0"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 
+# Every command is a new process: a smaller binary loads and relocates sooner.
+[profile.release]
+codegen-units = 1
+lto = "fat"
+
 # Tests build with the dev profile. Optimizing third-party crates (hashing,
 # compression, TLS, the WASM runtime) shortens test runs; workspace crates keep
 # the unoptimized debug build. Debug assertions and overflow checks stay on.
