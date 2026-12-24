@@ -148,6 +148,9 @@ pub struct PolicyRootMutation {
     pub proposed_policy_set: ProposedPolicySet,
 }
 
+/// Steps one transaction may carry.
+pub const MAX_TRANSACTION_STEPS: usize = 10_000;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncTransactionRequest {

@@ -160,6 +160,8 @@ authorization, compare-and-swap behavior and replay.
     GET capability. Direct digest GET endpoints are forbidden.
 27. Normal object/file claims identify a visible root and normalized RepoPath;
     the server independently traverses closure and evaluates exact path policy.
+    It follows at most 256 edges below a root: a deeper object is claimed from a
+    nearer Step, and a Step may be its own root.
     File, Chunk, Manifest, Conflict, Symlink and Tombstone bytes require the
     authorized file path.
 28. AuthorizationSnapshot is fetchable only through its dedicated claim and an

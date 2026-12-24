@@ -286,20 +286,13 @@ impl NativeRemote {
             bootstrap,
         });
         let mut graph = GraphObjects::default();
-        let mut pending: Vec<_> = bootstrap
+        let mut pending: BTreeSet<_> = bootstrap
             .graph_root_step_ids
             .iter()
-            .cloned()
-            .map(|id| (id.clone(), id))
-            .collect();
-        for reference in bootstrap
-            .markers
-            .iter()
-            .map(|p| p.record.target_step_id())
+            .chain(bootstrap.markers.iter().map(|p| p.record.target_step_id()))
             .chain(bootstrap.releases.iter().map(|p| p.record.target_step_id()))
-        {
-            pending.push((reference.clone(), reference.clone()));
-        }
+            .cloned()
+            .collect();
         let weaves = bootstrap
             .product_roots
             .iter()
@@ -313,39 +306,33 @@ impl NativeRemote {
             .collect::<RemoteResult<Vec<_>>>()?;
         self.fetch_visit_from_store(binding, &weaves, admitted, |object| {
             if let CanonicalObject::Product(value) = &object {
-                pending.extend(
-                    value
-                        .envelope()
-                        .dependencies()
-                        .0
-                        .iter()
-                        .cloned()
-                        .map(|id| (id.clone(), id)),
-                );
+                pending.extend(value.envelope().dependencies().0.iter().cloned());
             }
             graph.insert(object)
         })?;
         while !pending.is_empty() {
-            let mut named = BTreeSet::new();
-            pending.retain(|(id, _)| !graph.steps.contains_key(id) && named.insert(id.clone()));
+            // Each Step is its own root: a history may be deeper than the
+            // server walks below one.
             let claims = pending
                 .iter()
-                .map(|(id, root)| {
+                .map(|id| {
                     let root = AuthorizationRoot::Step {
-                        step_id: root.clone(),
+                        step_id: id.clone(),
                     };
                     object_claim(ObjectKind::Step, id.as_str(), root, "")
                 })
                 .collect::<RemoteResult<Vec<_>>>()?;
             self.fetch_visit_from_store(binding, &claims, admitted, |object| graph.insert(object))?;
-            for (id, root) in std::mem::take(&mut pending) {
+            let mut parents = BTreeSet::new();
+            for id in &pending {
                 let step = graph
                     .steps
-                    .get(&id)
+                    .get(id)
                     .ok_or(NativeRemoteError::Invalid("missing fetched Step"))?;
-                let parents = step.parent_step_ids().iter().cloned();
-                pending.extend(parents.map(|parent| (parent, root.clone())));
+                parents.extend(step.parent_step_ids().iter().cloned());
             }
+            parents.retain(|id| !graph.steps.contains_key(id));
+            pending = parents;
         }
         self.download_trees(binding, &mut graph, admitted)?;
         graph.dag()?;

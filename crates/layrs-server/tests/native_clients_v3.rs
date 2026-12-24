@@ -37,6 +37,8 @@ fn durable_download_child() {
 mod content_acl_drill;
 #[path = "support/fetch_pagination_drill.rs"]
 mod fetch_pagination_drill;
+#[path = "support/long_history_drill.rs"]
+mod long_history_drill;
 #[path = "support/policy_client_drill.rs"]
 mod policy_client_drill;
 #[path = "support/product_drill.rs"]
@@ -398,8 +400,16 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         if std::env::var_os("LAYRS_TEST_POLICY_ONLY").is_some() {
             return provision.space_id;
         }
+        let long_history = client_root.join("long-history");
+        let long_history = std::thread::spawn(|| long_history_drill::prepare(long_history));
         content_acl_drill::run(&remote, &client_root, &alice, &lose_response);
         fetch_pagination_drill::run(&remote, &client_root, &alice);
+        long_history_drill::run(
+            &remote,
+            &long_history.join().unwrap(),
+            &client_root.join("long-history"),
+            &client_root.join("long-history-clone"),
+        );
         if std::env::var_os("LAYRS_TEST_FETCH_PAGINATION_ONLY").is_some() {
             return provision.space_id;
         }

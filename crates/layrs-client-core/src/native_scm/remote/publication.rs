@@ -86,6 +86,12 @@ impl NativeRemote {
         };
         let products = super::remote_products::prepare(workspace, state, &remote)?;
         let mut graph = GraphObjects::local(workspace, state)?;
+        // Every publication carries the whole history: refuse before uploading.
+        if graph.steps.len() > MAX_TRANSACTION_STEPS {
+            return Err(NativeRemoteError::Invalid(
+                "this history has more than 10000 Steps, the most a publication carries",
+            ));
+        }
         for objects in graph.uploads()? {
             self.upload_missing(binding, workspace, &mut graph, &objects)?;
         }

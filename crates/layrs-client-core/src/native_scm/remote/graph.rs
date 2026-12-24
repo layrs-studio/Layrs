@@ -293,7 +293,7 @@ impl GraphObjects {
     fn check_room(&self) -> RemoteResult<()> {
         if self.objects.len() + self.chunks.len() >= MAX_OBJECTS {
             return Err(NativeRemoteError::Invalid(
-                "native transfer closure exceeds bounded limits",
+                "this history has more than 100000 objects, the most a transfer carries",
             ));
         }
         Ok(())

@@ -4,7 +4,8 @@ use super::*;
 /// accumulate through hierarchical Trees; a basename elsewhere never matches.
 /// Edges are looked up parent by parent (`OFFSET 0` keeps a lookup from being
 /// planned as a join), so a walk costs what it enters whatever the planner
-/// knows of the tables.
+/// knows of the tables. It stops 256 edges below the root: what lies deeper
+/// is claimed from a nearer Step.
 macro_rules! walk {
     ($($edges:literal),+) => {
         concat!(
@@ -62,7 +63,8 @@ pub(super) async fn rooted_reachable(
     root: &ObjectId,
     targets: &[&str],
 ) -> V3StoreResult<BTreeSet<String>> {
-    let mut found = BTreeSet::new();
+    // A root reaches itself: a claim that names it needs no walk.
+    let mut found = BTreeSet::from([root.to_string()]);
     for walk in [HISTORY, CONTENT] {
         let wanted: Vec<_> = targets.iter().filter(|id| !found.contains(**id)).collect();
         if wanted.is_empty() {
