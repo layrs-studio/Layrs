@@ -50,7 +50,10 @@ impl PgRootedFetchResolver {
         if path.as_str().len() > 4096 {
             return Ok(None);
         }
-        let Some(root_id) = self.resolve_root(space, root).await? else {
+        let mut db = self.repository.pool().acquire().await?;
+        let root_id = self.resolve_root(&mut db, space, root).await?;
+        drop(db);
+        let Some(root_id) = root_id else {
             return Ok(None);
         };
         let step: Step = serde_json::from_slice(

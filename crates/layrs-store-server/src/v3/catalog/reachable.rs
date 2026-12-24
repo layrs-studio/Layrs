@@ -54,7 +54,7 @@ const CONTENT: &str = concat!(
 /// The targets found anywhere below the root, through the whole Step history.
 /// Content is only searched for what the history does not name itself.
 pub(super) async fn rooted_reachable(
-    pool: &sqlx::PgPool,
+    db: &mut sqlx::PgConnection,
     space: &SpaceId,
     root: &ObjectId,
     targets: &[&str],
@@ -69,7 +69,7 @@ pub(super) async fn rooted_reachable(
             .bind(space.as_str())
             .bind(root.as_str())
             .bind(wanted)
-            .fetch_all(pool)
+            .fetch_all(&mut *db)
             .await?;
         found.extend(reached);
     }
@@ -86,7 +86,7 @@ pub(super) struct PathClaim<'a> {
 /// Indexes of the claims found below the root. One walk serves them all; it
 /// only enters the ancestors of a claimed path.
 pub(super) async fn rooted_reachable_paths(
-    pool: &sqlx::PgPool,
+    db: &mut sqlx::PgConnection,
     space: &SpaceId,
     root: &ObjectId,
     claims: &[PathClaim<'_>],
@@ -130,7 +130,7 @@ pub(super) async fn rooted_reachable_paths(
     .bind(claims.iter().map(|c| c.target).collect::<Vec<_>>())
     .bind(claims.iter().map(|c| c.path).collect::<Vec<_>>())
     .bind(claims.iter().map(|c| c.file).collect::<Vec<_>>())
-    .fetch_all(pool)
+    .fetch_all(&mut *db)
     .await?;
     Ok(found
         .into_iter()

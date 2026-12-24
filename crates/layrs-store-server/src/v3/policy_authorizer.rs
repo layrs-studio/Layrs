@@ -7,11 +7,11 @@ use super::{
 use async_trait::async_trait;
 use layrs_core::scm::{ObjectId, SpaceId};
 use layrs_sync::v3::{NativePolicyRules, RuleEffect};
-use layrs_sync::v3::{ObjectKind, PolicySet, ProductEnvelope};
+use layrs_sync::v3::{ObjectDescriptor, ObjectKind, PolicySet, ProductEnvelope};
 #[cfg(test)]
 use layrs_sync::v3::{PrincipalId, SpacePolicyRule, SpacePolicyRules, SpacePolicyRulesVersion};
 use sqlx::{PgPool, Row};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 #[cfg(test)]
 #[path = "policy_authorizer_scoped_tests.rs"]
 mod scoped_tests;
@@ -28,10 +28,10 @@ impl PgPolicyAuthorizer {
 
     async fn rules(
         &self,
+        descriptors: &BTreeMap<String, ObjectDescriptor>,
         space: &SpaceId,
         policy_set_id: &ObjectId,
     ) -> V3StoreResult<Vec<NativePolicyRules>> {
-        let descriptors = load_policy_descriptors(&self.pool, space, policy_set_id).await?;
         let read = |id: &ObjectId, kind| {
             let descriptor = descriptors.get(id.as_str()).cloned();
             async move {
@@ -164,8 +164,9 @@ impl PolicyAuthorizer for PgPolicyAuthorizer {
             return Err(V3StoreError::InvalidCapability);
         }
         let deny_all = |reason| vec![AuthorizationDecision::deny(reason); targets.len()];
+        let mut db = self.pool.acquire().await?;
         let row=sqlx::query("SELECT s.authorization_epoch,s.current_policy_set_id,p.status AS principal_status,wm.state AS membership_state,s.lifecycle_state,d.status AS deployment_status,c.kind AS context_kind,c.owner_principal_id AS context_owner,w.workspace_id,dc.multi_organisation_enabled,dc.personal_projects_enabled,dc.primary_workspace_id FROM principals p JOIN spaces s ON s.space_id=$2 JOIN workspaces w ON w.workspace_id=s.workspace_id AND w.deployment_id=p.deployment_id LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id JOIN deployments d ON d.deployment_id=p.deployment_id JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=d.deployment_id JOIN workspace_memberships wm ON wm.workspace_id=w.workspace_id AND wm.principal_id=p.principal_id WHERE p.principal_id=$1 AND p.actor_id=$3 AND p.deployment_id=$4 AND p.subject_digest=$5")
-            .bind(check.principal.principal_id.as_str()).bind(space.as_str()).bind(check.principal.actor_id.as_str()).bind(&check.principal.deployment_id).bind(&check.principal.subject_digest).fetch_optional(&self.pool).await?;
+            .bind(check.principal.principal_id.as_str()).bind(space.as_str()).bind(check.principal.actor_id.as_str()).bind(&check.principal.deployment_id).bind(&check.principal.subject_digest).fetch_optional(&mut *db).await?;
         let Some(row) = row else {
             return Ok(deny_all("membership_not_active"));
         };
@@ -203,7 +204,11 @@ impl PolicyAuthorizer for PgPolicyAuthorizer {
         if !visible {
             return Ok(deny_all("organisation_hidden"));
         }
-        let content_rules = self.rules(space, &check.policy_set_id).await?;
+        let descriptors = load_policy_descriptors(&mut *db, space, &check.policy_set_id).await?;
+        drop(db);
+        let content_rules = self
+            .rules(&descriptors, space, &check.policy_set_id)
+            .await?;
         let mut decisions = Vec::with_capacity(targets.len());
         for target in targets {
             let check = AuthorizationCheck {
@@ -223,9 +228,9 @@ impl PolicyAuthorizer for PgPolicyAuthorizer {
         if !decision.allowed || !decision.content_restricted {
             return Ok(None);
         }
-        let rules = self
-            .rules(check.target.space_id(), &check.policy_set_id)
-            .await?;
+        let (space, policy_set_id) = (check.target.space_id(), &check.policy_set_id);
+        let descriptors = load_policy_descriptors(&self.pool, space, policy_set_id).await?;
+        let rules = self.rules(&descriptors, space, policy_set_id).await?;
         Ok(read_visibility_fingerprint(
             &rules,
             &check.principal.principal_id,

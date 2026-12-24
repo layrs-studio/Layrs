@@ -334,6 +334,7 @@ impl PgRootedFetchResolver {
 
     async fn resolve_root(
         &self,
+        db: &mut sqlx::PgConnection,
         space_id: &SpaceId,
         root: &AuthorizationRoot,
     ) -> V3StoreResult<Option<ObjectId>> {
@@ -343,7 +344,7 @@ impl PgRootedFetchResolver {
             )
             .bind(space_id.as_str())
             .bind(step_id.as_str())
-            .fetch_optional(self.repository.pool())
+            .fetch_optional(&mut *db)
             .await?,
             AuthorizationRoot::LayerHead {
                 layer_id,
@@ -364,7 +365,7 @@ impl PgRootedFetchResolver {
             .bind(i64_from_u64(*generation)?)
             .bind(layer_id.as_str())
             .bind(head_step_id.as_str())
-            .fetch_optional(self.repository.pool())
+            .fetch_optional(&mut *db)
             .await?,
             AuthorizationRoot::Product { product } => sqlx::query_scalar::<_, String>(
                 "SELECT product_object_id FROM products WHERE space_id=$1 AND product_object_id=$2 AND logical_id=$3",
@@ -372,7 +373,7 @@ impl PgRootedFetchResolver {
             .bind(space_id.as_str())
             .bind(product.object_id().as_str())
             .bind(product.logical_id().as_str())
-            .fetch_optional(self.repository.pool())
+            .fetch_optional(&mut *db)
             .await?,
             AuthorizationRoot::RepositoryView { repository_view_id } => {
                 sqlx::query_scalar::<_, String>(
@@ -380,7 +381,7 @@ impl PgRootedFetchResolver {
                 )
                 .bind(space_id.as_str())
                 .bind(repository_view_id.as_str())
-                .fetch_optional(self.repository.pool())
+                .fetch_optional(&mut *db)
                 .await?
             }
             AuthorizationRoot::PolicySet { policy_set_id } => sqlx::query_scalar::<_, String>(
@@ -388,7 +389,7 @@ impl PgRootedFetchResolver {
             )
             .bind(space_id.as_str())
             .bind(policy_set_id.as_str())
-            .fetch_optional(self.repository.pool())
+            .fetch_optional(&mut *db)
             .await?,
         };
         value
@@ -402,7 +403,7 @@ impl PgRootedFetchResolver {
     /// The newest verified reconstruction of each file, or the first preferred
     /// one, whose chunks are all available in this Space.
     async fn select_manifests(
-        &self,
+        db: &mut sqlx::PgConnection,
         space_id: &SpaceId,
         files: &[(&str, &[FileManifestId])],
     ) -> V3StoreResult<BTreeMap<usize, FileManifestId>> {
@@ -445,7 +446,7 @@ impl PgRootedFetchResolver {
         .bind(space_id.as_str())
         .bind(file_ids)
         .bind(preferred)
-        .fetch_all(self.repository.pool())
+        .fetch_all(db)
         .await?;
         rows.iter()
             .map(|row| {
@@ -477,7 +478,6 @@ impl PgRootedFetchResolver {
         space_id: &SpaceId,
         claims: &[FetchClaim],
     ) -> V3StoreResult<(bool, Vec<ClaimResolution>)> {
-        let pool = self.repository.pool();
         let (space_allowed, allowed) = self.authorize_claims(space_id, claims).await?;
         let mut refused: Vec<_> = allowed
             .into_iter()
@@ -485,6 +485,7 @@ impl PgRootedFetchResolver {
             .map(|(allowed, claim)| (!allowed).then(|| denied(claim)))
             .collect();
 
+        let mut db = self.repository.pool().acquire().await?;
         let mut roots = BTreeMap::new();
         let mut paths = BTreeMap::<ObjectId, Vec<(usize, PathClaim)>>::new();
         let mut anywhere = BTreeMap::<ObjectId, Vec<(usize, &str)>>::new();
@@ -497,7 +498,10 @@ impl PgRootedFetchResolver {
             }
             let key = serde_json::to_vec(root).map_err(|e| V3StoreError::Backend(e.to_string()))?;
             if !roots.contains_key(&key) {
-                roots.insert(key.clone(), self.resolve_root(space_id, root).await?);
+                roots.insert(
+                    key.clone(),
+                    self.resolve_root(&mut db, space_id, root).await?,
+                );
             }
             let Some(root) = &roots[&key] else {
                 refused[index] = Some(DeniedCode::InvalidRoot);
@@ -536,7 +540,7 @@ impl PgRootedFetchResolver {
         }
         for (root, claimed) in anywhere {
             let targets: Vec<_> = claimed.iter().map(|(_, target)| *target).collect();
-            let found = rooted_reachable(pool, space_id, &root, &targets).await?;
+            let found = rooted_reachable(&mut db, space_id, &root, &targets).await?;
             for (index, target) in claimed {
                 if !found.contains(target) {
                     refused[index] = Some(DeniedCode::NotReachable);
@@ -545,7 +549,7 @@ impl PgRootedFetchResolver {
         }
         for (root, claimed) in paths {
             let (indexes, claimed): (Vec<_>, Vec<_>) = claimed.into_iter().unzip();
-            let found = rooted_reachable_paths(pool, space_id, &root, &claimed).await?;
+            let found = rooted_reachable_paths(&mut db, space_id, &root, &claimed).await?;
             for (position, index) in indexes.into_iter().enumerate() {
                 if !found.contains(&position) {
                     refused[index] = Some(DeniedCode::NotReachable);
@@ -566,8 +570,7 @@ impl PgRootedFetchResolver {
                 _ => None,
             })
             .unzip();
-        let manifests: BTreeMap<_, _> = self
-            .select_manifests(space_id, &files)
+        let manifests: BTreeMap<_, _> = Self::select_manifests(&mut db, space_id, &files)
             .await?
             .into_iter()
             .map(|(position, manifest)| (file_indexes[position], manifest))
@@ -582,8 +585,8 @@ impl PgRootedFetchResolver {
             } => Some(authorization_snapshot_id.as_str()),
             FetchClaim::File { .. } => None,
         }));
-        let descriptors = super::load_space_descriptors(pool, space_id, &wanted).await?;
-        let chunks = chunks::descriptors(pool, space_id, &manifest_ids).await?;
+        let descriptors = super::load_space_descriptors(&mut *db, space_id, &wanted).await?;
+        let chunks = chunks::descriptors(&mut db, space_id, &manifest_ids).await?;
 
         let mut resolutions = Vec::with_capacity(claims.len());
         for (index, claim) in claims.iter().enumerate() {

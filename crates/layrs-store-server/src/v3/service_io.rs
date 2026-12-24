@@ -7,11 +7,11 @@ use sqlx::{PgPool, Row, postgres::PgRow};
 use std::{collections::BTreeMap, io::Read};
 
 pub async fn load_principal_context(
-    pool: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     id: &PrincipalId,
 ) -> V3StoreResult<PrincipalContext> {
     let row = sqlx::query("SELECT actor_id, deployment_id, subject_digest FROM principals WHERE principal_id=$1 AND status='active'")
-        .bind(id.as_str()).fetch_optional(pool).await?.ok_or(V3StoreError::InvalidCapability)?;
+        .bind(id.as_str()).fetch_optional(db).await?.ok_or(V3StoreError::InvalidCapability)?;
     PrincipalContext::new(
         id.clone(),
         ActorId::parse(row.get::<String, _>("actor_id"))

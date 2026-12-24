@@ -70,7 +70,7 @@ where
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let authority = load_authority_in(&mut *tx, space_id).await?;
+        let authority = load_authority(&mut *tx, space_id).await?;
         if authority.authorization_epoch != initial.authorization_epoch
             || authority.policy_set_id != initial.policy_set_id
         {
@@ -169,11 +169,11 @@ where
     }
 
     pub async fn load_authority(&self, space_id: &SpaceId) -> V3StoreResult<SpaceAuthority> {
-        load_authority_in(self.repository.pool(), space_id).await
+        load_authority(self.repository.pool(), space_id).await
     }
 }
 
-async fn load_authority_in(
+pub async fn load_authority(
     db: impl sqlx::PgExecutor<'_>,
     space_id: &SpaceId,
 ) -> V3StoreResult<SpaceAuthority> {

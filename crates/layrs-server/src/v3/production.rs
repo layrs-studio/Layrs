@@ -52,6 +52,17 @@ impl ProductionV3Facade {
         self.plan_lifetime_seconds = seconds;
         Ok(self)
     }
+    /// One connection for statements that follow each other. It is given back
+    /// before anything that needs its own.
+    async fn connection(
+        &self,
+    ) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, V3ServiceError> {
+        self.repository
+            .pool()
+            .acquire()
+            .await
+            .map_err(|_| V3ServiceError::Unavailable)
+    }
     async fn principal(
         &self,
         principal: &AuthenticatedPrincipal,
@@ -126,31 +137,33 @@ impl ProductionV3Facade {
         })
     }
     async fn transfer_identity(
-        &self,
+        db: &mut sqlx::PgConnection,
         actor: &store::CapabilityActor,
     ) -> Result<(store::PrincipalContext, store::SpaceAuthority), V3ServiceError> {
-        let principal = store::load_principal_context(self.repository.pool(), &actor.principal_id)
+        let principal = store::load_principal_context(&mut *db, &actor.principal_id)
             .await
             .map_err(map_error)?;
-        let authority = self.authority(&actor.space_id).await?;
+        let authority = store::load_authority(db, &actor.space_id)
+            .await
+            .map_err(map_error)?;
         if authority.authorization_epoch != actor.authorization_epoch {
             return Err(V3ServiceError::AuthorizationEpochChanged);
         }
         Ok((principal, authority))
     }
-    async fn transfer_authority(
+    async fn authorize_transfer(
         &self,
-        actor: &store::CapabilityActor,
+        principal: &store::PrincipalContext,
+        authority: &store::SpaceAuthority,
         action: store::V3Action,
-    ) -> Result<(store::PrincipalContext, store::SpaceAuthority), V3ServiceError> {
-        let (principal, authority) = self.transfer_identity(actor).await?;
+    ) -> Result<(), V3ServiceError> {
         let decision = self
             .repository
             .authorizer()
             .authorize(&store::AuthorizationCheck {
                 principal: principal.clone(),
                 action,
-                target: store::AuthorizationTarget::Space(actor.space_id.clone()),
+                target: store::AuthorizationTarget::Space(authority.space_id.clone()),
                 policy_set_id: authority.policy_set_id.clone(),
                 authorization_epoch: authority.authorization_epoch,
             })
@@ -159,7 +172,7 @@ impl ProductionV3Facade {
         if !decision.allowed {
             return Err(V3ServiceError::Forbidden);
         }
-        Ok((principal, authority))
+        Ok(())
     }
 }
 
@@ -444,8 +457,10 @@ impl V3Facade for ProductionV3Facade {
                 true,
             )
             .await?;
-        let (principal, authority) = self
-            .transfer_authority(&context.actor, store::V3Action::PlanFetch)
+        let mut db = self.connection().await?;
+        let (principal, authority) = Self::transfer_identity(&mut db, &context.actor).await?;
+        drop(db);
+        self.authorize_transfer(&principal, &authority, store::V3Action::PlanFetch)
             .await?;
         let resolver = store::PgRootedFetchResolver::new(
             self.repository.clone(),
@@ -522,11 +537,13 @@ impl V3Facade for ProductionV3Facade {
         if grant.descriptor.encoded_byte_len != length {
             return Err(V3ServiceError::LengthMismatch);
         }
-        let (principal, _) = self
-            .transfer_authority(&grant.actor, store::V3Action::CompleteUpload)
-            .await?;
+        let mut db = self.connection().await?;
+        let (principal, authority) = Self::transfer_identity(&mut db, &grant.actor).await?;
         let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM upload_capabilities c JOIN object_plans p ON p.plan_id=c.plan_id WHERE c.token_digest=$1 AND c.plan_id=$2 AND c.object_id=$3 AND p.plan_state='finalized' AND c.expires_at>clock_timestamp() AND p.expires_at>clock_timestamp())")
-            .bind(token_digest(token)).bind(grant.actor.plan_id.as_str()).bind(grant.descriptor.object_id.as_str()).fetch_one(self.repository.pool()).await.map_err(|_|V3ServiceError::Unavailable)?;
+            .bind(token_digest(token)).bind(grant.actor.plan_id.as_str()).bind(grant.descriptor.object_id.as_str()).fetch_one(&mut *db).await.map_err(|_|V3ServiceError::Unavailable)?;
+        drop(db);
+        self.authorize_transfer(&principal, &authority, store::V3Action::CompleteUpload)
+            .await?;
         if !valid {
             return Err(V3ServiceError::TransferUnavailable);
         }
@@ -567,9 +584,11 @@ impl V3Facade for ProductionV3Facade {
             .capabilities()
             .authenticate_download(token, now()?)
             .map_err(map_error)?;
-        let (principal, authority) = self.transfer_identity(&grant.actor).await?;
+        let mut db = self.connection().await?;
+        let (principal, authority) = Self::transfer_identity(&mut db, &grant.actor).await?;
         let row=sqlx::query("SELECT c.claim_canonical_jcs FROM fetch_capabilities cap JOIN fetch_plans p ON p.plan_id=cap.plan_id JOIN fetch_plan_claims c ON c.plan_id=cap.plan_id AND c.ordinal=cap.claim_ordinal WHERE cap.token_digest=$1 AND cap.plan_id=$2 AND cap.object_id=$3 AND cap.resume_token_digest=$4 AND p.plan_state='finalized' AND c.decision='allowed' AND cap.expires_at>clock_timestamp() AND p.expires_at>clock_timestamp()")
-            .bind(token_digest(token)).bind(grant.actor.plan_id.as_str()).bind(grant.descriptor.object_id.as_str()).bind(token_digest(&grant.resume_token)).fetch_optional(self.repository.pool()).await.map_err(|_|V3ServiceError::Unavailable)?.ok_or(V3ServiceError::TransferUnavailable)?;
+            .bind(token_digest(token)).bind(grant.actor.plan_id.as_str()).bind(grant.descriptor.object_id.as_str()).bind(token_digest(&grant.resume_token)).fetch_optional(&mut *db).await.map_err(|_|V3ServiceError::Unavailable)?.ok_or(V3ServiceError::TransferUnavailable)?;
+        drop(db);
         let claim: store::FetchClaim =
             serde_json::from_str(&row.get::<String, _>("claim_canonical_jcs"))
                 .map_err(|_| V3ServiceError::Internal)?;

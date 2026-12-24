@@ -3,7 +3,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 pub(super) async fn descriptors(
-    pool: &sqlx::PgPool,
+    db: &mut sqlx::PgConnection,
     space: &SpaceId,
     manifests: &[&str],
 ) -> V3StoreResult<BTreeMap<String, Vec<ObjectDescriptor>>> {
@@ -24,7 +24,7 @@ pub(super) async fn descriptors(
     )
     .bind(space.as_str())
     .bind(manifests)
-    .fetch_all(pool)
+    .fetch_all(&mut *db)
     .await?;
     if rows.len() > 100_000 {
         return Err(V3StoreError::LimitExceeded {
