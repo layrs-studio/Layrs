@@ -411,16 +411,18 @@ impl NativeMergeInput<'_> {
 
 /// Lazy File content of an admitted local Store closure.
 pub(super) struct NativeFileSource<'r> {
-    reader: &'r dyn ScmReader,
+    reader: &'r NativeScmReader<'r>,
     space: SpaceId,
     max_bytes: usize,
     available: HashSet<FileId>,
 }
 
 impl NativeFileSource<'_> {
-    /// The length of an admitted File, from its FileManifest.
+    /// The recorded length of a File, whose content is not read.
     pub(super) fn length(&self, id: &FileId) -> Result<u64> {
-        Ok(admitted_manifest(self.reader, &self.space, id)?.byte_length())
+        self.reader
+            .file_length_metadata(id)?
+            .ok_or(NativeClientError::Missing("merge File"))
     }
 
     /// Reads, reconstructs and verifies exact content from an admitted
@@ -470,21 +472,29 @@ impl graph_merge::MergeFileSource for NativeFileSource<'_> {
     }
 }
 
-fn admitted(reader: &dyn ScmReader, space: &SpaceId, object: StoreObjectId) -> Result<()> {
+fn admitted(reader: &NativeScmReader<'_>, space: &SpaceId, object: StoreObjectId) -> Result<()> {
     if !reader.object_admitted_to_space(&object, space)? {
         return Err(merge_error("object is outside the native Space"));
     }
     Ok(())
 }
 
-pub(super) fn admitted_step(reader: &dyn ScmReader, space: &SpaceId, id: &StepId) -> Result<Step> {
+pub(super) fn admitted_step(
+    reader: &NativeScmReader<'_>,
+    space: &SpaceId,
+    id: &StepId,
+) -> Result<Step> {
     admitted(reader, space, StoreObjectId::Step(id.clone()))?;
     reader
         .get_step(id)?
         .ok_or(NativeClientError::Missing("merge Step"))
 }
 
-fn admitted_manifest(reader: &dyn ScmReader, space: &SpaceId, id: &FileId) -> Result<FileManifest> {
+fn admitted_manifest(
+    reader: &NativeScmReader<'_>,
+    space: &SpaceId,
+    id: &FileId,
+) -> Result<FileManifest> {
     let FileAvailability::Present(available) = reader.file_availability(id)? else {
         return Err(NativeClientError::Missing("merge File"));
     };
@@ -499,7 +509,7 @@ fn admitted_manifest(reader: &dyn ScmReader, space: &SpaceId, id: &FileId) -> Re
 }
 
 pub(super) fn load_objects<'r>(
-    reader: &'r dyn ScmReader,
+    reader: &'r NativeScmReader<'r>,
     space: &SpaceId,
     heads: Vec<StepId>,
     scope: TreeScope,
@@ -548,7 +558,7 @@ pub(super) fn load_objects<'r>(
 }
 
 struct Loader<'a> {
-    reader: &'a dyn ScmReader,
+    reader: &'a NativeScmReader<'a>,
     space: &'a SpaceId,
     objects: MergeObjects,
     available: HashSet<FileId>,
