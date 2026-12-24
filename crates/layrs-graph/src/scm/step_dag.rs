@@ -77,7 +77,15 @@ impl StepDag {
             let ancestors = self.ancestors_including(head)?;
             common.retain(|candidate| ancestors.contains(candidate));
         }
-        self.maximal(&common.into_iter().collect::<Vec<_>>())
+        // The ancestors of a common ancestor are common too: a maximal one is
+        // the parent of no other.
+        let mut maximal = common.clone();
+        for step in &common {
+            for parent in &self.node(step)?.parents {
+                maximal.remove(parent);
+            }
+        }
+        Ok(maximal.into_iter().collect())
     }
 
     /// Sorts known heads and rejects duplicates.
