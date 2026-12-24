@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
-import { Banner, Button, Card, PageHeader, TextField, navigate } from "@layrs/ui";
+import { Banner, Button, Card, PageHeader, TextField, describeError, navigate } from "@layrs/ui";
 import { useProjectContexts } from "../app/contexts";
-import { describeError, useSession } from "../app/session";
+import { useSession } from "../app/session";
 
 const validSlug = /^[a-z0-9][a-z0-9-]{0,62}$/;
 function slugFromName(name: string) {

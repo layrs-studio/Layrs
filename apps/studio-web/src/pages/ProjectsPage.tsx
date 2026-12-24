@@ -9,6 +9,7 @@ import {
   Loading,
   PageHeader,
   TextField,
+  describeError,
   formatRelativeTime,
   navigate,
   type SpaceCatalogEntry,
@@ -16,7 +17,7 @@ import {
 } from "@layrs/ui";
 import { openProject, rememberProject } from "../app/project";
 import { useProjectContexts } from "../app/contexts";
-import { describeError, useSession } from "../app/session";
+import { useSession } from "../app/session";
 
 const roleLabels: Record<string, string> = {
   owner: "Propriétaire",

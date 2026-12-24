@@ -10,6 +10,7 @@ import {
   ProjectActivity,
   SelectField,
   Tabs,
+  describeError,
   navigate,
   segment,
   useLocation,
@@ -19,7 +20,7 @@ import {
 import { administrationTransport } from "../app/transports";
 import { useProjectContexts } from "../app/contexts";
 import { openProject, rememberProject } from "../app/project";
-import { describeError, useSession } from "../app/session";
+import { useSession } from "../app/session";
 
 type Tab = "invitations" | "activity";
 

@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ProjectLensProvider, navigate, segment, type SpaceCapabilities, type SpaceCatalogPage } from "@layrs/ui";
+import { ProjectLensProvider, describeError, navigate, segment, type SpaceCapabilities, type SpaceCatalogPage } from "@layrs/ui";
 import { administrationTransport, collaborationTransport, type Bootstrap, type Command } from "./transports";
-import { describeError, useSession } from "./session";
+import { useSession } from "./session";
 import { useProjectContexts } from "./contexts";
 
 /*
