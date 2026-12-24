@@ -54,20 +54,21 @@ impl Fixture {
         }
     }
     fn clone_selected(&self) -> ProjectionStore {
+        self.clone_selected_into(&self.root).unwrap()
+    }
+    fn clone_selected_into(&self, root: &Path) -> RemoteResult<ProjectionStore> {
         let selection = ProjectionSelection::selected(
             vec![path("private.txt")],
             vec![],
             PathSemantics::PortableWindows,
         )
         .unwrap();
-        self.remote
-            .clone_projection_selected_into(
-                &self.root,
-                &SpaceId::parse("space:demo").unwrap(),
-                &StepId::parse(id(1)).unwrap(),
-                &selection,
-            )
-            .unwrap()
+        self.remote.clone_projection_selected_into(
+            root,
+            &SpaceId::parse("space:demo").unwrap(),
+            &StepId::parse(id(1)).unwrap(),
+            &selection,
+        )
     }
     fn assert_no_content(&self) {
         let state = self.state.lock().unwrap();
@@ -119,6 +120,23 @@ fn selected_clone_and_receive_transfer_no_excluded_or_denied_content() {
         .changes
         .is_empty());
     fixture.assert_no_content();
+}
+
+#[test]
+fn an_interrupted_clone_is_kept_and_tells_how_to_finish() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(fixture.root.join(".layrs")).unwrap();
+    let error = fixture.clone_selected_into(&fixture.root).err().unwrap();
+    let error = error.to_string();
+    assert!(
+        error.contains("layrs partial resume-installation"),
+        "{error}"
+    );
+    assert!(error.contains("another empty directory"), "{error}");
+    assert!(fixture.root.join(".layrs").exists());
+    assert!(fixture.state.lock().unwrap().2.is_empty());
+    let other = TempDir::new("selection-again");
+    fixture.clone_selected_into(&other).unwrap();
 }
 
 #[test]

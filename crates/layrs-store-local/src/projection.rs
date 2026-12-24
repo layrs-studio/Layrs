@@ -171,15 +171,6 @@ impl ProjectionStore {
     ) -> Result<Self> {
         format::create(checkout_root.as_ref(), identity, initial, faults)
     }
-    /// Resume only a recognizable interrupted format3 bootstrap with the exact
-    /// same identity and initial snapshot; never guess or erase a partial store.
-    pub fn resume_create(
-        checkout_root: impl AsRef<Path>,
-        identity: &ProjectionIdentity,
-        initial: &ProjectionSnapshot,
-    ) -> Result<Self> {
-        format::resume(checkout_root.as_ref(), identity, initial)
-    }
     pub fn open(checkout_root: impl AsRef<Path>) -> Result<Self> {
         format::open(checkout_root.as_ref())
     }

@@ -391,31 +391,6 @@ fn failed_selection_migration_rolls_back_schema_and_retries() {
 }
 
 #[test]
-fn selected_bootstrap_recovery_requires_exact_selection_and_never_adopts_all() {
-    for point in [CreationPoint::MarkerDurable, CreationPoint::DatabaseDurable] {
-        let f = Fixture::new();
-        let (initial, _) = hydration();
-        let selection = selected(&["a.txt"], &[]);
-        assert!(
-            ProjectionStore::create_selected_with_faults(
-                &f.0,
-                identity(),
-                initial.clone(),
-                selection.clone(),
-                &Stop(point)
-            )
-            .is_err()
-        );
-        assert!(ProjectionStore::resume_create(&f.0, &identity(), &initial).is_err());
-        let store =
-            ProjectionStore::resume_create_selected(&f.0, &identity(), &initial, &selection)
-                .unwrap();
-        assert_eq!(store.selection().unwrap(), selection);
-        assert_eq!(store.state().unwrap().generation, 0);
-    }
-}
-
-#[test]
 fn rebase_accepts_remote_additions_and_removals_outside_selection_without_local_changes() {
     let (f, store) = ready();
     fs::write(f.0.join("a.txt"), b"local merge").unwrap();

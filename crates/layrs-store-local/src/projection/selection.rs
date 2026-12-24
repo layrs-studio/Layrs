@@ -112,26 +112,15 @@ impl ProjectionStore {
         initial: ProjectionSnapshot,
         selection: ProjectionSelection,
     ) -> Result<Self> {
-        Self::create_selected_with_faults(root, identity, initial, selection, &NoCreationFaults)
-    }
-    pub fn create_selected_with_faults(
-        root: impl AsRef<Path>,
-        identity: ProjectionIdentity,
-        initial: ProjectionSnapshot,
-        selection: ProjectionSelection,
-        faults: &dyn CreationFaults,
-    ) -> Result<Self> {
         let selection = selection.normalized(initial.path_semantics)?;
         selection.validate_snapshot(&initial)?;
-        format::create_selected(root.as_ref(), identity, initial, &selection, faults)
-    }
-    pub fn resume_create_selected(
-        root: impl AsRef<Path>,
-        identity: &ProjectionIdentity,
-        initial: &ProjectionSnapshot,
-        selection: &ProjectionSelection,
-    ) -> Result<Self> {
-        format::resume_selected(root.as_ref(), identity, initial, selection)
+        format::create_selected(
+            root.as_ref(),
+            identity,
+            initial,
+            &selection,
+            &NoCreationFaults,
+        )
     }
     /// Only expands intent. Hydration and intent commit in the same journal/CAS;
     /// existing checkout files and captured bytes are never rewritten by expansion.

@@ -5,7 +5,7 @@ pub(in crate::projection) use content_scope::{ContentScope, content_family};
 mod family;
 mod recovery;
 use crate::{
-    layout::{create_new_file_no_follow, open_read_no_follow, sync_directory},
+    layout::{open_read_no_follow, sync_directory},
     lock::StoreLock,
     secure_fs::PinnedDirectory,
 };
@@ -168,8 +168,8 @@ pub(super) fn create_selected(
     let checkout = crate::scm_v1::checkout::CheckoutReader::open(root, None)?;
     let root = checkout.root().to_owned();
     let store_path = root.join(".layrs");
-    // create_dir is exclusive: no existing metadata, including an empty directory,
-    // is adopted. All subsequent failure remnants are retained for explicit resume.
+    // create_dir is exclusive: no existing metadata, including an empty directory
+    // or what an interrupted creation left, is adopted.
     fs::create_dir(&store_path)?;
     sync_directory(&root)?;
     let store = PinnedDirectory::open(&store_path)?;
@@ -328,58 +328,6 @@ pub(super) fn open_for_recovery(root: &Path) -> Result<ProjectionStore> {
         family.verify()?;
     }
     Ok(result)
-}
-pub(super) fn resume(
-    root: &Path,
-    identity: &ProjectionIdentity,
-    initial: &ProjectionSnapshot,
-) -> Result<ProjectionStore> {
-    resume_selected(
-        root,
-        identity,
-        initial,
-        &layrs_core::projection::ProjectionSelection::All,
-    )
-}
-pub(super) fn resume_selected(
-    root: &Path,
-    identity: &ProjectionIdentity,
-    initial: &ProjectionSnapshot,
-    selection: &layrs_core::projection::ProjectionSelection,
-) -> Result<ProjectionStore> {
-    initial.canonical_bytes()?;
-    selection.validate_snapshot(initial)?;
-    validate_platform(initial)?;
-    let root = std::path::absolute(root)?;
-    let marker = read_marker(&root)?;
-    if &marker.identity != identity {
-        return Err(invalid("bootstrap identity mismatch"));
-    }
-    if marker.shared.is_some() {
-        return Err(invalid("format4 creation uses explicit family recovery"));
-    }
-    marker.validate_initial_selection(selection)?;
-    let _lock = StoreLock::acquire_existing(
-        &root.join(".layrs/metadata/layrs.lock"),
-        SessionMode::Exclusive,
-    )
-    .map_err(invalid)?;
-    let metadata = PinnedDirectory::open(&root.join(".layrs/metadata"))?;
-    verify_directories(&root, &marker, &metadata)?;
-    let path = root.join(".layrs/metadata").join(DATABASE);
-    if !path.exists() {
-        create_new_file_no_follow(&path)?.sync_all()?;
-        metadata.sync()?;
-    }
-    let db = super::file::DatabasePin::open(&path)?;
-    let mut connection = database::connect(&path, true)?;
-    database::initialize(&mut connection, &marker, initial, selection)?;
-    drop(connection);
-    crate::layout::open_read_write_no_follow(&path)?.sync_all()?;
-    metadata.sync()?;
-    verify_boundaries(&root, &marker, &metadata, &db)?;
-    drop(_lock);
-    open(&root)
 }
 pub(super) struct Access {
     pub connection: rusqlite::Connection,

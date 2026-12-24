@@ -291,7 +291,7 @@ impl CreationFaults for Stop {
     }
 }
 #[test]
-fn durable_bootstrap_interruption_requires_explicit_exact_resume() {
+fn an_interrupted_creation_is_complete_or_never_adopted() {
     for point in [CreationPoint::MarkerDurable, CreationPoint::DatabaseDurable] {
         let f = Fixture::new();
         assert!(
@@ -299,11 +299,13 @@ fn durable_bootstrap_interruption_requires_explicit_exact_resume() {
                 .is_err()
         );
         assert!(crate::scm_v1::open(f.0.join(".layrs")).is_err());
-        let mut other = identity();
-        other.principal_id = "principal:bob".into();
-        assert!(ProjectionStore::resume_create(&f.0, &other, &snapshot()).is_err());
-        let resumed = ProjectionStore::resume_create(&f.0, &identity(), &snapshot()).unwrap();
-        assert_eq!(resumed.state().unwrap().generation, 0);
+        match ProjectionStore::open(&f.0) {
+            Ok(store) => {
+                assert_eq!(point, CreationPoint::DatabaseDurable);
+                assert_eq!(store.state().unwrap().generation, 0);
+            }
+            Err(_) => assert_eq!(point, CreationPoint::MarkerDurable),
+        }
         assert!(ProjectionStore::create(&f.0, identity(), snapshot()).is_err());
     }
 }

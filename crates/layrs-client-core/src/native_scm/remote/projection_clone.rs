@@ -48,7 +48,9 @@ impl NativeRemote {
             || std::fs::read_dir(root)?.next().is_some()
         {
             return Err(NativeRemoteError::Invalid(
-                "partial clone requires an existing empty directory",
+                "partial clone requires an existing empty directory; one that was interrupted \
+                 is finished by `layrs partial resume-installation` in its directory, or run \
+                 again in another empty directory",
             ));
         }
         let base = self.bootstrap(space)?;
