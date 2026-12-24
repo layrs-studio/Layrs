@@ -18,11 +18,13 @@ struct ObjectRow {
 
 impl NativeScmReader<'_> {
     /// Rows of `sql`, whose `{ids}` stands for the ids asked, grouped by
-    /// their first column.
+    /// their first column. An id with more than `most` rows ends the reading
+    /// at the first one past them, kept for the caller to refuse.
     pub(super) fn rows_by_id<T>(
         &self,
         sql: &str,
         ids: &[&str],
+        most: usize,
         read: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<HashMap<String, Vec<T>>> {
         // Once each: an id asked twice must not double its rows.
@@ -46,7 +48,11 @@ impl NativeScmReader<'_> {
             while let Some(row) = rows.next().map_err(sqlite_backend)? {
                 let value = read(row).map_err(sqlite_backend)?;
                 let id: String = row.get(0).map_err(sqlite_backend)?;
-                found.entry(id).or_default().push(value);
+                let rows = found.entry(id).or_default();
+                rows.push(value);
+                if rows.len() > most {
+                    return Ok(found);
+                }
             }
         }
         Ok(found)
@@ -62,6 +68,7 @@ impl NativeScmReader<'_> {
             "SELECT object_id, object_kind, storage_path, byte_length, verified \
              FROM objects WHERE object_id IN ({ids})",
             &names,
+            usize::MAX,
             |row| {
                 Ok(ObjectRow {
                     kind: row.get(1)?,
@@ -209,6 +216,7 @@ impl NativeScmReader<'_> {
              LEFT JOIN objects AS o ON o.object_id = fm.manifest_id \
              WHERE fa.file_id IN ({ids})",
             &names,
+            DEFAULT_FILE_AVAILABILITY_MANIFESTS,
             |row| {
                 Ok((
                     row.get::<_, String>(1)?,
@@ -217,6 +225,14 @@ impl NativeScmReader<'_> {
                 ))
             },
         )?;
+        if let Some((id, _)) = rows
+            .iter()
+            .find(|(_, rows)| rows.len() > DEFAULT_FILE_AVAILABILITY_MANIFESTS)
+        {
+            return Err(corruption(format!(
+                "present file {id} exceeds the 1024 verified manifest bound"
+            )));
+        }
         files
             .iter()
             .map(|id| {
@@ -242,14 +258,91 @@ impl NativeScmReader<'_> {
                     }
                     ids.push(manifest);
                 }
-                if ids.len() > 1024 {
-                    return Err(corruption(format!(
-                        "present file {id} exceeds the 1024 verified manifest bound"
-                    )));
-                }
                 ids.sort();
                 Ok(ids)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A File listed under more manifests than the bound is refused at the
+    /// first one past it, alone or among others, whatever its rows number.
+    #[test]
+    fn a_file_with_too_many_manifests_is_refused_without_reading_them_all() {
+        let root = std::env::temp_dir().join(format!(
+            "layrs-manifest-bound-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // The bound is on SQL rows: format 5, whatever the default one.
+        let id = layrs_core::scm::StoreId::parse("store:manifest-bound").unwrap();
+        drop(crate::scm_v1::init_with_format(&root, id, 5).unwrap());
+        let files: Vec<FileId> = (0..3_u8).map(|n| FileId::from_bytes(&[n])).collect();
+        {
+            let connection =
+                rusqlite::Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
+            connection.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            for (file, manifests) in files.iter().zip([1, 5_000, 1_024]) {
+                connection
+                    .execute(
+                        "INSERT INTO file_availability VALUES (?1, 'present', 0)",
+                        [file.as_str()],
+                    )
+                    .unwrap();
+                connection
+                    .execute(
+                        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?2) \
+                         INSERT INTO file_manifests SELECT 'manifest:blake3:'||printf('%064x', \
+                         ?3*10000+i), ?1, 1, '{}' FROM n",
+                        params![file.as_str(), manifests, manifests],
+                    )
+                    .unwrap();
+            }
+        }
+        let store = crate::scm_v1::open(&root).unwrap();
+        let reader = NativeScmReader::new(&store).unwrap();
+        let refused = |result: Result<()>| {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("exceeds the 1024 verified manifest bound"),
+                "{error}"
+            );
+            assert!(error.contains(files[1].as_str()), "{error}");
+        };
+        refused(reader.file_manifest_ids_metadata(&files[1]).map(drop));
+        refused(
+            reader
+                .first_file_manifests(&files.iter().collect::<Vec<_>>())
+                .map(drop),
+        );
+        for asked in [
+            vec![files[1].as_str()],
+            files.iter().map(|f| f.as_str()).collect(),
+        ] {
+            let read = Cell::new(0);
+            reader
+                .rows_by_id(
+                    "SELECT file_id FROM file_manifests WHERE file_id IN ({ids})",
+                    &asked,
+                    1_024,
+                    |_| {
+                        read.set(read.get() + 1);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(read.get() <= 1_024 * asked.len() + 1, "{} rows", read.get());
+        }
+        drop(reader);
+        drop(store);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

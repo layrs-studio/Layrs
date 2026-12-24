@@ -25,6 +25,7 @@ impl NativeScmReader<'_> {
             "SELECT source_object_id, edge_kind, ordinal, target_object_id FROM object_edges \
              WHERE source_object_id IN ({ids})",
             &sources,
+            usize::MAX,
             |row| {
                 Ok((
                     row.get::<_, String>(1)?,
@@ -52,6 +53,7 @@ impl NativeScmReader<'_> {
             "SELECT manifest_id, file_id, file_byte_length, chunking_json FROM file_manifests \
              WHERE manifest_id IN ({ids})",
             &ids,
+            usize::MAX,
             |row| {
                 Ok((
                     row.get::<_, String>(1)?,
@@ -64,6 +66,7 @@ impl NativeScmReader<'_> {
             "SELECT manifest_id, ordinal, chunk_id, byte_offset, byte_length \
              FROM file_manifest_chunks WHERE manifest_id IN ({ids})",
             &ids,
+            usize::MAX,
             |row| {
                 Ok((
                     row.get::<_, u64>(1)?,
