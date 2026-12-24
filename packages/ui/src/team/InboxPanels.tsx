@@ -65,7 +65,7 @@ export function InvitationInbox({
     <div className="team-panel team-panel--narrow">
       {task.error && <Banner tone="danger">{task.error}</Banner>}
       {!items ? (
-        <Loading label="Lecture des invitations…" />
+        !task.error && <Loading label="Lecture des invitations…" />
       ) : !items.length ? (
         <EmptyState icon={<Mail size={22} />} title="Aucune invitation">
           Quand un administrateur vous invite à un projet, l’invitation apparaît ici. Aucun courriel n’est envoyé.
@@ -231,7 +231,7 @@ export function ProjectActivity({
       </div>
       {task.error && <Banner tone="danger">{task.error}</Banner>}
       {!items ? (
-        <Loading label="Lecture de l’activité…" />
+        !task.error && <Loading label="Lecture de l’activité…" />
       ) : !items.length ? (
         <EmptyState icon={<Activity size={22} />} title="Aucun événement">
           Les revues, validations et changements d’accès de ce projet apparaîtront ici.

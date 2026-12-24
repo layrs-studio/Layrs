@@ -49,7 +49,7 @@ export function TokensPanel({
     <div className="team-panel">
       {task.error && <Banner tone="danger">{task.error}</Banner>}
       {!tokens ? (
-        <Loading label="Lecture des sessions…" />
+        !task.error && <Loading label="Lecture des sessions…" />
       ) : !tokens.length ? (
         <EmptyState compact icon={<KeyRound size={22} />} title="Aucune session enregistrée" />
       ) : (

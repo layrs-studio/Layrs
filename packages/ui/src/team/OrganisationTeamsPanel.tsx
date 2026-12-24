@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { TeamRole, TeamTransport } from "./types";
 import { teamRoles } from "./types";
-import { isForbidden } from "./errors";
+import { describeError, isForbidden } from "./errors";
 
 type Person = { principalId: string; displayName: string };
 type OrganisationTeam = {
@@ -35,7 +35,7 @@ export function OrganisationTeamsPanel({ scope, administration, onChanged }: { s
     } catch (cause) {
       if (generation.current !== live) return;
       if (isForbidden(cause)) setVisible(false);
-      else setError(String(cause));
+      else setError(describeError(cause, "Les équipes de l’organisation n’ont pas pu être lues."));
     }
   }
   useEffect(() => {
@@ -60,7 +60,7 @@ export function OrganisationTeamsPanel({ scope, administration, onChanged }: { s
       if (generation.current === live) onChanged?.();
       setNotice(success);
     } catch (cause) {
-      if (generation.current === live) setError(String(cause));
+      if (generation.current === live) setError(describeError(cause));
     } finally {
       if (generation.current === live) setBusy(false);
     }
@@ -72,7 +72,7 @@ export function OrganisationTeamsPanel({ scope, administration, onChanged }: { s
     <p className="team-muted">Une équipe se compose au niveau de l’organisation. Son rôle est attribué séparément dans chaque projet.</p>
     {error && <p role="alert" className="native-error">{error}</p>}
     {notice && <p role="status">{notice}</p>}
-    {!catalogue ? <p>Chargement des équipes…</p> : <>
+    {!catalogue ? !error && <p>Chargement des équipes…</p> : <>
       {catalogue.canManageDirectory && <button type="button" disabled={busy} onClick={() => { retry.current = null; setEditor({ team: null, name: "", members: [] }); }}>Créer une équipe de l’organisation</button>}
       {catalogue.teams.length === 0 && <p>Aucune équipe dans cette organisation.</p>}
       <div className="team-cards">{catalogue.teams.map(team => <article className="team-card" key={team.teamId}>

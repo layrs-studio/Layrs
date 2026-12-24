@@ -62,7 +62,7 @@ export function AccountsPanel({ scope, administration, selfId }: { scope: string
       {task.error && <Banner tone="danger">{task.error}</Banner>}
       {more && <Banner tone="info">Seuls les 256 premiers comptes sont listés.</Banner>}
       {!accounts ? (
-        <Loading label="Lecture des comptes…" />
+        !task.error && <Loading label="Lecture des comptes…" />
       ) : (
         <>
           {accounts.length > 8 && <TextField label="Rechercher un compte" hideLabel placeholder="Rechercher par nom…" value={query} onChange={(event) => setQuery(event.target.value)} />}
@@ -208,7 +208,7 @@ export function ServiceAccountsPanel({ scope, administration }: { scope: string;
       </div>
       {task.error && <Banner tone="danger">{task.error}</Banner>}
       {!accounts ? (
-        <Loading label="Lecture des comptes de service…" />
+        !task.error && <Loading label="Lecture des comptes de service…" />
       ) : !services.length ? (
         <EmptyState compact icon={<Bot size={22} />} title="Aucun compte de service" />
       ) : (

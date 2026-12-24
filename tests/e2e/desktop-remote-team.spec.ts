@@ -4,6 +4,7 @@ import { hash, installWorkStub, projectPath, remoteActions } from "./fixtures/de
 
 const policyModule = `/@fs/${resolve("packages/ui/src/team/PolicyChangeDialog.tsx").replaceAll("\\", "/")}`;
 const policyHarnessModule = `/@fs/${resolve("tests/e2e/fixtures/desktopPolicyReplayHarness.tsx").replaceAll("\\", "/")}`;
+const teamPanelsHarnessModule = `/@fs/${resolve("tests/e2e/fixtures/teamPanelsHarness.tsx").replaceAll("\\", "/")}`;
 const scopedReviewsHarnessModule = `/@fs/${resolve("tests/e2e/fixtures/scopedReviewsHarness.tsx").replaceAll("\\", "/")}`;
 
 declare global {
@@ -252,4 +253,16 @@ test("a confirmed scoped review comment is not offered again when rereading the 
   await expect(reviews.getByLabel("Commentaire")).toHaveValue("");
   await expect(reviews.getByRole("button", { name: "Commenter" })).toBeDisabled();
   expect((await reviewActs(page)).map((command) => command.request?.body)).toEqual(["Relu"]);
+});
+
+test("a panel whose read failed says so, without loading for ever or claiming to be empty", async ({ page }) => {
+  await page.goto(projectPath("team"));
+  await page.evaluate(async (moduleUrl) => {
+    const host = document.body.appendChild(document.createElement("div"));
+    host.id = "team-panels";
+    (await import(/* @vite-ignore */ moduleUrl)).mountFailingPanels(host);
+  }, teamPanelsHarnessModule);
+  const host = page.locator("#team-panels");
+  await expect(host.getByText(/n’ont pas pu être lue?s|n’a pas pu être lue/)).toHaveCount(11);
+  await expect(host.getByText(/^(Lecture|Chargement) de|^Aucun chemin|^Aucune (équipe|protection)/)).toHaveCount(0);
 });

@@ -179,8 +179,8 @@ export function ProtectionsPanel({
         ))}
       </SelectField>
       {task.error && <Banner tone="danger">{task.error}</Banner>}
-      {task.pending === "load" && loadedFor !== layerId ? (
-        <Loading label="Lecture de la protection…" />
+      {loadedFor !== layerId ? (
+        !task.error && <Loading label="Lecture de la protection…" />
       ) : (
         <>
           <Card className="settings-card">

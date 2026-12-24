@@ -98,7 +98,7 @@ export function WebhooksPanel({
       </div>
       {task.error && <Banner tone="danger">{task.error}</Banner>}
       {!hooks ? (
-        <Loading label="Lecture des webhooks…" />
+        !task.error && <Loading label="Lecture des webhooks…" />
       ) : !hooks.length ? (
         <EmptyState compact icon={<WebhookIcon size={22} />} title="Aucun webhook">
           Ajoutez une destination pour prévenir un outil externe des revues, validations ou changements d’accès.
@@ -316,7 +316,7 @@ function Deliveries({ hook, onClose, administration }: { hook: Webhook | null; o
       </div>
       {error && <Banner tone="danger">{error}</Banner>}
       {!items ? (
-        <Loading label="Lecture des livraisons…" />
+        !error && <Loading label="Lecture des livraisons…" />
       ) : !items.length ? (
         <p className="team-muted">Aucune livraison pour le moment.</p>
       ) : (

@@ -61,9 +61,11 @@ export function TeamsPanel({
         </Button>
       </div>
       {!teams.length ? (
-        <EmptyState compact icon={<Users size={22} />} title="Aucune équipe dans ce projet">
-          {canManage ? "Créez une équipe pour donner le même rôle à plusieurs membres." : "Les administrateurs du projet peuvent créer des équipes."}
-        </EmptyState>
+        !error && (
+          <EmptyState compact icon={<Users size={22} />} title="Aucune équipe dans ce projet">
+            {canManage ? "Créez une équipe pour donner le même rôle à plusieurs membres." : "Les administrateurs du projet peuvent créer des équipes."}
+          </EmptyState>
+        )
       ) : (
         <div className="team-cards">
           {[...active, ...archived].map((team) => (

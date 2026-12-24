@@ -50,7 +50,7 @@ export function AutomationsPanel({
       </p>
       {task.error && <Banner tone="danger">{task.error}</Banner>}
       {!values ? (
-        <Loading label="Lecture des validations…" />
+        !task.error && <Loading label="Lecture des validations…" />
       ) : (
         <ul className="team-list" aria-label="Validations automatiques par Layer">
           {layers.map((layer) => {

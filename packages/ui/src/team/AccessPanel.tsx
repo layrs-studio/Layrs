@@ -337,8 +337,8 @@ export function AccessPanel({
               <span className="access-level access-level--none">{levelIcons.none} Interdit</span>
             </span>
           </div>
-          {!context && task.pending === "context" ? (
-            <Loading label="Lecture des chemins…" />
+          {!context || (stepId && !page) ? (
+            !task.error && <Loading label="Lecture des chemins…" />
           ) : !tree.length ? (
             <EmptyState compact icon={<FileLock size={22} />} title="Aucun chemin publié à afficher">
               Publiez une première capture sur ce Layer pour régler les accès fichier par fichier.
