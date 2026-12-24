@@ -93,13 +93,15 @@ impl NativeWorkspace {
                 "history cursor path differs from query",
             ));
         }
+        // One session: a Step the selector's resolution verified is not read
+        // again by the walk.
+        let store = self.session_store()?;
         let anchor = match cursor {
             Some(c) => c.anchor.clone(),
-            None => self.resolve_step_name(selector)?.step_id,
+            None => self.resolve_step_name_with(&store, selector)?.step_id,
         };
         let offset = cursor.map_or(0, |c| c.offset);
-        let state = self.state()?;
-        let store = self.open_store()?;
+        let state = self.state_with(&store)?;
         let reader = NativeScmReader::new(&store)?;
         let projection = reader
             .observation_projection(state.space.id(), cursor.map(|c| &c.observation_snapshot))?;
@@ -223,10 +225,10 @@ impl NativeWorkspace {
                 "invalid history search or cursor",
             ));
         }
-        let state = self.state()?;
+        let store = self.session_store()?;
+        let state = self.state_with(&store)?;
         let anchor = cursor.map_or_else(|| state.operation.id().clone(), |c| c.anchor.clone());
         let offset = cursor.map_or(0, |c| c.offset);
-        let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
         let mut pending = vec![anchor.clone()];
         let mut visited = BTreeSet::new();

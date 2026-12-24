@@ -133,11 +133,11 @@ impl NativeWorkspace {
         capture: bool,
     ) -> Result<NativeRewritePlan> {
         self.prepare_or_validate_checkout(capture)?;
-        let state = self.state()?;
+        let store = self.open_store()?;
+        let state = self.state_with(&store)?;
         let layer = active_layer(&state)?;
         let target = base_step(&state)?;
         let limits = GraphMergeLimits::default();
-        let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
         let mut input = merge::load_objects(
             &reader,
@@ -256,11 +256,11 @@ impl NativeWorkspace {
     }
     fn squash(&self, first: &StepId, capture: bool) -> Result<NativeRewritePlan> {
         self.prepare_or_validate_checkout(capture)?;
-        let state = self.state()?;
+        let store = self.open_store()?;
+        let state = self.state_with(&store)?;
         let layer = active_layer(&state)?;
         let target = base_step(&state)?;
         let limits = GraphMergeLimits::default();
-        let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
         let input = merge::load_objects(
             &reader,

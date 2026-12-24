@@ -20,6 +20,15 @@ impl NativeWorkspace {
     /// Exact Step ID, or an explicitly typed visible name. No prefix matching
     /// and no precedence that might silently pick one kind of reference.
     pub fn resolve_step_name(&self, input: &str) -> Result<ResolvedStep> {
+        self.resolve_step_name_with(&*self.session_store()?, input)
+    }
+
+    /// `resolve_step_name` on an already open Store.
+    pub(super) fn resolve_step_name_with(
+        &self,
+        store: &layrs_store_local::scm_v1::NativeStoreOpen,
+        input: &str,
+    ) -> Result<ResolvedStep> {
         let selector = if let Some(name) = input.strip_prefix("@layer:") {
             StepSelector::Layer {
                 reference: ReferenceSelector::Name(name.into()),
@@ -32,9 +41,8 @@ impl NativeWorkspace {
         } else {
             StepSelector::Step(StepId::parse(input)?)
         };
-        let store = self.session_store()?;
         self.client()
-            .resolve_step_with(&store, self.worktree_id(), &selector, 100_000)
+            .resolve_step_with(store, self.worktree_id(), &selector, 100_000)
     }
 }
 

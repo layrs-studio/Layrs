@@ -850,7 +850,7 @@ impl NativeWorkspace {
     /// Walks Operation ancestry, preserving concurrent parents up to the requested
     /// display limit. Missing/cross-Space ancestors remain explicit errors.
     pub fn operations(&self, limit: usize) -> Result<Vec<Operation>> {
-        let store = self.open_store()?;
+        let store = self.session_store()?;
         let reader = NativeScmReader::new(&store)?;
         let worktree = reader
             .get_worktree(&self.worktree_id)?

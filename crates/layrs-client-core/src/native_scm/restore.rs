@@ -476,12 +476,23 @@ impl NativeWorkspace {
         step: &StepId,
         selected: Option<&BTreeSet<String>>,
     ) -> Result<Vec<CheckoutEntry>> {
-        let state = self.state()?;
-        let store = self.open_store()?;
+        let store = self.session_store()?;
+        let state = self.state_with(&store)?;
+        self.read_step_files_with(&store, state.space.id(), step, selected)
+    }
+
+    /// `read_step_files_selected` in a known `space`, on an open Store.
+    pub(super) fn read_step_files_with(
+        &self,
+        store: &layrs_store_local::scm_v1::NativeStoreOpen,
+        space: &SpaceId,
+        step: &StepId,
+        selected: Option<&BTreeSet<String>>,
+    ) -> Result<Vec<CheckoutEntry>> {
         // Content is read from a verified copy: one readable pack suffices
         // (council s17, B1a).
-        let reader = NativeScmReader::new(&store)?.with_positive_evidence();
-        if !reader.object_admitted_to_space(&StoreObjectId::Step(step.clone()), state.space.id())? {
+        let reader = NativeScmReader::new(store)?.with_positive_evidence();
+        if !reader.object_admitted_to_space(&StoreObjectId::Step(step.clone()), space)? {
             // Beside an unreadable pack it may be there, unreadable: never
             // "not admitted" then (council s18 r3).
             return Err(

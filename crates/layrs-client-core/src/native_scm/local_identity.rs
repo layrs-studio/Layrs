@@ -4,7 +4,7 @@ pub use layrs_store_local::scm_v1::LocalIdentity;
 
 impl NativeWorkspace {
     pub fn local_identity(&self) -> Result<Option<LocalIdentity>> {
-        let store = self.open_store()?;
+        let store = self.session_store()?;
         Ok(layrs_store_local::scm_v1::local_identity(&store)?)
     }
 

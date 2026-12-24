@@ -210,17 +210,28 @@ pub fn try_run(cli: &Cli) -> Option<Result<Rendered, CliError>> {
     let discover_span = layrs_store_local::perf::span("cli.discover");
     // `status` is read-only: it continues in the session discovery opened,
     // and so do the reads a `step` makes before reading the folder (it
-    // releases the session before its scan and its write). Any other
-    // command releases it at once (it may write).
-    let discovered = if matches!(
-        cli.command,
-        CliCommand::Status { .. } | CliCommand::Step { full: false }
-    ) {
-        NativeWorkspace::discover_session(&root)
-            .map(|(workspace, store, state)| (workspace, Some((store, state))))
-    } else {
-        NativeWorkspace::discover(&root).map(|workspace| (workspace, None))
-    };
+    // releases the session before its scan and its write), and every query
+    // below, whose Workspace holds that session. Any other command releases
+    // it at once (it may write).
+    let discovered = NativeWorkspace::discover_session(&root).map(|(workspace, store, state)| {
+        let opening = match &cli.command {
+            CliCommand::Status { .. } | CliCommand::Step { full: false } => Some((store, state)),
+            CliCommand::Timeline { .. }
+            | CliCommand::Layers
+            | CliCommand::Markers
+            | CliCommand::Releases
+            | CliCommand::History { .. }
+            | CliCommand::OperationHistory { .. }
+            | CliCommand::LocalIdentity { actor: None, .. }
+            | CliCommand::Diff { .. }
+            | CliCommand::Rewrite { preview: true, .. } => {
+                workspace.adopt_session(store);
+                None
+            }
+            _ => None,
+        };
+        (workspace, opening)
+    });
     drop(discover_span);
     let (workspace, mut opening) = match discovered {
         Ok(discovered) => discovered,

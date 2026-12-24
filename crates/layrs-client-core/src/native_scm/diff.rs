@@ -181,7 +181,7 @@ impl NativeWorkspace {
     ) -> Result<Option<Vec<NativeFileChange>>> {
         let span = layrs_store_local::perf::span("dirty.base_state");
         let (base, state, before, indexed) = {
-            let store = self.open_store()?;
+            let store = self.session_store()?;
             let base = self
                 .client()
                 .capture_base_with(&store, self.worktree_id())?;
@@ -197,6 +197,8 @@ impl NativeWorkspace {
             (base, state, before, indexed)
         };
         drop(span);
+        // No Store lock is held while the folder is read.
+        self.release_session();
         self.working_changes_from(
             trust_index,
             details,
@@ -369,22 +371,7 @@ impl NativeWorkspace {
             return Ok(None);
         }
         if small_projection(&before, &after) {
-            // Only paths whose projection differs can produce diff lines; read
-            // (and verify) base content for those alone, not the whole Step.
-            let prior: std::collections::BTreeMap<_, _> = before
-                .iter()
-                .map(|e| (e.path.as_str(), &e.content))
-                .collect();
-            let next: std::collections::BTreeMap<_, _> = after
-                .iter()
-                .map(|e| (e.path.as_str(), &e.content))
-                .collect();
-            let changed: std::collections::BTreeSet<String> = prior
-                .keys()
-                .chain(next.keys())
-                .filter(|path| prior.get(*path) != next.get(*path))
-                .map(|path| (*path).to_owned())
-                .collect();
+            let changed = changed_paths(&before, &after);
             let old = self.read_step_files_selected(&base_step(state)?, Some(&changed))?;
             // Current bytes of the changed paths only, each proven equal to
             // the projection just observed (otherwise the folder moved on).
@@ -401,21 +388,23 @@ impl NativeWorkspace {
         step: &StepId,
         parent: Option<&StepId>,
     ) -> Result<Vec<NativeFileChange>> {
-        let target_step = step;
-        let after = self.read_step_projection(step)?;
-        let store = self.open_store()?;
-        let reader = NativeScmReader::new(&store)?;
-        let step = reader
+        let store = self.session_store()?;
+        let state = self.state_with(&store)?;
+        let space = state.space.id();
+        let after = self.read_step_projection_with(&store, space, step)?;
+        let parents = NativeScmReader::new(&store)?
             .get_step(step)?
-            .ok_or(NativeClientError::Missing("Step"))?;
+            .ok_or(NativeClientError::Missing("Step"))?
+            .parent_step_ids()
+            .to_vec();
         let selected = match parent {
-            Some(parent) if step.parent_step_ids().contains(parent) => Some(parent),
+            Some(parent) if parents.contains(parent) => Some(parent),
             Some(_) => {
                 return Err(NativeClientError::InvalidState(
                     "selected base is not a Step parent",
                 ));
             }
-            None => match step.parent_step_ids() {
+            None => match parents.as_slice() {
                 [] => None,
                 [single] => Some(single),
                 _ => {
@@ -425,19 +414,39 @@ impl NativeWorkspace {
                 }
             },
         };
-        let before = selected
-            .map(|p| self.read_step_projection(p))
-            .transpose()?
-            .unwrap_or_default();
+        let before = match selected {
+            Some(parent) => self.read_step_projection_with(&store, space, parent)?,
+            None => Vec::new(),
+        };
         if small_projection(&before, &after) {
-            let old = selected
-                .map(|p| self.read_step_files(p))
-                .transpose()?
-                .unwrap_or_default();
-            return Ok(diff_entries(&old, &self.read_step_files(target_step)?));
+            let changed = changed_paths(&before, &after);
+            let files = |step| self.read_step_files_with(&store, space, step, Some(&changed));
+            let old = selected.map(files).transpose()?.unwrap_or_default();
+            return Ok(diff_entries(&old, &files(step)?));
         }
         Ok(diff_projection_entries(&before, &after))
     }
+}
+
+/// The paths whose projections differ: only they can produce a diff, so only
+/// their content is read (and verified).
+fn changed_paths(
+    before: &[CheckoutProjectionEntry],
+    after: &[CheckoutProjectionEntry],
+) -> std::collections::BTreeSet<String> {
+    let contents = |entries: &'_ [CheckoutProjectionEntry]| -> std::collections::BTreeMap<_, _> {
+        entries
+            .iter()
+            .map(|entry| (entry.path.clone(), entry.content.clone()))
+            .collect()
+    };
+    let (prior, next) = (contents(before), contents(after));
+    prior
+        .keys()
+        .chain(next.keys())
+        .filter(|path| prior.get(*path) != next.get(*path))
+        .cloned()
+        .collect()
 }
 
 /// Reads the changed paths of `after` from the checkout, each verified against

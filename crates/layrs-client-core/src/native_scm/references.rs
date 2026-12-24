@@ -142,8 +142,8 @@ impl NativeWorkspace {
     }
 
     pub fn markers(&self) -> Result<Vec<Marker>> {
-        let state = self.state()?;
-        let store = self.open_store()?;
+        let store = self.session_store()?;
+        let state = self.state_with(&store)?;
         let reader = NativeScmReader::new(&store)?;
         state
             .view
@@ -158,8 +158,8 @@ impl NativeWorkspace {
     }
 
     pub fn releases(&self) -> Result<Vec<Release>> {
-        let state = self.state()?;
-        let store = self.open_store()?;
+        let store = self.session_store()?;
+        let state = self.state_with(&store)?;
         let reader = NativeScmReader::new(&store)?;
         state
             .view
