@@ -185,12 +185,12 @@ pub(super) fn write(
     // bytes follow the checkout durability contract of `materialize`).
     {
         let _span = crate::perf::span("fresh.sync");
-        sync_all(
-            written
-                .directories
-                .values()
-                .chain(std::iter::once(&checkout)),
-        )?;
+        let directories: Vec<_> = written
+            .directories
+            .values()
+            .chain(std::iter::once(&checkout))
+            .collect();
+        in_parallel(&directories, &|directory| directory.sync())?;
     }
     let leases = prepare_and_claim(fresh, &top, serde_json::json!({"fresh": true}))?;
     let mut lease = LeaseKeeper::new(
@@ -418,13 +418,11 @@ fn verify(
 ) -> io::Result<Vec<(String, super::super::change_index::IndexEntry)>> {
     let changed =
         || error("the new Worktree folder changed while it was written; it is kept for recovery");
-    let mut proven = Vec::with_capacity(written.files.len());
-    for (folder, expected) in &written.children {
-        tick()?;
+    let verify_folder = |(folder, expected): &(&String, &BTreeSet<String>)| {
         let (handle, disk) = if folder.is_empty() {
             (checkout, root.to_path_buf())
         } else {
-            (&written.directories[folder], root.join(folder))
+            (&written.directories[*folder], root.join(folder))
         };
         handle.verify_path_identity()?;
         let mut listed = BTreeMap::new();
@@ -444,6 +442,7 @@ fn verify(
         if !listed.keys().eq(expected.iter()) {
             return Err(changed());
         }
+        let mut proven = Vec::with_capacity(listed.len());
         for (name, metadata) in &listed {
             let path = if folder.is_empty() {
                 name.clone()
@@ -480,6 +479,14 @@ fn verify(
                 },
             ));
         }
+        Ok(proven)
+    };
+    let mut proven = Vec::with_capacity(written.files.len());
+    let folders: Vec<_> = written.children.iter().collect();
+    // The lease is renewed between two groups of folders.
+    for group in folders.chunks(1024) {
+        tick()?;
+        proven.extend(in_parallel(group, &verify_folder)?.into_iter().flatten());
     }
     if proven.len() != written.files.len() {
         return Err(changed());
@@ -487,24 +494,32 @@ fn verify(
     Ok(proven)
 }
 
-/// Syncs every directory, a few at a time.
-fn sync_all<'a>(directories: impl Iterator<Item = &'a PinnedDirectory>) -> io::Result<()> {
-    let directories: Vec<&PinnedDirectory> = directories.collect();
+/// What `work` makes of every item, in order, a few at a time; the first
+/// failure in that order.
+pub(super) fn in_parallel<I: Sync, T: Send>(
+    items: &[I],
+    work: &(dyn Fn(&I) -> io::Result<T> + Sync),
+) -> io::Result<Vec<T>> {
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .clamp(1, 8)
-        .min(directories.len().max(1));
-    let per = directories.len().div_ceil(threads).max(1);
+        .min(items.len());
+    if threads <= 1 {
+        return items.iter().map(work).collect();
+    }
     std::thread::scope(|scope| {
-        let workers: Vec<_> = directories
-            .chunks(per)
-            .map(|chunk| scope.spawn(move || chunk.iter().try_for_each(|d| d.sync())))
+        let workers: Vec<_> = items
+            .chunks(items.len().div_ceil(threads))
+            .map(|chunk| scope.spawn(move || chunk.iter().map(work).collect()))
             .collect();
-        workers.into_iter().try_for_each(|worker| {
-            worker
+        let mut done = Vec::with_capacity(items.len());
+        for worker in workers {
+            let chunk: io::Result<Vec<T>> = worker
                 .join()
-                .map_err(|_| error("directory sync worker panicked"))?
-        })
+                .map_err(|_| error("checkout worker panicked"))?;
+            done.extend(chunk?);
+        }
+        Ok(done)
     })
 }
 
