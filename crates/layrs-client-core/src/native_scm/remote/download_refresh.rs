@@ -1,12 +1,16 @@
 //! Exact-authority capability renewal; never refresh a different epoch or closure.
 use super::download::local::Admitted;
-use super::overlap::{overlapped, IN_FLIGHT};
+use super::overlap::overlapped;
 use super::*;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 const CLAIM_BATCH: usize = 32;
-/// What one capability weighs in a plan.
+/// Objects a plan may name.
+const PLAN_OBJECTS: u16 = 10_000;
+/// Objects a plan may name when others are asked for beside it: its length is
+/// known before it arrives. A batch that names more gets its plan in its turn.
+const SHARED_PLAN_OBJECTS: u16 = 128;
+/// What one of them weighs in a plan.
 const CAPABILITY_BYTES: u64 = 2048;
 /// Objects one Store session reads before the requests for the others.
 const DOWNLOAD_WINDOW: usize = 64;
@@ -39,26 +43,24 @@ impl NativeRemote {
         mut visit: impl FnMut(CanonicalObject) -> RemoteResult<()>,
     ) -> RemoteResult<()> {
         let mut requested = BTreeSet::new();
-        // A plan names every chunk of its Files: the first goes alone, and the
-        // others are taken to be as long as the longest so far.
-        let longest = AtomicU64::new(0);
+        let batches: Vec<_> = claims.chunks(CLAIM_BATCH).collect();
+        let most = match batches.len() {
+            1 => PLAN_OBJECTS,
+            _ => SHARED_PLAN_OBJECTS,
+        };
         overlapped(
             self.transfer_timeout,
-            &claims.chunks(CLAIM_BATCH).collect::<Vec<_>>(),
-            |_| match longest.load(Ordering::Relaxed) {
-                0 => IN_FLIGHT,
-                bytes => bytes,
-            },
+            &batches,
+            |_| u64::from(most) * CAPABILITY_BYTES,
             |claims| {
-                let plans = self.complete_plans(binding, claims)?;
-                let named = plans
-                    .iter()
-                    .map(|(_, plan)| plan.download_capabilities.len());
-                let bytes = named.sum::<usize>() as u64 * CAPABILITY_BYTES;
-                longest.fetch_max(bytes, Ordering::Relaxed);
-                Ok(plans)
+                let plan = self.fetch_batch_plan(binding, claims, self.transfer_timeout, most)?;
+                Ok((*claims, plan))
             },
-            |plans| {
+            |(claims, plan)| {
+                let plans = match plan {
+                    BatchPlan::Ready(plan) => vec![(claims, plan)],
+                    BatchPlan::Split => self.complete_plans(binding, claims)?,
+                };
                 plans.into_iter().try_for_each(|(claims, plan)| {
                     let mut caps = plan.download_capabilities.clone();
                     caps.retain(|cap| {
@@ -80,17 +82,7 @@ impl NativeRemote {
         let mut pending = vec![claims];
         let mut complete = Vec::new();
         while let Some(claims) = pending.pop() {
-            let plan = match self.fetch_batch_plan(binding, claims, self.transfer_timeout) {
-                // The server also bounds the complete persisted snapshot, so a
-                // batch may exceed that limit before it can return a page.
-                Err(NativeRemoteError::Service { status: 413, code })
-                    if code == "payload_too_large" && claims.len() > 1 =>
-                {
-                    BatchPlan::Split
-                }
-                result => result?,
-            };
-            match plan {
+            match self.fetch_batch_plan(binding, claims, self.transfer_timeout, PLAN_OBJECTS)? {
                 BatchPlan::Ready(plan) => complete.push((claims, plan)),
                 BatchPlan::Split => {
                     let (left, right) = claims.split_at(claims.len() / 2);
@@ -162,7 +154,7 @@ impl NativeRemote {
             };
             let mut held = held.into_iter();
             overlapped(
-                self.transfer_timeout,
+                self.transfer_timeout.min(download::REQUEST_TIMEOUT),
                 &jobs,
                 |(_, cap)| cap.descriptor.encoded_byte_len,
                 |(key, cap)| {
@@ -172,7 +164,7 @@ impl NativeRemote {
                         let mut next = current(&active, key)?;
                         if next.token == used {
                             let BatchPlan::Ready(renewed) =
-                                self.fetch_batch_plan(binding, claims, remaining)?
+                                self.fetch_batch_plan(binding, claims, remaining, PLAN_OBJECTS)?
                             else {
                                 return Err(NativeRemoteError::Invalid(
                                     "download renewal changed authority or object closure",
@@ -205,7 +197,7 @@ impl NativeRemote {
         timeout: Duration,
     ) -> RemoteResult<FetchPlanResponse> {
         let BatchPlan::Ready(plan) =
-            self.fetch_batch_plan(binding, std::slice::from_ref(claim), timeout)?
+            self.fetch_batch_plan(binding, std::slice::from_ref(claim), timeout, PLAN_OBJECTS)?
         else {
             return Err(NativeRemoteError::Invalid("incomplete single fetch claim"));
         };
@@ -217,6 +209,7 @@ impl NativeRemote {
         binding: &Binding,
         claims: &[FetchClaim],
         timeout: Duration,
+        max_objects: u16,
     ) -> RemoteResult<BatchPlan> {
         if claims.is_empty() || claims.len() > CLAIM_BATCH {
             return Err(NativeRemoteError::Invalid(
@@ -231,10 +224,10 @@ impl NativeRemote {
             request_id: new_request_id(),
             claims: claims.to_vec(),
             page_cursor: Nullable::null(),
-            max_objects: 10_000,
+            max_objects,
         };
         self.transfer_check()?;
-        let plan: FetchPlanResponse = self.transfer_result(
+        let plan = self.transfer_result::<FetchPlanResponse>(
             self.http
                 .post(self.url(&format!("v3/spaces/{}/fetch-plans", binding.space_id))?)
                 .bearer_auth(&self.token)
@@ -243,7 +236,19 @@ impl NativeRemote {
                 .send()
                 .map_err(NativeRemoteError::from)
                 .and_then(json),
-        )?;
+        );
+        let plan = match plan {
+            // The server also bounds the complete persisted snapshot, so a
+            // batch may exceed that limit before it can return a page; one
+            // claim may exceed a smaller page.
+            Err(NativeRemoteError::Service { status: 413, code })
+                if code == "payload_too_large"
+                    && (claims.len() > 1 || max_objects < PLAN_OBJECTS) =>
+            {
+                return Ok(BatchPlan::Split)
+            }
+            plan => plan?,
+        };
         plan.validate_v3()
             .map_err(|_| NativeRemoteError::Invalid("invalid fetch plan"))?;
         if plan.space_id != binding.space_id

@@ -113,16 +113,21 @@ const SOON: Duration = Duration::from_secs(20);
 #[test]
 fn uploads_that_share_a_slow_link_end_within_the_timeout_of_one() {
     const MIB: usize = 1024 * 1024;
-    let bytes = (0..18 * MIB).map(|n| (n / MIB) as u8).collect();
-    // 16 of these chunks take 2.4 s together: more than one may.
-    let timeout = Duration::from_millis(1500);
-    let (sent, server, objects) = upload_all([bytes], timeout, |_, _, request| {
-        std::thread::sleep(Duration::from_millis(150) * request.body.len() as u32 / MIB as u32);
-        None
-    });
-    sent.unwrap();
-    let server = server.lock().unwrap();
-    assert_eq!((server.held.len(), server.plans), (objects, 3));
+    let large = vec![(0..18 * MIB).map(|n| (n / MIB) as u8).collect()];
+    let small = (0..20).map(|n| vec![n; 8 * 1024]).collect();
+    // 16 of these chunks take 2.4 s together, or 3.2 s: more than one may.
+    for (files, timeout, bytes_per_ms) in [(large, 1500, MIB / 150), (small, 2000, 40)] {
+        let files: Vec<Vec<u8>> = files;
+        let carry = move |_: &NativeWorkspace, _: &Server, request: &Request| {
+            let ms = request.body.len() / bytes_per_ms;
+            std::thread::sleep(Duration::from_millis(ms as u64));
+            None
+        };
+        let (sent, server, objects) = upload_all(files, Duration::from_millis(timeout), carry);
+        sent.unwrap();
+        let server = server.lock().unwrap();
+        assert_eq!((server.held.len(), server.plans), (objects, 3));
+    }
 }
 
 #[test]

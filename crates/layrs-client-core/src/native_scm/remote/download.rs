@@ -6,6 +6,7 @@ use std::time::Instant;
 const SEGMENT_BYTES: u64 = 1024 * 1024;
 const MAX_FAILURES: usize = 3;
 const OBJECT_DEADLINE: Duration = Duration::from_secs(120);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[path = "download_local.rs"]
 pub(super) mod local;
@@ -49,7 +50,7 @@ impl NativeRemote {
                 .http
                 .get(self.transfer_url(&cap.download_url)?)
                 .bearer_auth(&cap.token)
-                .timeout(remaining.min(Duration::from_secs(30)));
+                .timeout(remaining.min(REQUEST_TIMEOUT));
             if ranged {
                 request = request.header(
                     reqwest::header::RANGE,

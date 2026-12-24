@@ -5,14 +5,18 @@ use std::time::Instant;
 
 /// Requests one client keeps in flight.
 const TRANSFERS: usize = 16;
-/// Bytes they carry together at first, for each to end within its own timeout
-/// on a slow link. A larger object goes alone.
-pub(super) const IN_FLIGHT: u64 = 2 * 1024 * 1024;
+/// Bytes they carry together at first when each has two minutes, and in
+/// proportion to another timeout: each then ends within its own on a slow link,
+/// which a receive shares between its plans and the objects they name. A larger
+/// object goes alone.
+const IN_FLIGHT: u64 = 1024 * 1024;
 /// Bytes they carry together once the link has shown it is quick.
 const MOST_IN_FLIGHT: u64 = 6 * 1024 * 1024;
 
 /// What a link carries. Jobs start in their order.
 struct Link {
+    /// Bytes carried together until the link has shown it is quick.
+    least: u64,
     /// How soon a transfer ends when there is room for more bytes.
     quick: Duration,
     state: Mutex<Carried>,
@@ -76,7 +80,7 @@ impl Drop for Share<'_> {
             now.bytes -= self.bytes;
             now.most = match self.filled {
                 None => now.most,
-                Some(since) if since.elapsed() > self.link.quick => IN_FLIGHT,
+                Some(since) if since.elapsed() > self.link.quick => self.link.least,
                 Some(_) => (now.most + self.bytes).min(MOST_IN_FLIGHT),
             };
         });
@@ -106,12 +110,14 @@ pub(super) fn overlapped<J: Sync, T: Send>(
         return visit(transfer(job)?);
     }
     let workers = jobs.len().min(TRANSFERS);
+    let least = IN_FLIGHT * timeout.as_millis() as u64 / 120_000;
     let link = Link {
+        least,
         quick: timeout / 30,
         state: Mutex::new(Carried {
             next: 0,
             bytes: 0,
-            most: IN_FLIGHT,
+            most: least,
             closed: false,
         }),
         changed: Condvar::new(),
@@ -188,7 +194,8 @@ mod tests {
         const MIB: u64 = 1024 * 1024;
         let sizes = [1, 1, 1, 7, 1, 1, 1, 1, 9, 9, 1, 1, 1, 1, 1, 1];
         let jobs: Vec<_> = (0..64).map(|job| sizes[job % 16] * MIB).collect();
-        for (timeout, limit) in [(0, IN_FLIGHT), (30, MOST_IN_FLIGHT)] {
+        // Too slow for two at once, then quick.
+        for (timeout, limit) in [(0, 0), (30, MOST_IN_FLIGHT)] {
             let flying = Mutex::new((0, 0));
             let most = Mutex::new(0);
             let fly = |bytes: &u64| {
@@ -212,7 +219,7 @@ mod tests {
             overlapped(Duration::from_secs(timeout), &jobs, |b| *b, fly, visit).unwrap();
             assert_eq!(visited, jobs);
             let most = *most.lock().unwrap();
-            assert!(most <= limit && (limit == IN_FLIGHT || most > IN_FLIGHT));
+            assert!(most <= limit && (limit == 0 || most > IN_FLIGHT));
         }
         // What still waits for room when the first error comes never starts.
         let started = Mutex::new(0);

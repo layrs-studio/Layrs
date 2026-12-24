@@ -13,6 +13,8 @@ struct Counts {
     ranges: Vec<(usize, usize)>,
     download_events: Vec<(u16, DownloadCapability)>,
     plan_claims: Vec<(PlanId, Vec<FetchClaim>)>,
+    /// The objects each plan was allowed, and named.
+    plan_objects: Vec<(u16, usize)>,
 }
 #[derive(Clone, Copy)]
 enum RenewalDrift {
@@ -255,8 +257,10 @@ impl Server {
             if plan.claims.len() > self.snapshot_claims {
                 refused("413 Payload Too Large", "payload_too_large")
             } else {
-                let plan = self.plan(plan, &request.origin);
-                ok(serde_json::to_vec(&plan).unwrap())
+                match self.plan(plan, &request.origin) {
+                    Some(plan) => ok(serde_json::to_vec(&plan).unwrap()),
+                    None => refused("413 Payload Too Large", "payload_too_large"),
+                }
             }
         } else {
             assert_eq!(path, "/v3/transfers/downloads");
@@ -319,7 +323,8 @@ impl Server {
             compression: self.compression,
         }
     }
-    fn plan(&mut self, request: FetchPlanRequest, origin: &str) -> FetchPlanResponse {
+    /// `None`: the first claim alone names more objects than allowed.
+    fn plan(&mut self, request: FetchPlanRequest, origin: &str) -> Option<FetchPlanResponse> {
         self.counts.plans += 1;
         self.counts.claims.extend(request.claims.clone());
         let plan_id = PlanId::parse(format!("plan:{}", self.counts.plans)).unwrap();
@@ -331,7 +336,9 @@ impl Server {
             self.expired_plan = Some(plan_id.clone());
         }
         let mut plan = empty_plan(&self.bootstrap, &request, plan_id.clone());
-        for claim in request.claims.iter().take(self.page_claims) {
+        let most = usize::from(request.max_objects);
+        let mut page_claims = self.page_claims;
+        for (index, claim) in request.claims.iter().enumerate().take(page_claims) {
             if matches!(claim, FetchClaim::File { repo_path, .. } if self.deny_path.as_deref() == Some(repo_path.as_str()))
             {
                 plan.denied_claims.push(DeniedClaim {
@@ -363,6 +370,11 @@ impl Server {
                 }
                 _ => panic!("unsupported fixture claim"),
             };
+            if plan.download_capabilities.len() + descriptors.len() > most {
+                plan.file_manifest_selections.truncate(index);
+                page_claims = index;
+                break;
+            }
             for descriptor in descriptors {
                 let token = format!("fixture-download-capability-token-{}", self.caps.len());
                 let mut cap = capability(&plan, claim, descriptor, &token, origin);
@@ -377,7 +389,12 @@ impl Server {
                 plan.download_capabilities.push(cap);
             }
         }
-        if request.claims.len() > self.page_claims {
+        let named = plan.download_capabilities.len();
+        self.counts.plan_objects.push((request.max_objects, named));
+        if page_claims == 0 && self.page_claims != 0 {
+            return None;
+        }
+        if request.claims.len() > page_claims {
             plan.has_more = true;
             plan.next_page_cursor = Nullable::some(Cursor::parse("fixture-next-page").unwrap());
         }
@@ -422,7 +439,7 @@ impl Server {
                 self.caps.insert(cap.token.clone(), cap.clone());
             }
         }
-        plan
+        Some(plan)
     }
 }
 
@@ -645,6 +662,53 @@ fn paginated_batches_split_but_denied_or_incomplete_closures_never_succeed() {
     fixture.state.lock().unwrap().snapshot_claims = usize::MAX;
     fixture.state.lock().unwrap().omit_capability = true;
     assert!(fixture.graph(true).is_err());
+}
+
+#[test]
+fn a_plan_asked_for_beside_others_is_bounded_before_it_arrives() {
+    let fixture = Fixture::new();
+    let bootstrap = fixture.bootstrap();
+    let parts: Vec<_> = (0..150).map(|n| Chunk::new(vec![n; 16]).unwrap()).collect();
+    let chunking = ChunkingDescriptor::deterministic_fixed(16).unwrap();
+    let large = FileManifest::from_chunks(chunking, &parts).unwrap();
+    let parts = parts.into_iter().map(CanonicalObject::ChunkRaw);
+    let objects = by_id(parts.chain([CanonicalObject::FileManifest(large.clone())]));
+    fixture.state.lock().unwrap().objects.extend(objects);
+    let claim = |file_id: &FileId, step_id: &StepId, path: &str| FetchClaim::File {
+        file_id: file_id.clone(),
+        preferred_manifest_ids: vec![],
+        root: AuthorizationRoot::Step {
+            step_id: step_id.clone(),
+        },
+        repo_path: RepoPath::parse(path).unwrap(),
+    };
+    let base = &fixture.workspace.state().unwrap().view.layer_heads()[0].step_ids()[0].clone();
+    let head = &bootstrap.graph_root_step_ids[0];
+    let small = FileId::from_bytes(&vec![1; 32 * 1024]);
+    // A batch of small files, one with a large file, then a large file alone.
+    let mut claims: Vec<_> = (0..2 * 32 - 1)
+        .map(|n| claim(&small, head, &format!("{n:02}.bin")))
+        .collect();
+    claims.push(claim(large.file_id(), base, "large.bin"));
+    claims.push(claim(large.file_id(), head, "large.bin"));
+    let mut visits = 0;
+    let visit = |_| {
+        visits += 1;
+        Ok(())
+    };
+    let admitted = fixture.admitted(&bootstrap);
+    fixture
+        .remote
+        .fetch_visit_from_store(&fixture.binding, &claims, admitted, visit)
+        .unwrap();
+    assert_eq!(visits, 63 * 2 + 151);
+    let plans = fixture.counts().plan_objects;
+    let (alone, beside): (Vec<_>, Vec<_>) = plans.iter().partition(|(most, _)| *most == 10_000);
+    assert_eq!(alone, [(10_000, 31 * 2 + 151), (10_000, 151)]);
+    assert_eq!(beside.len(), 3);
+    assert!(beside
+        .iter()
+        .all(|(most, named)| *named <= 128 && *most == 128));
 }
 
 #[test]
