@@ -127,6 +127,8 @@ export function WorkspaceProvider({ root, children }: { root: string; children: 
   const shown = useRef<Snapshot | null>(null);
   /** `changes` is undefined until a tick has seen the files. */
   const idle = useRef<{ changes?: Snapshot["changes"]; since: number }>({ since: 0 });
+  /** The last snapshot a poll brought or confirmed, and the digest that names it. */
+  const polled = useRef<{ snapshot: Snapshot; digest?: string } | null>(null);
   const mergeDrafts = useRef(new Map<string, unknown>());
 
   const setForeground = useCallback((label: string | null) => {
@@ -262,9 +264,16 @@ export function WorkspaceProvider({ root, children }: { root: string; children: 
       const revision = foregroundRevision.current;
       let capturing = false;
       try {
-        const reply = await nativeWorkspace<Snapshot>(root, { action: "status" });
+        const held = shown.current;
+        const known = (polled.current?.snapshot === held && polled.current?.digest) || "";
+        const reply = await nativeWorkspace<(Snapshot & { digest?: string }) | { unchanged: true }>(root, { action: "status", known });
         if (disposed || revision !== foregroundRevision.current || running.current) return;
-        let next = reuse(shown.current, reply);
+        let next = held!;
+        if (!("unchanged" in reply)) {
+          const { digest, ...answer } = reply;
+          next = reuse(held, answer);
+          polled.current = { snapshot: next, digest };
+        }
         const now = Date.now();
         const own = next.state.view.worktrees.find((w) => w.worktreeId === next.state.worktree.worktreeId);
         const settings = next.state.layers.find((l) => l.layerId === own?.activeLayerId)?.settings;

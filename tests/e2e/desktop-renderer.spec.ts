@@ -6,6 +6,7 @@ type Invocation = { command: string; args?: Record<string, unknown> };
 declare global {
   interface Window {
     __layrsInvocations?: Invocation[];
+    __layrsEdit?: (text: string) => void;
   }
 }
 
@@ -263,6 +264,69 @@ test("shows local changes side by side and captures them", async ({ page }) => {
       .filter((action) => action && action !== "status"),
   );
   expect(actions).toEqual(["capture"]);
+});
+
+test("captures automatically after polls that brought nothing new", async ({ page }) => {
+  await page.clock.install();
+  await page.addInitScript((snapshot) => {
+    const invocations: Invocation[] = [];
+    window.__layrsInvocations = invocations;
+    const settings = { automaticCapture: true, automaticCaptureIdleMs: 2000 };
+    let current = { ...snapshot, state: { ...snapshot.state, layers: [{ ...snapshot.state.layers[0], settings }] } };
+    current.state.view.worktrees[0].status = "ready";
+    let digest = "first";
+    window.__layrsEdit = (text) => {
+      const [change] = current.changes;
+      current = { ...current, changes: [{ ...change, textDiff: [{ op: "insert", text }] }] };
+      digest = text;
+    };
+    window.__TAURI_INTERNALS__ = {
+      invoke: async <T,>(command: string, args?: Record<string, unknown>): Promise<T> => {
+        invocations.push({ command, args });
+        if (command === "native_checkout_kind") return "complete" as T;
+        const request = (args?.request ?? {}) as { action?: string; known?: string };
+        if (command === "native_workspace" && request.action === "captureAutomatic") {
+          current = { ...current, changes: [] };
+          digest = "captured";
+          return current as T;
+        }
+        if (command === "native_workspace" && request.action === "status") {
+          if (request.known === undefined) return current as T;
+          return (request.known === digest ? { unchanged: true, digest } : { ...current, digest }) as T;
+        }
+        throw new Error(`renderer stub: ${command} ${request.action ?? ""}`);
+      },
+    };
+  }, status);
+  const polls = () =>
+    page.evaluate(() =>
+      (window.__layrsInvocations ?? [])
+        .map((call) => call.args?.request as { action: string; known?: string } | undefined)
+        .filter((request) => request !== undefined)
+        .map((request) => [request.action, request.known].filter((part) => part !== undefined).join(":")),
+    );
+  const comparison = page.getByRole("region", { name: "Comparaison" });
+  await page.goto(projectRoute);
+  await expect(comparison.getByText("hello world")).toBeVisible();
+
+  await page.clock.runFor(1500);
+  await page.clock.runFor(1500);
+  await expect.poll(polls).toEqual(["status", "status:", "status:first"]);
+  await expect(comparison.getByText("hello world")).toBeVisible();
+  // An edit is shown, and the quiet period starts again from it.
+  await page.evaluate(() => window.__layrsEdit?.("second"));
+  await page.clock.runFor(1500);
+  await expect(comparison.getByText("second")).toBeVisible();
+  await page.clock.runFor(1500);
+  await expect.poll(polls).toEqual(["status", "status:", "status:first", "status:first", "status:second"]);
+  await page.clock.runFor(1500);
+  await expect.poll(polls).toContain("captureAutomatic");
+  await expect(page.getByText("Votre travail local est capturé dans main")).toBeVisible();
+  // The answer of a capture has no digest: the next poll asks for everything.
+  await page.clock.runFor(1500);
+  await expect.poll(polls).toEqual([
+    "status", "status:", "status:first", "status:first", "status:second", "status:second", "captureAutomatic", "status:",
+  ]);
 });
 
 test("connects Desktop with the device flow, then publishes and cancels from the top-bar panel", async ({ page }) => {

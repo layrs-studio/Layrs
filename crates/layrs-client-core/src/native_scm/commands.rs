@@ -90,7 +90,12 @@ pub enum WorkspaceAction {
     Initialize {
         name: String,
     },
-    Status,
+    /// With `known`, the answer carries a `digest` of itself; when it equals
+    /// `known`, only `{"unchanged":true,"digest":…}` is returned.
+    Status {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known: Option<String>,
+    },
     ListWorktrees,
     CreateWorktree {
         path: String,
@@ -198,6 +203,7 @@ pub fn execute_workspace(root: impl AsRef<Path>, action: WorkspaceAction) -> Res
         WorkspaceAction::Initialize { name } => NativeWorkspace::initialize(&root, name)?,
         _ => NativeWorkspace::open(&root)?,
     };
+    let mut known = None;
     match action {
         WorkspaceAction::ListWorktrees => {
             return Ok(
@@ -432,7 +438,8 @@ pub fn execute_workspace(root: impl AsRef<Path>, action: WorkspaceAction) -> Res
             }
             workspace.apply_rewrite(&plan)?;
         }
-        WorkspaceAction::Initialize { .. } | WorkspaceAction::Status => {}
+        WorkspaceAction::Initialize { .. } => {}
+        WorkspaceAction::Status { known: asked } => known = asked,
         WorkspaceAction::Diagnose => unreachable!("diagnosis runs before normal Store admission"),
         WorkspaceAction::Capture => {
             workspace.capture()?;
@@ -519,20 +526,43 @@ pub fn execute_workspace(root: impl AsRef<Path>, action: WorkspaceAction) -> Res
     }
     let state = workspace.state()?;
     let needs_repair = workspace.needs_repair()?;
-    let changes = if needs_repair {
+    let changed = if needs_repair {
         None
     } else {
-        Some(workspace.working_diff()?)
+        workspace.changed_folder(true)?
     };
     let operations = workspace.operations(200)?;
     let markers = workspace.markers()?;
     let releases = workspace.releases()?;
+    let mut answer = json!({"state":state,"needsRepair":needs_repair,"changes":null,"operations":operations,"markers":markers,"releases":releases});
+    let digest = known
+        .is_some()
+        .then(|| status_digest(&answer, changed.as_ref()))
+        .transpose()?;
+    if digest.is_some() && digest == known {
+        answer = json!({"unchanged":true,"digest":digest});
+    } else {
+        if let Some(folder) = &changed {
+            answer["changes"] = json!(workspace.describe_changes(folder)?);
+        } else if !needs_repair {
+            answer["changes"] = json!([]);
+        }
+        if let Some(digest) = digest {
+            answer["digest"] = json!(digest);
+        }
+    }
     if workspace.state()?.operation.id() != state.operation.id() {
         return Err(NativeClientError::StaleCapture);
     }
-    Ok(
-        json!({"state":state,"needsRepair":needs_repair,"changes":changes,"operations":operations,"markers":markers,"releases":releases}),
-    )
+    Ok(answer)
+}
+
+/// Identifies a whole status answer (its state names the Worktree) before the
+/// changes are described: their summary decides their description.
+fn status_digest(answer: &Value, changed: Option<&super::diff::ChangedFolder>) -> Result<String> {
+    let bytes = serde_json::to_vec(&(answer, changed.map(|folder| folder.summary())))
+        .map_err(|_| NativeClientError::InvalidState("status serialization failed"))?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
 fn replacement(
