@@ -3,6 +3,7 @@ mod git;
 mod git_bridge;
 mod native;
 
+use layrs_client_core::native_scm::{run_detached_maintenance, MAINTENANCE_COMMAND};
 use tauri::{Manager, PhysicalSize, Size};
 
 #[tauri::command]
@@ -51,6 +52,11 @@ fn configure_bundled_lens_worker(app: &tauri::App) -> Result<(), tauri::Error> {
 }
 
 fn main() {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    // Detached maintenance pass (started after a batch found one due): no window.
+    if args.first().map(String::as_str) == Some(MAINTENANCE_COMMAND) {
+        std::process::exit(run_detached_maintenance(&args[1..]));
+    }
     tauri::Builder::default()
         .manage(git_bridge::GitBridgeState::default())
         .setup(|app| {

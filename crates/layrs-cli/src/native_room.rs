@@ -1061,7 +1061,7 @@ fn discard_virtual_folder(path: &Path) -> Result<Option<String>, CliError> {
         // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: outlives this console.
         command.creation_flags(0x0800_0000 | 0x0000_0200);
     }
-    crate::native_vfs::keep_standard_handles_private();
+    layrs_store_local::keep_standard_handles_private();
     if command.spawn().is_err() {
         if layrs_client_core::native_scm::unregister_virtual_room(path).is_err() {
             layrs_client_core::native_scm::unregister_virtual_room(&target).map_err(error)?;
@@ -1192,7 +1192,7 @@ fn purge_aside(aside: &Path, identity: &str) -> Result<Option<String>, CliError>
         // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: outlives this console.
         command.creation_flags(0x0800_0000 | 0x0000_0200);
     }
-    crate::native_vfs::keep_standard_handles_private();
+    layrs_store_local::keep_standard_handles_private();
     if command.spawn().is_err() {
         if purge_dropped(&[aside_text.clone(), identity.to_owned()]) != 0 {
             return Err(CliError::runtime(format!(

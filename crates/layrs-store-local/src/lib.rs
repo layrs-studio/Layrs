@@ -11,7 +11,7 @@ mod lock;
 pub mod perf;
 pub mod projection;
 pub mod scm_v1;
-pub use secure_fs::{private_spool_file, reserve_descriptors};
+pub use secure_fs::{keep_standard_handles_private, private_spool_file, reserve_descriptors};
 mod secure_fs;
 
 /// The CPUs this process may use, asked once: on Linux each question reads

@@ -8,7 +8,7 @@ ignored unless said otherwise.
 | Variable | Effect | Default |
 | --- | --- | --- |
 | `LAYRS_STORE_FORMAT` | Format that `init` creates: `2`, `6`, `7` or `8`. Existing Stores keep theirs. | 5, also for any other value |
-| `LAYRS_AUTO_MAINTENANCE` | `0` starts no detached maintenance after a command | enabled |
+| `LAYRS_AUTO_MAINTENANCE` | `0` starts no detached maintenance, from the CLI or Desktop | enabled |
 | `LAYRS_CAS_INLINE_MAX` | Largest pack kept in SQLite, in bytes. `0`: always a file. At most 1 MiB. | 262144 |
 | `LAYRS_CAS_BATCH_DURABILITY` | `per-object` flushes each object, `coalesced` once per batch | chosen from the volume |
 | `LAYRS_ROOM_WARM_BYTES` | Bytes of small files written when a virtual Room is created. `0`: every file is virtual. | 268435456 |

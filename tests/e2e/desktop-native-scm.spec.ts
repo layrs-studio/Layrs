@@ -1,5 +1,6 @@
 import { expect,test,type Page } from "@playwright/test";
-import { readFile,writeFile,rename } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { readdir,readFile,writeFile,rename } from "node:fs/promises";
 import { resolve } from "node:path";
 import { launchNativeTauriDesktop,makeNativeSpaceFolder } from "./fixtures/nativeTauriDesktop";
 
@@ -281,5 +282,23 @@ test("native SCM Desktop captures, previews and restores through real IPC",async
     await open(page,"Versions","Versions et repères");
     await expect(page.getByRole("heading",{name:"baseline",exact:true})).toBeVisible();
     await page.screenshot({path:testInfo.outputPath("native-workspace.png"),fullPage:true});
+  }finally{await desktop.dispose();}
+});
+
+test("native Desktop starts the maintenance its captures made due",async ({},testInfo)=>{
+  const root=await makeNativeSpaceFolder(testInfo,[{path:"readme.txt",body:"base\n"}]);
+  const desktop=await launchNativeTauriDesktop(testInfo,{visual:false});
+  try {
+    const workspace=(request:Record<string,unknown>)=>desktop.invoke("native_workspace",{root,request});
+    await workspace({action:"initialize",name:"Maintenance"});
+    // Two recent failures: no capture regroups packs itself, only maintenance does.
+    await writeFile(resolve(root,".layrs/metadata/consolidation-failed"),`2 ${Date.now()}\ntest\n`,"utf8");
+    const captures=8;
+    for(let index=0;index<captures;index++){
+      // Each capture writes one pack file: too large and random to be stored inside the metadata.
+      await writeFile(resolve(root,`large-${index}.bin`),randomBytes(400_000));
+      await workspace({action:"capture"});
+    }
+    await expect.poll(async()=>(await readdir(resolve(root,".layrs/objects/packs"))).length,{timeout:30_000}).toBeLessThan(captures);
   }finally{await desktop.dispose();}
 });

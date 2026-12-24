@@ -29,6 +29,11 @@ pub use history::{
 };
 mod local_identity;
 pub use local_identity::LocalIdentity;
+mod maintenance;
+pub use maintenance::{
+    run_detached_maintenance, run_maintenance_passes, start_due_maintenance, MaintenancePasses,
+    MAINTENANCE_COMMAND,
+};
 mod merge;
 mod rewrite;
 pub use rewrite::{NativeRewriteKind, NativeRewritePlan, NativeRewriteSummary};

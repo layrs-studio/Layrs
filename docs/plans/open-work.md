@@ -92,7 +92,6 @@ details in [store-format-8.md](store-format-8.md)):
   is exceeded near 100,000 files.
 - Check the free space before a large write, and decode large binary Trees as a
   stream.
-- Desktop and Studio Web do not start maintenance; only the CLI does.
 - `consolidation_due` counts the skipped packs, so a batch may open the CAS for
   nothing.
 - `OperationDag::from_history` refuses some valid integration orders. Bounded

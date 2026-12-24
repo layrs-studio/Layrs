@@ -280,7 +280,7 @@ pub async fn native_git_bridge(
     state: tauri::State<'_, GitBridgeState>,
 ) -> Result<Value, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || execute(&state, Path::new(&root), request))
+    crate::native::run_blocking(move || execute(&state, Path::new(&root), request))
         .await
         .map_err(error)?
 }

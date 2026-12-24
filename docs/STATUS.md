@@ -22,7 +22,7 @@ pilote humain encadré et critères externes sont dans le
   d'un brouillon antérieur est refusé. Voir les ADR
   [0028](decisions/0028-store-compact.md) et
   [0029](decisions/0029-store-format-8.md).
-- `layrs maintenance` regroupe les packs. La CLI la lance aussi en arrière-plan.
+- `layrs maintenance` regroupe les packs. La CLI et Desktop la lancent aussi en arrière-plan.
 
 ### Espaces de travail
 

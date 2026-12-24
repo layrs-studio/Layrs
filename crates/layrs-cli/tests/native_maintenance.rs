@@ -1,7 +1,7 @@
 mod command;
 
 use command::*;
-use layrs_client_core::native_scm::NativeWorkspace;
+use layrs_client_core::native_scm::{MAINTENANCE_COMMAND, NativeWorkspace};
 use layrs_store_local::scm_v1::compaction::*;
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
@@ -248,7 +248,7 @@ fn format_8_maintenance_rewrites_the_metadata() {
         .current_dir(&checkout)
         .env("LAYRS_STORE_FORMAT", "8")
         .env("LAYRS_AUTO_MAINTENANCE", "0")
-        .arg(layrs_cli::native::MAINTENANCE_COMMAND)
+        .arg(MAINTENANCE_COMMAND)
         .arg(&store)
         .output()
         .unwrap();
@@ -364,10 +364,7 @@ fn format_8_explicit_maintenance_packs_all_into_one_and_trims_projections() {
     }
     let before = projections();
     let detached = Command::new(env!("CARGO_BIN_EXE_layrs"))
-        .args([
-            std::ffi::OsStr::new(layrs_cli::native::MAINTENANCE_COMMAND),
-            store.as_os_str(),
-        ])
+        .args([std::ffi::OsStr::new(MAINTENANCE_COMMAND), store.as_os_str()])
         .status()
         .unwrap();
     assert_eq!(detached.code(), Some(0));
@@ -393,7 +390,7 @@ fn detached_maintenance_runs_on_a_store_root() {
             .unwrap()
             .code()
     };
-    let command = std::ffi::OsStr::new(layrs_cli::native::MAINTENANCE_COMMAND);
+    let command = std::ffi::OsStr::new(MAINTENANCE_COMMAND);
     assert_eq!(
         status(&[command, primary.store_root().as_os_str()]),
         Some(0)

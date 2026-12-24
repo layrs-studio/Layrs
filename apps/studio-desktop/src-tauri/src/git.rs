@@ -333,7 +333,7 @@ fn execute(root: String, request: GitAction) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn native_git(root: String, request: GitAction) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || execute(root, request))
+    crate::native::run_blocking(move || execute(root, request))
         .await
         .map_err(message)?
 }

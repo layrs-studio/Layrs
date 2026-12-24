@@ -1,6 +1,9 @@
 use layrs_cli::args::{Cli, CliCommand, parse_args, usage};
 use layrs_cli::error::{CliError, ExitCode};
 use layrs_cli::render::{self, Rendered};
+use layrs_client_core::native_scm::{
+    MAINTENANCE_COMMAND, run_detached_maintenance, start_due_maintenance,
+};
 
 fn main() {
     layrs_store_local::reserve_descriptors();
@@ -10,8 +13,8 @@ fn main() {
         std::process::exit(layrs_cli::native_room::purge_dropped(&raw_args[1..]));
     }
     // Detached maintenance pass (started after a batch found one due).
-    if raw_args.first().map(String::as_str) == Some(layrs_cli::native::MAINTENANCE_COMMAND) {
-        std::process::exit(layrs_cli::native::run_detached_maintenance(&raw_args[1..]));
+    if raw_args.first().map(String::as_str) == Some(MAINTENANCE_COMMAND) {
+        std::process::exit(run_detached_maintenance(&raw_args[1..]));
     }
     #[cfg(windows)]
     if raw_args.first().map(String::as_str) == Some(layrs_cli::native_room::PURGE_VIRTUAL_COMMAND) {
@@ -69,7 +72,7 @@ fn main() {
     };
     // Once the output is written; a command may also fail after committing
     // a batch.
-    layrs_cli::native::start_due();
+    start_due_maintenance();
     // Opt-in diagnostics (LAYRS_PERF=1) go to stderr, never into the JSON envelope.
     layrs_store_local::perf::emit(&std::env::args().skip(1).collect::<Vec<_>>().join(" "));
     std::process::exit(code);
