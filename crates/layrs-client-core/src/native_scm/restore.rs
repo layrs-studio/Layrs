@@ -147,9 +147,11 @@ impl NativeWorkspace {
         let layer = state.active_layer_id().cloned();
         drop(reader);
         drop(store);
-        let after = self.read_step_projection(&step)?;
+        let (before, after) =
+            self.read_projections(source.space.id(), &base_step(source)?, &step)?;
         self.apply_transition(
             source,
+            before,
             step,
             layer,
             after,
@@ -190,13 +192,12 @@ impl NativeWorkspace {
         let [step] = heads.step_ids() else {
             return Err(NativeClientError::NeedsIntegration);
         };
-        let target = {
-            let _span = layrs_store_local::perf::span("switch.read_target_projection");
-            self.read_step_projection(step)?
-        };
+        let (before, target) =
+            self.read_projections(source.space.id(), &base_step(&source)?, step)?;
         let _span = layrs_store_local::perf::span("switch.apply_transition");
         self.apply_transition(
             &source,
+            before,
             step.clone(),
             Some(layer.id().clone()),
             target,
@@ -355,25 +356,7 @@ impl NativeWorkspace {
                     .cloned()
                     .collect(),
             )?;
-            // The change index the transition records is read meanwhile.
-            scm_v1::change_index::ChangeIndex::prefetch(self.store_root(), self.worktree_id());
-            // Both projections at once: the base's and the target's.
-            let span = layrs_store_local::perf::span("ff.read_projections");
-            let (before, after) = std::thread::scope(|scope| {
-                let before = scope.spawn(|| {
-                    let _span = layrs_store_local::perf::span("ff.read_before");
-                    self.read_step_projection_once_in(source.space.id(), expected_head)
-                });
-                let after = {
-                    let _span = layrs_store_local::perf::span("ff.read_after");
-                    self.read_step_projection_once_in(source.space.id(), step)
-                };
-                let before = before
-                    .join()
-                    .map_err(|_| NativeClientError::InvalidSnapshot("projection read".into()))?;
-                Ok::<_, NativeClientError>((before?, after?))
-            })?;
-            drop(span);
+            let (before, after) = self.read_projections(source.space.id(), expected_head, step)?;
             self.apply_projection_transition(
                 &source,
                 Some(before),
@@ -432,13 +415,14 @@ impl NativeWorkspace {
         path: Option<&str>,
         faults: &dyn MaterializationFaults,
     ) -> Result<StepId> {
-        let mut target = self.read_step_projection(step)?;
+        let (before, mut target) =
+            self.read_projections(source.space.id(), &base_step(source)?, step)?;
         if let Some(path) = path {
             let selected = RepoPath::parse(path)?;
             let prefix = format!("{}/", selected.as_str());
             let matches = |p: &str| p == selected.as_str() || p.starts_with(&prefix);
             target.retain(|e| matches(&e.path));
-            let mut current = self.read_step_projection(&base_step(source)?)?;
+            let mut current = before.clone();
             current.retain(|e| !matches(&e.path));
             current.extend(target);
             target = current;
@@ -455,6 +439,7 @@ impl NativeWorkspace {
             .cloned();
         self.apply_transition(
             source,
+            before,
             step.id().clone(),
             active_layer,
             target,
@@ -507,10 +492,31 @@ impl NativeWorkspace {
         read_tree(&reader, step.root_tree_id(), selected)
     }
 
+    /// The projections of the base Step and of the target, read at once, while
+    /// the change index the transition will record is loaded.
+    fn read_projections(
+        &self,
+        space: &SpaceId,
+        base: &StepId,
+        target: &StepId,
+    ) -> Result<(Vec<CheckoutProjectionEntry>, Vec<CheckoutProjectionEntry>)> {
+        let _span = layrs_store_local::perf::span("transition.read_projections");
+        scm_v1::change_index::ChangeIndex::prefetch(self.store_root(), self.worktree_id());
+        std::thread::scope(|scope| {
+            let base = scope.spawn(|| self.read_step_projection_once_in(space, base));
+            let target = self.read_step_projection_once_in(space, target);
+            let base = base
+                .join()
+                .map_err(|_| NativeClientError::InvalidSnapshot("projection read".into()))?;
+            Ok((base?, target?))
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_transition(
         &self,
         source: &WorkspaceState,
+        before: Vec<CheckoutProjectionEntry>,
         target_step: StepId,
         active_layer: Option<LayerId>,
         after: Vec<CheckoutProjectionEntry>,
@@ -522,7 +528,7 @@ impl NativeWorkspace {
     ) -> Result<()> {
         self.apply_projection_transition(
             source,
-            None,
+            Some(before),
             target_step,
             active_layer,
             after,
