@@ -4915,12 +4915,14 @@ impl NativeCas {
         } else {
             None
         };
-        let new = self.compact_state(|batch| {
+        let (new, full) = self.compact_state(|batch| {
             if !batch.members.insert((code, raw)) {
-                return Ok(false);
+                return Ok((false, Vec::new()));
             }
             if batch.pack.is_none() {
-                batch.pack = Some(self.open_new_pack(self.inline_pack_limit())?);
+                let mut open = self.open_new_pack(self.inline_pack_limit())?;
+                open.builder.hand_out_blocks(true);
+                batch.pack = Some(open);
             }
             let Some(open) = batch.pack.as_mut() else {
                 return Err(io_error(
@@ -4968,8 +4970,21 @@ impl NativeCas {
                 }
             }
             self.spill_if_over(open)?;
-            Ok(true)
+            Ok((true, open.builder.take_handed()))
         })?;
+        // Compressed outside the lock every worker shares.
+        for (index, raw) in full {
+            let encoded = pack2::EncodedBlock::encode(&raw);
+            self.compact_state(|batch| {
+                let Some(open) = batch.pack.as_mut() else {
+                    return Ok(());
+                };
+                encoded
+                    .and_then(|block| open.builder.append_encoded(&mut open.sink, index, block))
+                    .map_err(|error| io_error("write CAS pack", &open.path, error))?;
+                self.spill_if_over(open)
+            })?;
+        }
         Ok(Slot::Packed {
             object_id,
             bytes_len,
@@ -4998,6 +5013,9 @@ impl NativeCas {
                 batch.history_clock.take(),
             ))
         })?;
+        if let Some(open) = &mut open {
+            open.builder.hand_out_blocks(false);
+        }
         if !history.is_empty() {
             if open.is_none() {
                 open = Some(self.open_new_pack(self.inline_pack_limit())?);

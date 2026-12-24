@@ -1441,6 +1441,13 @@ pub(super) struct Pack2Builder {
     blocks: Vec<BlockInfo>,
     block_hashes: Vec<blake3::Hash>,
     written: u64,
+    /// The index of the open block.
+    open_index: u32,
+    /// Full blocks for the caller to encode, then `append_encoded`
+    /// (`hand_out_blocks`); `None`: they are encoded here.
+    handed: Option<Vec<(u32, Vec<u8>)>>,
+    /// Blocks encoded before an earlier one was: written after it.
+    early: std::collections::BTreeMap<u32, EncodedBlock>,
     explicit: Vec<(u8, [u8; 32], Location)>,
     files: Vec<(FileRecord, [u8; 32])>,
     fileid: Vec<([u8; 32], [u8; 32], u64)>,
@@ -1494,6 +1501,9 @@ impl Pack2Builder {
             blocks: Vec::new(),
             block_hashes: Vec::new(),
             written: HEADER_LEN,
+            open_index: 0,
+            handed: None,
+            early: std::collections::BTreeMap::new(),
             explicit: Vec::new(),
             files: Vec::new(),
             fileid: Vec::new(),
@@ -1561,8 +1571,40 @@ impl Pack2Builder {
         Ok(true)
     }
 
-    fn append_block(&mut self, out: &mut impl Write, block: EncodedBlock) -> io::Result<u32> {
-        let index = u32::try_from(self.blocks.len()).map_err(io::Error::other)?;
+    /// Leaves the encoding of full blocks to the caller, who shares this
+    /// builder under a lock (`take_handed`), or takes it back.
+    pub(super) fn hand_out_blocks(&mut self, hand_out: bool) {
+        self.handed = hand_out.then(Vec::new);
+    }
+
+    pub(super) fn take_handed(&mut self) -> Vec<(u32, Vec<u8>)> {
+        self.handed.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Writes the encoded block `index` once every block before it is.
+    pub(super) fn append_encoded(
+        &mut self,
+        out: &mut impl Write,
+        index: u32,
+        block: EncodedBlock,
+    ) -> io::Result<()> {
+        self.early.insert(index, block);
+        while let Some(block) = self.early.remove(&(self.blocks.len() as u32)) {
+            self.append_block(out, block)?;
+        }
+        Ok(())
+    }
+
+    /// The open block's index, now closed.
+    fn close_index(&mut self) -> io::Result<u32> {
+        let index = self.open_index;
+        self.open_index = index
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("too many blocks in a pack"))?;
+        Ok(index)
+    }
+
+    fn append_block(&mut self, out: &mut impl Write, block: EncodedBlock) -> io::Result<()> {
         let stored_len = u32::try_from(block.stored.len()).map_err(io::Error::other)?;
         out.write_all(&[block.flags])?;
         out.write_all(&stored_len.to_le_bytes())?;
@@ -1577,17 +1619,20 @@ impl Pack2Builder {
         });
         self.block_hashes.push(block.raw_hash);
         self.written += BLOCK_HEADER_LEN + u64::from(stored_len) + BLOCK_CHECKSUM_LEN as u64;
-        Ok(index)
+        Ok(())
     }
 
     fn flush(&mut self, out: &mut impl Write) -> io::Result<()> {
         if self.block.is_empty() {
             return Ok(());
         }
-        let raw = std::mem::take(&mut self.block);
-        self.append_block(out, EncodedBlock::encode(&raw)?)?;
-        self.block = Vec::with_capacity(BLOCK_TARGET);
-        Ok(())
+        let raw = std::mem::replace(&mut self.block, Vec::with_capacity(BLOCK_TARGET));
+        let index = self.close_index()?;
+        if let Some(handed) = &mut self.handed {
+            handed.push((index, raw));
+            return Ok(());
+        }
+        self.append_encoded(out, index, EncodedBlock::encode(&raw)?)
     }
 
     /// Lets records share blocks of up to `target` raw bytes (at most a
@@ -1628,7 +1673,8 @@ impl Pack2Builder {
                 Some(block) => block,
                 None => EncodedBlock::single_record(kind, self.version, body)?,
             };
-            let index = self.append_block(out, block)?;
+            let index = self.close_index()?;
+            self.append_encoded(out, index, block)?;
             return Ok(location_of(index, 0, length));
         }
         let header = record_header(kind, record_codec(self.version, kind), body.len());
@@ -1638,7 +1684,7 @@ impl Pack2Builder {
         let offset = self.block.len() as u32;
         self.block.extend_from_slice(&header);
         self.block.extend_from_slice(body);
-        Ok(location_of(self.blocks.len() as u32, offset, length))
+        Ok(location_of(self.open_index, offset, length))
     }
 
     /// This pack's version (its records' codecs follow from it).
@@ -1713,6 +1759,9 @@ impl Pack2Builder {
     pub(super) fn finish(mut self, out: &mut impl Write) -> io::Result<SealedPack2> {
         self.flush(out)?;
         let invalid = |reason: &str| io::Error::other(reason.to_owned());
+        if self.blocks.len() != self.open_index as usize {
+            return Err(invalid("a block of the pack was never encoded"));
+        }
         self.explicit
             .sort_unstable_by(|left, right| (left.0, left.1).cmp(&(right.0, right.1)));
         if self
