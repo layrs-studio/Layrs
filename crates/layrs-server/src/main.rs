@@ -77,6 +77,13 @@ async fn main() -> Result<()> {
                 Ok(true)
             })
         })
+        // Compiling a plan takes longer than any of these short queries runs.
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET jit=off").execute(connection).await?;
+                Ok(())
+            })
+        })
         .connect(&config.database_url)
         .await
         .map_err(|_| {
