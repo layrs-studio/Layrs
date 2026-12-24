@@ -255,12 +255,33 @@ impl<'store> NativeScmReader<'store> {
         }
     }
 
-    /// The Store session this reader reads in; `None` in a transaction.
-    fn session(&self) -> Option<&'store NativeStoreOpen> {
-        match self.source {
-            SqlReadSource::Ready(store) => Some(store),
-            SqlReadSource::Transaction(_) => None,
+    /// `read`, unless this session already read and verified `id` (see
+    /// `NativeStoreOpen::verified_trees`); a transaction reads again.
+    fn once_per_session<K, V>(
+        &self,
+        memo: fn(&NativeStoreOpen) -> &super::layout::SessionMemo<K, V>,
+        id: &K,
+        weight: fn(&V) -> usize,
+        read: impl FnOnce() -> Result<Option<V>>,
+    ) -> Result<Option<V>>
+    where
+        K: Clone + Eq + std::hash::Hash,
+        V: Clone,
+    {
+        let memo = match self.source {
+            SqlReadSource::Ready(store) => memo(store),
+            SqlReadSource::Transaction(_) => return read(),
+        };
+        if let Some(value) = memo.get(id) {
+            // The session's own identity guard still runs (`connection`).
+            drop(self.connection()?);
+            return Ok(Some((*value).clone()));
         }
+        let value = read()?;
+        if let Some(value) = &value {
+            memo.remember(id, value, weight(value));
+        }
+        Ok(value)
     }
 
     fn root(&self) -> &Path {

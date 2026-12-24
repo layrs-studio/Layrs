@@ -258,6 +258,38 @@ impl NativeStoreLayout {
     }
 }
 
+/// Values a session read and verified, by id, with their total weight.
+#[derive(Debug)]
+pub(crate) struct SessionMemo<K, V>(
+    Mutex<(std::collections::HashMap<K, std::sync::Arc<V>>, usize)>,
+);
+
+impl<K, V> Default for SessionMemo<K, V> {
+    fn default() -> Self {
+        Self(Mutex::new((std::collections::HashMap::new(), 0)))
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash, V: Clone> SessionMemo<K, V> {
+    pub(crate) fn get(&self, id: &K) -> Option<std::sync::Arc<V>> {
+        self.0.lock().ok()?.0.get(id).cloned()
+    }
+
+    /// Records `value` while all recorded values weigh at most 400,000 (a
+    /// weight counts the entries of a value: about 60 MB of Trees).
+    pub(crate) fn remember(&self, id: &K, value: &V, weight: usize) {
+        const MAX_WEIGHT: usize = 400_000;
+        if let Ok(mut guard) = self.0.lock() {
+            let (values, total) = &mut *guard;
+            let weight = weight.max(1);
+            if *total + weight <= MAX_WEIGHT && !values.contains_key(id) {
+                *total += weight;
+                values.insert(id.clone(), std::sync::Arc::new(value.clone()));
+            }
+        }
+    }
+}
+
 /// Successfully opened native format identity and paths.
 #[derive(Debug)]
 pub struct NativeStoreOpen {
@@ -273,21 +305,15 @@ pub struct NativeStoreOpen {
     /// Format 6: the registered CAS catalog of this immutable snapshot,
     /// loaded once by the first CAS view opened on it.
     registered: std::sync::OnceLock<std::sync::Arc<super::cas::RegisteredCatalog>>,
-    /// Trees read and verified through this session (CAS bytes against
+    /// Objects read and verified through this session (CAS bytes against
     /// their id, `objects` row, edges). The shared Store lock excludes
-    /// writers for the session's life, so its rows cannot change and a Tree
-    /// verified once in it stays verified; nothing outlives the session.
-    /// With the total number of their entries (bounded).
-    verified_trees: Mutex<(
-        std::collections::HashMap<layrs_core::scm::TreeId, std::sync::Arc<layrs_core::scm::Tree>>,
-        usize,
-    )>,
-    /// Steps and Spaces read and verified through this session, for the same
-    /// reason: a walk of the history asks for each of them several times.
-    verified_steps:
-        Mutex<std::collections::HashMap<layrs_core::scm::StepId, layrs_core::scm::Step>>,
-    verified_spaces:
-        Mutex<std::collections::HashMap<layrs_core::scm::SpaceId, layrs_core::scm::Space>>,
+    /// writers for the session's life, so its rows cannot change and what
+    /// was verified once in it stays verified; nothing outlives the session.
+    pub(crate) verified_trees: SessionMemo<layrs_core::scm::TreeId, layrs_core::scm::Tree>,
+    pub(crate) verified_steps: SessionMemo<layrs_core::scm::StepId, layrs_core::scm::Step>,
+    pub(crate) verified_manifests:
+        SessionMemo<layrs_core::scm::FileManifestId, layrs_core::scm::FileManifest>,
+    pub(crate) verified_spaces: SessionMemo<layrs_core::scm::SpaceId, layrs_core::scm::Space>,
     /// The CAS view validated by this session's first reader (its root,
     /// objects and staging directories checked). Later readers of the same
     /// session reuse it: the session's shared lock excludes writers, and every
@@ -325,9 +351,10 @@ impl NativeStoreOpen {
             implicit_verified: Mutex::new(None),
             format_version: super::FORMAT_VERSION,
             registered: std::sync::OnceLock::new(),
-            verified_trees: Mutex::new((std::collections::HashMap::new(), 0)),
-            verified_steps: Mutex::default(),
-            verified_spaces: Mutex::default(),
+            verified_trees: SessionMemo::default(),
+            verified_steps: SessionMemo::default(),
+            verified_manifests: SessionMemo::default(),
+            verified_spaces: SessionMemo::default(),
             cas_view: std::sync::OnceLock::new(),
             identities: std::sync::OnceLock::new(),
         }
@@ -347,59 +374,6 @@ impl NativeStoreOpen {
         }
         let registry = super::identity::read_registry(self.layout.root(), &self.store_id)?;
         Ok(self.identities.get_or_init(|| registry).clone())
-    }
-
-    /// A Tree this session already read and verified.
-    pub(crate) fn verified_tree(
-        &self,
-        id: &layrs_core::scm::TreeId,
-    ) -> Option<std::sync::Arc<layrs_core::scm::Tree>> {
-        self.verified_trees.lock().ok()?.0.get(id).cloned()
-    }
-
-    /// Records a Tree this session read and verified, while all recorded
-    /// Trees hold at most 400,000 entries (about 60 MB); the memory goes
-    /// with the session.
-    pub(crate) fn remember_verified_tree(&self, tree: &layrs_core::scm::Tree) {
-        const MAX_ENTRIES: usize = 400_000;
-        if let Ok(mut guard) = self.verified_trees.lock() {
-            let (trees, entries) = &mut *guard;
-            let size = tree.entries().len().max(1);
-            if *entries + size <= MAX_ENTRIES && !trees.contains_key(tree.id()) {
-                *entries += size;
-                trees.insert(tree.id().clone(), std::sync::Arc::new(tree.clone()));
-            }
-        }
-    }
-
-    pub(crate) fn verified_step(
-        &self,
-        id: &layrs_core::scm::StepId,
-    ) -> Option<layrs_core::scm::Step> {
-        self.verified_steps.lock().ok()?.get(id).cloned()
-    }
-
-    /// Records a Step this session read and verified, at most 100,000 (the
-    /// bound of a history walk).
-    pub(crate) fn remember_verified_step(&self, step: &layrs_core::scm::Step) {
-        if let Ok(mut steps) = self.verified_steps.lock() {
-            if steps.len() < 100_000 {
-                steps.insert(step.id().clone(), step.clone());
-            }
-        }
-    }
-
-    pub(crate) fn verified_space(
-        &self,
-        id: &layrs_core::scm::SpaceId,
-    ) -> Option<layrs_core::scm::Space> {
-        self.verified_spaces.lock().ok()?.get(id).cloned()
-    }
-
-    pub(crate) fn remember_verified_space(&self, space: &layrs_core::scm::Space) {
-        if let Ok(mut spaces) = self.verified_spaces.lock() {
-            spaces.insert(space.id().clone(), space.clone());
-        }
     }
 
     pub(crate) fn registered_catalog(

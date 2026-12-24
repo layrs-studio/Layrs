@@ -88,42 +88,41 @@ impl ScmReader for NativeScmReader<'_> {
     }
 
     fn get_file_manifest(&self, id: &FileManifestId) -> Result<Option<FileManifest>> {
-        match self.read_object(&StoreObjectId::FileManifest(id.clone()))? {
-            None => Ok(None),
-            Some(CanonicalObject::FileManifest(value)) => {
-                // Format 6 has no manifest projection to cross-check: the
-                // manifest is decoded (or rebuilt) and verified against its id.
-                if !self.compact() {
-                    self.validate_manifest_projection(&value)?;
+        self.once_per_session(
+            |store| &store.verified_manifests,
+            id,
+            |manifest| manifest.chunks().len(),
+            || match self.read_object(&StoreObjectId::FileManifest(id.clone()))? {
+                None => Ok(None),
+                Some(CanonicalObject::FileManifest(value)) => {
+                    // Format 6 has no manifest projection to cross-check: the
+                    // manifest is decoded (or rebuilt) and verified against its id.
+                    if !self.compact() {
+                        self.validate_manifest_projection(&value)?;
+                    }
+                    Ok(Some(value))
                 }
-                Ok(Some(value))
-            }
-            Some(_) => Err(corruption(format!(
-                "CAS kind mismatch for FileManifest {id}"
-            ))),
-        }
+                Some(_) => Err(corruption(format!(
+                    "CAS kind mismatch for FileManifest {id}"
+                ))),
+            },
+        )
     }
 
     fn get_tree(&self, id: &TreeId) -> Result<Option<Tree>> {
-        // A Tree already read and verified in this Store session (whose
-        // shared lock excludes writers) is reused; transactions read again.
-        let session = self.session();
-        if let Some(tree) = session.and_then(|store| store.verified_tree(id)) {
-            // The session's own identity guard still runs (`connection`).
-            drop(self.connection()?);
-            return Ok(Some((*tree).clone()));
-        }
-        match self.read_object(&StoreObjectId::Tree(id.clone()))? {
-            None => Ok(None),
-            Some(CanonicalObject::Tree(value)) => {
-                self.validate_tree_projection(&value)?;
-                if let Some(store) = session {
-                    store.remember_verified_tree(&value);
+        self.once_per_session(
+            |store| &store.verified_trees,
+            id,
+            |tree| tree.entries().len(),
+            || match self.read_object(&StoreObjectId::Tree(id.clone()))? {
+                None => Ok(None),
+                Some(CanonicalObject::Tree(value)) => {
+                    self.validate_tree_projection(&value)?;
+                    Ok(Some(value))
                 }
-                Ok(Some(value))
-            }
-            Some(_) => Err(corruption(format!("CAS kind mismatch for Tree {id}"))),
-        }
+                Some(_) => Err(corruption(format!("CAS kind mismatch for Tree {id}"))),
+            },
+        )
     }
 
     fn get_symlink(&self, id: &SymlinkId) -> Result<Option<Symlink>> {
@@ -149,23 +148,19 @@ impl ScmReader for NativeScmReader<'_> {
     }
 
     fn get_step(&self, id: &StepId) -> Result<Option<Step>> {
-        // As for a Tree (`get_tree`).
-        let session = self.session();
-        if let Some(step) = session.and_then(|store| store.verified_step(id)) {
-            drop(self.connection()?);
-            return Ok(Some(step));
-        }
-        match self.read_object(&StoreObjectId::Step(id.clone()))? {
-            None => Ok(None),
-            Some(CanonicalObject::Step(value)) => {
-                self.validate_step_projection(&value)?;
-                if let Some(store) = session {
-                    store.remember_verified_step(&value);
+        self.once_per_session(
+            |store| &store.verified_steps,
+            id,
+            |step| step.parent_step_ids().len(),
+            || match self.read_object(&StoreObjectId::Step(id.clone()))? {
+                None => Ok(None),
+                Some(CanonicalObject::Step(value)) => {
+                    self.validate_step_projection(&value)?;
+                    Ok(Some(value))
                 }
-                Ok(Some(value))
-            }
-            Some(_) => Err(corruption(format!("CAS kind mismatch for Step {id}"))),
-        }
+                Some(_) => Err(corruption(format!("CAS kind mismatch for Step {id}"))),
+            },
+        )
     }
 
     fn get_repository_view(&self, id: &RepositoryViewId) -> Result<Option<RepositoryView>> {
@@ -197,34 +192,32 @@ impl ScmReader for NativeScmReader<'_> {
     }
 
     fn get_space(&self, id: &SpaceId) -> Result<Option<Space>> {
-        // As for a Tree (`get_tree`).
-        let session = self.session();
-        if let Some(space) = session.and_then(|store| store.verified_space(id)) {
-            drop(self.connection()?);
-            return Ok(Some(space));
-        }
-        let value: Option<Space> =
-            self.entity_payload("spaces", "space_id", id.as_str(), "Space")?;
-        if let Some(value) = &value {
-            self.validate_scalar_projections(
-                "spaces",
-                "space_id",
-                id.as_str(),
-                value,
-                &[("space_id", "spaceId")],
-            )?;
-            self.validate_timestamp_ms(
-                "spaces",
-                "space_id",
-                id.as_str(),
-                "created_at_ms",
-                value.created_at(),
-            )?;
-            if let Some(store) = session {
-                store.remember_verified_space(value);
-            }
-        }
-        Ok(value)
+        self.once_per_session(
+            |store| &store.verified_spaces,
+            id,
+            |_| 1,
+            || {
+                let value: Option<Space> =
+                    self.entity_payload("spaces", "space_id", id.as_str(), "Space")?;
+                if let Some(value) = &value {
+                    self.validate_scalar_projections(
+                        "spaces",
+                        "space_id",
+                        id.as_str(),
+                        value,
+                        &[("space_id", "spaceId")],
+                    )?;
+                    self.validate_timestamp_ms(
+                        "spaces",
+                        "space_id",
+                        id.as_str(),
+                        "created_at_ms",
+                        value.created_at(),
+                    )?;
+                }
+                Ok(value)
+            },
+        )
     }
 
     fn get_layer(&self, id: &LayerId) -> Result<Option<Layer>> {
