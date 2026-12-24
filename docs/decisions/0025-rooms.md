@@ -114,7 +114,11 @@ Une Room reconnaît un fichier inchangé **sans le relire**, avec un contrat
   ce contenu a été prouvé. Le fichier est inchangé si la clé stat énumérée est
   identique et si sa date de modification précède cet instant d'au moins une
   marge. Sinon il est « racy » comme dans git et il est relu. La marge vaut
-  100 ms sur NTFS/ReFS et 2 s ailleurs.
+  100 ms sur NTFS/ReFS et 2 s ailleurs. Elle doit dépasser la finesse des dates
+  du volume plus un battement d'horloge du noyau (10 ms au plus), dont une
+  date peut retarder. ext4, btrfs, xfs et tmpfs datent à la nanoseconde, mais
+  ext4 date à la seconde quand ses inodes font 128 octets (ext3, petits
+  volumes) : 1 s n'y suffit pas, et rien ne le distingue par son nom.
 - **Tout le reste** est relu et haché comme aujourd'hui.
 
 L'index est un cache :
