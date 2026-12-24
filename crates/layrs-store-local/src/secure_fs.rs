@@ -12,7 +12,7 @@ pub(crate) use leaf::PinnedLeaf;
 pub use privacy::private_spool_file;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
+pub(crate) struct FileIdentity {
     volume: u64,
     file: u64,
 }
@@ -246,6 +246,21 @@ impl PinnedDirectory {
         validate_name(name)?;
         let file = platform::open_file_at(&self.file, name)?;
         self.wrap_file(name, file)
+    }
+
+    /// Opens an existing regular file only to read it: its handle, identity
+    /// and metadata, without the parent handle a `PinnedFile` keeps to move
+    /// or remove the file.
+    pub(crate) fn open_to_read(&self, name: &OsStr) -> io::Result<(File, FileIdentity, Metadata)> {
+        validate_name(name)?;
+        let file = platform::open_file_at(&self.file, name)?;
+        let metadata = file.metadata()?;
+        validate_file_metadata(&self.display_path.join(name), &metadata)?;
+        #[cfg(unix)]
+        let identity = FileIdentity::from_metadata(&metadata)?;
+        #[cfg(not(unix))]
+        let identity = file_identity(&file)?;
+        Ok((file, identity, metadata))
     }
 
     /// Reopen an existing file with the access required by FlushFileBuffers.

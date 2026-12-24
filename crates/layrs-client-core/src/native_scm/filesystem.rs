@@ -279,7 +279,11 @@ impl super::NativeWorkspace {
             Path::new(state.worktree.checkout_root()),
             Some(state.worktree.filesystem_identity()),
         )?
-        .with_whole_files(limits.whole_files || self.client.whole_files());
+        .with_whole_files(limits.whole_files || self.client.whole_files())
+        // The base Step's Tree is admitted to this Space, so its files are.
+        // What is read goes back in beside an unreadable pack, and with an
+        // empty index (`step --full`).
+        .with_expected_stored(!damaged && !index.is_empty());
         let mut chunks = super::snapshot::SnapshotChunkSpool::new()?;
         // Taken before the listing: no hashed content is credited later than
         // the metadata observed for it.

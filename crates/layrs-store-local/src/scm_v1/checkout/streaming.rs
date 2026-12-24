@@ -293,6 +293,11 @@ impl CheckoutReader {
             relist,
         } = passes;
         let _span = crate::perf::span("checkout.capture_trusting");
+        // The caller's projection only: a pass is compared with the previous
+        // one, whose new content no Store holds.
+        let stored = expected
+            .filter(|_| self.expected_stored)
+            .and_then(SortedPaths::new);
         let mut previous: Option<TrustedCapture> = None;
         for attempt in 0..3 {
             progress()?;
@@ -309,6 +314,7 @@ impl CheckoutReader {
                 validated,
                 progress,
                 relist,
+                stored,
             ) {
                 Ok(current) => {
                     let same = previous.as_ref().is_some_and(|previous| {
@@ -340,8 +346,9 @@ impl CheckoutReader {
         expected: Option<&[CheckoutProjectionEntry]>,
         progress: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<(Vec<CheckoutProjectionEntry>, Vec<FileManifest>)> {
-        let scanned =
-            self.scan_streaming_listed(limits, tracked, observe, trust, expected, progress, true)?;
+        let scanned = self.scan_streaming_listed(
+            limits, tracked, observe, trust, expected, progress, true, None,
+        )?;
         Ok((scanned.entries, scanned.manifests))
     }
 
@@ -355,6 +362,7 @@ impl CheckoutReader {
         expected: Option<&[CheckoutProjectionEntry]>,
         progress: &mut dyn FnMut() -> io::Result<()>,
         relist: bool,
+        stored: Option<SortedPaths<'_>>,
     ) -> io::Result<TrustedCapture> {
         let _span = crate::perf::span("checkout.scan_pass");
         self.directory.verify_path_identity()?;
@@ -367,6 +375,7 @@ impl CheckoutReader {
         let mut scan = StreamScan {
             limits,
             whole_files: self.whole_files,
+            stored,
             tracked,
             observe,
             trust,
@@ -489,12 +498,15 @@ struct StreamScan<'a> {
     /// instead of recursively.
     deferred: Option<Vec<Subtree>>,
     /// A subtree's chunks go to the walk's observer through this channel.
-    forward: Option<std::sync::mpsc::SyncSender<Chunk>>,
+    forward: Option<std::sync::mpsc::SyncSender<Vec<Chunk>>>,
     hash_threads: usize,
     /// Shared by the parallel subtrees of one walk.
     hash_slots: Option<&'a HashSlots>,
     /// Small files are hashed as one `whole` chunk (Store format 7).
     whole_files: bool,
+    /// The expected projection, when the Store holds its content
+    /// (`CheckoutReader::with_expected_stored`).
+    stored: Option<SortedPaths<'a>>,
 }
 
 struct ScannedDirectory {
@@ -524,7 +536,9 @@ struct FileTask {
 }
 
 struct HashedFile {
-    manifest: FileManifest,
+    file_id: layrs_core::scm::FileId,
+    /// `None` for a file holding its expected content (`StreamScan::stored`).
+    manifest: Option<FileManifest>,
     length: u64,
     executable: bool,
 }
@@ -721,7 +735,7 @@ impl StreamScan<'_> {
         let stop = AtomicBool::new(false);
         let (limits, tracked, trust, ignored) =
             (self.limits, self.tracked, self.trust, self.ignored);
-        let whole_files = self.whole_files;
+        let (whole_files, stored) = (self.whole_files, self.stored);
         let (visited, bytes, observer_failed, relist) =
             (self.visited, self.bytes, self.observer_failed, self.relist);
         let root = &self
@@ -733,7 +747,7 @@ impl StreamScan<'_> {
         let observe = &mut self.observe;
         let progress = &mut self.progress;
         // Only hashers send, four at once.
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<Chunk>(HASH_THREADS * 2);
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<Chunk>>(HASH_THREADS * 2);
         type Walked = (
             Vec<CheckoutProjectionEntry>,
             Vec<FileManifest>,
@@ -762,6 +776,7 @@ impl StreamScan<'_> {
                             let mut scan = StreamScan {
                                 limits,
                                 whole_files,
+                                stored,
                                 tracked,
                                 observe: &mut unused,
                                 trust,
@@ -814,11 +829,9 @@ impl StreamScan<'_> {
             let mut failure = None;
             loop {
                 match receiver.recv_timeout(std::time::Duration::from_millis(50)) {
-                    Ok(chunk) => {
+                    Ok(chunks) => {
                         if failure.is_none() {
-                            if let Err(e) = observe(&chunk) {
-                                failure = Some(e);
-                            }
+                            failure = chunks.iter().find_map(|chunk| observe(chunk).err());
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -913,8 +926,21 @@ impl StreamScan<'_> {
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
         let observer_failed = self.observer_failed;
-        let limits = self.limits;
-        let whole_files = self.whole_files;
+        let (limits, whole_files, stored) = (self.limits, self.whole_files, self.stored);
+        // Files are claimed in runs of up to a mebibyte: a slot, a claim and
+        // a message per small file cost more than hashing it.
+        let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut length = 0_u64;
+        for (index, task) in tasks.iter().enumerate() {
+            length = length.saturating_add(task.listed.len());
+            match runs.last_mut() {
+                Some(run) if run.len() < RUN_FILES && length <= RUN_BYTES => run.end = index + 1,
+                _ => {
+                    runs.push(index..index + 1);
+                    length = task.listed.len();
+                }
+            }
+        }
         // Running total charged by each worker before it reads a file.
         let total = self.bytes;
         let directories = &self.directories;
@@ -925,7 +951,7 @@ impl StreamScan<'_> {
         let (sender, receiver) = match &self.forward {
             Some(forward) => (forward.clone(), None),
             None => {
-                let (sender, receiver) = std::sync::mpsc::sync_channel::<Chunk>(threads * 2);
+                let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<Chunk>>(threads * 2);
                 (sender, Some(receiver))
             }
         };
@@ -933,29 +959,48 @@ impl StreamScan<'_> {
             let workers: Vec<_> = (0..threads)
                 .map(|_| {
                     let sender = sender.clone();
-                    let (tasks, next, stop) = (&tasks, &next, &stop);
+                    let (tasks, runs, next, stop) = (&tasks, &runs, &next, &stop);
                     scope.spawn(move || {
                         let mut done = Vec::new();
                         while !stop.load(Ordering::Relaxed) {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(task) = tasks.get(index) else { break };
+                            let run = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(run) = runs.get(run) else { break };
                             let _slot = slots.map(HashSlots::acquire);
-                            let result = match &directories[task.directory] {
-                                Some(directory) => hash_file(
-                                    &directory.handle,
-                                    task,
-                                    limits,
-                                    whole_files,
-                                    total,
-                                    &sender,
-                                    observer_failed,
-                                ),
-                                None => Err(io::Error::other("walked directory closed early")),
+                            let mut sink = ChunkSink {
+                                sender: &sender,
+                                chunks: Vec::new(),
+                                bytes: 0,
                             };
-                            if result.is_err() {
-                                stop.store(true, Ordering::Relaxed);
+                            // A claimed run completes, or stops at its own
+                            // failure.
+                            for index in run.clone() {
+                                let task = &tasks[index];
+                                let result = match &directories[task.directory] {
+                                    Some(directory) => hash_file(
+                                        &directory.handle,
+                                        task,
+                                        limits,
+                                        whole_files,
+                                        stored.and_then(|stored| stored.file_id(&task.path)),
+                                        total,
+                                        &mut sink,
+                                        observer_failed,
+                                    ),
+                                    None => Err(io::Error::other("walked directory closed early")),
+                                }
+                                .and_then(|hashed| {
+                                    if index + 1 == run.end {
+                                        sink.send()?;
+                                    }
+                                    Ok(hashed)
+                                });
+                                let failed = result.is_err();
+                                done.push((index, result));
+                                if failed {
+                                    stop.store(true, Ordering::Relaxed);
+                                    break;
+                                }
                             }
-                            done.push((index, result));
                         }
                         done
                     })
@@ -965,11 +1010,9 @@ impl StreamScan<'_> {
             let mut failure = None;
             while let Some(receiver) = &receiver {
                 match receiver.recv_timeout(std::time::Duration::from_millis(50)) {
-                    Ok(chunk) => {
+                    Ok(chunks) => {
                         if failure.is_none() {
-                            if let Err(e) = observe(&chunk) {
-                                failure = Some(e);
-                            }
+                            failure = chunks.iter().find_map(|chunk| observe(chunk).err());
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -1009,12 +1052,12 @@ impl StreamScan<'_> {
             self.entries.push(CheckoutProjectionEntry {
                 path: tasks[index].path.clone(),
                 content: CheckoutProjectionContent::File {
-                    file_id: hashed.manifest.file_id().clone(),
+                    file_id: hashed.file_id,
                     byte_length: hashed.length,
                     executable: hashed.executable,
                 },
             });
-            self.manifests.push(hashed.manifest);
+            self.manifests.extend(hashed.manifest);
         }
         Ok(())
     }
@@ -1032,21 +1075,56 @@ impl StreamScan<'_> {
     }
 }
 
+/// Bounds of a run of files hashed under one slot.
+const RUN_FILES: usize = 64;
+const RUN_BYTES: u64 = 1024 * 1024;
+
+/// The chunks of one run on their way to the observer, sent once they reach
+/// a run's bytes (a larger chunk is sent alone) and at its end.
+struct ChunkSink<'a> {
+    sender: &'a std::sync::mpsc::SyncSender<Vec<Chunk>>,
+    chunks: Vec<Chunk>,
+    bytes: u64,
+}
+
+impl ChunkSink<'_> {
+    fn push(&mut self, chunk: Chunk) -> io::Result<()> {
+        self.bytes += chunk.bytes().len() as u64;
+        self.chunks.push(chunk);
+        if self.bytes >= RUN_BYTES {
+            self.send()?;
+        }
+        Ok(())
+    }
+
+    fn send(&mut self) -> io::Result<()> {
+        self.bytes = 0;
+        if self.chunks.is_empty() {
+            return Ok(());
+        }
+        self.sender
+            .send(std::mem::take(&mut self.chunks))
+            .map_err(|_| io::Error::other("checkout scan stopped"))
+    }
+}
+
 /// Reads one regular file as one stable observation: same file reopened by
-/// name, unchanged metadata, exact length, end of file. Chunks go to `sink`.
+/// name, unchanged metadata, exact length, end of file. Chunks go to `sink`,
+/// except the only chunk of a file whose content is `stored`.
+#[allow(clippy::too_many_arguments)]
 fn hash_file(
     directory: &PinnedDirectory,
     task: &FileTask,
     limits: CheckoutLimits,
     whole_files: bool,
+    stored: Option<&layrs_core::scm::FileId>,
     total: &AtomicU64,
-    sink: &std::sync::mpsc::SyncSender<Chunk>,
+    sink: &mut ChunkSink<'_>,
     observer_failed: &AtomicBool,
 ) -> io::Result<HashedFile> {
-    let mut file = directory
-        .open_file(task.name.as_ref())
+    let (mut file, identity, first) = directory
+        .open_to_read(task.name.as_ref())
         .map_err(|e| retype_error(e, &task.full, &task.listed))?;
-    let first = file.file().metadata()?;
     // Both bounds are charged before any byte of this file is read.
     let charged = total
         .fetch_add(first.len(), std::sync::atomic::Ordering::Relaxed)
@@ -1064,13 +1142,14 @@ fn hash_file(
     let mut builder = FileManifestBuilder::new(chunking, first.len(), chunks)
         .map_err(|e| invalid(&e.to_string()))?;
     let mut remaining = first.len();
+    let mut only = None;
     while remaining != 0 {
         if observer_failed.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(stopped());
         }
         let count = remaining.min(chunk_bytes) as usize;
         let mut bytes = vec![0; count];
-        file.file_mut().read_exact(&mut bytes).map_err(|e| {
+        file.read_exact(&mut bytes).map_err(|e| {
             if e.kind() == io::ErrorKind::UnexpectedEof {
                 unstable()
             } else {
@@ -1086,22 +1165,33 @@ fn hash_file(
         builder
             .push_chunk(&chunk)
             .map_err(|e| invalid(&e.to_string()))?;
-        sink.send(chunk)
-            .map_err(|_| io::Error::other("checkout scan stopped"))?;
+        if chunks == 1 {
+            only = Some(chunk);
+        } else {
+            sink.push(chunk)?;
+        }
         remaining -= count as u64;
     }
-    if file.file_mut().read(&mut [0u8; 1])? != 0 {
+    if file.read(&mut [0u8; 1])? != 0 {
         return Err(unstable());
     }
-    let reopened = directory.open_file(task.name.as_ref())?;
-    if !file.same_file(&reopened)
-        || !same_metadata(&first, &file.file().metadata()?)
-        || !same_metadata(&first, &reopened.file().metadata()?)
+    let (_reopened, reopened_identity, reopened) = directory.open_to_read(task.name.as_ref())?;
+    if identity != reopened_identity
+        || !same_metadata(&first, &file.metadata()?)
+        || !same_metadata(&first, &reopened)
     {
         return Err(unstable());
     }
     let manifest = builder.finish().map_err(|e| invalid(&e.to_string()))?;
+    let file_id = manifest.file_id().clone();
+    let manifest = if stored == Some(&file_id) {
+        None
+    } else {
+        only.map_or(Ok(()), |chunk| sink.push(chunk))?;
+        Some(manifest)
+    };
     Ok(HashedFile {
+        file_id,
         manifest,
         length: first.len(),
         executable: executable(&first),

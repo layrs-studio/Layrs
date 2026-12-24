@@ -73,6 +73,20 @@ impl<'a> SortedPaths<'a> {
     }
 }
 
+impl<'a> SortedPaths<'a> {
+    /// The FileId of the file at `path`.
+    pub(super) fn file_id(&self, path: &str) -> Option<&'a FileId> {
+        let at = self
+            .0
+            .binary_search_by(|entry| entry.path.as_str().cmp(path))
+            .ok()?;
+        match &self.0[at].content {
+            CheckoutProjectionContent::File { file_id, .. } => Some(file_id),
+            CheckoutProjectionContent::Symlink { .. } => None,
+        }
+    }
+}
+
 impl Tracked for SortedPaths<'_> {
     fn contains(&self, path: &str) -> bool {
         self.0
