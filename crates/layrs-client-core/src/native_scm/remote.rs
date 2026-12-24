@@ -135,6 +135,7 @@ pub struct NativeRemote {
     origin: Url,
     token: String,
     transfer: Option<NativeTransferControl>,
+    transfer_timeout: Duration,
     download_cache: Option<std::path::PathBuf>,
 }
 /// Secret-bearing result intentionally has no Debug/Serialize implementation.
@@ -307,10 +308,11 @@ impl NativeRemote {
         {
             return Err(NativeRemoteError::Invalid("invalid bearer token"));
         }
+        let transfer_timeout = Duration::from_secs(120);
         let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(120));
+            .timeout(transfer_timeout);
         if let Some(ca) = ca {
             if ca.len() > 1024 * 1024 {
                 return Err(NativeRemoteError::Invalid("CA PEM exceeds 1 MiB"));
@@ -323,6 +325,7 @@ impl NativeRemote {
             origin,
             token: token.into(),
             transfer: None,
+            transfer_timeout,
             download_cache: None,
         })
     }
@@ -357,7 +360,7 @@ impl NativeRemote {
                 .post(self.url(path)?)
                 .bearer_auth(&self.token)
                 .json(body)
-                .timeout(self.transfer_timeout())
+                .timeout(self.transfer_timeout)
                 .send()
                 .map_err(NativeRemoteError::from)
                 .and_then(json),
@@ -369,7 +372,7 @@ impl NativeRemote {
             self.http
                 .get(self.url(path)?)
                 .bearer_auth(&self.token)
-                .timeout(self.transfer_timeout())
+                .timeout(self.transfer_timeout)
                 .send()
                 .map_err(NativeRemoteError::from)
                 .and_then(json),

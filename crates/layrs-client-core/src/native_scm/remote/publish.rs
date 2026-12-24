@@ -169,7 +169,9 @@ impl NativeRemote {
                 }),
             )?;
             overlapped(
+                self.transfer_timeout,
                 &plan.upload_capabilities,
+                |capability| capability.descriptor.encoded_byte_len,
                 |capability| {
                     self.upload(capability, graph.encoded(&objects[&capability.descriptor])?)
                 },
@@ -231,7 +233,7 @@ impl NativeRemote {
         self.transfer_result(
             self.http
                 .put(self.transfer_url(&capability.upload_url)?)
-                .timeout(self.transfer_timeout())
+                .timeout(self.transfer_timeout)
                 .bearer_auth(&capability.token)
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
                 .body(body)
@@ -242,3 +244,7 @@ impl NativeRemote {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "publish_tests.rs"]
+mod tests;

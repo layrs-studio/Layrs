@@ -1,15 +1,104 @@
 //! Transfers that overlap while their results stay in order.
 use super::*;
-use std::sync::mpsc::sync_channel;
+use std::sync::{mpsc::sync_channel, Condvar, Mutex};
+use std::time::Instant;
 
 /// Requests one client keeps in flight.
 const TRANSFERS: usize = 16;
+/// Bytes they carry together at first, for each to end within its own timeout
+/// on a slow link. A larger object goes alone.
+pub(super) const IN_FLIGHT: u64 = 2 * 1024 * 1024;
+/// Bytes they carry together once the link has shown it is quick.
+const MOST_IN_FLIGHT: u64 = 6 * 1024 * 1024;
 
-/// Runs `transfer` on several `jobs` at once and visits the results in the
-/// order of the jobs. A worker waits until its last result is visited, so few
-/// results are held at a time; the first error ends every worker.
+/// What a link carries. Jobs start in their order.
+struct Link {
+    /// How soon a transfer ends when there is room for more bytes.
+    quick: Duration,
+    state: Mutex<Carried>,
+    changed: Condvar,
+}
+struct Carried {
+    next: usize,
+    bytes: u64,
+    most: u64,
+    closed: bool,
+}
+/// The room one job takes.
+struct Share<'a> {
+    link: &'a Link,
+    bytes: u64,
+    /// When it filled the link.
+    filled: Option<Instant>,
+}
+
+impl Link {
+    /// Waits for the turn of `job`, and for room for its `bytes` by then.
+    fn share(&self, job: usize, bytes: impl Fn() -> u64) -> RemoteResult<Share<'_>> {
+        let mut size = 0;
+        let waits = |now: &mut Carried| {
+            if now.closed || now.next != job {
+                return !now.closed;
+            }
+            size = bytes();
+            now.bytes > 0 && now.bytes + size > now.most
+        };
+        let now = self
+            .state
+            .lock()
+            .map_err(|_| NativeRemoteError::Transport)?;
+        let now = self.changed.wait_while(now, waits);
+        if now.map_err(|_| NativeRemoteError::Transport)?.closed {
+            return Err(NativeRemoteError::Transport);
+        }
+        let mut filled = None;
+        self.update(|now| {
+            now.next += 1;
+            now.bytes += size;
+            filled = (now.bytes > now.most / 2).then(Instant::now);
+        });
+        Ok(Share {
+            link: self,
+            bytes: size,
+            filled,
+        })
+    }
+    fn update(&self, change: impl FnOnce(&mut Carried)) {
+        if let Ok(mut now) = self.state.lock() {
+            change(&mut now);
+        }
+        self.changed.notify_all();
+    }
+}
+impl Drop for Share<'_> {
+    fn drop(&mut self) {
+        self.link.update(|now| {
+            now.bytes -= self.bytes;
+            now.most = match self.filled {
+                None => now.most,
+                Some(since) if since.elapsed() > self.link.quick => IN_FLIGHT,
+                Some(_) => (now.most + self.bytes).min(MOST_IN_FLIGHT),
+            };
+        });
+    }
+}
+
+/// Ends the jobs that wait once the results are no longer visited.
+struct Close<'a>(&'a Link);
+impl Drop for Close<'_> {
+    fn drop(&mut self) {
+        self.0.update(|now| now.closed = true);
+    }
+}
+
+/// Runs `transfer` on several `jobs` at once, as far as the link has room for
+/// the `bytes` of each, and visits the results in the order of the jobs. A
+/// worker waits until its last result is visited, so few results are held at a
+/// time; the first error ends every worker. `timeout` is that of one transfer.
 pub(super) fn overlapped<J: Sync, T: Send>(
+    timeout: Duration,
     jobs: &[J],
+    bytes: impl Fn(&J) -> u64 + Sync,
     transfer: impl Fn(&J) -> RemoteResult<T> + Sync,
     mut visit: impl FnMut(T) -> RemoteResult<()>,
 ) -> RemoteResult<()> {
@@ -17,14 +106,25 @@ pub(super) fn overlapped<J: Sync, T: Send>(
         return visit(transfer(job)?);
     }
     let workers = jobs.len().min(TRANSFERS);
+    let link = Link {
+        quick: timeout / 30,
+        state: Mutex::new(Carried {
+            next: 0,
+            bytes: 0,
+            most: IN_FLIGHT,
+            closed: false,
+        }),
+        changed: Condvar::new(),
+    };
     std::thread::scope(|scope| {
         let results: Vec<_> = (0..workers)
             .map(|worker| {
                 let (send, receive) = sync_channel(0);
-                let transfer = &transfer;
+                let (link, bytes, transfer) = (&link, &bytes, &transfer);
                 scope.spawn(move || {
-                    for job in jobs.iter().skip(worker).step_by(workers) {
-                        let result = transfer(job);
+                    for (n, job) in jobs.iter().enumerate().skip(worker).step_by(workers) {
+                        let share = link.share(n, || bytes(job));
+                        let result = share.and_then(|_share| transfer(job));
                         if result.is_err() | send.send(result).is_err() {
                             break;
                         }
@@ -33,6 +133,7 @@ pub(super) fn overlapped<J: Sync, T: Send>(
                 receive
             })
             .collect();
+        let _close = Close(&link);
         (0..jobs.len()).try_for_each(|job| {
             let result = results[job % workers].recv();
             visit(result.map_err(|_| NativeRemoteError::Transport)??)
@@ -52,10 +153,16 @@ mod tests {
             Ok(*job)
         };
         let mut visited = vec![];
-        overlapped(&jobs, slow_first, |job| {
-            visited.push(job);
-            Ok(())
-        })
+        overlapped(
+            Duration::ZERO,
+            &jobs,
+            |_| 1,
+            slow_first,
+            |job| {
+                visited.push(job);
+                Ok(())
+            },
+        )
         .unwrap();
         assert_eq!(visited, jobs);
         visited.clear();
@@ -63,11 +170,59 @@ mod tests {
             20 => Err(NativeRemoteError::Http(403)),
             job => slow_first(job),
         };
-        let error = overlapped(&jobs, refused, |job| {
-            visited.push(job);
-            Ok(())
-        });
+        let error = overlapped(
+            Duration::ZERO,
+            &jobs,
+            |_| 1,
+            refused,
+            |job| {
+                visited.push(job);
+                Ok(())
+            },
+        );
         assert!(matches!(error, Err(NativeRemoteError::Http(403))));
         assert_eq!(visited, jobs[..20]);
+    }
+    #[test]
+    fn a_link_carries_more_bytes_once_quick_and_a_large_object_alone() {
+        const MIB: u64 = 1024 * 1024;
+        let sizes = [1, 1, 1, 7, 1, 1, 1, 1, 9, 9, 1, 1, 1, 1, 1, 1];
+        let jobs: Vec<_> = (0..64).map(|job| sizes[job % 16] * MIB).collect();
+        for (timeout, limit) in [(0, IN_FLIGHT), (30, MOST_IN_FLIGHT)] {
+            let flying = Mutex::new((0, 0));
+            let most = Mutex::new(0);
+            let fly = |bytes: &u64| {
+                let mut now = flying.lock().unwrap();
+                *now = (now.0 + 1, now.1 + bytes);
+                if now.0 > 1 {
+                    let mut most = most.lock().unwrap();
+                    *most = now.1.max(*most);
+                }
+                drop(now);
+                std::thread::sleep(Duration::from_millis(5));
+                let mut now = flying.lock().unwrap();
+                *now = (now.0 - 1, now.1 - bytes);
+                Ok(*bytes)
+            };
+            let mut visited = vec![];
+            let visit = |bytes| {
+                visited.push(bytes);
+                Ok(())
+            };
+            overlapped(Duration::from_secs(timeout), &jobs, |b| *b, fly, visit).unwrap();
+            assert_eq!(visited, jobs);
+            let most = *most.lock().unwrap();
+            assert!(most <= limit && (limit == IN_FLIGHT || most > IN_FLIGHT));
+        }
+        // What still waits for room when the first error comes never starts.
+        let started = Mutex::new(0);
+        let refused = |_: &u64| -> RemoteResult<()> {
+            *started.lock().unwrap() += 1;
+            std::thread::sleep(Duration::from_millis(20));
+            Err(NativeRemoteError::Http(403))
+        };
+        let error = overlapped(Duration::ZERO, &[9 * MIB; 60], |b| *b, refused, Ok);
+        assert!(matches!(error, Err(NativeRemoteError::Http(403))));
+        assert!(*started.lock().unwrap() < TRANSFERS);
     }
 }

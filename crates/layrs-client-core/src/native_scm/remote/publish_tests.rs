@@ -1,0 +1,137 @@
+//! Uploads over a slow link, next to a compaction.
+use super::*;
+use crate::native_scm::remote::test_server::*;
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct Server {
+    plans: usize,
+    held: BTreeSet<ObjectId>,
+    /// The object each token of the last plan is for.
+    granted: BTreeMap<String, ObjectId>,
+}
+impl Server {
+    fn plan(&mut self, request: &Request) -> Answer {
+        let plan: ObjectPlanRequest = serde_json::from_slice(&request.body).unwrap();
+        self.plans += 1;
+        let (present, missing): (Vec<_>, Vec<_>) = plan
+            .objects
+            .into_iter()
+            .partition(|object| self.held.contains(&object.object_id));
+        let plan_id = PlanId::parse(format!("plan:{}", self.plans)).unwrap();
+        self.granted.clear();
+        let capabilities = missing.iter().enumerate().map(|(n, descriptor)| {
+            let token = format!("fixture-upload-capability-token-{}-{n}", self.plans);
+            let id = descriptor.object_id.clone();
+            self.granted.insert(token.clone(), id);
+            UploadCapability {
+                principal_id: PrincipalId::parse("principal:fixture").unwrap(),
+                authorization_epoch: 1,
+                space_id: plan.space_id.clone(),
+                client_id: plan.client_id.clone(),
+                request_id: plan.request_id.clone(),
+                plan_id: plan_id.clone(),
+                descriptor: descriptor.clone(),
+                descriptor_digest: descriptor.object_id.clone(),
+                method: UploadMethod::Put,
+                upload_url: format!("{}v3/transfers/uploads", request.origin),
+                token,
+                expires_at: never(),
+                max_canonical_byte_len: descriptor.canonical_byte_len,
+                max_encoded_byte_len: descriptor.encoded_byte_len,
+                compression: descriptor.compression,
+            }
+        });
+        let response = ObjectPlanResponse {
+            protocol: SyncV3Protocol::V3,
+            message_type: ObjectPlanResponseType::Response,
+            principal_id: PrincipalId::parse("principal:fixture").unwrap(),
+            authorization_epoch: 1,
+            space_id: plan.space_id.clone(),
+            client_id: plan.client_id.clone(),
+            request_id: plan.request_id.clone(),
+            plan_id: plan_id.clone(),
+            upload_capabilities: capabilities.collect(),
+            present_objects: present,
+            missing_objects: missing,
+            expires_at: never(),
+        };
+        ok(serde_json::to_vec(&response).unwrap())
+    }
+}
+
+/// Uploads `files` to a server that stores each object unless `upload` refuses.
+fn upload_all(
+    files: impl IntoIterator<Item = Vec<u8>>,
+    timeout: Duration,
+    mut upload: impl FnMut(&NativeWorkspace, &Server, &Request) -> Option<Answer> + Send + 'static,
+) -> (RemoteResult<()>, Arc<Mutex<Server>>, usize) {
+    let root = TempDir::new("publish");
+    let checkout = root.directory("checkout");
+    for (n, bytes) in files.into_iter().enumerate() {
+        std::fs::write(checkout.join(format!("{n}.bin")), bytes).unwrap();
+    }
+    let workspace = NativeWorkspace::initialize(&checkout, "Publish").unwrap();
+    let state = workspace.state().unwrap();
+    let server = Arc::new(Mutex::new(Server::default()));
+    let service = {
+        let server = server.clone();
+        let workspace = NativeWorkspace::open(&checkout).unwrap();
+        TestServer::start(true, move |request| {
+            let mut server = server.lock().unwrap();
+            if request.path.ends_with("/object-plans") {
+                return server.plan(request);
+            }
+            assert_eq!(request.path, "/v3/transfers/uploads");
+            if let Some(refusal) = upload(&workspace, &server, request) {
+                return refusal;
+            }
+            let token = request.header("authorization").unwrap();
+            let id = server.granted[token.strip_prefix("Bearer ").unwrap()].clone();
+            assert!(server.held.insert(id), "uploaded twice");
+            ok(b"{}".to_vec())
+        })
+    };
+    let mut remote = service.remote("fixture-bearer");
+    remote.transfer_timeout = timeout;
+    let binding = remote.binding(&workspace).unwrap();
+    let mut graph = GraphObjects::local(&workspace, &state).unwrap();
+    let phases = graph.uploads().unwrap();
+    let sent = phases
+        .iter()
+        .try_for_each(|objects| remote.upload_missing(&binding, &workspace, &mut graph, objects));
+    (sent, server, phases.iter().map(BTreeMap::len).sum())
+}
+fn small_files(count: usize) -> impl Iterator<Item = Vec<u8>> {
+    (0..count).map(|n| format!("file {n}").into_bytes())
+}
+const SOON: Duration = Duration::from_secs(20);
+
+#[test]
+fn uploads_that_share_a_slow_link_end_within_the_timeout_of_one() {
+    const MIB: usize = 1024 * 1024;
+    let bytes = (0..18 * MIB).map(|n| (n / MIB) as u8).collect();
+    // 16 of these chunks take 2.4 s together: more than one may.
+    let timeout = Duration::from_millis(1500);
+    let (sent, server, objects) = upload_all([bytes], timeout, |_, _, request| {
+        std::thread::sleep(Duration::from_millis(150) * request.body.len() as u32 / MIB as u32);
+        None
+    });
+    sent.unwrap();
+    let server = server.lock().unwrap();
+    assert_eq!((server.held.len(), server.plans), (objects, 3));
+}
+
+#[test]
+fn the_store_may_be_compacted_between_the_plans_of_a_publication() {
+    let compact = |workspace: &NativeWorkspace, server: &Server, _: &Request| {
+        if server.held.len() == 5 {
+            scm_v1::compaction::compact_metadata(workspace.store_root()).unwrap();
+            scm_v1::maintain_explicit(workspace.store_root()).unwrap();
+        }
+        None
+    };
+    let (sent, server, objects) = upload_all(small_files(UPLOAD_BATCH + 20), SOON, compact);
+    sent.unwrap();
+    assert_eq!(server.lock().unwrap().held.len(), objects);
+}

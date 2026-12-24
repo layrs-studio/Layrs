@@ -57,7 +57,7 @@ impl NativeRemote {
                     .get(self.url(&endpoint)?)
                     .bearer_auth(&self.token)
                     .query(query)
-                    .timeout(self.transfer_timeout())
+                    .timeout(self.transfer_timeout)
                     .send()?;
                 let page: ScopedReviewPage = json(response)?;
                 Ok(serde_json::to_value(page)?)

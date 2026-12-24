@@ -138,7 +138,7 @@ fn read_request(stream: &mut impl Read, origin: &str) -> Request {
         let n = stream.read(&mut buffer).unwrap();
         assert!(n > 0);
         bytes.extend_from_slice(&buffer[..n]);
-        assert!(bytes.len() < 512 * 1024);
+        assert!(bytes.len() < 2 * 1024 * 1024);
     };
     let end = loop {
         more(&mut bytes);

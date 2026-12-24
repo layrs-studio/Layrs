@@ -32,6 +32,7 @@ impl NativeRemote {
             origin: self.origin.clone(),
             token: self.token.clone(),
             transfer: Some(control.clone()),
+            transfer_timeout: Duration::from_secs(30),
             download_cache: self.download_cache.clone(),
         }
     }
@@ -64,9 +65,6 @@ impl NativeRemote {
             control.begin_commit()?;
         }
         Ok(())
-    }
-    pub(super) fn transfer_timeout(&self) -> Duration {
-        Duration::from_secs(if self.transfer.is_some() { 30 } else { 120 })
     }
     pub(super) fn transfer_result<T>(&self, result: RemoteResult<T>) -> RemoteResult<T> {
         self.transfer_check()?;

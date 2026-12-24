@@ -1,9 +1,12 @@
 //! Exact-authority capability renewal; never refresh a different epoch or closure.
-use super::overlap::overlapped;
+use super::overlap::{overlapped, IN_FLIGHT};
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 const CLAIM_BATCH: usize = 32;
+/// What one capability weighs in a plan.
+const CAPABILITY_BYTES: u64 = 2048;
 /// Objects whose admitted bytes one Store session reads before their requests.
 const DOWNLOAD_WINDOW: usize = 64;
 
@@ -35,9 +38,25 @@ impl NativeRemote {
         mut visit: impl FnMut(CanonicalObject) -> RemoteResult<()>,
     ) -> RemoteResult<()> {
         let mut requested = BTreeSet::new();
+        // A plan names every chunk of its Files: the first goes alone, and the
+        // others are taken to be as long as the longest so far.
+        let longest = AtomicU64::new(0);
         overlapped(
+            self.transfer_timeout,
             &claims.chunks(CLAIM_BATCH).collect::<Vec<_>>(),
-            |claims| self.complete_plans(binding, claims),
+            |_| match longest.load(Ordering::Relaxed) {
+                0 => IN_FLIGHT,
+                bytes => bytes,
+            },
+            |claims| {
+                let plans = self.complete_plans(binding, claims)?;
+                let named = plans
+                    .iter()
+                    .map(|(_, plan)| plan.download_capabilities.len());
+                let bytes = named.sum::<usize>() as u64 * CAPABILITY_BYTES;
+                longest.fetch_max(bytes, Ordering::Relaxed);
+                Ok(plans)
+            },
             |plans| {
                 plans.into_iter().try_for_each(|(claims, plan)| {
                     let mut caps = plan.download_capabilities.clone();
@@ -60,7 +79,7 @@ impl NativeRemote {
         let mut pending = vec![claims];
         let mut complete = Vec::new();
         while let Some(claims) = pending.pop() {
-            let plan = match self.fetch_batch_plan(binding, claims, self.transfer_timeout()) {
+            let plan = match self.fetch_batch_plan(binding, claims, self.transfer_timeout) {
                 // The server also bounds the complete persisted snapshot, so a
                 // batch may exceed that limit before it can return a page.
                 Err(NativeRemoteError::Service { status: 413, code })
@@ -132,7 +151,9 @@ impl NativeRemote {
             let jobs: Vec<_> = keys.iter().zip(window.iter().zip(local)).collect();
             keys = &keys[jobs.len()..];
             overlapped(
+                self.transfer_timeout,
                 &jobs,
+                |(_, (cap, _))| cap.descriptor.encoded_byte_len,
                 |(key, (cap, local))| {
                     let mut used = cap.token.clone();
                     self.download_object_from_store(cap, local.as_deref(), |remaining| {
@@ -204,7 +225,7 @@ impl NativeRemote {
                 .post(self.url(&format!("v3/spaces/{}/fetch-plans", binding.space_id))?)
                 .bearer_auth(&self.token)
                 .json(&request)
-                .timeout(timeout.min(self.transfer_timeout()))
+                .timeout(timeout.min(self.transfer_timeout))
                 .send()
                 .map_err(NativeRemoteError::from)
                 .and_then(json),

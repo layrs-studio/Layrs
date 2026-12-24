@@ -355,7 +355,7 @@ impl NativeRemote {
                     progress.session_id, missing.file_index, missing.ordinal
                 ))?)
                 .bearer_auth(&self.token)
-                .timeout(self.transfer_timeout())
+                .timeout(self.transfer_timeout)
                 .body(chunk.bytes().to_vec())
                 .send()?;
             checked(response)?;
