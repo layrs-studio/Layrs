@@ -368,3 +368,48 @@ fn a_failed_pack_publication_is_retried_and_an_orphan_pack_is_reused() {
         assert!(cas.scrub().unwrap().is_clean());
     }
 }
+
+#[test]
+fn a_failed_group_of_separate_files_publishes_only_synced_objects() {
+    let _serial = serial();
+    let mut objects = chunks("group", 5);
+    objects.extend(
+        (0..2).map(|seed| CanonicalObject::ChunkRaw(Chunk::new(vec![seed; 65 * 1024]).unwrap())),
+    );
+    for point in [
+        CasFaultPoint::BeforeStagingSync,
+        CasFaultPoint::AfterStagingValidation,
+        CasFaultPoint::AfterPublication,
+    ] {
+        let root = TestRoot::new("group-fault");
+        let exclusive = exclusive_store(&root, false);
+        {
+            let cas = NativeCasWriter::with_fault_injector(
+                &exclusive,
+                Arc::new(FailAt::passages(point, 3..=3)),
+            )
+            .unwrap();
+            let outcomes = put_all(&cas, &objects);
+            assert!(outcomes.iter().any(Result::is_err), "{point:?}");
+            assert_eq!(staging_leftovers(&cas), 0, "{point:?}");
+        }
+        let cas = NativeCas::open_exclusive(&exclusive).unwrap();
+        // Nothing is published while a file of the group is not synced.
+        let published = objects
+            .iter()
+            .filter(|object| cas.contains(&object.object_id()).unwrap())
+            .count();
+        assert_eq!(
+            published != 0,
+            point == CasFaultPoint::AfterPublication,
+            "{point:?}"
+        );
+        assert!(cas.scrub().unwrap().is_clean(), "{point:?}");
+        for outcome in put_all(&cas, &objects) {
+            outcome.unwrap();
+        }
+        for object in &objects {
+            assert_eq!(cas.read(&object.object_id()).unwrap(), *object);
+        }
+    }
+}
