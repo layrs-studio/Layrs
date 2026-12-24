@@ -279,7 +279,7 @@ pub fn create_fresh_baseline(
         connection.pragma_update(None, "auto_vacuum", "FULL")?;
     }
     configure_writer(&connection, busy_timeout)?;
-    if !table_names(&connection)?.is_empty() {
+    if !schema_catalog(&connection)?.0.is_empty() {
         return Err(ScmSchemaError::InvalidStagedDatabase {
             path: staged,
             reason: "exclusive staging file was not empty".into(),
@@ -1078,7 +1078,7 @@ fn validate_schema_once(connection: &Connection, path: &Path) -> Result<()> {
 }
 
 fn validate_schema(connection: &Connection, path: &Path) -> Result<()> {
-    let tables = table_names(connection)?;
+    let (tables, fingerprint) = schema_catalog(connection)?;
     if !tables.iter().any(|table| table == "meta") {
         return Err(ScmSchemaError::ForeignDatabase {
             path: path.to_path_buf(),
@@ -1101,16 +1101,16 @@ fn validate_schema(connection: &Connection, path: &Path) -> Result<()> {
     } else {
         &BASELINE_V2
     };
-    validate_schema_against(connection, &tables, baseline)
+    validate_schema_against(connection, &tables, fingerprint, baseline)
 }
 
 fn validate_schema_against(
     connection: &Connection,
     tables: &[String],
+    fingerprint: String,
     baseline: &Baseline,
 ) -> Result<()> {
     validate_required_tables(tables, baseline.required_tables)?;
-    let fingerprint = schema_fingerprint(connection)?;
     if fingerprint != baseline.fingerprint {
         return Err(ScmSchemaError::SchemaFingerprintMismatch {
             expected: baseline.fingerprint.into(),
@@ -1203,6 +1203,11 @@ fn validate_required_tables(actual: &[String], required: &[&str]) -> Result<()> 
 
 /// Fingerprints the real ordered SQLite catalog, not just the metadata claim.
 pub fn schema_fingerprint(connection: &Connection) -> Result<String> {
+    Ok(schema_catalog(connection)?.1)
+}
+
+/// The table names, in order, and the fingerprint of the SQLite catalog.
+fn schema_catalog(connection: &Connection) -> Result<(Vec<String>, String)> {
     let mut statement = connection.prepare(
         "SELECT type, name, tbl_name, sql FROM sqlite_schema \
          WHERE type IN ('table', 'index', 'trigger', 'view') \
@@ -1210,6 +1215,7 @@ pub fn schema_fingerprint(connection: &Connection) -> Result<String> {
          ORDER BY type, name",
     )?;
     let mut rows = statement.query([])?;
+    let mut tables = Vec::new();
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"layrs-sqlite-schema-v1");
     hasher.update(&[0]);
@@ -1226,18 +1232,11 @@ pub fn schema_fingerprint(connection: &Connection) -> Result<String> {
                 }
             }
         }
+        if row.get_ref(0)?.as_str() == Ok("table") {
+            tables.push(row.get(1)?);
+        }
     }
-    Ok(hasher.finalize().to_hex().to_string())
-}
-
-fn table_names(connection: &Connection) -> Result<Vec<String>> {
-    let mut statement = connection.prepare(
-        "SELECT name FROM sqlite_schema \
-         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-    )?;
-    let rows = statement.query_map([], |row| row.get(0))?;
-    rows.collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(Into::into)
+    Ok((tables, hasher.finalize().to_hex().to_string()))
 }
 
 fn require_pragma(name: &'static str, expected: &str, actual: String) -> Result<()> {

@@ -79,7 +79,7 @@ fn fresh_bootstrap_is_complete_and_publishes_no_partial_file() {
     assert!(path.is_file());
     assert!(!staged_database_path(&path).unwrap().exists());
     assert_eq!(schema_fingerprint(&connection).unwrap(), SCHEMA_FINGERPRINT);
-    let actual: BTreeSet<_> = table_names(&connection).unwrap().into_iter().collect();
+    let actual: BTreeSet<_> = schema_catalog(&connection).unwrap().0.into_iter().collect();
     let expected: BTreeSet<_> = REQUIRED_TABLES
         .iter()
         .map(|name| (*name).to_owned())
