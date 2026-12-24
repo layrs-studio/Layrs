@@ -182,7 +182,7 @@ impl PgV3Repository {
         self.history_allowed(
             principal,
             authority,
-            AuthorizationTarget::Space(authority.space_id.clone()),
+            vec![AuthorizationTarget::Space(authority.space_id.clone())],
         )
         .await?;
         if pinned.is_some_and(|s| {

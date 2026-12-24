@@ -46,6 +46,23 @@ struct Cursor {
 fn invalid() -> V3StoreError {
     V3StoreError::InvalidDescriptor("invalid history page or cursor".into())
 }
+
+/// Steps a page authorizes and reads together.
+const READ_TOGETHER: usize = 64;
+
+pub(super) fn history_objects(
+    authority: &SpaceAuthority,
+    ids: &[&str],
+) -> V3StoreResult<Vec<AuthorizationTarget>> {
+    ids.iter()
+        .map(|id| {
+            Ok(AuthorizationTarget::Object {
+                space_id: authority.space_id.clone(),
+                object_id: ObjectId::parse(*id).map_err(|_| V3StoreError::IdentityMismatch)?,
+            })
+        })
+        .collect()
+}
 impl PgV3Repository {
     /// Parents retain canonical order. New publications cannot change a page
     /// anchored to this immutable Step. Local observations are not fabricated.
@@ -67,17 +84,17 @@ impl PgV3Repository {
         self.history_allowed(
             principal,
             authority,
-            AuthorizationTarget::Space(authority.space_id.clone()),
+            vec![AuthorizationTarget::Space(authority.space_id.clone())],
         )
         .await?;
         if let Some(path) = &request.path {
             self.history_allowed(
                 principal,
                 authority,
-                AuthorizationTarget::Path {
+                vec![AuthorizationTarget::Path {
                     space_id: authority.space_id.clone(),
                     repo_path: path.clone(),
-                },
+                }],
             )
             .await?;
         }
@@ -110,6 +127,7 @@ impl PgV3Repository {
         let mut observations = BTreeMap::new();
         let mut pending = vec![request.anchor.clone()];
         let mut visited = BTreeSet::new();
+        let mut ahead = BTreeMap::new();
         let mut steps = Vec::new();
         let mut has_next = false;
         let mut total_bytes = 0u64;
@@ -129,56 +147,41 @@ impl PgV3Repository {
                     limit: 100_000,
                 });
             }
-            self.history_allowed(
-                principal,
-                authority,
-                AuthorizationTarget::Object {
-                    space_id: authority.space_id.clone(),
-                    object_id: ObjectId::parse(id.as_str()).map_err(|_| invalid())?,
-                },
-            )
-            .await?;
-            let admitted: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM space_steps WHERE space_id=$1 AND step_id=$2)",
-            )
-            .bind(authority.space_id.as_str())
-            .bind(id.as_str())
-            .fetch_one(self.pool())
-            .await?;
-            if !admitted {
-                return Err(V3StoreError::NotFound);
+            if !ahead.contains_key(&id) {
+                let needed = match &request.path {
+                    Some(_) => READ_TOGETHER,
+                    None => (offset + usize::from(request.limit) + 1 - matched).min(READ_TOGETHER),
+                };
+                let unread = |id: &StepId| !visited.contains(id) && !ahead.contains_key(id);
+                // A failure further back counts once the page reaches it.
+                let read = match self
+                    .read_ancestry(principal, authority, &id, needed, unread)
+                    .await
+                {
+                    Err(_) if needed > 1 => {
+                        self.read_ancestry(principal, authority, &id, 1, |_| false)
+                            .await
+                    }
+                    read => read,
+                };
+                ahead.extend(read?);
             }
-            let descriptor = load_space_descriptor(
-                self.pool(),
-                &authority.space_id,
-                &ObjectId::parse(id.as_str()).map_err(|_| invalid())?,
-            )
-            .await?;
-            if descriptor.kind != ObjectKind::Step {
-                return Err(V3StoreError::IdentityMismatch);
-            }
-            total_bytes = total_bytes
-                .checked_add(descriptor.canonical_byte_len)
-                .ok_or_else(invalid)?;
+            let (step, step_bytes) = ahead.remove(&id).ok_or(V3StoreError::NotFound)?;
+            total_bytes += step_bytes;
             if total_bytes > 64 * 1024 * 1024 {
                 return Err(V3StoreError::LimitExceeded {
                     resource: "history bytes",
                     limit: 64 * 1024 * 1024,
                 });
             }
-            let bytes =
-                read_canonical_object(self.cas().as_ref(), &descriptor, 1024 * 1024).await?;
-            let step: Step =
-                serde_json::from_slice(&bytes).map_err(|_| V3StoreError::IdentityMismatch)?;
-            if step.id() != &id {
-                return Err(V3StoreError::IdentityMismatch);
-            }
             pending.extend(step.parent_step_ids().iter().rev().cloned());
             if !projection.matches(&id, &request.filter)? {
                 continue;
             }
             if let Some(reader) = path_reader.as_mut() {
-                let changed = reader.changed(&step).await?;
+                let changed = reader
+                    .changed(&step, ahead.values().map(|(step, _)| step))
+                    .await?;
                 if total_bytes + reader.byte_count() > 64 * 1024 * 1024 {
                     return Err(V3StoreError::LimitExceeded {
                         resource: "history bytes",
@@ -198,7 +201,7 @@ impl PgV3Repository {
                 break;
             }
             let step_observations = projection.observations(&id).to_vec();
-            let entry_bytes = descriptor.canonical_byte_len
+            let entry_bytes = step_bytes
                 + id.as_str().len() as u64
                 + 64
                 + serde_json::to_vec(&step_observations)
@@ -234,7 +237,7 @@ impl PgV3Repository {
         self.history_allowed(
             principal,
             authority,
-            AuthorizationTarget::Space(authority.space_id.clone()),
+            vec![AuthorizationTarget::Space(authority.space_id.clone())],
         )
         .await?;
         tx.commit().await?;
@@ -268,22 +271,87 @@ impl PgV3Repository {
             observations,
         })
     }
+
+    /// Reads `first` and the nearest of its `unread` ancestors, `limit` Steps
+    /// at most.
+    async fn read_ancestry(
+        &self,
+        principal: &PrincipalContext,
+        authority: &SpaceAuthority,
+        first: &StepId,
+        limit: usize,
+        unread: impl Fn(&StepId) -> bool,
+    ) -> V3StoreResult<Vec<(StepId, (Step, u64))>> {
+        let rows: Vec<(String, bool)> = sqlx::query_as(
+            "WITH RECURSIVE ancestry(step_id,depth) AS (
+                 SELECT $2::TEXT,0
+                 UNION
+                 SELECT p.parent_step_id,a.depth+1 FROM ancestry a CROSS JOIN LATERAL (
+                     SELECT parent_step_id FROM step_parents WHERE step_id=a.step_id
+                     ORDER BY ordinal LIMIT 1000
+                 ) p
+             )
+             SELECT a.step_id,(SELECT step_id FROM space_steps
+                               WHERE space_id=$1 AND step_id=a.step_id) IS NOT NULL
+             FROM (SELECT step_id FROM ancestry LIMIT $3) a",
+        )
+        .bind(authority.space_id.as_str())
+        .bind(first.as_str())
+        .bind(limit as i64)
+        .fetch_all(self.pool())
+        .await?;
+        let mut ancestry = BTreeMap::new();
+        for (id, admitted) in rows {
+            let id = StepId::parse(id).map_err(|_| V3StoreError::IdentityMismatch)?;
+            if &id == first || unread(&id) {
+                ancestry.insert(id, admitted);
+            }
+        }
+        let ids: Vec<_> = ancestry.keys().map(StepId::as_str).collect();
+        let objects = history_objects(authority, &ids)?;
+        self.history_allowed(principal, authority, objects).await?;
+        if ancestry.values().any(|admitted| !admitted) {
+            return Err(V3StoreError::NotFound);
+        }
+        let read: Vec<(Step, u64)> = self.read_history(authority, ObjectKind::Step, &ids).await?;
+        if ancestry.keys().ne(read.iter().map(|(step, _)| step.id())) {
+            return Err(V3StoreError::IdentityMismatch);
+        }
+        Ok(ancestry.into_keys().zip(read).collect())
+    }
+
+    /// The canonical objects `ids` of one kind with their lengths, in order.
+    pub(super) async fn read_history<T: serde::de::DeserializeOwned>(
+        &self,
+        authority: &SpaceAuthority,
+        kind: ObjectKind,
+        ids: &[&str],
+    ) -> V3StoreResult<Vec<(T, u64)>> {
+        let mut found = load_space_descriptors(self.pool(), &authority.space_id, ids).await?;
+        let mut read = Vec::with_capacity(ids.len());
+        for id in ids {
+            let descriptor = found.remove(*id).ok_or(V3StoreError::NotFound)?;
+            if descriptor.kind != kind {
+                return Err(V3StoreError::IdentityMismatch);
+            }
+            let bytes =
+                read_canonical_object(self.cas().as_ref(), &descriptor, 1024 * 1024).await?;
+            let object =
+                serde_json::from_slice(&bytes).map_err(|_| V3StoreError::IdentityMismatch)?;
+            read.push((object, descriptor.canonical_byte_len));
+        }
+        Ok(read)
+    }
+
     pub(super) async fn history_allowed(
         &self,
         principal: &PrincipalContext,
         authority: &SpaceAuthority,
-        target: AuthorizationTarget,
+        targets: Vec<AuthorizationTarget>,
     ) -> V3StoreResult<()> {
-        require_allowed(
-            self.authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: principal.clone(),
-                    action: V3Action::FetchObject,
-                    target,
-                    policy_set_id: authority.policy_set_id.clone(),
-                    authorization_epoch: authority.authorization_epoch,
-                })
-                .await?,
-        )
+        let check = authority.check(principal, V3Action::FetchObject);
+        let checks: Vec<_> = targets.into_iter().map(|target| check.at(target)).collect();
+        let decisions = self.authorizer().authorize_all(&checks).await?;
+        decisions.into_iter().try_for_each(require_allowed)
     }
 }
