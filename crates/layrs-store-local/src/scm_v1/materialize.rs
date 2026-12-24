@@ -509,13 +509,6 @@ pub fn apply_checkout_with_sources_bound_metadata(
         && super::change_index::local_ntfs(Path::new(worktree.checkout_root()));
     #[cfg(not(windows))]
     let ordered = false;
-    let ensure = |parent: &PinnedDirectory, name: &std::ffi::OsStr| {
-        if ordered {
-            parent.ensure_child_unsynced(name)
-        } else {
-            parent.ensure_child(name)
-        }
-    };
     let sync = |directory: &PinnedDirectory| {
         if ordered { Ok(()) } else { directory.sync() }
     };
@@ -537,22 +530,22 @@ pub fn apply_checkout_with_sources_bound_metadata(
         (None, None)
     } else {
         faults.check(MaterializationPoint::BeforeStaging)?;
-        let backups = ensure(
-            &ensure(store_dir, "metadata".as_ref())?,
-            "repair-backups".as_ref(),
-        )?;
+        let metadata = store_dir.ensure_child_unsynced("metadata".as_ref())?;
+        let backups = metadata.ensure_child_unsynced("repair-backups".as_ref())?;
         sweep_unjournaled_attempts(&backups, worktree_id, &journaled_folders);
-        // The attempt's own folder is always created durably (a synced
-        // creation), before the journal is applying: recovery of an applying
-        // journal needs it (council s2 r2).
-        let backup = empty_attempt_folder(&backups, attempt_name.as_ref(), true)?;
+        let backup = empty_attempt_folder(&backups, attempt_name.as_ref())?;
         let stage = crate::perf::span("materialize.stage");
         let staging = stage_all(&backup, &paths, &prior, &next, sources);
         if let Some(end_staging) = sources.end_staging.as_mut() {
             end_staging();
         }
         match staging.and_then(|staged| {
-            sync(&backup)?;
+            // The attempt's own folder is always durable (its entry too)
+            // before the journal is applying: recovery of an applying
+            // journal needs it (council s2 r2).
+            let folders = [&backup, &backups, &metadata, store_dir];
+            let folders = &folders[..if ordered { 2 } else { 4 }];
+            fresh::in_parallel(folders, &|folder| folder.sync())?;
             Ok(staged)
         }) {
             Ok((staged, evidence, written)) => {
@@ -816,12 +809,36 @@ pub fn apply_checkout_with_sources_bound_metadata(
     let mut sealed: Vec<(String, BackupSeal)> = Vec::new();
     // Phase one moves every changed original out of the way before any new
     // directory/file is created. A prefix may change from file to directory.
+    // The moves are made durable together, before anything is removed or
+    // installed: recovery finds each original at its path or in the backup,
+    // whichever moves a crash kept. The backup first: an original's new name
+    // is durable before the loss of the old one is.
+    let moved_durable = |parents: &mut BTreeMap<&str, PinnedDirectory>| -> io::Result<()> {
+        if !ordered && !parents.is_empty() {
+            backup.sync()?;
+            let parents: Vec<_> = parents.values().collect();
+            fresh::in_parallel(&parents, &|parent| parent.sync())?;
+        }
+        parents.clear();
+        Ok(())
+    };
+    let mut moved_from: BTreeMap<&str, PinnedDirectory> = BTreeMap::new();
     for (index, path) in paths.iter().enumerate() {
         lease.tick()?;
         checkout.verify_path_identity()?;
         if let Some(content) = prior.get(path).copied() {
-            let (parent, name) = checkout.existing_parent(Path::new(path))?;
-            let original = parent.open_leaf(&name)?;
+            let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+            if !moved_from.contains_key(directory) {
+                // Bounded open handles.
+                if moved_from.len() >= 64 {
+                    moved_durable(&mut moved_from)?;
+                }
+                let (parent, _) = checkout.existing_parent(Path::new(path))?;
+                moved_from.insert(directory, parent);
+            }
+            let parent = &moved_from[directory];
+            parent.verify_path_identity()?;
+            let original = parent.open_leaf(name.as_ref())?;
             if !matches_fingerprint(Some(&original), &fingerprint(Some(content)), &mut || {
                 lease.tick()
             })? {
@@ -832,8 +849,6 @@ pub fn apply_checkout_with_sources_bound_metadata(
             if original.rename_to(&backup, format!("old-{index}").as_ref())? {
                 return Err(error("backup already exists"));
             }
-            sync(&parent)?;
-            sync(&backup)?;
             let protected = backup.open_leaf(format!("old-{index}").as_ref())?;
             if !matches_fingerprint(Some(&protected), &fingerprint(Some(content)), &mut || {
                 lease.tick()
@@ -848,6 +863,7 @@ pub fn apply_checkout_with_sources_bound_metadata(
             faults.check(MaterializationPoint::AfterBackup)?;
         }
     }
+    moved_durable(&mut moved_from)?;
     // Only remove empty directories that obstruct a desired leaf. Unexpected
     // children make the native nonrecursive removal fail with backups retained.
     // Only changed paths can be obstructed: an unchanged desired leaf is
@@ -869,6 +885,12 @@ pub fn apply_checkout_with_sources_bound_metadata(
     // below, or (`ordered`, one NTFS volume) the one barrier after the last
     // install makes every earlier rename durable. Staged bytes are not
     // flushed (git-like contract above).
+    let installs_durable = |installed: &mut BTreeMap<&str, PinnedDirectory>| -> io::Result<()> {
+        let folders: Vec<_> = installed.values().collect();
+        fresh::in_parallel(&folders, &|folder| sync(folder))?;
+        installed.clear();
+        Ok(())
+    };
     let mut installed_into: BTreeMap<&str, PinnedDirectory> = BTreeMap::new();
     let mut installed_any = false;
     for path in &paths {
@@ -876,25 +898,20 @@ pub fn apply_checkout_with_sources_bound_metadata(
         lease.tick()?;
         checkout.verify_path_identity()?;
         if let Some(file) = staged.get(path) {
-            let parent_span = crate::perf::span("phases.parent");
             let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
-            // One ensured (created and synced, or on one NTFS volume made
-            // durable by the barrier below) parent per directory; its path
-            // binding is still verified before every install into it.
+            // One ensured parent per directory; its path binding is still
+            // verified before every install into it. It and its ancestors
+            // (one may be new) are synced below, or made durable by the
+            // barrier on one NTFS volume.
             if !installed_into.contains_key(directory) {
                 // Bound open handles: make the installs so far durable early.
                 if installed_into.len() >= 64 {
-                    for parent in installed_into.values() {
-                        sync(parent)?;
-                    }
-                    installed_into.clear();
+                    installs_durable(&mut installed_into)?;
                 }
-                let (parent, _) = checkout.components_to_parent_with(Path::new(path), !ordered)?;
-                installed_into.insert(directory, parent);
+                ensure_directory(&checkout, directory, &mut installed_into)?;
             }
             let parent = &installed_into[directory];
             parent.verify_path_identity()?;
-            drop(parent_span);
             if file.rename_to(parent, std::ffi::OsStr::new(name))? {
                 return Err(error(
                     "checkout path appeared during materialization; original backup retained",
@@ -904,10 +921,8 @@ pub fn apply_checkout_with_sources_bound_metadata(
         }
         faults.check(MaterializationPoint::AfterPath)?;
     }
-    for parent in installed_into.values() {
-        lease.tick()?;
-        sync(parent)?;
-    }
+    lease.tick()?;
+    installs_durable(&mut installed_into)?;
     if installed_any {
         sync(&backup)?;
     }
@@ -1163,6 +1178,27 @@ fn checkout_lock_name(worktree: &WorktreeId) -> String {
     )
 }
 
+/// Pins `directory` (a checkout path, `""` at the root) and its ancestors
+/// in `pinned`, creating those that do not exist, without syncing any.
+fn ensure_directory<'p>(
+    checkout: &PinnedDirectory,
+    directory: &'p str,
+    pinned: &mut BTreeMap<&'p str, PinnedDirectory>,
+) -> io::Result<()> {
+    if pinned.contains_key(directory) {
+        return Ok(());
+    }
+    let folder = if directory.is_empty() {
+        checkout.try_clone()?
+    } else {
+        let (parent, name) = directory.rsplit_once('/').unwrap_or(("", directory));
+        ensure_directory(checkout, parent, pinned)?;
+        pinned[parent].ensure_child_unsynced(name.as_ref())?
+    };
+    pinned.insert(directory, folder);
+    Ok(())
+}
+
 /// The name prefix of this Worktree's attempt folders: only a holder of
 /// its checkout lock creates or sweeps them.
 fn attempt_prefix(worktree: &WorktreeId) -> String {
@@ -1286,7 +1322,6 @@ fn sweep_unjournaled_attempts(
 fn empty_attempt_folder(
     backups: &PinnedDirectory,
     name: &std::ffi::OsStr,
-    synced: bool,
 ) -> io::Result<PinnedDirectory> {
     match backups.open_child(name) {
         Ok(existing) => {
@@ -1297,11 +1332,8 @@ fn empty_attempt_folder(
         Err(failure) if failure.kind() == io::ErrorKind::NotFound => {}
         Err(failure) => return Err(failure),
     }
-    if synced {
-        return backups.create_new_child(name);
-    }
-    // A fast-forward under git's contract: no directory sync (a crash may
-    // lose the folder, and nothing durable refers to it).
+    // Synced by the caller before a journal refers to it; never under git's
+    // contract for a fast-forward (a crash may lose it).
     let attempt = backups.create_new_child_unsynced(name)?;
     attempt.verify_path_identity()?;
     Ok(attempt)

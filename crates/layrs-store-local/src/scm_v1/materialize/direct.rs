@@ -57,7 +57,7 @@ pub(super) fn apply(
         .ensure_child_unsynced("metadata".as_ref())?
         .ensure_child_unsynced("repair-backups".as_ref())?;
     sweep_unjournaled_attempts(&backups, context.worktree_id, context.journaled_folders);
-    let attempt = empty_attempt_folder(&backups, context.attempt_name.as_ref(), false)?;
+    let attempt = empty_attempt_folder(&backups, context.attempt_name.as_ref())?;
     let mut sealed = Vec::new();
     let result = std::thread::scope(|scope| {
         // The change index (a cache) is read while the files are staged and
