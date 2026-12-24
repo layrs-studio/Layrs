@@ -10,14 +10,14 @@ import { useSession } from "./session";
  */
 export function useCollabContext() {
   const project = useProject();
-  const { api, principal } = useSession();
+  const { principal } = useSession();
   const principalId = principal?.principalId ?? "";
   const scope = `${location.origin}|${principalId}|${project.spaceId}`;
   const [capabilities, setCapabilities] = useState<{ scope: string; flags: CollabCapabilities } | null>(null);
 
   useEffect(() => {
     let current = true;
-    api<SpaceCapabilities>(`/v3/spaces/${encodeURIComponent(project.spaceId)}/capabilities`).then(
+    project.read<SpaceCapabilities>("/capabilities").then(
       (answer) => {
         if (current && answer?.spaceId === project.spaceId) setCapabilities({ scope, flags: answer.capabilities });
       },
@@ -27,7 +27,7 @@ export function useCollabContext() {
     return () => {
       current = false;
     };
-  }, [api, scope]);
+  }, [project.read, scope]);
 
   const references = useMemo(() => projectReferences(project.bootstrap), [project.bootstrap]);
   const people = useMemo<PeopleDirectory>(
