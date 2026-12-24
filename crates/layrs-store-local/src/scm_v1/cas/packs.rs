@@ -31,6 +31,9 @@ const PACK_WRITE_BYTES: usize = 1024 * 1024;
 /// Larger objects a batch keeps in memory, in total, to publish them as one
 /// group of separate files; past it each is published on its own.
 const GROUP_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Separate files published as one group: each keeps two descriptors open
+/// until the group is published.
+const GROUP_MAX_FILES: usize = 64;
 const PACK_MAX_ENTRIES: u64 = 1_000_000;
 const PACK_MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -716,7 +719,10 @@ impl Packer {
         let mut loose = std::mem::take(&mut self.large);
         let small = std::mem::take(&mut self.memory);
         loose.extend(small.into_iter().map(|(_, id, bytes, _)| (id, bytes)));
-        publish_loose(cas, loose)?;
+        let mut loose = loose.into_iter().peekable();
+        while loose.peek().is_some() {
+            publish_group(cas, loose.by_ref().take(GROUP_MAX_FILES))?;
+        }
         for writer in &mut self.writers {
             cas.publish_pack(writer)?;
         }
@@ -729,12 +735,16 @@ impl Packer {
 /// published (the batch syncs their directories afterwards). Interleaved,
 /// each publication would wait for the journal commits of the other files'
 /// syncs.
-fn publish_loose(cas: &NativeCas, objects: Vec<(StoreObjectId, Vec<u8>)>) -> CasResult<()> {
-    let mut names = Vec::with_capacity(objects.len());
+fn publish_group(
+    cas: &NativeCas,
+    objects: impl Iterator<Item = (StoreObjectId, Vec<u8>)>,
+) -> CasResult<()> {
+    let mut names = Vec::new();
     let published = (|| {
-        let mut written = Vec::with_capacity(objects.len());
+        let lease = Arc::new(StagingLease::shared(&cas.staging_lease_path)?);
+        let mut written = Vec::new();
         for (object_id, bytes) in objects {
-            let (prepared, file) = cas.write_staged(object_id, bytes)?;
+            let (prepared, file) = cas.write_staged(Arc::clone(&lease), object_id, bytes)?;
             names.extend(prepared.path.file_name().map(OsStr::to_os_string));
             start_writeback(file.file());
             written.push((prepared, file));

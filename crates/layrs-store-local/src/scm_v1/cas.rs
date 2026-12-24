@@ -218,7 +218,7 @@ pub struct PreparedObject {
     object_id: StoreObjectId,
     path: PathBuf,
     bytes: Vec<u8>,
-    _lease: StagingLease,
+    _lease: Arc<StagingLease>,
 }
 
 impl PreparedObject {
@@ -784,7 +784,8 @@ impl NativeCas {
     /// `stage` for the canonical bytes encoded from `object_id`'s object.
     fn stage_encoded(&self, object_id: StoreObjectId, bytes: Vec<u8>) -> CasResult<PreparedObject> {
         let _span = crate::perf::span("cas.stage");
-        let (prepared, file) = self.write_staged(object_id, bytes)?;
+        let lease = Arc::new(StagingLease::shared(&self.staging_lease_path)?);
+        let (prepared, file) = self.write_staged(lease, object_id, bytes)?;
         self.seal_staged(prepared, file)
     }
 
@@ -792,10 +793,10 @@ impl NativeCas {
     /// not yet synced.
     fn write_staged(
         &self,
+        lease: Arc<StagingLease>,
         object_id: StoreObjectId,
         bytes: Vec<u8>,
     ) -> CasResult<(PreparedObject, PinnedFile)> {
-        let lease = StagingLease::shared(&self.staging_lease_path)?;
         validate_stored_bytes(&object_id, &bytes, self.whole_files)?;
         let staging = self.pinned_staging()?;
         let mut last_error = None;
