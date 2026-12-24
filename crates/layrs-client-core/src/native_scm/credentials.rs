@@ -1,5 +1,5 @@
-//! Shared CLI/Desktop remote actions. Secrets live only in the OS credential
-//! store and process memory. Authentication responses omit bearer/device codes;
+//! Shared CLI/Desktop remote actions. Secrets live only in the user's
+//! `SecretStore` and process memory. Authentication responses omit bearer/device codes;
 //! explicit administration can return newly issued service/webhook secrets once.
 use super::{NativeDevicePoll, NativeRemote, NativeWorkspace};
 use crate::secret_store::{OsSecretStore, SecretStore};
@@ -254,8 +254,9 @@ fn execute_remote_with_store(
     let device_key = format!("{key}:pending-device");
     match request.action {
         NativeRemoteAction::StartLogin => {
-            if !secrets.status().available {
-                return Err("OS credential store unavailable".into());
+            let store = secrets.status(&device_key);
+            if !store.available {
+                return Err(store.message);
             }
             let device = anonymous
                 .device_start("Layrs CLI / Desktop")
@@ -284,7 +285,7 @@ fn execute_remote_with_store(
                         .delete_token(&device_key)
                         .map_err(|e| e.to_string())?;
                     Ok(
-                        json!({"status":"authorized","principalId":session.principal_id,"expiresIn":session.expires_in}),
+                        json!({"status":"authorized","principalId":session.principal_id,"expiresIn":session.expires_in,"credentialStore":credential_store(secrets, &key)}),
                     )
                 }
             };
@@ -330,7 +331,13 @@ fn execute_remote_with_store(
             .map_err(remote_error)
     };
     match request.action {
-        NativeRemoteAction::Whoami => remote.whoami().map_err(remote_error),
+        NativeRemoteAction::Whoami => {
+            let mut who = remote.whoami().map_err(remote_error)?;
+            if let Some(answer) = who.as_object_mut() {
+                answer.insert("credentialStore".into(), credential_store(secrets, &key));
+            }
+            Ok(who)
+        }
         NativeRemoteAction::ListContexts => remote.list_contexts().map_err(remote_error),
         NativeRemoteAction::CreateOrganisation { request } => {
             remote.create_organisation(&request).map_err(remote_error)
@@ -794,6 +801,12 @@ fn response(
     serde_json::to_value(answer.map_err(remote_error)?).map_err(|_| invalid.into())
 }
 
+/// Where the token is kept, so that a user knows when it is not encrypted.
+fn credential_store(secrets: &impl SecretStore, key: &str) -> Value {
+    let store = secrets.status(key);
+    json!({"provider": store.provider, "message": store.message})
+}
+
 fn credential_key(canonical_origin: &str) -> String {
     format!(
         "native-v3:{}",
@@ -813,7 +826,7 @@ mod tests {
     use super::*;
     struct NoCredential;
     impl SecretStore for NoCredential {
-        fn status(&self) -> crate::secret_store::SecretStoreStatus {
+        fn status(&self, _: &str) -> crate::secret_store::SecretStoreStatus {
             crate::secret_store::SecretStoreStatus {
                 available: true,
                 provider: "test",

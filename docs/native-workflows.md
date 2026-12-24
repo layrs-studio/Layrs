@@ -117,7 +117,7 @@ La CLI peut utiliser la Lens WASM sous Windows et Linux x86_64 en définissant `
 
 ## Serveur HTTPS
 
-Installer une instance avec [le guide self-host](../deploy/selfhost/README.md). La même origine sert l'API et Studio Web. CLI et Desktop gardent leurs jetons dans le coffre du système, isolés par origine HTTPS ; Studio Web les garde uniquement en mémoire.
+Installer une instance avec [le guide self-host](../deploy/selfhost/README.md). La même origine sert l'API et Studio Web. CLI et Desktop gardent leurs jetons dans le coffre du système, isolés par origine HTTPS (sous Linux, dans un fichier privé non chiffré si la session n’a pas de coffre : `layrs remote whoami` le dit) ; Studio Web les garde uniquement en mémoire.
 
 ```text
 layrs remote login --endpoint https://layrs.example.com

@@ -100,7 +100,7 @@ async function main() {
           } else {
             const message = String(response.error?.message || "");
             const category = /^(remote_[a-z_]+|native_[a-z_]+|invalid_[a-z_]+):/.exec(message)?.[1]
-              || ["OS credential store unavailable","No device login in progress for this server"].find(value=>message===value)
+              || ["OS credential store unavailable","No device login in progress for this server"].find(value=>message.startsWith(value))
               || /^Windows Credential Manager (?:refused|could not read|could not delete) the Layrs token \(error \d+\)\.$/.exec(message)?.[0];
             const status = /remote HTTP status (\d{3})/.exec(message)?.[1];
             const errorCode = category || status ? ` (${category || "HTTP"}${status ? ` ${status}` : ""})` : "";

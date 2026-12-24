@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, ExternalLink, KeyRound, LogOut, RefreshCw } from "lucide-react";
 import { Banner, Button, Card, Spinner, TextAreaField, TextField, useToast } from "@layrs/ui";
+import { tokenPlace } from "../app/credentialStore";
 import { useRemote } from "../app/remote";
 import { hostOf, normalizeOrigin } from "../app/serverMemory";
 import { NoticeView } from "./parts";
@@ -114,8 +115,7 @@ export function ConnectFlow({ onDone }: { onDone?: () => void }) {
           <div>
             <h2>Desktop est connecté</h2>
             <p>
-              Serveur <strong>{hostOf(origin)}</strong> · compte <strong>{session.displayName || session.principalId}</strong>. Le jeton reste dans le coffre du
-              système.
+              Serveur <strong>{hostOf(origin)}</strong> · compte <strong>{session.displayName || session.principalId}</strong>. {tokenPlace(session.credentialStore)}
             </p>
           </div>
         </div>
@@ -177,7 +177,7 @@ export function ConnectFlow({ onDone }: { onDone?: () => void }) {
         </div>
         <p className="connect__note">
           La connexion se confirme dans votre navigateur, sur la page d’autorisation du serveur. Desktop ne demande pas votre mot de passe et garde le
-          jeton dans le coffre du système.
+          jeton sur cet ordinateur.
         </p>
       </form>
     </Card>

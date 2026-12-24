@@ -2,8 +2,8 @@
  * Non-secret server preferences of this computer: which server a project
  * talks to, the public certificate authority trusted for a server, the
  * remote Layer targeted by a limited-access folder, and a short log of
- * transfers. Access tokens never pass through here: they stay in the OS
- * credential store, managed by the native side.
+ * transfers. Access tokens never pass through here: the native side keeps
+ * them.
  */
 
 const STORAGE_KEY = "layrs.desktop.servers.v1";

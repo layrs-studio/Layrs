@@ -26,6 +26,9 @@ time = { version = "=0.3.36", features = ["formatting", "parsing"] }
 uuid = { version = "1", features = ["v4"] }
 zstd = "0.13"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 layrs-store-local = { path = "../layrs-store-local", features = ["test-support"] }
 rcgen = "0.13"

@@ -42,7 +42,10 @@ layrs remote whoami --endpoint "$Endpoint"
 
 Open the verification URL and approve the displayed short-lived code. The CLI
 stores the device credential and bearer token in the OS credential store; it does
-not require a token argument or print the bearer token. For a deployment using a
+not require a token argument or print the bearer token. On Linux that is the
+desktop's keyring; a session without one keeps them unencrypted in
+`~/.config/layrs/credentials`, readable by your account only, and `login` and
+`whoami` say so. For a deployment using a
 private CA, add `--ca 'C:\Layrs\trust\server-ca.pem'` consistently to its remote
 commands. Keep OS credentials separate from diagnostic bundles and backups.
 See [credential handling](../../crates/layrs-client-core/src/native_scm/credentials.rs)

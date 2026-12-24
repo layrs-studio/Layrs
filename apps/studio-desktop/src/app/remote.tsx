@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { nativeRemote } from "../tauri";
+import { isTokenInClear, tokenPlace, type CredentialStore } from "./credentialStore";
 import { explainError, type ErrorContext } from "./errors";
 import {
   lastOrigin,
@@ -21,7 +22,7 @@ export type Session =
   | { state: "none" }
   | { state: "unknown" }
   | { state: "checking" }
-  | { state: "connected"; principalId: string; displayName?: string }
+  | { state: "connected"; principalId: string; displayName?: string; credentialStore?: CredentialStore }
   | { state: "signedOut"; reason?: string }
   | { state: "unreachable"; reason: string };
 
@@ -51,6 +52,7 @@ type Reply = {
   principalId?: string;
   principal_id?: string;
   display_name?: string;
+  credentialStore?: CredentialStore;
   userCode?: string;
   verificationUri?: string;
   expiresIn?: number;
@@ -202,7 +204,7 @@ export function RemoteProvider({
     try {
       const reply = await call<Reply>({ action: "whoami" }, target);
       if (version !== generation.current) return;
-      settle({ state: "connected", principalId: reply.principalId || reply.principal_id || "", displayName: reply.display_name || undefined });
+      settle({ state: "connected", principalId: reply.principalId || reply.principal_id || "", displayName: reply.display_name || undefined, credentialStore: reply.credentialStore });
     } catch (cause) {
       if (version !== generation.current) return;
       const explained = explainError(cause, "session");
@@ -327,8 +329,8 @@ export function RemoteProvider({
       if (reply.status === "authorized") {
         setLogin(null);
         setEpoch((value) => value + 1);
-        setSession({ state: "connected", principalId: reply.principalId || reply.principal_id || "" });
-        setNotice({ tone: "success", title: "Connexion autorisée.", body: "Le jeton est conservé dans le coffre du système." });
+        setSession({ state: "connected", principalId: reply.principalId || reply.principal_id || "", credentialStore: reply.credentialStore });
+        setNotice({ tone: isTokenInClear(reply.credentialStore) ? "warning" : "success", title: "Connexion autorisée.", body: tokenPlace(reply.credentialStore) });
         rememberOrigin(config.current.root, config.current.origin);
         if (root || announceConnection) window.dispatchEvent(new CustomEvent("layrs-remote-changed", { detail: { origin: config.current.origin } }));
         void check();
@@ -372,7 +374,7 @@ export function RemoteProvider({
       invalidate();
       setSession({ state: "signedOut" });
       if (root || announceConnection) window.dispatchEvent(new CustomEvent("layrs-remote-changed", { detail: { origin: config.current.origin } }));
-      setNotice({ tone: "info", title: "Session révoquée.", body: "Le jeton de cet ordinateur a été supprimé du coffre du système." });
+      setNotice({ tone: "info", title: "Session révoquée.", body: "Le jeton de cet ordinateur a été supprimé." });
     } catch (cause) {
       const explained = explainError(cause, "session");
       setNotice({ tone: "danger", title: "La déconnexion n’a pas abouti.", body: "Le jeton est conservé pour réessayer la révocation.", detail: explained.detail });

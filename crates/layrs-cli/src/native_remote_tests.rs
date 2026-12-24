@@ -203,3 +203,15 @@ fn only_completed_historical_receipts_bypass_ordinary_publication_refusals() {
         assert!(!message.contains("Receive"));
     }
 }
+
+#[test]
+fn a_sign_in_says_where_the_token_is_kept() {
+    let answer = human_answer(&json!({
+        "status": "authorized",
+        "credentialStore": {"provider": "private-file", "message": "NOT ENCRYPTED, in the file x"},
+    }))
+    .unwrap();
+    assert_eq!(answer, "authorized\nNOT ENCRYPTED, in the file x");
+    let answer = human_answer(&json!({"status": "signedOut"})).unwrap();
+    assert_eq!(answer, "signedOut");
+}

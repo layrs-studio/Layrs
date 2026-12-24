@@ -74,6 +74,13 @@ database URL is supplied, then runs the whole Rust workspace and the ignored
 PostgreSQL tests that `scripts/test-native-postgres.mjs` lists. `test:postgres`
 runs only `layrs-server` and that list.
 
+On Linux, the test of the desktop keyring runs in a session of its own and never
+opens yours. It needs `dbus`, `gnome-keyring` and `libsecret-1-0`:
+
+```sh
+cargo test -p layrs-client-core --test secret_store -- --ignored
+```
+
 To provide a database instead, it must be disposable and explicit:
 
 ```powershell

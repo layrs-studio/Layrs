@@ -561,14 +561,26 @@ fn execute(
             .map_err(error)?;
         }
     }
-    let human = if data.get("received").is_some_and(|v| v["divergent"] == true) {
-        "Received. Divergent heads preserved; integrate before editing this Layer.".into()
-    } else if let Some(status) = data["status"].as_str() {
-        status.into()
-    } else {
-        serde_json::to_string_pretty(&data).map_err(error)?
+    Ok(Rendered {
+        human: human_answer(&data)?,
+        data,
+    })
+}
+
+fn human_answer(data: &serde_json::Value) -> Result<String, CliError> {
+    if data.get("received").is_some_and(|v| v["divergent"] == true) {
+        return Ok(
+            "Received. Divergent heads preserved; integrate before editing this Layer.".into(),
+        );
+    }
+    let Some(status) = data["status"].as_str() else {
+        return serde_json::to_string_pretty(data).map_err(error);
     };
-    Ok(Rendered { human, data })
+    // A sign-in says where the token went, and so whether it is encrypted.
+    Ok(match data["credentialStore"]["message"].as_str() {
+        Some(place) => format!("{status}\n{place}"),
+        None => status.into(),
+    })
 }
 
 fn present_partial_publication(data: serde_json::Value) -> Result<Rendered, CliError> {

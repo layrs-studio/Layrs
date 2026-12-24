@@ -345,7 +345,7 @@ test("captures automatically after polls that brought nothing new", async ({ pag
 });
 
 test("connects Desktop with the device flow, then publishes and cancels from the top-bar panel", async ({ page }) => {
-  await installWorkStub(page, { publish: "hold" });
+  await installWorkStub(page, { publish: "hold", credentialStore: "private-file" });
   await page.goto(projectPath("changes"));
 
   const trigger = page.getByRole("button", { name: /^Synchronisation/ });
@@ -366,6 +366,7 @@ test("connects Desktop with the device flow, then publishes and cancels from the
   await page.getByRole("button", { name: "Vérifier maintenant" }).click();
   await expect(page.getByRole("heading", { name: "Desktop est connecté" })).toBeVisible();
   await expect(page.getByText("Alice Démo")).toBeVisible();
+  await expect(page.getByText(/dans un fichier privé de cet ordinateur, non chiffré/).first()).toBeVisible();
   await page.getByRole("button", { name: "Revenir au projet" }).click();
 
   await expect(page.getByRole("heading", { name: "Changements" })).toBeVisible();

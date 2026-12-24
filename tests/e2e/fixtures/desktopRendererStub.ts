@@ -27,6 +27,7 @@ export type Scenario = {
   bootstrapDenied?: boolean;
   instanceAdmin?: boolean;
   multiContexts?: boolean;
+  credentialStore?: "secret-service" | "private-file";
   personalProjects?: boolean;
   canCreateOrganisation?: boolean;
   destination?: "sameProject" | "otherProject" | "unpublishedProject" | "blocked";
@@ -67,6 +68,7 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
       let credentialPrincipal = "principal:alice";
       window.__layrsRotatePrincipal = (principalId) => { credentialPrincipal = principalId; };
       let signedIn = scenario.signedIn === true;
+      const credentialStore = { provider: scenario.credentialStore ?? "secret-service", message: "" };
       let multiOrganisationEnabled = scenario.multiContexts === true;
       window.__layrsSetMultiOrganisation = (enabled) => { multiOrganisationEnabled = enabled; };
       let polls = 0;
@@ -216,7 +218,7 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
                   await new Promise<void>((resolve) => { releaseWhoami = resolve; });
                 }
                 if (!signedIn) throw new Error("remote_unauthorized: Sign in to this server first with remote login");
-                return reply({ principal_id: "principal:alice", actor_id: "actor:alice", display_name: "Alice Démo", kind: "account", instance_administrator: scenario.instanceAdmin === true });
+                return reply({ principal_id: "principal:alice", actor_id: "actor:alice", display_name: "Alice Démo", kind: "account", instance_administrator: scenario.instanceAdmin === true, credentialStore });
               case "spaceCapabilities":
                 if (scenario.bootstrapDenied) throw new Error("remote_forbidden: project access revoked");
                 throw new Error("renderer stub: spaceCapabilities unavailable");
@@ -258,7 +260,7 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
                 polls++;
                 if (polls < 2) return reply({ status: "pending", interval: 5 });
                 signedIn = true;
-                return reply({ status: "authorized", principalId: "principal:alice" });
+                return reply({ status: "authorized", principalId: "principal:alice", credentialStore });
               case "listSpaces":
                 if ((scenario.personalProjects ?? scenario.multiContexts) && action.contextId === "workspace:personal") return reply({ schemaVersion: "layrs.space-catalog.v1", spaces: [
                   { spaceId: "space:notes", slug: "notes", name: "Notes privées", workspace: { workspaceId: "workspace:personal", slug: "personal", name: "Personnel" }, workspaceRole: "owner", access: "full", lastActivityAt: null },

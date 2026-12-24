@@ -8,6 +8,7 @@
 //!   every project. Each project gets its own subfolder there, so Rooms of
 //!   different projects never collide.
 use super::{rooms, NativeClientError, NativeWorkspace, Result};
+use crate::user_folder::user_configuration_folder;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -41,37 +42,11 @@ struct LocationSetting {
 
 /// The user's Rooms location setting file.
 pub fn user_rooms_location_file() -> Result<PathBuf> {
-    let missing = || NativeClientError::Missing("user configuration directory for Rooms");
-    #[cfg(windows)]
-    {
-        std::env::var_os("APPDATA")
-            .map(|base| {
-                PathBuf::from(base)
-                    .join("Layrs")
-                    .join("rooms-location.json")
-            })
-            .ok_or_else(missing)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME")
-            .map(|home| {
-                PathBuf::from(home)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("Layrs")
-                    .join("rooms-location.json")
-            })
-            .ok_or_else(missing)
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .map(|base| base.join("layrs").join("rooms-location.json"))
-            .ok_or_else(missing)
-    }
+    user_configuration_folder()
+        .map(|folder| folder.join("rooms-location.json"))
+        .ok_or(NativeClientError::Missing(
+            "user configuration directory for Rooms",
+        ))
 }
 
 /// The user's chosen parent of all projects' Rooms, if any.

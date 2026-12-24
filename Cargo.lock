@@ -1063,6 +1063,7 @@ dependencies = [
  "layrs-sync",
  "layrs-vfs",
  "layrs-weave",
+ "libc",
  "rcgen",
  "reqwest",
  "rusqlite",

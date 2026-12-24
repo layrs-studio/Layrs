@@ -159,6 +159,12 @@ jobs:
       - name: Rust workspace
         run: cargo nextest run --locked --workspace --profile ci
 
+      - name: Desktop keyring
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends dbus gnome-keyring libsecret-1-0
+          cargo nextest run --locked --workspace --profile ci --run-ignored only -E 'binary(=secret_store)'
+
   native-postgres:
     name: Linux / native PostgreSQL (${{ matrix.part }})
     needs: plan
