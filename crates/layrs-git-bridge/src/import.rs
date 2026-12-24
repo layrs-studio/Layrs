@@ -1,6 +1,6 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub fn scan_git(source: impl AsRef<Path>, limits: GitBridgeLimits) -> Result<ImportPlan> {
     scan_git_with_progress(source, limits, &mut |_| true)
@@ -278,12 +278,15 @@ pub(crate) fn convert(
         limits,
         objects: BTreeMap::new(),
         trees: BTreeMap::new(),
-        blobs: BTreeMap::new(),
+        blobs: HashSet::new(),
+        files: HashMap::new(),
+        links: HashMap::new(),
         bytes: tag_bytes,
         paths: 0,
         warnings,
     };
     let mut mapping = BTreeMap::new();
+    let mut steps = HashSet::new();
     let mut provenance = vec![];
     let count = commits.len();
     progress(
@@ -330,7 +333,7 @@ pub(crate) fn convert(
             reader.warnings.push(format!("Canonical parent identities coalesced for Git commit {oid}; original parent list retained"));
         }
         let step = Step::new(native_parents, root).map_err(invalid)?;
-        if mapping.values().any(|id| id == step.id()) {
+        if !steps.insert(step.id().clone()) {
             reader.warnings.push(format!(
                 "Git commit {oid} shares canonical Step {}; distinct provenance retained",
                 step.id()
@@ -478,7 +481,11 @@ struct ImportReader<'a> {
     limits: GitBridgeLimits,
     objects: BTreeMap<String, CanonicalObject>,
     trees: BTreeMap<String, TreeId>,
-    blobs: BTreeMap<String, Vec<u8>>,
+    /// Git blobs already charged to the budgets.
+    blobs: HashSet<String>,
+    /// Git blobs already converted, as a File and as a Symlink.
+    files: HashMap<String, TreeEntryTarget>,
+    links: HashMap<String, TreeEntryTarget>,
     bytes: usize,
     paths: usize,
     warnings: Vec<String>,
@@ -503,10 +510,10 @@ impl ImportReader<'_> {
         Ok(())
     }
     fn blob(&mut self, id: &str) -> Result<Vec<u8>> {
-        if let Some(bytes) = self.blobs.get(id) {
-            return Ok(bytes.clone());
-        }
         let bytes = self.git.object("blob", id, self.limits)?;
+        if self.blobs.contains(id) {
+            return Ok(bytes);
+        }
         self.charge(bytes.len())?;
         if bytes.starts_with(b"version https://git-lfs.github.com/spec/v1") {
             return Err(BridgeError::Unsupported(
@@ -516,8 +523,39 @@ impl ImportReader<'_> {
         if self.blobs.len() >= self.limits.max_objects {
             return Err(BridgeError::Limit("Git blobs"));
         }
-        self.blobs.insert(id.to_owned(), bytes.clone());
+        self.blobs.insert(id.to_owned());
         Ok(bytes)
+    }
+    fn file(&mut self, id: &str) -> Result<TreeEntryTarget> {
+        if let Some(target) = self.files.get(id) {
+            return Ok(target.clone());
+        }
+        let bytes = self.blob(id)?;
+        let chunks = if bytes.is_empty() {
+            vec![]
+        } else {
+            vec![Chunk::new(bytes).map_err(invalid)?]
+        };
+        let manifest =
+            FileManifest::from_chunks(ChunkingDescriptor::single(), &chunks).map_err(invalid)?;
+        let target = TreeEntryTarget::file(manifest.file_id().clone());
+        for chunk in chunks {
+            self.insert(CanonicalObject::ChunkRaw(chunk))?;
+        }
+        self.insert(CanonicalObject::FileManifest(manifest))?;
+        self.files.insert(id.to_owned(), target.clone());
+        Ok(target)
+    }
+    fn link(&mut self, id: &str) -> Result<TreeEntryTarget> {
+        if let Some(target) = self.links.get(id) {
+            return Ok(target.clone());
+        }
+        let bytes = self.blob(id)?;
+        let link = Symlink::new(utf8(&bytes)?).map_err(invalid)?;
+        let target = TreeEntryTarget::symlink(link.id().clone());
+        self.insert(CanonicalObject::Symlink(link))?;
+        self.links.insert(id.to_owned(), target.clone());
+        Ok(target)
     }
     fn tree(&mut self, id: &str, depth: usize) -> Result<TreeId> {
         if depth > self.limits.max_depth {
@@ -554,29 +592,8 @@ impl ImportReader<'_> {
             let object = hex_id(fields[2])?;
             let (target, executable) = match fields[0] {
                 "040000" => (TreeEntryTarget::tree(self.tree(object, depth + 1)?), false),
-                "100644" | "100755" => {
-                    let bytes = self.blob(object)?;
-                    let chunks = if bytes.is_empty() {
-                        vec![]
-                    } else {
-                        vec![Chunk::new(bytes).map_err(invalid)?]
-                    };
-                    let manifest = FileManifest::from_chunks(ChunkingDescriptor::single(), &chunks)
-                        .map_err(invalid)?;
-                    let target = TreeEntryTarget::file(manifest.file_id().clone());
-                    for chunk in chunks {
-                        self.insert(CanonicalObject::ChunkRaw(chunk))?;
-                    }
-                    self.insert(CanonicalObject::FileManifest(manifest))?;
-                    (target, fields[0] == "100755")
-                }
-                "120000" => {
-                    let bytes = self.blob(object)?;
-                    let link = Symlink::new(utf8(&bytes)?).map_err(invalid)?;
-                    let target = TreeEntryTarget::symlink(link.id().clone());
-                    self.insert(CanonicalObject::Symlink(link))?;
-                    (target, false)
-                }
+                "100644" | "100755" => (self.file(object)?, fields[0] == "100755"),
+                "120000" => (self.link(object)?, false),
                 "160000" => return Err(BridgeError::Unsupported("Git submodule/gitlink".into())),
                 mode => return Err(BridgeError::Unsupported(format!("Git mode {mode}"))),
             };
