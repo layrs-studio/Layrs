@@ -577,14 +577,6 @@ pub(super) fn decode_value(
     }
 }
 
-pub(super) fn verify_chunk_stream(
-    reader: &mut impl Read,
-    expected: &StoreObjectId,
-    path: &Path,
-) -> CasResult<()> {
-    stream_and_verify_chunk(reader, expected, path, &mut |_| {}).map(|_| ())
-}
-
 pub(super) fn stream_and_verify_chunk(
     reader: &mut impl Read,
     expected: &StoreObjectId,

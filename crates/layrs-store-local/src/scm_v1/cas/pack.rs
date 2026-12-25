@@ -183,7 +183,7 @@ impl PackIndex {
         self.chunk_alias_ordinal(file) + 1
     }
 
-    /// Every record of each block, for scrub: a damaged block names all of
+    /// Every record of each block, for fsck: a damaged block names all of
     /// them.
     pub(super) fn records_by_block(&self) -> Vec<Vec<RecordRef>> {
         let explicit = self.explicit.locations().iter().enumerate();

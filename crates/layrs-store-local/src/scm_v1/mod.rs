@@ -43,13 +43,13 @@ mod write_batch;
 pub use admission::existence_proofs_on_this_thread;
 pub use admission::{CompositeAdmissionResolver, preflight_batch_budgets};
 pub use cas::{
-    CasError, CasFaultInjector, CasFaultPoint, CasLocation, CasResult, CasScrubIssue,
-    CasScrubReport, InstallOutcome, NativeCas, NativeCasAudit, NativeCasWriter, PackFileHold,
-    PutItem,
+    CasError, CasFaultInjector, CasFaultPoint, CasResult, InstallOutcome, NativeCas,
+    NativeCasWriter, PackFileHold, PutItem,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use cas::{
-    blocks_read_on_this_thread, forget_loaded_packs, held_pack_files, set_history_key_bytes,
+    CasLocation, blocks_read_on_this_thread, forget_loaded_packs, held_pack_files,
+    set_history_key_bytes,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use consolidation::maintain_with_pause;

@@ -193,24 +193,6 @@ fn a_damaged_or_missing_inline_image_is_corruption() {
     }
 }
 
-/// A scrub reads inline images from the database now: damage done after a CAS
-/// view loaded its catalog is reported.
-#[test]
-fn scrub_rereads_inline_images_damaged_after_the_view_loaded() {
-    let (root, files, _lane, _seq, label) = one_inline_pack("inline-scrub");
-    let store = open(&root.0).unwrap();
-    let cas = NativeCas::open(&store).unwrap();
-    assert!(cas.scrub().unwrap().is_clean());
-    let location = cas
-        .locate(&StoreObjectId::ChunkRaw(files[0].chunks[0].id().clone()))
-        .unwrap()
-        .unwrap();
-    location.flip_stored_byte().unwrap();
-    let report = cas.scrub().unwrap();
-    assert!(!report.is_clean());
-    assert!(report.issues.iter().any(|issue| issue.path == label));
-}
-
 /// Inline packs merge at eight; a merge whose image outgrows the inline
 /// limit becomes a pack file.
 #[test]

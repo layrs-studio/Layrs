@@ -1,4 +1,4 @@
-//! Checks every registered copy at its own place, for scrub and fsck.
+//! Checks every registered copy at its own place, for fsck.
 use super::keys::{PackKeys, keys_of};
 use super::pack::{self, FILE_KIND};
 use super::*;
@@ -83,38 +83,19 @@ impl Audited {
 impl RegisteredCatalog {
     /// Verifies every copy of the registered packs at its own place, never
     /// through the lookup by id (a sound copy elsewhere cannot hide a damaged
-    /// one), from the metadata on disk now (never the process cache): each
-    /// pack's index against its registered digest, then every
-    /// block decompressed and every record verified, one block held at a time.
-    /// Unreadable packs come first, so that a report cut short names them.
-    /// Unregistered pack files are not present and are not checked.
+    /// one): every block decompressed and every record verified, one block held
+    /// at a time. The catalog is an audit's (`load_fresh`), which read each
+    /// pack's index from the disk. Unreadable packs come first, so that a
+    /// report cut short names them. Unregistered pack files are not present and
+    /// are not checked.
     pub(crate) fn audit_packs(&self, cas: &NativeCas, mut visit: impl FnMut(&Path, Audited)) {
-        let mut readable = Vec::with_capacity(self.rows.len());
-        for row in &self.rows {
-            match self.audited_pack(cas, row) {
-                Ok(loaded) => readable.push(loaded),
-                Err(error) => visit(&row.location(cas), Audited::Pack(error)),
-            }
+        for (seq, error) in &self.damaged {
+            let path = self.registered_path(cas, *seq);
+            visit(&path, Audited::Pack(error.clone()));
         }
-        for loaded in readable {
-            audit_pack(cas, &loaded, &mut visit);
+        for registered in &self.packs {
+            audit_pack(cas, &registered.pack, &mut visit);
         }
-    }
-
-    /// An audit catalog already holds a pack's fresh index (or why it is
-    /// unreadable); any other catalog is reread now.
-    fn audited_pack(&self, cas: &NativeCas, row: &RegisteredRow) -> CasResult<Arc<LoadedPack>> {
-        if !self.fresh {
-            return row.load(cas, &PacksDirectory::default(), true);
-        }
-        if let Some(registered) = self.packs.iter().find(|pack| pack.seq == row.seq) {
-            return Ok(Arc::clone(&registered.pack));
-        }
-        let known = self.damaged.iter().find(|(seq, _)| *seq == row.seq);
-        Err(known.map_or_else(
-            || pack::pack_corruption(&row.location(cas), "registered pack is unreadable"),
-            |(_, error)| error.clone(),
-        ))
     }
 
     /// Verifies every registered loose object at its own place.

@@ -34,7 +34,6 @@ pub enum CasError {
         kind: StoreObjectKind,
         id: String,
     },
-    InvalidStagingPath(PathBuf),
     InjectedFault {
         point: CasFaultPoint,
         message: String,
@@ -57,7 +56,6 @@ impl CasError {
             Self::IdMismatch { .. } => "cas_id_mismatch",
             Self::Corruption { .. } => "cas_corruption",
             Self::ExistingObjectMismatch { .. } => "cas_existing_object_mismatch",
-            Self::InvalidStagingPath(_) => "cas_invalid_staging_path",
             Self::InjectedFault { .. } => "cas_injected_fault",
             Self::PackCorruption { .. } => "cas_pack_corruption",
         }
@@ -89,13 +87,6 @@ impl fmt::Display for CasError {
                 formatter,
                 "existing {kind} object {id} differs byte-for-byte from the candidate"
             ),
-            Self::InvalidStagingPath(path) => {
-                write!(
-                    formatter,
-                    "staging path escapes its directory: {}",
-                    path.display()
-                )
-            }
             Self::InjectedFault { point, message } => {
                 write!(formatter, "injected fault at {point:?}: {message}")
             }
@@ -163,7 +154,7 @@ pub trait CasFaultInjector: Send + Sync {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct NoFaults;
+pub(crate) struct NoFaults;
 
 impl CasFaultInjector for NoFaults {
     fn check(&self, _point: CasFaultPoint) -> std::result::Result<(), String> {

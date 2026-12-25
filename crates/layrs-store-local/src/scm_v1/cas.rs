@@ -18,7 +18,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Deref;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,13 +33,11 @@ mod durability;
 mod error;
 pub(crate) mod keys;
 mod loaded_pack;
-mod location;
 mod loose;
 mod pack;
 mod pack_writer;
 mod paths;
 mod put_ordered;
-mod scrub;
 mod staging;
 mod value_codec;
 mod writer;
@@ -60,6 +58,8 @@ use value_codec::*;
 pub(crate) use audit::Audited;
 pub(crate) use batch::{FileRecordPlan, HistoryPut, LooseInstall, PackPublication};
 pub(crate) use candidates::{AddedPack, Budget, Candidates};
+#[cfg(any(test, feature = "test-support"))]
+pub use catalog::CasLocation;
 pub(crate) use catalog::{
     DurableHorizon, HistoryBounds, Placement, RegisteredCatalog, RegisteredPack, SpaceAdmissions,
     bit, check_bitmap, decode_history_record, set_bit,
@@ -67,15 +67,14 @@ pub(crate) use catalog::{
 pub(crate) use consolidate::{
     BuiltPack, ConsolidatedPack, Consolidation, ConsolidationFailure, Identity,
 };
+pub(crate) use error::NoFaults;
 pub use error::{CasError, CasFaultInjector, CasFaultPoint, CasResult};
-pub use location::CasLocation;
 pub(crate) use pack::{
     FILE_KIND, OBSERVATION_KIND, OPERATION_KIND, digest_text, hex, history_key, identity_of,
     is_history_code, kind_code, kind_of_code, raw_digest,
 };
 pub(crate) use paths::{kind_name, parse_kind, valid_object_id};
 pub use put_ordered::{InstallOutcome, PutItem};
-pub use scrub::{CasScrubIssue, CasScrubReport};
 pub use writer::NativeCasWriter;
 
 const OBJECTS_DIR: &str = "objects";
@@ -87,9 +86,6 @@ const IO_BUFFER_SIZE: usize = 64 * 1024;
 #[derive(Clone)]
 pub struct NativeCas {
     root: PathBuf,
-    /// The Store this view was opened for: a scrub reopening the database
-    /// authenticates it.
-    store_id: layrs_core::scm::StoreId,
     root_identity: String,
     objects_dir: PathBuf,
     staging_dir: PathBuf,
@@ -111,53 +107,6 @@ pub struct NativeCas {
     pack_batch: Arc<Mutex<Option<PackBatch>>>,
 }
 
-/// Read-only CAS view created exclusively from a native audit capability.
-#[derive(Debug, Clone)]
-pub struct NativeCasAudit {
-    cas: NativeCas,
-}
-
-impl NativeCasAudit {
-    pub(crate) fn into_inner(self) -> NativeCas {
-        self.cas
-    }
-
-    pub fn objects_dir(&self) -> &Path {
-        self.cas.objects_dir()
-    }
-
-    pub fn object_path(&self, object_id: &StoreObjectId) -> CasResult<PathBuf> {
-        self.cas.object_path(object_id)
-    }
-
-    pub fn contains(&self, object_id: &StoreObjectId) -> CasResult<bool> {
-        self.cas.contains(object_id)
-    }
-
-    pub fn read(&self, object_id: &StoreObjectId) -> CasResult<CanonicalObject> {
-        self.cas.read(object_id)
-    }
-
-    pub fn verify(&self, object_id: &StoreObjectId) -> CasResult<()> {
-        self.cas.verify(object_id)
-    }
-
-    pub fn locate(&self, object_id: &StoreObjectId) -> CasResult<Option<CasLocation>> {
-        self.cas.locate(object_id)
-    }
-
-    /// Streams and verifies one Chunk through the same pinned, no-follow file
-    /// handle. The callback never observes bytes from a path reopened after
-    /// validation.
-    pub fn stream_verified_chunk(
-        &self,
-        chunk_id: &ChunkId,
-        consume: impl FnMut(&[u8]),
-    ) -> CasResult<u64> {
-        self.cas.stream_verified_chunk(chunk_id, consume)
-    }
-}
-
 impl fmt::Debug for NativeCas {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -171,19 +120,20 @@ impl fmt::Debug for NativeCas {
 
 impl NativeCas {
     pub fn open(store: &NativeStoreOpen) -> CasResult<Self> {
-        Self::with_fault_injector(store, Arc::new(NoFaults))
+        let mut cas = Self::open_store(store)?;
+        cas.catalog = Some(cas.store_catalog(store)?);
+        Ok(cas)
     }
 
-    /// Opens a read-only CAS view under an authenticated audit capability.
-    pub fn open_audit(store: &NativeStoreAudit) -> CasResult<NativeCasAudit> {
-        let mut cas =
-            Self::open_layout(store.layout(), store.store_id(), Arc::new(NoFaults), None)?;
+    /// A read-only view for an audit: its catalog is the metadata on disk now,
+    /// never the process cache.
+    pub(crate) fn open_audit(store: &NativeStoreAudit) -> CasResult<Self> {
+        let mut cas = Self::open_layout(store.layout(), Arc::new(NoFaults), None)?;
         let connection = store
             .try_connection()
             .map_err(|error| catalog_connection_error(store.layout(), error))?;
-        // Audits read the metadata on disk now, never the process cache.
         cas.catalog = Some(Arc::new(RegisteredCatalog::load_fresh(&connection, &cas)?));
-        Ok(NativeCasAudit { cas })
+        Ok(cas)
     }
 
     /// The registered catalog of this view's snapshot; an error for a view
@@ -211,15 +161,6 @@ impl NativeCas {
         NativeCasWriter::open(store)
     }
 
-    pub fn with_fault_injector(
-        store: &NativeStoreOpen,
-        faults: Arc<dyn CasFaultInjector>,
-    ) -> CasResult<Self> {
-        let mut cas = Self::open_store(store, faults)?;
-        cas.catalog = Some(cas.store_catalog(store)?);
-        Ok(cas)
-    }
-
     /// A view of a Ready Store without its catalog: the SCM reader loads that
     /// catalog only when it first needs content (`store_catalog`), so a
     /// command that reads none (a clean `status`) never pays for it.
@@ -230,7 +171,7 @@ impl NativeCas {
                 .map_err(|error| io_error("verify Store binding", store.layout().root(), error))?;
             return Ok(view.session_copy());
         }
-        let view = Self::open_store(store, Arc::new(NoFaults))?;
+        let view = Self::open_store(store)?;
         Ok(store.cas_view().get_or_init(|| view).session_copy())
     }
 
@@ -244,14 +185,13 @@ impl NativeCas {
         }
     }
 
-    fn open_store(store: &NativeStoreOpen, faults: Arc<dyn CasFaultInjector>) -> CasResult<Self> {
+    fn open_store(store: &NativeStoreOpen) -> CasResult<Self> {
         store
             .verify_filesystem_identity()
             .map_err(|error| io_error("verify Store binding", store.layout().root(), error))?;
         let cas = Self::open_layout(
             store.layout(),
-            store.store_id(),
-            faults,
+            Arc::new(NoFaults),
             store.bound_root_identity(),
         )?;
         store
@@ -290,7 +230,6 @@ impl NativeCas {
     /// full is not walked for reparse points again.
     fn open_layout(
         layout: &NativeStoreLayout,
-        store_id: &layrs_core::scm::StoreId,
         faults: Arc<dyn CasFaultInjector>,
         bound: Option<String>,
     ) -> CasResult<Self> {
@@ -323,7 +262,6 @@ impl NativeCas {
         }
         Ok(Self {
             root,
-            store_id: store_id.clone(),
             objects_dir,
             staging_dir,
             root_identity,
@@ -339,36 +277,13 @@ impl NativeCas {
         &self.root
     }
 
-    pub fn objects_dir(&self) -> &Path {
-        &self.objects_dir
-    }
-
-    pub fn staging_dir(&self) -> &Path {
-        &self.staging_dir
-    }
-
     pub fn object_path(&self, object_id: &StoreObjectId) -> CasResult<PathBuf> {
         Ok(self.objects_dir.join(object_relative_path(object_id)?))
-    }
-
-    /// Whether some copy is registered. Presence is not content proof.
-    pub fn contains(&self, object_id: &StoreObjectId) -> CasResult<bool> {
-        self.catalog()?.contains(object_id)
     }
 
     /// The first registered copy of `object_id` that verifies.
     pub fn read(&self, object_id: &StoreObjectId) -> CasResult<CanonicalObject> {
         self.read_registered(self.catalog()?, object_id)
-    }
-
-    /// Verifies one object through its first sound registered copy.
-    pub fn verify(&self, object_id: &StoreObjectId) -> CasResult<()> {
-        self.read(object_id).map(|_| ())
-    }
-
-    /// Where the first registered copy of `object_id` is, from metadata.
-    pub fn locate(&self, object_id: &StoreObjectId) -> CasResult<Option<CasLocation>> {
-        self.catalog()?.locate(self, object_id)
     }
 
     /// `read` through `catalog` (a view's own, or a transaction's).

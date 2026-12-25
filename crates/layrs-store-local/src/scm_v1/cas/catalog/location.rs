@@ -1,4 +1,5 @@
-use std::path::{Path, PathBuf};
+//! Test support: where a stored copy is, and damage done to it.
+use super::*;
 
 /// Where a copy of an object is. Presence is not content proof: every read
 /// still verifies the bytes against the content address. In a pack, `offset`
@@ -14,8 +15,9 @@ pub enum CasLocation {
         offset: u64,
         length: u64,
     },
-    /// In the image of a pack registered inline: `pack` names it (`metadata/layrs.sqlite3#pack-...`), `offset` is
-    /// within the image of row `pack_seq` of `database`.
+    /// In the image of a pack registered inline: `pack` names it
+    /// (`metadata/layrs.sqlite3#pack-...`), `offset` is within the image of
+    /// row `pack_seq` of `database`.
     Inline {
         pack: PathBuf,
         database: PathBuf,
@@ -23,6 +25,60 @@ pub enum CasLocation {
         offset: u64,
         length: u64,
     },
+}
+
+impl NativeCas {
+    /// Where the first registered copy of `object_id` is, from metadata.
+    pub fn locate(&self, object_id: &StoreObjectId) -> CasResult<Option<CasLocation>> {
+        self.catalog()?.locate(self, object_id)
+    }
+}
+
+impl RegisteredCatalog {
+    fn locate(&self, cas: &NativeCas, id: &StoreObjectId) -> CasResult<Option<CasLocation>> {
+        let Some(placement) = self.placements(id)?.into_iter().next() else {
+            return self.complete(|| object_keys(id), None);
+        };
+        let length = self.placement_length(id, placement)?;
+        let (pack, block) = match placement {
+            Placement::Record { pack, ordinal } => {
+                let (_, _, location) = self.packs[pack].pack.explicit(ordinal)?;
+                (pack, location.block)
+            }
+            Placement::Chunk { pack, file } | Placement::Manifest { pack, file } => {
+                let record = &self.packs[pack].pack.index.files.records[file];
+                (pack, record.location.block)
+            }
+            Placement::Loose => {
+                let path = cas.object_path(id)?;
+                return Ok(Some(CasLocation::Loose { path, length }));
+            }
+        };
+        let registered = &self.packs[pack];
+        let loaded = &registered.pack;
+        // A record has no bytes of its own on disk: its location is the
+        // stored (compressed) bytes of the block that holds it.
+        let offset = loaded.index.blocks[block as usize].offset;
+        let pack = loaded.path.clone();
+        Ok(Some(if loaded.is_inline() {
+            CasLocation::Inline {
+                pack,
+                database: cas
+                    .root
+                    .join(crate::scm_v1::layout::METADATA_DIR_NAME)
+                    .join(crate::scm_v1::layout::SQLITE_FILE_NAME),
+                pack_seq: registered.seq,
+                offset,
+                length,
+            }
+        } else {
+            CasLocation::Packed {
+                pack,
+                offset,
+                length,
+            }
+        }))
+    }
 }
 
 impl CasLocation {
@@ -41,10 +97,9 @@ impl CasLocation {
         }
     }
 
-    /// Test support: makes the copy at this location missing while it stays
+    /// Makes the copy at this location missing while it stays
     /// registered, as losing its file would: a loose or pack file is renamed
     /// aside (kept as evidence), an inline pack loses its image row.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn remove_stored_copy(&self) -> std::io::Result<()> {
         match self {
             Self::Loose { path, .. } | Self::Packed { pack: path, .. } => {
@@ -63,9 +118,8 @@ impl CasLocation {
         }
     }
 
-    /// Test support: inverts bits of the stored byte at this location (in a
+    /// Inverts bits of the stored byte at this location (in a
     /// loose or pack file, or in an inline pack image), as damage would.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn flip_stored_byte(&self) -> std::io::Result<()> {
         use std::io::{Read, Seek, SeekFrom, Write};
         let (path, at) = match self {

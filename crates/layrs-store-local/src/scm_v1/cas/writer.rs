@@ -43,7 +43,7 @@ impl<'store> NativeCasWriter<'store> {
         Self::with_fault_injector(store, Arc::new(NoFaults))
     }
 
-    pub fn with_fault_injector(
+    pub(crate) fn with_fault_injector(
         store: &'store NativeStoreExclusive,
         faults: Arc<dyn CasFaultInjector>,
     ) -> CasResult<Self> {
@@ -70,7 +70,7 @@ impl<'store> NativeCasWriter<'store> {
         store
             .verify_filesystem_identity()
             .map_err(|error| io_error("verify Store binding", store.layout().root(), error))?;
-        let mut cas = NativeCas::open_layout(store.layout(), store.store_id(), faults, None)?;
+        let mut cas = NativeCas::open_layout(store.layout(), faults, None)?;
         // The writer's snapshot of what is registered, taken under the
         // exclusive lock: no other writer can register anything until this
         // capability ends.

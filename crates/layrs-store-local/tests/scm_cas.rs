@@ -7,9 +7,9 @@ use layrs_store::scm::{
     CanonicalConflict, CanonicalObject, StoreObjectId, TransactionId, WriteBatch,
 };
 use layrs_store_local::scm_v1::{
-    CasError, CasLocation, CasResult, InstallOutcome, NativeCas, NativeCasWriter, NativeStoreOpen,
-    PutItem, init, open as open_store, open_audit, open_exclusive, plant_records,
-    set_inline_pack_limit,
+    CasError, CasLocation, CasResult, FsckFinding, FsckFindingCode, FsckOptions, InstallOutcome,
+    NativeCas, NativeCasWriter, NativeStoreOpen, PutItem, fsck_existing, init, open as open_store,
+    open_exclusive, plant_records, set_inline_pack_limit,
 };
 use std::fs;
 use std::path::Path;
@@ -137,8 +137,8 @@ fn cas_open_requires_a_ready_handle_and_never_bootstraps_paths() {
 }
 
 /// Every object of a batch reads back exactly, from its pack (a file, or an image
-/// in the database) or, too large for one, from its shard path; the Store scrubs
-/// clean, nothing stays staged, and a second batch writes none of them again.
+/// in the database) or, too large for one, from its shard path; fsck finds no
+/// copy damaged, nothing stays staged, and a second batch writes none of them again.
 #[test]
 fn a_batch_of_every_kind_reads_back() {
     for pack_file in [false, true] {
@@ -161,12 +161,18 @@ fn a_batch_of_every_kind_reads_back() {
         assert!(first.iter().all(|outcome| !outcome.existed));
         assert!(second.iter().all(|outcome| outcome.existed));
 
+        let report = fsck_existing(root.path(), FsckOptions::default()).unwrap();
+        let damaged = |finding: &&FsckFinding| finding.code == FsckFindingCode::CasCorruption;
+        assert_eq!(report.findings.iter().find(damaged), None);
+        // The fixture's manifest is kept with its chunk, as one record.
+        assert_eq!(report.checked_objects, objects.len() as u64 - 1);
+
         let store = open_store(root.path()).unwrap();
+        let staging = store.layout().staging_dir();
+        assert_eq!(fs::read_dir(staging).unwrap().count(), 0);
         let cas = NativeCas::open(&store).unwrap();
         for (index, object) in objects.iter().enumerate() {
             let id = object.object_id();
-            assert!(cas.contains(&id).unwrap());
-            cas.verify(&id).unwrap();
             assert_eq!(cas.read(&id).unwrap(), *object);
             let location = cas.locate(&id).unwrap().unwrap();
             if index < packed {
@@ -181,18 +187,13 @@ fn a_batch_of_every_kind_reads_back() {
                     .join(&digest[0..2])
                     .join(&digest[2..4])
                     .join(digest);
-                assert_eq!(location.path(), cas.objects_dir().join(shard));
+                assert_eq!(location.path(), store.layout().objects_dir().join(shard));
                 let CanonicalObject::ChunkRaw(chunk) = object else {
                     unreachable!()
                 };
                 assert_eq!(fs::read(location.path()).unwrap(), chunk.bytes());
             }
         }
-        let report = cas.scrub().unwrap();
-        assert!(report.is_clean(), "{:?}", report.issues);
-        // The fixture's manifest is kept with its chunk, as one record.
-        assert_eq!(report.checked_objects, objects.len() as u64 - 1);
-        assert_eq!(fs::read_dir(cas.staging_dir()).unwrap().count(), 0);
     }
 }
 
@@ -229,15 +230,23 @@ fn a_tampered_loose_file_is_reported_and_never_overwritten() {
     let cas = NativeCas::open_exclusive(&exclusive).unwrap();
     let path = cas.object_path(&id).unwrap();
     fs::write(&path, b"tampered").unwrap();
-    assert!(matches!(cas.verify(&id), Err(CasError::IdMismatch { .. })));
+    assert!(matches!(cas.read(&id), Err(CasError::IdMismatch { .. })));
     assert_eq!(
         put_all(&cas, &[object]).unwrap_err().code(),
         "cas_existing_object_mismatch"
     );
     assert_eq!(fs::read(&path).unwrap(), b"tampered");
-    let scrub = cas.scrub().unwrap();
-    assert_eq!(scrub.issues.len(), 1, "{:?}", scrub.issues);
-    assert_eq!(scrub.issues[0].code, "cas_id_mismatch");
+    drop(cas);
+    drop(exclusive);
+    let report = fsck_existing(root.path(), FsckOptions::default()).unwrap();
+    assert!(
+        report.findings.iter().any(|finding| {
+            finding.path.as_deref() == Some(path.as_path())
+                && finding.message.contains("cas_id_mismatch")
+        }),
+        "{:?}",
+        report.findings
+    );
 }
 
 #[test]
@@ -301,8 +310,8 @@ fn verified_chunk_stream_stays_on_its_pinned_handle_when_path_is_replaced() {
     };
     plant(&root, "streamed", std::slice::from_ref(&object));
 
-    let audit = open_audit(root.path()).unwrap();
-    let cas = NativeCas::open_audit(&audit).unwrap();
+    let store = open_store(root.path()).unwrap();
+    let cas = NativeCas::open(&store).unwrap();
     let path = cas.object_path(&object.object_id()).unwrap();
     let replacement = path.with_extension("replaced-during-stream");
     let mut replaced = false;
@@ -333,7 +342,7 @@ fn publication_never_follows_a_preplaced_directory_link() {
         let exclusive = open_exclusive(root.path()).unwrap();
         let cas = NativeCas::open_exclusive(&exclusive).unwrap();
         let outside = TestRoot::created("outside");
-        let link = cas.objects_dir().join(directory);
+        let link = exclusive.layout().objects_dir().join(directory);
         create_directory_link(outside.path(), &link);
         assert!(put_all(&cas, &[object]).is_err());
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);

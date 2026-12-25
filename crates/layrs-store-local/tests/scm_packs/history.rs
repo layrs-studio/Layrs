@@ -272,16 +272,6 @@ fn a_history_block_replaced_by_a_valid_one_is_refused() {
         drop(reader);
         let key = blake3::Hash::from(history_key(11, operation.as_str()));
         let key = format!("blake3:{}", key.to_hex());
-        let scrub = NativeCas::open(&store).unwrap().scrub().unwrap();
-        assert!(
-            scrub
-                .issues
-                .iter()
-                .any(|issue| issue.message.contains(&key[7..])
-                    && issue.message.contains("registered hash")),
-            "scrub, inline {inline}: {:#?}",
-            scrub.issues
-        );
         drop(store);
         // The pack's index, and so its keys row, are sound.
         let report = fsck_existing(&root.0, FsckOptions::default()).unwrap();

@@ -2,7 +2,7 @@
 use super::*;
 
 #[test]
-fn a_damaged_block_fails_only_its_records_and_scrub_names_them() {
+fn a_damaged_block_fails_only_its_records_and_fsck_names_them() {
     let root = TestRoot::new("block");
     create(&root.0, "block");
     // Two blocks: the first holds small records, the second a 20 KiB one.
@@ -29,14 +29,13 @@ fn a_damaged_block_fails_only_its_records_and_scrub_names_them() {
     let small_present = reader.chunk_present_metadata(small.chunks[0].id()).unwrap();
     assert!(small_present);
     drop(reader);
-    let cas = NativeCas::open(&store).unwrap();
-    let report = cas.scrub().unwrap();
-    drop(cas);
     drop(store);
+    let report = fsck_existing(&root.0, FsckOptions::default()).unwrap();
     let named: Vec<&str> = report
-        .issues
+        .findings
         .iter()
-        .map(|issue| issue.message.as_str())
+        .filter(|finding| finding.code == FsckFindingCode::CasCorruption)
+        .map(|finding| finding.message.as_str())
         .collect();
     assert!(
         named

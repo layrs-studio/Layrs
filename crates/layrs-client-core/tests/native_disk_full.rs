@@ -158,8 +158,9 @@ fn actual_disk_full_cas_capture_and_checkout_recover_without_lost_heads() {
             let store = scm_v1::open(workspace.store_root()).unwrap();
             NativeCas::open(&store)
                 .unwrap()
-                .contains(&object.object_id())
+                .locate(&object.object_id())
                 .unwrap()
+                .is_some()
         };
         let pressure = FullDisk::fill(&fixture.0, 0);
         assert!(apply().is_err(), "ENOSPC must not be reported as installed");

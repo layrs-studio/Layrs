@@ -50,8 +50,6 @@ fn small_files_kept_whole_make_smaller_packs() {
         drop(store);
         assert_closure_matches(&root.0, &files, lane.space.id());
         assert_fsck_clean(&root.0);
-        let store = open(&root.0).unwrap();
-        assert!(NativeCas::open(&store).unwrap().scrub().unwrap().is_clean());
     }
     // 200 whole records, each without the 32 bytes of a second digest.
     assert!(sizes[1] + 200 * 32 <= sizes[0], "{sizes:?}");

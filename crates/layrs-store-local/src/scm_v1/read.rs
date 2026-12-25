@@ -193,15 +193,6 @@ impl<'store> NativeScmReader<'store> {
         self
     }
 
-    pub fn store(&self) -> &'store NativeStoreOpen {
-        match self.source {
-            SqlReadSource::Ready(store) => store,
-            SqlReadSource::Transaction(_) => {
-                unreachable!("transactional readers do not expose a Ready Store handle")
-            }
-        }
-    }
-
     fn transactional(
         connection: &'store Mutex<Connection>,
         cas: &'store NativeCasWriter<'_>,
@@ -496,8 +487,7 @@ fn cas_read_error(error: CasError) -> StoreError {
         | CasError::IdMismatch { .. }
         | CasError::Corruption { .. }
         | CasError::ExistingObjectMismatch { .. }
-        | CasError::PackCorruption { .. }
-        | CasError::InvalidStagingPath(_) => corruption(format!("CAS read failed: {error}")),
+        | CasError::PackCorruption { .. } => corruption(format!("CAS read failed: {error}")),
     }
 }
 

@@ -116,17 +116,8 @@ fn large_cas_object_is_audited_whatever_the_finding_cap() {
     let root = TestRoot::new("bounded-cas-object");
     initialize(&root);
     let chunk = Chunk::new(vec![42; 5 * 1024 * 1024]).unwrap();
-    plant(
-        &root,
-        vec![CanonicalObject::ChunkRaw(chunk.clone())],
-        Vec::new(),
-    );
+    plant(&root, vec![CanonicalObject::ChunkRaw(chunk)], Vec::new());
     let report = fsck_existing(root.path(), FsckOptions { max_findings: 1 }).unwrap();
     assert!(report.is_clean(), "{:?}", report.findings);
     assert_eq!(report.checked_objects, 1);
-    let audit = open_audit(root.path()).unwrap();
-    NativeCas::open_audit(&audit)
-        .unwrap()
-        .verify(&StoreObjectId::ChunkRaw(chunk.id().clone()))
-        .unwrap();
 }

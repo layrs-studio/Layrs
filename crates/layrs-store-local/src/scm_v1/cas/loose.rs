@@ -171,16 +171,6 @@ impl NativeCas {
         validate_stored_bytes(object_id, &read_pinned(&mut file, &path)?)
     }
 
-    /// Verifies the loose file at `object_id`'s derived path; a chunk is
-    /// hashed as it is streamed, never held whole.
-    pub(super) fn verify_loose(&self, object_id: &StoreObjectId) -> CasResult<()> {
-        if object_id.kind() != StoreObjectKind::ChunkRaw {
-            return self.read_loose(object_id).map(|_| ());
-        }
-        let (mut file, path) = self.open_loose(object_id)?;
-        verify_chunk_stream(&mut file, object_id, &path)
-    }
-
     pub(super) fn stream_loose_chunk(
         &self,
         object_id: &StoreObjectId,

@@ -23,7 +23,7 @@ use serde::Serialize;
 use super::acquisition::{SHORT_WAIT, acquire};
 
 use super::cas::{
-    CasFaultInjector, CasFaultPoint, DurableHorizon, NativeCasWriter, PackPublication, PutItem,
+    CasFaultInjector, DurableHorizon, NativeCasWriter, NoFaults, PackPublication, PutItem,
     RegisteredCatalog,
 };
 use super::recovery::{self, RecoveryLease};
@@ -38,18 +38,18 @@ use super::{
 mod entities;
 mod history;
 mod mutations;
-#[cfg(any(test, feature = "test-support"))]
-mod planting;
 mod publication;
 mod receipts;
 mod streaming;
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
 mod transaction;
 pub(super) use mutations::precheck as precheck_mutations;
-#[cfg(any(test, feature = "test-support"))]
-pub use planting::plant_records;
 pub(super) use publication::whole_external_chunks;
 pub(super) use receipts::read_receipt;
 pub(super) use streaming::preflight as streaming_preflight;
+#[cfg(any(test, feature = "test-support"))]
+pub use test_support::plant_records;
 use transaction::BatchTransaction;
 
 /// Path-owned native repository. Store capabilities are deliberately short lived:
@@ -94,13 +94,6 @@ pub(crate) struct BatchSession {
     pub validated: bool,
 }
 
-struct NoCasFaults;
-impl CasFaultInjector for NoCasFaults {
-    fn check(&self, _point: CasFaultPoint) -> std::result::Result<(), String> {
-        Ok(())
-    }
-}
-
 /// Where a batch's guard runs: with the exclusive Store held, before the
 /// CAS installation, then right before COMMIT once the batch is validated
 /// (`replay`: it was applied earlier, nothing new commits).
@@ -139,41 +132,15 @@ impl NativeScmRepository {
     }
 
     pub fn new(root: impl AsRef<Path>) -> Self {
-        Self::with_fault_injectors(root, no_faults(), Arc::new(NoCasFaults))
-    }
-
-    pub fn with_fault_injector(
-        root: impl AsRef<Path>,
-        faults: Arc<dyn RepositoryFaultInjector>,
-    ) -> Self {
-        Self::with_fault_injectors(root, faults, Arc::new(NoCasFaults))
-    }
-
-    pub fn with_fault_injectors(
-        root: impl AsRef<Path>,
-        faults: Arc<dyn RepositoryFaultInjector>,
-        cas_faults: Arc<dyn CasFaultInjector>,
-    ) -> Self {
         Self {
             root: root.as_ref().to_path_buf(),
-            faults,
-            cas_faults,
+            faults: no_faults(),
+            cas_faults: Arc::new(NoFaults),
             expected_identity: None,
             expected_metadata_identity: None,
             expected_store_id: None,
             acquisition_budget: super::acquisition::ordinary_wait(),
         }
-    }
-
-    pub fn with_cas_fault_injector(
-        root: impl AsRef<Path>,
-        cas_faults: Arc<dyn CasFaultInjector>,
-    ) -> Self {
-        Self::with_fault_injectors(root, no_faults(), cas_faults)
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
     }
 
     pub fn with_store_identity(mut self, identity: impl Into<String>) -> Self {

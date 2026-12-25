@@ -1,4 +1,4 @@
-//! What fsck and scrub report of packs.
+//! What fsck reports of packs.
 use super::*;
 
 /// What a healthy Store holds never stops its inspection, however few findings
@@ -219,9 +219,6 @@ fn audits_reread_pack_metadata_damaged_after_this_process_cached_it() {
         "{:#?}",
         report.findings
     );
-    let store = open(&root.0).unwrap();
-    let scrub = NativeCas::open(&store).unwrap().scrub().unwrap();
-    assert!(!scrub.is_clean());
 }
 
 /// History records are never admitted; fsck reports a bitmap that admits one.

@@ -157,7 +157,6 @@ impl RegisteredCatalog {
             packs,
             damaged,
             damaged_filters,
-            fresh,
             rows,
             loose,
             loose_by_file,

@@ -372,8 +372,7 @@ impl Context<'_> {
     /// The registered packs, from the metadata on disk now, never the process
     /// cache.
     fn open_catalog(&mut self) -> Option<(NativeCas, Arc<RegisteredCatalog>)> {
-        let opened = NativeCas::open_audit(self.audit).and_then(|audit| {
-            let cas = audit.into_inner();
+        let opened = NativeCas::open_audit(self.audit).and_then(|cas| {
             let catalog = Arc::clone(cas.catalog()?);
             Ok((cas, catalog))
         });

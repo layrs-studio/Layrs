@@ -10,7 +10,7 @@
 //! registered pack whose metadata digest differs from the registered one is
 //! corruption, never absence: a lookup that does not find an object while a
 //! registered pack is unreadable fails instead of answering "absent".
-use super::pack::{self, Location, Recipe};
+use super::pack::{self, Recipe};
 use super::*;
 use layrs_core::scm::FileId;
 use rusqlite::Connection;
@@ -22,6 +22,8 @@ mod blocks;
 mod files;
 mod history;
 mod load;
+#[cfg(any(test, feature = "test-support"))]
+mod location;
 
 pub(crate) use admissions::*;
 #[cfg(any(test, feature = "test-support"))]
@@ -29,6 +31,8 @@ pub use blocks::blocks_read_on_this_thread;
 pub(super) use blocks::*;
 pub(crate) use history::*;
 pub(super) use load::*;
+#[cfg(any(test, feature = "test-support"))]
+pub use location::CasLocation;
 
 /// Packs whose file records derived data may name by position
 /// (`file_record_ref`): large ones, which consolidation rarely replaces.
@@ -100,9 +104,6 @@ pub(crate) struct RegisteredCatalog {
     pub(super) damaged_filters: HashMap<i64, super::keys::KeyFilter>,
     /// Every `cas_packs` row of the snapshot, sound or damaged.
     pub(super) rows: Vec<RegisteredRow>,
-    /// Whether every pack was loaded from the metadata on disk now (an
-    /// audit catalog) rather than from the process cache.
-    pub(super) fresh: bool,
     pub(super) loose: BTreeMap<[u8; 32], LooseEntry>,
     /// FileId -> loose manifests (manifests over 1 MiB): raw manifest id and
     /// file length.
@@ -142,11 +143,6 @@ impl RegisteredCatalog {
 
     pub(crate) fn packs(&self) -> &[RegisteredPack] {
         &self.packs
-    }
-
-    /// Whether this catalog was read from the database now (an audit).
-    pub(crate) fn is_fresh(&self) -> bool {
-        self.fresh
     }
 
     /// An explicit record `id` from one of the `limit` most recently
@@ -535,65 +531,6 @@ impl RegisteredCatalog {
             }
         }
         Err(first_error.unwrap_or_else(|| corruption(&id, "no readable copy")))
-    }
-
-    /// Where `id`'s first copy is (`CasLocation`), from metadata.
-    pub(crate) fn locate(
-        &self,
-        cas: &NativeCas,
-        id: &StoreObjectId,
-    ) -> CasResult<Option<CasLocation>> {
-        let Some(placement) = self.placements(id)?.into_iter().next() else {
-            return self.complete(|| object_keys(id), None);
-        };
-        let length = self.placement_length(id, placement)?;
-        let packed = |pack: usize, location: Location| {
-            let registered = &self.packs[pack];
-            let loaded = &registered.pack;
-            // A record has no bytes of its own on disk: its location is the
-            // stored (compressed) bytes of the block that holds it.
-            let offset = loaded
-                .index
-                .blocks
-                .get(location.block as usize)
-                .map_or(0, |block| block.offset);
-            if loaded.is_inline() {
-                return CasLocation::Inline {
-                    pack: loaded.path.clone(),
-                    database: cas
-                        .root
-                        .join(crate::scm_v1::layout::METADATA_DIR_NAME)
-                        .join(crate::scm_v1::layout::SQLITE_FILE_NAME),
-                    pack_seq: registered.seq,
-                    offset,
-                    length,
-                };
-            }
-            CasLocation::Packed {
-                pack: loaded.path.clone(),
-                offset,
-                length,
-            }
-        };
-        Ok(Some(match placement {
-            Placement::Record { pack, ordinal } => {
-                let (_, _, location) = self.packs[pack]
-                    .pack
-                    .index
-                    .explicit
-                    .get(ordinal)
-                    .ok_or_else(|| corruption(id, "pack record vanished"))?;
-                packed(pack, location)
-            }
-            Placement::Chunk { pack, file } | Placement::Manifest { pack, file } => packed(
-                pack,
-                self.packs[pack].pack.index.files.records[file].location,
-            ),
-            Placement::Loose => CasLocation::Loose {
-                path: cas.object_path(id)?,
-                length,
-            },
-        }))
     }
 }
 
