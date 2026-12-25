@@ -1,6 +1,6 @@
 //! Copies the records of the packs being merged into the new one, grouped so
 //! that records alike share blocks: each kind apart, the versions of a folder
-//! together, and each batch's history as it was written.
+//! or of a File together, and each batch's history as it was written.
 use super::*;
 use pack::{Location, RecordRef, tree_delta};
 
@@ -10,6 +10,10 @@ pub(in crate::scm_v1::cas) const CLUSTER_BLOCK: usize = 256 * 1024;
 /// Raw bytes Trees share a block up to in a merged pack: the versions of a
 /// folder compress against more of the ones before them.
 pub(in crate::scm_v1::cas) const TREE_CLUSTER_BLOCK: usize = 1024 * 1024;
+
+/// The first bytes of a File that tell which others it goes with: most edits
+/// leave them as they are, and few files share them.
+const FILE_START: usize = 64;
 
 /// Which side of a record's copy failed: reading or verifying the source's
 /// record (that pack is at fault), or writing the new pack (it is not).
@@ -27,21 +31,49 @@ impl From<CasError> for CopyFailure {
 /// The first and last entry names of a Tree, as stored.
 type FolderNames = Arc<(Vec<u8>, Vec<u8>)>;
 
-/// Where a record goes in the new pack: with its group; a Tree by its names,
-/// which the versions of one folder mostly share, or by its base's when it is a
-/// delta; then in the order the records were written.
+/// Where a record was written.
 ///
 /// Sources come in registration order: the order their batches were written,
 /// until a consolidation of packs that were not adjacent registers older
 /// records after newer ones (a locality heuristic, not a chronology).
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Place {
-    group: u8,
-    names: Option<FolderNames>,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Written {
     source: usize,
     block: u32,
     offset: u32,
 }
+
+impl Written {
+    fn at(source: usize, location: Location) -> Self {
+        Self {
+            source,
+            block: location.block,
+            offset: location.offset,
+        }
+    }
+}
+
+/// What the versions of one folder, or of one File, mostly share.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Likeness {
+    /// The names of a Tree, or of its base when it is a delta.
+    Names(FolderNames),
+    /// Where the first File with the same start was written, so that different
+    /// files stay in the order a checkout reads them.
+    Start(Written),
+}
+
+/// Where a record goes in the new pack: with its group, then with the records
+/// like it, then in the order they were written.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    group: u8,
+    like: Option<Likeness>,
+    written: Written,
+}
+
+/// Where the first File with each start was written.
+type FileStarts = HashMap<Vec<u8>, Written>;
 
 /// The group records of kind `code` are written in: their own, but one for each
 /// batch's Step, RepositoryView, Operation and StepObservations, so the ids
@@ -123,31 +155,64 @@ impl<'a> Source<'a> {
     }
 
     /// The place of every record, for the source at `source` among those
-    /// merged.
-    fn places(&self, source: usize) -> CasResult<Vec<(Place, RecordRef)>> {
+    /// merged. Files go with those of the same start when `starts` is given.
+    fn places(
+        &self,
+        source: usize,
+        starts: Option<&mut FileStarts>,
+    ) -> CasResult<Vec<(Place, RecordRef)>> {
         let index = &self.loaded().index;
         let names = self.folder_names()?;
-        let place = |code: u8, names: Option<FolderNames>, location: Location| Place {
+        let firsts = match starts {
+            Some(starts) => self.first_alike(source, starts)?,
+            None => HashMap::new(),
+        };
+        let place = |code: u8, like: Option<Likeness>, location: Location| Place {
             group: group_of(code),
-            names,
-            source,
-            block: location.block,
-            offset: location.offset,
+            like,
+            written: Written::at(source, location),
         };
         let mut places = Vec::with_capacity(index.explicit_count() + index.files.len());
         for ordinal in 0..index.explicit_count() {
             let (code, _, location) = self.loaded().explicit(ordinal)?;
             let named = index.delta_base(ordinal).unwrap_or(ordinal);
-            let place = place(code, names.get(&named).cloned(), location);
-            places.push((place, RecordRef::Explicit(ordinal)));
+            let like = names.get(&named).cloned().map(Likeness::Names);
+            places.push((place(code, like, location), RecordRef::Explicit(ordinal)));
         }
         for (file, record) in index.files.iter().enumerate() {
-            places.push((
-                place(FILE_KIND, None, record.location),
-                RecordRef::File(file),
-            ));
+            let like = firsts.get(&file).copied().map(Likeness::Start);
+            let place = place(FILE_KIND, like, record.location);
+            places.push((place, RecordRef::File(file)));
         }
         Ok(places)
+    }
+
+    /// Where the first File with the same start as each of this source was
+    /// written; they are read in the order they were written, so each block
+    /// once.
+    fn first_alike(
+        &self,
+        source: usize,
+        starts: &mut FileStarts,
+    ) -> CasResult<HashMap<usize, Written>> {
+        let loaded = self.loaded();
+        let mut files = loaded
+            .index
+            .files
+            .iter()
+            .map(|record| record.location)
+            .enumerate()
+            .collect::<Vec<_>>();
+        files.sort_unstable_by_key(|(_, location)| (location.block, location.offset));
+        let mut firsts = HashMap::with_capacity(files.len());
+        for (file, location) in files {
+            let raw = self.block(location.block)?;
+            let body = pack::record_body(&raw, location, FILE_KIND, &loaded.path)?;
+            let start = body[..body.len().min(FILE_START)].to_vec();
+            let written = Written::at(source, location);
+            firsts.insert(file, *starts.entry(start).or_insert(written));
+        }
+        Ok(firsts)
     }
 
     /// The names of each Tree stored in full, by its ordinal; they are read in
@@ -192,21 +257,23 @@ impl NativeCas {
             .map(|position| Source::new(self, catalog, *position))
             .collect::<CasResult<Vec<_>>>()
             .map_err(general)?;
+        let raw_total = sources
+            .iter()
+            .map(|source| source.loaded().index.raw_len())
+            .sum();
+        // Versions of a File are too far apart to share a small block.
+        let mut starts = (raw_total <= CLUSTER_MAX_RAW).then(FileStarts::new);
         let read_span = crate::perf::span("cas.copy_places");
         let mut keys_of = Vec::with_capacity(sources.len());
         let mut records = Vec::new();
         for (at, source) in sources.iter().enumerate() {
             let failed = |error| source.failure(error);
             keys_of.push(source.loaded().logical_keys().map_err(failed)?);
-            records.extend(source.places(at).map_err(failed)?);
+            records.extend(source.places(at, starts.as_mut()).map_err(failed)?);
         }
         records.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         drop(read_span);
         let _span = crate::perf::span("cas.copy_records");
-        let raw_total = sources
-            .iter()
-            .map(|source| source.loaded().index.raw_len())
-            .sum();
         let mut copier = Copier::new(open, &sources);
         let mut group = None;
         for (place, record) in records {
@@ -215,9 +282,9 @@ impl NativeCas {
                 copier.start_group(target).map_err(general)?;
                 group = Some(place.group);
             }
-            let source = &sources[place.source];
+            let source = &sources[place.written.source];
             copier
-                .copy(source, place.block, record)
+                .copy(source, place.written.block, record)
                 .map_err(|failure| match failure {
                     CopyFailure::Source(error) => source.failure(error),
                     // A write error (disk full) blames no candidate.

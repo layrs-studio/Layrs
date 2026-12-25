@@ -99,6 +99,58 @@ fn consolidation_keeps_versions_and_batches_in_the_order_written() {
     assert_eq!(consolidation_keeps_the_order_written(), first);
 }
 
+/// The versions of a file follow one another in the order they were written, so
+/// that they compress against each other. The files stay in the order the first
+/// batch wrote them, which is how a checkout reads them.
+#[test]
+fn consolidation_puts_the_versions_of_a_file_together() {
+    let root = TestRoot::new("file-versions");
+    create(&root.0, "file-versions");
+    let versions: Vec<Vec<[u8; 32]>> = (0..3)
+        .map(|version| {
+            let files: Vec<File> = (0..40)
+                .map(|n| {
+                    let mut content = noise(8 * 1024, n);
+                    content.extend(format!("version {version}").bytes());
+                    file(&format!("f{n}"), &content, Recipe::Whole)
+                })
+                .collect();
+            let label = format!("version-{version}");
+            apply(&root.0, &carrying(&label, file_objects(&files)));
+            files
+                .iter()
+                .map(|file| file.manifest.file_id().digest_bytes())
+                .collect()
+        })
+        .collect();
+    let first_batch = files_as_written(&root.0)
+        .into_iter()
+        .filter_map(|key| versions[0].iter().position(|first| *first == key));
+    let expected: Vec<[u8; 32]> = first_batch
+        .flat_map(|file| versions.iter().map(move |version| version[file]))
+        .collect();
+    assert_eq!(expected.len(), 120);
+
+    assert_eq!(
+        maintain_explicit(&root.0).unwrap(),
+        MaintenanceOutcome::Consolidated { packs: 3 }
+    );
+    assert_eq!(files_as_written(&root.0), expected);
+    assert_fsck_clean(&root.0);
+}
+
+/// The FileIds of the pack files, each pack's in the order it holds them.
+fn files_as_written(root: &Path) -> Vec<[u8; 32]> {
+    let mut keys = Vec::new();
+    for path in packs(root) {
+        let mut files = read_pack(&fs::read(path).unwrap()).1;
+        files.retain(|record| record.kind == 10);
+        files.sort_by_key(|record| (record.block, record.offset));
+        keys.extend(files.into_iter().map(|record| record.key));
+    }
+    keys
+}
+
 /// A batch's pack and the first and last places of its Step and View.
 type BatchSpan = (String, (usize, usize), (usize, usize));
 

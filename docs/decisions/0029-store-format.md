@@ -144,6 +144,10 @@ it is asked for.
   That total bounds its time, its memory and the second copy on disk, so records
   are not counted: a clone or an import is one pack of a whole history. It also
   removes the projections nothing stands on.
+- Up to 64 MiB decompressed, the versions of a file are written side by side in
+  large blocks. A File does not know its path: the ones that start with the same
+  64 bytes go together, which on this repository's sources saves nearly as much
+  as grouping by path. It only places records; no reader depends on it.
 - The new pack is published, then one transaction registers it, remaps the
   admissions as they are then, and retires the old ones. The admitted set never
   shrinks. Retired files are removed later, under the exclusive lock.
