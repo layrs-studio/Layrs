@@ -14,7 +14,7 @@ const MERGE_INPUT_PATHS: usize = 4 * MAX_CHECKOUT_ENTRIES;
 /// Steps named by a loaded Conflict's terms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::native_scm) enum TreeScope {
-    /// Exactly the requested Steps (resolution parents, squash, displays).
+    /// Exactly the requested Steps (resolution parents, displays).
     Heads,
     /// The requested Steps and their merge bases (Weave plan/acceptance), with
     /// the Steps between them.

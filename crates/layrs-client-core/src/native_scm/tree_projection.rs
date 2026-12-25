@@ -56,6 +56,9 @@ impl<'a> TreeProjector<'a> {
         new: &TreeId,
     ) -> Result<[Vec<CheckoutProjectionEntry>; 2]> {
         let mut found = [Vec::new(), Vec::new()];
+        if old == Some(new) {
+            return Ok(found);
+        }
         let mut pending = vec![(String::new(), [old.cloned(), Some(new.clone())], 0)];
         while let Some((folder, ids, depth)) = pending.pop() {
             if depth > MAX_DEPTH

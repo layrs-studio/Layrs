@@ -76,6 +76,36 @@ fn active_head(state: &WorkspaceState) -> Result<(LayerId, StepId)> {
     Ok((layer.clone(), base))
 }
 
+/// The Steps from `last` back to `first`, each the only parent of the one before.
+fn linear_range(
+    reader: &NativeScmReader<'_>,
+    space: &SpaceId,
+    first: &StepId,
+    last: StepId,
+) -> Result<Vec<Step>> {
+    let mut range = vec![];
+    let mut next = Some(last);
+    while let Some(id) = next {
+        if range.len() >= GraphMergeLimits::default().max_steps {
+            return Err(NativeClientError::InvalidState("squash selection limit"));
+        }
+        let step = admitted_step(reader, space, &id)?;
+        if step.parent_step_ids().len() > 1 {
+            return Err(NativeClientError::InvalidState(
+                "squash range must be linear; merge Steps unsupported",
+            ));
+        }
+        next = step.parent_step_ids().first().cloned();
+        range.push(step);
+        if &id == first {
+            return Ok(range);
+        }
+    }
+    Err(NativeClientError::InvalidState(
+        "squash start is not on active linear ancestry",
+    ))
+}
+
 impl NativeWorkspace {
     /// Captures pending work first. The returned plan is pinned to that exact
     /// resulting Operation/View, and must be explicitly accepted afterwards.
@@ -183,49 +213,20 @@ impl NativeWorkspace {
         let store = self.open_store()?;
         let state = self.state_with(&store)?;
         let (_, target) = active_head(&state)?;
-        let limits = GraphMergeLimits::default();
         let reader = NativeScmReader::new(&store)?;
-        let input = merge::load_objects(
-            &reader,
-            state.space.id(),
-            vec![target.clone()],
-            merge::TreeScope::Heads,
-            limits,
-        )?;
-        let objects = &input.objects;
-        let mut selected = vec![];
-        let mut cursor = target.clone();
-        let parents = loop {
-            let step = admitted_step(&reader, state.space.id(), &cursor)?;
-            if step.parent_step_ids().len() > 1 {
-                return Err(NativeClientError::InvalidState(
-                    "squash range must be linear; merge Steps unsupported",
-                ));
-            }
-            selected.push(cursor.clone());
-            if &cursor == first {
-                break step.parent_step_ids().to_vec();
-            }
-            cursor = step
-                .parent_step_ids()
-                .first()
-                .ok_or(NativeClientError::InvalidState(
-                    "squash start is not on active linear ancestry",
-                ))?
-                .clone();
-            if selected.len() >= limits.max_steps {
-                return Err(NativeClientError::InvalidState("squash selection limit"));
-            }
-        };
-        if selected.len() < 2 {
+        let range = linear_range(&reader, state.space.id(), first, target)?;
+        let [last, .., oldest] = range.as_slice() else {
             return Err(NativeClientError::InvalidState(
                 "squash requires at least two contiguous Steps",
             ));
-        }
-        let step = Step::new(parents, objects.steps[&target].root_tree_id().clone())?;
-        let map = selected
-            .into_iter()
-            .map(|old| RewriteTarget::new(old, vec![step.id().clone()]))
+        };
+        let step = Step::new(
+            oldest.parent_step_ids().to_vec(),
+            last.root_tree_id().clone(),
+        )?;
+        let map = range
+            .iter()
+            .map(|old| RewriteTarget::new(old.id().clone(), vec![step.id().clone()]))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let bundle = InstallationBundle {
             step,

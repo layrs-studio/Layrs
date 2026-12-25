@@ -196,6 +196,23 @@ fn squash_preserves_named_points_old_history_and_can_be_undone_after_restart() {
 }
 
 #[test]
+fn a_squash_reads_no_folder_so_none_is_too_deep_for_it() {
+    let fixture = Fixture::new();
+    let deep = fixture.0.join(vec!["d"; 80].join("/"));
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("leaf.txt"), b"unchanged").unwrap();
+    let workspace = fixture.workspace();
+    fixture.text(b"first");
+    workspace.capture().unwrap();
+    let first = head(&workspace);
+    fixture.text(b"second");
+    workspace.capture().unwrap();
+    let plan = workspace.prepare_squash(&first).unwrap();
+    workspace.apply_rewrite(&plan).unwrap();
+    assert!(!workspace.is_dirty().unwrap());
+}
+
+#[test]
 fn conflict_variants_are_previewed_and_never_written_as_clean_files() {
     let fixture = Fixture::new();
     let workspace = fixture.workspace();
