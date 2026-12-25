@@ -13,12 +13,7 @@ pub(super) type PackRegistration = (OsString, [u8; 32], u64);
 /// inline, else its staging file.
 pub(super) enum PackSink {
     Memory(Vec<u8>),
-    File {
-        file: PinnedFile,
-        /// A staging pack's shared staging lease; none for a maintenance
-        /// pack built in the packs directory.
-        _lease: Option<StagingLease>,
-    },
+    File(PinnedFile),
 }
 
 impl io::Write for PackSink {
@@ -28,14 +23,14 @@ impl io::Write for PackSink {
                 image.extend_from_slice(bytes);
                 Ok(bytes.len())
             }
-            Self::File { file, .. } => file.file_mut().write(bytes),
+            Self::File(file) => file.file_mut().write(bytes),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Memory(_) => Ok(()),
-            Self::File { file, .. } => file.file_mut().flush(),
+            Self::File(file) => file.file_mut().flush(),
         }
     }
 }
@@ -53,7 +48,7 @@ pub(super) struct OpenPack {
 impl OpenPack {
     pub(super) fn file(&self) -> CasResult<&PinnedFile> {
         match &self.sink {
-            PackSink::File { file, .. } => Ok(file),
+            PackSink::File(file) => Ok(file),
             PackSink::Memory(_) => Err(io_error(
                 "write CAS pack",
                 &self.path,
@@ -71,7 +66,7 @@ impl Drop for OpenPack {
         if self.published {
             return;
         }
-        if let PackSink::File { file, .. } = &self.sink {
+        if let PackSink::File(file) = &self.sink {
             let _ = file.unlink();
         }
     }
@@ -104,8 +99,7 @@ impl NativeCas {
     }
 
     /// A new pack: in memory while it may be registered inline (up to
-    /// `inline_limit` bytes), else a staging file under a shared staging
-    /// lease.
+    /// `inline_limit` bytes), else a staging file.
     pub(super) fn open_new_pack(&self, inline_limit: usize) -> CasResult<OpenPack> {
         if inline_limit > 0 {
             let mut sink = PackSink::Memory(Vec::new());
@@ -120,13 +114,9 @@ impl NativeCas {
                 inline_limit,
             });
         }
-        let lease = StagingLease::shared(&self.staging_lease_path)?;
         let staging = self.pinned_staging()?;
         let (file, path) = create_staging_pack(&staging, &self.staging_dir)?;
-        let mut sink = PackSink::File {
-            file,
-            _lease: Some(lease),
-        };
+        let mut sink = PackSink::File(file);
         let builder = PackBuilder::start(&mut sink)
             .map_err(|error| io_error("write CAS pack", &path, error))?;
         Ok(OpenPack {
@@ -153,18 +143,11 @@ impl NativeCas {
             return Ok(());
         };
         let _span = crate::perf::span("cas.pack_spill");
-        let lease = StagingLease::shared(&self.staging_lease_path)?;
         let staging = self.pinned_staging()?;
         let (mut file, path) = create_staging_pack(&staging, &self.staging_dir)?;
         let written = file.file_mut().write_all(image);
-        let spilled = PackSink::File {
-            file,
-            _lease: Some(lease),
-        };
         // From here the staging file is the pack (removed if it fails).
-        let PackSink::Memory(_) = std::mem::replace(&mut open.sink, spilled) else {
-            unreachable!("checked above");
-        };
+        open.sink = PackSink::File(file);
         open.path = path;
         written.map_err(|error| io_error("write CAS pack", &open.path, error))
     }
@@ -191,7 +174,7 @@ impl NativeCas {
                 let _span = crate::perf::span("cas.pack_inline");
                 let image = std::mem::take(match &mut open.sink {
                     PackSink::Memory(image) => image,
-                    PackSink::File { .. } => unreachable!("checked above"),
+                    PackSink::File(_) => unreachable!("checked above"),
                 });
                 let name = pack::new_pack_name();
                 let path = self.inline_label(&name);

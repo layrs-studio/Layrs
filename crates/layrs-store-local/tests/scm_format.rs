@@ -43,7 +43,6 @@ fn fresh_bootstrap_publishes_canonical_ready_marker_and_layout() {
     drop(connection);
     assert!(layout.objects_dir().is_dir());
     assert!(layout.staging_dir().is_dir());
-    assert!(layout.staging_lease_path().is_file());
     assert!(layout.metadata_dir().is_dir());
     assert!(layout.repair_backups_dir().is_dir());
     let bytes = fs::read(layout.format_path()).unwrap();

@@ -201,11 +201,7 @@ fn a_batch_of_every_kind_reads_back_in_each_durability_mode() {
             assert!(report.is_clean(), "{mode:?}: {:?}", report.issues);
             // The fixture's manifest is kept with its chunk, as one record.
             assert_eq!(report.checked_objects, objects.len() as u64 - 1);
-            let staged: Vec<_> = fs::read_dir(cas.staging_dir())
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name())
-                .collect();
-            assert_eq!(staged, [".lease"], "{mode:?}");
+            assert_eq!(fs::read_dir(cas.staging_dir()).unwrap().count(), 0);
         }
     }
 }
@@ -257,19 +253,19 @@ fn a_tampered_loose_file_is_reported_and_never_overwritten() {
 }
 
 #[test]
-fn staging_files_of_a_dead_process_are_recovered() {
+fn staging_files_of_a_dead_process_are_removed_by_the_next_writer() {
     let root = TestRoot::new("orphan");
     drop(init_handle(&root));
     let staging = root.path().join("staging");
     fs::write(staging.join("scm-v1-dead.pending"), b"half an object").unwrap();
+    fs::write(staging.join("notes.txt"), b"not a staging file").unwrap();
     let exclusive = open_exclusive(root.path()).unwrap();
-    let cas = NativeCas::open_exclusive(&exclusive).unwrap();
-    assert_eq!(cas.recover_staging().unwrap(), 1);
+    NativeCas::open_exclusive(&exclusive).unwrap();
     let remaining: Vec<_> = fs::read_dir(&staging)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
-    assert_eq!(remaining, [".lease"]);
+    assert_eq!(remaining, ["notes.txt"]);
 }
 
 #[test]

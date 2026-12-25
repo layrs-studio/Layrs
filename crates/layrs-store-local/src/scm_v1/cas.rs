@@ -4,20 +4,15 @@
 //! database references are deliberately handled by higher layers after every
 //! required object has been installed successfully.
 
-use super::layout::{
-    NativeStoreAudit, NativeStoreExclusive, NativeStoreLayout, NativeStoreOpen,
-    STAGING_LEASE_FILE_NAME,
-};
-use crate::layout::{open_read_write_no_follow, reject_reparse_components};
+use super::layout::{NativeStoreAudit, NativeStoreExclusive, NativeStoreLayout, NativeStoreOpen};
+use crate::layout::reject_reparse_components;
 use crate::secure_fs::{PinnedDirectory, PinnedFile};
-use fs2::FileExt;
 use layrs_core::scm::{
     Chunk, ChunkId, ConflictId, FileManifest, FileManifestId, RepositoryView, RepositoryViewId,
     Step, StepId, Symlink, SymlinkId, Tombstone, TombstoneId, Tree, TreeId, canonical_json,
 };
 use layrs_store::scm::{CanonicalConflict, CanonicalObject, StoreObjectId, StoreObjectKind};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt;
@@ -222,35 +217,6 @@ impl Error for CasError {}
 
 pub type CasResult<T> = std::result::Result<T, CasError>;
 
-#[derive(Debug)]
-struct StagingLease {
-    file: fs::File,
-}
-
-impl StagingLease {
-    fn shared(path: &Path) -> CasResult<Self> {
-        let file = open_read_write_no_follow(path)
-            .map_err(|error| io_error("open shared staging lease", path, error))?;
-        FileExt::lock_shared(&file)
-            .map_err(|error| io_error("lock shared staging lease", path, error))?;
-        Ok(Self { file })
-    }
-
-    fn exclusive(path: &Path) -> CasResult<Self> {
-        let file = open_read_write_no_follow(path)
-            .map_err(|error| io_error("open exclusive staging lease", path, error))?;
-        FileExt::lock_exclusive(&file)
-            .map_err(|error| io_error("lock exclusive staging lease", path, error))?;
-        Ok(Self { file })
-    }
-}
-
-impl Drop for StagingLease {
-    fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.file);
-    }
-}
-
 /// Canonical bytes that decoded and hashed as `object_id`
 /// (`NativeCas::validated`), with their BLAKE3. A copy read back with the same
 /// bytes is that object: it is compared, not decoded again.
@@ -266,7 +232,6 @@ struct Validated {
 struct PreparedObject {
     object: Validated,
     path: PathBuf,
-    _lease: StagingLease,
 }
 
 impl PreparedObject {
@@ -315,7 +280,6 @@ pub struct NativeCas {
     root_identity: String,
     objects_dir: PathBuf,
     staging_dir: PathBuf,
-    staging_lease_path: PathBuf,
     faults: Arc<dyn CasFaultInjector>,
     /// Shard directories already fsynced by this view's existing-object fast
     /// path. One sync per distinct shard keeps the durability `install` gave
@@ -511,7 +475,6 @@ impl fmt::Debug for NativeCas {
             .field("root", &self.root)
             .field("objects_dir", &self.objects_dir)
             .field("staging_dir", &self.staging_dir)
-            .field("staging_lease_path", &self.staging_lease_path)
             .finish_non_exhaustive()
     }
 }
@@ -652,7 +615,6 @@ impl NativeCas {
         };
         let objects_dir = layout.objects_dir().to_path_buf();
         let staging_dir = layout.staging_dir().to_path_buf();
-        let staging_lease_path = layout.staging_lease_path().to_path_buf();
         let validated = super::layout::ready_boundaries_validated(&root);
         for directory in [&root, &objects_dir, &staging_dir] {
             // Each must still be a regular directory; only the walk of every
@@ -671,14 +633,11 @@ impl NativeCas {
                 ));
             }
         }
-        open_read_write_no_follow(&staging_lease_path)
-            .map_err(|error| io_error("validate staging lease", &staging_lease_path, error))?;
         Ok(Self {
             root,
             store_id: store_id.clone(),
             objects_dir,
             staging_dir,
-            staging_lease_path,
             root_identity,
             faults,
             synced_shards: Arc::default(),
@@ -718,18 +677,13 @@ impl NativeCas {
     /// Writes, syncs and rereads one exclusive staging file.
     fn stage_validated(&self, object: Validated) -> CasResult<PreparedObject> {
         let _span = crate::perf::span("cas.stage");
-        let lease = StagingLease::shared(&self.staging_lease_path)?;
-        let (prepared, file) = self.write_staged(lease, object)?;
+        let (prepared, file) = self.write_staged(object)?;
         self.seal_staged(prepared, file)
     }
 
     /// The first half of staging: an exclusive staging file holding the
     /// object's bytes, not yet synced.
-    fn write_staged(
-        &self,
-        lease: StagingLease,
-        object: Validated,
-    ) -> CasResult<(PreparedObject, PinnedFile)> {
+    fn write_staged(&self, object: Validated) -> CasResult<(PreparedObject, PinnedFile)> {
         let staging = self.pinned_staging()?;
         let mut last_error = None;
         for _ in 0..64 {
@@ -740,12 +694,7 @@ impl NativeCas {
                     file.file_mut()
                         .write_all(&object.bytes)
                         .map_err(|error| io_error("write staged object", &path, error))?;
-                    let prepared = PreparedObject {
-                        object,
-                        path,
-                        _lease: lease,
-                    };
-                    return Ok((prepared, file));
+                    return Ok((PreparedObject { object, path }, file));
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     last_error = Some(error);
@@ -1125,44 +1074,26 @@ impl NativeCas {
         Ok(catalog)
     }
 
-    /// Removes orphaned exclusive staging files and durably syncs the staging
-    /// directory. Non-regular or foreign entries are rejected, never followed.
-    fn recover_staging(&self) -> CasResult<u64> {
-        let _exclusive_lease = StagingLease::exclusive(&self.staging_lease_path)?;
-        let staging = self.pinned_staging()?;
-        let mut names = BTreeSet::new();
-        for entry in fs::read_dir(&self.staging_dir)
-            .map_err(|error| io_error("read staging directory", &self.staging_dir, error))?
-        {
-            let entry =
-                entry.map_err(|error| io_error("read staging entry", &self.staging_dir, error))?;
-            let path = entry.path();
-            let file_type = entry
-                .file_type()
-                .map_err(|error| io_error("inspect staging entry", &path, error))?;
-            let name = entry.file_name();
-            if name == OsStr::new(STAGING_LEASE_FILE_NAME) {
-                continue;
-            }
-            if !file_type.is_file() || !name.to_string_lossy().starts_with(STAGING_PREFIX) {
-                return Err(CasError::InvalidStagingPath(path));
-            }
-            names.insert(name);
+    /// Removes what a killed process, or a write that failed, left in the
+    /// staging directory: only a writer stages files, and one writer at a time
+    /// holds the Store. Best effort: a leftover only costs its space.
+    fn remove_staging_leftovers(&self) {
+        let Ok(entries) = fs::read_dir(&self.staging_dir) else {
+            return;
+        };
+        let leftovers: Vec<_> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .filter(|name| name.to_string_lossy().starts_with(STAGING_PREFIX))
+            .collect();
+        if leftovers.is_empty() {
+            return;
         }
-        let mut removed = 0;
-        for name in names {
-            let file = staging.open_file(&name).map_err(|error| {
-                io_error("open orphan staging object", &self.staging_dir, error)
-            })?;
-            file.unlink().map_err(|error| {
-                io_error("remove orphan staging object", &self.staging_dir, error)
-            })?;
-            removed += 1;
+        let Ok(staging) = self.pinned_staging() else {
+            return;
+        };
+        for name in leftovers {
+            let _ = staging.open_file(&name).and_then(|file| file.unlink());
         }
-        sync_directory_compatible(staging.sync()).map_err(|error| {
-            io_error("sync recovered staging directory", &self.staging_dir, error)
-        })?;
-        Ok(removed)
     }
 
     fn pinned_root(&self) -> CasResult<PinnedDirectory> {
@@ -1565,6 +1496,7 @@ impl<'store> NativeCasWriter<'store> {
                 RegisteredCatalog::load(&connection, &cas)?
             }
         });
+        cas.remove_staging_leftovers();
         cas.collect_orphan_packs(&catalog);
         cas.catalog = Some(catalog);
         store
@@ -1808,10 +1740,6 @@ impl<'store> NativeCasWriter<'store> {
             }
             Ok(ordered)
         })
-    }
-
-    pub fn recover_staging(&self) -> CasResult<u64> {
-        self.cas.recover_staging()
     }
 }
 

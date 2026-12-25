@@ -18,7 +18,6 @@ use crate::lock::StoreLock;
 pub const FORMAT_FILE_NAME: &str = "FORMAT";
 pub const OBJECTS_DIR_NAME: &str = "objects";
 pub const STAGING_DIR_NAME: &str = "staging";
-pub const STAGING_LEASE_FILE_NAME: &str = ".lease";
 pub const METADATA_DIR_NAME: &str = "metadata";
 pub const SQLITE_FILE_NAME: &str = "layrs.sqlite3";
 pub const LOCK_FILE_NAME: &str = "layrs.lock";
@@ -31,7 +30,6 @@ pub struct NativeStoreLayout {
     format_path: PathBuf,
     objects_dir: PathBuf,
     staging_dir: PathBuf,
-    staging_lease_path: PathBuf,
     metadata_dir: PathBuf,
     sqlite_path: PathBuf,
     lock_path: PathBuf,
@@ -88,12 +86,10 @@ impl NativeStoreLayout {
         }
 
         let metadata_dir = root.join(METADATA_DIR_NAME);
-        let staging_dir = root.join(STAGING_DIR_NAME);
         let layout = Self {
             format_path: root.join(FORMAT_FILE_NAME),
             objects_dir: root.join(OBJECTS_DIR_NAME),
-            staging_lease_path: staging_dir.join(STAGING_LEASE_FILE_NAME),
-            staging_dir,
+            staging_dir: root.join(STAGING_DIR_NAME),
             sqlite_path: metadata_dir.join(SQLITE_FILE_NAME),
             lock_path: metadata_dir.join(LOCK_FILE_NAME),
             repair_backups_dir: metadata_dir.join(REPAIR_BACKUPS_DIR_NAME),
@@ -123,10 +119,6 @@ impl NativeStoreLayout {
         &self.staging_dir
     }
 
-    pub fn staging_lease_path(&self) -> &Path {
-        &self.staging_lease_path
-    }
-
     pub fn metadata_dir(&self) -> &Path {
         &self.metadata_dir
     }
@@ -154,7 +146,6 @@ impl NativeStoreLayout {
         ] {
             create_dir_all_durable(directory)?;
         }
-        ensure_regular_file_durable(&self.staging_lease_path, &self.staging_dir)?;
         ensure_regular_file_durable(&self.lock_path, &self.metadata_dir)?;
         self.validate_existing_boundaries()
     }
@@ -197,12 +188,11 @@ impl NativeStoreLayout {
             opened.map(drop)
         };
         child(&root, &self.objects_dir)?;
-        let staging = child(&root, &self.staging_dir)?;
+        child(&root, &self.staging_dir)?;
         let metadata = child(&root, &self.metadata_dir)?;
         child(&metadata, &self.repair_backups_dir)?;
         file(&metadata, &self.sqlite_path)?;
         file(&metadata, &self.lock_path)?;
-        file(&staging, &self.staging_lease_path)?;
         file(&root, &self.format_path)
     }
 
@@ -212,7 +202,6 @@ impl NativeStoreLayout {
             &self.format_path,
             &self.objects_dir,
             &self.staging_dir,
-            &self.staging_lease_path,
             &self.metadata_dir,
             &self.sqlite_path,
             &self.lock_path,
@@ -244,15 +233,6 @@ impl NativeStoreLayout {
                     ),
                 ));
             }
-        }
-        if self.staging_lease_path.parent() != Some(self.staging_dir.as_path()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "native staging lease escapes staging root: {}",
-                    self.staging_lease_path.display()
-                ),
-            ));
         }
         Ok(())
     }

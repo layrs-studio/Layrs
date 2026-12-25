@@ -83,6 +83,8 @@ fn apply_batch_cas_fault_boundaries_never_publish_metadata() {
         ));
         let packs = fs::read_dir(root.join("objects/packs")).unwrap().count();
         assert_eq!(packs, 1, "{point:?}: an unregistered pack is collected");
+        let staged = fs::read_dir(root.join("staging")).unwrap().count();
+        assert_eq!(staged, 0, "{point:?}: a failed write leaves nothing staged");
         assert_clean(&root);
         cleanup(&root);
     }

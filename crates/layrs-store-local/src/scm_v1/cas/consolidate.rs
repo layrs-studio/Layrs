@@ -390,7 +390,7 @@ impl NativeCas {
             match packs.create_file(OsStr::new(&name)) {
                 Ok(file) => {
                     let path = packs_path.join(&name);
-                    let mut sink = PackSink::File { file, _lease: None };
+                    let mut sink = PackSink::File(file);
                     let builder = PackBuilder::start(&mut sink)
                         .map_err(|error| io_error("write CAS pack", &path, error))?;
                     return Ok(OpenPack {
