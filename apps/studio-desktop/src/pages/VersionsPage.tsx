@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { Bookmark, EyeOff, Plus, RotateCcw, Tag } from "lucide-react";
 import { Button, Card, Dialog, EmptyState, PageHeader, TechnicalId, TextAreaField, TextField, useToast } from "@layrs/ui";
 import { useWorkspace, type NamedPoint } from "../app/workspace";
+import { WorkspaceError } from "../app/WorkspaceError";
 
 type Kind = "marker" | "release";
 
@@ -16,6 +17,11 @@ export function VersionsPage() {
   const locked = Boolean(busy) || Boolean(data?.needsRepair);
   const markers = data?.markers ?? [];
   const releases = data?.releases ?? [];
+
+  function open(kind: Kind) {
+    workspace.clearError();
+    setCreating(kind);
+  }
 
   async function create(kind: Kind) {
     const request = kind === "marker" ? { action: "createMarker", name, notes } : { action: "createRelease", version: name, notes };
@@ -42,10 +48,10 @@ export function VersionsPage() {
         description="Nommez les états importants. Un repère local n’est pas une version rendue disponible à l’équipe."
         aside={
           <>
-            <Button icon={<Bookmark aria-hidden size={16} />} disabledReason={locked ? "Opération en cours" : undefined} onClick={() => setCreating("marker")}>
+            <Button icon={<Bookmark aria-hidden size={16} />} disabledReason={locked ? "Opération en cours" : undefined} onClick={() => open("marker")}>
               Nouveau repère
             </Button>
-            <Button variant="primary" icon={<Plus aria-hidden size={16} />} disabledReason={locked ? "Opération en cours" : undefined} onClick={() => setCreating("release")}>
+            <Button variant="primary" icon={<Plus aria-hidden size={16} />} disabledReason={locked ? "Opération en cours" : undefined} onClick={() => open("release")}>
               Nouvelle version
             </Button>
           </>
@@ -95,6 +101,7 @@ export function VersionsPage() {
       >
         <TextField label="Nom ou version" value={name} autoFocus onChange={(event) => setName(event.target.value)} />
         <TextAreaField label="Notes" value={notes} onChange={(event) => setNotes(event.target.value)} />
+        <WorkspaceError />
       </Dialog>
     </div>
   );

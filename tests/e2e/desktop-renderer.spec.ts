@@ -451,6 +451,22 @@ test("a limited copy that could not be made leaves the memory of its folder alon
   expect(await kept()).toEqual(before);
 });
 
+test("a refused creation says why in its dialog, which covers the page", async ({ page }) => {
+  await installWorkStub(page, {});
+  for (const [view, open, field, create] of [
+    ["layers", "Nouveau Layer", "Nom", "Créer depuis le travail courant"],
+    ["versions", "Nouvelle version", "Nom ou version", "Créer une release"],
+  ]) {
+    await page.goto(projectPath(view));
+    await page.getByRole("button", { name: open }).click();
+    const dialog = page.getByRole("dialog", { name: open });
+    await expect(dialog.getByRole("alert")).toHaveCount(0);
+    await dialog.getByLabel(field).fill("1.0.0");
+    await dialog.getByRole("button", { name: create }).click();
+    await expect(dialog.getByRole("alert")).toContainText("L’opération n’a pas abouti.");
+  }
+});
+
 test("resolves a conflict in the merge workspace through a preview bound to the engine state", async ({ page }) => {
   await installWorkStub(page, { conflicted: true });
   await page.goto(projectPath("changes"));

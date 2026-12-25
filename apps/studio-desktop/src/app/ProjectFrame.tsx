@@ -18,13 +18,13 @@ import {
 import { Banner, Button, EmptyState, Link, Loading, NavItem, NavSection, PageHeader, Spinner, ProjectLensProvider, lazyPage, navigate, segment, useLocation, type Command, type LensTransport, type SpaceCapabilities } from "@layrs/ui";
 import { ChangesPage } from "../pages/ChangesPage";
 import { SyncButton } from "../sync/SyncPanel";
-import { explainError } from "./errors";
 import { Frame, openProject } from "./Frame";
 import { PreviewDialog } from "./PreviewDialog";
 import { ProjectionProvider, useProjection } from "./projection";
 import { folderName, readRecents } from "./recents";
 import { RemoteProvider, useRemote } from "./remote";
 import { WorkspaceProvider, useWorkspace } from "./workspace";
+import { WorkspaceError } from "./WorkspaceError";
 import { useDesktopContexts } from "./contexts";
 import { rememberRecentContext } from "./recentContext";
 
@@ -226,7 +226,6 @@ function ProjectFrame({ view, detail }: { view: ProjectView; detail: string }) {
       versions: <VersionsPage />,
     }[view as "changes" | "history" | "layers" | "versions"];
 
-  const explained = error ? explainError(error) : null;
   return (
     <Frame
       crumbs={[{ label: name, to: `/projects/${key}/changes` }, { label: current?.label ?? contextual[view] ?? "Changements" }]}
@@ -256,11 +255,9 @@ function ProjectFrame({ view, detail }: { view: ProjectView; detail: string }) {
       topbarActions={kind === "complete" || kind === "projection" ? <SyncButton /> : undefined}
       commands={commands}
     >
-      {explained && (
+      {error && (
         <div className="project-error">
-          <Banner
-            tone="danger"
-            title={explained.title}
+          <WorkspaceError
             actions={
               <>
                 <Button size="sm" variant="ghost" onClick={() => navigate(`/projects/${key}/health`)} icon={<Activity aria-hidden size={14} />}>
@@ -271,10 +268,7 @@ function ProjectFrame({ view, detail }: { view: ProjectView; detail: string }) {
                 </Button>
               </>
             }
-          >
-            {explained.body}
-            <code className="project-error__detail">{explained.detail}</code>
-          </Banner>
+          />
         </div>
       )}
       {limited && <LimitedNotice />}

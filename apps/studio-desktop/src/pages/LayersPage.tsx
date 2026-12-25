@@ -2,6 +2,7 @@ import { useState } from "react";
 import { GitBranch, GitMerge, Plus } from "lucide-react";
 import { Badge, Banner, Button, Card, Dialog, Link, PageHeader, TextField, navigate, segment, useToast } from "@layrs/ui";
 import { useWorkspace } from "../app/workspace";
+import { WorkspaceError } from "../app/WorkspaceError";
 
 export function LayersPage() {
   const workspace = useWorkspace();
@@ -27,7 +28,7 @@ export function LayersPage() {
         title="Layers"
         description="Vos lignes de travail. Changer de Layer capture d’abord le travail présent et ne publie rien."
         aside={
-          <Button variant="primary" icon={<Plus aria-hidden size={16} />} disabledReason={locked ? "Opération en cours" : undefined} onClick={() => setCreating(true)}>
+          <Button variant="primary" icon={<Plus aria-hidden size={16} />} disabledReason={locked ? "Opération en cours" : undefined} onClick={() => { workspace.clearError(); setCreating(true); }}>
             Nouveau Layer
           </Button>
         }
@@ -122,6 +123,7 @@ export function LayersPage() {
             if (event.key === "Enter" && name.trim()) void create();
           }}
         />
+        <WorkspaceError />
       </Dialog>
     </div>
   );
