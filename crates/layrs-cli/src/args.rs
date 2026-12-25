@@ -31,7 +31,6 @@ impl Cli {
 pub struct GlobalFlags {
     pub space: Option<PathBuf>,
     pub json: bool,
-    pub no_color: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,7 +175,6 @@ pub enum CliCommand {
         stat: bool,
         name_only: bool,
         window: Option<Window>,
-        wrap: Option<bool>,
     },
     Timeline {
         limit: Option<u32>,
@@ -540,7 +538,6 @@ fn parse_diff(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     let window = take_string_option(&mut args, "--window")?
         .map(|value| parse_window(&value))
         .transpose()?;
-    let wrap = take_wrap_option(&mut args)?;
     let step_id = take_optional_positional(args, "STEP_ID", "diff")?;
 
     Ok(CliCommand::Diff {
@@ -548,7 +545,6 @@ fn parse_diff(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
         stat,
         name_only,
         window,
-        wrap,
     })
 }
 
@@ -606,7 +602,6 @@ fn take_global_flags(args: &mut Vec<String>) -> Result<GlobalFlags, CliParseErro
     Ok(GlobalFlags {
         space: take_path_option(args, "--space")?,
         json: take_bool_flag(args, "--json")?,
-        no_color: take_bool_flag(args, "--no-color")?,
     })
 }
 
@@ -658,19 +653,6 @@ fn take_required_positional(
         _ => Err(CliParseError::new(format!(
             "too many arguments for `layrs {command}`; expected {name}"
         ))),
-    }
-}
-
-fn take_wrap_option(args: &mut Vec<String>) -> Result<Option<bool>, CliParseError> {
-    let wrap = take_bool_flag(args, "--wrap")?;
-    let no_wrap = take_bool_flag(args, "--no-wrap")?;
-    match (wrap, no_wrap) {
-        (true, true) => Err(CliParseError::new(
-            "`layrs diff` accepts either --wrap or --no-wrap, not both",
-        )),
-        (true, false) => Ok(Some(true)),
-        (false, true) => Ok(Some(false)),
-        (false, false) => Ok(None),
     }
 }
 

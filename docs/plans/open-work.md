@@ -49,6 +49,8 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Un téléchargement relancé recommence. Seul garde ses octets reçus un objet
   coupé en route, demandé à part (fichier de plus de 1 Mio, clone partiel) et
   sans compression.
+- Une fusion refuse un conflit de renommage de plus de 4 096 chemins : un dossier
+  d'environ 2 000 fichiers déplacé d'un côté et modifié de l'autre.
 - Sous Windows, liens symboliques et mode exécutable ne sont pas matérialisés.
 - Le pont Git refuse LFS, les sous-modules et les historiques non
   représentables. Voir son [README](../../crates/layrs-git-bridge/README.md).

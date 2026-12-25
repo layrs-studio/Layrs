@@ -46,7 +46,12 @@ pub enum GraphMergeError {
 
 impl std::fmt::Display for GraphMergeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::Invalid(reason) | Self::Unsupported(reason) => f.write_str(reason),
+            Self::Missing(id) => write!(f, "{id} is missing"),
+            Self::Limit(what) => write!(f, "over a limit of a merge: {what}"),
+            Self::NoChanges => f.write_str("nothing changes"),
+        }
     }
 }
 impl std::error::Error for GraphMergeError {}

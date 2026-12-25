@@ -367,7 +367,7 @@ fn timeline_limit_and_human_diff_flags_do_not_modify_history_or_files() {
     assert!(text.contains("+new"));
     assert!(text.contains("No newline at end of file"));
     assert!(!run_ok(&s, ["diff", &captured, "--stat"]).contains("+new"));
-    run_ok(&s, ["diff", &captured, "--window", "0:1", "--no-wrap"]);
+    run_ok(&s, ["diff", &captured, "--window", "0:1"]);
     assert_eq!(cli(&s, &["timeline"]), timeline);
     assert_working_tree_snapshot(&s.space, &before);
     s.pass();

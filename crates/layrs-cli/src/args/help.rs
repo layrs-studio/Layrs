@@ -1,6 +1,6 @@
 pub fn usage() -> &'static str {
     "Usage:
-  layrs [--space PATH] [--json] [--no-color] COMMAND
+  layrs [--space PATH] [--json] COMMAND
 
 Commands:
   layrs init \"Space Name\" [--path PATH]
@@ -188,7 +188,7 @@ Commands:
   layrs marker show MARKER_ID
   layrs releases
   layrs release create VERSION
-  layrs diff [STEP_ID] [--stat] [--name-only] [--window START:LIMIT] [--wrap|--no-wrap]
+  layrs diff [STEP_ID] [--stat] [--name-only] [--window START:LIMIT]
   layrs timeline [--limit N]
   layrs status [--full]
   layrs layers
@@ -214,6 +214,5 @@ Use resolve-term/resolve-file/resolve-block and undo with immutable conflict his
 
 Global flags:
   --space PATH     Use a local Layrs space at PATH instead of discovering from cwd.
-  --json           Emit stable JSON: {\"ok\":true,\"data\":...} or {\"ok\":false,\"error\":...}.
-  --no-color       Disable ANSI color in human output."
+  --json           Emit stable JSON: {\"ok\":true,\"data\":...} or {\"ok\":false,\"error\":...}."
 }

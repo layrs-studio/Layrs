@@ -200,7 +200,9 @@ impl Movements {
                 continue;
             }
             if paths.len() > MAX_PLACEMENTS {
-                return Err(GraphMergeError::Limit("rename placements"));
+                return Err(GraphMergeError::Limit(
+                    "4096 paths in one conflict of moved files",
+                ));
             }
             let conflict = model::conflict(base, sides, &paths, self)?;
             output_bytes = output_bytes.saturating_add(conflict.canonical_bytes()?.len());
