@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { explainError, type ErrorContext } from "./errors";
 import { readActivity, saveActivity, type ActivityEntry, type ActivityKind, type ActivityOutcome } from "./serverMemory";
 
@@ -26,29 +26,32 @@ type Start = { kind: ActivityKind; label: string; origin: string; transferId?: s
 const isPublication = (kind: ActivityKind) => kind === "publish" || kind === "publishIntegrate" || kind === "candidates";
 const now = () => new Date().toISOString();
 
+/** The transfers in progress, by folder: they go on when the page of their folder is left. */
+const running = new Map<string, Transfer>();
+const listeners = new Set<() => void>();
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => void listeners.delete(listener);
+}
+
+function show(root: string, next: Transfer | null) {
+  if (next) running.set(root, next);
+  else running.delete(root);
+  for (const listener of listeners) listener();
+}
+
 /** The transfer in progress for a folder, and the log of its operations. */
 export function useTransfers(root: string) {
-  const [transfer, setTransfer] = useState<Transfer | null>(null);
+  // A form can name another folder while the transfer it started goes on.
+  const followed = useRef(root);
+  if (!running.has(followed.current)) followed.current = root;
+  const transfer = useSyncExternalStore(subscribe, () => running.get(followed.current) ?? null);
   const [activity, setActivity] = useState<ActivityEntry[]>(() => readActivity(root));
-  // Read by operations that outlive the render that started them.
-  const current = useRef<Transfer | null>(null);
 
-  const show = useCallback((next: Transfer | null) => {
-    current.current = next;
-    setTransfer(next);
-  }, []);
-
-  const record = useCallback(
-    (entry: ActivityEntry) => {
-      saveActivity(root, entry);
-      setActivity(readActivity(root));
-    },
-    [root],
-  );
-
-  // A transfer still marked running belongs to a Layrs process that stopped.
   useEffect(() => {
-    for (const entry of readActivity(root).filter((item) => item.outcome === "running")) {
+    // Marked running, but not in progress here: Layrs stopped during that transfer.
+    for (const entry of readActivity(root).filter((item) => item.outcome === "running" && item.id !== running.get(root)?.entryId)) {
       saveActivity(root, {
         ...entry,
         outcome: "interrupted",
@@ -58,7 +61,9 @@ export function useTransfers(root: string) {
           : "Layrs s’est arrêté pendant ce transfert. Les fichiers locaux n’ont été remplacés qu’après vérification ; relancez l’opération si besoin.",
       });
     }
-    setActivity(readActivity(root));
+    const read = () => setActivity(readActivity(root));
+    read();
+    return subscribe(read);
   }, [root]);
 
   /** Shows and records an operation that starts. The returned function ends it. */
@@ -73,23 +78,25 @@ export function useTransfers(root: string) {
         outcome: "running",
         steps: [transferId ? "Transfert démarré, annulable" : "Démarré"],
       };
-      record(entry);
-      show({ entryId: entry.id, transferId, kind, label, startedAt: entry.startedAt, steps: entry.steps, cancelling: false });
+      saveActivity(root, entry);
+      show(root, { entryId: entry.id, transferId, kind, label, startedAt: entry.startedAt, steps: entry.steps, cancelling: false });
       return (outcome: ActivityOutcome, message: string, lastStep: string) => {
-        record({ ...entry, endedAt: now(), outcome, message, steps: [...(current.current?.steps ?? entry.steps), lastStep] });
-        show(null);
+        saveActivity(root, { ...entry, endedAt: now(), outcome, message, steps: [...(running.get(root)?.steps ?? entry.steps), lastStep] });
+        show(root, null);
       };
     },
-    [record, show],
+    [root],
   );
 
   /** Asks to stop the transfer in progress; its own answer says what became of it. */
   const cancel = useCallback(
     async (send: (transferId: string) => Promise<{ status: string }>) => {
-      const active = current.current;
+      const folder = followed.current;
+      const active = running.get(folder);
       if (!active?.transferId || active.cancelling) return;
       const update = (step: string, cancelling: boolean) => {
-        if (current.current?.entryId === active.entryId) show({ ...current.current, cancelling, steps: [...current.current.steps, step] });
+        const current = running.get(folder);
+        if (current?.entryId === active.entryId) show(folder, { ...current, cancelling, steps: [...current.steps, step] });
       };
       update("Arrêt demandé", true);
       try {
@@ -99,7 +106,7 @@ export function useTransfers(root: string) {
         update(`Demande d’arrêt non transmise : ${explainError(cause, "remote").title}`, false);
       }
     },
-    [show],
+    [],
   );
 
   return { transfer, activity, begin, cancel };

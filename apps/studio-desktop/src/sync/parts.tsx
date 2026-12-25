@@ -219,11 +219,13 @@ function LimitedSyncActions() {
     ? "Connectez-vous d’abord au serveur de cet accès limité."
     : workspace.busy
       ? `Opération en cours : ${workspace.busy}`
-      : !data || !ready
-        ? "Actualisez l’accès limité avant de continuer."
-        : !target?.layerId
-          ? "Choisissez le Layer distant cible dans Synchronisation."
-          : undefined;
+      : remote.transfer
+        ? "Un transfert est déjà en cours."
+        : !data || !ready
+          ? "Actualisez l’accès limité avant de continuer."
+          : !target?.layerId
+            ? "Choisissez le Layer distant cible dans Synchronisation."
+            : undefined;
   const publishReason =
     common ??
     (data?.latestCaptureImported === true

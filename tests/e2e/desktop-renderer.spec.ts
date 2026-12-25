@@ -414,6 +414,24 @@ test("keeps an unconfirmed publication distinct from a failure", async ({ page }
   await expect(page.getByText("À confirmer", { exact: true })).toBeVisible();
 });
 
+test("a publication goes on, and can be cancelled, once its project was left and opened again", async ({ page }) => {
+  await installWorkStub(page, { origin: "https://layrs.example.test", signedIn: true, publish: "hold" });
+  await page.goto(projectPath("sync"));
+  await page.getByRole("button", { name: "Publier", exact: true }).click();
+  const transfer = page.getByRole("region", { name: "Transfert en cours" });
+  await expect(transfer).toBeVisible();
+  await page.evaluate(() => { window.location.hash = "/projects"; });
+  await expect(page.getByRole("heading", { name: "Vos projets" })).toBeVisible();
+  await page.goBack();
+  await expect(transfer).toBeVisible();
+  await expect(page.getByText(/Layrs s’est arrêté/)).toHaveCount(0);
+  await transfer.getByRole("button", { name: "Annuler le transfert" }).click();
+  await expect.poll(async () => (await remoteActions(page)).map((action) => action.action)).toContain("cancelTransfer");
+  await page.evaluate(() => window.__layrsRelease?.("cancelled"));
+  await expect(page.getByText("Annulé", { exact: true })).toBeVisible();
+  await expect(transfer).toHaveCount(0);
+});
+
 test("resolves a conflict in the merge workspace through a preview bound to the engine state", async ({ page }) => {
   await installWorkStub(page, { conflicted: true });
   await page.goto(projectPath("changes"));
