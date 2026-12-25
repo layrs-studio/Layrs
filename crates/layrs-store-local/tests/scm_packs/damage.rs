@@ -439,3 +439,31 @@ fn a_lost_content_only_pack_does_not_block_an_unrelated_step() {
         .apply_batch(&admit(objects, "new-step"))
         .unwrap();
 }
+
+/// Beside an unreadable pack, a write loads the whole history, within a bound:
+/// past it, the refusal says what brings the Store back.
+#[test]
+fn a_history_too_long_to_check_beside_a_lost_pack_says_what_to_do() {
+    let root = TestRoot::new("long-history");
+    create(&root.0, "long");
+    let kept = file("kept.txt", b"kept", Recipe::Fixed);
+    let (lane, batch) = Lane::begin("long", std::slice::from_ref(&kept));
+    apply(&root.0, &batch);
+    lose_pack(&root.0, 0);
+    let tree = tree_of(&[kept]);
+    let mut parents = vec![];
+    let mut steps = vec![];
+    for _ in 0..=16_384 {
+        let step = Step::new(parents, tree.id().clone()).unwrap();
+        parents = vec![step.id().clone()];
+        steps.push(CanonicalObject::Step(step));
+    }
+    let refused = NativeScmRepository::new(&root.0)
+        .apply_batch(&admitting("long-steps", lane.space.id(), steps))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("cannot be read") && refused.contains("`layrs doctor`"),
+        "{refused}"
+    );
+}

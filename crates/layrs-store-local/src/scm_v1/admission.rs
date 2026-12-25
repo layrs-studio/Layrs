@@ -95,6 +95,20 @@ enum History {
     Bounded(BoundedHistory),
 }
 
+/// Beside an unreadable pack, a history too long to be loaded refuses every
+/// new Step: says so, and what brings the Store back.
+fn explain_long_history(reader: &dyn ScmReader, error: StoreError) -> StoreError {
+    let too_long = matches!(error, StoreError::AdmissionBudgetExceeded { .. });
+    if !too_long || reader.durable_admission_proves_closure().unwrap_or(true) {
+        return error;
+    }
+    StoreError::Corruption {
+        message: format!(
+            "a pack of this Store cannot be read, and the history is too long to be checked without it ({error}). Put back the pack that `layrs doctor` names, or clone the project again"
+        ),
+    }
+}
+
 /// The memo scope of the Store `store_id` at `root` (`with_memo_scope`).
 pub(crate) fn memo_scope_of(store_id: &StoreId, root: &std::path::Path) -> String {
     format!(
@@ -142,7 +156,9 @@ impl<'a> CompositeAdmissionResolver<'a> {
             BoundedHistory::read(reader, batch, &new_operations, &durable_operation_heads)
                 .map(History::Bounded)?
         } else {
-            CompleteHistory::load(reader, batch, &durable_operation_heads).map(History::Complete)?
+            CompleteHistory::load(reader, batch, &durable_operation_heads)
+                .map(History::Complete)
+                .map_err(|error| explain_long_history(reader, error))?
         };
         let objects = batch.canonical_objects().iter();
         let entities = batch.entity_records().iter();
