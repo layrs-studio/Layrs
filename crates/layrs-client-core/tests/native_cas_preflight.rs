@@ -64,6 +64,8 @@ fn prepare(workspace: &NativeWorkspace) -> PreparedMutation {
             workspace.worktree_id(),
             SnapshotLimits::streaming(),
             MutationStamp::fresh().unwrap(),
+            CaptureReason::ManualSnapshot,
+            false,
         )
         .unwrap()
     else {
@@ -74,7 +76,7 @@ fn prepare(workspace: &NativeWorkspace) -> PreparedMutation {
 
 fn history(workspace: &NativeWorkspace) -> Vec<OperationId> {
     workspace
-        .operation_history(None, 20, "")
+        .operation_history(None, 20, "", &Default::default())
         .unwrap()
         .operations
         .into_iter()

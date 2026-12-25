@@ -339,7 +339,7 @@ impl Capture<'_> {
     }
 
     fn prepare_without_index(&self) -> Result<Attempt> {
-        let plan = self.workspace.client.prepare_disk_capture_recovering(
+        let plan = self.workspace.client.prepare_disk_capture(
             &self.workspace.worktree_id,
             SnapshotLimits::streaming(),
             MutationStamp::fresh()?,

@@ -445,12 +445,7 @@ pub fn try_run(cli: &Cli) -> Option<Result<Rendered, CliError>> {
                     .map_err(error)?;
                 json!(
                     workspace
-                        .operation_history_filtered(
-                            cursor.as_ref(),
-                            *limit as usize,
-                            search,
-                            &filter
-                        )
+                        .operation_history(cursor.as_ref(), *limit as usize, search, &filter)
                         .map_err(error)?
                 )
             }
@@ -493,7 +488,7 @@ pub fn try_run(cli: &Cli) -> Option<Result<Rendered, CliError>> {
                     .map_err(error)?;
                 json!(
                     workspace
-                        .step_history_filtered(
+                        .step_history(
                             selector,
                             cursor.as_ref(),
                             *limit as usize,

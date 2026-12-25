@@ -387,34 +387,9 @@ fn incremental_snapshot(
 
 impl NativeClient {
     /// Reads CAS preconditions before touching the filesystem. No Store lock is
-    /// retained while hashing; prepare_capture rechecks the whole base afterward.
+    /// retained while hashing; the whole base is checked again afterward.
+    /// `recovery_required` is as in `prepare_capture_recovering`.
     pub fn prepare_disk_capture(
-        &self,
-        worktree_id: &WorktreeId,
-        limits: SnapshotLimits,
-        stamp: MutationStamp,
-    ) -> Result<CapturePlan> {
-        self.prepare_disk_capture_with_reason(
-            worktree_id,
-            limits,
-            stamp,
-            layrs_core::scm::CaptureReason::ManualSnapshot,
-        )
-    }
-
-    pub fn prepare_disk_capture_with_reason(
-        &self,
-        worktree_id: &WorktreeId,
-        limits: SnapshotLimits,
-        stamp: MutationStamp,
-        reason: layrs_core::scm::CaptureReason,
-    ) -> Result<CapturePlan> {
-        self.prepare_disk_capture_recovering(worktree_id, limits, stamp, reason, false)
-    }
-
-    /// `prepare_disk_capture_with_reason`, `recovery_required` as in
-    /// `prepare_capture_recovering`.
-    pub(super) fn prepare_disk_capture_recovering(
         &self,
         worktree_id: &WorktreeId,
         limits: SnapshotLimits,

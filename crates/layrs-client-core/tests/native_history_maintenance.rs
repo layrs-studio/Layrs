@@ -20,11 +20,13 @@ fn history_pages_go_on_across_a_consolidation() {
     }
     let steps = |cursor: Option<&StepHistoryCursor>, limit| {
         workspace
-            .step_history("@layer:main", cursor, limit, None)
+            .step_history("@layer:main", cursor, limit, None, &Default::default())
             .unwrap()
     };
     let operations = |cursor: Option<&OperationHistoryCursor>, limit| {
-        workspace.operation_history(cursor, limit, "").unwrap()
+        workspace
+            .operation_history(cursor, limit, "", &Default::default())
+            .unwrap()
     };
     let (all_steps, all_operations) = (steps(None, 100), operations(None, 100));
     let (first_steps, first_operations) = (steps(None, 2), operations(None, 2));

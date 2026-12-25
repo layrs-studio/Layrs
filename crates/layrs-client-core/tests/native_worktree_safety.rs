@@ -19,6 +19,8 @@ fn metadata_directory_copy_is_rejected_by_open_workspace_and_locator() {
             secondary.worktree_id(),
             SnapshotLimits::streaming(),
             MutationStamp::fresh().unwrap(),
+            layrs_core::scm::CaptureReason::ManualSnapshot,
+            false,
         )
         .unwrap()
     else {
@@ -603,6 +605,8 @@ fn already_open_workspace_rejects_copied_store_with_same_logical_ids() {
             secondary.worktree_id(),
             SnapshotLimits::streaming(),
             MutationStamp::fresh().unwrap(),
+            layrs_core::scm::CaptureReason::ManualSnapshot,
+            false,
         )
         .unwrap()
     else {

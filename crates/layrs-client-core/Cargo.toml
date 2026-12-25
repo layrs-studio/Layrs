@@ -30,8 +30,8 @@ zstd = "0.13"
 libc = "0.2"
 
 [features]
-# Test support: injected faults, a separate download cache, the count of what a
-# virtual checkout reads. Enabled only by test builds.
+# Test support: injected faults, a separate download cache, whole Steps read into
+# memory, the count of what a virtual checkout reads. Enabled only by test builds.
 test-support = []
 
 [dev-dependencies]

@@ -42,25 +42,15 @@ impl NativeWorkspace {
             StepSelector::Step(StepId::parse(input)?)
         };
         self.client()
-            .resolve_step_with(store, self.worktree_id(), &selector, 100_000)
+            .resolve_step(store, self.worktree_id(), &selector, 100_000)
     }
 }
 
 impl NativeClient {
-    /// Resolves against the Worktree's current Operation under a shared Store
-    /// capability. The authorized closure comes from native Space admissions,
-    /// never from the mere existence of a content-addressed Step.
-    pub fn resolve_step(
-        &self,
-        worktree_id: &WorktreeId,
-        selector: &StepSelector,
-        max_steps: usize,
-    ) -> Result<ResolvedStep> {
-        self.resolve_step_with(&self.open_store()?, worktree_id, selector, max_steps)
-    }
-
-    /// `resolve_step` on an already open Store.
-    pub(super) fn resolve_step_with(
+    /// Resolves against the Worktree's current Operation. The authorized closure
+    /// comes from native Space admissions, never from the mere existence of a
+    /// content-addressed Step.
+    fn resolve_step(
         &self,
         store: &layrs_store_local::scm_v1::NativeStoreOpen,
         worktree_id: &WorktreeId,
@@ -138,7 +128,7 @@ impl NativeClient {
             if steps.contains_key(&id) {
                 continue;
             }
-            if steps.len() >= max_steps.min(100_000) {
+            if steps.len() >= max_steps {
                 return Err(NativeClientError::InvalidState(
                     "selector Step traversal limit exceeded",
                 ));
@@ -158,5 +148,32 @@ impl NativeClient {
             &releases,
         )?;
         Ok(resolved(snapshot.resolve(selector)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_is_not_resolved_past_the_step_limit() {
+        let root = std::env::temp_dir().join(format!("layrs-selection-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let workspace = NativeWorkspace::initialize(&root, "Limit").unwrap();
+        std::fs::write(root.join("file"), b"second Step").unwrap();
+        workspace.capture().unwrap();
+        let store = workspace.open_store().unwrap();
+        let main = StepSelector::Layer {
+            reference: ReferenceSelector::Name("main".into()),
+            head: None,
+        };
+        let resolve = |max_steps| {
+            let client = workspace.client();
+            client.resolve_step(&store, workspace.worktree_id(), &main, max_steps)
+        };
+        assert!(resolve(1).is_err());
+        assert!(resolve(2).is_ok());
+        drop(store);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

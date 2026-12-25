@@ -375,7 +375,7 @@ impl NativeWorkspace {
             return Ok(diff_projection_entries(before, after));
         }
         let changed = paths(before, after);
-        let old = self.read_step_files_selected(&folder.step, Some(&changed))?;
+        let old = self.read_step_files_selected(&folder.step, &changed)?;
         // Current bytes of the changed paths only, each proven equal to
         // the projection just observed (otherwise the folder moved on).
         let current = read_files(folder.checkout.root(), after)?;
@@ -424,7 +424,7 @@ impl NativeWorkspace {
             return Ok(diff_projection_entries(&before, &after));
         }
         let changed = paths(&before, &after);
-        let files = |step| self.read_step_files_with(&store, space, step, Some(&changed));
+        let files = |step| self.read_step_files_with(&store, space, step, &changed);
         let old = selected.map(files).transpose()?.unwrap_or_default();
         Ok(diff_entries(&old, &files(step)?))
     }

@@ -102,6 +102,8 @@ fn exercise(count: usize) {
             original.worktree.id(),
             limits(),
             MutationStamp::fresh().unwrap(),
+            layrs_core::scm::CaptureReason::ManualSnapshot,
+            false,
         )
         .unwrap()
     else {

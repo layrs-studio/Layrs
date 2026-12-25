@@ -411,16 +411,19 @@ impl NativeWorkspace {
         Ok(step.id().clone())
     }
 
+    /// Every file of a Step, read whole.
+    #[cfg(feature = "test-support")]
     pub fn read_step_files(&self, step: &StepId) -> Result<Vec<CheckoutEntry>> {
-        self.read_step_files_selected(step, None)
+        let projection = self.read_step_projection(step)?;
+        let paths = projection.into_iter().map(|entry| entry.path).collect();
+        self.read_step_files_selected(step, &paths)
     }
 
-    /// Verified content of an admitted Step: of only the `selected` paths, if
-    /// given.
+    /// Verified content of the `selected` files of an admitted Step.
     pub(super) fn read_step_files_selected(
         &self,
         step: &StepId,
-        selected: Option<&BTreeSet<String>>,
+        selected: &BTreeSet<String>,
     ) -> Result<Vec<CheckoutEntry>> {
         let store = self.session_store()?;
         let state = self.state_with(&store)?;
@@ -433,7 +436,7 @@ impl NativeWorkspace {
         store: &layrs_store_local::scm_v1::NativeStoreOpen,
         space: &SpaceId,
         step: &StepId,
-        selected: Option<&BTreeSet<String>>,
+        selected: &BTreeSet<String>,
     ) -> Result<Vec<CheckoutEntry>> {
         // Content is read from a verified copy: one readable pack suffices.
         let reader = NativeScmReader::new(store)?.with_positive_evidence();
@@ -639,9 +642,6 @@ impl Drop for HeldSessionGuard<'_> {
     }
 }
 
-/// Every file of a Tree. With `selected`, only those paths carry content (and
-/// are returned); Trees are still walked in full so limits and order are
-/// unchanged.
 fn holds_a_path_in(paths: &BTreeSet<String>, folder: &str) -> bool {
     let inside = format!("{folder}/");
     paths
@@ -650,99 +650,50 @@ fn holds_a_path_in(paths: &BTreeSet<String>, folder: &str) -> bool {
         .is_some_and(|path| path.starts_with(&inside))
 }
 
+/// The `selected` files of a Tree, by path. A folder that holds none of them
+/// is not read.
 fn read_tree(
     reader: &NativeScmReader<'_>,
     root: &TreeId,
-    selected: Option<&BTreeSet<String>>,
+    selected: &BTreeSet<String>,
 ) -> Result<Vec<CheckoutEntry>> {
     let mut pending = vec![(String::new(), root.clone(), 0)];
     let mut files: BTreeMap<String, CheckoutContent> = BTreeMap::new();
-    // Reuse bytes already verified during this read, without a persistent cache
-    // or another copy retained for every unique file. Modes belong to entries.
-    let mut verified_files: BTreeMap<FileId, String> = BTreeMap::new();
-    let mut total = 0_usize;
-    let mut entries = 0_usize;
-    let mut visited = BTreeSet::new();
+    // Where a File was already read to: its bytes are copied from there.
+    let mut read: BTreeMap<FileId, String> = BTreeMap::new();
+    let (mut entries, mut total) = (0_usize, 0_usize);
     while let Some((prefix, id, depth)) = pending.pop() {
-        if depth > 128
-            || files.len() + pending.len() > layrs_core::scm::MAX_CHECKOUT_ENTRIES
-            || !visited.insert((prefix.clone(), id.clone()))
-        {
-            return Err(NativeClientError::InvalidState("Tree traversal limit"));
-        }
         let tree = reader
             .get_tree(&id)?
             .ok_or(NativeClientError::Missing("Tree"))?;
+        entries += tree.entries().len();
+        if depth > 128 || entries > layrs_core::scm::MAX_CHECKOUT_ENTRIES {
+            return Err(NativeClientError::InvalidState("Tree traversal limit"));
+        }
         for entry in tree.entries() {
-            entries += 1;
-            if entries > layrs_core::scm::MAX_CHECKOUT_ENTRIES {
-                return Err(NativeClientError::InvalidState("Tree traversal limit"));
+            let path = format!("{prefix}{}", entry.name().as_str());
+            if let TreeEntryTarget::Tree { tree_id } = entry.target() {
+                if holds_a_path_in(selected, &path) {
+                    pending.push((format!("{path}/"), tree_id.clone(), depth + 1));
+                }
+                continue;
             }
-            let path = if prefix.is_empty() {
-                entry.name().as_str().to_owned()
-            } else {
-                format!("{prefix}/{}", entry.name().as_str())
-            };
+            if !selected.contains(&path) {
+                continue;
+            }
             let content = match entry.target() {
-                TreeEntryTarget::Tree { tree_id } => {
-                    if selected.is_none_or(|selected| holds_a_path_in(selected, &path)) {
-                        pending.push((path, tree_id.clone(), depth + 1));
-                    }
-                    continue;
-                }
-                TreeEntryTarget::File { .. } | TreeEntryTarget::Symlink { .. }
-                    if selected.is_some_and(|selected| !selected.contains(&path)) =>
-                {
-                    continue;
-                }
                 TreeEntryTarget::File { file_id } => {
-                    if let Some(CheckoutContent::File { bytes, .. }) =
-                        verified_files.get(file_id).and_then(|path| files.get(path))
-                    {
-                        total = total.checked_add(bytes.len()).ok_or(
-                            NativeClientError::InvalidState("materialization size overflow"),
-                        )?;
-                        if total > 256 * 1024 * 1024 {
-                            return Err(NativeClientError::InvalidState(
-                                "materialization total limit exceeded",
-                            ));
-                        }
-                        let content = CheckoutContent::File {
-                            bytes: bytes.clone(),
-                            executable: entry.executable(),
-                        };
-                        files.insert(path, content);
-                        continue;
-                    }
-                    // Its bytes are proven below, by `reconstruct`.
-                    let manifest = reader
-                        .first_file_manifest(file_id)?
-                        .ok_or(NativeClientError::Missing("File content"))?;
-                    if manifest.byte_length() > 64 * 1024 * 1024 {
-                        return Err(NativeClientError::InvalidState(
-                            "materialization file limit exceeded",
-                        ));
-                    }
-                    total = total.checked_add(manifest.byte_length() as usize).ok_or(
-                        NativeClientError::InvalidState("materialization size overflow"),
-                    )?;
+                    let bytes = match read.get(file_id).and_then(|path| files.get(path)) {
+                        Some(CheckoutContent::File { bytes, .. }) => bytes.clone(),
+                        _ => read_file(reader, file_id)?,
+                    };
+                    total += bytes.len();
                     if total > 256 * 1024 * 1024 {
                         return Err(NativeClientError::InvalidState(
                             "materialization total limit exceeded",
                         ));
                     }
-                    let mut chunks = BTreeMap::new();
-                    for part in manifest.chunks() {
-                        chunks.insert(
-                            part.chunk_id().clone(),
-                            reader
-                                .get_chunk(part.chunk_id())?
-                                .ok_or(NativeClientError::Missing("Chunk"))?,
-                        );
-                    }
-                    let bytes =
-                        manifest.reconstruct(|id| chunks.get(id).map(|c| c.bytes().to_vec()))?;
-                    verified_files.insert(file_id.clone(), path.clone());
+                    read.insert(file_id.clone(), path.clone());
                     CheckoutContent::File {
                         bytes,
                         executable: entry.executable(),
@@ -755,12 +706,12 @@ fn read_tree(
                         .target()
                         .to_owned(),
                 },
-                TreeEntryTarget::Tombstone { .. } => continue,
                 TreeEntryTarget::Conflict { .. } => {
                     return Err(NativeClientError::InvalidState(
                         "resolve structured conflicts before materialization",
                     ))
                 }
+                TreeEntryTarget::Tree { .. } | TreeEntryTarget::Tombstone { .. } => continue,
             };
             files.insert(path, content);
         }
@@ -769,6 +720,26 @@ fn read_tree(
         .into_iter()
         .map(|(path, content)| CheckoutEntry { path, content })
         .collect())
+}
+
+/// The bytes of a File, proven equal to its id.
+fn read_file(reader: &NativeScmReader<'_>, id: &FileId) -> Result<Vec<u8>> {
+    let manifest = reader
+        .first_file_manifest(id)?
+        .ok_or(NativeClientError::Missing("File content"))?;
+    if manifest.byte_length() > 64 * 1024 * 1024 {
+        return Err(NativeClientError::InvalidState(
+            "materialization file limit exceeded",
+        ));
+    }
+    let mut chunks = BTreeMap::new();
+    for part in manifest.chunks() {
+        let chunk = reader
+            .get_chunk(part.chunk_id())?
+            .ok_or(NativeClientError::Missing("Chunk"))?;
+        chunks.insert(part.chunk_id().clone(), chunk);
+    }
+    Ok(manifest.reconstruct(|id| chunks.get(id).map(|chunk| chunk.bytes().to_vec()))?)
 }
 
 /// A batch refused because the Store moved since it was prepared (its CAS

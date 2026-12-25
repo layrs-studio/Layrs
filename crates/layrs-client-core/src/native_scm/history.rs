@@ -65,16 +65,6 @@ impl NativeWorkspace {
         cursor: Option<&StepHistoryCursor>,
         limit: usize,
         path: Option<&str>,
-    ) -> Result<StepHistoryPage> {
-        self.step_history_filtered(selector, cursor, limit, path, &StepHistoryFilter::default())
-    }
-
-    pub fn step_history_filtered(
-        &self,
-        selector: &str,
-        cursor: Option<&StepHistoryCursor>,
-        limit: usize,
-        path: Option<&str>,
         filter: &StepHistoryFilter,
     ) -> Result<StepHistoryPage> {
         validate_page(limit, cursor.map_or(0, |c| c.offset))?;
@@ -189,15 +179,6 @@ impl NativeWorkspace {
     }
 
     pub fn operation_history(
-        &self,
-        cursor: Option<&OperationHistoryCursor>,
-        limit: usize,
-        search: &str,
-    ) -> Result<OperationHistoryPage> {
-        self.operation_history_filtered(cursor, limit, search, &OperationHistoryFilter::default())
-    }
-
-    pub fn operation_history_filtered(
         &self,
         cursor: Option<&OperationHistoryCursor>,
         limit: usize,

@@ -149,6 +149,8 @@ fn long_acceptance_reaches_exact_cas_and_read_observes_commit() {
             secondary.worktree_id(),
             SnapshotLimits::streaming(),
             MutationStamp::fresh().unwrap(),
+            layrs_core::scm::CaptureReason::ManualSnapshot,
+            false,
         )
         .unwrap()
     else {
@@ -256,6 +258,8 @@ fn long_acceptance_reaches_exact_cas_and_read_observes_commit() {
             secondary.worktree_id(),
             SnapshotLimits::streaming(),
             MutationStamp::fresh().unwrap(),
+            layrs_core::scm::CaptureReason::ManualSnapshot,
+            false,
         )
         .unwrap()
     else {

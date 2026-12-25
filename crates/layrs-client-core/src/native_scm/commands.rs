@@ -389,7 +389,7 @@ pub fn execute_workspace(root: impl AsRef<Path>, action: WorkspaceAction) -> Res
             path,
             filter,
         } => {
-            return serde_json::to_value(workspace.step_history_filtered(
+            return serde_json::to_value(workspace.step_history(
                 &selector,
                 cursor.as_ref(),
                 limit,
@@ -404,7 +404,7 @@ pub fn execute_workspace(root: impl AsRef<Path>, action: WorkspaceAction) -> Res
             search,
             filter,
         } => {
-            return serde_json::to_value(workspace.operation_history_filtered(
+            return serde_json::to_value(workspace.operation_history(
                 cursor.as_ref(),
                 limit,
                 &search,
