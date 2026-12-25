@@ -271,9 +271,7 @@ fn execute(root: String, request: GitAction) -> Result<Value, String> {
             mode,
         } => {
             let target = destination(&root, &input)?;
-            let _ = export_mode(mode.clone())?
-                .validated(limits())
-                .map_err(message)?;
+            let _ = export_mode(mode.clone())?.validated().map_err(message)?;
             let reviewed = review_export_destination(&target, limits()).map_err(message)?;
             let expected = ExpectedBridgeState::capture(&workspace).map_err(message)?;
             let state = expected.state();

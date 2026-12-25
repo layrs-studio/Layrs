@@ -799,6 +799,48 @@ fn an_import_streams_contents_larger_than_what_it_keeps_in_memory() {
 }
 
 #[test]
+fn an_export_streams_contents_larger_than_what_it_keeps_in_memory() {
+    let temp = Temp::new();
+    let source = temp.directory("source");
+    let git = bare(&source);
+    let contents: Vec<_> = (0..4).map(|byte| [byte; 40_000]).collect();
+    let files = [b"a", b"b", b"c", b"d"].iter().zip(&contents);
+    let files: Vec<_> = files.map(|(n, c)| (&n[..], &c[..], "100644")).collect();
+    let head = commit(&git, &tree(&git, &files), &[], "four large files");
+    reference(&git, "refs/heads/main", &head);
+    let limits = GitBridgeLimits {
+        max_total_bytes: 64 * 1024,
+        ..GitBridgeLimits::default()
+    };
+    let native = NativeWorkspace::initialize(temp.directory("native"), "large").unwrap();
+    scan_git(&source, limits).unwrap().install(&native).unwrap();
+    let destination = temp.0.join("export");
+    let run = |resume, stop| {
+        let mode = ExportMode::History;
+        let mut proceed = |e: &BridgeProgress| e.phase != stop;
+        export_workspace(&native, &destination, mode, limits, resume, &mut proceed)
+    };
+    // What an interrupted export already installed is reviewed under its limits.
+    let stopped = run(false, BridgePhase::ExportReferences).unwrap_err();
+    assert!(matches!(stopped, BridgeError::Cancelled), "{stopped}");
+    let partial = process::Git::new(&destination, limits).unwrap();
+    let mut state = 1u64;
+    let mut noise = || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005) + 1;
+        (state >> 56) as u8
+    };
+    for _ in 0..4 {
+        let incompressible: Vec<_> = (0..40_000).map(|_| noise()).collect();
+        partial.write_object("blob", &incompressible).unwrap();
+    }
+    let report = run(true, BridgePhase::ScanReferences).unwrap();
+    assert_eq!(report.references["refs/heads/main"], head);
+    let exported = process::Git::new(&destination, limits).unwrap();
+    let read = exported.run(&["show", "refs/heads/main:c"], None, 40_000);
+    assert_eq!(read.unwrap(), contents[2]);
+}
+
+#[test]
 fn what_an_import_takes_leaves_with_the_first_step_of_its_space() {
     let temp = Temp::new();
     let source = temp.directory("source");

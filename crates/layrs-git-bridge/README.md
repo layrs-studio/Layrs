@@ -71,7 +71,7 @@ les références sont publiées ensemble par transaction Git avec attentes CAS.
 Cette reprise ne protège pas contre un autre processus local hostile remplaçant
 des chemins après vérification. Les hashes Git identiques ne sont pas une garantie.
 
-`scan_git_with_progress` et `export_workspace` prennent en dernier
+`scan_git_selected_with_progress` et `export_workspace` prennent en dernier
 argument `&mut FnMut(&BridgeProgress) -> bool`. Le callback reçoit phase, nombres
 traité/total, objets, octets, durée et processus Git lancés. Retourner `false`
 annule à la prochaine frontière de progression ; cela n'interrompt pas une
@@ -93,8 +93,8 @@ ou `scan_git_selected_with_progress` avec le callback habituel. Les noms doivent
 de révision ni sélection de sous-arbre ne tronque les parents. Une branche non
 sélectionnée peut contenir des objets incompatibles sans bloquer la sélection ;
 les limites globales et le contrôle de stabilité des références restent actifs.
-Les APIs `scan_git` existantes continuent de sélectionner toutes les branches
-locales et tous les tags de commits. Des sélections successives se chevauchant
+`ImportSelection::AllLocalReferences` prend toutes les branches locales et tous
+les tags de commits. Des sélections successives se chevauchant
 ne constituent pas une synchronisation incrémentale : une collision de nom de
 Layer/Marker est refusée explicitement.
 
@@ -167,33 +167,35 @@ une erreur, mais n'est jamais repris implicitement. Pas de garantie de durabilit
 à la coupure électrique ni de plafond OS global de mémoire ; les octets lus,
 objets et en-têtes sont bornés avant leurs allocations.
 
-Limites par défaut de l'import, chacune sur ce qu'il garde jusqu'à l'écriture de
-son lot unique :
+Limites par défaut, les mêmes pour l'import et l'export :
 
 | Limite | Ce qu'elle protège |
 |---|---|
-| 16 Mio par objet Git | mémoire : un seul objet brut est lu à la fois |
-| 256 Mio de commits, tags et Trees ; 4 000 000 d'entrées de Trees ; 100 000 objets natifs | mémoire : les métadonnées converties y restent |
-| 10 000 commits, 64 Mio de provenance | l'Operation unique qui conserve les commits bruts |
+| 16 Mio par objet Git | mémoire : un seul contenu est lu à la fois |
+| 256 Mio de commits, tags et Trees ; 4 000 000 d'entrées de Trees ; 100 000 objets natifs | mémoire : les métadonnées y restent |
+| 10 000 Steps, 10 000 Layers et Markers | une publication n'en porte pas plus |
+| 64 Mio par liste ou rapport, provenance comprise | l'Operation unique qui conserve les commits bruts |
 | 4 Gio de contenus | disque : fichier privé supprimé à la fin, ou cache de scan |
 | profondeur 64 | pile |
 
-Le total lu n'a pas d'autre plafond : les objets passent un par un dans un seul
-`git cat-file --batch`, et Layrs vérifie taille, type et identité SHA-1 ou SHA-256.
-Un refus nomme la limite et ne change rien au Store. Les subprocessus Git ont une
+Un import compte aussi le premier Step et la première Layer du Space, qui partent
+dans la même publication : il prend 9 999 commits et 9 999 références.
+
+Les objets lus passent un par un dans un seul `git cat-file --batch`, et Layrs
+vérifie taille, type et identité SHA-1 ou SHA-256. Un refus nomme la limite et ne
+change rien au Store. Les subprocessus Git ont une
 échéance commune de 60 secondes, conversion comprise, pour chaque scan/phase
 d'écriture d'export ; ce n'est pas une limite OS dure de mémoire ni un délai
 global de la transaction SQLite.
 
-L'export, plafonné à 64 Mio cumulés, construit un pack Git v2 sans deltas : SHA1
+L'export construit un pack Git v2 sans deltas : SHA1
 locaux, arbres binaires triés selon l'ordre Git, compression zlib, checksum global.
 Un seul `index-pack --stdin --strict` installe les objets ; son checksum est
 comparé au pack préparé avant la publication atomique des références et le
 fsck final. Le pont n'écrit jamais directement dans la base d'objets Git.
-Les buffers commit/tag/pack sont bornés avant croissance et le pack passe
-au thread stdin sans copie supplémentaire. Les plafonds de contenu brut et
-de pack encodé sont chacun `max_total_bytes` ; leur mémoire s'ajoute aux
-objets natifs chargés et au processus Git, sans garantie de mémoire OS globale.
+Le pack s'écrit dans un fichier privé, que Git lit directement comme son entrée.
+Un contenu n'est en mémoire que le temps d'écrire son blob ; les métadonnées
+natives y restent, sans garantie de mémoire OS globale.
 
 Validation : `cargo test -p layrs-git-bridge` utilise de vrais dépôts Git locaux
 et des bases natives SQLite, vérifie bytes/modes/parents/références/provenance,

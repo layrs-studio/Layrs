@@ -14,6 +14,8 @@ use references::Reference;
 
 /// Beside an export until it is complete: what it is an export of.
 const CHECKPOINT: &str = "layrs-export.incomplete";
+/// The bytes of a checkpoint that a resume reads.
+const MAX_CHECKPOINT: usize = 16_384;
 /// Beside a complete one: its `ExportReport`.
 const REPORT: &str = "layrs-export-report.json";
 
@@ -37,9 +39,8 @@ pub enum ExportMode {
 }
 impl ExportMode {
     /// Validate and bound an explicit selection before retaining a native review.
-    /// Git's own ref parser remains the authority for reference syntax.
-    pub fn validated(self, limits: GitBridgeLimits) -> Result<Self> {
-        selection::normalize(self, limits)
+    pub fn validated(self) -> Result<Self> {
+        selection::normalize(self)
     }
 }
 #[derive(Debug, Clone, Serialize)]
@@ -78,7 +79,9 @@ pub fn review_export_destination(
     ExportDestination::capture(
         destination,
         limits.max_objects.saturating_mul(2).saturating_add(1024),
-        limits.max_total_bytes,
+        limits
+            .max_history_bytes
+            .saturating_add(limits.max_content_bytes),
     )
     .map_err(invalid)
 }
@@ -100,7 +103,7 @@ pub fn export_workspace_reviewed(
     reviewed_destination.verify_review().map_err(invalid)?;
     let mut progress = Progress::start(callback);
     progress.tell(BridgePhase::ExportPlan, 0, None, 0, 0)?;
-    let mode = selection::normalize(mode, limits)?;
+    let mode = selection::normalize(mode)?;
     if reviewed_destination.path().try_exists()? && !resume {
         return Err(invalid("Git export destination must not exist"));
     }
@@ -117,7 +120,9 @@ pub fn export_workspace_reviewed(
     let selected = matches!(mode, ExportMode::SelectedHistory { .. });
     let (references, imports) = references::plan(&reader, state, mode, limits)?;
     let mut loader = Loader::new(&reader, state.space.id(), limits);
-    let order = loader.history(&references, snapshot, &mut progress)?;
+    let order = loader.history(&references, snapshot, &mut progress);
+    let smaller = (!snapshot).then_some("fewer references (--ref) or one Step (--snapshot)");
+    let order = order.map_err(|error| error.or_select(smaller))?;
     // No source repository is mutated. A failed new export keeps its explicit
     // incomplete marker so it cannot be mistaken for a validated destination.
     // A callback or another process may have changed references during planning.
@@ -138,12 +143,13 @@ pub fn export_workspace_reviewed(
     if selected {
         writer.report.warnings.push("Explicit reference selection; every selected head includes its complete ancestor closure, other references are omitted".into());
     }
-    writer.commits(&order, &Origins::of(&imports), snapshot, &mut progress)?;
-    writer.references(references, &published, &mut progress)?;
+    let commits = writer.commits(&order, &Origins::of(&imports), snapshot, &mut progress);
+    commits.map_err(|error| error.or_select(smaller))?;
+    let written = writer.references(references, &published, &mut progress);
+    written.map_err(|error| error.or_select(smaller))?;
     let Writer { pack, report, .. } = writer;
-    let packed = pack.finish()?;
     expected.validate(workspace)?;
-    install(&git, packed, &report, &published, limits)?;
+    install(&git, pack, &report, &published, limits)?;
     expected.accept_guard().map_err(invalid)?;
     let encoded = canonical_json(&report).map_err(invalid)?;
     lease.write_file(REPORT, &encoded, true).map_err(invalid)?;
@@ -163,10 +169,15 @@ pub fn export_workspace_reviewed(
 fn checkpoint(state: &WorkspaceState, mode: &ExportMode) -> Result<Vec<u8>> {
     let checkpoint = serde_json::json!({"schemaVersion":"layrs.git-export-checkpoint.v1","spaceId":state.space.id(),"operationId":state.operation.id(),"viewId":state.view.id(),"mode":mode});
     let bytes = canonical_json(&checkpoint).map_err(invalid)?;
-    if bytes.len() > 16_384 {
-        return Err(BridgeError::Limit("export checkpoint bytes".into()));
+    if bytes.len() > MAX_CHECKPOINT {
+        return Err(checkpoint_too_long());
     }
     Ok(bytes)
+}
+
+fn checkpoint_too_long() -> BridgeError {
+    let error = more_than(MAX_CHECKPOINT, "bytes of reference names");
+    error.or_select(Some("fewer references (--ref)"))
 }
 
 /// Checks that `destination` holds an incomplete export of `checkpoint`; whether
@@ -206,7 +217,8 @@ fn open_repository(git: &process::Git, initialize: bool) -> Result<()> {
     Ok(())
 }
 
-/// What an interrupted export already published of the `references`, by name.
+/// What an interrupted export already published of the `references`, which are
+/// in the order of their names.
 fn published_references(
     git: &process::Git,
     references: &[Reference],
@@ -222,18 +234,15 @@ fn published_references(
         let (name, id) = line
             .split_once(' ')
             .ok_or_else(|| invalid("export ref framing"))?;
-        if !references.iter().any(|r| r.name == name) {
+        if references
+            .binary_search_by(|reference| reference.name.as_str().cmp(name))
+            .is_err()
+        {
             return Err(invalid(
                 "incomplete export contains an unexpected reference",
             ));
         }
         published.insert(name.to_owned(), hex_id(id)?.to_owned());
-    }
-    for reference in references {
-        if !is_branch_or_tag(&reference.name) {
-            return Err(invalid("export reference must be a branch or tag"));
-        }
-        git.run(&["check-ref-format", &reference.name], None, 256)?;
     }
     Ok(published)
 }
@@ -243,13 +252,13 @@ fn published_references(
 /// including on resume.
 fn install(
     git: &process::Git,
-    packed: Vec<u8>,
+    pack: pack::Pack,
     report: &ExportReport,
     published: &BTreeMap<String, String>,
     limits: GitBridgeLimits,
 ) -> Result<()> {
-    let checksum = pack::hex_bytes(&packed[packed.len() - 20..]);
-    let indexed = git.run_owned(&["index-pack", "--stdin", "--strict"], Some(packed), 128)?;
+    let (packed, checksum) = pack.finish()?;
+    let indexed = git.run_on_file(&["index-pack", "--stdin", "--strict"], packed, 128)?;
     if utf8(&indexed)?.trim() != format!("pack\t{checksum}") {
         return Err(invalid(
             "Git index-pack checksum differs from prepared pack",
@@ -339,7 +348,9 @@ fn validate_resume_directory(root: &Path, limits: GitBridgeLimits) -> Result<boo
     while let Some(path) = pending.pop() {
         visited += 1;
         if visited > limits.max_objects.saturating_mul(2).saturating_add(1024) {
-            return Err(BridgeError::Limit("export resume entries".into()));
+            return Err(invalid(
+                "incomplete export holds more files than an export makes",
+            ));
         }
         let metadata = std::fs::symlink_metadata(&path)?;
         if metadata.file_type().is_symlink() {
@@ -394,9 +405,11 @@ struct Loader<'a> {
     limits: GitBridgeLimits,
     steps: BTreeMap<StepId, Step>,
     trees: HashMap<TreeId, (Tree, bool)>,
-    files: HashMap<FileId, Vec<u8>>,
+    /// The chunks of each File: `content` reads them when it is written.
+    files: HashMap<FileId, FileManifest>,
     links: HashMap<SymlinkId, Symlink>,
-    bytes: usize,
+    /// What it gives in Git, counted as an import counts it.
+    bytes: import::GitBytes,
     paths: usize,
     admitted_objects: HashSet<StoreObjectId>,
     tombstones: BTreeSet<TombstoneId>,
@@ -411,7 +424,7 @@ impl<'a> Loader<'a> {
             trees: HashMap::new(),
             files: HashMap::new(),
             links: HashMap::new(),
-            bytes: 0,
+            bytes: import::GitBytes::default(),
             paths: 0,
             admitted_objects: HashSet::new(),
             tombstones: BTreeSet::new(),
@@ -425,7 +438,7 @@ impl<'a> Loader<'a> {
         total: Option<usize>,
     ) -> Result<()> {
         let objects = self.admitted_objects.len();
-        progress.tell(phase, completed, total, objects, self.bytes)
+        progress.tell(phase, completed, total, objects, self.bytes.total())
     }
     /// Loads what the references reach, a `snapshot` without its parents.
     /// Returns the Steps, parents first.
@@ -442,7 +455,7 @@ impl<'a> Loader<'a> {
                 continue;
             }
             if self.steps.len() >= self.limits.max_commits {
-                return Err(BridgeError::Limit("export Steps".into()));
+                return Err(more_than(self.limits.max_commits, "Steps"));
             }
             self.admitted(StoreObjectId::Step(id.clone()))?;
             let step = self
@@ -450,7 +463,6 @@ impl<'a> Loader<'a> {
                 .get_step(&id)
                 .map_err(invalid)?
                 .ok_or_else(|| invalid("Step missing"))?;
-            self.charge(step.canonical_payload().len())?;
             if !snapshot {
                 pending.extend_from_slice(step.parent_step_ids());
             }
@@ -474,12 +486,12 @@ impl<'a> Loader<'a> {
     fn count(&mut self, id: &StoreObjectId) -> Result<()> {
         self.admitted_objects.insert(id.clone());
         if self.admitted_objects.len() > self.limits.max_objects {
-            return Err(BridgeError::Limit("export objects".into()));
+            return Err(more_than(self.limits.max_objects, "objects"));
         }
         Ok(())
     }
-    /// Checks the admission from metadata: every caller then reads the
-    /// object itself, which verifies its bytes.
+    /// Checks the admission from metadata: the bytes of an object are verified
+    /// when it is read.
     fn admitted(&mut self, id: StoreObjectId) -> Result<()> {
         self.count(&id)?;
         if !self
@@ -491,22 +503,9 @@ impl<'a> Loader<'a> {
         }
         Ok(())
     }
-    fn charge(&mut self, n: usize) -> Result<()> {
-        if n > MAX_OBJECT_BYTES {
-            return Err(BridgeError::Limit("export object bytes".into()));
-        }
-        self.bytes = self
-            .bytes
-            .checked_add(n)
-            .ok_or_else(|| BridgeError::Limit("export bytes".into()))?;
-        if self.bytes > self.limits.max_total_bytes {
-            return Err(BridgeError::Limit("export bytes".into()));
-        }
-        Ok(())
-    }
     fn tree(&mut self, id: &TreeId, depth: usize) -> Result<bool> {
         if depth > self.limits.max_depth {
-            return Err(BridgeError::Limit("export depth".into()));
+            return Err(more_than(self.limits.max_depth, "levels of folders"));
         }
         if let Some((_, conflicted)) = self.trees.get(id) {
             return Ok(*conflicted);
@@ -517,12 +516,16 @@ impl<'a> Loader<'a> {
             .get_tree(id)
             .map_err(invalid)?
             .ok_or_else(|| invalid("export Tree missing"))?;
-        self.charge(tree.payload_len().map_err(invalid)?)?;
+        let length = git_tree_bytes(&tree);
+        if length > MAX_OBJECT_BYTES {
+            return Err(more_than(MAX_OBJECT_BYTES, "bytes in a Git folder"));
+        }
+        self.bytes.add("tree", length, self.limits)?;
         let mut conflicted = false;
         for entry in tree.entries() {
             self.paths += 1;
             if self.paths > self.limits.max_paths {
-                return Err(BridgeError::Limit("export paths".into()));
+                return Err(more_than(self.limits.max_paths, "folder entries"));
             }
             match entry.target() {
                 TreeEntryTarget::File { file_id } => self.file(file_id)?,
@@ -534,18 +537,12 @@ impl<'a> Loader<'a> {
                         .get_symlink(symlink_id)
                         .map_err(invalid)?
                         .ok_or_else(|| invalid("export Symlink missing"))?;
-                    self.charge(canonical_json(&link).map_err(invalid)?.len())?;
+                    self.bytes.add("blob", link.target().len(), self.limits)?;
                     self.links.insert(symlink_id.clone(), link);
                 }
                 TreeEntryTarget::Conflict { .. } => conflicted = true,
                 TreeEntryTarget::Tombstone { tombstone_id } => {
                     self.admitted(StoreObjectId::Tombstone(tombstone_id.clone()))?;
-                    let value = self
-                        .reader
-                        .get_tombstone(tombstone_id)
-                        .map_err(invalid)?
-                        .ok_or_else(|| invalid("export Tombstone missing"))?;
-                    self.charge(canonical_json(&value).map_err(invalid)?.len())?;
                     self.tombstones.insert(tombstone_id.clone());
                 }
             }
@@ -582,29 +579,40 @@ impl<'a> Loader<'a> {
             return Err(invalid("export manifest describes another File"));
         }
         self.count(&StoreObjectId::FileManifest(manifest.id().clone()))?;
-        self.charge(manifest.canonical_payload().map_err(invalid)?.len())?;
         let size = usize::try_from(manifest.byte_length()).map_err(invalid)?;
         if size > MAX_OBJECT_BYTES {
-            return Err(BridgeError::Limit("export file bytes".into()));
+            return Err(more_than(MAX_OBJECT_BYTES, "bytes in one file"));
         }
-        self.charge(size)?;
-        let mut bytes = Vec::with_capacity(size);
-        let mut verifier = manifest.verifier();
+        self.bytes.add("blob", size, self.limits)?;
         for entry in manifest.chunks() {
             self.admitted(StoreObjectId::ChunkRaw(entry.chunk_id().clone()))?;
-            let chunk = self
-                .reader
-                .get_chunk(entry.chunk_id())
-                .map_err(invalid)?
-                .ok_or_else(|| invalid("export Chunk missing"))?;
+        }
+        self.files.insert(id.clone(), manifest);
+        Ok(())
+    }
+    /// The verified content of a File that `history` reached.
+    fn content(&self, id: &FileId) -> Result<Vec<u8>> {
+        let manifest = &self.files[id];
+        let mut bytes = Vec::new();
+        let mut verifier = manifest.verifier();
+        for entry in manifest.chunks() {
+            let chunk = self.reader.get_chunk(entry.chunk_id()).map_err(invalid)?;
+            let chunk = chunk.ok_or_else(|| invalid("export Chunk missing"))?;
             verifier.push(chunk.bytes()).map_err(invalid)?;
             bytes.extend_from_slice(chunk.bytes());
         }
         verifier.finish().map_err(invalid)?;
-        self.files.insert(id.clone(), bytes);
-        Ok(())
+        Ok(bytes)
     }
 }
+
+/// The most bytes `tree` takes in Git: a mode, a name and an id for each entry.
+fn git_tree_bytes(tree: &Tree) -> usize {
+    let entries = tree.entries().iter();
+    let entries = entries.filter(|e| !matches!(e.target(), TreeEntryTarget::Tombstone { .. }));
+    entries.map(|e| e.name().as_str().len() + 28).sum()
+}
+
 struct Writer<'a, 'b> {
     pack: pack::Pack,
     objects: &'a Loader<'b>,
@@ -752,7 +760,8 @@ impl<'a, 'b> Writer<'a, 'b> {
         if let Some(oid) = self.trees.get(id) {
             return Ok(oid.clone());
         }
-        let tree = &self.objects.trees[id].0;
+        let objects = self.objects;
+        let tree = &objects.trees[id].0;
         let mut entries = tree.entries().iter().collect::<Vec<_>>();
         entries.sort_by(|a, b| {
             a.name()
@@ -766,18 +775,7 @@ impl<'a, 'b> Writer<'a, 'b> {
                         .chain(b.target().tree_id().map(|_| b'/')),
                 )
         });
-        let length = entries
-            .iter()
-            .filter(|e| !matches!(e.target(), TreeEntryTarget::Tombstone { .. }))
-            .try_fold(0usize, |sum, e| {
-                sum.checked_add(e.name().as_str().len())
-                    .and_then(|n| n.checked_add(28))
-            })
-            .ok_or_else(|| BridgeError::Limit("Git tree bytes".into()))?;
-        if length > MAX_OBJECT_BYTES {
-            return Err(BridgeError::Limit("Git tree bytes".into()));
-        }
-        let mut input = Vec::with_capacity(length);
+        let mut input = Vec::with_capacity(git_tree_bytes(tree));
         for entry in entries {
             let (mode, oid) = match entry.target() {
                 TreeEntryTarget::Tree { tree_id } => ("40000", self.tree(tree_id)?),
@@ -787,14 +785,13 @@ impl<'a, 'b> Writer<'a, 'b> {
                     } else {
                         "100644"
                     },
-                    self.blob(file_id.as_str(), &self.objects.files[file_id])?,
+                    self.blob(file_id.as_str(), || objects.content(file_id))?,
                 ),
                 TreeEntryTarget::Symlink { symlink_id } => (
                     "120000",
-                    self.blob(
-                        symlink_id.as_str(),
-                        self.objects.links[symlink_id].target().as_bytes(),
-                    )?,
+                    self.blob(symlink_id.as_str(), || {
+                        Ok(objects.links[symlink_id].target().into())
+                    })?,
                 ),
                 TreeEntryTarget::Tombstone { .. } => continue,
                 TreeEntryTarget::Conflict { .. } => {
@@ -811,11 +808,11 @@ impl<'a, 'b> Writer<'a, 'b> {
         self.trees.insert(id.clone(), oid.clone());
         Ok(oid)
     }
-    fn blob(&mut self, key: &str, bytes: &[u8]) -> Result<String> {
+    fn blob(&mut self, key: &str, read: impl FnOnce() -> Result<Vec<u8>>) -> Result<String> {
         if let Some(id) = self.blobs.get(key) {
             return Ok(id.clone());
         }
-        let id = self.pack.insert("blob", bytes)?;
+        let id = self.pack.insert("blob", &read()?)?;
         self.blobs.insert(key.to_owned(), id.clone());
         Ok(id)
     }

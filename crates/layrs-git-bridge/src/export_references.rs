@@ -55,6 +55,9 @@ pub(super) fn plan(
     if references.is_empty() {
         return Err(invalid("no native references to export"));
     }
+    for reference in &references {
+        valid_reference(&reference.name)?;
+    }
     references.sort_by(|a, b| a.name.cmp(&b.name));
     refuse_collisions(&references)?;
     Ok((references, imports))
@@ -133,7 +136,8 @@ impl Plan<'_> {
             return Ok(false);
         }
         if self.references.len() >= self.limits.max_objects {
-            return Err(BridgeError::Limit("export references".into()));
+            let error = more_than(self.limits.max_objects, "references");
+            return Err(error.or_select(Some("fewer of them (--ref)")));
         }
         self.load_import(metadata, true)?;
         Ok(true)

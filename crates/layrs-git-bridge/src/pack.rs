@@ -1,35 +1,36 @@
-//! Bounded, undeltified Git pack v2 construction. Git remains the only object
-//! database writer through `index-pack --stdin --strict`.
+//! Bounded, undeltified Git pack v2 construction, in a private file that Git
+//! reads itself. Git remains the only object database writer through
+//! `index-pack --stdin --strict`.
 use super::*;
 use flate2::{Compression, write::ZlibEncoder};
+use import::GitBytes;
 use sha1::{Digest, Sha1};
-use std::io::{self, Write};
+use std::{
+    fs::File,
+    io::{self, BufWriter, Seek, SeekFrom, Write},
+};
 
 pub(crate) struct Pack {
-    output: BoundedBytes,
+    output: BufWriter<File>,
     limits: GitBridgeLimits,
     objects: BTreeMap<[u8; 20], [u8; 32]>,
-    raw_bytes: usize,
+    bytes: GitBytes,
 }
 
-pub(crate) struct ObjectBuffer(BoundedBytes);
+/// A commit or a tag while it is written again.
+pub(crate) struct ObjectBuffer(Vec<u8>);
 impl ObjectBuffer {
     pub(crate) fn new(initial: &[u8]) -> Result<Self> {
-        let mut buffer = Self(BoundedBytes {
-            bytes: Vec::new(),
-            cap: MAX_OBJECT_BYTES,
-        });
+        let mut buffer = Self(Vec::new());
         buffer.extend_from_slice(initial)?;
         Ok(buffer)
     }
     pub(crate) fn extend_from_slice(&mut self, bytes: &[u8]) -> Result<()> {
-        self.0.write_all(bytes).map_err(|error| {
-            if error.kind() == io::ErrorKind::FileTooLarge {
-                BridgeError::Limit("Git rebuilt object bytes".into())
-            } else {
-                error.into()
-            }
-        })
+        if bytes.len() > MAX_OBJECT_BYTES - self.0.len() {
+            return Err(more_than(MAX_OBJECT_BYTES, "bytes in a commit or a tag"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(())
     }
     /// A header of a commit or a tag.
     pub(crate) fn header(&mut self, key: &str, value: &[u8]) -> Result<()> {
@@ -42,26 +43,18 @@ impl ObjectBuffer {
 impl std::ops::Deref for ObjectBuffer {
     type Target = [u8];
     fn deref(&self) -> &Self::Target {
-        &self.0.bytes
+        &self.0
     }
 }
 impl Pack {
     pub(crate) fn new(limits: GitBridgeLimits) -> Result<Self> {
-        let cap = limits
-            .max_total_bytes
-            .checked_sub(20)
-            .filter(|cap| *cap >= 12)
-            .ok_or_else(|| BridgeError::Limit("Git pack bytes".into()))?;
-        let mut output = BoundedBytes {
-            bytes: Vec::new(),
-            cap,
-        };
+        let mut output = BufWriter::new(layrs_store_local::private_spool_file()?);
         output.write_all(b"PACK\0\0\0\x02\0\0\0\0")?;
         Ok(Self {
             output,
             limits,
             objects: BTreeMap::new(),
-            raw_bytes: 0,
+            bytes: GitBytes::default(),
         })
     }
     pub(crate) fn insert(&mut self, kind: &str, bytes: &[u8]) -> Result<String> {
@@ -73,7 +66,7 @@ impl Pack {
             _ => return Err(invalid("unsupported pack object kind")),
         };
         if bytes.len() > MAX_OBJECT_BYTES {
-            return Err(BridgeError::Limit("Git pack object bytes".into()));
+            return Err(more_than(MAX_OBJECT_BYTES, "bytes in a Git object"));
         }
         let header = format!("{kind} {}\0", bytes.len());
         let mut hash = Sha1::new();
@@ -91,73 +84,38 @@ impl Pack {
             }
             return Ok(text);
         }
-        if self.objects.len() >= self.limits.max_objects || self.objects.len() >= u32::MAX as usize
-        {
-            return Err(BridgeError::Limit("Git pack objects".into()));
+        if self.objects.len() >= self.limits.max_objects {
+            return Err(more_than(self.limits.max_objects, "Git objects"));
         }
-        let total = self
-            .raw_bytes
-            .checked_add(bytes.len())
-            .ok_or_else(|| BridgeError::Limit("Git pack input bytes".into()))?;
-        if total > self.limits.max_total_bytes {
-            return Err(BridgeError::Limit("Git pack input bytes".into()));
-        }
+        self.bytes.add(kind, bytes.len(), self.limits)?;
         let mut size = bytes.len();
         let mut byte = (tag << 4) | (size as u8 & 15);
         size >>= 4;
         while size != 0 {
-            self.output.write_all(&[byte | 128]).map_err(pack_error)?;
+            self.output.write_all(&[byte | 128])?;
             byte = (size as u8) & 127;
             size >>= 7;
         }
-        self.output.write_all(&[byte]).map_err(pack_error)?;
+        self.output.write_all(&[byte])?;
         let mut compressor = ZlibEncoder::new(&mut self.output, Compression::fast());
-        compressor.write_all(bytes).map_err(pack_error)?;
-        compressor.finish().map_err(pack_error)?;
-        self.raw_bytes = total;
+        compressor.write_all(bytes)?;
+        compressor.finish()?;
         self.objects.insert(oid, fingerprint);
         Ok(text)
     }
-    pub(crate) fn finish(mut self) -> Result<Vec<u8>> {
-        self.output.bytes[8..12].copy_from_slice(&(self.objects.len() as u32).to_be_bytes());
-        let digest = Sha1::digest(&self.output.bytes);
-        self.output.cap = self.limits.max_total_bytes;
-        self.output.write_all(&digest).map_err(pack_error)?;
-        Ok(self.output.bytes)
-    }
-}
-fn pack_error(error: io::Error) -> BridgeError {
-    if error.kind() == io::ErrorKind::FileTooLarge {
-        BridgeError::Limit("Git pack bytes".into())
-    } else {
-        error.into()
-    }
-}
-struct BoundedBytes {
-    bytes: Vec<u8>,
-    cap: usize,
-}
-impl Write for BoundedBytes {
-    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
-        let length = self
-            .bytes
-            .len()
-            .checked_add(input.len())
-            .filter(|length| *length <= self.cap)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::FileTooLarge, "Git pack byte limit"))?;
-        if length > self.bytes.capacity() {
-            let capacity = length
-                .max(self.bytes.capacity().saturating_mul(2))
-                .min(self.cap);
-            self.bytes
-                .try_reserve_exact(capacity - self.bytes.len())
-                .map_err(io::Error::other)?;
-        }
-        self.bytes.extend_from_slice(input);
-        Ok(input.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+    /// The whole pack, to be read from its start, and its checksum.
+    pub(crate) fn finish(self) -> Result<(File, String)> {
+        let count = u32::try_from(self.objects.len()).map_err(invalid)?;
+        let mut file = self.output.into_inner().map_err(|e| e.into_error())?;
+        file.seek(SeekFrom::Start(8))?;
+        file.write_all(&count.to_be_bytes())?;
+        file.rewind()?;
+        let mut hash = Sha1::new();
+        io::copy(&mut file, &mut hash)?;
+        let checksum = hash.finalize();
+        file.write_all(&checksum)?;
+        file.rewind()?;
+        Ok((file, hex_bytes(&checksum)))
     }
 }
 
@@ -191,40 +149,42 @@ mod tests {
     use super::*;
     #[test]
     fn pack_header_checksum_deduplication_and_budgets_are_exact() {
+        use std::io::Read;
         let mut pack = Pack::new(GitBridgeLimits::default()).unwrap();
         assert_eq!(
             pack.insert("blob", b"test content\n").unwrap(),
             "d670460b4b4aece5915caf5c68d12f560a9fe3e4"
         );
         pack.insert("blob", b"test content\n").unwrap();
-        let bytes = pack.finish().unwrap();
+        let (mut file, checksum) = pack.finish().unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
         assert_eq!(&bytes[..12], b"PACK\0\0\0\x02\0\0\0\x01");
-        assert_eq!(
-            &bytes[bytes.len() - 20..],
-            Sha1::digest(&bytes[..bytes.len() - 20]).as_slice()
+        let (content, trailer) = bytes.split_at(bytes.len() - 20);
+        assert_eq!(trailer, Sha1::digest(content).as_slice());
+        assert_eq!(checksum, hex_bytes(trailer));
+        let refused = |limits: GitBridgeLimits, kind: &str, bytes: &[u8]| {
+            let mut pack = Pack::new(limits).unwrap();
+            pack.insert(kind, b"").unwrap();
+            let error = pack.insert(kind, bytes).unwrap_err();
+            assert!(matches!(error, BridgeError::Limit(_)), "{error}");
+        };
+        let limits = GitBridgeLimits {
+            max_objects: 1,
+            ..GitBridgeLimits::default()
+        };
+        refused(limits, "blob", b"x");
+        refused(
+            GitBridgeLimits::default(),
+            "blob",
+            &vec![0; MAX_OBJECT_BYTES + 1],
         );
-        let mut pack = Pack::new(GitBridgeLimits {
-            max_objects: 0,
+        let limits = GitBridgeLimits {
+            max_content_bytes: 32,
+            max_history_bytes: 16,
             ..GitBridgeLimits::default()
-        })
-        .unwrap();
-        assert!(matches!(
-            pack.insert("blob", b"x"),
-            Err(BridgeError::Limit(_))
-        ));
-        let mut pack = Pack::new(GitBridgeLimits::default()).unwrap();
-        assert!(matches!(
-            pack.insert("blob", &vec![0; MAX_OBJECT_BYTES + 1]),
-            Err(BridgeError::Limit(_))
-        ));
-        let mut pack = Pack::new(GitBridgeLimits {
-            max_total_bytes: 32,
-            ..GitBridgeLimits::default()
-        })
-        .unwrap();
-        assert!(matches!(
-            pack.insert("blob", b"x"),
-            Err(BridgeError::Limit(_))
-        ));
+        };
+        refused(limits, "blob", &[0; 33]);
+        refused(limits, "commit", &[0; 17]);
     }
 }

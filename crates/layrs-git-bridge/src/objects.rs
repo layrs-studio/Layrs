@@ -2,7 +2,7 @@
 use super::*;
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    process::{ChildStderr, ChildStdin, ChildStdout},
+    process::{ChildStderr, ChildStdin, ChildStdout, Stdio},
     sync::mpsc,
     time::Instant,
 };
@@ -78,7 +78,7 @@ impl ObjectSource for ObjectReader<'_> {
 impl<'a> ObjectReader<'a> {
     /// Reads the objects of `git` until its deadline.
     pub(crate) fn open(git: &'a process::Git) -> Result<Self> {
-        let mut running = git.spawn(&["cat-file", "--batch"], true)?;
+        let mut running = git.spawn(&["cat-file", "--batch"], Stdio::piped())?;
         let requests = running.child.stdin.take().expect("piped stdin");
         let answers = running.child.stdout.take().expect("piped stdout");
         let errors = running.child.stderr.take().expect("piped stderr");
@@ -121,7 +121,8 @@ impl<'a> ObjectReader<'a> {
             .read_until(b'\n', &mut header)?;
         if header.is_empty() {
             let mut reason = Vec::new();
-            (&mut self.errors).take(65536).read_to_end(&mut reason)?;
+            let errors = &mut self.errors;
+            errors.take(process::MAX_ERRORS).read_to_end(&mut reason)?;
             return Err(BridgeError::Git(
                 String::from_utf8_lossy(&reason).into_owned(),
             ));
@@ -136,7 +137,10 @@ impl<'a> ObjectReader<'a> {
         }
         let size: usize = size.parse().map_err(invalid)?;
         if size > MAX_OBJECT_BYTES {
-            return Err(BridgeError::Limit("Git object bytes".into()));
+            return Err(more_than(
+                MAX_OBJECT_BYTES,
+                &format!("bytes in {kind} {id}"),
+            ));
         }
         let mut bytes = vec![0; size + 1];
         self.answers.read_exact(&mut bytes)?;

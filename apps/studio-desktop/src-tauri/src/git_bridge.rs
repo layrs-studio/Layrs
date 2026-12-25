@@ -216,7 +216,7 @@ pub fn execute(
             Ok(json!({"import":outcome,"report":report(&plan),"target":target(&review.expected)}))
         }
         GitBridgeAction::ReviewExport { destination, mode } => {
-            let mode = mode.validated(limits).map_err(error)?;
+            let mode = mode.validated().map_err(error)?;
             let destination =
                 review_export_destination(absolute(&destination)?, limits).map_err(error)?;
             let expected = ExpectedBridgeState::capture(&workspace).map_err(error)?;
@@ -248,7 +248,7 @@ fn export(
     mode: ExportMode,
     resume: bool,
 ) -> Result<Value, String> {
-    let mode = mode.validated(GitBridgeLimits::default()).map_err(error)?;
+    let mode = mode.validated().map_err(error)?;
     let review = state.take(id)?;
     let Intent::Export {
         destination: reviewed,

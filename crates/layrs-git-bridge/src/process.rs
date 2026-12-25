@@ -3,37 +3,15 @@ use layrs_store_local::anchored_export::ExportCommandGuard;
 #[cfg(test)]
 use objects::{ObjectReader, ObjectSource};
 use std::{
+    fs::File,
     io::{Read, Write},
     process::{Command, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::JoinHandle,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-/// The most bytes of errors a Git process may write.
-const MAX_ERRORS: usize = 64 * 1024;
-
-/// Reads `pipe` to its end on its own thread; past `cap`, stops and says so in
-/// `over`.
-fn read_bounded(
-    pipe: impl Read + Send + 'static,
-    cap: usize,
-    over: &Arc<AtomicBool>,
-) -> JoinHandle<std::io::Result<Vec<u8>>> {
-    let over = Arc::clone(over);
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        pipe.take(cap.saturating_add(1) as u64)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > cap {
-            over.store(true, Ordering::Release);
-        }
-        Ok(bytes)
-    })
-}
+/// The bytes kept of the errors a Git process writes.
+pub(super) const MAX_ERRORS: u64 = 64 * 1024;
 
 /// A Git process on its anchored repository, stopped when dropped.
 pub(super) struct Running {
@@ -78,7 +56,7 @@ impl Git {
             import_source: None,
             deadline: Instant::now()
                 .checked_add(Duration::from_millis(limits.max_duration_ms))
-                .ok_or_else(|| BridgeError::Limit("duration".into()))?,
+                .ok_or(BridgeError::Timeout)?,
         })
     }
     pub fn processes(&self) -> usize {
@@ -115,34 +93,42 @@ impl Git {
         git.export_source = Some(expected.clone());
         Ok(git)
     }
+    /// Runs Git on `input`; its answer has `cap` bytes at most.
     pub fn run(&self, args: &[&str], input: Option<&[u8]>, cap: usize) -> Result<Vec<u8>> {
-        self.run_owned(args, input.map(<[u8]>::to_vec), cap)
+        let Some(input) = input else {
+            return self.answer(self.spawn(args, Stdio::null())?, args, cap);
+        };
+        let mut running = self.spawn(args, Stdio::piped())?;
+        let mut pipe = running.child.stdin.take().expect("piped stdin");
+        std::thread::scope(|scope| {
+            // Fails when Git stops reading: its answer says why.
+            scope.spawn(move || pipe.write_all(input));
+            self.answer(running, args, cap)
+        })
     }
-    pub fn run_owned(&self, args: &[&str], input: Option<Vec<u8>>, cap: usize) -> Result<Vec<u8>> {
-        let mut running = self.spawn(args, input.is_some())?;
+    /// As `run`, where Git reads `input` from its start.
+    pub fn run_on_file(&self, args: &[&str], input: File, cap: usize) -> Result<Vec<u8>> {
+        self.answer(self.spawn(args, input.into())?, args, cap)
+    }
+    fn answer(&self, mut running: Running, args: &[&str], cap: usize) -> Result<Vec<u8>> {
         let child = &mut running.child;
-        let writer = input.map(|input| {
-            let mut pipe = child.stdin.take().expect("piped stdin");
-            std::thread::spawn(move || pipe.write_all(&input))
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        // A process that says more is stopped by the end of its pipe.
+        let output = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let mut answer = (&mut stdout).take((cap as u64).saturating_add(1));
+            answer.read_to_end(&mut bytes).map(|_| bytes)
         });
-        let over = Arc::new(AtomicBool::new(false));
-        let output = read_bounded(child.stdout.take().expect("piped stdout"), cap, &over);
-        let errors = read_bounded(
-            child.stderr.take().expect("piped stderr"),
-            MAX_ERRORS,
-            &over,
-        );
-        let mut limit = None;
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let errors = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            (&mut stderr).take(MAX_ERRORS).read_to_end(&mut bytes)?;
+            std::io::copy(&mut stderr, &mut std::io::sink())?;
+            Ok::<_, std::io::Error>(bytes)
+        });
         let status = loop {
-            if over.load(Ordering::Acquire) {
-                limit = Some("Git output");
-            }
             if Instant::now() >= self.deadline {
-                limit = Some("Git deadline");
-            }
-            if limit.is_some() {
-                let _ = child.kill();
-                break child.wait()?;
+                return Err(BridgeError::Timeout);
             }
             if let Some(status) = child.try_wait()? {
                 break status;
@@ -155,15 +141,10 @@ impl Git {
         let errors = errors
             .join()
             .map_err(|_| invalid("Git error reader failed"))??;
-        if over.load(Ordering::Acquire) {
-            limit = Some("Git output");
-        }
-        if let Some(writer) = writer {
-            let _ = writer.join();
-        }
         self.verify_anchors()?;
-        if let Some(limit) = limit {
-            return Err(BridgeError::Limit(limit.into()));
+        if output.len() > cap {
+            let what = format!("bytes in an answer of git {}", args[0]);
+            return Err(more_than(cap, &what));
         }
         if !status.success() {
             return Err(BridgeError::Git(
@@ -183,7 +164,7 @@ impl Git {
         self.verify_import_source()
     }
     /// Starts Git on this repository, without the caller's Git configuration.
-    pub(super) fn spawn(&self, args: &[&str], reads_input: bool) -> Result<Running> {
+    pub(super) fn spawn(&self, args: &[&str], input: Stdio) -> Result<Running> {
         if Instant::now() >= self.deadline {
             return Err(BridgeError::Timeout);
         }
@@ -227,11 +208,7 @@ impl Git {
         }
         command
             .args(args)
-            .stdin(if reads_input {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdin(input)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(windows)]
@@ -261,16 +238,21 @@ impl Git {
     }
     /// Every object the `tips` reach, themselves included, in order.
     pub fn reachable(&self, tips: &str, limits: GitBridgeLimits) -> Result<Vec<String>> {
+        let too_many = || more_than(limits.max_objects, "Git objects");
         let listed = self.run(
             &["rev-list", "--objects", "--no-object-names", "--stdin"],
             Some(tips.as_bytes()),
             limits.max_objects.saturating_mul(65),
-        )?;
+        );
+        let listed = listed.map_err(|error| match error {
+            BridgeError::Limit(_) => too_many(),
+            error => error,
+        })?;
         let mut ids: Vec<_> = utf8(&listed)?.lines().map(str::to_owned).collect();
         ids.sort_unstable();
         ids.dedup();
         if ids.len() > limits.max_objects {
-            return Err(BridgeError::Limit("Git objects".into()));
+            return Err(too_many());
         }
         Ok(ids)
     }
