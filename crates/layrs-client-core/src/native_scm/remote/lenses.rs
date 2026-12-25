@@ -17,7 +17,6 @@ pub(crate) struct ProjectLensCache {
     pub(crate) revision: u64,
     pub(crate) pins: Vec<LensPin>,
     pub(crate) associations: Vec<LensAssociation>,
-    #[serde(default)]
     pub(crate) catalogue: Vec<LensManifest>,
     pub(crate) modules: Vec<CachedModule>,
 }
@@ -207,13 +206,15 @@ impl NativeRemote {
         {
             return Err(NativeRemoteError::Invalid("Lens cache origin mismatch"));
         }
-        let config: RemoteLensConfig =
-            match self.get(&format!("v3/spaces/{}/lenses", binding.space_id)) {
-                Ok(config) => config,
-                // An older server has no Lens catalogue; do not fabricate pins.
-                Err(NativeRemoteError::Http(404)) => return Ok(()),
-                Err(error) => return Err(error),
-            };
+        let config: RemoteLensConfig = self
+            .get(&format!("v3/spaces/{}/lenses", binding.space_id))
+            .map_err(|error| match error {
+                // A server that knows the route gives its 404 a code.
+                NativeRemoteError::Http(404) => NativeRemoteError::Invalid(
+                    "this server does not serve the Lenses of a project; it needs a newer Layrs",
+                ),
+                error => error,
+            })?;
         if config.pins.len() > MAX_LENSES || config.associations.len() > 64 {
             return Err(NativeRemoteError::Invalid(
                 "project Lens catalogue exceeds limit",
@@ -335,6 +336,7 @@ impl NativeRemote {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_scm::remote::test_server::*;
 
     #[test]
     fn viewer_only_catalogue_manifest_keeps_its_exact_identity() {
@@ -355,5 +357,21 @@ mod tests {
         let mut changed = manifest;
         changed.analyzer.file_extensions.push("txt".into());
         assert!(verify_manifest_identity(&changed, &pin).is_err());
+    }
+
+    #[test]
+    fn a_server_that_does_not_serve_project_lenses_is_refused() {
+        let root = TempDir::new("project-lenses");
+        let workspace = NativeWorkspace::initialize(root.directory("checkout"), "Lenses").unwrap();
+        let service = TestServer::start(false, |request| {
+            assert!(request.path.ends_with("/lenses"));
+            ("404 Not Found", String::new(), Vec::new())
+        });
+        let error = service
+            .remote("fixture-bearer")
+            .sync_project_lenses(&workspace)
+            .unwrap_err();
+        assert!(error.to_string().contains("needs a newer Layrs"), "{error}");
+        assert!(!cache_path(workspace.store_root()).exists());
     }
 }

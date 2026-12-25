@@ -103,8 +103,9 @@ publie rien automatiquement : capturer/publier reste un choix explicite.
 ## Réception, révocation et migration
 
 Pour conserver des modifications locales pendant une avance distante, capturer
-puis préparer une fusion. Les textes compatibles sont réunis automatiquement.
-Les conflits exigent un choix par chemin : `base`, `local`, `remote` ou `delete`.
+puis préparer une fusion. Un fichier modifié d'un seul côté suit ce côté. Un
+fichier modifié des deux côtés est un conflit, même si les lignes diffèrent, et
+exige un choix par chemin : `base`, `local`, `remote` ou `delete`.
 Le fichier de choix est `{}` quand aucun conflit ne subsiste.
 
 ```text
