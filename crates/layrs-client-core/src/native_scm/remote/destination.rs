@@ -62,18 +62,11 @@ impl NativeRemote {
         workspace_slug: &str,
         space_slug: &str,
     ) -> RemoteResult<RemoteProvisionedSpace> {
-        let (workspace, before, binding) = inspect_local(root)
-            .map_err(NativeRemoteError::Invalid)?
-            .ok_or(NativeRemoteError::Invalid("local project is missing"))?;
-        if before.space.id() != expected || binding.is_some() {
-            return Err(NativeRemoteError::Invalid(
-                "local project changed or is already bound",
-            ));
-        }
+        let before = unbound_project(root, expected)?;
         match self.bootstrap(expected) {
             Ok(bootstrap) => {
                 receive::require_complete_access(&bootstrap)?;
-                if !matching_base(&before, &bootstrap) {
+                if !matching_base(&before.1, &bootstrap) {
                     return Err(NativeRemoteError::Invalid(
                         "local project differs from server",
                     ));
@@ -88,17 +81,7 @@ impl NativeRemote {
             }
             Err(error) => return Err(error),
         }
-        let (verified, current, current_binding) = inspect_local(root)
-            .map_err(NativeRemoteError::Invalid)?
-            .ok_or(NativeRemoteError::Invalid("local project changed"))?;
-        if current.space.id() != expected
-            || current.worktree != before.worktree
-            || current.operation.id() != before.operation.id()
-            || current_binding.is_some()
-            || verified.checkout_root()? != workspace.checkout_root()?
-        {
-            return Err(NativeRemoteError::Invalid("local project changed"));
-        }
+        let (_, current, _) = unchanged_project(root, &before)?;
         let bases: Vec<_> = current
             .layers
             .iter()
@@ -185,29 +168,15 @@ impl NativeRemote {
     /// Link an existing checkout on this origin. No capture, receive, or file
     /// materialization occurs. The local Space ID is the compare-and-swap key.
     pub fn link_existing(&self, root: &Path, expected: &SpaceId) -> RemoteResult<WorkspaceState> {
-        let (workspace, state, initial_binding) = inspect_local(root)
-            .map_err(NativeRemoteError::Invalid)?
-            .ok_or(NativeRemoteError::Invalid("clone destination is empty"))?;
-        if state.space.id() != expected {
-            return Err(NativeRemoteError::Invalid("local project changed"));
-        }
-        let _lock = remote_lock(&workspace)?;
-        let (workspace, state, existing) = inspect_local(root)
-            .map_err(NativeRemoteError::Invalid)?
-            .ok_or(NativeRemoteError::Invalid("local project changed"))?;
-        if state.space.id() != expected {
-            return Err(NativeRemoteError::Invalid("local project changed"));
-        }
-        if existing
-            .as_ref()
-            .is_some_and(|binding| !binding_matches(self, expected, binding))
-        {
+        let _lock = remote_lock(&local_project(root, expected)?.0)?;
+        let before = local_project(root, expected)?;
+        if (before.2.as_ref()).is_some_and(|binding| !binding_matches(self, expected, binding)) {
             return Err(NativeRemoteError::Invalid(
                 "foreign or pending remote binding",
             ));
         }
         let bootstrap = self.complete_bootstrap(expected)?;
-        if !matching_base(&state, &bootstrap) {
+        if !matching_base(&before.1, &bootstrap) {
             return Err(NativeRemoteError::Invalid(
                 "local project differs from server",
             ));
@@ -216,21 +185,9 @@ impl NativeRemote {
         if capabilities["contextId"].as_str().is_none() {
             return Err(NativeRemoteError::Invalid("project context unavailable"));
         }
-        let (verified, current, current_binding) = inspect_local(root)
-            .map_err(NativeRemoteError::Invalid)?
-            .ok_or(NativeRemoteError::Invalid("local project changed"))?;
-        if current.space.id() != expected
-            || current.worktree != state.worktree
-            || current.operation.id() != state.operation.id()
-            || verified.checkout_root()? != workspace.checkout_root()?
-            || serde_json::to_vec(&initial_binding)? != serde_json::to_vec(&current_binding)?
-        {
-            return Err(NativeRemoteError::Invalid(
-                "local project changed during access check",
-            ));
-        }
-        if current_binding.is_none() {
-            save_first_binding(&verified, &Binding::new(self, expected, None))?;
+        let (workspace, current, binding) = unchanged_project(root, &before)?;
+        if binding.is_none() {
+            save_first_binding(&workspace, &Binding::new(self, expected, None))?;
         }
         Ok(current)
     }
@@ -243,14 +200,7 @@ impl NativeRemote {
         expected: &SpaceId,
         context_id: &str,
     ) -> RemoteResult<(WorkspaceState, String)> {
-        let (workspace, state, binding) = inspect_local(root)
-            .map_err(NativeRemoteError::Invalid)?
-            .ok_or(NativeRemoteError::Invalid("clone destination is empty"))?;
-        if state.space.id() != expected || binding.is_some() {
-            return Err(NativeRemoteError::Invalid(
-                "local project changed or is already bound",
-            ));
-        }
+        let before = unbound_project(root, expected)?;
         match self.bootstrap(expected) {
             Ok(_) => {
                 return Err(NativeRemoteError::Invalid(
@@ -261,17 +211,7 @@ impl NativeRemote {
             Err(error) => return Err(error),
         }
         let context = self.check_local_project(expected, Some(context_id))?;
-        let (rechecked, current, current_binding) = inspect_local(root)
-            .map_err(NativeRemoteError::Invalid)?
-            .ok_or(NativeRemoteError::Invalid("local project changed"))?;
-        if current.space.id() != expected
-            || current.worktree != state.worktree
-            || current.operation.id() != state.operation.id()
-            || current_binding.is_some()
-            || rechecked.checkout_root()? != workspace.checkout_root()?
-        {
-            return Err(NativeRemoteError::Invalid("local project changed"));
-        }
+        let (_, current, _) = unchanged_project(root, &before)?;
         Ok((current, context))
     }
 
@@ -294,6 +234,34 @@ impl NativeRemote {
         }
         Ok(resolved.to_owned())
     }
+}
+
+/// The project `expected`, which must be at `root`.
+fn local_project(root: &Path, expected: &SpaceId) -> RemoteResult<LocalInspection> {
+    inspect_local(root)
+        .map_err(NativeRemoteError::Invalid)?
+        .filter(|(_, state, _)| state.space.id() == expected)
+        .ok_or(NativeRemoteError::Invalid(
+            "the folder does not hold this project",
+        ))
+}
+fn unbound_project(root: &Path, expected: &SpaceId) -> RemoteResult<LocalInspection> {
+    let local = local_project(root, expected)?;
+    match local.2 {
+        None => Ok(local),
+        Some(_) => Err(NativeRemoteError::Invalid("local project is already bound")),
+    }
+}
+/// The project at `root` once the server has answered: the one of `before`.
+fn unchanged_project(root: &Path, before: &LocalInspection) -> RemoteResult<LocalInspection> {
+    let (_, state, binding) = before;
+    let current = local_project(root, state.space.id())?;
+    if !is_same_state(&current.1, state)
+        || serde_json::to_vec(&current.2)? != serde_json::to_vec(binding)?
+    {
+        return Err(NativeRemoteError::Invalid("local project changed"));
+    }
+    Ok(current)
 }
 
 fn binding_matches(remote: &NativeRemote, space: &SpaceId, binding: &Binding) -> bool {

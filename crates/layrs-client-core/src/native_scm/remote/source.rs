@@ -44,6 +44,13 @@ pub(super) fn captured(
     Ok(workspace.state()?)
 }
 
+/// Whether no operation came between two readings of a project.
+pub(super) fn is_same_state(one: &WorkspaceState, other: &WorkspaceState) -> bool {
+    one.operation.id() == other.operation.id()
+        && one.view.id() == other.view.id()
+        && one.worktree == other.worktree
+}
+
 /// The state and the binding from which a transfer goes on without their lock.
 pub(super) struct Source {
     pub(super) state: WorkspaceState,
@@ -61,11 +68,7 @@ impl Source {
     /// Refuses when another process has moved either, or when files were edited.
     pub(super) fn require_unchanged(&self, workspace: &NativeWorkspace) -> RemoteResult<()> {
         let current = workspace.state()?;
-        if binding_bytes(workspace)? != self.binding
-            || current.operation.id() != self.state.operation.id()
-            || current.view.id() != self.state.view.id()
-            || current.worktree != self.state.worktree
-        {
+        if binding_bytes(workspace)? != self.binding || !is_same_state(&current, &self.state) {
             return Err(NativeRemoteError::Local(NativeClientError::StaleCapture));
         }
         require_unedited(workspace, &current)
