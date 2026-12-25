@@ -768,7 +768,7 @@ pub(crate) fn left_to_consolidate(
 }
 
 /// The Store roots for which a batch of this process found a maintenance
-/// pass due (B2c): the CLI starts it detached once its command is done.
+/// pass due: the CLI starts it detached once its command is done.
 fn due_roots() -> &'static std::sync::Mutex<BTreeSet<std::path::PathBuf>> {
     static DUE: std::sync::OnceLock<std::sync::Mutex<BTreeSet<std::path::PathBuf>>> =
         std::sync::OnceLock::new();
