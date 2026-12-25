@@ -2,8 +2,9 @@ import { useEffect, useState } from "react";
 import { CloudDownload, CloudUpload, Plug, RefreshCw } from "lucide-react";
 import { Badge, Banner, Button, Spinner, StatusDot, When, navigate, segment, type Tone } from "@layrs/ui";
 import { useProjection } from "../app/projection";
-import { useRemote, type Notice, type Session, type Transfer } from "../app/remote";
+import { useRemote, type Session } from "../app/remote";
 import { hostOf, type ActivityEntry, type ActivityOutcome } from "../app/serverMemory";
+import type { Notice, Transfer } from "../app/transfers";
 import { useWorkspace } from "../app/workspace";
 
 export function sessionSummary(session: Session): { tone: Tone | "accent"; label: string } {
