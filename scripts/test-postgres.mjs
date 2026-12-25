@@ -21,7 +21,7 @@ try {
   }
 
   console.log(`Layrs PostgreSQL test: using ${redactDatabaseUrl(databaseUrl)}`);
-  console.log("Layrs PostgreSQL test: database-backed tests are mandatory for this phase.");
+  console.log("Layrs PostgreSQL test: database-backed tests are mandatory.");
 
   const cargoArgs =
     scope === "server"

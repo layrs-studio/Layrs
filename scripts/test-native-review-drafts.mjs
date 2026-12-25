@@ -21,12 +21,12 @@ class Storage {
   removeItem(key) { assert.equal(key, KEY); this.value = null; this.writes++; }
 }
 
-test("the pre-extraction comment envelope keeps its text and retry key without migration", () => {
+test("a stored draft that already has a retry key keeps its text and that key", () => {
   const storage = new Storage();
   storage.value = JSON.stringify({ schema: KEY, entries: [{ scope, draft: { ...input, idempotencyKey: "9ac0e513-c73d-4f0e-97bf-b060240cfbea", updatedAt: now } }] });
   const previous = storage.value;
   assert.equal(read(storage, scope, now).idempotencyKey, "9ac0e513-c73d-4f0e-97bf-b060240cfbea");
-  assert.equal(storage.value, previous, "compatibility read does not rewrite the old store");
+  assert.equal(storage.value, previous, "reading a draft writes nothing");
   assert.equal(save(storage).idempotencyKey, "9ac0e513-c73d-4f0e-97bf-b060240cfbea");
 });
 

@@ -20,7 +20,7 @@
     "lint:rust": "cargo clippy --workspace --all-targets -- -D warnings",
     "migrations:append": "node scripts/check-migrations.mjs --append",
     "test": "node scripts/test-all.mjs",
-    "test:node": "node --test scripts/check-migrations.test.mjs tests/fixtures/lenses/v1/schema.test.mjs scripts/test-local-dev.mjs scripts/test-native-project-files.mjs scripts/test-native-remote-project-files.mjs scripts/test-native-projection-store.mjs scripts/test-partial-merge-choices.mjs apps/studio-desktop/src/tests/native-git-bridge.test.mjs apps/studio-desktop/src/tests/native-offline.test.mjs apps/studio-desktop/src/tests/native-worktrees-selection.test.mjs",
+    "test:node": "node --test scripts/check-migrations.test.mjs tests/fixtures/lenses/v1/schema.test.mjs scripts/test-local-dev.mjs scripts/test-native-project-files.mjs scripts/test-native-remote-project-files.mjs scripts/test-native-projection-store.mjs scripts/test-partial-merge-choices.mjs scripts/test-native-admin.mjs scripts/test-native-review-comment-history.mjs scripts/test-native-review-context.mjs scripts/test-native-review-drafts.mjs scripts/test-native-review-proposal-drafts.mjs scripts/test-native-run-state.mjs apps/studio-desktop/src/tests/native-git-bridge.test.mjs apps/studio-desktop/src/tests/native-offline.test.mjs apps/studio-desktop/src/tests/native-worktrees-selection.test.mjs",
     "test:dev": "node scripts/test-local-dev.mjs",
     "test:rust": "node scripts/test-postgres.mjs --workspace",
     "test:postgres": "node scripts/test-postgres.mjs --server",
