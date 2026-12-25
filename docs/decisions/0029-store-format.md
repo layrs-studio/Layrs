@@ -59,7 +59,23 @@ registration, which saves the durable creation of a file.
   part of the format. Budgets charge the expanded size, before anything is
   decoded.
 
-<!-- TREES -->
+## Versions of a large folder
+
+A Step that changes one file writes the whole Tree of its folder again. In a
+folder of 10,000 files that is 400 KB, so consolidation stores the versions of a
+folder as **deltas**, as git does.
+
+- A delta lists what to keep, drop and add, in one pass over its **base**: a Tree
+  of the same pack stored in full. A base is never a delta, so a read takes two
+  records at most.
+- It applies to a body of 16 KiB or more, when the delta takes at most a
+  sixteenth of it. A version further away is stored in full, and the next ones
+  build on it.
+- The id of a rebuilt Tree is checked as any other. A damaged base loses the
+  versions built on it, as in git: their reads fail and name the pack.
+- Batches write whole Trees. Consolidation makes the deltas, and later copies
+  one as it is, trusting the registered hash of its block. `fsck` decodes every
+  Tree.
 
 ## Admission
 
@@ -145,6 +161,10 @@ deletion.
 
 - **A row per file in SQLite.** Even with binary ids it costs 2.5 times all of
   `.git`.
+- **Larger blocks for Trees instead of deltas.** The same size takes 64 MiB
+  blocks, and 38 ms to read one Tree.
+- **zstd with the former version as a prefix.** Simpler, but its size depends on
+  where in the folder a name is added.
 - **One zstd frame per object.** 186 KiB of content where blocks take 37.
 - **Full 32-byte history keys.** A quarter of a pack's size at 2,000 Steps, to
   turn a refusal that needs 2^64 work into an answer.
