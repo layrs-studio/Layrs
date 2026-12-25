@@ -42,6 +42,15 @@ export default defineConfig({
       }
     },
     {
+      name: "Desktop local operations - Chromium",
+      testDir: "./apps/studio-desktop/src/tests",
+      testMatch: /desktop-.*\.spec\.mjs/,
+      use: {
+        ...devices["Desktop Chrome"],
+        baseURL: `http://127.0.0.1:${desktopPort}`
+      }
+    },
+    {
       name: "Studio Web renderer - Chromium",
       testMatch: /(studio-web-renderer|collab-model|lens-runtime)\.spec\.ts/,
       use: {

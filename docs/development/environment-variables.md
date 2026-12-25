@@ -93,7 +93,6 @@ Interfaces and Git bridge:
 | `LAYRS_NATIVE_WEB_BROWSER_CHANNEL=msedge` | Edge instead of Chromium |
 | `LAYRS_NATIVE_CLI`, `LAYRS_NATIVE_UI_FIXTURE` | CLI and TLS fixture of `test-native-cli-remote.mjs` |
 | `LAYRS_E2E_VISUAL`, `_HEADLESS`, `_SLOW_MO_MS`, `_HOLD_MS`, `_STEP_DELAY_MS` | How a native Desktop test runs |
-| `LAYRS_DESKTOP_TEST_BROWSER` | Browser of the Desktop module tests |
 | `LAYRS_ALLOW_PLATFORM_PARTIAL=1` | `pnpm test` outside Windows, for a documented CI job |
 | `LAYRS_GIT_PILOT_SOURCE`, `LAYRS_BRIDGE_MEASURE_PATH`, `LAYRS_BRIDGE_KEEP_FIXTURE=1` | Existing repository to import, its report, and its kept output |
 
