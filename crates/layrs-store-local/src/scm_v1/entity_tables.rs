@@ -98,14 +98,14 @@ impl EntityTable {
         connection: &Connection,
         id: &str,
     ) -> rusqlite::Result<Option<EntityRow>> {
-        let columns: String = self
-            .columns
-            .iter()
-            .map(|(column, _)| format!(", {column}"))
-            .collect();
+        let mut selected = String::from("payload_json");
+        for (column, _) in self.columns {
+            selected.push_str(", ");
+            selected.push_str(column);
+        }
         let row = connection
             .prepare_cached(&format!(
-                "SELECT payload_json{columns} FROM {} WHERE {}=?1",
+                "SELECT {selected} FROM {} WHERE {}=?1",
                 self.name, self.id_column
             ))?
             .query_row([id], |row| {
