@@ -93,7 +93,7 @@ fn a_replay_receipt_row_refuses_every_other_shape() {
     let connection = fresh();
     let insert = |key: &[u8], digest: &[u8], receipt: &[u8]| {
         connection.execute(
-            "INSERT INTO applied_transactions VALUES (?1, ?2, ?3, 0)",
+            "INSERT INTO applied_transactions VALUES (?1, ?2, ?3)",
             params![key, digest, receipt],
         )
     };
@@ -123,7 +123,7 @@ fn each_space_has_at_most_one_initialize_operation() {
     let connection = fresh();
     for space in ["space:one", "space:two"] {
         connection
-            .execute("INSERT INTO spaces VALUES (?1, '{}', 0)", [space])
+            .execute("INSERT INTO spaces VALUES (?1, '{}')", [space])
             .unwrap();
     }
     let insert = |space: &str, operation: &str| {

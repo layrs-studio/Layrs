@@ -75,6 +75,28 @@ impl Drop for TestRoot {
     }
 }
 
+/// Leaves half-empty pages in the metadata database. Free ones go back at each
+/// commit (`auto_vacuum = FULL`); only a rewrite reclaims these. Their rows
+/// name nothing in the Store: `remove_fragments` before an fsck.
+pub fn fragment_metadata(root: &Path) {
+    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
+    connection
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<9999)
+             INSERT INTO history_identities SELECT 'actor', printf('actor:%05d', i) FROM n;
+             DELETE FROM history_identities WHERE CAST(substr(identity_id, 7) AS INTEGER) % 2;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+}
+
+pub fn remove_fragments(root: &Path) {
+    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
+    connection
+        .execute_batch("DELETE FROM history_identities WHERE identity_id GLOB 'actor:[0-9]*'")
+        .unwrap();
+}
+
 pub fn copy_tree(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {

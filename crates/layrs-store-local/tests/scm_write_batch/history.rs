@@ -609,9 +609,6 @@ fn integration_uses_the_complete_seeded_two_head_frontier() {
             [space.id().as_str()],
         )
         .unwrap();
-    connection
-        .execute("DELETE FROM gc_roots WHERE root_kind='operation_head'", [])
-        .unwrap();
     for (i, op) in [&left, &right].into_iter().enumerate() {
         connection.execute("INSERT INTO operation_heads(space_id,operation_id,ordinal,updated_by_transaction_id) VALUES(?1,?2,?3,'seed:test')",rusqlite::params![space.id().as_str(),op.id().as_str(),i]).unwrap();
     }

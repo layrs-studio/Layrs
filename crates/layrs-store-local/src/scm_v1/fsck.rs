@@ -531,7 +531,6 @@ impl<'a> Context<'a> {
             UNION ALL SELECT 1 FROM releases UNION ALL SELECT 1 FROM release_proofs
             UNION ALL SELECT 1 FROM release_publications
             UNION ALL SELECT 1 FROM current_repository_views UNION ALL SELECT 1 FROM operation_heads
-            UNION ALL SELECT 1 FROM object_pins UNION ALL SELECT 1 FROM gc_roots
             UNION ALL SELECT 1 FROM recovery_operations UNION ALL SELECT 1 FROM recovery_paths
         ";
         let sql = format!("SELECT 1 FROM ({WORK_ROWS}) LIMIT ?1");
@@ -734,7 +733,7 @@ fn cross_space_violations(
             "StepObservation Step is not admitted to its Space",
         ),
         (
-            "SELECT w.worktree_id FROM worktrees w JOIN stores s ON s.store_id=w.store_id WHERE w.store_id<>(SELECT store_id FROM stores ORDER BY store_id LIMIT 1)",
+            "SELECT worktree_id FROM worktrees WHERE json_extract(payload_json,'$.storeId') IS NOT (SELECT store_id FROM meta)",
             "Worktree references another Store identity",
         ),
         (
@@ -750,7 +749,7 @@ fn cross_space_violations(
             "ReleasePublication references a Release from another Space",
         ),
         (
-            "SELECT p.release_publication_id FROM release_publications p JOIN operations o ON o.operation_id=p.operation_id WHERE p.space_id<>o.space_id",
+            "SELECT p.release_publication_id FROM release_publications p JOIN operations o ON o.operation_id=json_extract(p.payload_json,'$.operationId') WHERE p.space_id<>o.space_id",
             "ReleasePublication references an Operation from another Space",
         ),
         (
@@ -816,61 +815,20 @@ fn cross_space_violations(
     Ok(findings)
 }
 
-/// The rows `gc_roots` must have: (kind, id, object).
-fn expected_gc_roots(connection: &Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
-    query_triples(
-        connection,
-        "SELECT 'current_view', space_id, repository_view_id FROM current_repository_views
-         UNION ALL
-         SELECT 'operation_head', h.operation_id, o.resulting_view_id
-           FROM operation_heads h JOIN operations o ON o.operation_id=h.operation_id
-         UNION ALL
-         SELECT 'worktree', w.worktree_id, o.resulting_view_id
-           FROM worktrees w JOIN operations o ON o.operation_id=w.active_operation_id
-         UNION ALL
-         SELECT 'worktree', w.worktree_id, x.base_step_id
-           FROM worktrees w
-           JOIN operations o ON o.operation_id=w.active_operation_id
-           JOIN repository_view_worktrees x
-             ON x.repository_view_id=o.resulting_view_id AND x.worktree_id=w.worktree_id
-          WHERE x.base_step_id IS NOT NULL
-         UNION ALL
-         SELECT 'worktree', w.worktree_id, x.materialized_tree_id
-           FROM worktrees w
-           JOIN operations o ON o.operation_id=w.active_operation_id
-           JOIN repository_view_worktrees x
-             ON x.repository_view_id=o.resulting_view_id AND x.worktree_id=w.worktree_id
-          WHERE x.materialized_tree_id IS NOT NULL
-         UNION ALL
-         SELECT 'marker', marker_id, target_step_id FROM markers
-         UNION ALL
-         SELECT 'release', release_id, target_step_id FROM releases
-         UNION ALL
-         SELECT 'pin', pin_id, object_id FROM object_pins
-         UNION ALL
-         SELECT 'product', p.product_object_id, p.product_object_id
-           FROM products p JOIN space_object_admissions a ON a.object_id=p.product_object_id",
-    )
-}
-
-/// What history retains, which `gc_roots` does not repeat: every Operation's
-/// View and rewritten Steps, every observed Step.
-fn history_roots(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+/// What the Store retains: current Views, what Markers and Releases point at,
+/// admitted Products, and what history names (every Operation's View and
+/// rewritten Steps, every observed Step).
+fn retention_roots(connection: &Connection) -> rusqlite::Result<Vec<String>> {
     query_strings_no_param(
         connection,
-        "SELECT resulting_view_id FROM operations
+        "SELECT repository_view_id FROM current_repository_views
+         UNION SELECT target_step_id FROM markers
+         UNION SELECT target_step_id FROM releases
+         UNION SELECT p.product_object_id
+           FROM products p JOIN space_object_admissions a ON a.object_id=p.product_object_id
+         UNION SELECT resulting_view_id FROM operations
          UNION SELECT old_step_id FROM operation_rewrites
          UNION SELECT new_step_id FROM operation_rewrite_targets
          UNION SELECT step_id FROM step_observations",
     )
-}
-
-fn value_as_projection_text(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::String(value) => Some(value.clone()),
-        serde_json::Value::Number(value) => Some(value.to_string()),
-        serde_json::Value::Bool(value) => Some(if *value { "1" } else { "0" }.to_owned()),
-        serde_json::Value::Null => None,
-        _ => Some(value.to_string()),
-    }
 }

@@ -8,8 +8,8 @@ use layrs_core::scm::{
     ActorId, Chunk, ChunkId, ConflictId, DeviceId, FileId, FileManifest, FileManifestId, Layer,
     LayerId, Marker, MarkerId, ObservationId, Operation, OperationId, OperationKind, ProofId,
     Release, ReleaseId, ReleasePublication, ReleasePublicationId, RepositoryView, RepositoryViewId,
-    Space, SpaceId, Step, StepId, StepObservation, StoreId, Symlink, SymlinkId, Timestamp,
-    Tombstone, TombstoneId, Tree, TreeId, Worktree, WorktreeId, canonical_json,
+    Space, SpaceId, Step, StepId, StepObservation, StoreId, Symlink, SymlinkId, Tombstone,
+    TombstoneId, Tree, TreeId, Worktree, WorktreeId, canonical_json,
 };
 use layrs_store::scm::{
     CanonicalConflict, CanonicalObject, CurrentRepositoryView, FileAvailability, Result, ScmReader,
@@ -18,9 +18,8 @@ use layrs_store::scm::{
 use rusqlite::{Connection, DatabaseName, OptionalExtension, TransactionState};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 
-use super::sqlite::rfc3339_to_epoch_millis;
+use super::entity_tables::{self, EntityTable};
 use super::{CasError, NativeCas, NativeCasWriter, NativeStoreOpen};
 mod history;
 pub use history::{ObservationProjection, ObservationSnapshot};
@@ -330,119 +329,24 @@ impl<'store> NativeScmReader<'store> {
             .map_err(sqlite_backend)
     }
 
-    fn entity_payload<T>(
-        &self,
-        table: &'static str,
-        id_column: &'static str,
-        id: &str,
-        kind: &'static str,
-    ) -> Result<Option<T>>
+    /// The entity `id` of `table`, checked against the columns and rows kept
+    /// beside its payload.
+    fn entity<T>(&self, table: &EntityTable, id: &str) -> Result<Option<T>>
     where
         T: DeserializeOwned + Serialize,
     {
-        let connection = self.connection()?;
-        let sql = format!("SELECT payload_json FROM {table} WHERE {id_column} = ?1");
-        let payload: Option<String> = connection
-            .prepare_cached(&sql)
-            .map_err(sqlite_backend)?
-            .query_row([id], |row| row.get(0))
-            .optional()
+        let row = table
+            .read(&*self.connection()?, id)
             .map_err(sqlite_backend)?;
-        payload
-            .map(|payload| decode_payload::<T>(&payload, kind, id))
-            .transpose()
-    }
-
-    fn validate_scalar_projections<T: Serialize>(
-        &self,
-        table: &'static str,
-        id_column: &'static str,
-        id: &str,
-        value: &T,
-        projections: &[(&'static str, &'static str)],
-    ) -> Result<()> {
-        let payload = serde_json::to_value(value).map_err(core_corruption)?;
-        let columns = projections
-            .iter()
-            .map(|(column, _)| format!("CAST({column} AS TEXT)"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!("SELECT {columns} FROM {table} WHERE {id_column} = ?1");
-        let connection = self.connection()?;
-        let projected: Option<Vec<Option<String>>> = connection
-            .prepare_cached(&sql)
-            .map_err(sqlite_backend)?
-            .query_row([id], |row| {
-                (0..projections.len())
-                    .map(|column| row.get(column))
-                    .collect()
-            })
-            .optional()
-            .map_err(sqlite_backend)?;
-        let Some(projected) = projected else {
-            return Err(corruption(format!("missing {table} projection for {id}")));
+        let Some(row) = row else {
+            return Ok(None);
         };
-        for ((column, field), projected) in projections.iter().zip(projected) {
-            if projected != projection_text(payload.get(*field)) {
-                return Err(corruption(format!(
-                    "{table}.{column} for {id} disagrees with payload field {field}"
-                )));
-            }
+        let value: T = decode_payload(&row.payload, table.name, id)?;
+        let payload = serde_json::from_str(&row.payload).map_err(core_corruption)?;
+        match table.divergence(id, &row, &payload) {
+            Some(divergence) => Err(corruption(format!("{} {id}: {divergence}", table.name))),
+            None => Ok(Some(value)),
         }
-        Ok(())
-    }
-
-    fn validate_timestamp_ms(
-        &self,
-        table: &'static str,
-        id_column: &'static str,
-        id: &str,
-        column: &'static str,
-        timestamp: &Timestamp,
-    ) -> Result<()> {
-        let expected = rfc3339_to_epoch_millis(timestamp.as_str()).map_err(|error| {
-            corruption(format!(
-                "invalid payload timestamp {} for {table}.{column} ({id}): {error}",
-                timestamp.as_str()
-            ))
-        })?;
-        let connection = self.connection()?;
-        let sql = format!("SELECT {column} FROM {table} WHERE {id_column} = ?1");
-        let projected: Option<i64> = connection
-            .prepare_cached(&sql)
-            .map_err(sqlite_backend)?
-            .query_row([id], |row| row.get(0))
-            .optional()
-            .map_err(sqlite_backend)?;
-        if projected != Some(expected) {
-            return Err(corruption(format!(
-                "{table}.{column} for {id} disagrees with payload timestamp {}",
-                timestamp.as_str()
-            )));
-        }
-        Ok(())
-    }
-
-    fn ordered_strings(&self, sql: &str, id: &str) -> Result<Vec<String>> {
-        let connection = self.connection()?;
-        let mut statement = connection.prepare_cached(sql).map_err(sqlite_backend)?;
-        let rows = statement
-            .query_map([id], |row| {
-                Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(sqlite_backend)?
-            .map(|row| row.map_err(sqlite_backend))
-            .collect::<Result<Vec<_>>>()?;
-        let mut values = Vec::with_capacity(rows.len());
-        for (expected, (ordinal, value)) in rows.into_iter().enumerate() {
-            if ordinal != expected as u64 {
-                return Err(corruption(format!(
-                    "non-contiguous projection ordinals for {id}"
-                )));
-            }
-            values.push(value);
-        }
-        Ok(values)
     }
 
     fn tagged_ids(&self, sql: &str, id: &str) -> Result<Vec<(String, String)>> {
@@ -461,7 +365,6 @@ impl<'store> NativeScmReader<'store> {
 mod availability;
 mod catalog;
 pub use catalog::FileRecordRefs;
-mod projections;
 mod reader;
 mod transactional;
 
@@ -488,16 +391,6 @@ fn require_write_transaction(connection: &Connection) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn projection_text(value: Option<&Value>) -> Option<String> {
-    match value {
-        None | Some(Value::Null) => None,
-        Some(Value::String(value)) => Some(value.clone()),
-        Some(Value::Number(value)) => Some(value.to_string()),
-        Some(Value::Bool(value)) => Some(if *value { "1" } else { "0" }.to_owned()),
-        Some(value) => Some(value.to_string()),
-    }
 }
 
 #[derive(Clone, Copy)]

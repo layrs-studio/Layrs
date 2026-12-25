@@ -23,7 +23,6 @@ use super::cas::{
     CasFaultInjector, CasFaultPoint, DurableHorizon, NativeCasWriter, PackPublication, PutItem,
     RegisteredCatalog,
 };
-use super::sqlite::rfc3339_to_epoch_millis;
 use super::write_batch::{
     ApplyBatchReceipt, RepositoryFaultInjector, RepositoryFaultPoint, no_faults,
 };
@@ -619,7 +618,6 @@ impl NativeScmRepository {
             };
             resolver.validate_batch()?;
         }
-        let moved = MovedRoots::resolve(&reader, batch)?;
         drop(reader);
         drop(validation);
         self.hit(RepositoryFaultPoint::AfterValidation)?;
@@ -649,15 +647,11 @@ impl NativeScmRepository {
             },
         )?;
         drop(rows);
-        let gc_roots = crate::perf::span("batch.update_gc_roots");
-        update_mutable_roots(&guard, &moved)?;
-        insert_immutable_roots(&guard, batch)?;
-        drop(gc_roots);
         self.hit(RepositoryFaultPoint::BeforeReceipt)?;
         let receipt = ApplyBatchReceipt::new(batch);
         run(
             &guard,
-            "INSERT INTO applied_transactions(transaction_key,request_digest,receipt,applied_at_ms) VALUES(?1,?2,?3,CAST(unixepoch('subsec')*1000 AS INTEGER))",
+            "INSERT INTO applied_transactions(transaction_key,request_digest,receipt) VALUES(?1,?2,?3)",
             params![
                 super::write_batch::receipt_key(batch.transaction_id().as_str()),
                 &batch.request_digest().as_bytes()[..],
@@ -1040,28 +1034,17 @@ fn insert_initializer(c: &Connection, operation: &Operation) -> Result<()> {
 fn insert_entity(c: &Connection, e: &EntityRecord) -> Result<()> {
     match e {
         EntityRecord::Space(v) => {
-            let created_at_ms =
-                rfc3339_to_epoch_millis(v.created_at().as_str()).map_err(schema_backend)?;
             run(
                 c,
-                "INSERT OR IGNORE INTO spaces(space_id,payload_json,created_at_ms) VALUES(?1,?2,?3)",
-                params![v.id().as_str(), json(v)?, created_at_ms],
+                "INSERT OR IGNORE INTO spaces(space_id,payload_json) VALUES(?1,?2)",
+                params![v.id().as_str(), json(v)?],
             )?;
         }
         EntityRecord::Layer(v) => {
-            let created_at_ms =
-                rfc3339_to_epoch_millis(v.created_at().as_str()).map_err(schema_backend)?;
             run(
                 c,
-                "INSERT OR IGNORE INTO layers(layer_id,space_id,layer_kind,layer_status,payload_json,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6)",
-                params![
-                    v.id().as_str(),
-                    v.space_id().as_str(),
-                    enum_name(v.kind())?,
-                    enum_name(v.status())?,
-                    json(v)?,
-                    created_at_ms
-                ],
+                "INSERT OR IGNORE INTO layers(layer_id,space_id,payload_json) VALUES(?1,?2,?3)",
+                params![v.id().as_str(), v.space_id().as_str(), json(v)?],
             )?;
             for (i, p) in v.parent_layer_ids().iter().enumerate() {
                 run(
@@ -1078,33 +1061,26 @@ fn insert_entity(c: &Connection, e: &EntityRecord) -> Result<()> {
             insert_identities(c, v.actor_id(), v.device_id())?;
         }
         EntityRecord::Worktree(v) => {
-            let created_at_ms =
-                rfc3339_to_epoch_millis(v.created_at().as_str()).map_err(schema_backend)?;
             run(
                 c,
-                "INSERT OR IGNORE INTO worktrees(worktree_id,store_id,space_id,active_operation_id,checkout_root,filesystem_identity,payload_json,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT OR IGNORE INTO worktrees(worktree_id,space_id,active_operation_id,filesystem_identity,payload_json) VALUES(?1,?2,?3,?4,?5)",
                 params![
                     v.id().as_str(),
-                    v.store_id().as_str(),
                     v.space_id().as_str(),
                     v.active_operation_id().as_str(),
-                    v.checkout_root(),
                     v.filesystem_identity(),
-                    json(v)?,
-                    created_at_ms
+                    json(v)?
                 ],
             )?;
         }
         EntityRecord::Marker(v) => {
             run(
                 c,
-                "INSERT OR IGNORE INTO markers(marker_id,space_id,target_step_id,marker_kind,created_at,payload_json) VALUES(?1,?2,?3,?4,?5,?6)",
+                "INSERT OR IGNORE INTO markers(marker_id,space_id,target_step_id,payload_json) VALUES(?1,?2,?3,?4)",
                 params![
                     v.id().as_str(),
                     v.space_id().as_str(),
                     v.target_step_id().as_str(),
-                    enum_name(v.kind())?,
-                    v.created_at().as_str(),
                     json(v)?
                 ],
             )?;
@@ -1119,13 +1095,11 @@ fn insert_entity(c: &Connection, e: &EntityRecord) -> Result<()> {
         EntityRecord::Release(v) => {
             run(
                 c,
-                "INSERT OR IGNORE INTO releases(release_id,space_id,target_step_id,version,created_at,payload_json) VALUES(?1,?2,?3,?4,?5,?6)",
+                "INSERT OR IGNORE INTO releases(release_id,space_id,target_step_id,payload_json) VALUES(?1,?2,?3,?4)",
                 params![
                     v.id().as_str(),
                     v.space_id().as_str(),
                     v.target_step_id().as_str(),
-                    v.version(),
-                    v.created_at().as_str(),
                     json(v)?
                 ],
             )?;
@@ -1140,13 +1114,11 @@ fn insert_entity(c: &Connection, e: &EntityRecord) -> Result<()> {
         EntityRecord::ReleasePublication(v) => {
             run(
                 c,
-                "INSERT OR IGNORE INTO release_publications(release_publication_id,release_id,space_id,operation_id,published_at,payload_json) VALUES(?1,?2,?3,?4,?5,?6)",
+                "INSERT OR IGNORE INTO release_publications(release_publication_id,release_id,space_id,payload_json) VALUES(?1,?2,?3,?4)",
                 params![
                     v.id().as_str(),
                     v.release_id().as_str(),
                     v.space_id().as_str(),
-                    v.operation_id().map(|x| x.as_str()),
-                    v.published_at().as_str(),
                     json(v)?
                 ],
             )?;
@@ -1350,7 +1322,7 @@ fn register_publication(c: &Connection, publication: &PackPublication) -> Result
             .ok_or_else(|| native_backend("pack name is not UTF-8"))?;
         run(
             c,
-            "INSERT INTO cas_packs(name,index_digest,entries,stored_inline,created_at_ms) VALUES(?1,?2,?3,?4,CAST(unixepoch('subsec')*1000 AS INTEGER))",
+            "INSERT INTO cas_packs(name,index_digest,entries,stored_inline) VALUES(?1,?2,?3,?4)",
             params![
                 name,
                 &digest[..],
@@ -1601,241 +1573,6 @@ fn apply_mutations(c: &Connection, b: &WriteBatch, repo: &NativeScmRepository) -
             }
         }
     }
-    Ok(())
-}
-
-/// A Worktree whose active Operation this batch sets, with the roots that
-/// Operation gives it: its resulting View, then the base Step and the
-/// materialized Tree that View records for the Worktree.
-struct MovedWorktree {
-    worktree: String,
-    operation: String,
-    roots: Vec<String>,
-}
-
-/// The Operation heads a batch replaces in one Space (the expected ones),
-/// and the heads it sets with each one's resulting View.
-type MovedHeads = (Vec<String>, Vec<(String, String)>);
-
-/// The GC roots of the mutable state a batch moves.
-struct MovedRoots {
-    worktrees: Vec<MovedWorktree>,
-    heads: Vec<MovedHeads>,
-}
-
-impl MovedRoots {
-    fn resolve(reader: &dyn ScmReader, batch: &WriteBatch) -> Result<Self> {
-        Ok(Self {
-            worktrees: moved_worktree_roots(reader, batch)?,
-            heads: moved_head_roots(reader, batch)?,
-        })
-    }
-}
-
-/// The Operation heads `batch` moves, each new head's View read from the
-/// batch or `reader`.
-fn moved_head_roots(reader: &dyn ScmReader, batch: &WriteBatch) -> Result<Vec<MovedHeads>> {
-    let mut moved = Vec::new();
-    for mutation in batch.mutations() {
-        let StoreMutation::OperationHeads(change) = mutation else {
-            continue;
-        };
-        let retired = change
-            .expected_head_ids()
-            .iter()
-            .map(|id| id.as_str().to_owned())
-            .collect();
-        let mut heads = Vec::new();
-        for head in change.new_head_ids() {
-            let carried = batch
-                .entity_records()
-                .iter()
-                .find_map(|record| match record {
-                    EntityRecord::Operation(value) if value.id() == head => {
-                        Some(value.resulting_view_id().clone())
-                    }
-                    _ => None,
-                });
-            let view = match carried {
-                Some(view) => view,
-                None => reader
-                    .get_operation(head)?
-                    .ok_or_else(|| StoreError::Corruption {
-                        message: format!("Operation head {head} cannot be read"),
-                    })?
-                    .resulting_view_id()
-                    .clone(),
-            };
-            heads.push((head.as_str().to_owned(), view.as_str().to_owned()));
-        }
-        moved.push((retired, heads));
-    }
-    Ok(moved)
-}
-
-/// The Worktrees `batch` moves (an active Operation compare-and-swap, or a
-/// new Worktree record), with their roots read from the batch or `reader`.
-fn moved_worktree_roots(reader: &dyn ScmReader, batch: &WriteBatch) -> Result<Vec<MovedWorktree>> {
-    let mut moved: Vec<(&WorktreeId, &OperationId)> = Vec::new();
-    for mutation in batch.mutations() {
-        if let StoreMutation::WorktreeActiveOperation(change) = mutation {
-            moved.push((change.worktree_id(), change.new_operation_id()));
-        }
-    }
-    for record in batch.entity_records() {
-        if let EntityRecord::Worktree(value) = record {
-            moved.push((value.id(), value.active_operation_id()));
-        }
-    }
-    let mut roots = Vec::with_capacity(moved.len());
-    for (worktree, operation) in moved {
-        let carried = batch
-            .entity_records()
-            .iter()
-            .find_map(|record| match record {
-                EntityRecord::Operation(value) if value.id() == operation => {
-                    Some(value.resulting_view_id().clone())
-                }
-                _ => None,
-            });
-        let view_id = match carried {
-            Some(view) => view,
-            None => reader
-                .get_operation(operation)?
-                .ok_or_else(|| StoreError::Corruption {
-                    message: format!("Worktree Operation {operation} cannot be read"),
-                })?
-                .resulting_view_id()
-                .clone(),
-        };
-        let carried = batch
-            .canonical_objects()
-            .iter()
-            .find_map(|object| match object {
-                CanonicalObject::RepositoryView(value) if value.id() == &view_id => {
-                    Some(value.clone())
-                }
-                _ => None,
-            });
-        let view = match carried {
-            Some(view) => view,
-            None => {
-                reader
-                    .get_repository_view(&view_id)?
-                    .ok_or_else(|| StoreError::Corruption {
-                        message: format!("View {view_id} of a Worktree Operation cannot be read"),
-                    })?
-            }
-        };
-        let mut objects = vec![view_id.as_str().to_owned()];
-        if let Some(state) = view
-            .worktrees()
-            .iter()
-            .find(|state| state.worktree_id() == worktree)
-        {
-            objects.extend(state.base_step_id().map(|id| id.as_str().to_owned()));
-            objects.extend(
-                state
-                    .materialized_tree_id()
-                    .map(|id| id.as_str().to_owned()),
-            );
-        }
-        roots.push(MovedWorktree {
-            worktree: worktree.as_str().to_owned(),
-            operation: operation.as_str().to_owned(),
-            roots: objects,
-        });
-    }
-    Ok(roots)
-}
-
-/// The GC roots that follow mutable state: current Views and pins rebuilt
-/// from SQL (their number follows the current state), Operation heads and
-/// Worktrees replaced when the batch moved them (their roots follow
-/// Operations and Views, which never change). `fsck` checks the result
-/// against the full projection.
-fn update_mutable_roots(c: &Connection, moved: &MovedRoots) -> Result<()> {
-    c.execute_batch(
-        "DELETE FROM gc_roots WHERE root_kind IN ('current_view','pin');
-         INSERT OR IGNORE INTO gc_roots(root_kind,root_id,object_id,created_at_ms)
-           SELECT 'current_view',space_id,repository_view_id,CAST(unixepoch('subsec')*1000 AS INTEGER) FROM current_repository_views;
-         INSERT OR IGNORE INTO gc_roots(root_kind,root_id,object_id,created_at_ms)
-           SELECT 'pin',pin_id,object_id,CAST(unixepoch('subsec')*1000 AS INTEGER) FROM object_pins;",
-    )
-    .map_err(sql_backend)?;
-    for (retired, heads) in &moved.heads {
-        for operation in retired {
-            run(
-                c,
-                "DELETE FROM gc_roots WHERE root_kind='operation_head' AND root_id=?1",
-                [operation],
-            )?;
-        }
-        for (operation, view) in heads {
-            insert_root(c, "operation_head", operation, view)?;
-        }
-    }
-    for worktree in &moved.worktrees {
-        // A Worktree record carried again does not replace the stored one:
-        // its roots are those of the Operation it is now on.
-        let active: Option<String> = c
-            .prepare_cached("SELECT active_operation_id FROM worktrees WHERE worktree_id=?1")
-            .and_then(|mut statement| {
-                statement
-                    .query_row(params![worktree.worktree], |row| row.get(0))
-                    .optional()
-            })
-            .map_err(sql_backend)?;
-        if active.as_deref() != Some(worktree.operation.as_str()) {
-            continue;
-        }
-        run(
-            c,
-            "DELETE FROM gc_roots WHERE root_kind='worktree' AND root_id=?1",
-            [&worktree.worktree],
-        )?;
-        for object in &worktree.roots {
-            insert_root(c, "worktree", &worktree.worktree, object)?;
-        }
-    }
-    Ok(())
-}
-
-/// Roots of the batch's immutable records and of the Products it admits.
-/// Those of Operations and StepObservations are derived when fsck or GC
-/// runs.
-fn insert_immutable_roots(c: &Connection, batch: &WriteBatch) -> Result<()> {
-    for record in batch.entity_records() {
-        match record {
-            EntityRecord::Marker(value) => insert_root(
-                c,
-                "marker",
-                value.id().as_str(),
-                value.target_step_id().as_str(),
-            )?,
-            EntityRecord::Release(value) => insert_root(
-                c,
-                "release",
-                value.id().as_str(),
-                value.target_step_id().as_str(),
-            )?,
-            _ => {}
-        }
-    }
-    for admission in batch.admissions() {
-        if let StoreObjectId::Product(id) = admission.object_id() {
-            insert_root(c, "product", id.as_str(), id.as_str())?;
-        }
-    }
-    Ok(())
-}
-
-fn insert_root(c: &Connection, kind: &str, id: &str, object: &str) -> Result<()> {
-    run(
-        c,
-        "INSERT OR IGNORE INTO gc_roots(root_kind,root_id,object_id,created_at_ms) VALUES(?1,?2,?3,CAST(unixepoch('subsec')*1000 AS INTEGER))",
-        params![kind, id, object],
-    )?;
     Ok(())
 }
 

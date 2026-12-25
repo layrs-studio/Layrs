@@ -1099,8 +1099,7 @@ fn register(store: &NativeStoreExclusive, consolidation: &Consolidation) -> Resu
     }
     transaction
         .execute(
-            "INSERT INTO cas_packs(name,index_digest,entries,stored_inline,created_at_ms) \
-             VALUES(?1,?2,?3,?4,CAST(unixepoch('subsec')*1000 AS INTEGER))",
+            "INSERT INTO cas_packs(name,index_digest,entries,stored_inline) VALUES(?1,?2,?3,?4)",
             params![
                 name,
                 &digest[..],

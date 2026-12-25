@@ -2,10 +2,10 @@
 
 use super::format::WAY_OUT;
 use super::schema::{
-    BASELINE_NAME, PAGE_SIZE, REQUIRED_TABLES, SCHEMA_CHECKSUM, SCHEMA_FINGERPRINT, SCHEMA_MAGIC,
-    SCHEMA_SQL, SCHEMA_VERSION, schema_checksum,
+    PAGE_SIZE, REQUIRED_TABLES, SCHEMA_CHECKSUM, SCHEMA_FINGERPRINT, SCHEMA_MAGIC, SCHEMA_SQL,
+    SCHEMA_VERSION, schema_checksum,
 };
-use layrs_core::scm::{StoreId, canonical_json};
+use layrs_core::scm::StoreId;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 use std::collections::HashMap;
 use std::error::Error;
@@ -14,30 +14,13 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use std::time::{Duration, SystemTime};
 
 use crate::layout::{create_new_file_no_follow, sync_directory};
 
 pub type Result<T> = std::result::Result<T, ScmSchemaError>;
 
 const APPLICATION_ID: u32 = 0x4c59_5253;
-
-/// Converts an RFC 3339 timestamp to Unix epoch milliseconds using the one
-/// authoritative Rust implementation for persisted entity projections.
-///
-/// Euclidean division is intentional: sub-millisecond instants before the
-/// epoch round toward negative infinity, matching the mathematical epoch
-/// millisecond containing the instant rather than truncating toward zero.
-pub(crate) fn rfc3339_to_epoch_millis(value: &str) -> Result<i64> {
-    let timestamp = OffsetDateTime::parse(value, &Rfc3339).map_err(|error| {
-        ScmSchemaError::InvalidMetadata(format!("invalid RFC3339 timestamp: {error}"))
-    })?;
-    let millis = timestamp.unix_timestamp_nanos().div_euclid(1_000_000);
-    i64::try_from(millis).map_err(|_| {
-        ScmSchemaError::InvalidMetadata("timestamp is outside the i64 millisecond range".into())
-    })
-}
 
 #[derive(Debug)]
 pub enum ScmSchemaError {
@@ -249,26 +232,17 @@ pub fn create_fresh(path: &Path, busy_timeout: Duration, store_id: &StoreId) -> 
         });
     }
 
-    let now_ms = unix_time_ms()?;
-    let store_payload = String::from_utf8(
-        canonical_json(&serde_json::json!({"storeId": store_id.as_str()}))
-            .map_err(|error| ScmSchemaError::InvalidMetadata(error.to_string()))?,
-    )
-    .map_err(|error| ScmSchemaError::InvalidMetadata(error.to_string()))?;
     with_immediate_transaction(&mut connection, |transaction| {
         transaction.execute_batch(SCHEMA_SQL)?;
         transaction.execute(
-            "INSERT INTO meta(singleton, magic, schema_version, schema_checksum, created_at_ms)\
+            "INSERT INTO meta(singleton, magic, schema_version, schema_checksum, store_id)
              VALUES (1, ?1, ?2, ?3, ?4)",
-            params![SCHEMA_MAGIC, SCHEMA_VERSION, SCHEMA_CHECKSUM, now_ms],
-        )?;
-        transaction.execute(
-            "INSERT INTO migrations(version, name, checksum, applied_at_ms) VALUES (?1, ?2, ?3, ?4)",
-            params![SCHEMA_VERSION, BASELINE_NAME, SCHEMA_CHECKSUM, now_ms],
-        )?;
-        transaction.execute(
-            "INSERT INTO stores(store_id, payload_json, created_at_ms) VALUES (?1, ?2, ?3)",
-            params![store_id.as_str(), store_payload, now_ms],
+            params![
+                SCHEMA_MAGIC,
+                SCHEMA_VERSION,
+                SCHEMA_CHECKSUM,
+                store_id.as_str()
+            ],
         )?;
         transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -421,35 +395,24 @@ pub fn open_existing(path: &Path, busy_timeout: Duration) -> Result<Connection> 
     Ok(connection)
 }
 
-/// Verifies the row-level identity bound by the authenticated FORMAT marker.
-/// Fresh creation writes this row in the baseline transaction; initialization
-/// rechecks it before publishing Ready, including after an interrupted resume.
+/// Verifies that the database is the one of the Store its FORMAT marker names.
 pub(crate) fn validate_store_identity(connection: &Connection, store_id: &StoreId) -> Result<()> {
-    let expected_payload = String::from_utf8(
-        canonical_json(&serde_json::json!({"storeId": store_id.as_str()}))
-            .map_err(|error| ScmSchemaError::InvalidMetadata(error.to_string()))?,
-    )
-    .map_err(|error| ScmSchemaError::InvalidMetadata(error.to_string()))?;
-    let rows = {
-        let mut statement =
-            connection.prepare("SELECT store_id, payload_json FROM stores ORDER BY store_id")?;
-        statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    if rows == [(store_id.as_str().to_owned(), expected_payload)] {
+    let bound: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE store_id = ?1)",
+        [store_id.as_str()],
+        |row| row.get(0),
+    )?;
+    if bound {
         Ok(())
     } else {
         Err(ScmSchemaError::InvalidMetadata(format!(
-            "stores row does not exactly match FORMAT StoreId {store_id}"
+            "the database is not that of the FORMAT Store {store_id}"
         )))
     }
 }
 
 /// Opens an existing validated database for an exclusively locked writer
-/// without creating schema, running migrations, or changing persistent
+/// without creating schema or changing persistent
 /// pragmas. `busy_timeout` and `foreign_keys` are connection-local settings.
 ///
 /// The caller must already hold the native Store's exclusive lock. SQLite may
@@ -1043,24 +1006,6 @@ fn validate_schema(connection: &Connection, path: &Path) -> Result<()> {
             supported: SCHEMA_VERSION,
         });
     }
-
-    let migration_count: u32 =
-        connection.query_row("SELECT COUNT(*) FROM migrations", [], |row| row.get(0))?;
-    if migration_count != 1 {
-        return Err(ScmSchemaError::InvalidMetadata(format!(
-            "migrations must contain only the baseline, found {migration_count} rows"
-        )));
-    }
-    let (name, migration_checksum): (String, String) = connection.query_row(
-        "SELECT name, checksum FROM migrations WHERE version = ?1",
-        [SCHEMA_VERSION],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    if name != BASELINE_NAME || migration_checksum != SCHEMA_CHECKSUM {
-        return Err(ScmSchemaError::InvalidMetadata(
-            "baseline migration ledger does not match the embedded schema".into(),
-        ));
-    }
     Ok(())
 }
 
@@ -1130,16 +1075,6 @@ fn require_pragma(name: &'static str, expected: &str, actual: String) -> Result<
             actual,
         })
     }
-}
-
-fn unix_time_ms() -> Result<i64> {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| {
-            ScmSchemaError::InvalidMetadata(format!("system clock precedes Unix epoch: {error}"))
-        })?;
-    i64::try_from(duration.as_millis())
-        .map_err(|_| ScmSchemaError::InvalidMetadata("system time exceeds SQLite INTEGER".into()))
 }
 
 #[cfg(test)]

@@ -107,7 +107,6 @@ fn assert_no_metadata(root: &Path, context: &str) {
         "space_initializers",
         "current_repository_views",
         "operation_heads",
-        "gc_roots",
         "applied_transactions",
     ] {
         let count: i64 = connection

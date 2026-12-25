@@ -135,43 +135,12 @@ impl ScmReader for NativeScmReader<'_> {
             |store| &store.verified_spaces,
             id,
             |_| 1,
-            || {
-                let value: Option<Space> =
-                    self.entity_payload("spaces", "space_id", id.as_str(), "Space")?;
-                if let Some(value) = &value {
-                    self.validate_scalar_projections(
-                        "spaces",
-                        "space_id",
-                        id.as_str(),
-                        value,
-                        &[("space_id", "spaceId")],
-                    )?;
-                    self.validate_timestamp_ms(
-                        "spaces",
-                        "space_id",
-                        id.as_str(),
-                        "created_at_ms",
-                        value.created_at(),
-                    )?;
-                }
-                Ok(value)
-            },
+            || self.entity(&entity_tables::SPACES, id.as_str()),
         )
     }
 
     fn get_layer(&self, id: &LayerId) -> Result<Option<Layer>> {
-        let value = self.entity_payload("layers", "layer_id", id.as_str(), "Layer")?;
-        if let Some(value) = &value {
-            self.validate_layer_projection(value)?;
-            self.validate_timestamp_ms(
-                "layers",
-                "layer_id",
-                id.as_str(),
-                "created_at_ms",
-                value.created_at(),
-            )?;
-        }
-        Ok(value)
+        self.entity(&entity_tables::LAYERS, id.as_str())
     }
 
     fn get_step_observation(&self, id: &ObservationId) -> Result<Option<StepObservation>> {
@@ -193,114 +162,22 @@ impl ScmReader for NativeScmReader<'_> {
     }
 
     fn get_worktree(&self, id: &WorktreeId) -> Result<Option<Worktree>> {
-        let value: Option<Worktree> =
-            self.entity_payload("worktrees", "worktree_id", id.as_str(), "Worktree")?;
-        if let Some(value) = &value {
-            self.validate_scalar_projections(
-                "worktrees",
-                "worktree_id",
-                id.as_str(),
-                value,
-                &[
-                    ("worktree_id", "worktreeId"),
-                    ("store_id", "storeId"),
-                    ("space_id", "spaceId"),
-                    ("active_operation_id", "activeOperationId"),
-                    ("checkout_root", "checkoutRoot"),
-                    ("filesystem_identity", "filesystemIdentity"),
-                ],
-            )?;
-            self.validate_timestamp_ms(
-                "worktrees",
-                "worktree_id",
-                id.as_str(),
-                "created_at_ms",
-                value.created_at(),
-            )?;
-        }
-        Ok(value)
+        self.entity(&entity_tables::WORKTREES, id.as_str())
     }
 
     fn get_marker(&self, id: &MarkerId) -> Result<Option<Marker>> {
-        let value: Option<Marker> =
-            self.entity_payload("markers", "marker_id", id.as_str(), "Marker")?;
-        if let Some(value) = &value {
-            self.validate_scalar_projections(
-                "markers",
-                "marker_id",
-                id.as_str(),
-                value,
-                &[
-                    ("marker_id", "markerId"),
-                    ("space_id", "spaceId"),
-                    ("target_step_id", "targetStepId"),
-                    ("marker_kind", "kind"),
-                    ("created_at", "createdAt"),
-                ],
-            )?;
-            self.validate_proofs(
-                "marker_proofs",
-                "marker_id",
-                id.as_str(),
-                value.proof_ids().iter().map(ToString::to_string),
-            )?;
-        }
-        Ok(value)
+        self.entity(&entity_tables::MARKERS, id.as_str())
     }
 
     fn get_release(&self, id: &ReleaseId) -> Result<Option<Release>> {
-        let value: Option<Release> =
-            self.entity_payload("releases", "release_id", id.as_str(), "Release")?;
-        if let Some(value) = &value {
-            self.validate_scalar_projections(
-                "releases",
-                "release_id",
-                id.as_str(),
-                value,
-                &[
-                    ("release_id", "releaseId"),
-                    ("space_id", "spaceId"),
-                    ("target_step_id", "targetStepId"),
-                    ("version", "version"),
-                    ("created_at", "createdAt"),
-                ],
-            )?;
-            self.validate_proofs(
-                "release_proofs",
-                "release_id",
-                id.as_str(),
-                value.proof_ids().iter().map(ToString::to_string),
-            )?;
-        }
-        Ok(value)
+        self.entity(&entity_tables::RELEASES, id.as_str())
     }
 
     fn get_release_publication(
         &self,
         id: &ReleasePublicationId,
     ) -> Result<Option<ReleasePublication>> {
-        let value = self.entity_payload(
-            "release_publications",
-            "release_publication_id",
-            id.as_str(),
-            "ReleasePublication",
-        )?;
-        if let Some(value) = &value {
-            self.validate_scalar_projections(
-                "release_publications",
-                "release_publication_id",
-                id.as_str(),
-                value,
-                &[
-                    ("release_publication_id", "releasePublicationId"),
-                    ("release_id", "releaseId"),
-                    ("space_id", "spaceId"),
-                    ("operation_id", "operationId"),
-                    ("published_at", "publishedAt"),
-                ],
-            )?;
-        }
-        Ok(value)
+        self.entity(&entity_tables::RELEASE_PUBLICATIONS, id.as_str())
     }
 
     fn file_present_metadata(&self, id: &FileId) -> Result<bool> {
@@ -442,28 +319,13 @@ impl ScmReader for NativeScmReader<'_> {
     }
 
     fn store_exists(&self, id: &StoreId) -> Result<bool> {
-        let connection = self.connection()?;
-        let payload: Option<String> = connection
+        self.connection()?
             .query_row(
-                "SELECT payload_json FROM stores WHERE store_id = ?1",
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE store_id = ?1)",
                 [id.as_str()],
                 |row| row.get(0),
             )
-            .optional()
-            .map_err(sqlite_backend)?;
-        let Some(payload) = payload else {
-            return Ok(false);
-        };
-        let value: Value = serde_json::from_str(&payload)
-            .map_err(|error| corruption(format!("invalid Store payload {id}: {error}")))?;
-        if canonical_json(&value).map_err(core_corruption)? != payload.as_bytes()
-            || value.get("storeId").and_then(Value::as_str) != Some(id.as_str())
-        {
-            return Err(corruption(format!(
-                "Store payload {id} disagrees with its table projection"
-            )));
-        }
-        Ok(true)
+            .map_err(sqlite_backend)
     }
 
     fn conflict_exists(&self, id: &ConflictId) -> Result<bool> {

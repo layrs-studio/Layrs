@@ -22,7 +22,7 @@ fn crashed_store(label: &str) -> (TestRoot, TestRoot) {
     let writer = Connection::open(sqlite_path(&live.0)).unwrap();
     writer
         .execute(
-            "INSERT INTO spaces(space_id, payload_json, created_at_ms) VALUES ('space:crash', '{}', 0)",
+            "INSERT INTO spaces(space_id, payload_json) VALUES ('space:crash', '{}')",
             [],
         )
         .unwrap();

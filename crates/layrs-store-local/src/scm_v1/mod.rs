@@ -14,6 +14,7 @@ mod checkout_paths;
 pub mod compaction;
 mod consolidation;
 mod derived_cache;
+mod entity_tables;
 mod forced;
 mod format;
 pub mod fsck;
@@ -86,8 +87,8 @@ pub use repository::NativeScmRepository;
 #[cfg(any(test, feature = "test-support"))]
 pub use repository::plant_records;
 pub use schema::{
-    BASELINE_NAME, REQUIRED_TABLES, SCHEMA_CHECKSUM, SCHEMA_FINGERPRINT, SCHEMA_MAGIC, SCHEMA_SQL,
-    SCHEMA_VERSION, schema_checksum,
+    REQUIRED_TABLES, SCHEMA_CHECKSUM, SCHEMA_FINGERPRINT, SCHEMA_MAGIC, SCHEMA_SQL, SCHEMA_VERSION,
+    schema_checksum,
 };
 pub use sqlite::ScmSchemaError;
 pub use write_batch::{RepositoryFaultInjector, RepositoryFaultPoint};

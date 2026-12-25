@@ -236,22 +236,6 @@ fn historical_worktree_states_retain_empty_and_nonempty_closures_without_retaini
         states_of_the_empty_tree > 0,
         "empty Tree must occur in a retained, noncurrent Worktree state"
     );
-    let connection =
-        rusqlite::Connection::open(workspace.store_root().join("metadata/layrs.sqlite3")).unwrap();
-    for id in &fixture.protected {
-        let roots: u64 = connection
-            .query_row(
-                "SELECT count(*) FROM gc_roots WHERE object_id=?1",
-                [id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            roots, 0,
-            "historical dependency unexpectedly has a direct root: {id}"
-        );
-    }
-    drop(connection);
     drop(reader);
     drop(store);
     let report = scm_v1::fsck_existing(workspace.store_root(), FsckOptions::default()).unwrap();

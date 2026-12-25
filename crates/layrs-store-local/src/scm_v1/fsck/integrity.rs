@@ -1,8 +1,6 @@
 //! Format, schema, SQLite and canonical object integrity.
 use super::*;
-use crate::scm_v1::schema::{
-    BASELINE_NAME, REQUIRED_TABLES, SCHEMA_CHECKSUM, SCHEMA_FINGERPRINT, SCHEMA_VERSION,
-};
+use crate::scm_v1::schema::{REQUIRED_TABLES, SCHEMA_CHECKSUM, SCHEMA_FINGERPRINT, SCHEMA_VERSION};
 
 impl Context<'_> {
     pub(super) fn check_format(&mut self) -> Result<(), FsckError> {
@@ -65,51 +63,11 @@ impl Context<'_> {
                 "FORMAT StoreId differs from the audit capability",
             );
         }
-        let store_count = self
-            .connection
-            .query_row("SELECT COUNT(*) FROM stores", [], |row| {
-                row.get::<_, u64>(0)
-            });
-        let indexed = if store_count == Ok(1) {
-            self.connection
-                .query_row(
-                    "SELECT store_id, length(CAST(payload_json AS BLOB)) FROM stores",
-                    [],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)),
-                )
-                .ok()
-        } else {
-            None
-        };
-        let indexed = match indexed {
-            Some((id, length))
-                if self.reserve_bytes(length, MAX_ENTITY_PAYLOAD_BYTES, "Store payload_json") =>
-            {
-                let payload = self.connection.query_row(
-                    "SELECT payload_json FROM stores WHERE store_id=?1",
-                    [&id],
-                    |row| row.get::<_, String>(0),
-                )?;
-                Some((id, payload))
-            }
-            Some(_) if self.work_truncated => return Ok(()),
-            _ => None,
-        };
-        let expected_payload =
-            canonical_json(&serde_json::json!({"storeId": self.audit.store_id().as_str()}))
-                .map_err(|error| FsckError::Native(error.to_string()))?;
-        let valid = matches!(
-            indexed,
-            Some((ref id, ref payload))
-                if id == self.audit.store_id().as_str()
-                    && payload.as_bytes() == expected_payload.as_slice()
-                    && store_count == Ok(1)
-        );
-        if !valid {
+        if sqlite::validate_store_identity(self.connection, self.audit.store_id()).is_err() {
             self.error(
                 FsckFindingCode::StoreIdMismatch,
                 Some(self.audit.store_id().to_string()),
-                "stores must contain exactly the canonical FORMAT Store payload and no replacement fields",
+                "the database does not name the FORMAT Store",
             );
         }
         Ok(())
@@ -142,19 +100,6 @@ impl Context<'_> {
                 None,
                 format!("meta cannot be read: {error}"),
             ),
-        }
-        let migration = self.connection.query_row(
-            "SELECT name, checksum FROM migrations WHERE version = ?1",
-            [SCHEMA_VERSION],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        );
-        if !matches!(migration, Ok((ref name, ref checksum)) if name == BASELINE_NAME && checksum == SCHEMA_CHECKSUM)
-        {
-            self.error(
-                FsckFindingCode::SchemaMetadataMismatch,
-                None,
-                "baseline migration ledger differs from the published schema",
-            );
         }
         match sqlite::schema_fingerprint(self.connection) {
             Ok(actual) if actual == SCHEMA_FINGERPRINT => {}

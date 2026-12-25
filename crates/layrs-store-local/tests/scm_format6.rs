@@ -27,7 +27,7 @@ use layrs_store_local::scm_v1::{
 use rusqlite::Connection;
 
 mod common;
-use common::{FailAt, TestRoot, assert_fsck_clean};
+use common::{FailAt, TestRoot, assert_fsck_clean, fragment_metadata, remove_fragments};
 
 const MIB: usize = 1024 * 1024;
 
@@ -963,6 +963,7 @@ fn the_metadata_is_rewritten_once_it_grew() {
         captures.push(capture);
     }
     drop(repository);
+    fragment_metadata(&root.0);
     let note = root.0.join("metadata/metadata-rewritten");
     let pages = || -> u64 {
         sql(&root.0)
@@ -979,7 +980,7 @@ fn the_metadata_is_rewritten_once_it_grew() {
         panic!("not rewritten");
     };
     assert_eq!(from, before);
-    assert!(after <= before, "{after} {before}");
+    assert!(after < before, "{after} {before}");
     assert_eq!(fs::read_to_string(&note).unwrap(), format!("{before}\n"));
     // Not a quarter more than before the last rewrite: not due.
     assert_eq!(
@@ -1035,6 +1036,7 @@ fn the_metadata_is_rewritten_once_it_grew() {
     assert!(repository.apply_batch(&captures[3]).unwrap().was_replay());
     drop(repository);
     set_vacuum_min_pages(&root.0, None);
+    remove_fragments(&root.0);
     assert_fsck_clean(&root.0);
 }
 
@@ -2414,15 +2416,12 @@ fn a_recovery_journal_names_a_stored_operation() {
     let mut repository = NativeScmRepository::new(&root.0);
     repository.apply_batch(&batch).unwrap();
     drop(repository);
-    let store_id: String = sql(&root.0)
-        .query_row("SELECT store_id FROM stores", [], |row| row.get(0))
-        .unwrap();
     sql(&root.0)
         .execute(
-            "INSERT INTO worktrees(worktree_id, store_id, space_id, active_operation_id,
-             checkout_root, filesystem_identity, payload_json, created_at_ms)
-             VALUES ('worktree:recovery', ?1, ?2, ?3, 'C:/checkout/recovery', 'identity:recovery', '{}', 0)",
-            rusqlite::params![store_id, lane.space.id().as_str(), lane.head.as_str()],
+            "INSERT INTO worktrees(worktree_id, space_id, active_operation_id,
+             filesystem_identity, payload_json)
+             VALUES ('worktree:recovery', ?1, ?2, 'identity:recovery', '{}')",
+            [lane.space.id().as_str(), lane.head.as_str()],
         )
         .unwrap();
     let plan = |id: &str, operation: &str| {

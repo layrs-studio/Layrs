@@ -10,16 +10,15 @@
 
 pub const SCHEMA_MAGIC: &str = "layrs.native-scm.sqlite";
 pub const SCHEMA_VERSION: u32 = 4;
-pub const BASELINE_NAME: &str = "native_scm_v4_baseline";
 
 /// BLAKE3 of [`SCHEMA_SQL`] exactly as embedded in the binary.
 pub const SCHEMA_CHECKSUM: &str =
-    "fd144e289812cbae13a1d045074f128b33ddedac24cb9cc2eb4b65c3d8315ebf";
+    "f517202b32f1c36c3501e824b103f440c06d5595d02e5ce1bb4c56de4c7dd696";
 
 /// BLAKE3 fingerprint of ordered non-internal `sqlite_schema` rows produced
 /// by the baseline, including tables and explicit indexes.
 pub const SCHEMA_FINGERPRINT: &str =
-    "388ee4a986a8c576c96684e51c18bb0119d73445fb8b4a87eeff5844ef4cf82e";
+    "6f124848d8570f226baf64ffe94592b03f13accd006c3751bbdbc051dcbc4fed";
 
 /// The statements that create a fresh database.
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
@@ -30,9 +29,7 @@ pub const PAGE_SIZE: u32 = 1024;
 
 pub const REQUIRED_TABLES: &[&str] = &[
     "meta",
-    "migrations",
     "applied_transactions",
-    "stores",
     "spaces",
     "layers",
     "layer_parents",
@@ -54,9 +51,6 @@ pub const REQUIRED_TABLES: &[&str] = &[
     "recovery_operations",
     "recovery_paths",
     "materialization_leases",
-    "sync_cursors",
-    "object_pins",
-    "gc_roots",
     "history_clock",
     "space_initializers",
     "history_identities",

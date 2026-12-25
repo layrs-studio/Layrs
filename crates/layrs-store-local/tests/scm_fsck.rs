@@ -3,15 +3,12 @@ use layrs_core::scm::{
     LayerId, LayerKind, LayerSettings, LayerStatus, Metadata, ObservationId, Operation,
     OperationId, OperationKind, RepoPathComponent, RepositoryView, RewriteTarget, Space, SpaceId,
     Step, StepObservation, StoreId, Timestamp, Tree, TreeEntry, TreeEntryTarget, Worktree,
-    WorktreeId, WorktreeStatus, WorktreeViewState, canonical_json,
+    WorktreeId, WorktreeStatus, WorktreeViewState,
 };
-use layrs_store::scm::{
-    CanonicalObject, EntityRecord, ScmReader, StoreObjectId, TransactionId, WriteBatch,
-};
+use layrs_store::scm::{CanonicalObject, EntityRecord, StoreObjectId, TransactionId, WriteBatch};
 use layrs_store_local::scm_v1::fsck::{NativeFsck, fsck_existing};
 use layrs_store_local::scm_v1::{
-    FsckFindingCode, FsckOptions, FsckReport, NativeCas, NativeScmReader, init, open, open_audit,
-    plant_records,
+    FsckFindingCode, FsckOptions, FsckReport, NativeCas, init, open, open_audit, plant_records,
 };
 use rusqlite::{Connection, params};
 use std::fs;
@@ -150,20 +147,6 @@ mod limits;
 mod projections;
 #[path = "scm_fsck/reachability.rs"]
 mod reachability;
-
-fn assert_timestamp_rebuild(root: &TestRoot, table: &str, entity_id: &str) {
-    let report = audit(root);
-    assert!(report.findings.iter().any(|finding| {
-        finding.code == FsckFindingCode::ProjectionDivergence
-            && finding.entity_id.as_deref() == Some(entity_id)
-            && finding.message.contains("created_at_ms")
-    }));
-    assert!(report.projection_rebuild_plan.actions.iter().any(|action| {
-        action.table == table
-            && action.entity_id == entity_id
-            && action.reason.contains("created_at_ms")
-    }));
-}
 
 fn oid(value: u64) -> String {
     format!("blake3:{value:064x}")

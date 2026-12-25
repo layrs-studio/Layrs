@@ -3,7 +3,7 @@ use layrs_store_local::scm_v1::{self, compaction::*};
 use std::{fs, path::PathBuf};
 
 mod common;
-use common::{cleanup, unique_root};
+use common::{cleanup, fragment_metadata, remove_fragments, unique_root};
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -15,19 +15,9 @@ impl Fixture {
     fn database(&self) -> PathBuf {
         self.0.join("metadata/layrs.sqlite3")
     }
-    fn inflate(&self) {
+    fn fragment(&self) {
         let _guard = scm_v1::open_exclusive(&self.0).unwrap();
-        let db = rusqlite::Connection::open(self.database()).unwrap();
-        // Free pages from a table that exists only meanwhile.
-        db.execute_batch("CREATE TABLE fixture_inflate(bytes TEXT NOT NULL)")
-            .unwrap();
-        db.execute(
-            "INSERT INTO fixture_inflate VALUES (?1)",
-            ["x".repeat(2 * 1024 * 1024)],
-        )
-        .unwrap();
-        db.execute_batch("DROP TABLE fixture_inflate").unwrap();
-        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        fragment_metadata(&self.0);
     }
 }
 impl Drop for Fixture {
@@ -51,16 +41,14 @@ impl CompactionFaults for Stop {
 #[test]
 fn physical_compaction_reclaims_pages_without_changing_rows_and_retains_backup() {
     let f = Fixture::new();
-    f.inflate();
+    f.fragment();
     let before = fs::read(f.database()).unwrap();
     let report = compact_metadata(&f.0).unwrap();
     println!(
         "physical SQLite compaction: {} -> {} bytes; {} rows retained",
         report.before_bytes, report.after_bytes, report.retained_rows
     );
-    // Free pages go back at each commit (`auto_vacuum = FULL`): only
-    // fragmentation is left to reclaim, and there may be none.
-    assert!(report.after_bytes <= report.before_bytes);
+    assert!(report.after_bytes < report.before_bytes);
     assert_eq!(
         fs::read(report.backup_directory.join("before.sqlite3")).unwrap(),
         before
@@ -68,6 +56,7 @@ fn physical_compaction_reclaims_pages_without_changing_rows_and_retains_backup()
     assert!(!report.history_deleted);
     // Cursors are history sequences, which compaction keeps.
     assert!(!report.restart_history_traversal);
+    remove_fragments(&f.0);
     assert!(
         scm_v1::fsck_existing(&f.0, scm_v1::FsckOptions::default())
             .unwrap()
@@ -84,7 +73,7 @@ fn interruptions_preserve_original_or_verified_replacement_and_resume() {
         CompactionFaultPoint::CompletionDurable,
     ] {
         let f = Fixture::new();
-        f.inflate();
+        f.fragment();
         let before = fs::read(f.database()).unwrap();
         assert!(compact_metadata_with_faults(&f.0, &Stop(point)).is_err());
         if point == CompactionFaultPoint::CandidateReady {
@@ -102,6 +91,7 @@ fn interruptions_preserve_original_or_verified_replacement_and_resume() {
             );
             drop(scm_v1::open(&f.0).unwrap());
         }
+        remove_fragments(&f.0);
         assert!(
             scm_v1::fsck_existing(&f.0, scm_v1::FsckOptions::default())
                 .unwrap()
@@ -185,7 +175,7 @@ fn cross_process_reader_blocks_compaction() {
 #[test]
 fn altered_candidate_backup_and_journal_refuse_resume_preserving_live_database() {
     let f = Fixture::new();
-    f.inflate();
+    f.fragment();
     let before = fs::read(f.database()).unwrap();
     assert!(
         compact_metadata_with_faults(&f.0, &Stop(CompactionFaultPoint::JournalDurable)).is_err()
@@ -246,7 +236,7 @@ fn a_file_altered_after_its_check_stops_the_compaction() {
         (CompactionFaultPoint::DatabasePublished, None),
     ] {
         let fixture = &Fixture::new();
-        fixture.inflate();
+        fixture.fragment();
         let before = fs::read(fixture.database()).unwrap();
         let faults = Alter {
             point,

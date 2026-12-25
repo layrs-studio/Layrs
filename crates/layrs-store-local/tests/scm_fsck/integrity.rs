@@ -153,12 +153,9 @@ fn metadata_rows_that_contradict_the_store_are_reported() {
     );
     mutate(&root, |connection| {
         connection
-            .execute(
-                "UPDATE stores SET payload_json='{\"storeId\":\"store:wrong\"}'",
-                [],
-            )
+            .execute("UPDATE meta SET store_id='store:wrong'", [])
             .unwrap();
-        connection.execute("INSERT INTO layers(layer_id,space_id,layer_kind,layer_status,payload_json,created_at_ms) VALUES('layer:orphan','space:missing','base','active','{}',0)", []).unwrap();
+        connection.execute("INSERT INTO layers(layer_id,space_id,payload_json) VALUES('layer:orphan','space:missing','{}')", []).unwrap();
         connection.execute(
             "INSERT INTO recovery_operations(
                 recovery_operation_id,idempotency_key,request_digest,worktree_id,operation_id,
@@ -170,7 +167,7 @@ fn metadata_rows_that_contradict_the_store_are_reported() {
         ).unwrap();
         connection
             .execute(
-                "INSERT INTO gc_roots VALUES('pin','pin:missing',?1,0)",
+                "INSERT INTO markers VALUES('marker:orphan','space:a',?1,'{}')",
                 [oid(777)],
             )
             .unwrap();
@@ -195,8 +192,8 @@ fn findings_are_globally_capped_and_truncation_is_counted() {
         for value in 100..120 {
             connection
                 .execute(
-                    "INSERT INTO gc_roots VALUES('pin',?1,?2,0)",
-                    params![format!("pin:{value}"), oid(value)],
+                    "INSERT INTO layers VALUES(?1,'space:missing','{}')",
+                    [format!("layer:{value}")],
                 )
                 .unwrap();
         }

@@ -3,6 +3,7 @@ use crate::scm_v1::schema::{REQUIRED_TABLES, SCHEMA_FINGERPRINT, SCHEMA_VERSION}
 use rusqlite::TransactionBehavior;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -11,29 +12,13 @@ fn test_store_id() -> StoreId {
 }
 
 fn insert_space(connection: &Connection, id: &str) -> rusqlite::Result<usize> {
-    connection.execute("INSERT INTO spaces VALUES (?1, '{}', 0)", [id])
+    connection.execute("INSERT INTO spaces VALUES (?1, '{}')", [id])
 }
 
 fn count_spaces(connection: &Connection) -> u32 {
     connection
         .query_row("SELECT count(*) FROM spaces", [], |row| row.get(0))
         .unwrap()
-}
-
-#[test]
-fn rfc3339_epoch_millis_is_exact_and_offset_independent() {
-    assert_eq!(
-        rfc3339_to_epoch_millis("1970-01-01T00:00:00.1239Z").unwrap(),
-        123
-    );
-    assert_eq!(
-        rfc3339_to_epoch_millis("1969-12-31T23:59:59.9999Z").unwrap(),
-        -1
-    );
-    assert_eq!(
-        rfc3339_to_epoch_millis("1970-01-01T01:00:00.1239+01:00").unwrap(),
-        123
-    );
 }
 
 struct TempDirectory(PathBuf);
@@ -297,7 +282,9 @@ fn metadata_foreign_and_real_schema_tampering_are_refused() {
 
     let index_path = temporary.database("missing-index.sqlite3");
     let index = create_fresh(&index_path, Duration::from_millis(50), &test_store_id()).unwrap();
-    index.execute("DROP INDEX layers_space_idx", []).unwrap();
+    index
+        .execute("DROP INDEX recovery_operations_worktree_idx", [])
+        .unwrap();
     drop(index);
     assert!(matches!(
         open_existing(&index_path, Duration::from_millis(50)),
@@ -306,7 +293,7 @@ fn metadata_foreign_and_real_schema_tampering_are_refused() {
 
     let table_path = temporary.database("missing-table.sqlite3");
     let table = create_fresh(&table_path, Duration::from_millis(50), &test_store_id()).unwrap();
-    table.execute("DROP TABLE gc_roots", []).unwrap();
+    table.execute("DROP TABLE products", []).unwrap();
     drop(table);
     assert!(matches!(
         open_existing(&table_path, Duration::from_millis(50)),
@@ -326,8 +313,7 @@ fn metadata_foreign_and_real_schema_tampering_are_refused() {
                  CREATE TABLE applied_transactions (
                      transaction_key BLOB PRIMARY KEY,
                      request_digest BLOB NOT NULL,
-                     receipt BLOB NOT NULL,
-                     applied_at_ms INTEGER NOT NULL
+                     receipt BLOB NOT NULL
                  ) STRICT, WITHOUT ROWID;",
         )
         .unwrap();
@@ -387,7 +373,7 @@ fn a_writer_never_replays_a_planted_journal_nor_writes_through_a_link() {
         assert_eq!(mode, "delete");
         plain.pragma_update(None, "synchronous", "OFF").unwrap();
         plain
-            .execute_batch("BEGIN; DELETE FROM stores; PRAGMA user_version = 99;")
+            .execute_batch("BEGIN; DELETE FROM meta; PRAGMA user_version = 99;")
             .unwrap();
         let planted = fs::read(sidecar_path(&copy, "-journal")).unwrap();
         plain.execute_batch("ROLLBACK").unwrap();
@@ -429,10 +415,10 @@ fn a_writer_never_replays_a_planted_journal_nor_writes_through_a_link() {
     fs::write(sidecar_path(&control, "-journal"), &planted).unwrap();
     {
         let plain = Connection::open(&control).unwrap();
-        let stores: i64 = plain
-            .query_row("SELECT count(*) FROM stores", [], |row| row.get(0))
+        let meta: i64 = plain
+            .query_row("SELECT count(*) FROM meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(stores, 1);
+        assert_eq!(meta, 1);
     }
     assert_eq!(header(&control), (1, 1));
 }

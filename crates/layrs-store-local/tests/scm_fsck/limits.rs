@@ -6,7 +6,7 @@ fn invalid_core_payload_never_yields_a_projection_rebuild_action() {
     initialize(&root);
     mutate(&root, |connection| {
         connection.execute(
-            "INSERT INTO layers(layer_id,space_id,layer_kind,layer_status,payload_json,created_at_ms) VALUES('layer:invalid','space:missing','base','active','{}',0)",
+            "INSERT INTO layers(layer_id,space_id,payload_json) VALUES('layer:invalid','space:missing','{}')",
             [],
         ).unwrap();
     });
@@ -40,8 +40,8 @@ fn uncheckpointed_wal_and_hostile_row_volume_are_bounded_reports() {
         for value in 0..100 {
             connection
                 .execute(
-                    "INSERT INTO gc_roots VALUES('pin',?1,?2,0)",
-                    params![format!("pin:{value}"), oid(10_000 + value)],
+                    "INSERT INTO marker_proofs VALUES('marker:missing',?1,?2)",
+                    params![format!("proof:{value}"), value],
                 )
                 .unwrap();
         }
@@ -107,37 +107,18 @@ fn oversized_format_is_bounded_before_read_and_fsck_is_read_only() {
 }
 
 #[test]
-fn oversized_store_payload_is_rejected_before_sqlite_string_extraction() {
-    let root = TestRoot::new("bounded-store-payload");
-    initialize(&root);
-    mutate(&root, |connection| {
-        connection.execute(
-            "UPDATE stores SET payload_json=json_object('storeId','store:fsck','padding',printf('%.*c',?1,'x'))",
-            [17 * 1024 * 1024_u64],
-        ).unwrap();
-    });
-    let database_len = fs::metadata(root.database()).unwrap().len();
-    let report = fsck_existing(root.path(), FsckOptions { max_findings: 1 }).unwrap();
-    assert_eq!(report.findings[0].code, FsckFindingCode::WorkBudgetExceeded);
-    assert!(report.is_truncated());
-    assert_eq!(fs::metadata(root.database()).unwrap().len(), database_len);
-    assert!(!PathBuf::from(format!("{}-wal", root.database().display())).exists());
-    assert!(!PathBuf::from(format!("{}-shm", root.database().display())).exists());
-}
-
-#[test]
 fn oversized_entity_payload_reserves_budget_finding_when_cap_is_full() {
     let root = TestRoot::new("bounded-entity-payload");
     initialize(&root);
     mutate(&root, |connection| {
         connection
             .execute(
-                "INSERT INTO gc_roots VALUES('pin','pin:missing',?1,0)",
-                [oid(90_000)],
+                "INSERT INTO marker_proofs VALUES('marker:missing','proof:missing',0)",
+                [],
             )
             .unwrap();
         connection.execute(
-            "INSERT INTO spaces(space_id,payload_json,created_at_ms) VALUES('space:huge',json_object('schemaVersion','layrs.space.v1','spaceId','space:huge','name','Huge','createdAt','1970-01-01T00:00:00Z','metadata',json_array(json_object('key','padding','value',printf('%.*c',?1,'x')))),0)",
+            "INSERT INTO spaces(space_id,payload_json) VALUES('space:huge',json_object('schemaVersion','layrs.space.v1','spaceId','space:huge','name','Huge','createdAt','1970-01-01T00:00:00Z','metadata',json_array(json_object('key','padding','value',printf('%.*c',?1,'x')))))",
             [17 * 1024 * 1024_u64],
         ).unwrap();
     });

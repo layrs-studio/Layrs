@@ -465,7 +465,7 @@ impl Context<'_> {
             (
                 "release_publications",
                 "release_publication_id",
-                "operation_id",
+                "json_extract(payload_json,'$.operationId')",
                 "operations",
                 "operation_id",
             ),
@@ -1034,14 +1034,10 @@ impl Context<'_> {
                 }
             }
         }
-        for (table, sql) in [
-            ("object_pins", "SELECT object_id FROM object_pins"),
-            ("gc_roots", "SELECT object_id FROM gc_roots"),
-            (
-                "recovery_paths",
-                "SELECT expected_object_id FROM recovery_paths WHERE expected_object_id IS NOT NULL",
-            ),
-        ] {
+        for (table, sql) in [(
+            "recovery_paths",
+            "SELECT expected_object_id FROM recovery_paths WHERE expected_object_id IS NOT NULL",
+        )] {
             for id in query_strings_no_param(self.connection, sql)? {
                 if !self.consume_cpu(1) {
                     return Ok(());

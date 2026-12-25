@@ -58,6 +58,7 @@ fn gc_tree_file_closure_retains_every_manifest_and_all_chunks() {
         false,
     )])
     .unwrap();
+    let step = Step::new(Vec::new(), tree.id().clone()).unwrap();
     let objects = vec![
         CanonicalObject::ChunkRaw(whole),
         CanonicalObject::ChunkRaw(left),
@@ -65,81 +66,22 @@ fn gc_tree_file_closure_retains_every_manifest_and_all_chunks() {
         CanonicalObject::FileManifest(one),
         CanonicalObject::FileManifest(two),
         CanonicalObject::Tree(tree.clone()),
+        CanonicalObject::Step(step.clone()),
     ];
-    plant(&root, objects.clone(), Vec::new());
-    mutate(&root, |connection| {
-        connection
-            .execute(
-                "INSERT INTO object_pins VALUES('pin:tree',?1,'test',NULL,0)",
-                [tree.id().as_str()],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO gc_roots VALUES('pin','pin:tree',?1,0)",
-                [tree.id().as_str()],
-            )
-            .unwrap();
-    });
+    plant(
+        &root,
+        objects.clone(),
+        vec![EntityRecord::StepObservation(observation(
+            "observation:tree",
+            &step,
+            None,
+        ))],
+    );
     let report = audit(&root);
     assert!(report.gc_reachability.unreachable_objects.is_empty());
     assert_eq!(
         report.gc_reachability.reachable_objects,
         objects.len() as u64
-    );
-}
-
-#[test]
-fn a_root_row_no_metadata_explains_is_invalid_and_retains_nothing() {
-    let root = TestRoot::new("gc-substitute-root");
-    initialize(&root);
-    let kept = Chunk::new(b"pinned".to_vec()).unwrap();
-    let substitute = Chunk::new(b"not the pinned object".to_vec()).unwrap();
-    plant(
-        &root,
-        vec![
-            CanonicalObject::ChunkRaw(kept.clone()),
-            CanonicalObject::ChunkRaw(substitute.clone()),
-        ],
-        Vec::new(),
-    );
-    let set_root = |object: &Chunk| {
-        mutate(&root, |connection| {
-            connection.execute("DELETE FROM gc_roots", []).unwrap();
-            connection
-                .execute(
-                    "INSERT INTO gc_roots VALUES('pin','pin:kept',?1,0)",
-                    [object.id().as_str()],
-                )
-                .unwrap();
-        });
-    };
-    mutate(&root, |connection| {
-        connection
-            .execute(
-                "INSERT INTO object_pins VALUES('pin:kept',?1,'test',NULL,0)",
-                [kept.id().as_str()],
-            )
-            .unwrap();
-    });
-    set_root(&substitute);
-    let report = audit(&root);
-    for object in [&kept, &substitute] {
-        assert!(report.findings.iter().any(|finding| {
-            finding.code == FsckFindingCode::GcRootInvalid
-                && finding.object_id.as_deref() == Some(object.id().as_str())
-        }));
-    }
-    assert_eq!(report.gc_reachability.roots, 0);
-    assert_eq!(report.gc_reachability.reachable_objects, 0);
-
-    set_root(&kept);
-    let report = audit(&root);
-    assert_no_invalid_root(&report);
-    assert_eq!(report.gc_reachability.roots, 1);
-    assert_eq!(
-        report.gc_reachability.unreachable_objects,
-        [substitute.id().to_string()]
     );
 }
 
@@ -184,7 +126,7 @@ fn an_operation_retains_its_view_and_every_rewritten_step() {
 }
 
 #[test]
-fn worktree_roots_active_view_base_step_and_materialized_tree_outside_heads() {
+fn a_worktree_retains_its_view_base_step_and_materialized_tree() {
     let root = TestRoot::new("gc-worktree-state");
     initialize(&root);
     let space = space("space:worktree-gc");
@@ -229,31 +171,8 @@ fn worktree_roots_active_view_base_step_and_materialized_tree_outside_heads() {
             EntityRecord::Worktree(worktree),
         ],
     );
-    let missing_roots = || {
-        audit(&root)
-            .findings
-            .into_iter()
-            .filter(|finding| finding.code == FsckFindingCode::GcRootInvalid)
-            .count()
-    };
-    assert_eq!(missing_roots(), 3);
-    mutate(&root, |connection| {
-        for object in [
-            view.id().as_str(),
-            base_step.id().as_str(),
-            tree.id().as_str(),
-        ] {
-            connection
-                .execute(
-                    "INSERT INTO gc_roots VALUES('worktree',?1,?2,0)",
-                    params![worktree_id.as_str(), object],
-                )
-                .unwrap();
-        }
-    });
     let report = audit(&root);
     assert_no_invalid_root(&report);
-    assert_eq!(report.gc_reachability.roots, 3);
     assert_eq!(report.gc_reachability.reachable_objects, 3);
     assert!(report.gc_reachability.unreachable_objects.is_empty());
 }

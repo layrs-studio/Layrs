@@ -33,13 +33,10 @@ fn fresh_bootstrap_publishes_canonical_ready_marker_and_layout() {
 
     assert_eq!(opened.store_id(), &store_id);
     let connection = Connection::open(layout.sqlite_path()).unwrap();
-    let (stored_id, payload): (String, String) = connection
-        .query_row("SELECT store_id, payload_json FROM stores", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
+    let stored_id: String = connection
+        .query_row("SELECT store_id FROM meta", [], |row| row.get(0))
         .unwrap();
     assert_eq!(stored_id, store_id.as_str());
-    assert_eq!(payload, format!(r#"{{"storeId":"{}"}}"#, store_id.as_str()));
     drop(connection);
     assert!(layout.objects_dir().is_dir());
     assert!(layout.staging_dir().is_dir());
@@ -66,60 +63,30 @@ fn fresh_bootstrap_publishes_canonical_ready_marker_and_layout() {
 }
 
 #[test]
-fn ready_opens_and_writer_boundary_require_exact_format_store_identity_without_mutation() {
-    let payload_root = unique_root("identity-payload");
-    let payload_id = store_id("identity-payload");
-    drop(init(&payload_root, payload_id.clone()).unwrap());
-    let connection = Connection::open(payload_root.join("metadata/layrs.sqlite3")).unwrap();
-    connection
-        .execute(
-            r#"UPDATE stores SET payload_json='{"storeId":"store:replacement"}'"#,
-            [],
-        )
-        .unwrap();
-    checkpoint(&connection);
-    drop(connection);
-    let before = snapshot(&payload_root);
-    assert!(open(&payload_root).is_err());
-    assert_snapshot_eq(&snapshot(&payload_root), &before);
-    cleanup(&payload_root);
+fn a_database_of_another_store_is_refused_without_mutation() {
+    let root = unique_root("identity");
+    drop(init(&root, store_id("identity")).unwrap());
+    let database = root.join("metadata/layrs.sqlite3");
+    let set_store = |id: &str| {
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute("UPDATE meta SET store_id=?1", [id])
+            .unwrap();
+        checkpoint(&connection);
+    };
+    set_store("store:replacement");
+    let before = snapshot(&root);
+    assert!(open(&root).is_err());
+    assert!(open_exclusive(&root).is_err());
+    assert_snapshot_eq(&snapshot(&root), &before);
 
-    let replacement_root = unique_root("identity-replacement");
-    let replacement_id = store_id("identity-replacement");
-    drop(init(&replacement_root, replacement_id).unwrap());
-    let connection = Connection::open(replacement_root.join("metadata/layrs.sqlite3")).unwrap();
-    connection.execute("DELETE FROM stores", []).unwrap();
-    connection
-        .execute(
-            r#"INSERT INTO stores(store_id, payload_json, created_at_ms)
-             VALUES ('store:replacement', '{"storeId":"store:replacement"}', 0)"#,
-            [],
-        )
-        .unwrap();
-    checkpoint(&connection);
-    drop(connection);
-    let before = snapshot(&replacement_root);
-    assert!(open_exclusive(&replacement_root).is_err());
-    assert_snapshot_eq(&snapshot(&replacement_root), &before);
-    cleanup(&replacement_root);
-
-    let extra_root = unique_root("identity-extra");
-    let extra_id = store_id("identity-extra");
-    drop(init(&extra_root, extra_id).unwrap());
-    let mut exclusive = open_exclusive(&extra_root).unwrap();
-    let connection = Connection::open(extra_root.join("metadata/layrs.sqlite3")).unwrap();
-    connection
-        .execute(
-            r#"INSERT INTO stores(store_id, payload_json, created_at_ms)
-             VALUES ('store:extra', '{"storeId":"store:extra"}', 0)"#,
-            [],
-        )
-        .unwrap();
-    checkpoint(&connection);
-    drop(connection);
+    // Replaced under an open writer.
+    set_store(store_id("identity").as_str());
+    let mut exclusive = open_exclusive(&root).unwrap();
+    set_store("store:replacement");
     assert!(NativeRecovery::new(&mut exclusive).is_err());
     drop(exclusive);
-    cleanup(&extra_root);
+    cleanup(&root);
 }
 
 #[test]

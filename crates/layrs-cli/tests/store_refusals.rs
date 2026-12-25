@@ -75,7 +75,10 @@ fn doctor_says_how_to_check_a_store_a_killed_command_left() {
     let kept = [root.join("database"), root.join("log")];
     let connection = rusqlite::Connection::open(&database).unwrap();
     connection
-        .execute_batch("UPDATE meta SET created_at_ms = created_at_ms + 1")
+        .execute_batch(
+            "BEGIN; UPDATE history_clock SET next_sequence = next_sequence + 1;
+             UPDATE history_clock SET next_sequence = next_sequence - 1; COMMIT",
+        )
         .unwrap();
     fs::copy(&database, &kept[0]).unwrap();
     fs::copy(&log, &kept[1]).unwrap();

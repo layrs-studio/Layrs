@@ -3,14 +3,7 @@ CREATE TABLE meta (
     magic TEXT NOT NULL CHECK (length(magic) > 0),
     schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
     schema_checksum TEXT NOT NULL CHECK (length(schema_checksum) = 64),
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0)
-) STRICT;
-
-CREATE TABLE migrations (
-    version INTEGER PRIMARY KEY CHECK (version >= 1),
-    name TEXT NOT NULL UNIQUE CHECK (length(name) > 0),
-    checksum TEXT NOT NULL CHECK (length(checksum) = 64),
-    applied_at_ms INTEGER NOT NULL CHECK (applied_at_ms >= 0)
+    store_id TEXT NOT NULL CHECK (length(store_id) > 0 AND instr(store_id, char(0)) = 0)
 ) STRICT;
 
 -- Replay receipts. The request digest is its 32 bytes; the receipt is a
@@ -31,37 +24,22 @@ CREATE TABLE applied_transactions (
         )
     ),
     request_digest BLOB NOT NULL CHECK (length(request_digest) = 32),
-    receipt BLOB NOT NULL CHECK (length(receipt) BETWEEN 14 AND 50),
-    applied_at_ms INTEGER NOT NULL CHECK (applied_at_ms >= 0)
+    receipt BLOB NOT NULL CHECK (length(receipt) BETWEEN 14 AND 50)
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE stores (
-    store_id TEXT PRIMARY KEY CHECK (length(store_id) > 0 AND instr(store_id, char(0)) = 0),
-    payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0)
-) STRICT;
-
+-- Mutable entities: the canonical JSON, and in columns of their own the fields
+-- a query or a foreign key needs (scm_v1/entity_tables.rs).
 CREATE TABLE spaces (
     space_id TEXT PRIMARY KEY CHECK (length(space_id) > 0 AND instr(space_id, char(0)) = 0),
-    payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0)
+    payload_json TEXT NOT NULL CHECK (json_valid(payload_json))
 ) STRICT;
 
 CREATE TABLE layers (
     layer_id TEXT PRIMARY KEY CHECK (length(layer_id) > 0 AND instr(layer_id, char(0)) = 0),
     space_id TEXT NOT NULL,
-    layer_kind TEXT NOT NULL CHECK (layer_kind IN (
-        'base', 'exploration', 'proposal', 'automated_result',
-        'release_candidate', 'published'
-    )),
-    layer_status TEXT NOT NULL CHECK (layer_status IN ('draft', 'active', 'archived', 'superseded')),
     payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-    UNIQUE (layer_id, space_id),
     FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE
 ) STRICT;
-
-CREATE INDEX layers_space_idx ON layers(space_id, layer_id);
 
 CREATE TABLE layer_parents (
     layer_id TEXT NOT NULL,
@@ -75,8 +53,6 @@ CREATE TABLE layer_parents (
         DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
 
-CREATE INDEX layer_parents_parent_idx ON layer_parents(parent_layer_id);
-
 -- One row per pack, written by the transaction of the batch that published
 -- it. A pack file without a row is never present to any reader; a registered
 -- pack whose metadata blake3 differs from index_digest is corruption.
@@ -89,11 +65,7 @@ CREATE TABLE cas_packs (
     name TEXT NOT NULL UNIQUE CHECK (length(name) = 41 AND name GLOB 'pack-*.lp2'),
     index_digest BLOB NOT NULL CHECK (length(index_digest) = 32),
     entries INTEGER NOT NULL CHECK (entries >= 0),
-    stored_inline INTEGER NOT NULL CHECK (stored_inline IN (0, 1)),
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-    -- Reserved for exact repair: when a pack proven unrecoverable was
-    -- declared lost. Never set.
-    lost_at_ms INTEGER CHECK (lost_at_ms IS NULL OR lost_at_ms >= 0)
+    stored_inline INTEGER NOT NULL CHECK (stored_inline IN (0, 1))
 ) STRICT;
 
 -- A small pack registered inline: its whole image, byte for byte what its
@@ -150,33 +122,20 @@ CREATE TABLE space_loose_admissions (
 
 CREATE TABLE worktrees (
     worktree_id TEXT PRIMARY KEY CHECK (length(worktree_id) > 0),
-    store_id TEXT NOT NULL,
     space_id TEXT NOT NULL,
     active_operation_id TEXT NOT NULL,
-    checkout_root TEXT NOT NULL CHECK (length(checkout_root) > 0),
     filesystem_identity TEXT NOT NULL CHECK (length(filesystem_identity) > 0),
     payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-    UNIQUE (worktree_id, space_id),
-    FOREIGN KEY (store_id) REFERENCES stores(store_id) ON DELETE RESTRICT,
     FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE
 ) STRICT;
-
-CREATE INDEX worktrees_space_idx ON worktrees(space_id, worktree_id);
 
 CREATE TABLE markers (
     marker_id TEXT PRIMARY KEY CHECK (length(marker_id) > 0),
     space_id TEXT NOT NULL,
     target_step_id TEXT NOT NULL,
-    marker_kind TEXT NOT NULL CHECK (marker_kind IN (
-        'checkpoint', 'milestone', 'decision', 'baseline', 'custom'
-    )),
-    created_at TEXT NOT NULL,
     payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
     FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE
 ) STRICT;
-
-CREATE INDEX markers_space_target_idx ON markers(space_id, target_step_id);
 
 CREATE TABLE marker_proofs (
     marker_id TEXT NOT NULL,
@@ -191,13 +150,9 @@ CREATE TABLE releases (
     release_id TEXT PRIMARY KEY CHECK (length(release_id) > 0),
     space_id TEXT NOT NULL,
     target_step_id TEXT NOT NULL,
-    version TEXT NOT NULL CHECK (length(version) > 0),
-    created_at TEXT NOT NULL,
     payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
     FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE
 ) STRICT;
-
-CREATE INDEX releases_space_target_idx ON releases(space_id, target_step_id);
 
 CREATE TABLE release_proofs (
     release_id TEXT NOT NULL,
@@ -212,15 +167,10 @@ CREATE TABLE release_publications (
     release_publication_id TEXT PRIMARY KEY CHECK (length(release_publication_id) > 0),
     release_id TEXT NOT NULL,
     space_id TEXT NOT NULL,
-    operation_id TEXT,
-    published_at TEXT NOT NULL,
     payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
     FOREIGN KEY (release_id) REFERENCES releases(release_id) ON DELETE CASCADE,
     FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE
 ) STRICT;
-
-CREATE INDEX release_publications_release_idx
-ON release_publications(release_id, published_at);
 
 CREATE TABLE current_repository_views (
     space_id TEXT PRIMARY KEY,
@@ -239,8 +189,6 @@ CREATE TABLE operation_heads (
     UNIQUE (space_id, operation_id),
     FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE
 ) STRICT;
-
-CREATE INDEX operation_heads_operation_idx ON operation_heads(operation_id);
 
 CREATE TABLE recovery_operations (
     recovery_operation_id TEXT PRIMARY KEY CHECK (length(recovery_operation_id) > 0),
@@ -314,47 +262,10 @@ CREATE INDEX materialization_leases_expiry_idx ON materialization_leases(expires
 CREATE UNIQUE INDEX materialization_leases_owner_resource_idx
 ON materialization_leases(recovery_operation_id, owner_token, worktree_id, resource_key);
 
-CREATE TABLE sync_cursors (
-    space_id TEXT NOT NULL,
-    remote_id TEXT NOT NULL CHECK (length(remote_id) > 0),
-    cursor TEXT NOT NULL,
-    generation INTEGER NOT NULL CHECK (generation >= 0),
-    updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0),
-    PRIMARY KEY (space_id, remote_id),
-    FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE
-) STRICT;
-
-CREATE TABLE object_pins (
-    pin_id TEXT PRIMARY KEY CHECK (length(pin_id) > 0),
-    object_id TEXT NOT NULL,
-    reason TEXT NOT NULL CHECK (length(reason) > 0),
-    expires_at_ms INTEGER,
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-    -- object_id is checked by fsck: objects have no SQL row.
-    CHECK (expires_at_ms IS NULL OR expires_at_ms > created_at_ms)
-) STRICT;
-
-CREATE INDEX object_pins_object_idx ON object_pins(object_id, expires_at_ms);
-
-CREATE TABLE gc_roots (
-    root_kind TEXT NOT NULL CHECK (root_kind IN (
-        'current_view', 'operation_head', 'retained_operation', 'worktree',
-        'marker', 'release', 'observation', 'pin', 'product'
-    )),
-    root_id TEXT NOT NULL CHECK (length(root_id) > 0),
-    object_id TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-    -- object_id is checked by fsck: objects have no SQL row.
-    PRIMARY KEY (root_kind, root_id, object_id)
-) STRICT, WITHOUT ROWID;
-
-CREATE INDEX gc_roots_object_idx ON gc_roots(object_id);
-
 CREATE TABLE products (
     product_object_id TEXT PRIMARY KEY,
     product_id TEXT NOT NULL CHECK(length(product_id) > 0)
 ) STRICT;
-CREATE INDEX products_logical_id_idx ON products(product_id, product_object_id);
 
 -- Operations and StepObservations are records of the packs; their sequence
 -- comes from this clock, moved by compare-and-set in the transaction that

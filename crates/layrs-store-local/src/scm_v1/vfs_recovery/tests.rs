@@ -18,7 +18,7 @@ fn insert_receipt(
 ) {
     connection
         .execute(
-            "INSERT INTO applied_transactions(transaction_key,request_digest,receipt,applied_at_ms) VALUES(?1,?2,?3,0)",
+            "INSERT INTO applied_transactions(transaction_key,request_digest,receipt) VALUES(?1,?2,?3)",
             rusqlite::params![receipt_key(transaction_id), digest_bytes(request_digest), receipt.to_bytes()],
         )
         .unwrap();

@@ -144,7 +144,8 @@ fn a_layer_row_its_payload_disagrees_with_is_corruption() {
     let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
     connection
         .execute(
-            "UPDATE layers SET layer_kind = 'automated_result' WHERE layer_id = ?1",
+            "UPDATE layers SET payload_json = json_set(payload_json, '$.spaceId', 'space:other')
+              WHERE layer_id = ?1",
             [fixture.layer.id().as_str()],
         )
         .unwrap();
