@@ -217,9 +217,10 @@ impl<'w> DirectWrite<'w> {
             let folder = &folders[directory];
             folder.verify_path_identity()?;
             if new.leaf.rename_to(folder, name.as_ref())? {
-                return Err(error(
-                    "checkout path appeared during materialization: the folder is partly updated",
-                ));
+                return Err(error(format!(
+                    "{path} appeared while this operation wrote it: the folder is partly \
+                     updated. Move it elsewhere, then run the operation again"
+                )));
             }
         }
         Ok(())

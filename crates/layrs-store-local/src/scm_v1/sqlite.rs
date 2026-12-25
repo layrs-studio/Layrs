@@ -195,8 +195,6 @@ pub fn open_read_only(path: &Path, busy_timeout: Duration) -> Result<Connection>
     verify_persistent_wal(path)?;
     connection.pragma_update(None, "mmap_size", MMAP_BYTES)?;
     validate_schema_once(&connection, path)?;
-    let synchronous: u32 = connection.pragma_query_value(None, "synchronous", |row| row.get(0))?;
-    require_pragma("synchronous", "2", synchronous.to_string())?;
     Ok(connection)
 }
 

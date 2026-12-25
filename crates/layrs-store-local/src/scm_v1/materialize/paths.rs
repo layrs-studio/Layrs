@@ -229,7 +229,8 @@ impl<'a> Change<'a> {
             }
         }
         if !edited.is_empty() {
-            return Err(would_overwrite(&edited));
+            let untracked = edited.iter().any(|path| self.before_at(path).is_none());
+            return Err(would_overwrite(&edited, untracked));
         }
         self.paths
             .retain(|path| written.binary_search(path).is_err());
@@ -348,14 +349,22 @@ fn folders(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/').map(move |(end, _)| &path[..end])
 }
 
-fn would_overwrite(edited: &[&str]) -> io::Error {
+/// `untracked` when a file that no Step holds is among them: a capture takes it
+/// only if it is not ignored.
+fn would_overwrite(edited: &[&str], untracked: bool) -> io::Error {
     const NAMED: usize = 5;
     let mut names = edited[..edited.len().min(NAMED)].join(", ");
     if edited.len() > NAMED {
         names.push_str(&format!(" and {} more", edited.len() - NAMED));
     }
+    let ignored = if untracked {
+        ", and move an ignored file elsewhere"
+    } else {
+        ""
+    };
     error(format!(
-        "local changes to paths this operation writes would be overwritten: {names}. {KEEP_THEM}"
+        "local changes to paths this operation writes would be overwritten: {names}. \
+         {KEEP_THEM}{ignored}"
     ))
 }
 

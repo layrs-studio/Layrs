@@ -148,7 +148,7 @@ impl Replacing<'_> {
         staging::check_installed(&write.change, staged, checkout, root, &mut || {
             self.lease.tick()
         })?
-        .ok_or_else(|| error("checkout changed during materialization; backup retained"))
+        .ok_or_else(|| changed_meanwhile("the checkout"))
     }
 
     /// Moves every original into the attempt folder, before any new folder or
@@ -172,37 +172,33 @@ impl Replacing<'_> {
                 let (parent, _) = self.checkout.existing_parent(Path::new(path))?;
                 parents.insert(directory, parent);
             }
-            self.move_original(&parents[directory], name, index, content)?;
+            if !self.move_original(&parents[directory], name, index, content)? {
+                return Err(changed_meanwhile(path));
+            }
             self.write.faults.check(MaterializationPoint::AfterBackup)?;
         }
         self.moves_durable(&mut parents)
     }
 
+    /// Whether the original held `content`, before its move and after it.
     fn move_original(
         &mut self,
         parent: &PinnedDirectory,
         name: &str,
         index: usize,
         content: &CheckoutProjectionContent,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         parent.verify_path_identity()?;
         let original = parent.open_leaf(name.as_ref())?;
         let mut tick = || self.lease.tick();
         if !matches_content(Some(&original), Some(content), &mut tick)? {
-            return Err(error(
-                "checkout leaf changed before replacement; original retained",
-            ));
+            return Ok(false);
         }
         let backup = format!("old-{index}");
         if original.rename_to(&self.attempt.folder, backup.as_ref())? {
             return Err(error("backup already exists"));
         }
-        if !self.attempt.seal(backup, content, &mut tick)? {
-            return Err(error(
-                "checkout leaf changed during backup; moved entry retained",
-            ));
-        }
-        Ok(())
+        self.attempt.seal(backup, content, &mut tick)
     }
 
     /// The attempt folder first: an original's new name is durable before the
@@ -235,9 +231,7 @@ impl Replacing<'_> {
                 let folder = &folders[directory];
                 folder.verify_path_identity()?;
                 if new.leaf.rename_to(folder, name.as_ref())? {
-                    return Err(error(
-                        "checkout path appeared during materialization; original backup retained",
-                    ));
+                    return Err(changed_meanwhile(path));
                 }
             }
             self.write.faults.check(MaterializationPoint::AfterPath)?;
@@ -275,6 +269,13 @@ impl Replacing<'_> {
         let _ = marker.unlink();
         flushed
     }
+}
+
+/// The journal is pending: nothing else runs before the recovery.
+fn changed_meanwhile(what: &str) -> io::Error {
+    error(format!(
+        "{what} changed while this operation wrote it: run `layrs recover`"
+    ))
 }
 
 fn sync_all(folders: &BTreeMap<&str, PinnedDirectory>) -> io::Result<()> {
