@@ -31,7 +31,7 @@ export async function signInWithDeviceCode(page: Page, fixture: Fixture) {
 }
 
 /**
- * Connects the open project through the top-bar panel and the P02 flow: address,
+ * Connects the open project through the top-bar panel and the connection flow: address,
  * enterprise CA in the advanced step, device code approved out of band, then the
  * automatic check. Returns to the project page.
  */

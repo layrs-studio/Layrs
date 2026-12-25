@@ -16,7 +16,7 @@ import {
 } from "../../packages/ui/src/collab/model";
 import { exactReviewVersion } from "../../packages/ui/src/native-review-context";
 
-// Pure presentation rules of the collaboration pages (P06–P14). Fictional data only.
+// Pure presentation rules of the collaboration pages. Fictional data only.
 const head = `blake3:${"a".repeat(64)}`;
 const second = `blake3:${"b".repeat(64)}`;
 const bootstrap = {
