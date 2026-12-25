@@ -65,7 +65,7 @@ export function policySetId(set: PolicySet) {
   return objectId("layrs.sync.v3/policy-set", canonicalBytes({ schemaVersion: set.schemaVersion, spaceId: set.spaceId, policyVersions: set.policyVersions }));
 }
 
-export function productObjectId(product: Json) {
+function productObjectId(product: Json) {
   const identity = { ...product };
   delete identity.productObjectId;
   return objectId("layrs-product-v1", canonicalBytes(identity));
@@ -102,7 +102,7 @@ function checkedBootstrap(value: unknown, spaceId: string): Bootstrap {
 }
 
 /** Closed rules documents only: the same bounds the server enforces. */
-export function checkedRules(value: unknown) {
+function checkedRules(value: unknown) {
   const bytes = canonicalBytes(value);
   if (!bytes.length || bytes.length > MAX_RULES) fail("Le document de règles dépasse 64 Kio ou est vide.");
   const rules = object(value);

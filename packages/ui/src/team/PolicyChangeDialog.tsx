@@ -28,7 +28,7 @@ type NativeIntent = PolicyPreview & {
 const uncertainInMemory = new Set<string>();
 
 /** Only non-secret identity fields; no policy document, preview, or token is stored. */
-export function policyUncertaintyKey(preview: PolicyPreview): string | null {
+function policyUncertaintyKey(preview: PolicyPreview): string | null {
   const native = preview as NativeIntent;
   const request = native.request;
   if (!native.origin || !native.principalId || !native.worktreeId || !request?.clientId || !request.idempotencyKey || !request.requestDigest)

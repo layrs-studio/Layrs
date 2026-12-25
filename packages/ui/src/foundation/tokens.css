@@ -49,10 +49,8 @@
 
   /* Diff */
   --diff-add-bg: rgb(34 197 94 / 0.1);
-  --diff-add-line: rgb(34 197 94 / 0.2);
   --diff-add-text: #86efac;
   --diff-del-bg: rgb(244 63 94 / 0.1);
-  --diff-del-line: rgb(244 63 94 / 0.2);
   --diff-del-text: #fda4af;
   --diff-gutter: #6f6a74;
 
@@ -133,10 +131,8 @@
   --info-soft: rgb(95 90 99 / 0.08);
 
   --diff-add-bg: rgb(34 197 94 / 0.1);
-  --diff-add-line: rgb(34 197 94 / 0.22);
   --diff-add-text: #166534;
   --diff-del-bg: rgb(244 63 94 / 0.08);
-  --diff-del-line: rgb(244 63 94 / 0.2);
   --diff-del-text: #9f1239;
   --diff-gutter: #8a858e;
 

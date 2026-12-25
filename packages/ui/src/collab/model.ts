@@ -138,7 +138,7 @@ export function decisionSummary(state: DecisionState | undefined): { label: stri
   return { label: "En attente d’approbation", tone: "info", detail: counts };
 }
 
-export const decisionActions = ["approve", "request_changes"];
+const decisionActions = ["approve", "request_changes"];
 
 export function actionVerb(action: string) {
   switch (action) {

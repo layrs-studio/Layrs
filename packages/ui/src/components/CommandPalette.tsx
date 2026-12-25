@@ -21,7 +21,7 @@ function normalize(value: string) {
     .toLowerCase();
 }
 
-export function filterCommands(commands: Command[], query: string) {
+function filterCommands(commands: Command[], query: string) {
   const terms = normalize(query).split(/\s+/).filter(Boolean);
   if (!terms.length) return commands;
   return commands.filter((command) => {

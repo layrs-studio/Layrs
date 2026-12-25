@@ -28,8 +28,7 @@ export function LimitedFiles() {
       />
       <ProjectionSelection />
       <OfflineFiles />
-      {/* Shared file list, redesigned with the collaboration components. */}
-      <div className="layrs-legacy">
+      <div className="layrs-plain-panel">
         <NativeProjectFiles
           scope={`${workspace.root}:${data?.identity.principalId || ""}`}
           snapshot={files}

@@ -5,7 +5,7 @@ export type ProposalDraftScope = ReviewDraftIdentity & ProposalTarget & { spaceI
 export type ProposalDraftInput = { title: string; layerId: string; stepId: string; participants: string };
 export type ProposalDraft = LocalDraft<ProposalDraftInput>;
 export const PROPOSAL_DRAFT_STORAGE_KEY = "layrs.review-proposal-drafts.v1";
-export function proposalDraftScope(value: ProposalDraftScope): ProposalDraftScope {
+function proposalDraftScope(value: ProposalDraftScope): ProposalDraftScope {
   if ((value.reviewId === null && value.expectedVersion !== 0) || (value.reviewId !== null && (typeof value.reviewId !== "string" || value.reviewId.length > 256 || !/^review:[A-Za-z0-9:._-]+$/.test(value.reviewId) || !Number.isSafeInteger(value.expectedVersion) || value.expectedVersion < 1 || value.expectedVersion > 10000))) throw new Error("Cible de proposition invalide.");
   const identity = draftIdentityScope(value);
   return { origin: identity.origin, principalId: identity.principalId, spaceId: identity.spaceId, reviewId: value.reviewId, expectedVersion: value.expectedVersion };

@@ -15,7 +15,7 @@ import { useScopedTasks } from "./useScopedTasks";
 
 const PAGE_SIZE = 50;
 
-export function runTone(presentation: NativeRunPresentation): Tone {
+function runTone(presentation: NativeRunPresentation): Tone {
   if (presentation.state === "completed") return presentation.label === "Réussi" ? "success" : "danger";
   if (presentation.state === "cancelled" || presentation.state === "unknown") return "warning";
   if (presentation.state === "expired") return "warning";

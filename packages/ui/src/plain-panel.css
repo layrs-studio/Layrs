@@ -1,25 +1,21 @@
-/*
- * Transitional skin for panels that predate the redesign and are embedded in
- * the new pages until their own lot rebuilds them. Scoped to `.layrs-legacy`.
- * Delete each rule once no embedded panel needs it.
- */
-.layrs-legacy {
+/* Skin of a panel written with bare HTML controls instead of the components. */
+.layrs-plain-panel {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
   color: var(--text);
 }
 
-.layrs-legacy h2 {
+.layrs-plain-panel h2 {
   margin: var(--space-4) 0 var(--space-2);
   font-size: var(--text-lg);
 }
 
-.layrs-legacy p {
+.layrs-plain-panel p {
   margin: var(--space-1) 0;
 }
 
-.layrs-legacy label {
+.layrs-plain-panel label {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -29,8 +25,8 @@
   font-weight: 550;
 }
 
-.layrs-legacy input:not([type="checkbox"]):not([type="radio"]),
-.layrs-legacy select {
+.layrs-plain-panel input:not([type="checkbox"]):not([type="radio"]),
+.layrs-plain-panel select {
   min-width: 0;
   min-height: var(--control-height);
   padding: var(--space-2) var(--space-3);
@@ -41,14 +37,14 @@
   font-weight: 400;
 }
 
-.layrs-legacy input:focus,
-.layrs-legacy select:focus {
+.layrs-plain-panel input:focus,
+.layrs-plain-panel select:focus {
   border-color: var(--accent-border);
   box-shadow: 0 0 0 3px var(--accent-soft);
   outline: none;
 }
 
-.layrs-legacy button {
+.layrs-plain-panel button {
   min-height: var(--control-height);
   padding: 0 var(--space-4);
   border: 1px solid var(--border-strong);
@@ -59,50 +55,50 @@
   cursor: pointer;
 }
 
-.layrs-legacy button:hover:not(:disabled) {
+.layrs-plain-panel button:hover:not(:disabled) {
   background: var(--surface-hover);
 }
 
-.layrs-legacy button:disabled {
+.layrs-plain-panel button:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
 
-.layrs-legacy details {
+.layrs-plain-panel details {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--surface-1);
   padding: 0 var(--space-4);
 }
 
-.layrs-legacy summary {
+.layrs-plain-panel summary {
   padding: var(--space-3) 0;
   font-weight: 600;
   cursor: pointer;
 }
 
-.layrs-legacy details[open] > summary {
+.layrs-plain-panel details[open] > summary {
   border-bottom: 1px solid var(--border);
   margin-bottom: var(--space-3);
 }
 
-.layrs-legacy section {
+.layrs-plain-panel section {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
 }
 
-.layrs-legacy code {
+.layrs-plain-panel code {
   display: block;
   overflow-wrap: anywhere;
   color: var(--text-muted);
   font-size: var(--text-xs);
 }
 
-.layrs-legacy ul {
+.layrs-plain-panel ul {
   padding-left: var(--space-5);
 }
 
-.layrs-legacy [role="status"] {
+.layrs-plain-panel [role="status"] {
   color: var(--text-muted);
 }

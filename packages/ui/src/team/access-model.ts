@@ -59,7 +59,7 @@ function permission(value: unknown): Permission | null {
 }
 
 /** Parses a closed rules document; unknown shapes return null (explained as "non lisible"). */
-export function parseRules(value: unknown): Parsed | null {
+function parseRules(value: unknown): Parsed | null {
   if (!object(value)) return null;
   const actions = actionRules(value.rules);
   if (!actions) return null;
@@ -102,11 +102,11 @@ export function readPolicies(read: PolicyRulesRead, teams: Team[]): ReadPolicy[]
   });
 }
 
-export function selectorMatches(selector: Selector, path: string) {
+function selectorMatches(selector: Selector, path: string) {
   return path === selector.path || (selector.kind === "subtree" && path.startsWith(`${selector.path}/`));
 }
 
-export function actionEffect(policies: ReadPolicy[], principal: string, action: string): Effect | null {
+function actionEffect(policies: ReadPolicy[], principal: string, action: string): Effect | null {
   let allowed = false;
   for (const policy of policies) {
     for (const rule of policy.parsed?.actions ?? []) {
@@ -125,7 +125,7 @@ const memberActions: Record<Exclude<MemberRole, "revoked">, string[]> = {
   release_manager: ["space.bootstrap", "object.plan_fetch", "object.fetch", "event.read", "release.read", "release.publish", "release.revoke"],
 };
 
-export const capabilityLabels: [string, string][] = [
+const capabilityLabels: [string, string][] = [
   ["space.bootstrap", "Ouvrir le projet"],
   ["transaction.apply", "Publier"],
   ["review.write", "Proposer et commenter"],
