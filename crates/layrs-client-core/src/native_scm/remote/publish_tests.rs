@@ -94,8 +94,8 @@ fn upload_all(
             ok(b"{}".to_vec())
         })
     };
-    let mut remote = service.remote("fixture-bearer");
-    remote.transfer_timeout = timeout;
+    let remote = service.remote("fixture-bearer").with_timeout(timeout);
+    let remote = remote.unwrap();
     let binding = remote.binding(&workspace).unwrap();
     let mut graph = whole_graph(&workspace);
     let phases = graph.uploads().unwrap();

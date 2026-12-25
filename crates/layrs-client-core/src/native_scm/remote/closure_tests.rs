@@ -11,6 +11,8 @@ pub(super) struct StepClosures {
     cut_after: Option<usize>,
     left_out: Option<ObjectId>,
     added: Vec<CanonicalObject>,
+    /// How the first answer makes the client wait.
+    pause: Option<Pause>,
 }
 impl StepClosures {
     pub(super) fn answer(
@@ -18,6 +20,7 @@ impl StepClosures {
         objects: &BTreeMap<ObjectId, CanonicalObject>,
         request: &Request,
     ) -> Answer {
+        request.pause.set(self.pause.take());
         let request: StepClosureRequest = serde_json::from_slice(&request.body).unwrap();
         let held = closure(objects, &request.held_step_ids);
         let mut sent = closure(objects, &request.wanted_step_ids);
@@ -143,6 +146,47 @@ fn an_answer_cut_short_goes_on_where_it_stopped() {
     let requests = &state.step_closures.as_ref().unwrap().requests;
     let received = requests.iter().map(|request| request.received_objects);
     assert_eq!(received.collect::<Vec<_>>(), [0, 0, 0, 0, 0, 3, 6]);
+}
+
+#[test]
+fn an_answer_may_outlast_the_timeout_but_not_a_silence() {
+    let timeout = Duration::from_secs(1);
+    let receive = |control: &NativeTransferControl, pause: Pause| {
+        let fixture = ahead(0);
+        let state = &fixture.state;
+        state.lock().unwrap().step_closures.as_mut().unwrap().pause = Some(pause);
+        let mut remote = fixture.remote.with_timeout(timeout).unwrap();
+        remote.transfer = Some(control.clone());
+        let start = std::time::Instant::now();
+        let received = remote.receive(&fixture.workspace);
+        let time = start.elapsed();
+        let requests = state
+            .lock()
+            .unwrap()
+            .step_closures
+            .as_ref()
+            .unwrap()
+            .requests
+            .len();
+        (received, time, requests)
+    };
+    let slow = Box::new(move || std::thread::sleep(timeout * 2 / 5));
+    let (received, time, requests) = receive(&NativeTransferControl::new(), slow);
+    received.unwrap();
+    assert!(time > timeout, "{time:?}");
+    assert_eq!(requests, 1);
+
+    let control = NativeTransferControl::new();
+    let cancelled = control.clone();
+    let silent = Box::new(move || {
+        // The client reads the body when the user cancels.
+        std::thread::sleep(timeout / 5);
+        cancelled.request_cancel();
+        std::thread::sleep(timeout * 3);
+    });
+    let (received, time, _) = receive(&control, silent);
+    assert!(matches!(received, Err(NativeRemoteError::Cancelled)));
+    assert!(time < timeout * 3, "{time:?}");
 }
 
 #[test]

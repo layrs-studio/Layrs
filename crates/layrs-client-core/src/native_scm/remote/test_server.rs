@@ -3,6 +3,7 @@
 use super::*;
 use serde_json::{json, Value};
 use std::{
+    cell::Cell,
     net::TcpListener,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -15,6 +16,7 @@ use std::{
 mod temp_dir;
 pub(super) use temp_dir::TempDir;
 
+pub(super) type Pause = Box<dyn Fn() + Send>;
 pub(super) struct Request {
     /// Where the service itself answers, for the URLs it hands out.
     pub origin: String,
@@ -22,6 +24,8 @@ pub(super) struct Request {
     pub body: Vec<u8>,
     /// Whether it was there before the previous one had its answer.
     pub beside: bool,
+    /// Runs before each quarter of the body of its answer.
+    pub pause: Cell<Option<Pause>>,
     headers: String,
 }
 impl Request {
@@ -108,8 +112,15 @@ impl TestServer {
                         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
                         body.len()
                     )
-                    .and_then(|_| stream.write_all(&body))
-                    .and_then(|_| stream.flush());
+                    .and_then(|_| {
+                        let pause = request.pause.take().unwrap_or_else(|| Box::new(|| ()));
+                        let mut quarters = body.chunks(body.len().div_ceil(4).max(1));
+                        quarters.try_for_each(|quarter| {
+                            pause();
+                            stream.write_all(quarter)?;
+                            stream.flush()
+                        })
+                    });
                     if !may_hang_up {
                         sent.unwrap();
                     }
@@ -158,6 +169,7 @@ fn read_request(stream: &mut impl Read, origin: &str) -> Request {
         path: headers.split_whitespace().nth(1).unwrap().into(),
         body: vec![],
         beside: false,
+        pause: Cell::default(),
         headers,
     };
     let length = request

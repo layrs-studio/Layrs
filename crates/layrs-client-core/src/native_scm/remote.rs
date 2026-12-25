@@ -11,7 +11,7 @@ use layrs_store_local::scm_v1::{self, NativeScmReader};
 use layrs_sync::v3::*;
 use reqwest::{
     blocking::{Client, Response},
-    Url,
+    Certificate, Url,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
@@ -145,9 +145,12 @@ impl From<reqwest::Error> for NativeRemoteError {
 /// Synchronous facade for CLI/Desktop workers. Do not call from a Tokio task.
 pub struct NativeRemote {
     http: Client,
+    ca: Option<Certificate>,
     origin: Url,
     token: String,
     transfer: Option<NativeTransferControl>,
+    /// How long `http` waits for a silent server, and an ordinary request for
+    /// its whole answer.
     transfer_timeout: Duration,
     download_cache: Option<std::path::PathBuf>,
 }
@@ -291,25 +294,31 @@ impl NativeRemote {
         {
             return Err(NativeRemoteError::Invalid("invalid bearer token"));
         }
-        let transfer_timeout = Duration::from_secs(120);
-        let mut builder = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(transfer_timeout);
-        if let Some(ca) = ca {
-            if ca.len() > 1024 * 1024 {
-                return Err(NativeRemoteError::Invalid("CA PEM exceeds 1 MiB"));
-            }
-            builder = builder.add_root_certificate(reqwest::Certificate::from_pem(ca)?);
+        if ca.is_some_and(|ca| ca.len() > 1024 * 1024) {
+            return Err(NativeRemoteError::Invalid("CA PEM exceeds 1 MiB"));
         }
-        let http = builder.build()?;
+        let ca = ca.map(Certificate::from_pem).transpose()?;
+        let transfer_timeout = Duration::from_secs(120);
         Ok(Self {
-            http,
+            http: http_client(ca.as_ref(), transfer_timeout)?,
+            ca,
             origin,
             token: token.into(),
             transfer: None,
             transfer_timeout,
             download_cache: None,
+        })
+    }
+    /// The same server and session, with another timeout.
+    fn with_timeout(&self, timeout: Duration) -> RemoteResult<Self> {
+        Ok(Self {
+            http: http_client(self.ca.as_ref(), timeout)?,
+            ca: self.ca.clone(),
+            origin: self.origin.clone(),
+            token: self.token.clone(),
+            transfer: self.transfer.clone(),
+            transfer_timeout: timeout,
+            download_cache: self.download_cache.clone(),
         })
     }
     fn url(&self, path: &str) -> RemoteResult<Url> {
@@ -406,6 +415,18 @@ impl NativeRemote {
     }
 }
 
+/// The timeout of the client bounds each wait for the server; the one of a
+/// request would bound its whole answer.
+fn http_client(ca: Option<&Certificate>, timeout: Duration) -> RemoteResult<Client> {
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(timeout);
+    if let Some(ca) = ca {
+        builder = builder.add_root_certificate(ca.clone());
+    }
+    Ok(builder.build()?)
+}
 fn checked(response: Response) -> RemoteResult<Response> {
     if response.status().is_success() {
         Ok(response)
