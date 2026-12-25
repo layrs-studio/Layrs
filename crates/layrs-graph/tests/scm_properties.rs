@@ -136,13 +136,10 @@ fn head_normalization_is_idempotent_and_never_loses_divergence() {
         ],
     )
     .unwrap();
-    assert_eq!(
-        normalize_heads(&graph, normalized.as_slice()).unwrap(),
-        normalized
-    );
-    assert_eq!(normalized.as_slice().len(), 2);
-    assert!(normalized.as_slice().contains(left_tip.id()));
-    assert!(normalized.as_slice().contains(right.id()));
+    assert_eq!(normalize_heads(&graph, &normalized).unwrap(), normalized);
+    assert_eq!(normalized.len(), 2);
+    assert!(normalized.contains(left_tip.id()));
+    assert!(normalized.contains(right.id()));
 }
 
 #[test]

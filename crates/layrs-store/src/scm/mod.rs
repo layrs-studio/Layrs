@@ -12,7 +12,6 @@
 
 mod batch;
 mod error;
-mod maintenance;
 mod product;
 mod repository;
 mod types;
@@ -22,10 +21,6 @@ pub use batch::{
     OperationHeadsCas, RepositoryViewCas, StoreMutation, WorktreeActiveOperationCas, WriteBatch,
 };
 pub use error::{Result, StoreError};
-pub use maintenance::{
-    FsckFinding, FsckFindingCode, FsckReport, Maintenance, RecoveryFinding, RecoveryFindingCode,
-    RecoveryReport, ReportSeverity,
-};
 pub use repository::{ApplyBatchOutcome, CurrentRepositoryView, ScmReader, ScmRepository};
 pub use types::{
     AvailableFile, CanonicalConflict, CanonicalObject, EntityKind, EntityRecord, FileAvailability,

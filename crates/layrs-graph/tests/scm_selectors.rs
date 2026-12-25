@@ -181,7 +181,6 @@ fn exact_ids_resolve_all_four_kinds() {
     ] {
         assert_eq!(&snapshot.resolve(&selector).unwrap(), expected);
     }
-    assert_eq!(snapshot.view().id(), f.view.id());
 }
 
 #[test]

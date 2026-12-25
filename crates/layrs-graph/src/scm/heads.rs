@@ -2,24 +2,8 @@ use super::{ScmGraphError, StepDag};
 use layrs_core::scm::{RepositoryView, StepId};
 use std::collections::BTreeSet;
 
-/// A sorted, duplicate-free Step antichain.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct NormalizedHeads {
-    heads: Vec<StepId>,
-}
-
-impl NormalizedHeads {
-    pub fn as_slice(&self) -> &[StepId] {
-        &self.heads
-    }
-
-    pub fn into_vec(self) -> Vec<StepId> {
-        self.heads
-    }
-}
-
 /// Validates that `heads` is a duplicate-free antichain of known Steps.
-pub fn validate_heads(graph: &StepDag, heads: &[StepId]) -> Result<(), ScmGraphError> {
+fn validate_heads(graph: &StepDag, heads: &[StepId]) -> Result<(), ScmGraphError> {
     let sorted = graph.checked_heads(heads)?;
     for (index, first) in sorted.iter().enumerate() {
         for second in sorted.iter().skip(index + 1) {
@@ -40,13 +24,9 @@ pub fn validate_heads(graph: &StepDag, heads: &[StepId]) -> Result<(), ScmGraphE
     Ok(())
 }
 
-/// Removes only redundant ancestor heads. Divergent heads are preserved.
-pub fn normalize_heads(
-    graph: &StepDag,
-    heads: &[StepId],
-) -> Result<NormalizedHeads, ScmGraphError> {
-    let heads = graph.ancestry(heads)?.maximal();
-    Ok(NormalizedHeads { heads })
+/// `heads` without those that are ancestors of others, sorted. Divergent heads stay.
+pub fn normalize_heads(graph: &StepDag, heads: &[StepId]) -> Result<Vec<StepId>, ScmGraphError> {
+    Ok(graph.ancestry(heads)?.maximal())
 }
 
 /// Validates each Layer head set in a RepositoryView against the Step DAG.

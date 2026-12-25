@@ -125,8 +125,7 @@ impl NativeRemote {
         let graph = StepDag::from_steps(steps.values())
             .map_err(|_| invalid("choose history closure incomplete"))?;
         let chosen = normalize_heads(&graph, &requested.into_iter().collect::<Vec<_>>())
-            .map_err(|_| invalid("invalid chosen heads"))?
-            .into_vec();
+            .map_err(|_| invalid("invalid chosen heads"))?;
         let discarded = previous
             .iter()
             .filter(|old| {
@@ -223,7 +222,7 @@ fn build(
             .map_err(|_| invalid("invalid clock"))?,
     )
     .map_err(|_| invalid("invalid timestamp"))?;
-    let mut product = ProductEnvelope::Decision {
+    let product = ProductEnvelope::Decision {
         product_id: decision.clone(),
         product_object_id: ObjectId::parse(format!("blake3:{}", "0".repeat(64))).unwrap(),
         depends_on_step_ids: chosen
@@ -245,16 +244,10 @@ fn build(
             decided_by: identity.actor_id.clone(),
             decided_at: timestamp,
         },
-    };
-    let object = product
-        .computed_object_id()
-        .map_err(|_| invalid("invalid Decision identity"))?;
-    if let ProductEnvelope::Decision {
-        product_object_id, ..
-    } = &mut product
-    {
-        *product_object_id = object.clone();
     }
+    .identified()
+    .map_err(|_| invalid("invalid Decision identity"))?;
+    let object = product.object_id().clone();
     let mut heads = bootstrap
         .current_repository_view
         .record
