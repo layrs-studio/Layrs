@@ -12,6 +12,8 @@ use layrs_client_core::native_scm::{
     NativeClientError, NativeRemote, NativeRemoteError, NativeTransferCancelStatus,
     NativeTransferControl, NativeWorkspace,
 };
+use layrs_store::scm::{ScmReader, StoreObjectId};
+use layrs_store_local::scm_v1::{self, CasLocation, NativeScmReader, cas::NativeCas};
 use layrs_sync::v3::*;
 use std::{
     path::Path,
@@ -95,6 +97,8 @@ pub fn run(
     let source = NativeWorkspace::initialize(&source_root, "Unchanged source").unwrap();
     let project = remote.provision(&source, "unchanged", "unchanged").unwrap();
     applied(remote.publish(&source, LayerMutationMode::Advance));
+    // The clone writes its packs as files, so that one can be damaged below.
+    scm_v1::set_inline_pack_limit(&dest.join(".layrs"), Some(0));
     let clone = remote
         .clone_into(&dest, &project.space_id, "Unchanged clone")
         .unwrap();
@@ -127,9 +131,7 @@ pub fn run(
     assert_eq!(clone.state().unwrap().operation.id(), &operation);
 
     // A previously received canonical object is rehashed, never trusted by ID.
-    let tree_path = {
-        use layrs_store::scm::{ScmReader, StoreObjectId};
-        use layrs_store_local::scm_v1::{self, NativeScmReader, cas::NativeCas};
+    let (tree_pack, tree_offset) = {
         let state = clone.state().unwrap();
         let head = state
             .view
@@ -145,28 +147,31 @@ pub fn run(
             .get_step(head)
             .unwrap()
             .unwrap();
-        NativeCas::open(&store)
+        let location = NativeCas::open(&store)
             .unwrap()
-            .object_path(&StoreObjectId::Tree(step.root_tree_id().clone()))
-            .unwrap()
+            .locate(&StoreObjectId::Tree(step.root_tree_id().clone()))
+            .unwrap();
+        let Some(CasLocation::Packed { pack, offset, .. }) = location else {
+            panic!("a received Tree is packed");
+        };
+        (pack, usize::try_from(offset).unwrap())
     };
-    let bytes = std::fs::read(&tree_path).unwrap();
+    let bytes = std::fs::read(&tree_pack).unwrap();
     let mut corrupted = bytes.clone();
-    let last = corrupted.len() - 1;
-    corrupted[last] ^= 1;
-    std::fs::write(&tree_path, &corrupted).unwrap();
+    corrupted[tree_offset] ^= 0x5a;
+    std::fs::write(&tree_pack, &corrupted).unwrap();
     assert!(
         remote
             .receive_cancellable(&clone, &NativeTransferControl::new())
             .is_err()
     );
     assert_eq!(
-        std::fs::read(&tree_path).unwrap(),
+        std::fs::read(&tree_pack).unwrap(),
         corrupted,
         "receive must not silently repair corruption"
     );
     assert_eq!(std::fs::read(&binding_path).unwrap(), binding);
-    std::fs::write(&tree_path, bytes).unwrap();
+    std::fs::write(&tree_pack, bytes).unwrap();
 
     // Cancellation after the verified local closure still precedes commit.
     probe.hold_after(1);
