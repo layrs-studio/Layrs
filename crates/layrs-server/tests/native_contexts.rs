@@ -66,9 +66,6 @@ async fn company_organisation_and_personal_options_are_independent() {
                 &bob_context,
                 &CreateProjectRequest {
                     context_id: Some(company_id.clone()),
-                    workspace_id: None,
-                    workspace_slug: None,
-                    workspace_name: None,
                     space_slug: "company-project".into(),
                     name: "Company project".into(),
                     lens_configuration: None,
@@ -118,9 +115,6 @@ async fn company_organisation_and_personal_options_are_independent() {
                     &bob_context,
                     &CreateProjectRequest {
                         context_id: Some(personal_id.clone()),
-                        workspace_id: None,
-                        workspace_slug: None,
-                        workspace_name: None,
                         space_slug: "private".into(),
                         name: "Private".into(),
                         lens_configuration: None,
@@ -247,9 +241,6 @@ async fn company_organisation_and_personal_options_are_independent() {
                     &bob_context,
                     &CreateProjectRequest {
                         context_id: Some(org.id.clone()),
-                        workspace_id: None,
-                        workspace_slug: None,
-                        workspace_name: None,
                         space_slug: "blocked".into(),
                         name: "Blocked".into(),
                         lens_configuration: None
@@ -321,9 +312,6 @@ async fn legacy_workspaces_keep_their_memberships_and_project_authority() {
                     &principal,
                     &CreateProjectRequest {
                         context_id: Some(org.id.clone()),
-                        workspace_id: None,
-                        workspace_slug: None,
-                        workspace_name: None,
                         space_slug: format!("project-{index}"),
                         name: format!("Project {index}"),
                         lens_configuration: None,

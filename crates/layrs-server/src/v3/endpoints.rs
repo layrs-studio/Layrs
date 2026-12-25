@@ -1,7 +1,7 @@
 use axum::{
     Json,
     body::Body,
-    extract::{Path, Query, Request, State},
+    extract::{Path, Request, State},
     http::{
         HeaderValue, StatusCode,
         header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE},
@@ -35,27 +35,6 @@ pub async fn provision_space(
     let body: layrs_store_server::v3::ProvisionSpaceRequest = limited_json(request, 4096).await?;
     let response = state.facade().provision_space(&principal, body).await?;
     Ok((StatusCode::CREATED, Json(response)).into_response())
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CreatableWorkspacesQuery {
-    cursor: Option<String>,
-}
-
-pub async fn creatable_workspaces(
-    State(state): State<V3HttpState>,
-    Query(query): Query<CreatableWorkspacesQuery>,
-    request: Request,
-) -> Result<Response, V3HttpError> {
-    let principal = authenticate(&state, principal_token(&request)?).await?;
-    Ok(Json(
-        state
-            .facade()
-            .creatable_workspaces(&principal, query.cursor)
-            .await?,
-    )
-    .into_response())
 }
 
 pub async fn create_project(

@@ -327,16 +327,6 @@ impl V3Facade for ProductionV3Facade {
             .await
             .map_err(map_error)
     }
-    async fn creatable_workspaces(
-        &self,
-        principal: &AuthenticatedPrincipal,
-        cursor: Option<String>,
-    ) -> Result<store::CreatableWorkspacesPage, V3ServiceError> {
-        self.repository
-            .creatable_workspaces(&self.principal(principal).await?, cursor.as_deref())
-            .await
-            .map_err(map_error)
-    }
     async fn create_project(
         &self,
         principal: &AuthenticatedPrincipal,

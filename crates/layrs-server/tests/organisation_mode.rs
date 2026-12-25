@@ -8,9 +8,6 @@ use layrs_store_server::v3::*;
 fn project(context_id: &str, slug: &str) -> CreateProjectRequest {
     CreateProjectRequest {
         context_id: Some(context_id.to_owned()),
-        workspace_id: None,
-        workspace_slug: None,
-        workspace_name: None,
         space_slug: slug.into(),
         name: slug.into(),
         lens_configuration: None,

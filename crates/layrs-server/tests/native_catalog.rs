@@ -422,10 +422,10 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
 
     // Company members may create their own projects, while auditors cannot.
     // Retrying the same request returns the same ready project.
-    let bob_workspaces = bob.get("/v3/workspaces").await.ok();
-    assert_eq!(bob_workspaces["canCreateOrganisation"], false);
+    let bob_contexts = bob.get("/v3/contexts").await.ok();
+    assert_eq!(bob_contexts["canCreateOrganisation"], false);
     assert!(
-        bob_workspaces["workspaces"]
+        bob_contexts["contexts"]
             .as_array()
             .unwrap()
             .iter()
@@ -440,7 +440,7 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
         .await
         .unwrap();
     let existing_request =
-        json!({"workspaceId":acme_id,"spaceSlug":"web-created","name":"Web created"});
+        json!({"contextId":acme_id,"spaceSlug":"web-created","name":"Web created"});
     sqlx::query(
         "UPDATE workspace_memberships SET role='auditor' WHERE workspace_id=$1 AND principal_id=$2",
     )
@@ -460,13 +460,15 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
     .execute(maintenance)
     .await
     .unwrap();
-    let listed = bob.get("/v3/workspaces").await.ok();
+    let listed = bob.get("/v3/contexts").await.ok();
     assert!(
-        listed["workspaces"]
+        listed["contexts"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|item| item["workspaceId"] == acme_id && item["role"] == "member")
+            .any(|item| item["id"] == acme_id
+                && item["role"] == "member"
+                && item["canCreateProject"] == true)
     );
     let created = bob
         .post("/v3/projects", existing_request.clone())
@@ -487,7 +489,7 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
     );
     bob.post(
         "/v3/projects",
-        json!({"workspaceId":acme_id,"spaceSlug":"web-created","name":"Different"}),
+        json!({"contextId":acme_id,"spaceSlug":"web-created","name":"Different"}),
     )
     .await
     .expect(StatusCode::BAD_REQUEST);
@@ -495,7 +497,7 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
         .bind(&acme_id).bind(bob.principal_id.as_str()).execute(maintenance).await.unwrap();
     bob.post(
         "/v3/projects",
-        json!({"workspaceId":acme_id,"spaceSlug":"blocked","name":"Blocked"}),
+        json!({"contextId":acme_id,"spaceSlug":"blocked","name":"Blocked"}),
     )
     .await
     .expect(StatusCode::FORBIDDEN);
@@ -534,7 +536,7 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
         .expect("installed text Lens");
     let lens_id = text_lens["pin"]["lensId"].as_str().unwrap();
     let configured_request = json!({
-        "workspaceId": first["workspaceId"], "spaceSlug":"with-text", "name":"With Text",
+        "contextId": first["workspaceId"], "spaceSlug":"with-text", "name":"With Text",
         "lensConfiguration":{"pins":[text_lens["pin"].clone()],"associations":[{"extension":".txt","lensId":lens_id}]}
     });
     let configured = erin
@@ -561,7 +563,7 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
         configured_request["lensConfiguration"]["associations"]
     );
     let different_config = json!({
-        "workspaceId": first["workspaceId"], "spaceSlug":"with-text", "name":"With Text",
+        "contextId": first["workspaceId"], "spaceSlug":"with-text", "name":"With Text",
         "lensConfiguration":{"pins":[],"associations":[]}
     });
     erin.post("/v3/projects", different_config)

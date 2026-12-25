@@ -30,15 +30,10 @@ pub struct ProvisionSpaceRequest {
 pub struct CreateProjectRequest {
     #[serde(default)]
     pub context_id: Option<String>,
-    /// Legacy selector for an existing context; new callers use `context_id`.
-    pub workspace_id: Option<String>,
-    /// Deprecated inline organisation fields are rejected.
-    pub workspace_slug: Option<String>,
-    pub workspace_name: Option<String>,
     pub space_slug: String,
     pub name: String,
-    /// Exact initial project pins and file associations. Absence keeps the
-    /// empty revision-zero configuration for older API consumers.
+    /// Exact initial project pins and file associations. Without them the
+    /// project has no Lens configuration until somebody chooses one.
     #[serde(default)]
     pub lens_configuration: Option<InitialLensConfig>,
 }
@@ -58,23 +53,6 @@ pub struct CheckLocalProjectRequest {
 pub struct CheckLocalProjectResponse {
     pub can_publish: bool,
     pub context_id: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreatableWorkspace {
-    pub workspace_id: String,
-    pub slug: String,
-    pub name: String,
-    pub role: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreatableWorkspacesPage {
-    pub workspaces: Vec<CreatableWorkspace>,
-    pub next_cursor: Option<String>,
-    pub can_create_organisation: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,66 +165,16 @@ impl PgV3Repository {
         })
     }
 
-    pub async fn creatable_workspaces(
-        &self,
-        principal: &PrincipalContext,
-        cursor: Option<&str>,
-    ) -> V3StoreResult<CreatableWorkspacesPage> {
-        if cursor.is_some_and(|value| value.len() > 128 || !value.starts_with("workspace:")) {
-            return Err(V3StoreError::InvalidCursor);
-        }
-        let contexts = self.project_contexts(principal).await?;
-        let mut tx = self.pool().begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,18))")
-            .bind(&principal.deployment_id)
-            .execute(&mut *tx)
-            .await?;
-        let live_multi: bool = sqlx::query_scalar("SELECT multi_organisation_enabled FROM layrs_collaboration.deployment_project_contexts WHERE deployment_id=$1")
-            .bind(&principal.deployment_id).fetch_one(&mut *tx).await?;
-        let rows = sqlx::query("SELECT w.workspace_id,w.slug,w.display_name,m.role FROM workspaces w LEFT JOIN layrs_collaboration.workspace_contexts c USING(workspace_id) JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=w.deployment_id JOIN workspace_memberships m ON m.workspace_id=w.workspace_id WHERE w.deployment_id=$1 AND m.principal_id=$2 AND m.state='active' AND ($3::text IS NULL OR w.workspace_id>$3) AND ((c.kind='personal' AND dc.personal_projects_enabled AND c.owner_principal_id=$2 AND m.role='owner') OR (COALESCE(c.kind,'organisation')<>'personal' AND (dc.multi_organisation_enabled OR dc.primary_workspace_id=w.workspace_id) AND (c.kind='company' AND m.role IN ('owner','administrator','member') OR COALESCE(c.kind,'organisation')='organisation' AND m.role IN ('owner','administrator')))) ORDER BY w.workspace_id LIMIT 101")
-            .bind(&principal.deployment_id).bind(principal.principal_id.as_str()).bind(cursor).fetch_all(&mut *tx).await?;
-        tx.commit().await?;
-        let next_cursor = if rows.len() > 100 {
-            Some(rows[99].get("workspace_id"))
-        } else {
-            None
-        };
-        Ok(CreatableWorkspacesPage {
-            workspaces: rows
-                .into_iter()
-                .take(100)
-                .map(|row| CreatableWorkspace {
-                    workspace_id: row.get("workspace_id"),
-                    slug: row.get("slug"),
-                    name: row.get("display_name"),
-                    role: row.get("role"),
-                })
-                .collect(),
-            next_cursor,
-            can_create_organisation: contexts.can_create_organisation && live_multi,
-        })
-    }
-
     pub async fn create_project(
         &self,
         principal: &PrincipalContext,
         request: &CreateProjectRequest,
     ) -> V3StoreResult<ProvisionSpaceResponse> {
         let contexts = self.project_contexts(principal).await?;
-        let target = match (
-            &request.context_id,
-            &request.workspace_id,
-            &request.workspace_slug,
-            &request.workspace_name,
-        ) {
-            (Some(id), None, None, None) if id.starts_with("workspace:") && id.len() <= 128 => {
-                id.as_str()
-            }
-            (None, Some(id), None, None) if id.starts_with("workspace:") && id.len() <= 128 => {
-                id.as_str()
-            }
-            (None, None, None, None) => contexts.default_context_id.as_str(),
-            _ => {
+        let target = match &request.context_id {
+            Some(id) if id.starts_with("workspace:") && id.len() <= 128 => id,
+            None => &contexts.default_context_id,
+            Some(_) => {
                 return Err(V3StoreError::InvalidDescriptor(
                     "select an available project context".into(),
                 ));

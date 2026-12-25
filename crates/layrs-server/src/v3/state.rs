@@ -203,13 +203,6 @@ pub trait V3Facade: Send + Sync {
     ) -> Result<layrs_store_server::v3::ProvisionSpaceResponse, V3ServiceError> {
         Err(V3ServiceError::Unavailable)
     }
-    async fn creatable_workspaces(
-        &self,
-        _principal: &AuthenticatedPrincipal,
-        _cursor: Option<String>,
-    ) -> Result<layrs_store_server::v3::CreatableWorkspacesPage, V3ServiceError> {
-        Err(V3ServiceError::Unavailable)
-    }
     async fn create_project(
         &self,
         _principal: &AuthenticatedPrincipal,

@@ -14,7 +14,6 @@ pub fn router(state: V3HttpState) -> Router {
     Router::new()
         .route("/v3/spaces/:space_id/preview", post(endpoints::file_preview))
         .route("/v3/workspaces/provision", post(endpoints::provision_space))
-        .route("/v3/workspaces", get(endpoints::creatable_workspaces))
         .route("/v3/contexts", get(endpoints::project_contexts))
         .route("/v3/admin/organisations/settings", get(endpoints::organisation_mode_settings).put(endpoints::update_organisation_mode))
         .route("/v3/organisations", post(endpoints::create_organisation))

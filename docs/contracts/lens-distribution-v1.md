@@ -110,16 +110,15 @@ extension. Le serveur vérifie les droits à chaque lecture ou mutation ; un
 catalogue affiché côté client n'est jamais une autorisation durable.
 
 `GET /v3/contexts` expose l'entreprise, les organisations accessibles et le
-contexte personnel selon les deux options indépendantes du serveur. L'ancien
-`GET /v3/workspaces` retourne les contextes où la création est autorisée, par
-pages de 100. `POST /v3/projects` accepte `contextId` (ou l'ancien `workspaceId`
-pour un contexte existant), plus `spaceSlug`, `name` et éventuellement
+contexte personnel selon les deux options indépendantes du serveur ;
+`canCreateProject` dit où la création est autorisée. `POST /v3/projects`
+accepte `contextId`, `spaceSlug`, `name` et éventuellement
 `lensConfiguration: {pins, associations}`. La création du projet, du Layer
 initial, des droits du créateur et des pins initiaux est transactionnelle. Un
 réessai exact rend les mêmes identifiants ; un nom ou une configuration différente
-pour le même identifiant est refusé. La route historique
-`POST /v3/workspaces/provision` reste disponible pour CLI et Desktop avec un
-`contextId` optionnel ; son absence sélectionne l'entreprise par défaut.
+pour le même identifiant est refusé. `POST /v3/workspaces/provision` publie un
+dossier local depuis la CLI ou le Desktop, avec un `contextId` optionnel ; son
+absence sélectionne l'entreprise par défaut.
 La création d'organisation passe séparément par `POST /v3/organisations`,
 réservée à l'administration quand le mode multi-organisation est activé.
 Voir le [contrat des contextes](project-contexts.md).
