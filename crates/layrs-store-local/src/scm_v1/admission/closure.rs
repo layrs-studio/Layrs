@@ -131,7 +131,7 @@ impl CompositeAdmissionResolver<'_> {
     }
 }
 
-fn admission_dependencies(object: &CanonicalObject) -> Vec<StoreObjectId> {
+pub(super) fn admission_dependencies(object: &CanonicalObject) -> Vec<StoreObjectId> {
     match object {
         CanonicalObject::Product(value) => value.direct_dependencies(),
         CanonicalObject::ChunkRaw(_)
