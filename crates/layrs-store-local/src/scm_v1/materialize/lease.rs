@@ -17,10 +17,9 @@ pub(super) struct LeaseKeeper<'a> {
     faults: &'a dyn MaterializationFaults,
     renewed_at_ms: i64,
     verified_at: Option<std::time::Instant>,
-    /// The materialization holds the exclusive Store capability: nobody else
-    /// can claim its journal and the lease is not renewed (a renewal would open
-    /// the Store again). The metadata commit extends it, then completes the
-    /// journal.
+    /// The write holds the exclusive Store: nobody else can claim its journal,
+    /// and the lease is not renewed, which would open the Store again. The
+    /// metadata commit extends it, then completes the journal.
     holding: bool,
 }
 

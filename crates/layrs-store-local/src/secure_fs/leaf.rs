@@ -69,16 +69,7 @@ impl PinnedDirectory {
     }
 }
 impl PinnedLeaf {
-    /// Identity of a regular file leaf (`fs:v1:<volume>:<file>`).
-    pub(crate) fn identity_token(&self) -> Option<String> {
-        match self {
-            Self::File(file) => Some(file.identity_token()),
-            #[cfg(target_os = "linux")]
-            Self::Symlink(_) => None,
-        }
-    }
-    /// Identity of any leaf, a symlink's included.
-    pub(crate) fn any_identity_token(&self) -> String {
+    pub(crate) fn identity_token(&self) -> String {
         match self {
             Self::File(file) => file.identity_token(),
             #[cfg(target_os = "linux")]

@@ -1,3 +1,4 @@
+//! Where the bytes of new files come from, and the threads that write them.
 use super::*;
 use crate::verified_writer::VerifiedWriter;
 use layrs_core::scm::{ChunkId, FileId};
@@ -32,43 +33,61 @@ pub struct CheckoutSources<'a> {
     pub session: Option<&'a std::sync::Mutex<Option<NativeStoreOpen>>>,
 }
 
-/// One regular file to stage as `new-{index}` in the backup directory.
-pub(super) struct StageJob<'a> {
+impl CheckoutSources<'_> {
+    pub(super) fn take_session(&self) -> Option<NativeStoreOpen> {
+        self.session?.lock().ok()?.take()
+    }
+
+    pub(super) fn hand_back(&self, session: NativeStoreOpen) {
+        if let Some(Ok(mut slot)) = self.session.map(std::sync::Mutex::lock) {
+            *slot = Some(session);
+        }
+    }
+
+    pub(super) fn end_staging(&mut self) {
+        if let Some(end) = self.end_staging.as_mut() {
+            end();
+        }
+    }
+}
+
+/// One new file to write.
+pub(super) struct FileJob<'a> {
+    /// The position of `path` among the changed paths.
     pub index: usize,
     pub path: &'a str,
     pub file_id: &'a FileId,
     pub length: u64,
+    pub executable: bool,
 }
 
-/// Creates and writes every staged file, each through `VerifiedWriter`
-/// (exclusive creation, bytes proven against the FileId and length). With a
-/// shared source the files are staged concurrently; claims are in order and
-/// the first failure in staging order is reported. No per-file flush: see the
-/// checkout durability contract in `materialize`.
-pub(super) fn stage_files(
-    backup: &PinnedDirectory,
-    jobs: &[StageJob<'_>],
-    sources: &mut CheckoutSources<'_>,
-) -> io::Result<std::collections::BTreeMap<usize, PinnedFile>> {
-    // No other writer can open the staged file while we hold it: the
-    // postcheck relies on that to vouch for the bytes proven here.
-    let create = |job: &StageJob<'_>| {
-        backup.create_file_denying_writers(format!("new-{}", job.index).as_ref())
-    };
-    write_files(&create, &|_, file| Ok(file), jobs, sources)
-}
-
-/// The directory part of a checkout path (`""` at the root).
-fn parent_of(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+pub(super) fn file_jobs<'a>(change: &Change<'a>) -> Vec<FileJob<'a>> {
+    change
+        .paths
+        .iter()
+        .enumerate()
+        .filter_map(|(index, path)| match change.next.get(path)? {
+            CheckoutProjectionContent::File {
+                file_id,
+                byte_length,
+                executable,
+            } => Some(FileJob {
+                index,
+                path,
+                file_id,
+                length: *byte_length,
+                executable: *executable,
+            }),
+            CheckoutProjectionContent::Symlink { .. } => None,
+        })
+        .collect()
 }
 
 /// Positions of the items whose directories are `parents`, in an order that
 /// takes the directories in turn, one item each: consecutive positions are
 /// in different directories as long as several remain.
 pub(super) fn spread_by_directory<'p>(parents: impl Iterator<Item = &'p str>) -> Vec<usize> {
-    let mut groups: std::collections::BTreeMap<&str, std::collections::VecDeque<usize>> =
-        std::collections::BTreeMap::new();
+    let mut groups: BTreeMap<&str, std::collections::VecDeque<usize>> = BTreeMap::new();
     let mut count = 0;
     for (position, parent) in parents.enumerate() {
         groups.entry(parent).or_default().push_back(position);
@@ -85,7 +104,7 @@ pub(super) fn spread_by_directory<'p>(parents: impl Iterator<Item = &'p str>) ->
     order
 }
 
-/// A freshly created file the staging writer fills.
+/// A file just created, to be filled.
 pub(super) trait CreatedFile: Send {
     fn output(&mut self) -> &mut dyn Write;
 }
@@ -100,16 +119,18 @@ impl CreatedFile for fs::File {
     }
 }
 
-/// As `stage_files`, each file exclusively created by `create`, and what
-/// `finish` makes of it once its bytes are proven kept (on its writer thread).
+/// Writes every file, each exclusively created by `create`, and returns by its
+/// index what `finish` makes of it once its bytes are proven against its FileId
+/// and length (on its writer thread). With a shared source files are written
+/// concurrently; the first failure in the order of the jobs is reported.
 pub(super) fn write_files<H: CreatedFile, T: Send>(
-    create: &(dyn Fn(&StageJob<'_>) -> io::Result<H> + Sync),
-    finish: &(dyn Fn(&StageJob<'_>, H) -> io::Result<T> + Sync),
-    jobs: &[StageJob<'_>],
+    create: &(dyn Fn(&FileJob<'_>) -> io::Result<H> + Sync),
+    finish: &(dyn Fn(&FileJob<'_>, H) -> io::Result<T> + Sync),
+    jobs: &[FileJob<'_>],
     sources: &mut CheckoutSources<'_>,
-) -> io::Result<std::collections::BTreeMap<usize, T>> {
+) -> io::Result<BTreeMap<usize, T>> {
     let _span = crate::perf::span("stage.files");
-    let stage_one = |job: &StageJob<'_>, write: &mut WriteContent<'_>| -> io::Result<T> {
+    let stage_one = |job: &FileJob<'_>, write: &mut WriteContent<'_>| -> io::Result<T> {
         let created = crate::perf::span("stage.create");
         let mut file = create(job)?;
         drop(created);
@@ -119,7 +140,7 @@ pub(super) fn write_files<H: CreatedFile, T: Send>(
         verified.finish()?;
         finish(job, file)
     };
-    let mut staged = std::collections::BTreeMap::new();
+    let mut staged = BTreeMap::new();
     let Some(shared) = sources.write_file_shared else {
         for job in jobs {
             let file = stage_one(job, &mut |output| (sources.write_file)(job.path, output))?;
@@ -135,7 +156,7 @@ pub(super) fn write_files<H: CreatedFile, T: Send>(
         .min(batches.len().max(1));
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
-    let stage_batch = |batch: &[StageJob<'_>]| -> io::Result<Vec<(usize, T)>> {
+    let stage_batch = |batch: &[FileJob<'_>]| -> io::Result<Vec<(usize, T)>> {
         let paths: Vec<&str> = batch.iter().map(|job| job.path).collect();
         let mut done = Vec::with_capacity(batch.len());
         shared(&paths, &mut |position, content| {
@@ -148,7 +169,7 @@ pub(super) fn write_files<H: CreatedFile, T: Send>(
     // Concurrent workers write into different directories: files created
     // at once in one NTFS directory serialize on it (8 threads, 1,000 files
     // each: about 3.7 times slower than in separate directories).
-    let order = spread_by_directory(batches.iter().map(|batch| parent_of(batch[0].path)));
+    let order = spread_by_directory(batches.iter().map(|batch| split(batch[0].path).0));
     let mut results = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
@@ -198,7 +219,7 @@ pub(super) fn write_files<H: CreatedFile, T: Send>(
 
 /// Runs of consecutive files a worker stages together: neighbours in path
 /// order were stored together, so one read answers many of them.
-fn batches<'j, 'a>(jobs: &'j [StageJob<'a>]) -> Vec<&'j [StageJob<'a>]> {
+fn batches<'j, 'a>(jobs: &'j [FileJob<'a>]) -> Vec<&'j [FileJob<'a>]> {
     const FILES: usize = 64;
     const BYTES: u64 = 1024 * 1024;
     let mut batches = Vec::new();

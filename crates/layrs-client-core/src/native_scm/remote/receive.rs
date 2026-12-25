@@ -731,11 +731,8 @@ impl NativeRemote {
                 write_file_shared: None,
                 session: None,
             };
-            scm_v1::materialize::apply_checkout_with_sources_bound_metadata(
-                workspace.store_root(),
-                workspace.store_identity(),
-                workspace.metadata_identity(),
-                workspace.worktree_id(),
+            scm_v1::materialize::apply_checkout(
+                &workspace.checkout_target(),
                 &before,
                 &after,
                 &batch,

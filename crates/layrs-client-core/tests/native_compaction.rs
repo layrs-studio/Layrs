@@ -89,7 +89,7 @@ fn unfinished_recovery_in_store_refuses_compaction_without_changing_metadata() {
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute(
             "INSERT INTO recovery_journals
-             VALUES ('recovery:compaction',?1,'digest','operation:old','operation:new',
+             VALUES ('recovery:compaction',?1,'digest','operation:old',
                      '/checkout','identity',NULL,'pending',NULL,0,NULL,0)",
             [w.worktree_id().as_str()],
         )

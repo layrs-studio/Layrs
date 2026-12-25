@@ -80,7 +80,6 @@ fn plan(id: &str, worktree: &str) -> RecoveryPlan {
         worktree_id: WorktreeId::parse(format!("worktree:{worktree}")).unwrap(),
         batch_digest: "blake3:batch".into(),
         old_operation: OperationId::parse("operation:old").unwrap(),
-        new_operation: OperationId::parse("operation:new").unwrap(),
         checkout_root: format!("/checkout/{worktree}"),
         filesystem_identity: format!("identity:{worktree}"),
         attempt_folder: Some(format!("attempt-{id}")),
@@ -104,7 +103,7 @@ fn plan(id: &str, worktree: &str) -> RecoveryPlan {
                         byte_length: 12,
                         executable: true,
                     }),
-                    staged: Some(StagedFile {
+                    staged: Some(LeafStamp {
                         identity: "file:7".into(),
                         length: 12,
                         modified: Some(1_784_419_200_123_456_789),

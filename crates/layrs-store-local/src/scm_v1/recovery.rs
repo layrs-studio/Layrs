@@ -51,9 +51,8 @@ pub struct RecoveryPlan {
     pub worktree_id: WorktreeId,
     /// The request digest of the batch that commits the new metadata.
     pub batch_digest: String,
-    /// The Worktree's active Operation without that batch, and with it.
+    /// The Worktree's active Operation until then.
     pub old_operation: OperationId,
-    pub new_operation: OperationId,
     pub checkout_root: String,
     pub filesystem_identity: String,
     /// The folder of `repair-backups` that receives the originals. None for a
@@ -70,22 +69,24 @@ pub struct RecoveryPath {
 }
 
 /// What recovery recognises at a path: its content before the write and after
-/// it, and the very file staged for it.
+/// it, and the very leaf staged for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PathEvidence {
     pub before: Option<CheckoutProjectionContent>,
     pub after: Option<CheckoutProjectionContent>,
-    pub staged: Option<StagedFile>,
+    pub staged: Option<LeafStamp>,
 }
 
-/// A staged file right after its bytes were written.
+/// A file or symlink as its open handle shows it: which one it is, and whether
+/// anything wrote to it since.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StagedFile {
+pub struct LeafStamp {
     pub identity: String,
     pub length: u64,
-    /// Nanoseconds since the Unix epoch, when the volume gives them.
+    /// Nanoseconds since the Unix epoch, when the volume gives them; none for a
+    /// symlink.
     pub modified: Option<u64>,
 }
 
@@ -161,31 +162,32 @@ impl From<super::ScmSchemaError> for RecoveryError {
 /// The journal within one exclusive Store session.
 pub struct NativeRecovery<'store> {
     connection: Connection,
-    store: &'store NativeStoreExclusive,
+    /// No session outlives its exclusive Store.
+    _store: &'store NativeStoreExclusive,
 }
 
 impl<'store> NativeRecovery<'store> {
     pub fn new(store: &'store mut NativeStoreExclusive) -> RecoveryResult<Self> {
         let connection = store.begin_write_connection()?;
-        Ok(Self { connection, store })
+        Ok(Self {
+            connection,
+            _store: store,
+        })
     }
 
     /// The journal on a writer the caller already opened on `store`, outside
     /// any transaction: one connection per session.
     pub(crate) fn with_writer(store: &'store NativeStoreExclusive, connection: Connection) -> Self {
-        Self { connection, store }
+        Self {
+            connection,
+            _store: store,
+        }
     }
 
     /// The writer back, for a session that goes on after its journal committed:
     /// the caller ends it with `sqlite::finish_writer`.
     pub(crate) fn into_writer(self) -> Connection {
         self.connection
-    }
-
-    /// Ends the session: whatever it committed is durable when this returns.
-    pub(crate) fn finish(self) -> RecoveryResult<()> {
-        super::sqlite::finish_writer(self.connection, self.store.layout().sqlite_path())?;
-        Ok(())
     }
 
     /// Writes a journal nobody holds yet.
@@ -247,8 +249,8 @@ impl<'store> NativeRecovery<'store> {
         let row = self
             .connection
             .query_row(
-                "SELECT recovery_id, batch_digest, old_operation_id, new_operation_id,
-                        checkout_root, filesystem_identity, attempt_folder, owner_token
+                "SELECT recovery_id, batch_digest, old_operation_id, checkout_root,
+                        filesystem_identity, attempt_folder, owner_token
                  FROM recovery_journals WHERE worktree_id=?1 AND state<>'completed'",
                 [worktree.as_str()],
                 |row| Ok(record(row, worktree)),
@@ -312,15 +314,14 @@ pub(crate) fn extend_for_batch(
 fn insert(connection: &Connection, plan: &RecoveryPlan, now_ms: i64) -> RecoveryResult<()> {
     connection.execute(
         "INSERT INTO recovery_journals(recovery_id, worktree_id, batch_digest, old_operation_id,
-                new_operation_id, checkout_root, filesystem_identity, attempt_folder,
+                checkout_root, filesystem_identity, attempt_folder,
                 state, owner_token, lease_generation, lease_expires_at_ms, updated_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', NULL, 0, NULL, ?9)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', NULL, 0, NULL, ?8)",
         params![
             plan.id.as_str(),
             plan.worktree_id.as_str(),
             plan.batch_digest,
             plan.old_operation.as_str(),
-            plan.new_operation.as_str(),
             plan.checkout_root,
             plan.filesystem_identity,
             plan.attempt_folder,
@@ -430,20 +431,18 @@ pub(crate) fn complete(
 
 /// A row of `unfinished`, its paths still to be read.
 fn record(row: &Row<'_>, worktree: &WorktreeId) -> RecoveryResult<RecoveryRecord> {
-    let operation = |column| OperationId::parse(row.get::<_, String>(column)?).map_err(corruption);
     Ok(RecoveryRecord {
         plan: RecoveryPlan {
             id: RecoveryId::parse(row.get::<_, String>(0)?)?,
             worktree_id: worktree.clone(),
             batch_digest: row.get(1)?,
-            old_operation: operation(2)?,
-            new_operation: operation(3)?,
-            checkout_root: row.get(4)?,
-            filesystem_identity: row.get(5)?,
-            attempt_folder: row.get(6)?,
+            old_operation: OperationId::parse(row.get::<_, String>(2)?).map_err(corruption)?,
+            checkout_root: row.get(3)?,
+            filesystem_identity: row.get(4)?,
+            attempt_folder: row.get(5)?,
             paths: Vec::new(),
         },
-        owner: row.get(7)?,
+        owner: row.get(6)?,
     })
 }
 

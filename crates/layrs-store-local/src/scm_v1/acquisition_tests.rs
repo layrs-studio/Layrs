@@ -51,7 +51,7 @@ fn assert_caller_policy<T, E: std::fmt::Display>(
 
 #[test]
 fn public_read_and_repository_callers_keep_ordinary_and_short_policies_distinct() {
-    use super::super::NativeScmRepository;
+    use super::super::{NativeScmRepository, repository::JournalPermit};
     use layrs_store::scm::{CanonicalObject, ScmRepository, TransactionId, WriteBatch};
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -93,13 +93,19 @@ fn public_read_and_repository_callers_keep_ordinary_and_short_policies_distinct(
     });
     assert_eq!(guard_calls.get(), 0);
     assert_caller_policy("repository acceptance", 5, || {
-        let permit = crate::scm_v1::RecoveryLease {
+        let lease = crate::scm_v1::RecoveryLease {
             recovery_id: crate::scm_v1::RecoveryId::parse("recovery:probe").unwrap(),
             owner: "owner:probe".into(),
             generation: 1,
             expires_at_ms: 1,
         };
-        NativeScmRepository::for_materialization(&root, permit).apply_batch(&batch)
+        let permit = JournalPermit {
+            lease: &lease,
+            clock: &|| unreachable!("the Store is never taken"),
+        };
+        NativeScmRepository::new(&root).apply_journaled_batch(&permit, None, &batch, &[], |_| {
+            unreachable!("no external chunks")
+        })
     });
     assert_caller_policy("repository acceptance", 5, || {
         NativeScmRepository::new(&root)

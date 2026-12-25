@@ -551,11 +551,8 @@ impl NativeWorkspace {
                 message: "unexpected Worktree chunk source".into(),
             })
         };
-        scm_v1::materialize::apply_checkout_with_sources_bound_metadata(
-            self.store_root(),
-            self.store_identity(),
-            self.metadata_identity(),
-            self.worktree_id(),
+        scm_v1::materialize::apply_checkout(
+            &self.checkout_target(),
             &[],
             &after,
             &batch,

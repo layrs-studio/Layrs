@@ -173,6 +173,9 @@ impl CheckoutReader {
     pub(crate) fn pinned(&self) -> &PinnedDirectory {
         &self.directory
     }
+    pub(crate) fn into_pinned(self) -> PinnedDirectory {
+        self.directory
+    }
 
     /// Checks that `path` still names this pinned checkout with `expected`
     /// identity, as `open(path, expected)` would, without opening it again

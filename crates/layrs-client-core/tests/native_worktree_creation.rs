@@ -470,8 +470,8 @@ fn fresh_checkout_interrupted_after_commit_is_kept() {
         )
         .is_err());
     let secondary = NativeWorkspace::open(&root).unwrap();
-    assert!(secondary.needs_repair().unwrap());
-    assert_eq!(secondary.recover().unwrap(), 1);
+    assert!(!secondary.needs_repair().unwrap());
+    assert_eq!(secondary.recover().unwrap(), 0);
     assert!(quarantines(&root).is_empty());
     assert_eq!(own(&secondary).status(), WorktreeStatus::Ready);
     assert_eq!(fs::read(root.join("top.txt")).unwrap(), b"top");

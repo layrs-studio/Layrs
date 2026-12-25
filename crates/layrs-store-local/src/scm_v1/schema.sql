@@ -200,7 +200,6 @@ CREATE TABLE recovery_journals (
     worktree_id TEXT NOT NULL,
     batch_digest TEXT NOT NULL,
     old_operation_id TEXT NOT NULL,
-    new_operation_id TEXT NOT NULL,
     checkout_root TEXT NOT NULL,
     filesystem_identity TEXT NOT NULL,
     attempt_folder TEXT,

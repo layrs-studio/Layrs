@@ -1,68 +1,47 @@
-//! Recovery of an interrupted checkout write, from its journal. The Worktree's
-//! active Operation decides: with the new metadata committed the folder keeps
-//! its new content, else it gets the old one back. What the write had installed
-//! is moved aside, never deleted, and an edit made since the interruption
-//! refuses.
+//! Recovery of an interrupted checkout write, from its journal. The new
+//! metadata and the end of the journal commit together: an unfinished journal
+//! means that the Worktree never moved, and its folder gets the old content
+//! back. What the write had installed is moved aside, never deleted, and an edit
+//! made since the interruption refuses.
 use super::*;
+use leaves::{current, has_mode};
 
-/// Recovers the unfinished journal of `worktree_id`, if there is one; returns
-/// how many were recovered.
-pub fn recover_checkout_bound_metadata(
-    store_root: &Path,
-    store_identity: &str,
-    metadata_identity: &str,
-    worktree_id: &WorktreeId,
+/// Recovers the unfinished journal of the Worktree, if there is one; returns how
+/// many were recovered.
+pub fn recover_checkout(
+    target: &CheckoutTarget<'_>,
     faults: &dyn MaterializationFaults,
 ) -> io::Result<usize> {
-    let store = BoundStore::pin(store_root, store_identity, metadata_identity)?;
-    let _checkout_lock = lock_checkout_in(&store.open()?, worktree_id)?;
-    sweep_after_recovery(&store, worktree_id);
-    let Some((record, lease)) = claim(&store, worktree_id, faults)? else {
+    let store = BoundStore::pin(target)?;
+    let _checkout_lock = lock_checkout(&store.open()?, target.worktree_id)?;
+    attempt::sweep_worktree(&store, target.worktree_id);
+    let Some((plan, lease)) = claim(&store, target.worktree_id, faults)? else {
         return Ok(0);
     };
-    let plan = &record.plan;
-    let committed = record.committed;
     let mut lease = LeaseKeeper::new(&store, lease, faults);
-    match &plan.attempt_folder {
-        Some(folder) => {
-            let checkout =
-                CheckoutReader::open(&plan.checkout_root, Some(&plan.filesystem_identity))?;
-            store.verify()?;
-            let mut replaced = Replaced {
-                paths: &plan.paths,
-                checkout: PinnedDirectory::open(checkout.root())?,
-                backup: store
-                    .metadata
-                    .open_child_for_traversal(BACKUPS.as_ref())?
-                    .open_child(folder.as_ref())?,
-                lease: &mut lease,
-                faults,
-            };
-            if committed {
-                replaced.check_installed()?;
-            } else {
-                replaced.put_back()?;
-            }
+    if let Some(folder) = &plan.attempt_folder {
+        store.verify()?;
+        let backups = store.metadata.open_child_for_traversal(BACKUPS.as_ref())?;
+        Replaced {
+            paths: &plan.paths,
+            checkout: open_checkout(&plan.checkout_root, &plan.filesystem_identity)?,
+            backup: backups.open_child(folder.as_ref())?,
+            lease: &mut lease,
+            faults,
         }
-        None if committed => {}
-        None => {
-            fresh::quarantine(
-                &plan.checkout_root,
-                &plan.filesystem_identity,
-                &fresh::quarantine_tag(&plan.batch_digest, &plan.id),
-                &mut || lease.tick(),
-            )?;
-            faults.check(MaterializationPoint::AfterBackup)?;
-        }
+        .put_back()?;
+    } else {
+        quarantine::quarantine(
+            &plan.checkout_root,
+            &plan.filesystem_identity,
+            &quarantine::quarantine_tag(&plan.batch_digest, &plan.id),
+            &mut || lease.tick(),
+        )?;
+        faults.check(MaterializationPoint::AfterBackup)?;
     }
     lease.force()?;
     complete(&store, &lease.lease, faults)?;
     Ok(1)
-}
-
-struct Interrupted {
-    plan: RecoveryPlan,
-    committed: bool,
 }
 
 /// Reads and claims the Worktree's unfinished journal in one session.
@@ -70,9 +49,9 @@ fn claim(
     store: &BoundStore<'_>,
     worktree_id: &WorktreeId,
     faults: &dyn MaterializationFaults,
-) -> io::Result<Option<(Interrupted, RecoveryLease)>> {
+) -> io::Result<Option<(RecoveryPlan, RecoveryLease)>> {
     let worktree = store
-        .bind_repository(NativeScmRepository::new(store.root))
+        .repository()
         .get_worktree(worktree_id)
         .map_err(error)?
         .ok_or_else(|| error("missing Worktree"))?;
@@ -87,8 +66,7 @@ fn claim(
     {
         return Err(error("recovery checkout identity differs from Worktree"));
     }
-    let committed = plan.new_operation == *worktree.active_operation_id();
-    if !committed && plan.old_operation != *worktree.active_operation_id() {
+    if plan.old_operation != *worktree.active_operation_id() {
         return Err(error("Worktree moved beyond pending recovery"));
     }
     // The checkout lock is ours: the process that held the lease is gone, and
@@ -97,7 +75,7 @@ fn claim(
     let lease = journal
         .claim(&plan.id, &owner, faults.lease_time_ms()?)
         .map_err(error)?;
-    Ok(Some((Interrupted { plan, committed }, lease)))
+    Ok(Some((plan, lease)))
 }
 
 pub(super) fn complete(
@@ -123,25 +101,6 @@ struct Replaced<'a, 'k> {
 }
 
 impl Replaced<'_, '_> {
-    /// Every new leaf is installed. One of ours whose unflushed bytes did not
-    /// survive a crash (the checkout's durability contract) is kept: it shows as
-    /// a working change, and its content is durable in the Store. Anything else
-    /// that differs is someone's edit.
-    fn check_installed(&mut self) -> io::Result<()> {
-        for RecoveryPath { path, evidence } in self.paths {
-            self.tick()?;
-            let current = current_file(&self.checkout, path)?;
-            if !self.holds(current.as_ref(), evidence.after.as_ref())?
-                && !staged_by_us(current.as_ref(), evidence, false)
-            {
-                return Err(error(
-                    "committed checkout was edited; recovery needs manual inspection",
-                ));
-            }
-        }
-        Ok(())
-    }
-
     /// Every path gets its original content back. All new leaves go aside before
     /// any original returns: a path may have changed between file and folder.
     fn put_back(&mut self) -> io::Result<()> {
@@ -154,7 +113,7 @@ impl Replaced<'_, '_> {
                 .filter(move |path| content(&path.evidence))
                 .map(|path| path.path.as_str())
         };
-        clear_obstructing_directories(
+        leaves::clear_obstructing_directories(
             &self.checkout,
             holding(|evidence| evidence.after.is_some()),
             holding(|evidence| evidence.before.is_some()),
@@ -167,7 +126,7 @@ impl Replaced<'_, '_> {
         }
         for RecoveryPath { path, evidence } in self.paths {
             self.lease.tick()?;
-            let current = current_file(&self.checkout, path)?;
+            let current = current(&self.checkout, path)?;
             if !self.holds(current.as_ref(), evidence.before.as_ref())? {
                 return Err(error(
                     "recovered checkout differs from original; backup retained",
@@ -181,7 +140,7 @@ impl Replaced<'_, '_> {
     fn set_aside(&mut self, index: usize, path: &RecoveryPath) -> io::Result<()> {
         self.tick()?;
         let RecoveryPath { path, evidence } = path;
-        let current = current_file(&self.checkout, path)?;
+        let current = current(&self.checkout, path)?;
         let original = self.original(index)?;
         if original.is_some() {
             if !self.holds(original.as_ref(), evidence.before.as_ref())? {
@@ -203,7 +162,7 @@ impl Replaced<'_, '_> {
         // unless something wrote to it after us: its identity says where it
         // comes from, not that an edit made since may be moved.
         if !self.holds(Some(&current), evidence.after.as_ref())?
-            && !staged_by_us(Some(&current), evidence, true)
+            && !written_by_us(&current, evidence)
         {
             return Err(error(
                 "checkout edited after interruption; both current and backup preserved",
@@ -251,4 +210,22 @@ impl Replaced<'_, '_> {
         self.lease.tick()?;
         self.checkout.verify_path_identity()
     }
+}
+
+/// Whether `leaf` is the very file the write staged for its path, untouched
+/// since its bytes were written, whatever a crash kept of them.
+fn written_by_us(leaf: &PinnedLeaf, evidence: &PathEvidence) -> bool {
+    let (Some(staged), Some(CheckoutProjectionContent::File { executable, .. })) =
+        (&evidence.staged, &evidence.after)
+    else {
+        return false;
+    };
+    // A mode change keeps the stamp.
+    let keeps_mode = || {
+        let metadata = leaf.regular_file()?.file().metadata().ok()?;
+        Some(has_mode(&metadata, *executable))
+    };
+    staged.modified.is_some()
+        && LeafStamp::of(leaf).as_ref() == Some(staged)
+        && keeps_mode() == Some(true)
 }

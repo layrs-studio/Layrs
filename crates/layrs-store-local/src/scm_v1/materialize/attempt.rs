@@ -1,0 +1,216 @@
+//! Attempt folders, in `metadata/repair-backups`: each try at a checkout write
+//! stages its new files in a folder of its own (`new-N`) and moves there the
+//! originals it replaces (`old-N`). Only a holder of the Worktree's checkout
+//! lock creates or removes them.
+use super::*;
+
+/// One try at applying a batch to a checkout. A failed one keeps its journal
+/// and its backups, so the next has another number and another folder.
+pub(super) struct Attempt {
+    pub number: u64,
+    /// Its folder in `repair-backups`.
+    pub folder: String,
+    /// The folders that journals of the Worktree name.
+    journaled: BTreeSet<String>,
+}
+
+impl Attempt {
+    pub fn next(
+        store: &NativeStoreOpen,
+        worktree: &WorktreeId,
+        batch: &WriteBatch,
+    ) -> io::Result<Self> {
+        let connection = store.connection().map_err(error)?;
+        let digest = batch.request_digest().to_string();
+        let earlier: u64 = connection
+            .query_row(
+                "SELECT count(*) FROM recovery_journals WHERE worktree_id=?1 AND batch_digest=?2",
+                [worktree.as_str(), &digest],
+                |row| row.get(0),
+            )
+            .map_err(error)?;
+        let number = earlier + 1;
+        Ok(Self {
+            number,
+            folder: format!(
+                "{}{}-attempt-{number}",
+                folder_prefix(worktree),
+                digest.replace(':', "-")
+            ),
+            journaled: journaled_folders(&connection, worktree)?,
+        })
+    }
+}
+
+/// What the names of a Worktree's attempt folders begin with.
+fn folder_prefix(worktree: &WorktreeId) -> String {
+    let digest = blake3::hash(worktree.as_str().as_bytes()).to_hex();
+    format!("w{}-", &digest.as_str()[..16])
+}
+
+fn journaled_folders(
+    connection: &rusqlite::Connection,
+    worktree: &WorktreeId,
+) -> io::Result<BTreeSet<String>> {
+    connection
+        .prepare(
+            "SELECT attempt_folder FROM recovery_journals
+             WHERE worktree_id=?1 AND attempt_folder IS NOT NULL",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([worktree.as_str()], |row| row.get(0))?
+                .collect()
+        })
+        .map_err(error)
+}
+
+/// The open folder of an attempt.
+pub(super) struct AttemptFolder {
+    pub folder: PinnedDirectory,
+    pub backups: PinnedDirectory,
+    name: String,
+    /// The originals moved there, each as it was once proven equal to its
+    /// tracked content.
+    pub sealed: Vec<(String, LeafStamp)>,
+}
+
+impl AttemptFolder {
+    /// The folder of `write`'s attempt, new and not durable yet. What an
+    /// earlier write left staged without a journal is removed first, a folder
+    /// of this very attempt included.
+    pub fn create(write: &CheckoutWrite<'_>) -> io::Result<Self> {
+        let backups = write
+            .store
+            .metadata
+            .ensure_child_unsynced(BACKUPS.as_ref())?;
+        let name = write.attempt.folder.clone();
+        sweep(&backups, write.worktree.id(), &write.attempt.journaled);
+        let folder = backups
+            .create_new_child_unsynced(name.as_ref())
+            .map_err(|failure| match failure.kind() {
+                io::ErrorKind::AlreadyExists => error(format!(
+                    "{} holds originals that an earlier attempt could not put back: move them first",
+                    backups.display_path().join(&name).display()
+                )),
+                _ => failure,
+            })?;
+        folder.verify_path_identity()?;
+        Ok(Self {
+            folder,
+            backups,
+            name,
+            sealed: Vec::new(),
+        })
+    }
+
+    /// Ends an attempt that has no journal. Best effort: what stays is swept by
+    /// the Worktree's next write or recovery.
+    pub fn discard(self) {
+        drop(self.folder);
+        discard(&self.backups, self.name.as_ref());
+    }
+
+    /// Removes the originals of a finished write, then their folder when only
+    /// staged files are left there. The Store holds their content, proven
+    /// before they moved: keeping them would double the disk use of every
+    /// replaced file. Each is checked to be still the sealed one, untouched
+    /// since; any other entry stays, and so does the folder. Best effort: a
+    /// backup left behind is never read again. `durable` for a folder that a
+    /// journal names: no sweep will come for it.
+    pub fn purge(self, durable: bool) {
+        for (name, seal) in &self.sealed {
+            // On Windows the check holds the file against writers: an open that
+            // refuses any existing write handle fails while another process
+            // still holds one, and the original is then kept.
+            #[cfg(windows)]
+            let checked = self
+                .folder
+                .open_immutable_file(name.as_ref())
+                .map(PinnedLeaf::File);
+            #[cfg(not(windows))]
+            let checked = self.folder.open_leaf(name.as_ref());
+            let untouched = checked.is_ok_and(|leaf| LeafStamp::of(&leaf).as_ref() == Some(seal));
+            if untouched {
+                let _ = self.folder.unlink_file(name.as_ref());
+            }
+        }
+        drop(self.folder);
+        discard(&self.backups, self.name.as_ref());
+        if durable {
+            let _ = self.backups.sync();
+        }
+    }
+}
+
+/// Removes an attempt folder that holds only staged files. Any other entry may
+/// be an original: the folder is then left as it is.
+fn discard(backups: &PinnedDirectory, name: &std::ffi::OsStr) {
+    let staged = |folder: &PinnedDirectory| -> Option<Vec<std::ffi::OsString>> {
+        fs::read_dir(folder.display_path())
+            .ok()?
+            .map(|entry| {
+                let name = entry.ok()?.file_name();
+                name.to_str()?.starts_with("new-").then_some(name)
+            })
+            .collect()
+    };
+    let Ok(folder) = backups.open_child(name) else {
+        return;
+    };
+    let Some(staged) = staged(&folder) else {
+        return;
+    };
+    for file in staged {
+        let _ = folder.unlink_file(&file);
+    }
+    drop(folder);
+    let _ = backups.remove_empty_child_unsynced(name);
+}
+
+/// Best effort: removes the Worktree's attempt folders that no journal names,
+/// left by a process stopped between staging and its journal.
+fn sweep(backups: &PinnedDirectory, worktree: &WorktreeId, journaled: &BTreeSet<String>) {
+    let prefix = folder_prefix(worktree);
+    let Ok(entries) = fs::read_dir(backups.display_path()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let unjournaled = name
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix) && !journaled.contains(name));
+        if unjournaled {
+            crate::perf::count("materialize.swept_attempt", 1);
+            discard(backups, &name);
+        }
+    }
+}
+
+/// `sweep` without a write: its next one may never come.
+pub(super) fn sweep_worktree(store: &BoundStore<'_>, worktree: &WorktreeId) {
+    let journaled = store
+        .open()
+        .ok()
+        .and_then(|store| journaled_folders(&*store.connection().ok()?, worktree).ok());
+    let backups = store.metadata.open_child(BACKUPS.as_ref());
+    if let (Some(journaled), Ok(backups)) = (journaled, backups) {
+        sweep(&backups, worktree, &journaled);
+    }
+}
+
+/// Best effort, for a retired Worktree (`room drop`): removes the attempt
+/// folders that no journal names. Skipped while another process holds the
+/// Worktree's checkout lock.
+pub fn sweep_retired_attempts(target: &CheckoutTarget<'_>) -> io::Result<()> {
+    // Staging only runs under this lock: a Worktree that never took it has no
+    // attempt folder, and its lock file is not created now.
+    let lock = target.store_root.join("metadata");
+    if !lock.join(checkout_lock_name(target.worktree_id)).is_file() {
+        return Ok(());
+    }
+    let store = BoundStore::pin(target)?;
+    let _checkout_lock = lock_checkout(&store.open()?, target.worktree_id)?;
+    sweep_worktree(&store, target.worktree_id);
+    Ok(())
+}

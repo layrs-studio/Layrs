@@ -44,15 +44,12 @@ pub struct NativeScmRepository {
     root: PathBuf,
     faults: Arc<dyn RepositoryFaultInjector>,
     cas_faults: Arc<dyn CasFaultInjector>,
-    materialization_permit: Option<RecoveryLease>,
     expected_identity: Option<String>,
     expected_metadata_identity: Option<String>,
     expected_store_id: Option<StoreId>,
     acquisition_budget: Duration,
 }
 
-/// The materializer's lease (`materialize::lease::LEASE_MS`): what a lease
-/// still live when a batch took the Store is extended to, from now.
 fn wall_time_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -61,9 +58,26 @@ fn wall_time_ms() -> i64 {
         })
 }
 
-/// The lease clock of a batch that also completes its permit's journal, read
-/// when the completion runs, inside the batch's transaction.
-type Completing<'c> = Option<&'c dyn Fn() -> Result<i64>>;
+/// Lets a batch move the Worktree whose checkout write a journal covers, and
+/// completes that journal in the batch's own transaction: both commit, or
+/// neither.
+pub(crate) struct JournalPermit<'c> {
+    pub lease: &'c RecoveryLease,
+    /// The lease clock, read when the journal completes.
+    pub clock: &'c dyn Fn() -> Result<i64>,
+}
+
+/// An exclusive Store session that validated a batch and committed its journal.
+/// The batch is applied in it without another validation: no other writer could
+/// run since.
+pub(crate) struct ValidatedSession {
+    // Dropped in this order: the writer checkpoints its WAL before the Store's
+    // lock is released.
+    pub writer: Connection,
+    pub store: super::NativeStoreExclusive,
+    /// When the Store was taken, on the lease clock.
+    pub locked_at_ms: i64,
+}
 
 struct NoCasFaults;
 impl CasFaultInjector for NoCasFaults {
@@ -120,7 +134,6 @@ impl NativeScmRepository {
             root: root.as_ref().to_path_buf(),
             faults,
             cas_faults,
-            materialization_permit: None,
             expected_identity: None,
             expected_metadata_identity: None,
             expected_store_id: None,
@@ -164,60 +177,37 @@ impl NativeScmRepository {
         Ok(())
     }
 
-    pub(crate) fn for_materialization(root: &Path, permit: RecoveryLease) -> Self {
-        let mut repository = Self::new(root).with_short_acquisition();
-        repository.materialization_permit = Some(permit);
-        repository
-    }
-
-    /// `apply_batch_with_chunks` that also completes the permit's journal in
-    /// the batch's own transaction: the new metadata and the completed
-    /// journal commit together, or neither. `clock` is the lease clock, read
-    /// when the completion runs.
-    pub(crate) fn apply_batch_completing(
+    /// `apply_batch_with_chunks` for a journaled checkout write, on the
+    /// `session` that validated the batch, when the caller held it.
+    pub(crate) fn apply_journaled_batch(
         &mut self,
+        permit: &JournalPermit<'_>,
+        session: Option<ValidatedSession>,
         batch: &WriteBatch,
         chunks: &[(ChunkId, u64)],
         read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
-        clock: &dyn Fn() -> Result<i64>,
     ) -> Result<ApplyBatchOutcome> {
-        self.apply_batch_with_chunks_guarded(
-            batch,
-            chunks,
-            read_chunk,
-            |_| Ok(()),
-            self.acquisition_budget,
-            Some(clock),
-        )
-    }
-
-    /// `apply_batch_completing` on the exclusive capability `store` that the
-    /// caller has held since it validated `batch` and committed its journal
-    /// on `writer` (one held session for a small materialization). The batch's admission is not validated again: no
-    /// other writer could run since. `locked_at_ms` is when `store` was
-    /// taken. Ends with the checked checkpoint, as every writer session.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn apply_batch_completing_held(
-        &mut self,
-        store: &super::NativeStoreExclusive,
-        writer: Connection,
-        locked_at_ms: i64,
-        batch: &WriteBatch,
-        chunks: &[(ChunkId, u64)],
-        read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
-        clock: &dyn Fn() -> Result<i64>,
-    ) -> Result<ApplyBatchOutcome> {
+        let Some(session) = session else {
+            return self.apply_batch_with_chunks_guarded(
+                batch,
+                chunks,
+                read_chunk,
+                |_| Ok(()),
+                SHORT_WAIT,
+                Some(permit),
+            );
+        };
         Self::preflight_batch(batch, chunks)?;
-        self.validate_store_id(store.store_id())?;
+        self.validate_store_id(session.store.store_id())?;
         self.apply_on_store(
-            store,
-            Some(writer),
-            locked_at_ms,
+            &session.store,
+            Some(session.writer),
+            session.locked_at_ms,
             batch,
             chunks,
             read_chunk,
             |_| Ok(()),
-            Some(clock),
+            Some(permit),
         )
     }
 
@@ -322,7 +312,7 @@ impl NativeScmRepository {
         read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
         mut guard: impl FnMut(GuardPoint) -> Result<()>,
         acquisition_budget: Duration,
-        completing: Completing<'_>,
+        permit: Option<&JournalPermit<'_>>,
     ) -> Result<ApplyBatchOutcome> {
         Self::preflight_batch(batch, chunks)?;
         let store = acquire("repository acceptance", acquisition_budget, || {
@@ -355,7 +345,7 @@ impl NativeScmRepository {
             chunks,
             read_chunk,
             guard,
-            completing,
+            permit,
         )
     }
 
@@ -382,7 +372,7 @@ impl NativeScmRepository {
         chunks: &[(ChunkId, u64)],
         mut read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
         mut guard: impl FnMut(GuardPoint) -> Result<()>,
-        completing: Completing<'_>,
+        permit: Option<&JournalPermit<'_>>,
     ) -> Result<ApplyBatchOutcome> {
         let validated = held.is_some();
         let precheck = crate::perf::span("batch.precheck");
@@ -479,7 +469,7 @@ impl NativeScmRepository {
                 batch,
                 &installed,
                 &publication,
-                completing,
+                permit,
                 locked_at_ms,
                 &super::admission::memo_scope_of(store.store_id(), store.layout().root()),
                 validated,
@@ -557,7 +547,7 @@ impl NativeScmRepository {
         batch: &WriteBatch,
         installed: &[super::InstallOutcome],
         publication: &PackPublication,
-        completing: Completing<'_>,
+        permit: Option<&JournalPermit<'_>>,
         locked_at_ms: i64,
         memo_scope: &str,
         validated: bool,
@@ -571,7 +561,7 @@ impl NativeScmRepository {
         }
         self.hit(RepositoryFaultPoint::AfterReplayCheck)?;
 
-        self.check_materializations(connection, batch, locked_at_ms)?;
+        check_materializations(connection, batch, permit, locked_at_ms)?;
 
         precheck_mutations(connection, batch)?;
         // The batch's pack and loose objects are registered (present) before
@@ -648,11 +638,7 @@ impl NativeScmRepository {
                 receipt.to_bytes()
             ],
         )?;
-        if let Some(clock) = completing {
-            let lease = self
-                .materialization_permit
-                .as_ref()
-                .ok_or_else(|| native_backend("a journal completion needs a permit"))?;
+        if let Some(JournalPermit { lease, clock }) = permit {
             // Read now: a lease that expired while the batch was validated is
             // refused.
             recovery::complete(&guard, lease, clock()?)
@@ -686,46 +672,46 @@ impl NativeScmRepository {
         }
         Ok(has_receipt)
     }
+}
 
-    /// A Worktree with an unfinished journal moves only by that journal's own
-    /// batch, whose lease was live when this one took the exclusive Store
-    /// (`locked_at_ms`). Nothing could claim it since: it is extended from now,
-    /// and the completion later in this transaction checks it at its own time.
-    fn check_materializations(
-        &self,
-        connection: &Mutex<Connection>,
-        batch: &WriteBatch,
-        locked_at_ms: i64,
-    ) -> Result<()> {
-        let guard = connection.lock().map_err(|_| poisoned())?;
-        for mutation in batch.mutations() {
-            let StoreMutation::WorktreeActiveOperation(change) = mutation else {
-                continue;
-            };
-            let worktree = change.worktree_id();
-            if !recovery::is_unfinished(&guard, worktree).map_err(sql_backend)? {
-                continue;
-            }
-            let permitted = match &self.materialization_permit {
-                Some(lease) => recovery::extend_for_batch(
-                    &guard,
-                    lease,
-                    worktree,
-                    &batch.request_digest().to_string(),
-                    locked_at_ms,
-                    wall_time_ms(),
-                )
-                .map_err(sql_backend)?,
-                None => false,
-            };
-            if !permitted {
-                return Err(StoreError::Backend {
-                    message: format!("worktree_needs_repair: unfinished checkout of {worktree}"),
-                });
-            }
+/// A Worktree with an unfinished journal moves only by that journal's own
+/// batch, whose lease was live when this one took the exclusive Store
+/// (`locked_at_ms`). Nothing could claim it since: it is extended from now,
+/// and the completion later in this transaction checks it at its own time.
+fn check_materializations(
+    connection: &Mutex<Connection>,
+    batch: &WriteBatch,
+    permit: Option<&JournalPermit<'_>>,
+    locked_at_ms: i64,
+) -> Result<()> {
+    let guard = connection.lock().map_err(|_| poisoned())?;
+    for mutation in batch.mutations() {
+        let StoreMutation::WorktreeActiveOperation(change) = mutation else {
+            continue;
+        };
+        let worktree = change.worktree_id();
+        if !recovery::is_unfinished(&guard, worktree).map_err(sql_backend)? {
+            continue;
         }
-        Ok(())
+        let permitted = match permit {
+            Some(permit) => recovery::extend_for_batch(
+                &guard,
+                permit.lease,
+                worktree,
+                &batch.request_digest().to_string(),
+                locked_at_ms,
+                wall_time_ms(),
+            )
+            .map_err(sql_backend)?,
+            None => false,
+        };
+        if !permitted {
+            return Err(StoreError::Backend {
+                message: format!("worktree_needs_repair: unfinished checkout of {worktree}"),
+            });
+        }
     }
+    Ok(())
 }
 
 pub(crate) fn precheck_mutations(connection: &Mutex<Connection>, batch: &WriteBatch) -> Result<()> {

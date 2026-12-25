@@ -5,9 +5,7 @@ use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{
     self,
     checkout::{CheckoutContent, CheckoutEntry, CheckoutProjectionEntry},
-    materialize::{
-        FastForwardContract, MaterializationFaults, NoMaterializationFaults, StageContent,
-    },
+    materialize::{FastForward, MaterializationFaults, NoMaterializationFaults, StageContent},
     NativeScmReader,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,11 +18,8 @@ impl NativeWorkspace {
     /// Fault boundaries stay available during recovery, so a second
     /// interruption can be tested against the same durable journal.
     pub fn recover_with_faults(&self, faults: &dyn MaterializationFaults) -> Result<usize> {
-        Ok(scm_v1::materialize::recover_checkout_bound_metadata(
-            self.store_root(),
-            self.store_identity(),
-            self.metadata_identity(),
-            self.worktree_id(),
+        Ok(scm_v1::materialize::recover_checkout(
+            &self.checkout_target(),
             faults,
         )?)
     }
@@ -370,7 +365,7 @@ impl NativeWorkspace {
                 OperationKind::MoveLayerHeads,
                 "Fast-forward Room merge",
                 vec![],
-                &FastForwardContract { step: step.clone() },
+                &FastForward { step: step.clone() },
             )?;
             return Ok(true);
         }
@@ -666,6 +661,15 @@ impl NativeWorkspace {
         self.materialize_projection(&before, &after, &batch, faults, session)
     }
 
+    pub(super) fn checkout_target(&self) -> scm_v1::materialize::CheckoutTarget<'_> {
+        scm_v1::materialize::CheckoutTarget {
+            store_root: self.store_root(),
+            store_identity: self.store_identity(),
+            metadata_identity: self.metadata_identity(),
+            worktree_id: self.worktree_id(),
+        }
+    }
+
     /// Materializes `before` -> `after` together with `batch`: every written
     /// file is staged from the Store, or from `batch`'s own new objects (a
     /// merge's resolved content), and proven against its FileId while staged.
@@ -728,11 +732,8 @@ impl NativeWorkspace {
                 message: "unexpected restore chunk source".into(),
             })
         };
-        let applied = scm_v1::materialize::apply_checkout_with_sources_bound_metadata(
-            self.store_root(),
-            self.store_identity(),
-            self.metadata_identity(),
-            self.worktree_id(),
+        let applied = scm_v1::materialize::apply_checkout(
+            &self.checkout_target(),
             before,
             after,
             batch,

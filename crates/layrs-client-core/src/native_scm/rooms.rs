@@ -377,10 +377,10 @@ impl NativeWorkspace {
     pub fn forget_staged_attempts(&self, id: &str) -> Result<()> {
         let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;
         let _ = layrs_store_local::scm_v1::materialize::sweep_retired_attempts(
-            self.store_root(),
-            self.store_identity(),
-            self.metadata_identity(),
-            &id,
+            &layrs_store_local::scm_v1::materialize::CheckoutTarget {
+                worktree_id: &id,
+                ..self.checkout_target()
+            },
         );
         Ok(())
     }

@@ -115,7 +115,7 @@ fn reads_writes_and_leases_refuse_compaction_without_mutation() {
     db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
     db.execute(
         "INSERT INTO recovery_journals
-         VALUES('recovery:fixture','worktree:fixture','digest','operation:old','operation:new',
+         VALUES('recovery:fixture','worktree:fixture','digest','operation:old',
                 '/checkout','identity',NULL,'applying','owner',1,2,1)",
         [],
     )
