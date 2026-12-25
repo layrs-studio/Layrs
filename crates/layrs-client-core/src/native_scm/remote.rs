@@ -151,7 +151,7 @@ impl NativeRemoteError {
             Self::ContentRestricted => "content_access_restricted",
             Self::Cancelled => "remote_transfer_cancelled",
             Self::PublicationPending => "publication_pending",
-            Self::Local(_) => "native_local_error",
+            Self::Local(error) => error.code(),
             Self::Io(_) => "native_remote_journal_io",
             Self::Json(_) => "invalid_remote_json",
             Self::Invalid(_) => "invalid_native_remote_state",

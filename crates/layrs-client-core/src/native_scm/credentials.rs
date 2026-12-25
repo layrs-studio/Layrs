@@ -266,7 +266,7 @@ impl From<NativeRemoteError> for Refusal {
 }
 impl From<NativeClientError> for Refusal {
     fn from(error: NativeClientError) -> Self {
-        Self(error.to_string())
+        Self(format!("{}: {error}", error.code()))
     }
 }
 impl From<SecretStoreError> for Refusal {
@@ -859,6 +859,13 @@ mod tests {
         })).unwrap();
         let error = execute_remote_with_store(Path::new("."), request, &NoCredential).unwrap_err();
         assert!(error.starts_with("remote_identity_check_failed: Sign in"));
+    }
+    #[test]
+    fn a_local_failure_keeps_its_code() {
+        let direct = Refusal::from(NativeClientError::NeedsRepair).0;
+        let remote = Refusal::from(NativeRemoteError::Local(NativeClientError::NeedsRepair)).0;
+        assert!(direct.starts_with("worktree_needs_repair: "), "{direct}");
+        assert_eq!(remote, direct);
     }
     #[test]
     fn expected_principal_rejects_a_rotated_credential_identity() {
