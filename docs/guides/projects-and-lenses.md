@@ -81,6 +81,10 @@ Le dépôt fournit un [paquet Markdown d’exemple](../../deploy/lenses/example-
 non signé pour essayer ce parcours. Après installation, activez-le dans un
 projet et associez-lui les extensions `md` et `markdown`.
 
+Après une modification d'une lens intégrée (manifeste dans
+`deploy/lenses/builtin-packets.json`, module WASM),
+`node scripts/build-lens-packets.mjs` recalcule ses empreintes et cet exemple.
+
 La liste indique les versions disponibles et le nombre de projets qui les
 utilisent. **Retirer du catalogue** empêche de nouveaux projets de choisir la
 version tout en laissant les projets déjà équipés l'utiliser. **Révoquer**
