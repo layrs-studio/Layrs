@@ -106,6 +106,13 @@ impl NativeRemote {
         request
             .validate_v3()
             .map_err(|_| NativeRemoteError::Invalid("invalid transaction"))?;
+        // A request is kept until the server answers it with a receipt, which
+        // it does not for a body it does not read.
+        if serde_json::to_vec(&request)?.len() > MAX_TRANSACTION_BYTES {
+            return Err(NativeRemoteError::Invalid(
+                "this publication is over 16 MiB, the most a server reads at once",
+            ));
+        }
         Ok((remote, request))
     }
     pub(super) fn finish_publication(

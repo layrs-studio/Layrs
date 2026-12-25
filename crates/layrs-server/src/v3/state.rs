@@ -3,9 +3,10 @@ use bytes::Bytes;
 use futures_core::Stream;
 use layrs_core::scm::SpaceId;
 use layrs_sync::v3::{
-    FetchPlanRequest, FetchPlanResponse, ObjectPlanRequest, ObjectPlanResponse, PrincipalId,
-    SpaceBootstrap, SpaceEventPage, SpaceEventPageRequest, StepClosureRequest,
-    SyncTransactionReceipt, SyncTransactionRequest, TransactionReference, ValidateV3,
+    FetchPlanRequest, FetchPlanResponse, MAX_TRANSACTION_BYTES, ObjectPlanRequest,
+    ObjectPlanResponse, PrincipalId, SpaceBootstrap, SpaceEventPage, SpaceEventPageRequest,
+    StepClosureRequest, SyncTransactionReceipt, SyncTransactionRequest, TransactionReference,
+    ValidateV3,
 };
 use serde::Serialize;
 use std::{pin::Pin, sync::Arc};
@@ -324,7 +325,7 @@ impl Default for V3HttpLimits {
             object_plan_json_bytes: 4 * 1024 * 1024,
             fetch_plan_json_bytes: 4 * 1024 * 1024,
             step_closure_json_bytes: 1024 * 1024,
-            transaction_json_bytes: 16 * 1024 * 1024,
+            transaction_json_bytes: MAX_TRANSACTION_BYTES,
             events_json_bytes: 64 * 1024,
             upload_encoded_bytes: 64 * 1024 * 1024,
         }

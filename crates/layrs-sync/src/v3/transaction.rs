@@ -152,6 +152,8 @@ pub struct PolicyRootMutation {
 pub const MAX_TRANSACTION_STEPS: usize = 10_000;
 /// Products one transaction may carry.
 pub const MAX_TRANSACTION_PRODUCTS: usize = 10_000;
+/// JSON bytes of one transaction.
+pub const MAX_TRANSACTION_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
