@@ -1,5 +1,4 @@
 use super::*;
-use crate::secure_fs::PinnedFile;
 
 pub(super) fn inspect(
     root: &PinnedDirectory,
@@ -15,51 +14,20 @@ pub(super) fn inspect(
     if bytes > MAX_FILE {
         return Err(invalid("refresh file exceeds1GiB"));
     }
-    let record = Record {
+    let same = file::hash(pinned.file(), bytes)? == *file_id
+        && capture::scan::executable(&pinned.file().metadata()?) == entry.executable;
+    if !same {
+        return Err(invalid("local edits prevent projection refresh"));
+    }
+    pinned.verify_parent()?;
+    Ok(Record {
         path: path.into(),
         file_id: file_id.clone(),
         executable: entry.executable,
         bytes,
         identity: file::identity(pinned.file())?,
         name,
-    };
-    verify(&pinned, &record)?;
-    Ok(record)
-}
-pub(super) fn verify(pinned: &PinnedFile, record: &Record) -> Result<()> {
-    if file::identity(pinned.file())? != record.identity
-        || pinned.file().metadata()?.len() != record.bytes
-    {
-        return Err(invalid("refresh file identity or length changed"));
-    }
-    if file::hash(pinned.file(), record.bytes)? != record.file_id {
-        return Err(invalid("local edits prevent projection refresh"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if (pinned.file().metadata()?.permissions().mode() & 0o111 != 0) != record.executable {
-            return Err(invalid("local mode change prevents projection refresh"));
-        }
-    }
-    pinned.verify_parent()?;
-    Ok(())
-}
-pub(super) fn present(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
-    }
-}
-pub(super) fn read_verify(
-    root: &PinnedDirectory,
-    path: &str,
-    record: &Record,
-) -> Result<PinnedFile> {
-    let pinned = root.open_relative_file(Path::new(path))?;
-    verify(&pinned, record)?;
-    Ok(pinned)
+    })
 }
 
 /// Preflight eventual empty destinations, allowing only ancestor leaves already

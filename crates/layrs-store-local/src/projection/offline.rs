@@ -299,7 +299,7 @@ fn entry<'a>(
         .map(|n| &state.snapshot.entries[n])
 }
 fn pending(c: &Connection) -> Result<bool> {
-    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM projection_install) OR EXISTS(SELECT 1 FROM projection_refresh_pending) OR EXISTS(SELECT 1 FROM projection_restore_pending) OR EXISTS(SELECT 1 FROM projection_rebase_pending) OR EXISTS(SELECT 1 FROM projection_namespace_pending) OR EXISTS(SELECT 1 FROM projection_publication_pending)",[],|r|r.get(0))?)
+    Ok(journal::files_pending(c)? || journal::publication_pending(c)?)
 }
 fn needs_content(operation: Op, same_content: bool) -> bool {
     matches!(operation, Op::Read | Op::Edit | Op::Restore)
@@ -736,7 +736,7 @@ impl ProjectionStore {
                     }
                 }
             }
-            let id = shared::unique_id()?;
+            let id = unique_id()?;
             let reservation = lease.reserve(
                 &self.identity().worktree_id,
                 &format!("preparation:{id}"),

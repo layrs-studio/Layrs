@@ -11,9 +11,11 @@ mod database;
 mod directory_move;
 pub use directory_move::DirectoryMovePreview;
 mod conversion;
+mod exchange;
 mod file;
 mod format;
 mod install;
+mod journal;
 mod offline;
 mod refresh;
 mod retention;
@@ -61,6 +63,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     fmt, io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub type Result<T> = std::result::Result<T, ProjectionStoreError>;
@@ -102,6 +106,18 @@ impl From<layrs_core::projection::ProjectionError> for ProjectionStoreError {
 }
 fn invalid(e: impl ToString) -> ProjectionStoreError {
     ProjectionStoreError::Invalid(e.to_string())
+}
+
+/// Names something this process makes: digits and `-`, never twice the same.
+fn unique_id() -> Result<String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    Ok(format!(
+        "{}-{}-{}",
+        now.map_err(invalid)?.as_nanos(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

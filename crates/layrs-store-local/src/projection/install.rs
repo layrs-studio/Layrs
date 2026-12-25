@@ -2,19 +2,15 @@
 pub(super) mod files;
 use super::*;
 use crate::secure_fs::PinnedDirectory;
+use exchange::{Exchange, Moved, STAGING};
 use layrs_core::{
     projection::{EntryState, ReservedPaths},
     scm::{FileId, TreeEntryTarget},
 };
-use std::{
-    fs,
-    io::Write,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
-static SERIAL: AtomicU64 = AtomicU64::new(0);
+use std::{collections::BTreeMap, fs, io::Write};
 const MAX_FILE: u64 = 1024 * 1024 * 1024;
 const MAX_TOTAL: u64 = 4 * MAX_FILE;
+const MAX_JOURNAL: usize = 64 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallPoint {
     Staged,
@@ -41,6 +37,20 @@ struct FileRecord {
     identity: String,
     bytes: u64,
     executable: bool,
+}
+impl FileRecord {
+    fn moved(&self) -> Moved<'_> {
+        Moved {
+            path: &self.path,
+            name: self.stage_name.clone(),
+            file: CapturedFile {
+                file_id: self.file_id.clone(),
+                executable: self.executable,
+                bytes: self.bytes,
+            },
+            identity: &self.identity,
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -112,73 +122,9 @@ pub(super) fn install_selected(
             )?;
         }
         retention::require_no_staging(c, held)?;
-        let staging = PinnedDirectory::open(&held.store.root.join(".layrs"))?
-            .ensure_child("projection-staging".as_ref())?;
-        let stage_directory = format!(
-            "install-{}-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(invalid)?
-                .as_nanos(),
-            SERIAL.fetch_add(1, Ordering::Relaxed)
-        );
-        let stage_path = held
-            .store
-            .root
-            .join(".layrs/projection-staging")
-            .join(&stage_directory);
-        fs::create_dir(&stage_path)?;
-        staging.sync()?;
-        let stage = staging.open_child(stage_directory.as_ref())?;
-        retention::track_directory(
-            c,
-            held,
-            &format!("install:{}", shared::digest(target)?),
-            &format!(".layrs/projection-staging/{stage_directory}"),
-            &stage,
-            (0..paths.len()).map(|i| format!("{i:08}")).collect(),
-        )?;
-        let mut records = Vec::new();
-        let mut total = 0u64;
-        let entries: std::collections::BTreeMap<_, _> = target
-            .entries
-            .iter()
-            .map(|e| (e.path.as_str(), e))
-            .collect();
-        for (index, path) in paths.iter().enumerate() {
-            let entry = entries[path.as_str()];
-            let Some(TreeEntryTarget::File { file_id }) = &entry.target else {
-                return Err(invalid(
-                    "initial projection hydration supports regular files only",
-                ));
-            };
-            if cfg!(windows) && entry.executable {
-                return Err(invalid(
-                    "Windows cannot faithfully materialize executable mode",
-                ));
-            }
-            let stage_name = format!("{index:08}");
-            let mut staged = stage.create_file(stage_name.as_ref())?;
-            let mut writer =
-                files::FileWriter::new(staged.file_mut(), MAX_FILE.min(MAX_TOTAL - total));
-            write_file(path, &mut writer)?;
-            let length = writer.finish(file_id)?;
-            total += length;
-            files::set_mode(staged.file(), entry.executable)?;
-            staged.file().sync_all()?;
-            stage.sync()?;
-            let identity = super::file::DatabasePin::open(&stage_path.join(&stage_name))?
-                .identity()
-                .to_owned();
-            records.push(FileRecord {
-                path: path.clone(),
-                file_id: file_id.clone(),
-                stage_name,
-                identity,
-                bytes: length,
-                executable: entry.executable,
-            });
-        }
+        let operation = format!("install:{}", shared::digest(target)?);
+        let (exchange, stage_directory) = stage_directory(c, held, &operation, paths.len())?;
+        let files = stage(&exchange, target, &paths, write_file)?;
         faults.check(InstallPoint::Staged)?;
         let journal = Journal {
             schema_version: "layrs.projection-install.v1".into(),
@@ -186,51 +132,102 @@ pub(super) fn install_selected(
             expected_digest: current.digest,
             stage_directory,
             target: target.clone(),
-            files: records,
+            files,
             selection: expanded.cloned(),
         };
         let bytes = layrs_core::scm::canonical_json(&journal).map_err(invalid)?;
-        if bytes.len() > 64 * 1024 * 1024 {
+        if bytes.len() > MAX_JOURNAL {
             return Err(invalid("projection install journal exceeds64MiB"));
         }
         held.validate(c)?;
-        let retained = journal
-            .files
-            .iter()
-            .map(|r| CapturedFile {
-                file_id: r.file_id.clone(),
-                executable: r.executable,
-                bytes: r.bytes,
-            })
-            .collect::<Vec<_>>();
+        let staged = journal.files.iter().map(|record| record.moved().file);
         retention::reserve(
             c,
             held,
-            &format!("install:{}", shared::digest(target)?),
+            &operation,
             &journal.expected_digest,
-            &retained,
+            &staged.collect::<Vec<_>>(),
             bytes.len() as u64,
         )?;
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if held.store.marker.shared.is_some() {
-            for (record, file) in journal.files.iter().zip(&retained) {
-                let pin = stage.open_file(record.stage_name.as_ref())?;
-                retention::retain_pinned(
-                    &tx,
-                    held,
-                    &pin,
-                    file,
-                    "install",
-                    &journal.stage_directory,
-                )?;
+        if held.family.is_some() {
+            for record in &journal.files {
+                let pin = exchange.directory.open_file(record.stage_name.as_ref())?;
+                let (file, owner) = (record.moved().file, &journal.stage_directory);
+                retention::retain_pinned(&tx, held, &pin, &file, "install", owner)?;
             }
         }
-        tx.execute("INSERT INTO projection_install VALUES(1,?1)", [bytes])?;
-        retention::accept_staging(&tx, held, &format!("install:{}", shared::digest(target)?))?;
+        journal::create(&tx, journal::INSTALL, &bytes)?;
+        retention::accept_staging(&tx, held, &operation)?;
         tx.commit()?;
         faults.check(InstallPoint::JournalDurable)?;
         finish(c, held, &journal, faults)
     })
+}
+
+/// Makes the private directory where `count` files wait for their journal.
+fn stage_directory<'a>(
+    c: &rusqlite::Connection,
+    held: &'a format::Held,
+    operation: &str,
+    count: usize,
+) -> Result<(Exchange<'a>, String)> {
+    let name = format!("install-{}", unique_id()?);
+    let exchange = Exchange::create(held, STAGING, &name)?;
+    retention::track_directory(
+        c,
+        held,
+        operation,
+        &format!(".layrs/{STAGING}/{name}"),
+        &exchange.directory,
+        (0..count).map(stage_name).collect(),
+    )?;
+    Ok((exchange, name))
+}
+fn stage_name(index: usize) -> String {
+    format!("{index:08}")
+}
+
+fn stage(
+    exchange: &Exchange,
+    target: &ProjectionSnapshot,
+    paths: &[String],
+    write_file: &mut dyn FnMut(&str, &mut dyn Write) -> io::Result<()>,
+) -> Result<Vec<FileRecord>> {
+    let entries = target.entries.iter();
+    let entries: BTreeMap<_, _> = entries.map(|e| (e.path.as_str(), e)).collect();
+    let mut records = Vec::new();
+    let mut total = 0u64;
+    for (index, path) in paths.iter().enumerate() {
+        let entry = entries[path.as_str()];
+        let Some(TreeEntryTarget::File { file_id }) = &entry.target else {
+            return Err(invalid(
+                "initial projection hydration supports regular files only",
+            ));
+        };
+        if cfg!(windows) && entry.executable {
+            return Err(invalid(
+                "Windows cannot faithfully materialize executable mode",
+            ));
+        }
+        let stage_name = stage_name(index);
+        let limit = MAX_FILE.min(MAX_TOTAL - total);
+        let content = (file_id, entry.executable);
+        let (file, identity) = exchange.stage(&stage_name, content, limit, |out| {
+            Ok(write_file(path, out)?)
+        })?;
+        total += file.bytes;
+        records.push(FileRecord {
+            path: path.clone(),
+            file_id: file.file_id,
+            stage_name,
+            identity,
+            bytes: file.bytes,
+            executable: file.executable,
+        });
+    }
+    exchange.directory.sync()?;
+    Ok(records)
 }
 
 fn validate_transition(
@@ -281,19 +278,7 @@ pub(in crate::projection) fn resume_with_access(
     access: format::Access,
 ) -> Result<VersionedProjection> {
     access.run(|c, held| {
-        let length: u64 = c.query_row(
-            "SELECT length(payload) FROM projection_install WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )?;
-        if length > 64 * 1024 * 1024 {
-            return Err(invalid("installation journal exceeds limit"));
-        }
-        let bytes: Vec<u8> = c.query_row(
-            "SELECT payload FROM projection_install WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )?;
+        let bytes = journal::require(c, journal::INSTALL, MAX_JOURNAL)?;
         let journal: Journal = serde_json::from_slice(&bytes).map_err(invalid)?;
         if layrs_core::scm::canonical_json(&journal).map_err(invalid)? != bytes {
             return Err(invalid("installation journal is not canonical"));
@@ -308,12 +293,7 @@ fn finish(
     journal: &Journal,
     faults: &dyn InstallFaults,
 ) -> Result<VersionedProjection> {
-    let conflicts: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projection_namespace_pending) OR EXISTS(SELECT 1 FROM projection_refresh_pending) OR EXISTS(SELECT 1 FROM projection_restore_pending) OR EXISTS(SELECT 1 FROM projection_publication_pending) OR EXISTS(SELECT 1 FROM projection_rebase_pending)",
-        [], |r| r.get(0))?;
-    if conflicts {
-        return Err(invalid("another operation blocks installation recovery"));
-    }
+    journal::require_alone(c, journal::INSTALL)?;
     let current = database::current(c)?;
     let before_selection = selection::current(c)?;
     let after_selection = journal.selection.as_ref().unwrap_or(&before_selection);
@@ -321,111 +301,28 @@ fn finish(
         return Err(invalid("installation cannot shrink selection"));
     }
     after_selection.validate_snapshot(&journal.target)?;
-    if journal.schema_version != "layrs.projection-install.v1"
-        || journal.expected_generation != current.generation
-        || journal.expected_digest != current.digest
-    {
-        return Err(invalid("installation journal has a stale or invalid base"));
-    }
-    let changed = validate_transition(&current.snapshot, &journal.target)?;
-    let suffix = journal
-        .stage_directory
-        .strip_prefix("install-")
-        .unwrap_or("");
-    if changed.len() != journal.files.len()
-        || suffix.is_empty()
-        || journal.stage_directory.len() > 96
-        || !suffix.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-    {
-        return Err(invalid("invalid installation journal paths"));
-    }
-    let stage_path = held
-        .store
-        .root
-        .join(".layrs/projection-staging")
-        .join(&journal.stage_directory);
-    let stage = PinnedDirectory::open(&stage_path)?;
-    let root = PinnedDirectory::open(&held.store.root)?;
-    let targets: std::collections::BTreeMap<_, _> = journal
-        .target
-        .entries
-        .iter()
-        .map(|e| (e.path.as_str(), e))
-        .collect();
-    let mut total = 0u64;
-    // Verify every remaining staged/installed inode before touching any path.
-    for (index, (path, record)) in changed.iter().zip(&journal.files).enumerate() {
-        if path != &record.path
-            || record.stage_name != format!("{index:08}")
-            || record.bytes > MAX_FILE
-        {
-            return Err(invalid(
-                "installation journal does not match its target paths",
-            ));
-        }
-        let target = targets[path.as_str()];
-        if target.target != Some(TreeEntryTarget::file(record.file_id.clone()))
-            || target.executable != record.executable
-        {
-            return Err(invalid("installation journal target identity mismatch"));
-        }
-        total = total
-            .checked_add(record.bytes)
-            .filter(|n| *n <= MAX_TOTAL)
-            .ok_or_else(|| invalid("installation exceeds4GiB"))?;
-        let staged = stage_path.join(&record.stage_name);
-        match fs::symlink_metadata(&staged) {
-            Ok(_) => {
-                files::verify_file(&staged, record)?;
-                files::destination_selected_absent(
-                    &root,
-                    &held.store.root,
-                    path,
-                    journal.target.path_semantics,
-                )?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                files::verify_file(&held.store.root.join(path), record)?
-            }
-            Err(e) => return Err(e.into()),
+    validate_journal(&current, journal)?;
+    let exchange = Exchange::open(held, STAGING, &journal.stage_directory, None)?;
+    let unaliased =
+        |path: &str| files::reject_aliases(&held.store.root, path, journal.target.path_semantics);
+    // Everything is verified before any path is touched.
+    for record in &journal.files {
+        let moved = record.moved();
+        exchange.verify(&moved)?;
+        if exchange.holds(&moved)? {
+            unaliased(&record.path)?;
+            exchange.require_absent(&record.path)?;
         }
     }
     for record in &journal.files {
-        let staged = stage_path.join(&record.stage_name);
-        match fs::symlink_metadata(&staged) {
-            Ok(_) => {
-                let source = stage.open_file(record.stage_name.as_ref())?;
-                files::verify_file(&staged, record)?;
-                files::destination_selected_absent(
-                    &root,
-                    &held.store.root,
-                    &record.path,
-                    journal.target.path_semantics,
-                )?;
-                let (parent, name) = root.components_to_parent(Path::new(&record.path))?;
-                if source.rename_to(&parent, &name)? {
-                    return Err(invalid(
-                        "installation destination appeared; no overwrite performed",
-                    ));
-                }
-                stage.sync()?;
-                parent.sync()?;
-                root.verify_path_identity()?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
-        files::verify_file(&held.store.root.join(&record.path), record)?;
+        unaliased(&record.path)?;
+        exchange.install(&record.moved())?;
         faults.check(InstallPoint::PathInstalled)?;
     }
     faults.check(InstallPoint::BeforeCommit)?;
     for record in &journal.files {
-        files::reject_aliases(
-            &held.store.root,
-            &record.path,
-            journal.target.path_semantics,
-        )?;
-        files::verify_file(&held.store.root.join(&record.path), record)?;
+        unaliased(&record.path)?;
+        exchange.installed(&record.moved())?;
     }
     held.validate(c)?;
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -433,7 +330,7 @@ fn finish(
     if after_selection != &before_selection {
         selection::insert(&tx, after.generation, after_selection)?;
     }
-    tx.execute("DELETE FROM projection_install WHERE singleton=1", [])?;
+    journal::remove(&tx, journal::INSTALL)?;
     retention::transfer(
         &tx,
         held,
@@ -445,6 +342,46 @@ fn finish(
     retention::finish_budget(&tx, held)?;
     tx.commit()?;
     faults.check(InstallPoint::AfterCommit)?;
-    held.validate(c)?;
     Ok(after)
+}
+
+/// The journal installs exactly the files its target adds to `current`.
+fn validate_journal(current: &VersionedProjection, journal: &Journal) -> Result<()> {
+    if journal.schema_version != "layrs.projection-install.v1"
+        || journal.expected_generation != current.generation
+        || journal.expected_digest != current.digest
+    {
+        return Err(invalid("installation journal has a stale or invalid base"));
+    }
+    let changed = validate_transition(&current.snapshot, &journal.target)?;
+    let suffix = journal.stage_directory.strip_prefix("install-");
+    let suffix = suffix.unwrap_or("").as_bytes();
+    if changed.len() != journal.files.len()
+        || suffix.is_empty()
+        || journal.stage_directory.len() > 96
+        || !suffix.iter().all(|b| b.is_ascii_digit() || *b == b'-')
+    {
+        return Err(invalid("invalid installation journal paths"));
+    }
+    let entries = journal.target.entries.iter();
+    let targets: BTreeMap<_, _> = entries.map(|e| (e.path.as_str(), e)).collect();
+    let mut total = 0u64;
+    for (index, (path, record)) in changed.iter().zip(&journal.files).enumerate() {
+        let target = targets[path.as_str()];
+        if *path != record.path
+            || record.stage_name != stage_name(index)
+            || record.bytes > MAX_FILE
+            || target.target != Some(TreeEntryTarget::file(record.file_id.clone()))
+            || target.executable != record.executable
+        {
+            return Err(invalid(
+                "installation journal does not match its target paths",
+            ));
+        }
+        total = total
+            .checked_add(record.bytes)
+            .filter(|n| *n <= MAX_TOTAL)
+            .ok_or_else(|| invalid("installation exceeds4GiB"))?;
+    }
+    Ok(())
 }

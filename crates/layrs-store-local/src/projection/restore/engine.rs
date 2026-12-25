@@ -1,4 +1,7 @@
 use super::*;
+use exchange::{Exchange, Moved, QUARANTINE};
+
+const MAX_JOURNAL: usize = 8 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -10,9 +13,37 @@ pub(super) struct Journal {
     old_identity: BTreeMap<RepoPath, String>,
     new_identity: BTreeMap<RepoPath, String>,
 }
+impl Journal {
+    /// What it sets aside.
+    fn old(&self) -> impl Iterator<Item = Moved<'_>> {
+        moved(&self.preview.before, &self.old_identity, "old")
+    }
+    /// What it installs.
+    fn new_files(&self) -> impl Iterator<Item = Moved<'_>> {
+        moved(&self.preview.after, &self.new_identity, "new")
+    }
+}
+fn moved<'a>(
+    files: &'a BTreeMap<RepoPath, Option<CapturedFile>>,
+    identities: &'a BTreeMap<RepoPath, String>,
+    side: &'a str,
+) -> impl Iterator<Item = Moved<'a>> {
+    files
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, (path, file))| {
+            Some(Moved {
+                path: path.as_str(),
+                name: format!("{side}-{index:04}"),
+                file: file.clone()?,
+                identity: &identities[path],
+            })
+        })
+}
+
 fn encode(journal: &Journal) -> Result<Vec<u8>> {
     let bytes = canonical_json(journal).map_err(invalid)?;
-    if bytes.len() > 8 * 1024 * 1024 {
+    if bytes.len() > MAX_JOURNAL {
         return Err(invalid("restore journal exceeds8MiB"));
     }
     Ok(bytes)
@@ -69,7 +100,6 @@ pub(super) fn apply(
             if journal.preview != *expected {
                 return Err(invalid("restore replay differs"));
             }
-            held.validate(c)?;
             return Ok(RestoreReceipt {
                 operation_id: expected.operation_id.clone(),
                 capture,
@@ -83,153 +113,129 @@ pub(super) fn apply(
             return Err(invalid("restore preview is stale"));
         }
         retention::require_no_staging(c, held)?;
+        let operation = format!("restore:{}", expected.operation_id);
         let changes = expected
             .after
             .iter()
             .map(|(p, f)| (p.to_string(), f.clone()))
             .collect();
-        retention::reserve_checkout(
-            c,
-            held,
-            &format!("restore:{}", expected.operation_id),
-            &state.snapshot,
-            &changes,
-        )?;
-        let root = PinnedDirectory::open(&held.store.root)?;
-        let parent = root
-            .open_child(".layrs".as_ref())?
-            .ensure_private_child("projection-quarantine".as_ref())?;
-        // An interrupted pre-journal staging attempt may leave private files. Each
-        // retry uses its own directory and never deletes or adopts that attempt.
-        let directory_name = format!(
-            "restore-{}-{}",
-            expected.operation_id,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(invalid)?
-                .as_nanos()
-        );
-        let directory = parent.ensure_private_child(directory_name.as_ref())?;
-        retention::track_directory(
-            c,
-            held,
-            &format!("restore:{}", expected.operation_id),
-            &format!(".layrs/projection-quarantine/{directory_name}"),
-            &directory,
-            expected
-                .after
-                .values()
-                .enumerate()
-                .filter_map(|(i, file)| file.as_ref().map(|_| format!("new-{i:04}")))
-                .collect(),
-        )?;
-        let mut journal = Journal {
-            schema_version: "layrs.projection-restore.v1".into(),
-            preview: expected.clone(),
-            directory: directory_name,
-            directory_identity: directory.identity_token(),
-            old_identity: BTreeMap::new(),
-            new_identity: BTreeMap::new(),
-        };
-        for (index, (path, old)) in expected.before.iter().enumerate() {
-            if let Some(old) = old {
-                let pin = root.open_relative_file(Path::new(path.as_str()))?;
-                let identity = file::identity(pin.file())?;
-                files::verified(&root, path.as_str(), old, &identity)?;
-                journal.old_identity.insert(path.clone(), identity);
-            }
-            if let Some(new) = &expected.after[path] {
-                let mut staged = directory.create_file(format!("new-{index:04}").as_ref())?;
-                capture::storage::stream_file(c, held, new, staged.file_mut())?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    staged
-                        .file()
-                        .set_permissions(std::fs::Permissions::from_mode(if new.executable {
-                            0o700
-                        } else {
-                            0o600
-                        }))?;
-                }
-                staged.file().sync_all()?;
-                journal
-                    .new_identity
-                    .insert(path.clone(), file::identity(staged.file())?);
-            }
-        }
-        directory.sync()?;
-        parent.sync()?;
+        retention::reserve_checkout(c, held, &operation, &state.snapshot, &changes)?;
+        let (exchange, journal) = stage(c, held, expected, &operation)?;
         faults.check(RestorePoint::Staged)?;
-        if checkout_digest(&capture::scan::scan(c, held, &state.snapshot)?.files)?
-            != expected.checkout_digest
-        {
-            return Err(invalid("checkout changed during restore staging"));
-        }
+        require_checkout(c, held, &state.snapshot, &expected.checkout_digest)?;
         held.validate(c)?;
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        for (path, old) in &expected.before {
-            if let Some(old) = old {
-                let pin = files::verified(&root, path.as_str(), old, &journal.old_identity[path])?;
-                capture::storage::persist_pinned_file(&tx, held, &pin, old)?;
-            }
+        for old in journal.old() {
+            let pin = exchange.installed(&old)?;
+            capture::storage::persist_pinned_file(&tx, held, &pin, &old.file)?;
         }
-        if checkout_digest(&capture::scan::scan(&tx, held, &state.snapshot)?.files)?
-            != expected.checkout_digest
-        {
-            return Err(invalid("checkout changed during restore preservation"));
-        }
-        tx.execute(
-            "INSERT INTO projection_restore_pending VALUES(1,?1)",
-            [encode(&journal)?],
-        )?;
-        retention::accept_staging(&tx, held, &format!("restore:{}", expected.operation_id))?;
-        if held.family.is_some() {
-            let manifests = expected
-                .before
-                .values()
-                .chain(expected.after.values())
-                .flatten()
-                .map(|f| retention::manifest(&tx, held, f))
-                .collect::<Result<Vec<_>>>()?;
-            retention::accept_claim(&tx, held, "restore", &expected.operation_id, &manifests)?;
-        }
+        require_checkout(&tx, held, &state.snapshot, &expected.checkout_digest)?;
+        journal::create(&tx, journal::RESTORE, &encode(&journal)?)?;
+        retention::accept_staging(&tx, held, &operation)?;
+        retain(&tx, held, expected)?;
         tx.commit()?;
         faults.check(RestorePoint::JournalDurable)?;
         finish(c, held, &journal, faults)
     })
 }
+
+/// Writes the restored files in a private directory. Each attempt has its own,
+/// and never deletes or adopts what an interrupted one left.
+fn stage<'a>(
+    c: &Connection,
+    held: &'a format::Held,
+    expected: &RestorePreview,
+    operation: &str,
+) -> Result<(Exchange<'a>, Journal)> {
+    let name = format!("restore-{}-{}", expected.operation_id, unique_id()?);
+    let exchange = Exchange::create(held, QUARANTINE, &name)?;
+    let files = expected.after.values().enumerate();
+    retention::track_directory(
+        c,
+        held,
+        operation,
+        &format!(".layrs/{QUARANTINE}/{name}"),
+        &exchange.directory,
+        files
+            .filter_map(|(index, file)| file.as_ref().map(|_| format!("new-{index:04}")))
+            .collect(),
+    )?;
+    let mut journal = Journal {
+        schema_version: "layrs.projection-restore.v1".into(),
+        preview: expected.clone(),
+        directory: name,
+        directory_identity: exchange.directory.identity_token(),
+        old_identity: BTreeMap::new(),
+        new_identity: BTreeMap::new(),
+    };
+    for (index, (path, old)) in expected.before.iter().enumerate() {
+        if let Some(old) = old {
+            let pin = exchange
+                .checkout
+                .open_relative_file(Path::new(path.as_str()))?;
+            let identity = file::identity(pin.file())?;
+            file::verified(&exchange.checkout, path.as_str(), old, &identity)?;
+            journal.old_identity.insert(path.clone(), identity);
+        }
+        if let Some(new) = &expected.after[path] {
+            let content = (&new.file_id, new.executable);
+            let (_, identity) =
+                exchange.stage(&format!("new-{index:04}"), content, new.bytes, |out| {
+                    capture::storage::stream_file(c, held, new, out)
+                })?;
+            journal.new_identity.insert(path.clone(), identity);
+        }
+    }
+    exchange.directory.sync()?;
+    Ok((exchange, journal))
+}
+
+/// Keeps in the family what the restore replaces and what it installs.
+fn retain(c: &Connection, held: &format::Held, expected: &RestorePreview) -> Result<()> {
+    if held.family.is_none() {
+        return Ok(());
+    }
+    let manifests = expected
+        .before
+        .values()
+        .chain(expected.after.values())
+        .flatten()
+        .map(|file| retention::manifest(c, held, file))
+        .collect::<Result<Vec<_>>>()?;
+    retention::accept_claim(c, held, "restore", &expected.operation_id, &manifests)?;
+    Ok(())
+}
+
+/// The checkout holds the files of `digest`, as this scan sees them.
+fn require_checkout(
+    c: &Connection,
+    held: &format::Held,
+    snapshot: &ProjectionSnapshot,
+    digest: &str,
+) -> Result<capture::scan::Scan> {
+    let scan = capture::scan::scan(c, held, snapshot)?;
+    if checkout_digest(&scan.files)? != digest {
+        return Err(invalid("checkout changed during the restore"));
+    }
+    Ok(scan)
+}
+
 pub(in crate::projection) fn resume_with_access(access: format::Access) -> Result<RestoreReceipt> {
     access.run(|c, held| {
-        let length: u64 = c.query_row(
-            "SELECT length(payload) FROM projection_restore_pending WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )?;
-        if length > 8 * 1024 * 1024 {
-            return Err(invalid("restore journal exceeds8MiB"));
-        }
-        let bytes: Vec<u8> = c.query_row(
-            "SELECT payload FROM projection_restore_pending WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )?;
-        finish(c, held, &decode(&bytes)?, &NoRestoreFaults)
+        let journal = decode(&journal::require(c, journal::RESTORE, MAX_JOURNAL)?)?;
+        finish(c, held, &journal, &NoRestoreFaults)
     })
 }
+
 fn finish(
     c: &mut Connection,
     held: &format::Held,
     journal: &Journal,
     faults: &dyn RestoreFaults,
 ) -> Result<RestoreReceipt> {
-    let conflicts: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM projection_install) OR EXISTS(SELECT 1 FROM projection_refresh_pending) OR EXISTS(SELECT 1 FROM projection_namespace_pending) OR EXISTS(SELECT 1 FROM projection_publication_pending) OR EXISTS(SELECT 1 FROM projection_rebase_pending)", [], |r| r.get(0))?;
-    if conflicts {
-        return Err(invalid("another operation blocks restore recovery"));
-    }
+    journal::require_alone(c, journal::RESTORE)?;
     let state = database::current(c)?;
     let expected = &journal.preview;
-    decode(&encode(journal)?)?;
     validate_destination(&held.store, expected)?;
     if state.generation != expected.projection_generation
         || state.digest != expected.projection_digest
@@ -239,90 +245,30 @@ fn finish(
     }
     validate_paths(&state.snapshot, &expected.before)?;
     validate_paths(&state.snapshot, &expected.after)?;
-    let root = PinnedDirectory::open(&held.store.root)?;
-    let directory_path = held
-        .store
-        .root
-        .join(".layrs/projection-quarantine")
-        .join(&journal.directory);
-    let directory = PinnedDirectory::open(&directory_path)?;
-    if directory.identity_token() != journal.directory_identity {
-        return Err(invalid("restore quarantine replaced"));
+    let identity = Some(journal.directory_identity.as_str());
+    let exchange = Exchange::open(held, QUARANTINE, &journal.directory, identity)?;
+    // Everything is verified before any path is touched.
+    for moved in journal.old().chain(journal.new_files()) {
+        exchange.verify(&moved)?;
     }
-    // Validate all old bytes and replacement stages before touching any path.
-    for (index, (path, old)) in expected.before.iter().enumerate() {
-        let old_name = format!("old-{index:04}");
-        let new_name = format!("new-{index:04}");
-        if let Some(old) = old {
-            let (base, name) = if files::present(&directory_path.join(&old_name))? {
-                (&directory, old_name.as_str())
-            } else {
-                (&root, path.as_str())
-            };
-            files::verified(base, name, old, &journal.old_identity[path])?;
-        }
-        if let Some(new) = &expected.after[path] {
-            let (base, name) = if files::present(&directory_path.join(&new_name))? {
-                (&directory, new_name.as_str())
-            } else {
-                (&root, path.as_str())
-            };
-            files::verified(base, name, new, &journal.new_identity[path])?;
-        }
+    for old in journal.old() {
+        exchange.set_aside(&old)?;
+        faults.check(RestorePoint::PathQuarantined)?;
     }
-    for (index, (path, old)) in expected.before.iter().enumerate() {
-        let old_name = format!("old-{index:04}");
-        if let Some(old) = old {
-            if !files::present(&directory_path.join(&old_name))? {
-                let pin = files::verified(&root, path.as_str(), old, &journal.old_identity[path])?;
-                if pin.rename_to(&directory, old_name.as_ref())? {
-                    return Err(invalid("restore quarantine collision"));
-                }
-                pin.sync_parent()?;
-                directory.sync()?;
-            }
-            files::verified(&directory, &old_name, old, &journal.old_identity[path])?;
-            held.validate(c)?;
-            faults.check(RestorePoint::PathQuarantined)?;
-        }
-    }
-    for (index, (path, new)) in expected.after.iter().enumerate() {
-        let new_name = format!("new-{index:04}");
-        if let Some(new) = new {
-            if files::present(&directory_path.join(&new_name))? {
-                install::files::destination_absent(&root, &held.store.root, path.as_str())?;
-                let pin = files::verified(&directory, &new_name, new, &journal.new_identity[path])?;
-                let (parent, name) = root.components_to_parent(Path::new(path.as_str()))?;
-                if pin.rename_to(&parent, &name)? {
-                    return Err(invalid("restore destination collision"));
-                }
-                directory.sync()?;
-                parent.sync()?;
-            }
-            files::verified(&root, path.as_str(), new, &journal.new_identity[path])?;
-        } else if files::present(&held.store.root.join(path.as_str()))? {
-            return Err(invalid("restored deletion reappeared"));
-        }
-        held.validate(c)?;
+    for new in journal.new_files() {
+        exchange.install(&new)?;
         faults.check(RestorePoint::PathInstalled)?;
     }
-    let scan = capture::scan::scan(c, held, &state.snapshot)?;
-    if checkout_digest(&scan.files)? != expected.after_checkout_digest {
-        return Err(invalid("checkout changed during restoration"));
-    }
-    verify_installed(&root, &held.store.root, expected, journal)?;
+    let scan = require_checkout(c, held, &state.snapshot, &expected.after_checkout_digest)?;
+    verify_installed(&exchange, journal)?;
     held.validate(c)?;
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let capture = capture::storage::persist_restore_in_transaction(&tx, held, &state, scan)?;
-    verify_installed(&root, &held.store.root, expected, journal)?;
     tx.execute(
         "INSERT INTO projection_restore_history VALUES(?1,?2,?3)",
         params![expected.operation_id, capture.sequence, encode(journal)?],
     )?;
-    tx.execute(
-        "DELETE FROM projection_restore_pending WHERE singleton=1",
-        [],
-    )?;
+    journal::remove(&tx, journal::RESTORE)?;
     retention::transfer(
         &tx,
         held,
@@ -332,30 +278,28 @@ fn finish(
         &expected.operation_id,
     )?;
     faults.check(RestorePoint::BeforeCommit)?;
-    verify_installed(&root, &held.store.root, expected, journal)?;
+    verify_installed(&exchange, journal)?;
     tx.commit()?;
     faults.check(RestorePoint::AfterCommit)?;
-    held.validate(c)?;
     Ok(RestoreReceipt {
         operation_id: expected.operation_id.clone(),
         capture,
     })
 }
-fn verify_installed(
-    root: &PinnedDirectory,
-    base: &Path,
-    expected: &RestorePreview,
-    journal: &Journal,
-) -> Result<()> {
-    for (path, new) in &expected.after {
-        if let Some(new) = new {
-            files::verified(root, path.as_str(), new, &journal.new_identity[path])?;
-        } else {
-            install::files::destination_absent(root, base, path.as_str())?;
+
+/// Each restored file is at its path, and nothing is where it deletes one.
+fn verify_installed(exchange: &Exchange, journal: &Journal) -> Result<()> {
+    for new in journal.new_files() {
+        exchange.installed(&new)?;
+    }
+    for (path, file) in &journal.preview.after {
+        if file.is_none() {
+            exchange.require_absent(path.as_str())?;
         }
     }
     Ok(())
 }
+
 pub(super) fn history(
     c: &Connection,
     held: &format::Held,
@@ -371,7 +315,7 @@ pub(super) fn history(
     let Some(length) = length else {
         return Ok(None);
     };
-    if length > 8 * 1024 * 1024 {
+    if length > MAX_JOURNAL as u64 {
         return Err(invalid("restore history exceeds8MiB"));
     }
     let (sequence, bytes): (u64, Vec<u8>) = c.query_row(

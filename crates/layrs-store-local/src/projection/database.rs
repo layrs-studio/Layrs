@@ -280,29 +280,17 @@ pub(super) fn current(c: &Connection) -> Result<VersionedProjection> {
 }
 
 pub(super) fn require_idle(c: &Connection) -> Result<()> {
-    let pending: bool =
-        c.query_row("SELECT EXISTS(SELECT 1 FROM projection_install) OR EXISTS(SELECT 1 FROM projection_namespace_pending) OR EXISTS(SELECT 1 FROM projection_refresh_pending) OR EXISTS(SELECT 1 FROM projection_restore_pending) OR EXISTS(SELECT 1 FROM projection_rebase_pending)", [], |r| {
-            r.get(0)
-        })?;
-    if pending {
+    if journal::files_pending(c)? {
         return Err(invalid(
             "projection filesystem operation pending; explicit resume required",
         ));
     }
     Ok(())
 }
+/// Nothing is pending: the checkout may change.
 pub(super) fn require_mutable(c: &Connection) -> Result<()> {
     require_idle(c)?;
-    require_no_publication_pending(c)
-}
-
-fn require_no_publication_pending(c: &Connection) -> Result<()> {
-    let pending: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projection_publication_pending)",
-        [],
-        |r| r.get(0),
-    )?;
-    if pending {
+    if journal::publication_pending(c)? {
         return Err(invalid(
             "publication pending; retry exact durable request before local mutation",
         ));

@@ -11,8 +11,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     fs,
     io::{Read, Write},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const SQL: &str = r#"
@@ -116,18 +114,6 @@ impl ProjectionStore {
     }
 }
 
-pub(super) fn unique_id() -> Result<String> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    Ok(format!(
-        "{}-{}-{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(invalid)?
-            .as_nanos(),
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ))
-}
 pub(super) fn digest<T: Serialize>(value: &T) -> Result<String> {
     let mut h = blake3::Hasher::new();
     h.update(b"layrs-partial-retention-v1\0");

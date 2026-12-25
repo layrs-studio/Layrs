@@ -112,12 +112,8 @@ fn inspect(
         reasons.push(ProjectionRecoveryReason::Conversion);
     }
     validate_platform(&database::current(&c)?.snapshot)?;
-    let filesystem: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM projection_install) OR EXISTS(SELECT 1 FROM projection_refresh_pending) OR EXISTS(SELECT 1 FROM projection_namespace_pending) OR EXISTS(SELECT 1 FROM projection_restore_pending) OR EXISTS(SELECT 1 FROM projection_rebase_pending)", [], |r| r.get(0))?;
-    let publication: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projection_publication_pending)",
-        [],
-        |r| r.get(0),
-    )?;
+    let filesystem = journal::files_pending(&c)?;
+    let publication = journal::publication_pending(&c)?;
     if filesystem {
         reasons.push(ProjectionRecoveryReason::FilesystemOperation);
     }

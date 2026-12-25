@@ -6,28 +6,11 @@ use layrs_core::{
     scm::{RepoPath, TreeEntryTarget, canonical_json},
 };
 use rusqlite::{Connection, params};
-use std::{
-    collections::BTreeMap,
-    fs,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, fs};
 
 const PREVIEW_SCHEMA: &str = "layrs.projection-directory-move-preview.v1";
-const JOURNAL_SCHEMA: &str = "layrs.projection-directory-move-journal.v1";
+pub(super) const JOURNAL_SCHEMA: &str = "layrs.projection-directory-move-journal.v1";
 const MAX_JOURNAL: usize = 8 * 1024 * 1024;
-static SERIAL: AtomicU64 = AtomicU64::new(0);
-fn unique_id() -> Result<String> {
-    Ok(format!(
-        "{}-{}-{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(invalid)?
-            .as_nanos(),
-        std::process::id(),
-        SERIAL.fetch_add(1, Ordering::Relaxed)
-    ))
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -91,8 +74,7 @@ impl ProjectionStore {
                     actual: state.generation,
                 });
             }
-            let preview = preview(c, held, &state, source, destination)?;
-            Ok(preview)
+            preview(c, held, &state, source, destination)
         })
     }
     pub fn apply_directory_move(&self, preview: &DirectoryMovePreview) -> Result<CapturedPatch> {
@@ -169,10 +151,7 @@ impl ProjectionStore {
                     )?;
                 }
             }
-            tx.execute(
-                "INSERT INTO projection_namespace_pending VALUES(1,?1)",
-                [&bytes],
-            )?;
+            journal::create(&tx, journal::NAMESPACE, &bytes)?;
             tx.commit()?;
             faults.check(NamespacePoint::JournalDurable)?;
             finish(c, held, &journal, faults)
@@ -510,10 +489,7 @@ fn finish(
         "INSERT INTO projection_namespace_operations VALUES(?1,?2,?3)",
         params![expected.digest, capture.sequence, bytes],
     )?;
-    tx.execute(
-        "DELETE FROM projection_namespace_pending WHERE singleton=1",
-        [],
-    )?;
+    journal::remove(&tx, journal::NAMESPACE)?;
     retention::transfer(
         &tx,
         held,

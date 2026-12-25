@@ -5,6 +5,7 @@ mod plan;
 mod recovery;
 use super::*;
 use crate::secure_fs::PinnedDirectory;
+use exchange::{Exchange, Moved, QUARANTINE};
 pub(super) use history::verify_history;
 use layrs_core::{
     projection::{EntryState, ProjectionEntry},
@@ -15,12 +16,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 const MAX_FILE: u64 = 1024 * 1024 * 1024;
 const MAX_TOTAL: u64 = 4 * MAX_FILE;
-static SERIAL: AtomicU64 = AtomicU64::new(0);
+const MAX_JOURNAL: usize = 64 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefreshPoint {
     IntentDurable,
@@ -49,6 +48,23 @@ struct Record {
     bytes: u64,
     identity: String,
     name: String,
+}
+impl Record {
+    fn file(&self) -> CapturedFile {
+        CapturedFile {
+            file_id: self.file_id.clone(),
+            executable: self.executable,
+            bytes: self.bytes,
+        }
+    }
+    fn moved(&self) -> Moved<'_> {
+        Moved {
+            path: &self.path,
+            name: self.name.clone(),
+            file: self.file(),
+            identity: &self.identity,
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -99,19 +115,11 @@ impl ProjectionStore {
             if planned.target == current.snapshot {
                 return Ok(current);
             }
-            let directory = format!(
-                "refresh-{}-{}",
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(invalid)?
-                    .as_nanos(),
-                SERIAL.fetch_add(1, Ordering::Relaxed)
-            );
             let mut journal = Journal {
                 schema_version: "layrs.projection-refresh.v1".into(),
                 expected_generation,
                 expected_digest: current.digest,
-                directory,
+                directory: format!("refresh-{}", unique_id()?),
                 directory_identity: None,
                 ready: false,
                 target: planned.target,
@@ -119,118 +127,92 @@ impl ProjectionStore {
                 new: vec![],
             };
             held.validate(c)?;
-            let payload = encode(&journal)?;
-            c.execute(
-                "INSERT INTO projection_refresh_pending VALUES(1,?1)",
-                [payload],
-            )?;
+            journal::create(c, journal::REFRESH, &encode(&journal)?)?;
             faults.check(RefreshPoint::IntentDurable)?;
-            let parent = PinnedDirectory::open(&self.root.join(".layrs"))?
-                .ensure_private_child("projection-quarantine".as_ref())?;
-            let directory = parent.ensure_private_child(journal.directory.as_ref())?;
-            journal.directory_identity = Some(directory.identity_token());
-            let targets: BTreeMap<_, _> = journal
-                .target
-                .entries
-                .iter()
-                .map(|e| (e.path.as_str(), e))
-                .collect();
-            let mut total = 0;
-            for (index, path) in planned.install.iter().enumerate() {
-                let entry = targets[path.as_str()];
-                let Some(TreeEntryTarget::File { file_id }) = &entry.target else {
-                    return Err(invalid("refresh file target missing"));
-                };
-                let name = format!("new-{index:08}");
-                let mut staged = directory.create_file(name.as_ref())?;
-                let mut writer = install::files::FileWriter::new(
-                    staged.file_mut(),
-                    MAX_FILE.min(MAX_TOTAL - total),
-                );
-                write_file(path, &mut writer)?;
-                let bytes = writer.finish(file_id)?;
-                total += bytes;
-                install::files::set_mode(staged.file(), entry.executable)?;
-                staged.file().sync_all()?;
-                journal.new.push(Record {
-                    path: path.clone(),
-                    file_id: file_id.clone(),
-                    executable: entry.executable,
-                    bytes,
-                    identity: file::identity(staged.file())?,
-                    name,
-                });
-            }
-            directory.sync()?;
-            parent.sync()?;
+            let exchange = stage(held, &mut journal, &planned.install, write_file)?;
             faults.check(RefreshPoint::Staged)?;
             journal.ready = true;
             held.validate(c)?;
-            let retained = journal
-                .old
-                .iter()
-                .chain(&journal.new)
-                .map(|r| CapturedFile {
-                    file_id: r.file_id.clone(),
-                    executable: r.executable,
-                    bytes: r.bytes,
-                })
-                .collect::<Vec<_>>();
+            let payload = encode(&journal)?;
+            let files = journal.old.iter().chain(&journal.new);
             retention::reserve(
                 c,
                 held,
                 &format!("refresh:{}", journal.expected_digest),
                 &journal.expected_digest,
-                &retained,
-                encode(&journal)?.len() as u64,
+                &files.map(Record::file).collect::<Vec<_>>(),
+                payload.len() as u64,
             )?;
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if self.marker.shared.is_some() {
-                let checkout = PinnedDirectory::open(&self.root)?;
-                for record in &journal.old {
-                    let pin = checkout.open_relative_file(Path::new(&record.path))?;
-                    retention::retain_pinned(
-                        &tx,
-                        held,
-                        &pin,
-                        &CapturedFile {
-                            file_id: record.file_id.clone(),
-                            executable: record.executable,
-                            bytes: record.bytes,
-                        },
-                        "refresh-old-base",
-                        &journal.directory,
-                    )?;
-                }
-                for record in &journal.new {
-                    let pin = directory.open_file(record.name.as_ref())?;
-                    retention::retain_pinned(
-                        &tx,
-                        held,
-                        &pin,
-                        &CapturedFile {
-                            file_id: record.file_id.clone(),
-                            executable: record.executable,
-                            bytes: record.bytes,
-                        },
-                        "refresh",
-                        &journal.directory,
-                    )?;
-                }
+            if held.family.is_some() {
+                retain(&tx, held, &exchange, &journal)?;
             }
-            tx.execute(
-                "UPDATE projection_refresh_pending SET payload=?1 WHERE singleton=1",
-                [encode(&journal)?],
-            )?;
+            journal::update(&tx, journal::REFRESH, &payload)?;
             tx.commit()?;
             faults.check(RefreshPoint::JournalDurable)?;
             recovery::finish(c, held, &journal, faults)
         })
     }
 }
+
+/// Writes the files to `install` in the private directory of the refresh.
+fn stage<'a>(
+    held: &'a format::Held,
+    journal: &mut Journal,
+    install: &[String],
+    write_file: &mut dyn FnMut(&str, &mut dyn Write) -> io::Result<()>,
+) -> Result<Exchange<'a>> {
+    let exchange = Exchange::create(held, QUARANTINE, &journal.directory)?;
+    journal.directory_identity = Some(exchange.directory.identity_token());
+    let entries = journal.target.entries.iter();
+    let targets: BTreeMap<_, _> = entries.map(|e| (e.path.as_str(), e)).collect();
+    let mut total = 0;
+    for (index, path) in install.iter().enumerate() {
+        let entry = targets[path.as_str()];
+        let Some(TreeEntryTarget::File { file_id }) = &entry.target else {
+            return Err(invalid("refresh file target missing"));
+        };
+        let name = format!("new-{index:08}");
+        let limit = MAX_FILE.min(MAX_TOTAL - total);
+        let (file, identity) =
+            exchange.stage(&name, (file_id, entry.executable), limit, |out| {
+                Ok(write_file(path, out)?)
+            })?;
+        total += file.bytes;
+        journal.new.push(Record {
+            path: path.clone(),
+            file_id: file.file_id,
+            executable: file.executable,
+            bytes: file.bytes,
+            identity,
+            name,
+        });
+    }
+    exchange.directory.sync()?;
+    Ok(exchange)
+}
+
+/// Keeps in the family the base files that go, and the new ones.
+fn retain(
+    c: &rusqlite::Connection,
+    held: &format::Held,
+    exchange: &Exchange,
+    journal: &Journal,
+) -> Result<()> {
+    let owner = &journal.directory;
+    for old in &journal.old {
+        let pin = exchange.checkout.open_relative_file(Path::new(&old.path))?;
+        retention::retain_pinned(c, held, &pin, &old.file(), "refresh-old-base", owner)?;
+    }
+    for new in &journal.new {
+        let pin = exchange.directory.open_file(new.name.as_ref())?;
+        retention::retain_pinned(c, held, &pin, &new.file(), "refresh", owner)?;
+    }
+    Ok(())
+}
 fn encode(journal: &Journal) -> Result<Vec<u8>> {
     let bytes = layrs_core::scm::canonical_json(journal).map_err(invalid)?;
-    if bytes.len() > 64 * 1024 * 1024 {
+    if bytes.len() > MAX_JOURNAL {
         return Err(invalid("refresh journal exceeds64MiB"));
     }
     Ok(bytes)

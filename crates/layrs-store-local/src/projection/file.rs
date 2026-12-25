@@ -1,4 +1,5 @@
 use super::*;
+use crate::secure_fs::{PinnedDirectory, PinnedFile};
 use layrs_core::scm::{FileId, FileIdHasher};
 use std::{fs::File, io::Read};
 
@@ -72,4 +73,42 @@ pub(in crate::projection) fn hash(mut input: impl Read, size: u64) -> Result<Fil
         }
         hash.update(&buffer[..read]);
     }
+}
+
+pub(super) fn present(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The file at `path` below `base`, if it is still this `file` and the very one
+/// that had this `identity`.
+pub(super) fn verified(
+    base: &PinnedDirectory,
+    path: &str,
+    file: &CapturedFile,
+    identity: &str,
+) -> Result<PinnedFile> {
+    let (parent, name) = base.existing_parent(Path::new(path))?;
+    let pin = parent.open_file(&name)?;
+    let metadata = pin.file().metadata()?;
+    if self::identity(pin.file())? != identity
+        || metadata.len() != file.bytes
+        || file.bytes > MAX_CAPTURE_FILE_BYTES
+        || capture::scan::executable(&metadata) != file.executable
+    {
+        let change = "was replaced, or changed its size or mode";
+        return Err(invalid(format!("{path} {change}")));
+    }
+    if hash(pin.file(), file.bytes)? != file.file_id {
+        return Err(invalid(format!("{path} changed its content")));
+    }
+    pin.verify_parent()?;
+    parent.verify_path_identity()?;
+    if !pin.same_file(&parent.open_file(&name)?) {
+        return Err(invalid(format!("{path} was replaced while it was read")));
+    }
+    Ok(pin)
 }

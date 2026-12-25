@@ -74,24 +74,6 @@ pub(in crate::projection) fn destination_absent(
         )),
     }
 }
-pub(super) fn verify_file(path: &Path, record: &FileRecord) -> Result<()> {
-    let pinned = super::super::file::DatabasePin::open(path)?;
-    if pinned.identity() != record.identity || pinned.file.metadata()?.len() != record.bytes {
-        return Err(invalid("projection file identity or length changed"));
-    }
-    if file::hash(&pinned.file, record.bytes)? != record.file_id {
-        return Err(invalid("projection file content changed"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if (pinned.file.metadata()?.permissions().mode() & 0o111 != 0) != record.executable {
-            return Err(invalid("projection executable mode changed"));
-        }
-    }
-    pinned.verify(path)?;
-    Ok(())
-}
 pub(in crate::projection) fn set_mode(file: &fs::File, executable: bool) -> io::Result<()> {
     #[cfg(unix)]
     {

@@ -20,12 +20,7 @@ pub(in crate::projection) fn pending(
     c: &Connection,
     held: &format::Held,
 ) -> Result<Option<PendingPublication>> {
-    let exists: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projection_publication_pending)",
-        [],
-        |r| r.get(0),
-    )?;
-    if !exists {
+    if !journal::publication_pending(c)? {
         return Ok(None);
     }
     let (length,receipt_length): (u64,Option<u64>) = c.query_row(

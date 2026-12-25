@@ -151,8 +151,7 @@ impl ProjectionStore {
                     actual: state.generation,
                 });
             }
-            let result = preview(c, held, &state, mutation)?;
-            Ok(result)
+            preview(c, held, &state, mutation)
         })
     }
     pub fn apply_namespace(
@@ -243,7 +242,7 @@ fn preview(
         &canonical_json(&scan.files).map_err(invalid)?,
     );
     let mut result = NamespacePreview {
-        operation_id: engine::unique_id()?,
+        operation_id: unique_id()?,
         projection_generation: state.generation,
         projection_digest: state.digest.clone(),
         mutation: mutation.clone(),

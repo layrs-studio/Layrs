@@ -1,10 +1,8 @@
 //! Explicit local restoration of selected captured leaves. Remote bases and
 //! permissions never roll back; every overwritten byte remains recoverable.
 mod engine;
-pub(super) use engine::resume_with_access;
-mod files;
 use super::*;
-use crate::secure_fs::PinnedDirectory;
+pub(super) use engine::resume_with_access;
 pub(super) use engine::verify_history;
 use layrs_core::{
     projection::EntryState,
@@ -96,8 +94,7 @@ impl ProjectionStore {
             if state.generation != expected_generation {
                 return Err(invalid("restore projection changed"));
             }
-            let preview = preview(c, held, &state, source)?;
-            Ok(preview)
+            preview(c, held, &state, source)
         })
     }
     pub fn apply_restore(&self, preview: &RestorePreview) -> Result<RestoreReceipt> {
@@ -276,14 +273,7 @@ fn preview(
     }
     let mut value = RestorePreview {
         destination: destination(&held.store),
-        operation_id: format!(
-            "{}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(invalid)?
-                .as_nanos(),
-            std::process::id()
-        ),
+        operation_id: unique_id()?,
         source: source.clone(),
         projection_generation: state.generation,
         projection_digest: state.digest.clone(),

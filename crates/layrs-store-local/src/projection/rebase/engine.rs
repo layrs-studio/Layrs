@@ -1,6 +1,7 @@
 use super::*;
-use crate::secure_fs::{PinnedDirectory, PinnedFile};
-use rusqlite::{OptionalExtension, params};
+use exchange::{Exchange, Moved, QUARANTINE};
+use layrs_core::scm::FileManifest;
+use rusqlite::{Transaction, TransactionBehavior, params};
 
 fn encode(journal: &Journal) -> Result<Vec<u8>> {
     let bytes = canonical_json(journal).map_err(invalid)?;
@@ -16,6 +17,17 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Journal> {
     }
     Ok(journal)
 }
+impl FileRecord {
+    fn moved(&self) -> Moved<'_> {
+        Moved {
+            path: self.path.as_str(),
+            name: self.name.clone(),
+            file: self.file.clone(),
+            identity: &self.identity,
+        }
+    }
+}
+
 pub(super) fn apply(
     store: &ProjectionStore,
     expected: &RebasePreview,
@@ -27,26 +39,70 @@ pub(super) fn apply(
     }
     let access = format::access(store, SessionMode::Exclusive)?;
     access.run(|c, held| {
-    database::require_mutable(c)?;
-    if let Some(capture) = history::completed(c, held, expected)? {
-        return Ok(capture);
-    }
-    let state = database::current(c)?;
+        database::require_mutable(c)?;
+        if let Some(capture) = history::completed(c, held, expected)? {
+            return Ok(capture);
+        }
+        let state = database::current(c)?;
+        require_fresh(c, held, &state, expected)?;
+        reserve(c, held, &state, expected)?;
+        let base = base_manifests(c, held, &expected.target)?;
+        let mut journal = intent(held, expected)?;
+        held.validate(c)?;
+        journal::create(c, journal::REBASE, &encode(&journal)?)?;
+        faults.check(RebasePoint::IntentDurable)?;
+        let exchange = stage(held, &mut journal, write_file)?;
+        faults.check(RebasePoint::Staged)?;
+        let scan = capture::scan::scan(c, held, &state.snapshot)?;
+        if checkout_digest(&scan.files)? != expected.checkout_digest
+            || scan.changes != capture::storage::load(c, held, expected.capture_sequence)?.changes
+        {
+            return Err(invalid("checkout changed while staging rebase"));
+        }
+        journal.ready = true;
+        held.validate(c)?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if held.family.is_some() {
+            retention::accept_claim(&tx, held, "rebase", &expected.operation_id, &base)?;
+            retain(&tx, held, &exchange, &journal)?;
+        }
+        journal::update(&tx, journal::REBASE, &encode(&journal)?)?;
+        tx.commit()?;
+        faults.check(RebasePoint::JournalDurable)?;
+        finish(c, held, &journal, faults)
+    })
+}
+
+/// The checkout still gives the preview that was reviewed.
+fn require_fresh(
+    c: &Connection,
+    held: &format::Held,
+    state: &VersionedProjection,
+    expected: &RebasePreview,
+) -> Result<()> {
     if state.generation != expected.projection_generation
         || state.digest != expected.projection_digest
     {
         return Err(invalid("rebase projection changed"));
     }
-    let mut actual = preview(c, held, &state, expected.capture_sequence, &expected.target, &expected.resolutions)?;
-    actual.operation_id = expected.operation_id.clone();
-    actual.digest = actual.computed_digest()?;
-    if actual != *expected {
+    let (capture, target) = (expected.capture_sequence, &expected.target);
+    let actual = preview(c, held, state, capture, target, &expected.resolutions)?;
+    if actual.with_operation_id(&expected.operation_id)? != *expected {
         return Err(invalid("rebase preview is stale"));
     }
+    Ok(())
+}
+
+fn reserve(
+    c: &Connection,
+    held: &format::Held,
+    state: &VersionedProjection,
+    expected: &RebasePreview,
+) -> Result<()> {
     let changes = expected
         .resolutions
         .iter()
-        .map(|(p, f)| (p.to_string(), f.clone()))
+        .map(|(path, file)| (path.to_string(), file.clone()))
         .collect();
     retention::reserve_checkout_against(
         c,
@@ -55,39 +111,41 @@ pub(super) fn apply(
         &state.snapshot,
         &expected.target,
         &changes,
-    )?;
-    let mut base_manifests = Vec::new();
-    if let Some(lease) = &held.family {
-        for entry in &expected.target.entries {
-            if entry.state != EntryState::Materialized {
-                continue;
-            }
-            if let Some(TreeEntryTarget::File { file_id }) = &entry.target {
-                let manifest = retention::lookup(c, held, file_id)?.ok_or_else(|| invalid(format!("offline_missing_rebase_base: {} {file_id}; prepare incoming base bytes separately from resolved checkout bytes",entry.path)))?;
-                lease.verify_manifest(&manifest)?;
-                base_manifests.push(manifest);
-            }
+    )
+}
+
+/// The contents of the new base, which a family member must hold already.
+fn base_manifests(
+    c: &Connection,
+    held: &format::Held,
+    target: &ProjectionSnapshot,
+) -> Result<Vec<FileManifest>> {
+    let mut manifests = Vec::new();
+    let Some(lease) = &held.family else {
+        return Ok(manifests);
+    };
+    for entry in &target.entries {
+        if let (EntryState::Materialized, Some(TreeEntryTarget::File { file_id })) =
+            (entry.state, &entry.target)
+        {
+            let manifest = retention::lookup(c, held, file_id)?.ok_or_else(|| {
+                invalid(format!(
+                    "offline_missing_rebase_base: {} {file_id}; \
+                     prepare incoming base bytes separately from resolved checkout bytes",
+                    entry.path
+                ))
+            })?;
+            lease.verify_manifest(&manifest)?;
+            manifests.push(manifest);
         }
     }
+    Ok(manifests)
+}
+
+/// The rebase before it stages anything, with the files it will replace.
+fn intent(held: &format::Held, expected: &RebasePreview) -> Result<Journal> {
     let root = PinnedDirectory::open(&held.store.root)?;
-    let directory_name = format!(
-        "rebase-{}-{}-{}",
-        &expected.digest[7..23],
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(invalid)?
-            .as_nanos(),
-        SERIAL.fetch_add(1, Ordering::Relaxed)
-    );
-    let mut journal = Journal {
-        schema_version: JOURNAL_SCHEMA.into(),
-        preview: expected.clone(),
-        directory: directory_name,
-        directory_identity: None,
-        ready: false,
-        old: Vec::new(),
-        new: Vec::new(),
-    };
+    let mut old = Vec::new();
     for (path, before) in &expected.before {
         if before == &expected.resolutions[path] {
             continue;
@@ -95,154 +153,110 @@ pub(super) fn apply(
         if let Some(file) = before {
             let pin = root.open_relative_file(Path::new(path.as_str()))?;
             let identity = file::identity(pin.file())?;
-            let record = FileRecord {
+            file::verified(&root, path.as_str(), file, &identity)?;
+            old.push(FileRecord {
                 path: path.clone(),
                 file: file.clone(),
                 identity,
-                name: format!("old-{:08}", journal.old.len()),
-            };
-            verify_pin(&pin, &record)?;
-            journal.old.push(record);
-        } else if expected.resolutions[path].is_some() {
+                name: format!("old-{:08}", old.len()),
+            });
+        } else {
             install::files::destination_absent(&root, &held.store.root, path.as_str())?;
         }
     }
     root.verify_path_identity()?;
-    held.validate(c)?;
-    c.execute(
-        "INSERT INTO projection_rebase_pending VALUES(1,?1)",
-        [encode(&journal)?],
-    )?;
-    faults.check(RebasePoint::IntentDurable)?;
-    let parent = root
-        .open_child(".layrs".as_ref())?
-        .ensure_private_child("projection-quarantine".as_ref())?;
-    let directory = parent.ensure_private_child(journal.directory.as_ref())?;
-    journal.directory_identity = Some(directory.identity_token());
+    Ok(Journal {
+        schema_version: JOURNAL_SCHEMA.into(),
+        preview: expected.clone(),
+        directory: format!("rebase-{}-{}", &expected.digest[7..23], unique_id()?),
+        directory_identity: None,
+        ready: false,
+        old,
+        new: Vec::new(),
+    })
+}
+
+/// Writes the resolved files in the private directory of the rebase.
+fn stage<'a>(
+    held: &'a format::Held,
+    journal: &mut Journal,
+    write_file: &mut dyn FnMut(&str, &mut dyn Write) -> io::Result<()>,
+) -> Result<Exchange<'a>> {
+    let exchange = Exchange::create(held, QUARANTINE, &journal.directory)?;
+    journal.directory_identity = Some(exchange.directory.identity_token());
     let mut total = 0u64;
-    for (path, resolved) in &expected.resolutions {
-        if expected.before[path] == *resolved {
+    for (path, resolved) in &journal.preview.resolutions {
+        let Some(expected) = resolved else {
+            continue;
+        };
+        if &journal.preview.before[path] == resolved {
             continue;
         }
-        if let Some(file) = resolved {
-            let name = format!("new-{:08}", journal.new.len());
-            let mut staged = directory.create_file(name.as_ref())?;
-            let mut writer = install::files::FileWriter::new(staged.file_mut(), file.bytes);
-            write_file(path.as_str(), &mut writer)?;
-            let bytes = writer.finish(&file.file_id)?;
-            if bytes != file.bytes {
-                return Err(invalid("rebase staged file length differs"));
-            }
-            total = total
-                .checked_add(bytes)
-                .filter(|n| *n <= MAX_CAPTURE_BYTES)
-                .ok_or_else(|| invalid("rebase staged bytes exceed4GiB"))?;
-            install::files::set_mode(staged.file(), file.executable)?;
-            staged.file().sync_all()?;
-            journal.new.push(FileRecord {
-                path: path.clone(),
-                file: file.clone(),
-                identity: file::identity(staged.file())?,
-                name,
-            });
+        let name = format!("new-{:08}", journal.new.len());
+        let content = (&expected.file_id, expected.executable);
+        let (file, identity) = exchange.stage(&name, content, expected.bytes, |out| {
+            Ok(write_file(path.as_str(), out)?)
+        })?;
+        if file != *expected {
+            return Err(invalid("rebase staged file length differs"));
         }
+        total = total
+            .checked_add(file.bytes)
+            .filter(|n| *n <= MAX_CAPTURE_BYTES)
+            .ok_or_else(|| invalid("rebase staged bytes exceed4GiB"))?;
+        journal.new.push(FileRecord {
+            path: path.clone(),
+            file,
+            identity,
+            name,
+        });
     }
-    directory.sync()?;
-    parent.sync()?;
-    faults.check(RebasePoint::Staged)?;
-    let scan = capture::scan::scan(c, held, &state.snapshot)?;
-    if checkout_digest(&scan.files)? != expected.checkout_digest
-        || scan.changes
-            != capture::storage::load(c, held, expected.capture_sequence)?.changes
-    {
-        return Err(invalid("checkout changed while staging rebase"));
+    exchange.directory.sync()?;
+    Ok(exchange)
+}
+
+/// Keeps in the family what the rebase replaces and what it installs.
+fn retain(
+    tx: &Transaction,
+    held: &format::Held,
+    exchange: &Exchange,
+    journal: &Journal,
+) -> Result<()> {
+    let id = &journal.preview.operation_id;
+    for old in &journal.old {
+        let path = Path::new(old.path.as_str());
+        let pin = exchange.checkout.open_relative_file(path)?;
+        retention::retain_pinned(tx, held, &pin, &old.file, "rebase", id)?;
     }
-    journal.ready = true;
-    held.validate(c)?;
-    let tx = c
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if held.family.is_some() {
-        retention::accept_claim(&tx, held, "rebase", &expected.operation_id, &base_manifests)?;
-        for old in &journal.old {
-            let pin = root.open_relative_file(Path::new(old.path.as_str()))?;
-            retention::retain_pinned(
-                &tx,
-                held,
-                &pin,
-                &old.file,
-                "rebase",
-                &expected.operation_id,
-            )?;
-        }
-        for new in &journal.new {
-            let pin = directory.open_file(new.name.as_ref())?;
-            retention::retain_pinned(
-                &tx,
-                held,
-                &pin,
-                &new.file,
-                "rebase",
-                &expected.operation_id,
-            )?;
-        }
+    for new in &journal.new {
+        let pin = exchange.directory.open_file(new.name.as_ref())?;
+        retention::retain_pinned(tx, held, &pin, &new.file, "rebase", id)?;
     }
-    tx.execute(
-        "UPDATE projection_rebase_pending SET payload=?1 WHERE singleton=1",
-        [encode(&journal)?],
-    )?;
-    tx.commit()?;
-    faults.check(RebasePoint::JournalDurable)?;
-    finish(c, held, &journal, faults)
-    })
+    Ok(())
 }
 
 pub(in crate::projection) fn resume_with_access(access: format::Access) -> Result<CapturedPatch> {
     access.run(|c, held| {
-    let conflicts: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projection_install) OR EXISTS(SELECT 1 FROM projection_namespace_pending) OR EXISTS(SELECT 1 FROM projection_refresh_pending) OR EXISTS(SELECT 1 FROM projection_restore_pending) OR EXISTS(SELECT 1 FROM projection_publication_pending)", [], |r| r.get(0))?;
-    if conflicts {
-        return Err(invalid(
-            "another projection operation blocks rebase recovery",
-        ));
-    }
-    let length: Option<u64> = c
-        .query_row(
-            "SELECT length(payload) FROM projection_rebase_pending WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let length = length.ok_or_else(|| invalid("no rebase operation is pending"))?;
-    if length > MAX_JOURNAL as u64 {
-        return Err(invalid("rebase journal exceeds64MiB"));
-    }
-    let bytes: Vec<u8> = c.query_row(
-        "SELECT payload FROM projection_rebase_pending WHERE singleton=1",
-        [],
-        |r| r.get(0),
-    )?;
-    let journal = decode(&bytes)?;
-    let current = database::current(c)?;
-    validate_journal(c, held, &current, &journal)?;
-    if !journal.ready {
+        journal::require_alone(c, journal::REBASE)?;
+        let journal = decode(&journal::require(c, journal::REBASE, MAX_JOURNAL)?)?;
+        if journal.ready {
+            return finish(c, held, &journal, &NoRebaseFaults);
+        }
+        let current = database::current(c)?;
+        validate_journal(c, held, &current, &journal)?;
         let scan = capture::scan::scan(c, held, &current.snapshot)?;
         if checkout_digest(&scan.files)? != journal.preview.checkout_digest {
             return Err(invalid("incomplete rebase staging changed checkout"));
         }
         let root = PinnedDirectory::open(&held.store.root)?;
         for old in &journal.old {
-            verify_path(&root, old.path.as_str(), old)?;
+            file::verified(&root, old.path.as_str(), &old.file, &old.identity)?;
         }
         held.validate(c)?;
-        c.execute(
-            "DELETE FROM projection_rebase_pending WHERE singleton=1",
-            [],
-        )?;
-        return Err(invalid(
+        journal::remove(c, journal::REBASE)?;
+        Err(invalid(
             "rebase staging incomplete; retry with prepared bytes",
-        ));
-    }
-    finish(c, held, &journal, &NoRebaseFaults)
+        ))
     })
 }
 
@@ -254,273 +268,121 @@ fn finish(
 ) -> Result<CapturedPatch> {
     let current = database::current(c)?;
     validate_journal(c, held, &current, journal)?;
-    if !journal.ready {
-        return Err(invalid("rebase staging incomplete"));
-    }
-    let root = PinnedDirectory::open(&held.store.root)?;
-    let parent = root
-        .open_child(".layrs".as_ref())?
-        .open_child("projection-quarantine".as_ref())?;
-    let directory = parent.open_child(journal.directory.as_ref())?;
-    if Some(directory.identity_token()) != journal.directory_identity {
-        return Err(invalid("rebase quarantine directory replaced"));
-    }
-    let directory_path = held
-        .store
-        .root
-        .join(".layrs/projection-quarantine")
-        .join(&journal.directory);
-    for record in &journal.old {
-        if present(&directory_path.join(&record.name))? {
-            verify_path(&directory, &record.name, record)?;
-        } else {
-            verify_path(&root, record.path.as_str(), record)?;
-        }
-    }
-    for record in &journal.new {
-        if present(&directory_path.join(&record.name))? {
-            verify_path(&directory, &record.name, record)?;
-            if !journal.old.iter().any(|old| old.path == record.path) {
-                install::files::destination_absent(&root, &held.store.root, record.path.as_str())?;
-            }
-        } else {
-            verify_path(&root, record.path.as_str(), record)?;
-        }
-    }
-    for record in &journal.old {
-        if !present(&directory_path.join(&record.name))? {
-            let pin = verify_path(&root, record.path.as_str(), record)?;
-            if pin.rename_to(&directory, record.name.as_ref())? {
-                return Err(invalid("rebase quarantine collision; no overwrite"));
-            }
-            root.verify_path_identity()?;
-            directory.sync()?;
-        }
-        verify_path(&directory, &record.name, record)?;
-        held.validate(c)?;
-        faults.check(RebasePoint::PathQuarantined)?;
-    }
-    for record in &journal.new {
-        if present(&directory_path.join(&record.name))? {
-            install::files::destination_absent(&root, &held.store.root, record.path.as_str())?;
-            let pin = verify_path(&directory, &record.name, record)?;
-            let (target_parent, target_name) =
-                root.components_to_parent(Path::new(record.path.as_str()))?;
-            if pin.rename_to(&target_parent, &target_name)? {
-                return Err(invalid("rebase destination collision; no overwrite"));
-            }
-            target_parent.sync()?;
-            directory.sync()?;
-        }
-        verify_path(&root, record.path.as_str(), record)?;
-        held.validate(c)?;
-        faults.check(RebasePoint::PathInstalled)?;
-    }
-    for record in &journal.old {
-        verify_path(&directory, &record.name, record)?;
-    }
-    for record in &journal.new {
-        verify_path(&root, record.path.as_str(), record)?;
-    }
-    for (path, old) in &journal.preview.before {
-        if old.is_some()
-            && journal.preview.resolutions[path].is_none()
-            && present(&held.store.root.join(path.as_str()))?
-        {
-            return Err(invalid("rebase deleted path reappeared"));
-        }
-    }
-    let first = capture::scan::scan(c, held, &journal.preview.target)?;
-    if checkout_digest(&first.files)? != journal.preview.after_checkout_digest {
-        return Err(invalid("rebase resulting checkout differs from preview"));
-    }
-    let second = capture::scan::scan(c, held, &journal.preview.target)?;
-    if first.files != second.files
-        || checkout_digest(&second.files)? != journal.preview.after_checkout_digest
-    {
-        return Err(invalid("rebase checkout changed during finalization"));
-    }
+    let identity = journal.directory_identity.as_deref();
+    let exchange = Exchange::open(held, QUARANTINE, &journal.directory, identity)?;
+    move_files(&exchange, journal, faults)?;
+    let preview = &journal.preview;
+    let scan = require_result(c, held, &preview.target, preview)?;
     held.validate(c)?;
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for old in &journal.old {
-        let pin = verify_path(&directory, &old.name, old)?;
+        let pin = exchange.aside(&old.moved())?;
         capture::storage::persist_pinned_file(&tx, held, &pin, &old.file)?;
     }
-    let state = database::advance(&tx, &current, &journal.preview.target)?;
-    let captured = capture::storage::persist_in_transaction(&tx, held, &state, second)?;
-    for old in &journal.old {
-        verify_path(&directory, &old.name, old)?;
-    }
-    for new in &journal.new {
-        verify_path(&root, new.path.as_str(), new)?;
-    }
-    if checkout_digest(&capture::scan::scan(&tx, held, &state.snapshot)?.files)?
-        != journal.preview.after_checkout_digest
-    {
-        return Err(invalid("rebase checkout changed before commit"));
-    }
+    let state = database::advance(&tx, &current, &preview.target)?;
+    let captured = capture::storage::persist_in_transaction(&tx, held, &state, scan)?;
     tx.execute(
         "INSERT INTO projection_rebase_history VALUES(?1,?2,?3,?4)",
         params![
-            journal.preview.operation_id,
+            preview.operation_id,
             state.generation,
             captured.sequence,
             encode(journal)?
         ],
     )?;
-    tx.execute(
-        "DELETE FROM projection_rebase_pending WHERE singleton=1",
-        [],
-    )?;
+    journal::remove(&tx, journal::REBASE)?;
     retention::transfer(
         &tx,
         held,
         "rebase",
-        &journal.preview.operation_id,
+        &preview.operation_id,
         "rebase-history",
         &state.digest,
     )?;
     faults.check(RebasePoint::BeforeCommit)?;
-    // The final callback models an editor racing the durable commit. Recheck
-    // installed identities as well as bytes; equal-content replacements still
-    // belong to that editor and must not be adopted by this operation.
-    for old in &journal.old {
-        verify_path(&directory, &old.name, old)?;
-    }
-    for new in &journal.new {
-        verify_path(&root, new.path.as_str(), new)?;
-    }
-    for (path, value) in &journal.preview.resolutions {
-        if value.is_none() {
-            install::files::destination_absent(&root, &held.store.root, path.as_str())?;
-        }
-    }
-    if checkout_digest(&capture::scan::scan(&tx, held, &state.snapshot)?.files)?
-        != journal.preview.after_checkout_digest
-    {
-        return Err(invalid("rebase checkout changed at commit boundary"));
-    }
-    root.verify_path_identity()?;
+    // An editor may race the commit until here: a file it put back belongs to
+    // it, even with the same bytes, and this rebase must not adopt it.
+    verify_moved(&exchange, journal)?;
+    require_result(&tx, held, &state.snapshot, preview)?;
+    exchange.checkout.verify_path_identity()?;
     held.verify()?;
     tx.commit()?;
     faults.check(RebasePoint::AfterCommit)?;
-    held.validate(c)?;
     Ok(captured)
 }
 
+/// Moves the files of a rebase, or those that an interruption left to move.
+fn move_files(exchange: &Exchange, journal: &Journal, faults: &dyn RebaseFaults) -> Result<()> {
+    for old in &journal.old {
+        exchange.verify(&old.moved())?;
+    }
+    for new in &journal.new {
+        let moved = new.moved();
+        exchange.verify(&moved)?;
+        if exchange.holds(&moved)? && !journal.old.iter().any(|old| old.path == new.path) {
+            exchange.require_absent(moved.path)?;
+        }
+    }
+    for old in &journal.old {
+        exchange.set_aside(&old.moved())?;
+        faults.check(RebasePoint::PathQuarantined)?;
+    }
+    for new in &journal.new {
+        exchange.install(&new.moved())?;
+        faults.check(RebasePoint::PathInstalled)?;
+    }
+    verify_moved(exchange, journal)
+}
+
+/// Each file is where the rebase puts it, and the deleted ones are gone.
+fn verify_moved(exchange: &Exchange, journal: &Journal) -> Result<()> {
+    for old in &journal.old {
+        exchange.aside(&old.moved())?;
+    }
+    for new in &journal.new {
+        exchange.installed(&new.moved())?;
+    }
+    for (path, resolved) in &journal.preview.resolutions {
+        if resolved.is_none() {
+            exchange.require_absent(path.as_str())?;
+        }
+    }
+    Ok(())
+}
+
+/// The checkout is the one the preview announced.
+fn require_result(
+    c: &Connection,
+    held: &format::Held,
+    snapshot: &ProjectionSnapshot,
+    preview: &RebasePreview,
+) -> Result<capture::scan::Scan> {
+    let scan = capture::scan::scan(c, held, snapshot)?;
+    if checkout_digest(&scan.files)? != preview.after_checkout_digest {
+        return Err(invalid("rebase resulting checkout differs from preview"));
+    }
+    Ok(scan)
+}
+
+/// The rebase still applies to this checkout.
 fn validate_journal(
     c: &Connection,
     held: &format::Held,
     current: &VersionedProjection,
     journal: &Journal,
 ) -> Result<()> {
+    journal.validate()?;
     let expected = &journal.preview;
-    if journal.schema_version != JOURNAL_SCHEMA
-        || expected.digest != expected.computed_digest()?
-        || expected.projection_generation != current.generation
+    if expected.projection_generation != current.generation
         || expected.projection_digest != current.digest
-        || !journal
-            .directory
-            .starts_with(&format!("rebase-{}-", &expected.digest[7..23]))
-        || journal.directory.len() > 96
     {
         return Err(invalid("rebase journal identity mismatch"));
     }
     validate_target(&current.snapshot, &expected.target, &selection::current(c)?)?;
     selection::verify_target(c, &expected.target)?;
-    validate_resolutions(&expected.target, &expected.resolutions)?;
-    if expected.before.keys().ne(expected.resolutions.keys()) {
-        return Err(invalid("rebase before/resolution paths differ"));
-    }
-    let patch = capture::storage::load(c, held, expected.capture_sequence)?;
-    let latest: Option<u64> =
-        c.query_row("SELECT MAX(sequence) FROM projection_captures", [], |r| {
-            r.get(0)
-        })?;
-    if latest != Some(expected.capture_sequence)
-        || patch.digest != expected.capture_digest
-        || patch.projection_generation != current.generation
-        || patch.projection_digest != current.digest
-    {
+    let capture = latest_capture(c, held, current, expected.capture_sequence)?;
+    if capture.digest != expected.capture_digest {
         return Err(invalid("rebase source capture changed"));
     }
-    let mut old_paths = Vec::new();
-    let mut new_paths = Vec::new();
-    for (path, before) in &expected.before {
-        if before == &expected.resolutions[path] {
-            continue;
-        }
-        if let Some(file) = before {
-            old_paths.push((path, file));
-        }
-        if let Some(file) = &expected.resolutions[path] {
-            new_paths.push((path, file));
-        }
-    }
-    if old_paths.len() != journal.old.len() {
-        return Err(invalid("rebase old witness count mismatch"));
-    }
-    for (index, ((path, file), record)) in old_paths.iter().zip(&journal.old).enumerate() {
-        if record.path != **path
-            || record.file != **file
-            || record.name != format!("old-{index:08}")
-            || record.identity.is_empty()
-        {
-            return Err(invalid("rebase old witness mismatch"));
-        }
-    }
-    if journal.ready {
-        if journal
-            .directory_identity
-            .as_ref()
-            .is_none_or(String::is_empty)
-            || new_paths.len() != journal.new.len()
-        {
-            return Err(invalid("rebase staged witness mismatch"));
-        }
-        for (index, ((path, file), record)) in new_paths.iter().zip(&journal.new).enumerate() {
-            if record.path != **path
-                || record.file != **file
-                || record.name != format!("new-{index:08}")
-                || record.identity.is_empty()
-            {
-                return Err(invalid("rebase new witness mismatch"));
-            }
-        }
-    } else if journal.directory_identity.is_some() || !journal.new.is_empty() {
-        return Err(invalid("rebase incomplete intent changed"));
-    }
-    Ok(())
-}
-
-fn present(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
-    }
-}
-fn verify_path(root: &PinnedDirectory, path: &str, record: &FileRecord) -> Result<PinnedFile> {
-    let pin = root.open_relative_file(Path::new(path))?;
-    verify_pin(&pin, record)?;
-    let (parent, name) = root.existing_parent(Path::new(path))?;
-    parent.verify_path_identity()?;
-    if !pin.same_file(&parent.open_file(&name)?) {
-        return Err(invalid("rebase file replaced during verification"));
-    }
-    Ok(pin)
-}
-fn verify_pin(pin: &PinnedFile, record: &FileRecord) -> Result<()> {
-    if file::identity(pin.file())? != record.identity
-        || pin.file().metadata()?.len() != record.file.bytes
-        || record.file.bytes > MAX_CAPTURE_FILE_BYTES
-        || capture::scan::executable(&pin.file().metadata()?) != record.file.executable
-    {
-        return Err(invalid("rebase file identity, mode or length changed"));
-    }
-    if file::hash(pin.file(), record.file.bytes)? != record.file.file_id {
-        return Err(invalid("rebase file bytes changed"));
-    }
-    pin.verify_parent()?;
     Ok(())
 }
