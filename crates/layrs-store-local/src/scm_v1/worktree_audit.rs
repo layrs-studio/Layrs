@@ -92,12 +92,9 @@ pub fn audit_worktree_store(root: &Path) -> io::Result<AuditedWorktreeStore> {
         store_root.join("metadata"),
         locator.as_ref().map(|l| l.store_metadata_identity.as_str()),
     )?;
-    let NativeStoreInspection::NativeReady { layout, marker } =
-        inspect(&store_root).map_err(io::Error::other)?
-    else {
-        return Err(io::Error::other(
-            "audit locator requires a Ready native Store format",
-        ));
+    let (layout, marker) = match inspect(&store_root).map_err(io::Error::other)? {
+        NativeStoreInspection::NativeReady { layout, marker } => (layout, marker),
+        other => return Err(io::Error::other(other.refusal())),
     };
     // This is an identity audit, not normal operational admission. In particular
     // metadata-compaction's fence must not prevent explicit operator resumption.

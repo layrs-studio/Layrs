@@ -195,6 +195,28 @@ impl From<rusqlite::Error> for FsckError {
     }
 }
 
+/// The check only reads: what a killed command, or one still at work, has in
+/// the write-ahead log is folded in by the next command, not by it.
+fn uncheckpointed_wal(path: PathBuf, max_findings: usize) -> FsckReport {
+    let mut report = FsckReport::default();
+    bounded_finding(
+        &mut report,
+        max_findings,
+        FsckFinding {
+            code: FsckFindingCode::UncheckpointedWal,
+            severity: FsckSeverity::Error,
+            path: Some(path),
+            object_id: None,
+            entity_id: None,
+            message: "nothing was checked: a stopped or running command left changes in the \
+                      write-ahead log. Run another command, such as `layrs status`, then check \
+                      again"
+                .into(),
+        },
+    );
+    report
+}
+
 pub struct NativeFsck;
 
 impl NativeFsck {
@@ -202,20 +224,7 @@ impl NativeFsck {
         let connection = match audit.try_connection() {
             Ok(connection) => connection,
             Err(super::ScmSchemaError::UncheckpointedWal(path)) => {
-                let mut report = FsckReport::default();
-                bounded_finding(
-                    &mut report,
-                    options.max_findings,
-                    FsckFinding {
-                        code: FsckFindingCode::UncheckpointedWal,
-                        severity: FsckSeverity::Error,
-                        path: Some(path),
-                        object_id: None,
-                        entity_id: None,
-                        message: "read-only inspection refused an uncheckpointed WAL".into(),
-                    },
-                );
-                return Ok(report);
+                return Ok(uncheckpointed_wal(path, options.max_findings));
             }
             Err(error) => return Err(FsckError::Native(error.to_string())),
         };
@@ -321,20 +330,7 @@ pub fn fsck_existing(
         NativeStoreInspection::NativeReady { .. } => match open_audit(root) {
             Ok(audit) => NativeFsck::run(&audit, options),
             Err(NativeStoreError::Schema(super::ScmSchemaError::UncheckpointedWal(path))) => {
-                let mut report = FsckReport::default();
-                bounded_finding(
-                    &mut report,
-                    options.max_findings,
-                    FsckFinding {
-                        code: FsckFindingCode::UncheckpointedWal,
-                        severity: FsckSeverity::Error,
-                        path: Some(path),
-                        object_id: None,
-                        entity_id: None,
-                        message: "read-only inspection refused an uncheckpointed WAL".into(),
-                    },
-                );
-                Ok(report)
+                Ok(uncheckpointed_wal(path, options.max_findings))
             }
             Err(error) => Err(FsckError::Native(error.to_string())),
         },

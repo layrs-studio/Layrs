@@ -1,5 +1,6 @@
 //! SQLite connection and bootstrap boundary of the native SCM Store.
 
+use super::format::WAY_OUT;
 use super::schema::{
     BASELINE_NAME, PAGE_SIZE, REQUIRED_TABLES, SCHEMA_CHECKSUM, SCHEMA_FINGERPRINT, SCHEMA_MAGIC,
     SCHEMA_SQL, SCHEMA_VERSION, schema_checksum,
@@ -128,11 +129,13 @@ impl fmt::Display for ScmSchemaError {
             }
             Self::UnsupportedSchema { found, supported } => write!(
                 formatter,
-                "unsupported native SCM schema {found}; this binary supports exactly {supported}"
+                "the database of this Store has schema {found}, and this Layrs reads only schema \
+                 {supported}. {WAY_OUT}"
             ),
             Self::ChecksumMismatch { expected, actual } => write!(
                 formatter,
-                "native SCM schema checksum mismatch: expected {expected}, got {actual}"
+                "the database of this Store was made by another Layrs (schema checksum: expected \
+                 {expected}, got {actual}). {WAY_OUT}"
             ),
             Self::SchemaStructureMismatch {
                 missing_tables,
@@ -145,7 +148,8 @@ impl fmt::Display for ScmSchemaError {
             ),
             Self::SchemaFingerprintMismatch { expected, actual } => write!(
                 formatter,
-                "native SCM sqlite_schema fingerprint mismatch: expected {expected}, got {actual}"
+                "the database of this Store was made by another Layrs, or altered (sqlite_schema \
+                 fingerprint: expected {expected}, got {actual}). {WAY_OUT}"
             ),
             Self::EmbeddedChecksumMismatch { published, actual } => write!(
                 formatter,

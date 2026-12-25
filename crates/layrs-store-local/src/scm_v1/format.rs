@@ -28,13 +28,16 @@ pub const MAX_FORMAT_BYTES: u64 = 64 * 1024;
 const STAGED_MARKER_PREFIX: &str = ".FORMAT-";
 const STAGED_MARKER_SUFFIX: &str = ".tmp";
 
-/// What a Store of another complete format tells its user. Nothing converts
-/// one: its work leaves through the Layrs that created it.
+/// Nothing converts a Store another Layrs made: its work leaves through the
+/// Layrs that created it.
+pub(super) const WAY_OUT: &str = "Nothing was changed. With the Layrs that created it, publish its \
+     work or run `layrs git export`, then clone or import that with this one";
+
+/// What a Store of another complete format tells its user.
 pub fn other_format_message(found_version: u64) -> String {
     format!(
         "this Store has format {found_version}, and this Layrs reads only format \
-         {FORMAT_VERSION}. Nothing was changed. With the Layrs that created it, publish its work \
-         or run `layrs git export`, then clone or import that with this one"
+         {FORMAT_VERSION}. {WAY_OUT}"
     )
 }
 

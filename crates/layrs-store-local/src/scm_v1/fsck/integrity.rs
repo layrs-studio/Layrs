@@ -161,7 +161,11 @@ impl Context<'_> {
             Ok(actual) => self.error(
                 FsckFindingCode::SchemaFingerprintMismatch,
                 None,
-                format!("schema fingerprint {actual} differs from {SCHEMA_FINGERPRINT}"),
+                sqlite::ScmSchemaError::SchemaFingerprintMismatch {
+                    expected: SCHEMA_FINGERPRINT.into(),
+                    actual,
+                }
+                .to_string(),
             ),
             Err(error) => self.error(
                 FsckFindingCode::SchemaFingerprintMismatch,
