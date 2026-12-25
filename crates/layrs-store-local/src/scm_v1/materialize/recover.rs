@@ -218,16 +218,15 @@ impl Replaced<'_, '_> {
             Some(new) if evidence.before.is_some() => &new.evidence,
             _ => evidence,
         };
-        if !self.holds(Some(&current), installed.after.as_ref())?
-            && !written_by_us(&current, installed)
-        {
+        let ours = self.holds(Some(&current), installed.after.as_ref())?
+            || written_by_us(&current, installed);
+        // Never over what an interrupted recovery moved there from this path.
+        let aside = format!("aborted-new-{index}");
+        if !ours || current.rename_to(&self.backup, aside.as_ref())? {
             return Err(error(format!(
                 "{path} was edited since the write was interrupted: move it out of the \
                  folder, then run `layrs recover` again"
             )));
-        }
-        if current.rename_to(&self.backup, format!("aborted-new-{index}").as_ref())? {
-            return Err(error("recovery quarantine already occupied"));
         }
         current.sync_parent()?;
         self.backup.sync()?;
@@ -242,7 +241,9 @@ impl Replaced<'_, '_> {
         };
         let (parent, name) = self.checkout.components_to_parent(Path::new(path))?;
         if original.rename_to(&parent, &name)? {
-            return Err(error("checkout path appeared during recovery"));
+            return Err(error(format!(
+                "{path} appeared during its recovery: run `layrs recover` again"
+            )));
         }
         parent.sync()?;
         self.backup.sync()?;

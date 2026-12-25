@@ -100,9 +100,9 @@ pub(super) struct AttemptFolder {
 }
 
 impl AttemptFolder {
-    /// The folder of `write`'s attempt, new and not durable yet. What an
-    /// earlier write left staged without a journal is removed first, a folder
-    /// of this very attempt included.
+    /// The folder of `write`'s attempt, new and not durable yet. What earlier
+    /// writes left without a journal is swept first, a folder of this very
+    /// attempt included.
     pub fn create(write: &CheckoutWrite<'_>) -> io::Result<Self> {
         let backups = backups(&write.store)?;
         let name = write.attempt.folder.clone();
@@ -148,8 +148,8 @@ impl AttemptFolder {
         Ok(proven)
     }
 
-    /// Ends an attempt that has no journal. Best effort: what stays is swept by
-    /// the Worktree's next write or recovery.
+    /// Ends a failed attempt that has no journal. Best effort: what stays, an
+    /// original that did not go back included, is for the Worktree's next write.
     pub fn discard(self) {
         drop(self.folder);
         discard(&self.backups, self.name.as_ref());
@@ -159,9 +159,8 @@ impl AttemptFolder {
     /// staged files are left there. The Store holds their content, proven
     /// before they moved: keeping them would double the disk use of every
     /// replaced file. Each is checked to be still the sealed one, untouched
-    /// since; any other entry stays, and so does the folder. Best effort: a
-    /// backup left behind is never read again. `durable` for a folder that a
-    /// journal names: no sweep will come for it.
+    /// since; any other entry stays, and so does the folder. Best effort.
+    /// `durable` for a folder that a journal names: no sweep will come for it.
     pub fn purge(self, durable: bool) {
         for (name, seal) in &self.sealed {
             let _ = unlink_untouched(&self.folder, name.as_ref(), seal);
