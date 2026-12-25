@@ -9,11 +9,11 @@ use layrs_sync::v3::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use sqlx::Row;
+use sqlx::{Row, postgres::PgRow};
 
 use super::{
-    AuthorizationCheck, AuthorizationTarget, PgV3Repository, PrincipalContext, V3Action,
-    V3StoreError, V3StoreResult, require_allowed,
+    AuthorizationCheck, AuthorizationDecision, AuthorizationTarget, PgV3Repository,
+    PrincipalContext, V3Action, V3StoreError, V3StoreResult, require_allowed,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -168,109 +168,33 @@ impl PgEventStore {
         if start > authority.watermark_sequence {
             return Err(V3StoreError::InvalidCursor);
         }
-        require_allowed(
-            self.repository
-                .authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: principal.clone(),
-                    action: V3Action::ReadEvents,
-                    target: AuthorizationTarget::Space(space_id.clone()),
-                    policy_set_id: authority.policy_set_id.clone(),
-                    authorization_epoch: authority.authorization_epoch,
-                })
-                .await?,
-        )?;
+        let read_space = AuthorizationTarget::Space(space_id.clone());
+        require_allowed(self.authorize(principal, &authority, read_space).await?)?;
 
-        let mut visible = Vec::with_capacity(usize::from(max_events));
+        let max_events = usize::from(max_events);
+        let mut visible = Vec::with_capacity(max_events);
         let mut scanned = start;
         let mut remaining_scan = self.max_scan_per_page;
-        while visible.len() < usize::from(max_events)
+        while visible.len() < max_events
             && scanned < authority.watermark_sequence
             && remaining_scan > 0
         {
-            let batch = remaining_scan.min(usize::from(max_events).saturating_mul(4).max(64));
-            let rows = sqlx::query(
-                r#"
-                SELECT sequence, event_kind, actor_kind, actor_id, device_id,
-                       payload_canonical_jcs
-                FROM space_events
-                WHERE space_id=$1 AND sequence>$2 AND sequence<=$3
-                ORDER BY sequence
-                LIMIT $4
-                "#,
-            )
-            .bind(space_id.as_str())
-            .bind(i64::try_from(scanned).map_err(|_| V3StoreError::InvalidCursor)?)
-            .bind(
-                i64::try_from(authority.watermark_sequence)
-                    .map_err(|_| V3StoreError::InvalidCursor)?,
-            )
-            .bind(i64::try_from(batch).map_err(|_| V3StoreError::InvalidCursor)?)
-            .fetch_all(self.repository.pool())
-            .await?;
-            if rows.is_empty() {
-                // Sequence allocation is authoritative and append-only; a gap
-                // up to the watermark indicates corruption, never EOF.
-                return Err(V3StoreError::CorruptObject(
-                    "event sequence gap before watermark".into(),
-                ));
-            }
+            let batch = remaining_scan.min(max_events.saturating_mul(4).max(64));
+            let rows = self
+                .stored(space_id, scanned, authority.watermark_sequence, batch)
+                .await?;
             remaining_scan -= rows.len();
             for row in rows {
-                let sequence = u64::try_from(row.get::<i64, _>("sequence"))
-                    .map_err(|_| V3StoreError::CorruptObject("invalid event sequence".into()))?;
-                if sequence != scanned + 1 {
-                    return Err(V3StoreError::CorruptObject(
-                        "non-contiguous event sequence".into(),
-                    ));
-                }
-                scanned = sequence;
-                let stored_kind: String = row.get("event_kind");
-                let stored_jcs: String = row.get("payload_canonical_jcs");
-                let event: SpaceEvent = serde_json::from_str(&stored_jcs).map_err(|error| {
-                    V3StoreError::CorruptObject(format!("invalid stored SpaceEvent: {error}"))
-                })?;
-                if event.sequence() != sequence || event.kind() != stored_kind {
-                    return Err(V3StoreError::CorruptObject(
-                        "stored SpaceEvent metadata mismatch".into(),
-                    ));
-                }
-                let actor = event.actor();
-                let stored_actor_kind: String = row.get("actor_kind");
-                let stored_actor_id: String = row.get("actor_id");
-                let stored_device_id: Option<String> = row.get("device_id");
-                if actor_kind(actor.kind) != stored_actor_kind
-                    || actor.actor_id.as_str() != stored_actor_id
-                    || actor.device_id.as_ref().map(|id| id.as_str()) != stored_device_id.as_deref()
-                {
-                    return Err(V3StoreError::CorruptObject(
-                        "stored SpaceEvent actor mismatch".into(),
-                    ));
-                }
-                let canonical = serde_jcs::to_string(&event)
-                    .map_err(|error| V3StoreError::Backend(error.to_string()))?;
-                if canonical != stored_jcs {
-                    return Err(V3StoreError::CorruptObject(
-                        "stored SpaceEvent is not canonical JCS".into(),
-                    ));
-                }
-                let decision = self
-                    .repository
-                    .authorizer()
-                    .authorize(&AuthorizationCheck {
-                        principal: principal.clone(),
-                        action: V3Action::ReadEvents,
-                        target: AuthorizationTarget::Event {
-                            space_id: space_id.clone(),
-                            event_kind: stored_kind,
-                        },
-                        policy_set_id: authority.policy_set_id.clone(),
-                        authorization_epoch: authority.authorization_epoch,
-                    })
-                    .await?;
+                let event = verified(&row, scanned + 1)?;
+                scanned = event.sequence();
+                let read_event = AuthorizationTarget::Event {
+                    space_id: space_id.clone(),
+                    event_kind: event.kind().to_owned(),
+                };
+                let decision = self.authorize(principal, &authority, read_event).await?;
                 if decision.allowed {
                     visible.push(event);
-                    if visible.len() == usize::from(max_events) {
+                    if visible.len() == max_events {
                         break;
                     }
                 }
@@ -303,6 +227,84 @@ impl PgEventStore {
             has_more,
         })
     }
+
+    async fn authorize(
+        &self,
+        principal: &PrincipalContext,
+        authority: &EventAuthority,
+        target: AuthorizationTarget,
+    ) -> V3StoreResult<AuthorizationDecision> {
+        let check = AuthorizationCheck {
+            principal: principal.clone(),
+            action: V3Action::ReadEvents,
+            target,
+            policy_set_id: authority.policy_set_id.clone(),
+            authorization_epoch: authority.authorization_epoch,
+        };
+        self.repository.authorizer().authorize(&check).await
+    }
+
+    /// The events after `scanned`, never none: sequences have no gap up to the
+    /// watermark.
+    async fn stored(
+        &self,
+        space_id: &SpaceId,
+        scanned: u64,
+        watermark: u64,
+        batch: usize,
+    ) -> V3StoreResult<Vec<PgRow>> {
+        let bound = |value: u64| i64::try_from(value).map_err(|_| V3StoreError::InvalidCursor);
+        let rows = sqlx::query(
+            r#"
+            SELECT sequence, event_kind, actor_kind, actor_id, device_id,
+                   payload_canonical_jcs
+            FROM space_events
+            WHERE space_id=$1 AND sequence>$2 AND sequence<=$3
+            ORDER BY sequence
+            LIMIT $4
+            "#,
+        )
+        .bind(space_id.as_str())
+        .bind(bound(scanned)?)
+        .bind(bound(watermark)?)
+        .bind(bound(batch as u64)?)
+        .fetch_all(self.repository.pool())
+        .await?;
+        if rows.is_empty() {
+            return Err(corrupt("event sequence gap before watermark"));
+        }
+        Ok(rows)
+    }
+}
+
+fn corrupt(message: impl Into<String>) -> V3StoreError {
+    V3StoreError::CorruptObject(message.into())
+}
+
+/// The event stored in a row, which says the same as its columns.
+fn verified(row: &PgRow, sequence: u64) -> V3StoreResult<SpaceEvent> {
+    if u64::try_from(row.get::<i64, _>("sequence")) != Ok(sequence) {
+        return Err(corrupt("non-contiguous event sequence"));
+    }
+    let stored: &str = row.get("payload_canonical_jcs");
+    let event: SpaceEvent = serde_json::from_str(stored)
+        .map_err(|error| corrupt(format!("invalid stored SpaceEvent: {error}")))?;
+    if event.sequence() != sequence || event.kind() != row.get::<&str, _>("event_kind") {
+        return Err(corrupt("stored SpaceEvent metadata mismatch"));
+    }
+    let actor = event.actor();
+    if actor_kind(actor.kind) != row.get::<&str, _>("actor_kind")
+        || actor.actor_id.as_str() != row.get::<&str, _>("actor_id")
+        || actor.device_id.as_ref().map(|id| id.as_str()) != row.get("device_id")
+    {
+        return Err(corrupt("stored SpaceEvent actor mismatch"));
+    }
+    let canonical =
+        serde_jcs::to_string(&event).map_err(|error| V3StoreError::Backend(error.to_string()))?;
+    if canonical != stored {
+        return Err(corrupt("stored SpaceEvent is not canonical JCS"));
+    }
+    Ok(event)
 }
 
 #[derive(Debug)]
@@ -330,11 +332,11 @@ async fn load_event_authority(
     .ok_or(V3StoreError::InvalidCapability)?;
     Ok(EventAuthority {
         policy_set_id: ObjectId::parse(row.get::<String, _>("current_policy_set_id"))
-            .map_err(|_| V3StoreError::CorruptObject("invalid PolicySet ID".into()))?,
+            .map_err(|_| corrupt("invalid PolicySet ID"))?,
         authorization_epoch: u64::try_from(row.get::<i64, _>("authorization_epoch"))
-            .map_err(|_| V3StoreError::CorruptObject("invalid epoch".into()))?,
+            .map_err(|_| corrupt("invalid epoch"))?,
         watermark_sequence: u64::try_from(row.get::<i64, _>("watermark"))
-            .map_err(|_| V3StoreError::CorruptObject("invalid watermark".into()))?,
+            .map_err(|_| corrupt("invalid watermark"))?,
     })
 }
 
