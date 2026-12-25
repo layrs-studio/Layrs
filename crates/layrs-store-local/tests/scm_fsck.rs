@@ -15,7 +15,7 @@ use std::fs;
 use std::path::PathBuf;
 
 mod common;
-use common::{TestRoot, snapshot};
+use common::{Conflicted, TestRoot, snapshot};
 
 fn initialize(root: &TestRoot) {
     drop(init(root.path(), StoreId::parse("store:fsck").unwrap()).unwrap());

@@ -247,6 +247,57 @@ fn audits_reread_pack_metadata_damaged_after_this_process_cached_it() {
     );
 }
 
+/// What a Space admits is closed: whichever admission is lost, fsck reports it.
+/// The other Space that admits the same objects makes up for none.
+#[test]
+fn every_lost_admission_is_reported() {
+    let root = TestRoot::new("lost-admission");
+    create(&root.0, "lost-admission");
+    let halves = noise(MIB, 3);
+    let files = vec![
+        file("a.txt", b"alpha", Recipe::Fixed),
+        file("b.bin", &halves, Recipe::Half),
+        file("c.txt", b"gamma", Recipe::Whole),
+    ];
+    for space in ["alpha", "beta"] {
+        apply(&root.0, &Lane::begin(space, &files).1);
+    }
+    assert_fsck_clean(&root.0);
+    let rows: Vec<(i64, Vec<u8>)> = sql(&root.0)
+        .prepare("SELECT pack_seq, bitmap FROM space_pack_admissions WHERE space_id='space:beta'")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let admit = |pack: i64, bitmap: &[u8]| {
+        sql(&root.0)
+            .execute(
+                "UPDATE space_pack_admissions SET bitmap=?1
+                 WHERE space_id='space:beta' AND pack_seq=?2",
+                rusqlite::params![bitmap, pack],
+            )
+            .unwrap();
+    };
+    let mut admitted = 0;
+    for (pack, bitmap) in &rows {
+        for bit in 0..bitmap.len() * 8 {
+            let mut lost = bitmap.clone();
+            lost[bit / 8] &= !(1 << (bit % 8));
+            if lost != *bitmap {
+                admitted += 1;
+                admit(*pack, &lost);
+                let report = fsck_existing(&root.0, FsckOptions::default()).unwrap();
+                assert!(!report.is_clean(), "admission {bit} of pack {pack}");
+            }
+        }
+        admit(*pack, bitmap);
+    }
+    // Four chunks, three manifests, a Tree, a Step and a View.
+    assert_eq!(admitted, 10);
+    assert_fsck_clean(&root.0);
+}
+
 /// History records are never admitted; fsck reports a bitmap that admits one.
 #[test]
 fn fsck_reports_an_admitted_history_record() {

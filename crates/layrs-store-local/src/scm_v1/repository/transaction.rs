@@ -135,6 +135,10 @@ impl BatchTransaction<'_> {
             connection,
             batch,
             |id| catalog.contains(id).map_err(cas_backend),
+            |id| {
+                let manifests = catalog.file_manifests(id).map_err(cas_backend)?;
+                Ok(!manifests.is_empty())
+            },
             |code, id| history::holds(&catalog, cas, code, id),
         )
     }

@@ -1,10 +1,10 @@
 //! What records and rows name exists, in the Space of what names it, and is
 //! admitted wherever that is.
-use super::records::Number;
+use super::records::{Number, Records};
 use super::scan::{RecordCheck, native};
 use super::*;
 use crate::scm_v1::cas::{
-    OPERATION_KIND, identity_of, is_history_code, kind_of_code, valid_object_id,
+    FILE_KIND, OPERATION_KIND, identity_of, is_history_code, kind_of_code, valid_object_id,
 };
 use FsckFindingCode::{
     AdmissionClosureBroken, CrossSpaceReference, CurrentReferenceInvalid, ForeignKeyViolation,
@@ -17,7 +17,7 @@ use layrs_store::scm::StoreObjectKind;
 pub(super) struct Admissions(Vec<Vec<u64>>);
 
 impl Admissions {
-    fn insert(&mut self, space: usize, number: Number) {
+    pub(super) fn insert(&mut self, space: usize, number: Number) {
         if self.0.len() <= space {
             self.0.resize_with(space + 1, Vec::new);
         }
@@ -35,6 +35,26 @@ impl Admissions {
             .get(space)
             .and_then(|words| words.get(word))
             .is_some_and(|word| word & (1 << bit) != 0)
+    }
+
+    /// The Spaces that admit the record.
+    pub(super) fn spaces_of(&self, number: Number) -> Vec<usize> {
+        let spaces = 0..self.0.len();
+        spaces.filter(|space| self.holds(*space, number)).collect()
+    }
+
+    /// A Space that admits a manifest admits its File.
+    pub(super) fn admit_files(&mut self, records: &Records) {
+        for (file, manifest) in records.all_names() {
+            if records.code(*file) != FILE_KIND {
+                continue;
+            }
+            for space in 0..self.0.len() {
+                if self.holds(space, *manifest) {
+                    self.insert(space, *file);
+                }
+            }
+        }
     }
 }
 
@@ -88,8 +108,8 @@ const NAMING_ROWS: &[NamingRows] = &[
 ];
 
 impl RecordCheck<'_, '_> {
-    pub(super) fn admissions(&mut self) -> Checked<Admissions> {
-        let mut admissions = Admissions::default();
+    pub(super) fn read_admissions(&mut self) -> Checked {
+        let admissions = &mut self.admissions;
         let (records, context) = (&mut self.records, &mut *self.context);
         let connection = context.connection;
         let visited = self
@@ -108,20 +128,33 @@ impl RecordCheck<'_, '_> {
                 context.finding(FsckFinding::new(AdmissionClosureBroken, problem).entity(space));
             });
         visited.map_err(native)?;
-        Ok(admissions)
+        Ok(())
     }
 
-    pub(super) fn check_names(&mut self, admissions: &Admissions) {
+    pub(super) fn check_names(&mut self) {
         for index in 0..self.records.all_names().len() {
             let (source, target) = self.records.all_names()[index];
+            if self.is_optional(source, target) {
+                continue;
+            }
             if self.is_missing(target) {
                 if let Some(finding) = self.missing(source, target) {
                     self.finding(finding);
                 }
             } else if self.records.is_sound(target) {
-                self.check_spaces(source, target, admissions);
+                self.check_spaces(source, target);
             }
         }
+    }
+
+    /// Whether a Space, or the Store, may hold `source` without `target`: a
+    /// File with another manifest, a Conflict without a Step it comes from
+    /// (`Reference::Origin`).
+    fn is_optional(&self, source: Number, target: Number) -> bool {
+        let kind = |number| kind_of_code(self.records.code(number));
+        self.records.code(source) == FILE_KIND
+            || (kind(source) == Some(StoreObjectKind::Conflict)
+                && kind(target) == Some(StoreObjectKind::Step))
     }
 
     /// The finding for a record that `source` names and the Store lacks; none
@@ -146,17 +179,17 @@ impl RecordCheck<'_, '_> {
 
     /// What a record names is in its own Space, and is admitted to every Space
     /// that admits the record.
-    fn check_spaces(&mut self, source: Number, target: Number, admissions: &Admissions) {
+    fn check_spaces(&mut self, source: Number, target: Number) {
         let owner = self.records.owner(source);
         for space in 0..self.records.spaces().len() {
             let owned = owner == Some(space);
-            if !owned && !admissions.holds(space, source) {
+            if !owned && !self.admissions.holds(space, source) {
                 continue;
             }
             let belongs = if owned {
-                self.belongs(space, target, admissions)
+                self.belongs(space, target)
             } else {
-                admissions.holds(space, target)
+                self.admissions.holds(space, target)
             };
             // Beside an unreadable pack, its admission may be there.
             if belongs || self.may_be_unreadable(target) {
@@ -175,16 +208,16 @@ impl RecordCheck<'_, '_> {
         }
     }
 
-    /// Whether a record is in `space`: a View or history record by the Space it
-    /// names, any other by its admission.
-    fn belongs(&self, space: usize, number: Number, admissions: &Admissions) -> bool {
-        match self.records.owner(number) {
-            Some(owner) => owner == space,
-            None => admissions.holds(space, number),
-        }
+    /// Whether a record is in `space`: a View or history record names it, and
+    /// any object is admitted there.
+    fn belongs(&self, space: usize, number: Number) -> bool {
+        let owner = self.records.owner(number);
+        owner.is_none_or(|owner| owner == space)
+            && (is_history_code(self.records.code(number)) || self.admissions.holds(space, number))
     }
 
-    /// Every File a Tree names has a manifest.
+    /// Every File a Tree names has a manifest, admitted to each Space that
+    /// admits the Tree.
     pub(super) fn check_files(&mut self) {
         let missing: Vec<(Number, Number)> = self
             .files
@@ -200,14 +233,29 @@ impl RecordCheck<'_, '_> {
             let tree = self.records.id(tree);
             self.finding(FsckFinding::new(TreeClosureBroken, message).object(tree));
         }
+        for space in 0..self.records.spaces().len() {
+            let unadmitted: Vec<Number> = self
+                .files
+                .keys()
+                .copied()
+                .filter(|file| self.named_files.holds(space, *file))
+                .filter(|file| !self.admissions.holds(space, *file))
+                .filter(|file| self.records.is_sound(*file) && !self.may_be_unreadable(*file))
+                .collect();
+            for file in unadmitted {
+                let message = "a Tree of the Space names this File, none of whose manifests \
+                               is admitted to it";
+                let finding = FsckFinding::new(AdmissionClosureBroken, message)
+                    .object(self.records.id(file))
+                    .entity(&self.records.spaces()[space]);
+                self.finding(finding);
+            }
+        }
     }
 
     /// Checks the records that rows name, and returns the objects among them:
     /// what the rows retain.
-    pub(super) fn check_naming_rows(
-        &mut self,
-        admissions: &Admissions,
-    ) -> Checked<BTreeSet<Number>> {
+    pub(super) fn check_naming_rows(&mut self) -> Checked<BTreeSet<Number>> {
         let connection = self.context.connection;
         let mut roots = BTreeSet::new();
         for rows in NAMING_ROWS {
@@ -219,7 +267,7 @@ impl RecordCheck<'_, '_> {
                     continue;
                 };
                 let space = space.map(|space| self.records.space(&space));
-                let target = self.check_naming_row(rows, id, space, &record, admissions)?;
+                let target = self.check_naming_row(rows, id, space, &record)?;
                 roots.extend(target.filter(|_| rows.kind.is_some()));
             }
         }
@@ -233,7 +281,6 @@ impl RecordCheck<'_, '_> {
         id: String,
         space: Option<usize>,
         record: &str,
-        admissions: &Admissions,
     ) -> Checked<Option<Number>> {
         let Some(number) = self.row_target(rows.kind, record)? else {
             let message = format!("{record} is not a valid id");
@@ -251,11 +298,10 @@ impl RecordCheck<'_, '_> {
         }
         let Some(space) = space else {
             // A Product retains what it names only while a Space admits it.
-            let mut spaces = 0..self.records.spaces().len();
-            let admitted = spaces.any(|space| admissions.holds(space, number));
+            let admitted = !self.admissions.spaces_of(number).is_empty();
             return Ok(admitted.then_some(number));
         };
-        if !self.belongs(space, number, admissions) && !self.may_be_unreadable(number) {
+        if !self.belongs(space, number) && !self.may_be_unreadable(number) {
             let target = self.records.describe(number);
             let message = format!("names {target}, which is not in its Space");
             self.finding(FsckFinding::new(foreign, message).entity(id));

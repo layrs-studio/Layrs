@@ -1,7 +1,7 @@
 //! Every reference between the records and rows of a Store, typed and listed
 //! once: the writer checks a batch's (`check_batch`), fsck the whole Store's.
 //! Records live in packs, so no foreign key can hold them.
-use layrs_core::scm::{OperationId, StepId};
+use layrs_core::scm::{FileId, OperationId, StepId};
 use layrs_store::scm::{
     CanonicalConflict, CanonicalObject, EntityRecord, Result, StoreError, StoreMutation,
     StoreObjectId, WriteBatch,
@@ -14,6 +14,12 @@ use rusqlite::{Connection, OptionalExtension};
 pub(crate) enum Reference {
     /// A canonical record of this kind, admitted or not.
     Record(StoreObjectId),
+    /// A File: some manifest of it. Those of a Tree are not listed: admission
+    /// closes them, and fsck counts them.
+    File(FileId),
+    /// A Step a Conflict comes from. It may be missing: a clone brings those
+    /// that its heads reach.
+    Origin(StepId),
     /// A metadata row: (table, key column, key).
     Row(&'static str, &'static str, String),
     /// A history record (Operation), by its id.
@@ -39,7 +45,7 @@ pub(crate) fn conflict_references(conflict: &CanonicalConflict) -> Result<Confli
         })
 }
 
-pub(crate) fn object_references(object: &CanonicalObject) -> Vec<Reference> {
+pub(crate) fn object_references(object: &CanonicalObject) -> Result<Vec<Reference>> {
     let mut references = Vec::new();
     match object {
         CanonicalObject::Tree(tree) => {
@@ -115,13 +121,20 @@ pub(crate) fn object_references(object: &CanonicalObject) -> Vec<Reference> {
                     .map(Reference::Record),
             );
         }
+        CanonicalObject::Conflict(conflict) => {
+            let names = conflict_references(conflict)?;
+            references.extend(names.origins.into_iter().map(Reference::Origin));
+            references.extend(names.files.into_iter().map(Reference::File));
+            let trees = names.trees.into_iter().map(StoreObjectId::Tree);
+            let symlinks = names.symlinks.into_iter().map(StoreObjectId::Symlink);
+            references.extend(trees.chain(symlinks).map(Reference::Record));
+        }
         CanonicalObject::ChunkRaw(_)
         | CanonicalObject::FileManifest(_)
         | CanonicalObject::Symlink(_)
-        | CanonicalObject::Tombstone(_)
-        | CanonicalObject::Conflict(_) => {}
+        | CanonicalObject::Tombstone(_) => {}
     }
-    references
+    Ok(references)
 }
 
 pub(crate) fn entity_references(record: &EntityRecord) -> Vec<Reference> {
@@ -197,6 +210,8 @@ pub(crate) fn label(reference: &Reference) -> &'static str {
             StoreObjectId::Conflict(_) => "Conflict",
             StoreObjectId::Product(_) => "Product",
         },
+        Reference::File(_) => "File",
+        Reference::Origin(_) => "Step",
         Reference::Row("spaces", ..) => "Space",
         Reference::Row("layers", ..) => "Layer",
         Reference::Row("markers", ..) => "Marker",
@@ -208,18 +223,19 @@ pub(crate) fn label(reference: &Reference) -> &'static str {
 }
 
 /// Every reference a batch's records, entities and current View make,
-/// checked once its rows are written: a record registered in the Store
-/// (`registered`, which also answers for the batch's own), a metadata row in
-/// SQLite.
+/// checked once its rows are written: a record or a File registered in the
+/// Store (`registered` and `file`, which also answer for the batch's own), a
+/// metadata row in SQLite.
 pub(crate) fn check_batch(
     connection: &Connection,
     batch: &WriteBatch,
     registered: impl Fn(&StoreObjectId) -> Result<bool>,
+    file: impl Fn(&FileId) -> Result<bool>,
     history: impl Fn(u8, &str) -> Result<bool>,
 ) -> Result<()> {
     let mut references = Vec::new();
     for object in batch.canonical_objects() {
-        references.extend(object_references(object));
+        references.extend(object_references(object)?);
     }
     for record in batch.entity_records() {
         references.extend(entity_references(record));
@@ -245,6 +261,8 @@ pub(crate) fn check_batch(
     for reference in references.iter().filter(|value| checked.insert(*value)) {
         let present = match reference {
             Reference::Record(id) => registered(id)?,
+            Reference::File(id) => file(id)?,
+            Reference::Origin(_) => true,
             Reference::Row(table, column, id) => row_exists(connection, table, column, id)
                 .map_err(|error| StoreError::Backend {
                     message: error.to_string(),
@@ -254,6 +272,8 @@ pub(crate) fn check_batch(
         if !present {
             let id = match reference {
                 Reference::Record(id) => id.to_string(),
+                Reference::File(id) => id.to_string(),
+                Reference::Origin(id) => id.to_string(),
                 Reference::Row(_, _, id) | Reference::History(_, id) => id.clone(),
             };
             return Err(StoreError::NotFound {

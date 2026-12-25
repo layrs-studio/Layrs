@@ -269,3 +269,55 @@ fn observation_operation_must_reach_the_observed_step() {
         .collect();
     assert_eq!(unreached, ["observation:unreachable"]);
 }
+
+/// Only the Conflict names the Steps it comes from, and only its second
+/// placement one of the Files.
+#[test]
+fn a_conflict_retains_all_that_it_names_and_needs_what_it_places() {
+    let merged = Conflicted::new();
+    let step = Step::new(Vec::new(), merged.tree.id().clone()).unwrap();
+    let plant_without = |label: &str, left_out: &dyn Fn(&CanonicalObject) -> bool| {
+        let root = TestRoot::new(label);
+        initialize(&root);
+        let mut objects = merged.origins.clone();
+        objects.retain(|object| !left_out(object));
+        objects.extend([
+            merged.object(),
+            CanonicalObject::Tree(merged.tree.clone()),
+            CanonicalObject::Step(step.clone()),
+        ]);
+        plant(
+            &root,
+            objects,
+            vec![EntityRecord::StepObservation(observation(
+                "observation:conflict",
+                &step,
+                None,
+            ))],
+        );
+        audit(&root)
+    };
+    let report = plant_without("conflict-complete", &|_| false);
+    assert!(report.is_clean(), "{:#?}", report.findings);
+    assert!(report.gc_reachability.unreachable_objects.is_empty());
+
+    // A clone brings the Steps that its heads reach only.
+    let step_left_out = |object: &CanonicalObject| matches!(object, CanonicalObject::Step(_));
+    let report = plant_without("conflict-origins", &step_left_out);
+    assert!(report.is_clean(), "{:#?}", report.findings);
+
+    let names = merged.conflict.references().unwrap();
+    for file in &names.files {
+        let report = plant_without("conflict-file", &|object| match object {
+            CanonicalObject::FileManifest(manifest) => manifest.file_id() == file,
+            CanonicalObject::Step(_) | CanonicalObject::Tree(_) => true,
+            _ => false,
+        });
+        let missing = report.findings.iter().any(|finding| {
+            finding.code == FsckFindingCode::AdmissionClosureBroken
+                && finding.object_id.as_deref() == Some(merged.conflict.id().as_str())
+                && finding.message.contains(file.as_str())
+        });
+        assert!(missing, "{file}: {:#?}", report.findings);
+    }
+}

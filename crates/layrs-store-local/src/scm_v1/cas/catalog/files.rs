@@ -107,6 +107,23 @@ impl RegisteredCatalog {
         )
     }
 
+    /// Every explicit or loose manifest, as (the File its index lists it for,
+    /// its raw id).
+    pub(crate) fn listed_manifests(&self) -> impl Iterator<Item = ([u8; 32], [u8; 32])> + '_ {
+        let packed = self.packs.iter().flat_map(|registered| {
+            let loaded = &registered.pack;
+            loaded.index.manifests.iter().filter_map(|entry| {
+                let (_, digest, _) = loaded.explicit(entry.ordinal).ok()?;
+                Some((entry.file_id, *digest))
+            })
+        });
+        let loose = self
+            .loose_by_file
+            .iter()
+            .flat_map(|(file, manifests)| manifests.iter().map(|(manifest, _)| (*file, *manifest)));
+        packed.chain(loose)
+    }
+
     /// Whether a registered whole file record is named `chunk_id` (its
     /// chunk is then in the file domain).
     pub(crate) fn whole_record(&self, chunk_id: &ChunkId) -> bool {

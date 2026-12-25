@@ -1,6 +1,7 @@
 //! Reads every registered copy once, at its own place, and notes what each
 //! record says; nothing is judged across records before all are read.
 use super::records::{Copies, Number, Records};
+use super::references::Admissions;
 use super::*;
 use crate::scm_v1::cas::{
     Audited, CasResult, FILE_KIND, Identity, digest_text, identity_of, kind_code,
@@ -22,6 +23,10 @@ pub(super) struct RecordCheck<'c, 'a> {
     /// The Files that Trees name. Their entries are counted, not kept: they
     /// outnumber every other reference.
     pub(super) files: BTreeMap<Number, NamedFile>,
+    /// What each Space admits.
+    pub(super) admissions: Admissions,
+    /// The Files that the Trees each Space admits name.
+    pub(super) named_files: Admissions,
     pub(super) history: history::History,
     /// The Space of each metadata row that a record names, or none for a
     /// missing row.
@@ -47,6 +52,8 @@ impl<'c, 'a> RecordCheck<'c, 'a> {
             catalog,
             records: Records::default(),
             files: BTreeMap::new(),
+            admissions: Admissions::default(),
+            named_files: Admissions::default(),
             history: history::History::default(),
             rows: HashMap::new(),
         }
@@ -54,13 +61,16 @@ impl<'c, 'a> RecordCheck<'c, 'a> {
 
     pub(super) fn check(mut self) -> Checked {
         self.check_keys_rows();
+        // First, for each Tree to tell in which Spaces its Files are wanted.
+        self.read_admissions()?;
         self.read_copies()?;
+        self.note_damaged_manifests();
         self.records.seal();
+        self.admissions.admit_files(&self.records);
         self.check_history_rows()?;
-        let admissions = self.admissions()?;
-        self.check_names(&admissions);
+        self.check_names();
         self.check_files();
-        let roots = self.check_naming_rows(&admissions)?;
+        let roots = self.check_naming_rows()?;
         self.check_ancestries()?;
         self.compute_reachability(roots)
     }
@@ -165,7 +175,15 @@ impl<'c, 'a> RecordCheck<'c, 'a> {
             self.records.set_owner(number, view.space_id().as_str());
             self.note_heads(number, view);
         }
-        for reference in object_references(&object) {
+        let references = match object_references(&object) {
+            Ok(references) => references,
+            Err(error) => {
+                let finding = FsckFinding::new(CasCorruption, error.to_string());
+                self.finding(finding.object(digest_text(&identity.1)));
+                return Ok(());
+            }
+        };
+        for reference in references {
             self.add_reference(number, reference)?;
         }
         match object {
@@ -181,6 +199,8 @@ impl<'c, 'a> RecordCheck<'c, 'a> {
     pub(super) fn add_reference(&mut self, source: Number, reference: Reference) -> Checked {
         let target = match &reference {
             Reference::Record(id) => self.records.number(identity_of(id).map_err(native)?),
+            Reference::File(id) => self.records.number((FILE_KIND, id.digest_bytes())),
+            Reference::Origin(id) => self.object(StoreObjectKind::Step, id.digest_bytes()),
             Reference::History(code, id) => self.records.history_number(*code, id),
             Reference::Row(table, column, id) => {
                 let space = match self.rows.get(&reference) {
@@ -213,6 +233,7 @@ impl<'c, 'a> RecordCheck<'c, 'a> {
     }
 
     fn count_files(&mut self, tree: Number, value: &Tree) {
+        let spaces = self.admissions.spaces_of(tree);
         for file in value
             .entries()
             .iter()
@@ -221,6 +242,9 @@ impl<'c, 'a> RecordCheck<'c, 'a> {
             let file = self.records.number((FILE_KIND, file.digest_bytes()));
             let named = NamedFile { tree, entries: 0 };
             self.files.entry(file).or_insert(named).entries += 1;
+            for space in &spaces {
+                self.named_files.insert(*space, file);
+            }
         }
     }
 
@@ -244,9 +268,23 @@ impl<'c, 'a> RecordCheck<'c, 'a> {
                 self.records.mark_damaged(number);
             }
         }
-        if let Some(manifest) = manifest.filter(|_| sound) {
+        if let Some(manifest) = manifest {
             self.records.add_name(file, manifest);
             self.records.add_name(manifest, chunk);
+        }
+    }
+
+    /// A manifest that cannot be read is still one of its File, as its index
+    /// lists it: the File is damaged with it, neither missing nor unadmitted.
+    fn note_damaged_manifests(&mut self) {
+        let catalog = Arc::clone(&self.catalog);
+        for (file, manifest) in catalog.listed_manifests() {
+            let manifest = self.object(StoreObjectKind::FileManifest, manifest);
+            if self.records.copies(manifest) == Copies::Damaged {
+                let file = self.records.number((FILE_KIND, file));
+                self.records.mark_damaged(file);
+                self.records.add_name(file, manifest);
+            }
         }
     }
 
