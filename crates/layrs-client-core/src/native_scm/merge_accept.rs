@@ -218,20 +218,15 @@ fn weave_product(
         .collect();
     depends_on.extend(preview.plan.merge_bases().iter().cloned());
     depends_on.insert(receipt.result_step_id.clone());
-    let mut envelope = ProductEnvelope::Weave {
+    let envelope = ProductEnvelope::Weave {
         product_id: WeaveLogicalId::parse(format!("weave:{}", receipt.weave_id))
             .map_err(merge_error)?,
         product_object_id: receipt.weave_id.clone(),
         depends_on_step_ids: depends_on.into_iter().collect(),
         depends_on_product_ids: vec![],
         record: Box::new(receipt.clone()),
-    };
-    let computed = envelope.computed_object_id().map_err(merge_error)?;
-    if let ProductEnvelope::Weave {
-        product_object_id, ..
-    } = &mut envelope
-    {
-        *product_object_id = computed;
     }
+    .identified()
+    .map_err(merge_error)?;
     Ok(CanonicalProduct::from_envelope(envelope)?)
 }

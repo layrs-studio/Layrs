@@ -120,23 +120,10 @@ pub(super) fn prepare(
     }
     Ok(ordered)
 }
-fn seal(mut product: ProductEnvelope) -> Result<ProductEnvelope> {
-    let id = product
-        .computed_object_id()
-        .map_err(|_| NativeRemoteError::Invalid("invalid Product"))?;
-    match &mut product {
-        ProductEnvelope::Layer {
-            product_object_id, ..
-        }
-        | ProductEnvelope::Marker {
-            product_object_id, ..
-        }
-        | ProductEnvelope::Release {
-            product_object_id, ..
-        } => *product_object_id = id,
-        _ => unreachable!(),
-    }
-    Ok(product)
+fn seal(product: ProductEnvelope) -> Result<ProductEnvelope> {
+    product
+        .identified()
+        .map_err(|_| NativeRemoteError::Invalid("invalid Product"))
 }
 pub(super) fn apply_projections(observed: &mut SpaceBootstrap, products: &[ProductEnvelope]) {
     for product in products {

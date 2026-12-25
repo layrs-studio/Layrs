@@ -369,7 +369,10 @@ pub(super) fn combined(server: &Endpoint, root: &Path) {
         maximum_log_bytes: 4096,
     };
     let protection = fixture.protection(&service, serde_json::to_value(&recipe).unwrap(), 0);
-    assert_eq!(protection["recipeObjectId"], recipe.object_id().unwrap());
+    assert_eq!(
+        protection["recipeObjectId"],
+        recipe.object_id().unwrap().as_str()
+    );
     let before = fixture.bootstrap();
     assert_eq!(before.layers[0].head_step_ids, vec![b.id().clone()]);
     assert_eq!(fixture.gate(combined.id())["outcome"], "failed");
