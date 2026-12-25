@@ -1,7 +1,8 @@
 use super::Result;
 use super::{
     prepare,
-    references::{admitted_step, base_step},
+    references::{admitted_step, base_step, layer_heads},
+    worktree_operations::Frontier,
     *,
 };
 use layrs_core::scm::*;
@@ -265,14 +266,8 @@ impl NativeWorkspace {
     pub fn layer_contains_step(&self, layer: &LayerId, step: &StepId) -> Result<bool> {
         let store = self.session_store()?;
         let state = self.state_with(&store)?;
-        let heads = state
-            .view
-            .layer_heads()
-            .iter()
-            .find(|h| h.layer_id() == layer)
-            .ok_or(NativeClientError::Missing("target Layer heads"))?;
         let reader = NativeScmReader::new(&store)?;
-        for head in heads.step_ids() {
+        for head in layer_heads(&state, layer)? {
             if head == step || reader.is_step_ancestor(step, head)? {
                 return Ok(true);
             }
@@ -298,13 +293,7 @@ impl NativeWorkspace {
                 return Err(NativeClientError::NeedsRepair);
             }
             let source = self.state_with(&store)?;
-            let current = source
-                .view
-                .layer_heads()
-                .iter()
-                .find(|h| h.layer_id() == target)
-                .ok_or(NativeClientError::Missing("target Layer heads"))?;
-            if current.step_ids() != [expected_head.clone()] {
+            if layer_heads(&source, target)? != [expected_head.clone()] {
                 return Err(NativeClientError::NeedsIntegration);
             }
             let reader = NativeScmReader::new(&store)?;
@@ -587,17 +576,7 @@ impl NativeWorkspace {
         )?;
         let store = self.session_store()?;
         let reader = NativeScmReader::new(&store)?.with_positive_evidence();
-        let current = reader
-            .current_repository_view(source.space.id())?
-            .ok_or(NativeClientError::Missing("current View"))?;
-        let heads = reader.operation_heads(source.space.id())?;
-        if reader
-            .worktree_active_operation(self.worktree_id())?
-            .as_ref()
-            != Some(source.operation.id())
-        {
-            return Err(NativeClientError::StaleCapture);
-        }
+        let frontier = Frontier::read(&reader, source)?;
         let operation = Operation::new(
             stamp.operation_id.clone(),
             source.space.id().clone(),
@@ -624,29 +603,7 @@ impl NativeWorkspace {
             objects,
             vec![EntityRecord::Operation(operation.clone())],
             admissions,
-            vec![
-                StoreMutation::RepositoryView(RepositoryViewCas::new(
-                    source.space.id().clone(),
-                    current.generation(),
-                    current.view_id().cloned(),
-                    next.id().clone(),
-                )?),
-                StoreMutation::OperationHeads(OperationHeadsCas::new(
-                    source.space.id().clone(),
-                    heads.clone(),
-                    operation.id().clone(),
-                    super::worktree_operations::advance_heads(
-                        &heads,
-                        source.operation.id(),
-                        operation.id(),
-                    ),
-                )?),
-                StoreMutation::WorktreeActiveOperation(WorktreeActiveOperationCas::new(
-                    self.worktree_id().clone(),
-                    source.operation.id().clone(),
-                    operation.id().clone(),
-                )?),
-            ],
+            frontier.advance(&next, operation.id())?,
         )?;
         drop(reader);
         drop(store);

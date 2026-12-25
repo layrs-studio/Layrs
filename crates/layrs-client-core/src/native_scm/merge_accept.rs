@@ -3,10 +3,11 @@ use crate::native_scm::{
     prepare,
     projection::{proposed_projection, verify_changed_content},
     references::base_step,
+    worktree_operations::{view_on_step, Frontier},
 };
 use layrs_store_local::scm_v1::materialize::{MaterializationFaults, NoMaterializationFaults};
 use layrs_store_local::scm_v1::projection_cache::{self, FileRefs};
-use layrs_sync::v3::{ProductEnvelope, WeaveLogicalId};
+use layrs_sync::v3::{ProductEnvelope, WeaveLogicalId, WeaveReceiptRecord};
 use layrs_weave::graph_merge::ReceiptContext;
 use std::collections::BTreeSet;
 
@@ -48,30 +49,8 @@ impl NativeWorkspace {
                 gate_snapshot_id: None,
             })
             .map_err(merge_error)?;
-        let mut deps = receipt
-            .source_heads
-            .iter()
-            .chain(&receipt.target_heads_before)
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        deps.extend(preview.plan.merge_bases().iter().cloned());
-        deps.insert(receipt.result_step_id.clone());
-        let mut envelope = ProductEnvelope::Weave {
-            product_id: WeaveLogicalId::parse(format!("weave:{}", receipt.weave_id))
-                .map_err(merge_error)?,
-            product_object_id: receipt.weave_id.clone(),
-            depends_on_step_ids: deps.into_iter().collect(),
-            depends_on_product_ids: vec![],
-            record: Box::new(receipt.clone()),
-        };
-        let product_id = envelope.computed_object_id().map_err(merge_error)?;
-        if let ProductEnvelope::Weave {
-            product_object_id, ..
-        } = &mut envelope
-        {
-            *product_object_id = product_id.clone();
-        }
-        let product = CanonicalProduct::from_envelope(envelope)?;
+        let product = weave_product(preview, &receipt)?;
+        let product_id = product.id().clone();
         let worktree = source
             .view
             .worktrees()
@@ -104,17 +83,7 @@ impl NativeWorkspace {
             outcome.already_accepted = true;
             return Ok(outcome);
         }
-        let current = reader
-            .current_repository_view(source.space.id())?
-            .ok_or(NativeClientError::Missing("current View"))?;
-        let heads = reader.operation_heads(source.space.id())?;
-        if reader
-            .worktree_active_operation(self.worktree_id())?
-            .as_ref()
-            != Some(source.operation.id())
-        {
-            return Err(NativeClientError::StaleCapture);
-        }
+        let frontier = Frontier::read(&reader, source)?;
         if active && worktree.status() != WorktreeStatus::Ready {
             return Err(NativeClientError::InvalidState(
                 "merge requires a ready active Worktree",
@@ -144,63 +113,15 @@ impl NativeWorkspace {
         // metadata: the result Tree's projection (new Trees and resolved
         // files from the bundle, the rest admitted in the Store). Only the
         // paths it changes are then written, as a switch does.
-        let (before, after) = if active && clean {
+        let transition = if active && clean {
             let base = base_step(source)?;
             let before = self.read_step_projection_once_with(&store, source.space.id(), &base)?;
             let after = proposed_projection(&reader, &bundle, &base, &before)?;
-            (before, after)
+            Some((before, after))
         } else {
-            (vec![], vec![])
+            None
         };
-        let states = source
-            .view
-            .worktrees()
-            .iter()
-            .map(|state| {
-                if state.worktree_id() != self.worktree_id() || !active {
-                    return state.clone();
-                }
-                if clean {
-                    WorktreeViewState::new(
-                        state.worktree_id().clone(),
-                        state.active_layer_id().cloned(),
-                        Some(receipt.result_step_id.clone()),
-                        Some(preview.plan.step().root_tree_id().clone()),
-                        WorktreeStatus::Ready,
-                    )
-                } else {
-                    WorktreeViewState::new(
-                        state.worktree_id().clone(),
-                        state.active_layer_id().cloned(),
-                        state.base_step_id().cloned(),
-                        state.materialized_tree_id().cloned(),
-                        WorktreeStatus::Conflicted,
-                    )
-                }
-            })
-            .collect();
-        let layers = source
-            .view
-            .layer_heads()
-            .iter()
-            .map(|heads| {
-                if heads.layer_id() == &preview.target_layer {
-                    LayerHeadSet::new(
-                        heads.layer_id().clone(),
-                        vec![receipt.result_step_id.clone()],
-                    )
-                } else {
-                    Ok(heads.clone())
-                }
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let view = RepositoryView::new(
-            source.space.id().clone(),
-            layers,
-            source.view.marker_ids().to_vec(),
-            source.view.release_ids().to_vec(),
-            states,
-        )?;
+        let view = view_on_step(source, &preview.target_layer, preview.plan.step(), !clean)?;
         let operation = prepare::operation(
             &preview.stamp,
             source.space.id().clone(),
@@ -221,61 +142,62 @@ impl NativeWorkspace {
             canonical,
             vec![EntityRecord::Operation(operation)],
             admissions,
-            vec![
-                StoreMutation::RepositoryView(RepositoryViewCas::new(
-                    source.space.id().clone(),
-                    current.generation(),
-                    current.view_id().cloned(),
-                    view.id().clone(),
-                )?),
-                StoreMutation::OperationHeads(OperationHeadsCas::new(
-                    source.space.id().clone(),
-                    heads.clone(),
-                    receipt.operation_id.clone(),
-                    super::super::worktree_operations::advance_heads(
-                        &heads,
-                        source.operation.id(),
-                        &receipt.operation_id,
-                    ),
-                )?),
-                StoreMutation::WorktreeActiveOperation(WorktreeActiveOperationCas::new(
-                    self.worktree_id().clone(),
-                    source.operation.id().clone(),
-                    receipt.operation_id.clone(),
-                )?),
-            ],
+            frontier.advance(&view, &receipt.operation_id)?,
         )?;
         let refs = reader.file_record_refs().ok();
         drop(reader);
-        if active {
-            if clean {
-                // Store copies of the base files this merge displaces are
-                // verified before the journal, as for a switch.
-                std::thread::scope(|scope| {
-                    // The result's projection, for the next command (derived
-                    // data, keyed by the result Tree; its own Tree id was
-                    // checked above).
-                    scope.spawn(|| {
-                        let root = preview.plan.step().root_tree_id();
-                        let refs = refs.as_ref().map(|refs| refs as &dyn FileRefs);
-                        projection_cache::save(self.store_root(), root, root, &after, refs);
-                    });
-                    let reader = NativeScmReader::new(&store)?;
-                    verify_changed_content(&reader, &before, &after, &BTreeSet::new(), false)?;
-                    drop(reader);
-                    self.materialize_projection(&before, &after, &batch, faults, Some(store))
-                })?;
-            } else {
-                drop(store);
-                // No files change: the folder keeps its bytes and its working
-                // changes, and the View retains the old projection with the
-                // Worktree marked Conflicted.
-                self.client.repository().apply_batch(&batch)?;
-            }
-        } else {
+        let Some((before, after)) = transition else {
             drop(store);
+            // No files change: the folder keeps its bytes and its working
+            // changes.
             self.client.repository().apply_batch(&batch)?;
-        }
+            return Ok(outcome);
+        };
+        // Store copies of the base files this merge displaces are verified
+        // before the journal, as for a switch.
+        std::thread::scope(|scope| {
+            // The result's projection, for the next command (derived data,
+            // keyed by the result Tree; its own Tree id was checked above).
+            scope.spawn(|| {
+                let root = preview.plan.step().root_tree_id();
+                let refs = refs.as_ref().map(|refs| refs as &dyn FileRefs);
+                projection_cache::save(self.store_root(), root, root, &after, refs);
+            });
+            let reader = NativeScmReader::new(&store)?;
+            verify_changed_content(&reader, &before, &after, &BTreeSet::new(), false)?;
+            drop(reader);
+            self.materialize_projection(&before, &after, &batch, faults, Some(store))
+        })?;
         Ok(outcome)
     }
+}
+
+/// The product that records the accepted Weave, with the Steps it stands on.
+fn weave_product(
+    preview: &NativeMergePreview,
+    receipt: &WeaveReceiptRecord,
+) -> Result<CanonicalProduct> {
+    let mut depends_on: BTreeSet<_> = [&receipt.source_heads, &receipt.target_heads_before]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    depends_on.extend(preview.plan.merge_bases().iter().cloned());
+    depends_on.insert(receipt.result_step_id.clone());
+    let mut envelope = ProductEnvelope::Weave {
+        product_id: WeaveLogicalId::parse(format!("weave:{}", receipt.weave_id))
+            .map_err(merge_error)?,
+        product_object_id: receipt.weave_id.clone(),
+        depends_on_step_ids: depends_on.into_iter().collect(),
+        depends_on_product_ids: vec![],
+        record: Box::new(receipt.clone()),
+    };
+    let computed = envelope.computed_object_id().map_err(merge_error)?;
+    if let ProductEnvelope::Weave {
+        product_object_id, ..
+    } = &mut envelope
+    {
+        *product_object_id = computed;
+    }
+    Ok(CanonicalProduct::from_envelope(envelope)?)
 }

@@ -68,19 +68,12 @@ impl NativeWorkspace {
             return Err(NativeClientError::Missing("active Layer conflict"));
         }
         let state = self.state()?;
-        let heads = state
-            .view
-            .layer_heads()
-            .iter()
-            .find(|h| h.layer_id() == layer)
-            .ok_or(NativeClientError::Missing("Layer heads"))?
-            .step_ids();
         let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
         let input = load_objects(
             &reader,
             state.space.id(),
-            heads.to_vec(),
+            layer_heads(&state, layer)?.to_vec(),
             TreeScope::Heads,
             GraphMergeLimits::default(),
         )?;

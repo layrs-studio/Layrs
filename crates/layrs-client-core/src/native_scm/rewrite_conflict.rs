@@ -2,6 +2,7 @@
 //! explicit until canonical term resolution can install a complete result.
 use super::Result;
 use super::*;
+use crate::native_scm::worktree_operations::{view_on_step, Frontier};
 use layrs_store::scm::*;
 impl NativeWorkspace {
     pub(super) fn apply_conflicted_rewrite(&self, plan: &NativeRewritePlan) -> Result<StepId> {
@@ -20,55 +21,9 @@ impl NativeWorkspace {
         }
         let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
-        let current = reader
-            .current_repository_view(source.space.id())?
-            .ok_or(NativeClientError::Missing("current View"))?;
-        let heads = reader.operation_heads(source.space.id())?;
-        if reader
-            .worktree_active_operation(self.worktree_id())?
-            .as_ref()
-            != Some(source.operation.id())
-        {
-            return Err(NativeClientError::StaleCapture);
-        }
+        let frontier = Frontier::read(&reader, source)?;
         let result = &plan.summary.proposed_step;
-        let layers = source
-            .view
-            .layer_heads()
-            .iter()
-            .map(|h| {
-                if h.layer_id() == &plan.summary.target_layer_id {
-                    LayerHeadSet::new(h.layer_id().clone(), vec![result.id().clone()])
-                } else {
-                    Ok(h.clone())
-                }
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let states = source
-            .view
-            .worktrees()
-            .iter()
-            .map(|w| {
-                if w.worktree_id() == self.worktree_id() {
-                    WorktreeViewState::new(
-                        w.worktree_id().clone(),
-                        w.active_layer_id().cloned(),
-                        w.base_step_id().cloned(),
-                        w.materialized_tree_id().cloned(),
-                        WorktreeStatus::Conflicted,
-                    )
-                } else {
-                    w.clone()
-                }
-            })
-            .collect();
-        let view = RepositoryView::new(
-            source.space.id().clone(),
-            layers,
-            source.view.marker_ids().to_vec(),
-            source.view.release_ids().to_vec(),
-            states,
-        )?;
+        let view = view_on_step(source, &plan.summary.target_layer_id, result, true)?;
         let stamp = MutationStamp::fresh()?;
         let kind = match plan.summary.kind {
             NativeRewriteKind::Revert => OperationKind::Revert,
@@ -95,29 +50,7 @@ impl NativeWorkspace {
             canonical,
             vec![EntityRecord::Operation(operation)],
             admissions,
-            vec![
-                StoreMutation::RepositoryView(RepositoryViewCas::new(
-                    source.space.id().clone(),
-                    current.generation(),
-                    current.view_id().cloned(),
-                    view.id().clone(),
-                )?),
-                StoreMutation::OperationHeads(OperationHeadsCas::new(
-                    source.space.id().clone(),
-                    heads.clone(),
-                    stamp.operation_id.clone(),
-                    super::super::worktree_operations::advance_heads(
-                        &heads,
-                        source.operation.id(),
-                        &stamp.operation_id,
-                    ),
-                )?),
-                StoreMutation::WorktreeActiveOperation(WorktreeActiveOperationCas::new(
-                    self.worktree_id().clone(),
-                    source.operation.id().clone(),
-                    stamp.operation_id,
-                )?),
-            ],
+            frontier.advance(&view, &stamp.operation_id)?,
         )?;
         drop(reader);
         // No file changes, but the folder must still be the one captured.

@@ -1,4 +1,6 @@
-use super::{NativeClientError, NativeMergePreview, NativeWorkspace, Result};
+use super::{
+    references::layer_heads, NativeClientError, NativeMergePreview, NativeWorkspace, Result,
+};
 use layrs_core::scm::*;
 use layrs_store::scm::{ScmReader, StoreObjectId};
 use layrs_store_local::scm_v1::NativeScmReader;
@@ -44,18 +46,12 @@ impl NativeWorkspace {
             );
         }
         let state = self.state()?;
-        let heads = state
-            .view
-            .layer_heads()
-            .iter()
-            .find(|h| h.layer_id() == layer)
-            .ok_or(NativeClientError::Missing("Layer"))?;
         let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
         let input = super::merge::load_objects(
             &reader,
             state.space.id(),
-            heads.step_ids().to_vec(),
+            layer_heads(&state, layer)?.to_vec(),
             super::merge::TreeScope::Heads,
             GraphMergeLimits::default(),
         )?;
@@ -255,14 +251,7 @@ impl NativeWorkspace {
             vec![self.resolve_step_name(source)?.step_id]
         } else {
             let source = self.layer_named(source)?;
-            self.state()?
-                .view
-                .layer_heads()
-                .iter()
-                .find(|h| h.layer_id() == &source)
-                .ok_or(NativeClientError::Missing("source Layer heads"))?
-                .step_ids()
-                .to_vec()
+            layer_heads(&self.state()?, &source)?.to_vec()
         };
         let policy = FileMergePolicy::default();
         match host {
@@ -284,12 +273,7 @@ impl NativeWorkspace {
     /// Bounded immutable conflict documents rooted in the selected Layer.
     pub fn layer_conflicts(&self, layer: &LayerId) -> Result<Vec<serde_json::Value>> {
         let state = self.state()?;
-        let heads = state
-            .view
-            .layer_heads()
-            .iter()
-            .find(|h| h.layer_id() == layer)
-            .ok_or(NativeClientError::Missing("Layer heads"))?;
+        let heads = layer_heads(&state, layer)?;
         let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
         let admitted = |id: &StoreObjectId| -> Result<()> {
@@ -304,7 +288,7 @@ impl NativeWorkspace {
         let mut result = vec![];
         let mut bytes = 0usize;
         let mut entries = 0usize;
-        for head in heads.step_ids() {
+        for head in heads {
             admitted(&StoreObjectId::Step(head.clone()))?;
             pending.push((
                 reader

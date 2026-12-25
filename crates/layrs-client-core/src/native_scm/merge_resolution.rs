@@ -3,6 +3,7 @@ use crate::native_scm::{
     prepare,
     projection::{proposed_projection, verify_changed_content},
     references::base_step,
+    worktree_operations::{view_on_step, Frontier},
     SnapshotLimits,
 };
 use layrs_store_local::scm_v1::materialize::{MaterializationFaults, NoMaterializationFaults};
@@ -79,17 +80,7 @@ impl NativeWorkspace {
             outcome.already_accepted = true;
             return Ok(outcome);
         }
-        let current = reader
-            .current_repository_view(source.space.id())?
-            .ok_or(NativeClientError::Missing("current View"))?;
-        let heads = reader.operation_heads(source.space.id())?;
-        if reader
-            .worktree_active_operation(self.worktree_id())?
-            .as_ref()
-            != Some(source.operation.id())
-        {
-            return Err(NativeClientError::StaleCapture);
-        }
+        let frontier = Frontier::read(&reader, source)?;
         if active
             && !matches!(
                 worktree.status(),
@@ -117,52 +108,7 @@ impl NativeWorkspace {
                 return Err(NativeClientError::StaleCapture);
             }
         }
-        let states = source
-            .view
-            .worktrees()
-            .iter()
-            .map(|state| {
-                if state.worktree_id() != self.worktree_id() || !active {
-                    return state.clone();
-                }
-                if clean {
-                    WorktreeViewState::new(
-                        state.worktree_id().clone(),
-                        state.active_layer_id().cloned(),
-                        Some(result.id().clone()),
-                        Some(result.root_tree_id().clone()),
-                        WorktreeStatus::Ready,
-                    )
-                } else {
-                    WorktreeViewState::new(
-                        state.worktree_id().clone(),
-                        state.active_layer_id().cloned(),
-                        state.base_step_id().cloned(),
-                        state.materialized_tree_id().cloned(),
-                        WorktreeStatus::Conflicted,
-                    )
-                }
-            })
-            .collect();
-        let layers = source
-            .view
-            .layer_heads()
-            .iter()
-            .map(|h| {
-                if h.layer_id() == &preview.target_layer {
-                    LayerHeadSet::new(h.layer_id().clone(), vec![result.id().clone()])
-                } else {
-                    Ok(h.clone())
-                }
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let view = RepositoryView::new(
-            source.space.id().clone(),
-            layers,
-            source.view.marker_ids().to_vec(),
-            source.view.release_ids().to_vec(),
-            states,
-        )?;
+        let view = view_on_step(source, &preview.target_layer, result, !clean)?;
         let operation = prepare::operation(
             &preview.stamp,
             source.space.id().clone(),
@@ -182,29 +128,7 @@ impl NativeWorkspace {
             canonical,
             vec![EntityRecord::Operation(operation)],
             admissions,
-            vec![
-                StoreMutation::RepositoryView(RepositoryViewCas::new(
-                    source.space.id().clone(),
-                    current.generation(),
-                    current.view_id().cloned(),
-                    view.id().clone(),
-                )?),
-                StoreMutation::OperationHeads(OperationHeadsCas::new(
-                    source.space.id().clone(),
-                    heads.clone(),
-                    preview.stamp.operation_id.clone(),
-                    super::super::worktree_operations::advance_heads(
-                        &heads,
-                        source.operation.id(),
-                        &preview.stamp.operation_id,
-                    ),
-                )?),
-                StoreMutation::WorktreeActiveOperation(WorktreeActiveOperationCas::new(
-                    self.worktree_id().clone(),
-                    source.operation.id().clone(),
-                    preview.stamp.operation_id.clone(),
-                )?),
-            ],
+            frontier.advance(&view, &preview.stamp.operation_id)?,
         )?;
         if let Some((before, after)) = &transition {
             verify_changed_content(&reader, before, after, &BTreeSet::new(), false)?;

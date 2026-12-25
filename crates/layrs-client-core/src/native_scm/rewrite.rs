@@ -4,7 +4,7 @@ use super::Result;
 use super::{
     merge,
     projection::proposed_projection,
-    references::{admitted_step, base_step},
+    references::{admitted_step, base_step, layer_heads},
     *,
 };
 use layrs_core::scm::*;
@@ -75,13 +75,7 @@ fn active_layer(state: &WorkspaceState) -> Result<LayerId> {
         .ok_or(NativeClientError::InvalidState(
             "rewrite requires an active Layer",
         ))?;
-    let heads = state
-        .view
-        .layer_heads()
-        .iter()
-        .find(|heads| heads.layer_id() == layer)
-        .ok_or(NativeClientError::Missing("active Layer heads"))?;
-    if heads.step_ids() != [base] {
+    if layer_heads(state, layer)? != [base] {
         return Err(NativeClientError::NeedsIntegration);
     }
     Ok(layer.clone())

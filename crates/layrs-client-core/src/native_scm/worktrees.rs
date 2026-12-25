@@ -2,6 +2,7 @@
 //! completed materialization publishes a Ready checkout.
 use super::Result;
 use super::*;
+use crate::native_scm::worktree_operations::Frontier;
 use layrs_core::scm::*;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{self, NativeScmReader};
@@ -489,39 +490,14 @@ impl NativeWorkspace {
             "Materialize Worktree",
         )?;
         let reader = NativeScmReader::new(&store)?;
-        let current = reader
-            .current_repository_view(source.space.id())?
-            .ok_or(NativeClientError::Missing("current View"))?;
-        let heads = reader.operation_heads(source.space.id())?;
+        let frontier = Frontier::read(&reader, &source)?;
         let objects = vec![CanonicalObject::RepositoryView(view.clone())];
         let batch = WriteBatch::new(
             stamp.transaction_id,
             objects.clone(),
             vec![EntityRecord::Operation(operation.clone())],
             prepare::admissions(source.space.id(), &objects),
-            vec![
-                StoreMutation::RepositoryView(RepositoryViewCas::new(
-                    source.space.id().clone(),
-                    current.generation(),
-                    current.view_id().cloned(),
-                    view.id().clone(),
-                )?),
-                StoreMutation::OperationHeads(OperationHeadsCas::new(
-                    source.space.id().clone(),
-                    heads.clone(),
-                    operation.id().clone(),
-                    worktree_operations::advance_heads(
-                        &heads,
-                        source.operation.id(),
-                        operation.id(),
-                    ),
-                )?),
-                StoreMutation::WorktreeActiveOperation(WorktreeActiveOperationCas::new(
-                    self.worktree_id().clone(),
-                    source.operation.id().clone(),
-                    operation.id().clone(),
-                )?),
-            ],
+            frontier.advance(&view, operation.id())?,
         )?;
         drop(reader);
         drop(store);

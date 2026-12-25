@@ -1,6 +1,6 @@
 use super::{
-    prepare, MutationStamp, NativeClient, NativeClientError, NativeWorkspace, PreparedMutation,
-    Result, WorkspaceState,
+    prepare, worktree_operations::Frontier, MutationStamp, NativeClient, NativeClientError,
+    NativeWorkspace, PreparedMutation, Result, WorkspaceState,
 };
 use layrs_core::scm::*;
 use layrs_store::scm::*;
@@ -24,20 +24,11 @@ impl NativeClient {
         }
         let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
-        let active = reader
-            .worktree_active_operation(source.worktree.id())?
-            .ok_or(NativeClientError::Missing("active Operation"))?;
-        let current = reader
-            .current_repository_view(source.space.id())?
-            .ok_or(NativeClientError::Missing("current View"))?;
-        let heads = reader.operation_heads(source.space.id())?;
-        if active != *source.operation.id() {
-            return Err(NativeClientError::StaleCapture);
-        }
+        let frontier = Frontier::read(&reader, source)?;
         let operation = prepare::operation(
             &stamp,
             source.space.id().clone(),
-            vec![active.clone()],
+            vec![source.operation.id().clone()],
             &next,
             kind,
             summary,
@@ -59,25 +50,7 @@ impl NativeClient {
             objects,
             records,
             admissions,
-            vec![
-                StoreMutation::RepositoryView(RepositoryViewCas::new(
-                    source.space.id().clone(),
-                    current.generation(),
-                    current.view_id().cloned(),
-                    next.id().clone(),
-                )?),
-                StoreMutation::OperationHeads(OperationHeadsCas::new(
-                    source.space.id().clone(),
-                    heads.clone(),
-                    operation.id().clone(),
-                    super::worktree_operations::advance_heads(&heads, &active, operation.id()),
-                )?),
-                StoreMutation::WorktreeActiveOperation(WorktreeActiveOperationCas::new(
-                    source.worktree.id().clone(),
-                    active,
-                    operation.id().clone(),
-                )?),
-            ],
+            frontier.advance(&next, operation.id())?,
         )?;
         Ok(PreparedMutation {
             batch,
@@ -354,6 +327,15 @@ pub(super) fn admitted_step(
     reader
         .get_step(step)?
         .ok_or(NativeClientError::Missing("Step"))
+}
+
+/// The heads of a Layer visible in `state`.
+pub(super) fn layer_heads<'s>(state: &'s WorkspaceState, layer: &LayerId) -> Result<&'s [StepId]> {
+    let mut layers = state.view.layer_heads().iter();
+    let heads = layers.find(|heads| heads.layer_id() == layer);
+    Ok(heads
+        .ok_or(NativeClientError::Missing("Layer heads"))?
+        .step_ids())
 }
 
 pub(super) fn base_step(source: &WorkspaceState) -> Result<StepId> {
