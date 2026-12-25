@@ -75,6 +75,7 @@ export function LimitedChanges() {
                   {change.replacement && <span className="changes__file-kind">{formatBytes(change.replacement.bytes)}</span>}
                 </li>
               ))}
+              {patch.changes.length > 1000 && <li className="sync-muted">Affichage limité aux 1 000 premiers chemins ; la capture les contient tous.</li>}
             </ul>
           ) : (
             <EmptyState compact icon={<CheckCircle2 size={22} />} title={patch ? "Aucune modification capturée." : "Aucune capture pour l’instant."}>

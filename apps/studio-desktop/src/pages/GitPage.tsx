@@ -141,7 +141,7 @@ export function GitPage() {
             <option value="snapshot">Une capture seule</option>
           </SelectField>
           {exportKind === "selected_history" && <TextAreaField label="Références Git (une par ligne)" value={exportRefs} onChange={(event) => { setExportRefs(event.target.value); invalidate(); }} placeholder="refs/heads/layrs/main" />}
-          {exportKind === "snapshot" && <TextField label="Identifiant de la capture" value={stepId} onChange={(event) => { setStepId(event.target.value); invalidate(); }} placeholder="step:…" hint="La capture sera exportée sur refs/heads/main, sans ses parents." />}
+          {exportKind === "snapshot" && <TextField label="Identifiant de la capture" value={stepId} onChange={(event) => { setStepId(event.target.value); invalidate(); }} placeholder="blake3:…" hint="La capture sera exportée sur refs/heads/main, sans ses parents." />}
         </>}
         <div className="new-project__actions">
           <Button variant="primary" busy={busy} busyLabel="Préparation…" disabledReason={workspace.kind !== "complete" ? "Ouvrez un projet complet." : workspace.busy ? "Une opération est en cours." : tab === "import" && !source.trim() ? "Choisissez le dépôt source." : tab === "export" && !destination.trim() ? "Indiquez un nouveau dossier." : undefined} onClick={() => void inspect()}>Prévisualiser</Button>
