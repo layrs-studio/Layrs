@@ -6,9 +6,8 @@
 //! It never reconstructs an unaccepted capture from a later filesystem state.
 use super::write_batch::ApplyBatchReceipt;
 use crate::secure_fs::{PinnedDirectory, PinnedFile};
-use crate::verified_writer::VerifiedWriter;
 use layrs_core::scm::{OperationId, StepId, StoreId, WorktreeId};
-use layrs_store::scm::{StoreMutation, WriteBatch};
+use layrs_store::scm::{StoreMutation, WorktreeActiveOperationCas, WriteBatch};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
@@ -16,6 +15,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
+
+mod export;
+pub use export::VfsExportWriter;
 
 const SCHEMA: &str = "layrs.vfs-journal.v1";
 const MAX_RECORD_BYTES: u64 = 256 * 1024;
@@ -94,23 +96,39 @@ pub fn remove_journal(
     metadata_identity: &str,
     worktree_id: &WorktreeId,
 ) -> io::Result<()> {
-    let store = PinnedDirectory::open(store_root)?;
-    if store.identity_token() != store_identity {
-        return Err(io::Error::other("VFS journal Store directory replaced"));
-    }
-    let metadata = store.open_child_for_traversal("metadata".as_ref())?;
-    if metadata.identity_token() != metadata_identity {
-        return Err(io::Error::other("VFS metadata directory changed"));
-    }
+    let (_, metadata) = pin_metadata(store_root, store_identity, metadata_identity)?;
     let private = match metadata.open_child("vfs-v1".as_ref()) {
         Ok(directory) => directory,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let key = blake3::hash(worktree_id.as_str().as_bytes())
-        .to_hex()
-        .to_string();
-    remove_pinned_tree(&private, std::ffi::OsStr::new(&key))
+    remove_pinned_tree(&private, journal_folder(worktree_id).as_ref())
+}
+
+/// The folder of a Worktree's journal, in `metadata/vfs-v1`.
+fn journal_folder(worktree_id: &WorktreeId) -> String {
+    let digest = blake3::hash(worktree_id.as_str().as_bytes());
+    digest.to_hex().to_string()
+}
+
+/// The Store's folder and its `metadata`, if they still are the ones the caller
+/// saw.
+fn pin_metadata(
+    store_root: &Path,
+    store_identity: &str,
+    metadata_identity: &str,
+) -> io::Result<(PinnedDirectory, PinnedDirectory)> {
+    let store = PinnedDirectory::open(store_root).journal_context("pin Store directory")?;
+    if store.identity_token() != store_identity {
+        return Err(invalid("VFS journal Store directory replaced"));
+    }
+    let metadata = store
+        .open_child_for_traversal("metadata".as_ref())
+        .journal_context("open Store metadata")?;
+    if metadata.identity_token() != metadata_identity {
+        return Err(invalid("VFS metadata directory changed"));
+    }
+    Ok((store, metadata))
 }
 
 fn remove_pinned_tree(parent: &PinnedDirectory, name: &std::ffi::OsStr) -> io::Result<()> {
@@ -153,10 +171,16 @@ fn open_bound_store(
     root: &Path,
     identity: &str,
     metadata_identity: &str,
+    store_id: &StoreId,
 ) -> io::Result<super::NativeStoreOpen> {
-    open_bound_store_wait(root, identity, metadata_identity, &mut || {
+    let store = open_bound_store_wait(root, identity, metadata_identity, &mut || {
         std::thread::sleep(Duration::from_millis(2));
     })
+    .journal_context("acquire Store")?;
+    if store.store_id() != store_id {
+        return Err(invalid("VFS journal Store identity changed"));
+    }
+    Ok(store)
 }
 
 fn open_bound_store_wait(
@@ -405,22 +429,9 @@ impl VfsRecovery {
         if record_limit == 0 || record_limit > MAX_RECORDS {
             return Err(invalid("invalid VFS journal record bound"));
         }
-        let store = open_bound_store(store_root, store_identity, metadata_identity)
-            .journal_context("acquire Store")?;
-        if store.store_id() != store_id {
-            return Err(invalid("VFS journal Store identity changed"));
-        }
-        let store_directory =
-            PinnedDirectory::open(store_root).journal_context("pin Store directory")?;
-        if store_directory.identity_token() != store_identity {
-            return Err(invalid("VFS journal Store directory replaced"));
-        }
-        let metadata = store_directory
-            .open_child_for_traversal("metadata".as_ref())
-            .journal_context("open Store metadata")?;
-        if metadata.identity_token() != metadata_identity {
-            return Err(invalid("VFS metadata directory changed"));
-        }
+        let store = open_bound_store(store_root, store_identity, metadata_identity, store_id)?;
+        let (store_directory, metadata) =
+            pin_metadata(store_root, store_identity, metadata_identity)?;
         let private = if create {
             metadata
                 .ensure_private_child("vfs-v1".as_ref())
@@ -430,9 +441,7 @@ impl VfsRecovery {
                 .open_private_child("vfs-v1".as_ref())
                 .journal_context("reopen private container")?
         };
-        let key = blake3::hash(worktree_id.as_str().as_bytes())
-            .to_hex()
-            .to_string();
+        let key = journal_folder(worktree_id);
         let directory = if create {
             private
                 .ensure_private_child(key.as_ref())
@@ -442,23 +451,7 @@ impl VfsRecovery {
                 .open_private_child_for_write(key.as_ref())
                 .journal_context("reopen private Worktree directory")?
         };
-        let lease = match directory.create_file("lease".as_ref()) {
-            Ok(file) => {
-                file.file()
-                    .sync_all()
-                    .journal_context("flush new host lease")?;
-                directory
-                    .sync()
-                    .journal_context("flush host lease directory")?;
-                file
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => directory
-                .open_file("lease".as_ref())
-                .journal_context("reopen host lease")?,
-            Err(error) => return Err(error).journal_context("create host lease"),
-        };
-        fs2::FileExt::try_lock_exclusive(lease.file())
-            .journal_context("acquire exclusive host lease")?;
+        let lease = acquire_lease(&directory)?;
         drop(store);
         let path = store_root.join("metadata").join("vfs-v1").join(&key);
         let (state, next_sequence, previous_digest) = read_records_bounded(
@@ -468,15 +461,9 @@ impl VfsRecovery {
             worktree_id,
             record_limit,
             &mut |transaction_id, request_digest, receipt| {
-                let store = open_bound_store(store_root, store_identity, metadata_identity)?;
-                if store.store_id() != store_id
-                    || !acceptance_receipt_matches(&store, transaction_id, request_digest, receipt)?
-                {
-                    return Err(invalid(
-                        "VFS replay lacks its exact committed acceptance receipt",
-                    ));
-                }
-                Ok(())
+                let store =
+                    open_bound_store(store_root, store_identity, metadata_identity, store_id)?;
+                require_receipt(&store, transaction_id, request_digest, receipt)
             },
         )
         .journal_context("replay durable records")?;
@@ -523,9 +510,7 @@ impl VfsRecovery {
         let private = metadata
             .open_private_child("vfs-v1".as_ref())
             .journal_context("inspect registration private container")?;
-        let key = blake3::hash(worktree_id.as_str().as_bytes())
-            .to_hex()
-            .to_string();
+        let key = journal_folder(worktree_id);
         let directory = private
             .open_private_child(key.as_ref())
             .journal_context("inspect registration private Worktree directory")?;
@@ -623,26 +608,28 @@ impl VfsRecovery {
             .journal_context("after durable event")
     }
 
+    /// The one move that `batch` makes of this Worktree, and of no other.
+    fn own_advance<'b>(&self, batch: &'b WriteBatch) -> io::Result<&'b WorktreeActiveOperationCas> {
+        let mut advances = batch
+            .mutations()
+            .iter()
+            .filter_map(|mutation| match mutation {
+                StoreMutation::WorktreeActiveOperation(cas) => Some(cas),
+                _ => None,
+            });
+        match (advances.next(), advances.next()) {
+            (Some(advance), None) if advance.worktree_id() == &self.worktree_id => Ok(advance),
+            _ => Err(invalid("a VFS batch must advance its own Worktree alone")),
+        }
+    }
+
     pub fn prepare_capture(
         &mut self,
         batch: &WriteBatch,
         step_id: &StepId,
         faults: &dyn VfsJournalFaults,
     ) -> io::Result<VfsCaptureIntent> {
-        let advances: Vec<_> = batch
-            .mutations()
-            .iter()
-            .filter_map(|mutation| match mutation {
-                StoreMutation::WorktreeActiveOperation(cas) => Some(cas),
-                _ => None,
-            })
-            .collect();
-        let [advance] = advances.as_slice() else {
-            return Err(invalid("VFS capture must advance exactly one Worktree"));
-        };
-        if advance.worktree_id() != &self.worktree_id {
-            return Err(invalid("VFS capture advances a foreign Worktree"));
-        }
+        let advance = self.own_advance(batch)?;
         let intent = VfsCaptureIntent {
             transaction_id: batch.transaction_id().to_string(),
             request_digest: batch.request_digest().to_string(),
@@ -666,20 +653,8 @@ impl VfsRecovery {
         expected_registration_operation_id: &OperationId,
         faults: &dyn VfsJournalFaults,
     ) -> io::Result<VfsActivationIntent> {
-        let advances: Vec<_> = batch
-            .mutations()
-            .iter()
-            .filter_map(|mutation| match mutation {
-                StoreMutation::WorktreeActiveOperation(cas) => Some(cas),
-                _ => None,
-            })
-            .collect();
-        let [advance] = advances.as_slice() else {
-            return Err(invalid("VFS activation must advance exactly one Worktree"));
-        };
-        if advance.worktree_id() != &self.worktree_id
-            || advance.expected_operation_id() != expected_registration_operation_id
-        {
+        let advance = self.own_advance(batch)?;
+        if advance.expected_operation_id() != expected_registration_operation_id {
             return Err(invalid(
                 "VFS activation differs from its original registration",
             ));
@@ -701,6 +676,23 @@ impl VfsRecovery {
         Ok(intent)
     }
 
+    /// Whether the Store holds the receipt of a batch this journal prepared.
+    fn committed(
+        &self,
+        transaction_id: &str,
+        request_digest: &str,
+        receipt: &ApplyBatchReceipt,
+    ) -> io::Result<bool> {
+        self.verify()?;
+        let store = open_bound_store(
+            &self.store_root,
+            &self.store_identity,
+            &self.metadata_identity,
+            &self.store_id,
+        )?;
+        acceptance_receipt_matches(&store, transaction_id, request_digest, receipt)
+    }
+
     /// A committed receipt is the only authority for the initial provider-owned
     /// Operation. Absence permits a retry against the original registration;
     /// it never adopts whichever Operation happens to be current on restart.
@@ -711,22 +703,11 @@ impl VfsRecovery {
         let Some(intent) = self.state().pending_activation.clone() else {
             return Ok(None);
         };
-        self.verify()?;
-        let store = open_bound_store(
-            &self.store_root,
-            &self.store_identity,
-            &self.metadata_identity,
-        )?;
-        if store.store_id() != &self.store_id {
-            return Err(invalid("VFS activation Store changed"));
-        }
-        let accepted = acceptance_receipt_matches(
-            &store,
+        let accepted = self.committed(
             &intent.transaction_id,
             &intent.request_digest,
             &intent.receipt,
         )?;
-        drop(store);
         self.append_checked(
             VfsEvent::ActivationResolved {
                 transaction_id: intent.transaction_id,
@@ -746,18 +727,11 @@ impl VfsRecovery {
         let Some(intent) = self.state().pending_capture.clone() else {
             return Ok(None);
         };
-        self.verify()?;
-        let store = open_bound_store(
-            &self.store_root,
-            &self.store_identity,
-            &self.metadata_identity,
-        )
-        .journal_context("open receipt Store")?;
-        if store.store_id() != &self.store_id {
-            return Err(invalid("VFS Store identity changed"));
-        }
-        let accepted = capture_receipt_matches(&store, &intent)?;
-        drop(store);
+        let accepted = self.committed(
+            &intent.transaction_id,
+            &intent.request_digest,
+            &intent.receipt,
+        )?;
         if !accepted && self.next_sequence >= self.record_limit {
             // Do not invent an acknowledgment or consume the one repair slot
             // without evidence of acceptance. Status must keep reporting pending.
@@ -777,7 +751,7 @@ impl VfsRecovery {
     /// Bounded control endpoint data inherits the journal's owner-only ACL.
     /// Names are immutable and supplied as random UUIDs, never file paths.
     pub fn publish_endpoint(&self, id: &str, bytes: &[u8]) -> io::Result<()> {
-        if !endpoint_id_valid(id) {
+        if !uuid_valid(id) {
             return Err(invalid("invalid VFS endpoint ID"));
         }
         self.publish(&format!("endpoint-{id}"), bytes, &NoVfsJournalFaults)
@@ -788,11 +762,8 @@ impl VfsRecovery {
     pub fn staging_root(&self) -> io::Result<PathBuf> {
         self.verify()
             .journal_context("verify control staging directory")?;
-        Ok(self.store_root.join("metadata/vfs-v1").join(
-            blake3::hash(self.worktree_id.as_str().as_bytes())
-                .to_hex()
-                .as_str(),
-        ))
+        let folder = journal_folder(&self.worktree_id);
+        Ok(self.store_root.join("metadata/vfs-v1").join(folder))
     }
 
     /// Read a host endpoint without acquiring its live host lease. The caller
@@ -805,7 +776,7 @@ impl VfsRecovery {
         worktree_id: &WorktreeId,
         id: &str,
     ) -> io::Result<Vec<u8>> {
-        if !endpoint_id_valid(id) {
+        if !uuid_valid(id) {
             return Err(invalid("invalid VFS endpoint ID"));
         }
         let (root, directory, _) = endpoint_directory(
@@ -854,7 +825,7 @@ impl VfsRecovery {
                 .file_name()
                 .to_str()
                 .and_then(|name| name.strip_prefix("endpoint-"))
-                .filter(|id| endpoint_id_valid(id))
+                .filter(|id| uuid_valid(id))
                 .map(str::to_owned)
             else {
                 continue;
@@ -936,7 +907,7 @@ impl VfsRecovery {
     }
 }
 
-fn endpoint_id_valid(id: &str) -> bool {
+fn uuid_valid(id: &str) -> bool {
     id.len() == 36 && id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
 }
 
@@ -950,30 +921,39 @@ fn endpoint_directory(
     store_id: &StoreId,
     worktree_id: &WorktreeId,
 ) -> io::Result<(PinnedDirectory, PinnedDirectory, PathBuf)> {
-    let store = open_bound_store(store_root, store_identity, metadata_identity)
-        .journal_context("open endpoint Store")?;
-    if store.store_id() != store_id {
-        return Err(invalid("VFS endpoint Store changed"));
-    }
-    let root = PinnedDirectory::open(store_root)?;
-    if root.identity_token() != store_identity {
-        return Err(invalid("VFS endpoint directory changed"));
-    }
-    let metadata = root.open_child_for_traversal("metadata".as_ref())?;
-    if metadata.identity_token() != metadata_identity {
-        return Err(invalid("VFS metadata replaced"));
-    }
+    let _store = open_bound_store(store_root, store_identity, metadata_identity, store_id)?;
+    let (root, metadata) = pin_metadata(store_root, store_identity, metadata_identity)?;
     let private = metadata
         .open_private_child("vfs-v1".as_ref())
         .journal_context("read endpoint private container")?;
-    let key = blake3::hash(worktree_id.as_str().as_bytes())
-        .to_hex()
-        .to_string();
+    let key = journal_folder(worktree_id);
     let directory = private
         .open_private_child(key.as_ref())
         .journal_context("read endpoint private Worktree directory")?;
     let path = store_root.join("metadata").join("vfs-v1").join(&key);
     Ok((root, directory, path))
+}
+
+/// Takes the host lease of a journal, which its first host creates.
+fn acquire_lease(directory: &PinnedDirectory) -> io::Result<PinnedFile> {
+    let lease = match directory.create_file("lease".as_ref()) {
+        Ok(file) => {
+            file.file()
+                .sync_all()
+                .journal_context("flush new host lease")?;
+            directory
+                .sync()
+                .journal_context("flush host lease directory")?;
+            file
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => directory
+            .open_file("lease".as_ref())
+            .journal_context("reopen host lease")?,
+        Err(error) => return Err(error).journal_context("create host lease"),
+    };
+    fs2::FileExt::try_lock_exclusive(lease.file())
+        .journal_context("acquire exclusive host lease")?;
+    Ok(lease)
 }
 
 fn read_records(
@@ -989,12 +969,7 @@ fn read_records(
         worktree_id,
         MAX_RECORDS,
         &mut |transaction_id, request_digest, receipt| {
-            if !acceptance_receipt_matches(store, transaction_id, request_digest, receipt)? {
-                return Err(invalid(
-                    "VFS replay lacks its exact committed acceptance receipt",
-                ));
-            }
-            Ok(())
+            require_receipt(store, transaction_id, request_digest, receipt)
         },
     )
 }
@@ -1031,7 +1006,7 @@ fn read_records_bounded(
         }
     }
     names.sort();
-    let mut state = None;
+    let mut state: Option<VfsRecoveryState> = None;
     let mut previous_digest = String::new();
     let count = names.len();
     for (sequence, name) in names.into_iter().enumerate() {
@@ -1051,36 +1026,21 @@ fn read_records_bounded(
             return Err(invalid("VFS journal binding or digest chain mismatch"));
         }
         let next = transition(state.as_ref(), &record.event)?;
-        if matches!(
-            &record.event,
-            VfsEvent::CaptureResolved { accepted: true, .. }
-        ) {
-            // Every accepted capture, including legacy records below capacity,
-            // must retain its exact receipt before it can confer lineage. This
-            // also validates the single bounded terminal repair exception.
-            let pending = state
-                .as_ref()
+        // Every accepted batch, legacy records below capacity included, must
+        // keep its exact receipt before it can confer lineage. This also
+        // validates the single bounded terminal repair exception.
+        let pending = state.as_ref();
+        let accepted = match &record.event {
+            VfsEvent::CaptureResolved { accepted: true, .. } => pending
                 .and_then(|state| state.pending_capture.as_ref())
-                .ok_or_else(|| invalid("VFS capture acknowledgment has no pending intent"))?;
-            verify_receipt(
-                &pending.transaction_id,
-                &pending.request_digest,
-                &pending.receipt,
-            )?;
-        }
-        if matches!(
-            &record.event,
-            VfsEvent::ActivationResolved { accepted: true, .. }
-        ) {
-            let pending = state
-                .as_ref()
+                .map(|sent| (&sent.transaction_id, &sent.request_digest, &sent.receipt)),
+            VfsEvent::ActivationResolved { accepted: true, .. } => pending
                 .and_then(|state| state.pending_activation.as_ref())
-                .ok_or_else(|| invalid("VFS activation acknowledgment has no pending intent"))?;
-            verify_receipt(
-                &pending.transaction_id,
-                &pending.request_digest,
-                &pending.receipt,
-            )?;
+                .map(|sent| (&sent.transaction_id, &sent.request_digest, &sent.receipt)),
+            _ => None,
+        };
+        if let Some((transaction_id, request_digest, receipt)) = accepted {
+            verify_receipt(transaction_id, request_digest, receipt)?;
         }
         state = Some(next);
         previous_digest = blake3::hash(&bytes).to_hex().to_string();
@@ -1088,16 +1048,18 @@ fn read_records_bounded(
     Ok((state, count, previous_digest))
 }
 
-fn capture_receipt_matches(
+fn require_receipt(
     store: &super::NativeStoreOpen,
-    intent: &VfsCaptureIntent,
-) -> io::Result<bool> {
-    acceptance_receipt_matches(
-        store,
-        &intent.transaction_id,
-        &intent.request_digest,
-        &intent.receipt,
-    )
+    transaction_id: &str,
+    request_digest: &str,
+    receipt: &ApplyBatchReceipt,
+) -> io::Result<()> {
+    if acceptance_receipt_matches(store, transaction_id, request_digest, receipt)? {
+        return Ok(());
+    }
+    Err(invalid(
+        "VFS replay lacks its exact committed acceptance receipt",
+    ))
 }
 
 fn acceptance_receipt_matches(
@@ -1244,188 +1206,6 @@ fn read_bounded(file: &std::fs::File, limit: u64) -> io::Result<Vec<u8>> {
 }
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-/// An ordinary, private recovery artifact. Files are create-new copies, never
-/// links to the CAS or virtual checkout. Failure leaves the incomplete artifact
-/// intact without a completion manifest.
-pub struct VfsExportWriter {
-    container: PinnedDirectory,
-    tree: PinnedDirectory,
-    root: PathBuf,
-    files: std::collections::BTreeMap<layrs_core::scm::RepoPath, (layrs_core::scm::FileId, u64)>,
-}
-impl VfsExportWriter {
-    pub fn create(parent: &Path, id: &str) -> io::Result<Self> {
-        if id.len() != 36 || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
-            return Err(invalid("invalid VFS export ID"));
-        }
-        let parent_path = std::path::absolute(parent)?;
-        let parent = PinnedDirectory::open(&parent_path)?;
-        let name = format!("layrs-vfs-export-{id}");
-        // create_file reserves the name first; the actual container has a
-        // different suffix and owner-only ACL from its initial creation.
-        let reservation = parent.create_file(format!("{name}.reservation").as_ref())?;
-        reservation.file().sync_all()?;
-        parent.sync()?;
-        let container = parent.ensure_private_child(name.as_ref())?;
-        let root = parent_path.join(&name);
-        if std::fs::read_dir(&root)?.next().transpose()?.is_some() {
-            return Err(invalid("VFS export directory already has entries"));
-        }
-        let tree = container.ensure_private_child("tree".as_ref())?;
-        Ok(Self {
-            container,
-            tree,
-            root,
-            files: Default::default(),
-        })
-    }
-
-    pub fn container_root(&self) -> &Path {
-        &self.root
-    }
-    pub fn tree_root(&self) -> PathBuf {
-        self.root.join("tree")
-    }
-
-    pub fn write_file(
-        &mut self,
-        path: &layrs_core::scm::RepoPath,
-        expected: &layrs_core::scm::FileId,
-        length: u64,
-        produce: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
-    ) -> io::Result<()> {
-        self.write_file_with_check(path, expected, length, produce, &mut || Ok(()))
-    }
-
-    /// As `write_file`, with a cooperative check before effects and during the
-    /// bounded verification reread. The producer remains responsible for its
-    /// own checks while it supplies bytes.
-    pub fn write_file_with_check(
-        &mut self,
-        path: &layrs_core::scm::RepoPath,
-        expected: &layrs_core::scm::FileId,
-        length: u64,
-        produce: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
-        check: &mut dyn FnMut() -> io::Result<()>,
-    ) -> io::Result<()> {
-        check()?;
-        if self.files.contains_key(path) || self.files.len() >= 100_000 {
-            return Err(invalid("duplicate or excessive export paths"));
-        }
-        self.container.verify_path_identity()?;
-        let (parent, name) = self.tree.components_to_parent(Path::new(path.as_str()))?;
-        let mut file = parent.create_file(&name)?;
-        let mut writer = VerifiedWriter::new(file.file_mut(), expected, length);
-        produce(&mut writer)?;
-        writer.finish()?;
-        file.file().sync_all()?;
-        parent.sync()?;
-        // Re-read the published ordinary file and hash all its bytes before it
-        // becomes eligible for a completed recovery manifest.
-        let checked = parent.open_file(&name)?;
-        if !checked.same_file(&file) {
-            return Err(invalid("export file replaced"));
-        }
-        let mut sink = io::sink();
-        let mut verifier = VerifiedWriter::new(&mut sink, expected, length);
-        copy_export_checked(&mut checked.file(), &mut verifier, check)?;
-        verifier.finish()?;
-        self.files.insert(path.clone(), (expected.clone(), length));
-        Ok(())
-    }
-
-    pub fn finish(self, manifest: &[u8]) -> io::Result<PathBuf> {
-        self.finish_with_check(manifest, &mut || Ok(()))
-    }
-
-    /// Rechecks copied files in bounded blocks and checks once more before
-    /// publishing the manifest. An error leaves the incomplete artifact intact.
-    pub fn finish_with_check(
-        self,
-        manifest: &[u8],
-        check: &mut dyn FnMut() -> io::Result<()>,
-    ) -> io::Result<PathBuf> {
-        check()?;
-        if manifest.len() > 32 * 1024 * 1024 {
-            return Err(invalid("export manifest exceeds limit"));
-        }
-        self.container.verify_path_identity()?;
-        self.tree.verify_path_identity()?;
-        // Compare the whole ordinary namespace, including unexpected leaves.
-        let mut pending = vec![(
-            String::new(),
-            self.container.open_child_for_traversal("tree".as_ref())?,
-        )];
-        let mut found = std::collections::BTreeSet::new();
-        let mut visited = 0usize;
-        while let Some((relative, directory)) = pending.pop() {
-            for entry in std::fs::read_dir(self.tree_root().join(&relative))? {
-                check()?;
-                visited += 1;
-                if visited > 200_000 {
-                    return Err(invalid("export namespace exceeds limit"));
-                }
-                let entry = entry?;
-                let name = entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| invalid("export path is not Unicode"))?;
-                let path = if relative.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{relative}/{name}")
-                };
-                if entry.file_type()?.is_dir() {
-                    pending.push((path, directory.open_child_for_traversal(name.as_ref())?));
-                } else {
-                    let path = layrs_core::scm::RepoPath::parse(path).map_err(io::Error::other)?;
-                    let (expected, length) = self
-                        .files
-                        .get(&path)
-                        .ok_or_else(|| invalid("unexpected export file"))?;
-                    let file = directory.open_file(name.as_ref())?;
-                    let mut sink = io::sink();
-                    let mut verifier = VerifiedWriter::new(&mut sink, expected, *length);
-                    copy_export_checked(&mut file.file(), &mut verifier, check)?;
-                    verifier.finish()?;
-                    found.insert(path);
-                }
-            }
-        }
-        if found.len() != self.files.len() {
-            return Err(invalid("export file disappeared"));
-        }
-        check()?;
-        let mut file = self.container.create_file("manifest.pending".as_ref())?;
-        file.file_mut().write_all(manifest)?;
-        file.file().sync_all()?;
-        self.container.sync()?;
-        check()?;
-        if file.rename_to(&self.container, "manifest.json".as_ref())? {
-            return Err(invalid("export completion manifest collision"));
-        }
-        self.container.sync()?;
-        self.container.verify_path_identity()?;
-        Ok(self.tree_root())
-    }
-}
-
-fn copy_export_checked(
-    input: &mut dyn Read,
-    output: &mut dyn Write,
-    check: &mut dyn FnMut() -> io::Result<()>,
-) -> io::Result<()> {
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        check()?;
-        let count = input.read(&mut buffer)?;
-        if count == 0 {
-            return Ok(());
-        }
-        output.write_all(&buffer[..count])?;
-    }
 }
 
 #[cfg(test)]

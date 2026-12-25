@@ -50,25 +50,6 @@ fn set_receipt(
         .unwrap();
 }
 
-#[test]
-fn export_verification_checks_cancellation_between_bounded_blocks() {
-    let bytes = vec![0x63; 128 * 1024];
-    let mut input = std::io::Cursor::new(&bytes);
-    let mut output = Vec::new();
-    let mut checks = 0;
-    let error = copy_export_checked(&mut input, &mut output, &mut || {
-        checks += 1;
-        if checks > 1 {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-        }
-        Ok(())
-    })
-    .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-    assert_eq!(output, bytes[..64 * 1024]);
-    assert_eq!(input.position(), 64 * 1024);
-}
-
 fn capture_batch(id: &WorktreeId) -> WriteBatch {
     WriteBatch::new(
         layrs_store::scm::TransactionId::new("transaction:journal-boundary").unwrap(),
