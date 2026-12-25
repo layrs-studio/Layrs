@@ -116,7 +116,12 @@ function usePagedHistory(root: string) {
       } catch (cause) {
         if (version === generation.current) {
           setError(String(cause));
-          setPage(null);
+          // Without its page, the list would say that the history ends there.
+          if (!more) {
+            setPage(null);
+            setSteps([]);
+            setOperations([]);
+          }
         }
       } finally {
         if (version === generation.current) setLoading(false);

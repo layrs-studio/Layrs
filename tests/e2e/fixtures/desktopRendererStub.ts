@@ -38,6 +38,8 @@ export type Scenario = {
   target?: { layerId: string; name?: string };
   /** Scoped reviews: rereading a review fails once an action was recorded. */
   reviewRereadFails?: boolean;
+  /** The history has one capture; reading the ones before it fails. */
+  olderCapturesFail?: boolean;
   /** The local captures of the limited-access folder cannot be read. */
   limitedHistoryFails?: boolean;
 };
@@ -195,6 +197,9 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
                 return reply(status());
               case "localIdentity":
                 return reply({ identity: null });
+              case "stepHistory":
+                if (scenario.olderCapturesFail && !request.cursor) return reply({ steps: [{ stepId: hash("9"), parentStepIds: [hash("8")] }], observations: {}, next: "older" });
+                throw new Error(`renderer stub: workspace ${String(request.action)}`);
               default:
                 throw new Error(`renderer stub: workspace ${String(request.action)}`);
             }

@@ -467,6 +467,16 @@ test("a refused creation says why in its dialog, which covers the page", async (
   }
 });
 
+test("older captures that cannot be read are not the end of the history", async ({ page }) => {
+  await installWorkStub(page, { olderCapturesFail: true });
+  await page.goto(projectPath("history"));
+  const older = page.getByRole("button", { name: "Captures plus anciennes" });
+  await older.click();
+  await expect(page.getByText("L’historique n’a pas pu être lu.")).toBeVisible();
+  await expect(older).toBeEnabled();
+  await expect(page.getByText("Fin de l’historique.")).toHaveCount(0);
+});
+
 test("resolves a conflict in the merge workspace through a preview bound to the engine state", async ({ page }) => {
   await installWorkStub(page, { conflicted: true });
   await page.goto(projectPath("changes"));
