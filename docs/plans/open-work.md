@@ -39,7 +39,16 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 ## Limites annoncées du moteur
 
 - La synchronisation refuse les révisions de définition d'un Layer.
-- La reprise durable d'un transfert ne couvre que l'encodage sans compression.
+- Un clone, une réception ou une publication porte au plus 100 000 objets.
+- Ses métadonnées (Steps, dossiers, manifestes) tiennent dans 256 Mio.
+- Une publication porte au plus 10 000 Steps, un Space 100 000.
+- Une première publication envoie une requête par objet.
+- Un Space publié en plusieurs parties peut dépasser ce que porte un clone :
+  reste `layrs remote clone-partial`, limité à 100 000 chemins.
+- Un clone partiel demande ses fichiers un par un.
+- Un téléchargement relancé recommence. Seul garde ses octets reçus un objet
+  coupé en route, demandé à part (fichier de plus de 1 Mio, clone partiel) et
+  sans compression.
 - Sous Windows, liens symboliques et mode exécutable ne sont pas matérialisés.
 - Le pont Git refuse LFS, les sous-modules et les historiques non
   représentables. Voir son [README](../../crates/layrs-git-bridge/README.md).
