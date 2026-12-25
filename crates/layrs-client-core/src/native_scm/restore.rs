@@ -161,7 +161,7 @@ impl NativeWorkspace {
                 .all(|worktree| own(&worktree) || view.worktrees().contains(worktree))
         {
             return Err(NativeClientError::InvalidState(
-                "that View moves another Worktree too; restore the files of its Step instead",
+                "that View would affect another Worktree; restore the files of its Step instead",
             ));
         }
         let step = view
