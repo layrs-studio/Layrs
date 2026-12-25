@@ -27,15 +27,12 @@ struct Placed {
     step: StepId,
     path: String,
     target: TreeEntryTarget,
-    /// Trees above it.
-    depth: usize,
 }
 impl Placed {
     fn child(&self, path: String, target: TreeEntryTarget) -> Self {
         Self {
             step: self.step.clone(),
             path,
-            depth: self.depth + usize::from(target.tree_id().is_some()),
             target,
         }
     }
@@ -119,8 +116,6 @@ struct Walk<'a> {
     graph: GraphObjects,
     /// What was followed so far.
     met: Names,
-    /// Trees met first under each Step.
-    trees: BTreeMap<StepId, usize>,
     conflicts: BTreeSet<ConflictId>,
     /// The Files these Conflicts name.
     terms: Vec<Placed>,
@@ -143,7 +138,6 @@ impl<'a> Walk<'a> {
             }),
             graph: GraphObjects::default(),
             met: Names::default(),
-            trees: BTreeMap::new(),
             conflicts: BTreeSet::new(),
             terms: Vec::new(),
         })
@@ -226,7 +220,8 @@ impl<'a> Walk<'a> {
         Ok(self.graph)
     }
 
-    /// Steps the Store admits and the server may know, nearest to the new ones.
+    /// Steps the Store admits and the server may know, as many as a request
+    /// may name.
     fn known_steps(&self) -> RemoteResult<Vec<StepId>> {
         let Some(admitted) = self.admitted else {
             return Ok(vec![]);
@@ -344,8 +339,8 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    /// Follows what the Steps met place. They share most of it: what comes
-    /// again at the same path is not followed again.
+    /// Follows what the Steps met place, once each: any of its places is good
+    /// to claim it.
     fn content(&mut self) -> RemoteResult<()> {
         let steps = self.graph.steps.values().filter(|step| {
             let id = StoreObjectId::Step(step.id().clone());
@@ -356,15 +351,13 @@ impl<'a> Walk<'a> {
                 step: step.id().clone(),
                 path: String::new(),
                 target: TreeEntryTarget::tree(step.root_tree_id().clone()),
-                depth: 0,
             })
             .collect();
-        let mut met = BTreeMap::<String, Names>::new();
+        let mut seen = Names::default();
         while !pending.is_empty() {
             let mut missing = Vec::new();
             while let Some(placed) = pending.pop() {
-                let met = met.entry(placed.path.clone()).or_default();
-                if !met.add(&placed.target) {
+                if !seen.add(&placed.target) {
                     continue;
                 }
                 match self.graph.has(&placed.target) {
@@ -404,11 +397,6 @@ impl<'a> Walk<'a> {
         self.met.add(&placed.target);
         match &placed.target {
             TreeEntryTarget::Tree { tree_id } => {
-                let trees = self.trees.entry(placed.step.clone()).or_default();
-                *trees += 1;
-                if placed.depth > 128 || *trees > MAX_OBJECTS {
-                    return Err(NativeRemoteError::Invalid("Tree closure exceeds limits"));
-                }
                 let id = StoreObjectId::Tree(tree_id.clone());
                 let Some(CanonicalObject::Tree(tree)) = self.graph.objects.get(&id) else {
                     unreachable!("the graph has it")

@@ -196,6 +196,45 @@ fn an_answer_is_checked_against_what_the_steps_name() {
     }
 }
 
+/// Folders that place the same one twice, seventeen times over: more places
+/// than a Step may have objects.
+#[test]
+fn what_an_answer_brings_is_followed_once_wherever_it_is_placed() {
+    let fixture = ahead(0);
+    let before = fixture.bootstrap().graph_root_step_ids[0].clone();
+    let mut folder = Tree::new(vec![]).unwrap();
+    for _ in 0..17 {
+        let twice = ["left", "right"].map(|name| {
+            let name = RepoPathComponent::parse(name).unwrap();
+            TreeEntry::new(name, TreeEntryTarget::tree(folder.id().clone()), false)
+        });
+        let above = Tree::new(twice.to_vec()).unwrap();
+        let mut state = fixture.state.lock().unwrap();
+        state.objects.extend(by_id([CanonicalObject::Tree(folder)]));
+        folder = above;
+    }
+    let folders = TreeEntryTarget::tree(folder.id().clone());
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.objects.extend(by_id([CanonicalObject::Tree(folder)]));
+    }
+    fixture.add_to_remote("folders", folders);
+    {
+        // The next Step has them no more.
+        let mut state = fixture.state.lock().unwrap();
+        let CanonicalObject::Step(step) = &state.objects[&object_id(before.as_str())] else {
+            panic!()
+        };
+        let head = state.bootstrap.graph_root_step_ids[0].clone();
+        let step = Step::new(vec![head], step.root_tree_id().clone()).unwrap();
+        move_head(&mut state.bootstrap, step.id());
+        state.objects.extend(by_id([CanonicalObject::Step(step)]));
+    }
+    fixture.remote.receive(&fixture.workspace).unwrap();
+    let root = fixture.workspace.checkout_root().unwrap();
+    assert_eq!(received(&root), RECEIVED);
+}
+
 #[test]
 fn a_publication_counts_what_a_clone_of_it_counts() {
     let fixture = ahead(3);

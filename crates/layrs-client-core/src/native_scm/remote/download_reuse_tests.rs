@@ -199,8 +199,20 @@ impl Fixture {
     fn bind(&self) {
         save_binding(&self.workspace, &self.binding).unwrap();
     }
-    fn add_remote_alias(&self) {
+    /// The head also places a File that ends with the chunk of `delta.txt`.
+    fn share_remote_chunk(&self) {
+        let chunks = [&b"x".repeat(64)[..], b"small delta"];
+        let chunks = chunks.map(|bytes| Chunk::new(bytes.to_vec()).unwrap());
+        let chunking = ChunkingDescriptor::deterministic_fixed(64).unwrap();
+        let manifest = FileManifest::from_chunks(chunking, &chunks).unwrap();
+        let file = TreeEntryTarget::file(manifest.file_id().clone());
         let mut state = self.state.lock().unwrap();
+        state
+            .objects
+            .extend(by_id(chunks.map(CanonicalObject::ChunkRaw)));
+        state
+            .objects
+            .extend(by_id([CanonicalObject::FileManifest(manifest)]));
         let id = ObjectId::parse(state.bootstrap.graph_root_step_ids[0].as_str()).unwrap();
         let CanonicalObject::Step(step) = &state.objects[&id] else {
             panic!()
@@ -214,7 +226,7 @@ impl Fixture {
         let mut entries = tree.entries().to_vec();
         entries.push(TreeEntry::new(
             RepoPathComponent::parse("delta2.txt").unwrap(),
-            TreeEntryTarget::file(FileId::from_bytes(b"small delta")),
+            file,
             false,
         ));
         let tree = Tree::new(entries).unwrap();
@@ -414,9 +426,12 @@ impl Server {
             }
             for descriptor in descriptors {
                 let token = format!("fixture-download-capability-token-{}", self.caps.len());
+                let mut caps = plan.download_capabilities.iter();
+                let shared = caps.any(|other| other.descriptor == descriptor);
                 let mut cap = capability(&plan, claim, descriptor, &token, origin);
                 cap.accept_ranges = self.accept_ranges;
-                if self.expired_plan.as_ref() == Some(&plan_id)
+                if shared
+                    && self.expired_plan.as_ref() == Some(&plan_id)
                     && matches!(claim,
                     FetchClaim::File { repo_path, .. } if Some(repo_path.as_str()) == self.expiry_path.as_deref())
                 {
@@ -1001,7 +1016,7 @@ fn secondary_receive_preserves_foreign_operation_and_checkout() {
 #[test]
 fn midway_batch_expiry_renews_equal_descriptors_under_exact_path_authority() {
     let fixture = Fixture::new();
-    fixture.add_remote_alias();
+    fixture.share_remote_chunk();
     fixture.bind();
     fixture
         .remote
@@ -1048,7 +1063,7 @@ fn midway_batch_expiry_renews_equal_descriptors_under_exact_path_authority() {
     let root = fixture.workspace.checkout_root().unwrap();
     assert_eq!(
         std::fs::read(root.join("delta2.txt")).unwrap(),
-        b"small delta"
+        [&b"x".repeat(64)[..], b"small delta"].concat()
     );
     assert_eq!(
         std::fs::read(root.join("delta.txt")).unwrap(),
@@ -1060,7 +1075,7 @@ fn midway_batch_expiry_renews_equal_descriptors_under_exact_path_authority() {
 fn midway_batch_renewal_authority_or_closure_drift_never_advances_operation() {
     for drift in [RenewalDrift::Epoch, RenewalDrift::Closure] {
         let fixture = Fixture::new();
-        fixture.add_remote_alias();
+        fixture.share_remote_chunk();
         fixture.bind();
         fixture.state.lock().unwrap().renewal_drift = drift;
         let before = fixture.workspace.state().unwrap();
