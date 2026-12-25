@@ -216,9 +216,9 @@ impl<'a> Walk<'a> {
             Some(admitted) => {
                 let store = admitted.workspace.open_store()?;
                 let reader = NativeScmReader::new(&store)?;
-                rename_validation::validate(&self.graph, Some(&reader))?;
+                rename_validation::validate(&self.graph, Some(&reader), check)?;
             }
-            None => rename_validation::validate(&self.graph, None)?,
+            None => rename_validation::validate(&self.graph, None, check)?,
         }
         Ok(self.graph)
     }

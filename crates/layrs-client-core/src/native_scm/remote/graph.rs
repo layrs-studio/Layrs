@@ -36,13 +36,13 @@ impl GraphObjects {
             (None, None) => Err(NativeRemoteError::Invalid("missing object")),
         }
     }
-    /// The Conflicts that the Trees `roots` and those below them place.
-    pub(super) fn conflicts_under<'a>(
+    /// Visits the Trees `roots` and those below them, once each.
+    pub(super) fn visit_trees<'a>(
         &self,
         roots: impl IntoIterator<Item = &'a TreeId>,
         held: Option<&NativeScmReader>,
-    ) -> RemoteResult<BTreeSet<ConflictId>> {
-        let mut conflicts = BTreeSet::new();
+        mut visit: impl FnMut(&Tree),
+    ) -> RemoteResult<()> {
         let mut pending: Vec<_> = roots.into_iter().cloned().collect();
         let mut seen = BTreeSet::new();
         while let Some(id) = pending.pop() {
@@ -53,16 +53,23 @@ impl GraphObjects {
             let CanonicalObject::Tree(tree) = object.as_ref() else {
                 unreachable!("read by its typed id")
             };
-            for entry in tree.entries() {
-                match entry.target() {
-                    TreeEntryTarget::Conflict { conflict_id } => {
-                        conflicts.insert(conflict_id.clone());
-                    }
-                    TreeEntryTarget::Tree { tree_id } => pending.push(tree_id.clone()),
-                    _ => (),
-                }
-            }
+            let entries = tree.entries().iter();
+            pending.extend(entries.filter_map(|entry| entry.target().tree_id().cloned()));
+            visit(tree);
         }
+        Ok(())
+    }
+    /// The Conflicts that the Trees `roots` and those below them place.
+    pub(super) fn conflicts_under<'a>(
+        &self,
+        roots: impl IntoIterator<Item = &'a TreeId>,
+        held: Option<&NativeScmReader>,
+    ) -> RemoteResult<BTreeSet<ConflictId>> {
+        let mut conflicts = BTreeSet::new();
+        self.visit_trees(roots, held, |tree| {
+            let entries = tree.entries().iter();
+            conflicts.extend(entries.filter_map(|entry| entry.target().conflict_id().cloned()));
+        })?;
         Ok(conflicts)
     }
     pub(super) fn has_conflicts(
