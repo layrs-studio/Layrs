@@ -135,142 +135,35 @@ impl Lease {
             .manifest
             .clone()
             .ok_or_else(|| invalid("installation is not verified"))?;
-        let reservation = attempt.reservation().to_owned();
-        let directory = PinnedDirectory::open(&self.family.root)?;
-        let staging = attempt.directory(self)?;
         let payload = canonical_json(&manifest).map_err(invalid)?;
+        let staging = attempt.directory(self)?;
+        let objects = PinnedDirectory::open(&self.family.root)?.open_child("objects".as_ref())?;
         self.with_content_catalog(true, |c| {
-        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut cost = 0u64;
-        let mut unique = BTreeSet::new();
-        for part in manifest.chunks() {
-            let id = part.chunk_id();
-            if unique.insert(id.clone())
-                && !tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM chunks WHERE id=?1)",
-                    [id.as_str()],
-                    |r| r.get::<_, bool>(0),
-                )?
-            {
-                cost += part.byte_length();
-            }
-        }
-        let exists = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM manifests WHERE id=?1)",
-            [manifest.id().as_str()],
-            |r| r.get::<_, bool>(0),
-        )?;
-        if !exists {
-            cost += payload.len() as u64;
-        }
-        let reserved: u64 = tx.query_row(
-            "SELECT remaining FROM reservations WHERE id=?1",
-            [&reservation],
-            |r| r.get(0),
-        )?;
-        if cost > reserved {
-            return Err(invalid(
-                "partial_store_quota: installation exceeds reservation",
-            ));
-        }
-        let chunks = directory
-            .open_child("objects".as_ref())?
-            .open_child("chunks".as_ref())?;
-        let mut verifier = manifest.verifier();
-        for (ordinal, part) in manifest.chunks().iter().enumerate() {
-            let id = part.chunk_id();
-            let size = part.byte_length();
-            let source = match staging.open_file(format!("chunk-{ordinal}").as_ref()) {
-                Ok(source) => Some(source),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e.into()),
-            };
-            let name = object_name(id.as_str())?;
-            let existed = source
-                .as_ref()
-                .map(|source| source.rename_to(&chunks, name.as_ref()))
-                .transpose()?
-                .unwrap_or(false);
-            let actual = read_chunk_at(&chunks, id, size)?;
-            verifier.push(actual.bytes()).map_err(invalid)?;
-            if actual.byte_length() != size {
-                return Err(invalid("shared chunk length changed"));
-            }
-            if existed {
-                source
-                    .as_ref()
-                    .ok_or_else(|| invalid("missing duplicate stage"))?
-                    .unlink()?;
-            }
-            tx.execute(
-                "INSERT INTO chunks VALUES(?1,?2) ON CONFLICT(id) DO NOTHING",
-                params![id.as_str(), size],
-            )?;
-            faults(InstallationPoint::ChunkPublished)?;
-            // A prior sweep may have committed its intent but failed to unlink
-            // this immutable file (for example, a Windows sharing violation).
-            // Readmission and cancellation of that intent must be atomic.
-            tx.execute(
-                "DELETE FROM sweep WHERE kind='chunks' AND id=?1",
-                [id.as_str()],
-            )?;
-        }
-        verifier.finish().map_err(invalid)?;
-        chunks.sync()?;
-        let manifests = directory
-            .open_child("objects".as_ref())?
-            .open_child("manifests".as_ref())?;
-        let source = match staging.open_file("manifest".as_ref()) {
-            Ok(source) => Some(source),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        let name = object_name(manifest.id().as_str())?;
-        let existed = source
-            .as_ref()
-            .map(|source| source.rename_to(&manifests, name.as_ref()))
-            .transpose()?
-            .unwrap_or(false);
-        if bounded_file(
-            &self.family.root.join("objects/manifests").join(&name),
-            262144,
-        )? != payload
-        {
-            return Err(invalid("shared manifest collision or corruption"));
-        }
-        if existed {
-            source
-                .as_ref()
-                .ok_or_else(|| invalid("missing duplicate manifest stage"))?
-                .unlink()?;
-        }
-        manifests.sync()?;
-        staging.sync()?;
-        // Flush verified immutable bytes before publishing catalog references.
-        tx.execute(
-            "INSERT INTO manifests VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING",
-            params![
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            charge(&tx, attempt.reservation(), &manifest, payload.len() as u64)?;
+            publish_chunks(&tx, &staging, &objects, &manifest, faults)?;
+            let manifests = objects.open_child("manifests".as_ref())?;
+            publish(
+                &staging,
+                "manifest",
+                &manifests,
                 manifest.id().as_str(),
-                manifest.file_id().as_str(),
-                manifest.byte_length(),
-                payload
-            ],
-        )?;
-        tx.execute(
-            "DELETE FROM sweep WHERE kind='manifests' AND id=?1",
-            [manifest.id().as_str()],
-        )?;
-        for (ordinal, chunk) in manifest.chunks().iter().enumerate() {
-            tx.execute("INSERT INTO manifest_chunks VALUES(?1,?2,?3) ON CONFLICT(manifest_id,ordinal) DO NOTHING", params![manifest.id().as_str(),ordinal as u64,chunk.chunk_id().as_str()])?;
-        }
-        tx.execute(
-            "UPDATE reservations SET remaining=remaining-?1 WHERE id=?2",
-            params![cost, reservation],
-        )?;
-        attempt.accept(&tx)?;
-        faults(InstallationPoint::BeforeCatalogCommit)?;
-        tx.commit()?;
-        Ok(())
+                |name| {
+                    let path = self.family.root.join("objects/manifests").join(name);
+                    if bounded_file(&path, 262144)? != payload {
+                        return Err(invalid("shared manifest collision or corruption"));
+                    }
+                    Ok(())
+                },
+            )?;
+            manifests.sync()?;
+            staging.sync()?;
+            // Flush verified immutable bytes before publishing catalog references.
+            record_manifest(&tx, &manifest, &payload)?;
+            attempt.accept(&tx)?;
+            faults(InstallationPoint::BeforeCatalogCommit)?;
+            tx.commit()?;
+            Ok(())
         })?;
         attempt.published = true;
         faults(InstallationPoint::CatalogCommitted)?;
@@ -581,6 +474,124 @@ fn verify_input(input: &mut dyn Read, manifest: &FileManifest) -> Result<()> {
         return Err(invalid("shared source grew"));
     }
     verifier.finish().map_err(invalid)?;
+    Ok(())
+}
+/// Takes from the reservation what the family does not hold yet.
+fn charge(
+    tx: &Connection,
+    reservation: &str,
+    manifest: &FileManifest,
+    payload_bytes: u64,
+) -> Result<()> {
+    let holds = |sql: &str, id: &str| tx.query_row(sql, [id], |r| r.get::<_, bool>(0));
+    let mut cost = 0u64;
+    let mut unique = BTreeSet::new();
+    for part in manifest.chunks() {
+        if unique.insert(part.chunk_id())
+            && !holds(
+                "SELECT EXISTS(SELECT 1 FROM chunks WHERE id=?1)",
+                part.chunk_id().as_str(),
+            )?
+        {
+            cost += part.byte_length();
+        }
+    }
+    if !holds(
+        "SELECT EXISTS(SELECT 1 FROM manifests WHERE id=?1)",
+        manifest.id().as_str(),
+    )? {
+        cost += payload_bytes;
+    }
+    if tx.execute(
+        "UPDATE reservations SET remaining=remaining-?1 WHERE id=?2 AND remaining>=?1",
+        params![cost, reservation],
+    )? != 1
+    {
+        return Err(invalid(
+            "partial_store_quota: installation exceeds reservation",
+        ));
+    }
+    Ok(())
+}
+/// Moves the staged object to its name in `directory`, unless an earlier attempt
+/// did, and checks what is there. Over an object that already existed, the staged
+/// copy goes away once that object is checked.
+fn publish(
+    staging: &PinnedDirectory,
+    staged: &str,
+    directory: &PinnedDirectory,
+    id: &str,
+    check: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    let name = object_name(id)?;
+    let source = match staging.open_file(staged.as_ref()) {
+        Ok(source) => Some(source),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let duplicate = match source {
+        Some(source) => source
+            .rename_to(directory, name.as_ref())?
+            .then_some(source),
+        None => None,
+    };
+    check(&name)?;
+    if let Some(duplicate) = duplicate {
+        duplicate.unlink()?;
+    }
+    Ok(())
+}
+fn publish_chunks(
+    tx: &Connection,
+    staging: &PinnedDirectory,
+    objects: &PinnedDirectory,
+    manifest: &FileManifest,
+    faults: &mut dyn FnMut(InstallationPoint) -> io::Result<()>,
+) -> Result<()> {
+    let chunks = objects.open_child("chunks".as_ref())?;
+    let mut verifier = manifest.verifier();
+    for (ordinal, part) in manifest.chunks().iter().enumerate() {
+        let (id, size) = (part.chunk_id(), part.byte_length());
+        let staged = format!("chunk-{ordinal}");
+        publish(staging, &staged, &chunks, id.as_str(), |_| {
+            let chunk = read_chunk_at(&chunks, id, size)?;
+            verifier.push(chunk.bytes()).map_err(invalid)
+        })?;
+        tx.execute(
+            "INSERT INTO chunks VALUES(?1,?2) ON CONFLICT(id) DO NOTHING",
+            params![id.as_str(), size],
+        )?;
+        faults(InstallationPoint::ChunkPublished)?;
+        // A prior sweep may have committed its intent but failed to unlink
+        // this immutable file (for example, a Windows sharing violation).
+        // Readmission and cancellation of that intent must be atomic.
+        tx.execute(
+            "DELETE FROM sweep WHERE kind='chunks' AND id=?1",
+            [id.as_str()],
+        )?;
+    }
+    verifier.finish().map_err(invalid)?;
+    chunks.sync()?;
+    Ok(())
+}
+fn record_manifest(tx: &Connection, manifest: &FileManifest, payload: &[u8]) -> Result<()> {
+    let id = manifest.id().as_str();
+    tx.execute(
+        "INSERT INTO manifests VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING",
+        params![
+            id,
+            manifest.file_id().as_str(),
+            manifest.byte_length(),
+            payload
+        ],
+    )?;
+    tx.execute("DELETE FROM sweep WHERE kind='manifests' AND id=?1", [id])?;
+    for (ordinal, chunk) in manifest.chunks().iter().enumerate() {
+        tx.execute(
+            "INSERT INTO manifest_chunks VALUES(?1,?2,?3) ON CONFLICT(manifest_id,ordinal) DO NOTHING",
+            params![id, ordinal as u64, chunk.chunk_id().as_str()],
+        )?;
+    }
     Ok(())
 }
 fn object_name(id: &str) -> Result<String> {
