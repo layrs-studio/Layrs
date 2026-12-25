@@ -168,7 +168,7 @@ impl Default for GitBridgeLimits {
     fn default() -> Self {
         Self {
             max_commits: layrs_sync::v3::MAX_TRANSACTION_STEPS,
-            max_references: 10_000,
+            max_references: layrs_sync::v3::MAX_TRANSACTION_PRODUCTS,
             max_objects: 100_000,
             max_paths: layrs_core::scm::MAX_CHECKOUT_ENTRIES,
             max_depth: 64,

@@ -171,7 +171,7 @@ impl ValidateV3 for SyncTransactionRequest {
     fn validate_v3(&self) -> V3Result<()> {
         max_len(&self.steps, MAX_TRANSACTION_STEPS, "steps")?;
         max_len(&self.observations, 10_000, "observations")?;
-        max_len(&self.products, 10_000, "products")?;
+        max_len(&self.products, MAX_TRANSACTION_PRODUCTS, "products")?;
         ensure(
             !self.steps.is_empty()
                 || !self.observations.is_empty()

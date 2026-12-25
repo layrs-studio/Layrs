@@ -150,6 +150,8 @@ pub struct PolicyRootMutation {
 
 /// Steps one transaction may carry.
 pub const MAX_TRANSACTION_STEPS: usize = 10_000;
+/// Products one transaction may carry.
+pub const MAX_TRANSACTION_PRODUCTS: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

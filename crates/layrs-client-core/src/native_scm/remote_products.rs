@@ -54,11 +54,13 @@ pub(super) fn prepare(
             );
         }
     }
+    let markers = remote.markers.iter().map(|p| (p.record.id(), p));
+    let markers: BTreeMap<_, _> = markers.collect();
     for id in state.view.marker_ids() {
         let record = reader
             .get_marker(id)?
             .ok_or(NativeRemoteError::Invalid("missing local Marker"))?;
-        if let Some(existing) = remote.markers.iter().find(|p| p.record.id() == id) {
+        if let Some(existing) = markers.get(id) {
             if existing.record != record {
                 return Err(NativeRemoteError::Invalid(
                     "Marker immutable identity differs remotely",
@@ -79,11 +81,13 @@ pub(super) fn prepare(
         })?;
         candidates.insert(product.logical_id().into(), product);
     }
+    let releases = remote.releases.iter().map(|p| (p.record.id(), p));
+    let releases: BTreeMap<_, _> = releases.collect();
     for id in state.view.release_ids() {
         let record = reader
             .get_release(id)?
             .ok_or(NativeRemoteError::Invalid("missing local Release"))?;
-        if let Some(existing) = remote.releases.iter().find(|p| p.record.id() == id) {
+        if let Some(existing) = releases.get(id) {
             if existing.record != record {
                 return Err(NativeRemoteError::Invalid(
                     "Release immutable identity differs remotely",
@@ -125,64 +129,49 @@ fn seal(product: ProductEnvelope) -> Result<ProductEnvelope> {
         .identified()
         .map_err(|_| NativeRemoteError::Invalid("invalid Product"))
 }
+/// Adds to `observed` the products it does not show yet.
 pub(super) fn apply_projections(observed: &mut SpaceBootstrap, products: &[ProductEnvelope]) {
-    for product in products {
+    let SpaceBootstrap {
+        layers,
+        markers,
+        releases,
+        ..
+    } = observed;
+    for product in products.iter().cloned() {
         match product {
             ProductEnvelope::Layer {
                 record,
                 product_object_id,
                 ..
-            } => {
-                if !observed.layers.iter().any(|p| p.record.id() == record.id()) {
-                    observed.layers.push(LayerProjection {
-                        product_object_id: product_object_id.clone(),
-                        record: record.clone(),
-                        head_step_ids: vec![],
-                    });
-                }
-            }
+            } => layers.push(LayerProjection {
+                product_object_id,
+                record,
+                head_step_ids: vec![],
+            }),
             ProductEnvelope::Marker {
                 record,
                 product_object_id,
                 ..
-            } => {
-                if !observed
-                    .markers
-                    .iter()
-                    .any(|p| p.record.id() == record.id())
-                {
-                    observed.markers.push(MarkerProjection {
-                        product_object_id: product_object_id.clone(),
-                        record: record.clone(),
-                    });
-                }
-            }
+            } => markers.push(MarkerProjection {
+                product_object_id,
+                record,
+            }),
             ProductEnvelope::Release {
                 record,
                 product_object_id,
                 ..
-            } => {
-                if !observed
-                    .releases
-                    .iter()
-                    .any(|p| p.record.id() == record.id())
-                {
-                    observed.releases.push(ReleaseProjection {
-                        product_object_id: product_object_id.clone(),
-                        record: record.clone(),
-                    });
-                }
-            }
+            } => releases.push(ReleaseProjection {
+                product_object_id,
+                record,
+            }),
             _ => (),
         }
     }
-    observed
-        .layers
-        .sort_by(|a, b| a.record.id().cmp(b.record.id()));
-    observed
-        .markers
-        .sort_by(|a, b| a.record.id().cmp(b.record.id()));
-    observed
-        .releases
-        .sort_by(|a, b| a.record.id().cmp(b.record.id()));
+    // The sort keeps what was observed before what is added.
+    layers.sort_by(|a, b| a.record.id().cmp(b.record.id()));
+    layers.dedup_by(|a, b| a.record.id() == b.record.id());
+    markers.sort_by(|a, b| a.record.id().cmp(b.record.id()));
+    markers.dedup_by(|a, b| a.record.id() == b.record.id());
+    releases.sort_by(|a, b| a.record.id().cmp(b.record.id()));
+    releases.dedup_by(|a, b| a.record.id() == b.record.id());
 }
