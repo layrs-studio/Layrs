@@ -181,7 +181,7 @@ function ProjectFrame({ view, detail }: { view: ProjectView; detail: string }) {
     [key, name, limited],
   );
 
-  const projectNav = kind !== "absent" && (
+  const projectNav = kind !== "absent" && kind !== "vfs" && (
     <>
       <NavSection title={name}>
         {pages
@@ -204,6 +204,7 @@ function ProjectFrame({ view, detail }: { view: ProjectView; detail: string }) {
   if (view === "health") content = <HealthPage />;
   else if (kind === null && !error) content = <div className="layrs-page"><Loading label="Ouverture du projet…" /></div>;
   else if (kind === "absent") content = <NotAProject root={root} />;
+  else if (kind === "vfs") content = <VirtualRoom root={root} />;
   else if (!known) content = <Unavailable view={view} limited={limited} />;
   else if (view === "connect") content = <ConnectPage />;
   else if (view === "sync") content = <SyncPage />;
@@ -371,6 +372,20 @@ function Unavailable({ view, limited }: { view: ProjectView; limited: boolean })
         {limited
           ? `« ${view} » agit sur le projet complet. Cet accès limité ne propose que les actions prises en charge par ses capacités.`
           : "Cette adresse ne correspond à aucune vue du projet."}
+      </EmptyState>
+    </div>
+  );
+}
+
+function VirtualRoom({ root }: { root: string }) {
+  return (
+    <div className="layrs-page">
+      <EmptyState
+        icon={<FolderTree size={22} />}
+        title="Ce dossier est une Room virtuelle"
+        actions={<Button onClick={() => navigate("/projects")}>Choisir un autre dossier</Button>}
+      >
+        Desktop n’y travaille pas : ses fichiers n’apparaissent qu’à la lecture. Utilisez <code>layrs room</code> dans un terminal, ou ouvrez le dossier du projet. <code>{root}</code>
       </EmptyState>
     </div>
   );

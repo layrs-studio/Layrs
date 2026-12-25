@@ -68,7 +68,8 @@ export type Preview = {
 
 export type PendingPreview = { title: string; data: Preview; apply: WorkspaceRequest };
 
-export type CheckoutKind = "complete" | "projection" | "absent";
+/** `vfs`: a virtual Room, which only the CLI handles. */
+export type CheckoutKind = "complete" | "projection" | "vfs" | "absent";
 
 type WorkspaceApi = {
   root: string;
@@ -206,7 +207,7 @@ export function WorkspaceProvider({ root, children }: { root: string; children: 
         rememberProject({ root, name: "", kind: "projection" });
         return;
       }
-      if (checkout === "absent") return;
+      if (checkout === "absent" || checkout === "vfs") return;
       accept(await nativeWorkspace<Snapshot>(root, { action: "status" }));
     } catch (cause) {
       setError(String(cause));

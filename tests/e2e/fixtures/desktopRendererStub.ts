@@ -7,7 +7,7 @@ import type { Page } from "@playwright/test";
 export type Invocation = { command: string; args?: Record<string, unknown> };
 
 export type Scenario = {
-  kind?: "complete" | "projection";
+  kind?: "complete" | "projection" | "vfs";
   conflicted?: boolean;
   needsRepair?: boolean;
   /** Remembered server of the project. */

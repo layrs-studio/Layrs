@@ -39,7 +39,7 @@ export function nativeGitBridge<T>(root: string, request: NativeRequest): Promis
   return tauriInvoke<T>("native_git_bridge", { root, request });
 }
 
-export function nativeCheckoutKind(root: string): Promise<"complete" | "projection" | "absent"> {
+export function nativeCheckoutKind(root: string): Promise<"complete" | "projection" | "vfs" | "absent"> {
   return tauriInvoke("native_checkout_kind", { root });
 }
 

@@ -477,6 +477,14 @@ test("older captures that cannot be read are not the end of the history", async 
   await expect(page.getByText("Fin de l’historique.")).toHaveCount(0);
 });
 
+test("a virtual Room is named as such, not opened as a project", async ({ page }) => {
+  await installWorkStub(page, { kind: "vfs" });
+  await page.goto(projectPath("changes"));
+  await expect(page.getByText("Ce dossier est une Room virtuelle")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Historique", exact: true })).toHaveCount(0);
+  expect(await workspaceActions(page)).toEqual([]);
+});
+
 test("resolves a conflict in the merge workspace through a preview bound to the engine state", async ({ page }) => {
   await installWorkStub(page, { conflicted: true });
   await page.goto(projectPath("changes"));
