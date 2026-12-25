@@ -291,7 +291,8 @@ impl NativeCas {
                     // A write error (disk full) blames no candidate.
                     CopyFailure::Target(error) => general(error),
                 })?;
-            self.spill_if_over(copier.open).map_err(general)?;
+            self.spill_if_over(&mut copier.open.output)
+                .map_err(general)?;
         }
         Ok((sources.iter().map(Source::registration).collect(), keys_of))
     }
@@ -328,26 +329,16 @@ impl<'a> Copier<'a> {
 
     /// Starts a block, for records that share blocks of up to `target` bytes.
     fn start_group(&mut self, target: usize) -> CasResult<()> {
-        let OpenPack {
-            builder,
-            sink,
-            path,
-            ..
-        } = &mut *self.open;
-        builder
-            .cut_block(sink)
-            .map_err(|error| io_error("write CAS pack", path, error))?;
-        builder.set_block_target(target);
+        self.open.write(PackBuilder::cut_block)?;
+        self.open.builder.set_block_target(target);
         Ok(())
     }
 
     fn write(
         &mut self,
-        add: impl FnOnce(&mut PackBuilder, &mut PackSink) -> io::Result<()>,
+        add: impl FnOnce(&mut PackBuilder, &mut PackOutput) -> io::Result<()>,
     ) -> Result<(), CopyFailure> {
-        add(&mut self.open.builder, &mut self.open.sink).map_err(|error| {
-            CopyFailure::Target(io_error("write CAS pack", &self.open.path, error))
-        })
+        self.open.write(add).map_err(CopyFailure::Target)
     }
 
     /// Copies one record of `source`, in its block `block`, unless an equal one
@@ -395,15 +386,10 @@ impl<'a> Copier<'a> {
         let stored = pack::record_body(raw, location, &loaded.path)?;
         let body = history_canonical(stored, &loaded.path)?;
         decode_history_record(code, key, &body, space).map_err(refused)?;
-        let OpenPack {
-            builder,
-            sink,
-            path,
-            ..
-        } = &mut *self.open;
+        let OpenPack { builder, output } = &mut *self.open;
         builder
             .add_history_record(
-                sink,
+                output,
                 code,
                 *key,
                 &body,
@@ -412,7 +398,7 @@ impl<'a> Copier<'a> {
             )
             .map_err(|error| match error.kind() {
                 io::ErrorKind::InvalidData => CopyFailure::Source(refused(error.to_string())),
-                _ => CopyFailure::Target(io_error("write CAS pack", path, error)),
+                _ => CopyFailure::Target(io_error("write CAS pack", output.path(), error)),
             })?;
         Ok(())
     }
@@ -431,13 +417,12 @@ impl<'a> Copier<'a> {
             .ok_or_else(|| pack::pack_corruption(&loaded.path, "unknown record kind"))?;
         let body = pack::record_body(raw, location, &loaded.path)?;
         let object = validate_pack_record(&pack::object_id_of(kind, id)?, body)?;
-        self.write(|builder, sink| builder.add_record(sink, kind, *id, body, None))?;
-        if let CanonicalObject::FileManifest(manifest) = &object {
-            let file_id = manifest.file_id().digest_bytes();
-            let length = manifest.byte_length();
-            self.open.builder.add_manifest_file(file_id, *id, length);
-        }
-        Ok(())
+        self.write(|builder, output| match &object {
+            CanonicalObject::FileManifest(manifest) => {
+                builder.add_manifest(output, manifest, body, None)
+            }
+            _ => builder.add_record(output, kind, *id, body, None),
+        })
     }
 
     /// Copies a Tree: as a delta against the last large one written in full when
@@ -457,7 +442,7 @@ impl<'a> Copier<'a> {
         }
         if let Some(base) = self.written_base(loaded, ordinal) {
             let delta = pack::record_body(raw, location, &loaded.path)?;
-            return self.write(|builder, sink| builder.add_tree_delta(sink, *id, base, delta));
+            return self.write(|builder, output| builder.add_tree_delta(output, *id, base, delta));
         }
         let kind = StoreObjectKind::Tree;
         let body = loaded.explicit_body(raw, ordinal, |block| source.block(block))?;
@@ -466,9 +451,9 @@ impl<'a> Copier<'a> {
             tree_delta::encode(base_body, &body).map(|delta| (*base, delta))
         });
         if let Some((base, delta)) = delta {
-            return self.write(|builder, sink| builder.add_tree_delta(sink, *id, base, &delta));
+            return self.write(|builder, output| builder.add_tree_delta(output, *id, base, &delta));
         }
-        self.write(|builder, sink| builder.add_record(sink, kind, *id, &body, None))?;
+        self.write(|builder, output| builder.add_record(output, kind, *id, &body, None))?;
         if tree_delta::can_be_base(&body) {
             self.tree_base = Some((*id, body.into_owned()));
         }
@@ -519,7 +504,7 @@ impl<'a> Copier<'a> {
         if split {
             return self.copy_split_file(loaded, file, identity, body);
         }
-        self.write(|builder, sink| builder.add_file(sink, identity, body, None))?;
+        self.write(|builder, output| builder.add_file(output, identity, body, None))?;
         self.files_written.insert(record.file_id, identity);
         Ok(())
     }
@@ -539,21 +524,15 @@ impl<'a> Copier<'a> {
             .explicit_written
             .insert((pack::kind_code(chunk), chunk_id))
         {
-            self.write(|builder, sink| builder.add_record(sink, chunk, chunk_id, body, None))?;
+            self.write(|builder, output| builder.add_record(output, chunk, chunk_id, body, None))?;
         }
         if self
             .explicit_written
             .insert((pack::kind_code(manifest), manifest_id))
         {
-            let object = CanonicalObject::FileManifest(loaded.alias_manifest(file)?);
-            let encoded = encode_object(&object)?;
-            self.write(|builder, sink| {
-                builder.add_record(sink, manifest, manifest_id, &encoded, None)
-            })?;
-            let length = body.len() as u64;
-            self.open
-                .builder
-                .add_manifest_file(identity.file_id, manifest_id, length);
+            let manifest = loaded.alias_manifest(file)?;
+            let bytes = encode_object(&CanonicalObject::FileManifest(manifest.clone()))?;
+            self.write(|builder, output| builder.add_manifest(output, &manifest, &bytes, None))?;
         }
         Ok(())
     }

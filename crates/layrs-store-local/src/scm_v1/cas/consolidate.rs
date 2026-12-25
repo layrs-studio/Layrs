@@ -47,12 +47,7 @@ pub(crate) struct ConsolidatedPack {
 /// registered yet.
 #[derive(Debug)]
 pub(crate) struct Consolidation {
-    /// The new pack.
-    pub(crate) pack: PackRegistration,
-    /// Its keys row.
-    pub(crate) keys: super::keys::PackKeys,
-    /// Its image when it is registered inline.
-    pub(crate) inline: Option<Vec<u8>>,
+    pub(crate) pack: NewPack,
     pub(crate) packs: Vec<ConsolidatedPack>,
     /// The identity of each logical ordinal of the new pack, from its own
     /// index (independent of the remap).
@@ -63,10 +58,7 @@ pub(crate) struct Consolidation {
 /// digest) and whether it is an inline image.
 pub(crate) type CandidatePack = (i64, OsString, [u8; 32], bool);
 
-/// Name prefix of a maintenance pack being built (`.maint-…tmp`).
-const MAINTENANCE_PREFIX: &str = "maint-";
-
-/// `MAINTENANCE_PREFIX` as a directory entry starts.
+/// Name prefix of a maintenance pack being built.
 const MAINTENANCE_TEMPORARY: &str = ".maint-";
 
 /// Whether `name` is a maintenance pack being built (or left by a crash).
@@ -78,7 +70,7 @@ pub(super) fn maintenance_temporary(name: &OsStr) -> bool {
 /// A maintenance consolidation built outside the exclusive Store lock
 /// (`NativeCas::build_maintenance`), not yet published, with its remap.
 pub(crate) struct BuiltPack {
-    open: OpenPack,
+    staged: StagedPack,
     consolidation: Consolidation,
 }
 
@@ -122,9 +114,10 @@ impl LoadedPack {
 
 impl NativeCas {
     /// Writes the registered packs at `candidates` (positions in `catalog`)
-    /// into one new pack and publishes it durably (`copy_candidates`). The caller registers the new pack, remaps every admission bitmap
-    /// and unregisters the old packs in one transaction. A failure names the
-    /// candidate it came from, when one did, so it can be left out.
+    /// into one new pack and publishes it durably. The caller registers it,
+    /// remaps every admission bitmap and unregisters the old packs in one
+    /// transaction. A failure names the candidate it came from, when one did,
+    /// so it can be left out.
     pub(crate) fn consolidate_packs(
         &self,
         catalog: &RegisteredCatalog,
@@ -136,32 +129,16 @@ impl NativeCas {
             .open_new_pack(self.inline_pack_limit().min(MERGED_INLINE_MAX))
             .map_err(general)?;
         let (packs, keys_of) = self.copy_candidates(catalog, candidates, &mut open)?;
-        let (pack, inline, _, pack_keys) = self.publish_pack(open).map_err(general)?;
-        self.finish_consolidation(pack, inline, pack_keys, packs, keys_of)
-    }
-
-    /// The consolidation of the published `pack` (with its `inline` image
-    /// and keys row): each candidate's admitted ordinals remapped by
-    /// identity into the new pack, for `consolidation::register`.
-    fn finish_consolidation(
-        &self,
-        pack: PackRegistration,
-        inline: Option<Vec<u8>>,
-        pack_keys: super::keys::PackKeys,
-        packs: Vec<CandidatePack>,
-        keys_of: CandidateKeys,
-    ) -> Result<Consolidation, ConsolidationFailure> {
-        let general = |error| ConsolidationFailure { pack: None, error };
-        let new = match &inline {
-            Some(image) => self
-                .inline_pack(&pack.0, Arc::from(image.as_slice()), true)
-                .map_err(general)?,
-            None => Arc::new(
-                self.load_pack_from_disk(&PacksDirectory::default(), &pack.0)
-                    .map_err(general)?,
-            ),
-        };
-        Self::remap_consolidation(&new, pack, inline, pack_keys, packs, keys_of)
+        let pack = self.publish_pack(open).map_err(general)?;
+        let name = OsStr::new(&pack.name);
+        let written = match &pack.image {
+            Some(image) => self.inline_pack(name, Arc::from(image.as_slice()), true),
+            None => self
+                .load_pack_from_disk(&PacksDirectory::default(), name)
+                .map(Arc::new),
+        }
+        .map_err(general)?;
+        Self::remap_consolidation(&written, pack, packs, keys_of)
     }
 
     /// The consolidation registered for `pack`, whose index `new` is: each
@@ -170,9 +147,7 @@ impl NativeCas {
     /// current ones).
     fn remap_consolidation(
         new: &LoadedPack,
-        pack: PackRegistration,
-        inline: Option<Vec<u8>>,
-        pack_keys: super::keys::PackKeys,
+        pack: NewPack,
         packs: Vec<CandidatePack>,
         keys_of: CandidateKeys,
     ) -> Result<Consolidation, ConsolidationFailure> {
@@ -241,9 +216,7 @@ impl NativeCas {
             })
             .collect::<Result<Vec<_>, ConsolidationFailure>>()?;
         Ok(Consolidation {
-            keys: pack_keys,
             pack,
-            inline,
             packs,
             identities,
         })
@@ -268,57 +241,26 @@ impl NativeCas {
         let hold = catalog.hold_pack_files();
         let (packs, keys_of) = self.copy_candidates(catalog, candidates, &mut open)?;
         drop(hold);
-        let builder = std::mem::replace(&mut open.builder, empty_builder());
-        let sealed = {
-            let _span = crate::perf::span("cas.maintenance_seal");
-            builder
-                .finish(&mut open.sink)
-                .map_err(|error| general(io_error("write CAS pack index", &open.path, error)))?
-        };
-        {
-            let _span = crate::perf::span("cas.maintenance_sync");
-            open.file()
-                .map_err(general)?
-                .file()
-                .sync_all()
-                .map_err(|error| general(io_error("sync CAS pack", &open.path, error)))?;
-        }
-        {
-            let _span = crate::perf::span("cas.maintenance_verify");
-            let file = open.file().map_err(general)?.file();
-            pack::verify_written(pack::PackSource::File(file), &open.path, &sealed)
-                .map_err(general)?;
-        }
+        let (output, sealed) = open.seal().map_err(general)?;
+        let staged = self.staged_file(output).map_err(general)?;
+        let index = self.sync_and_verify(&staged, &sealed).map_err(general)?;
+        let pack = NewPack::of(sealed, &index, None);
         // The remap too, from the verified file under its temporary name and
         // for the name it is published under: the exclusive session only
         // publishes it and registers it against the current bitmaps.
-        let temporary = open
-            .path
-            .file_name()
-            .map(OsStr::to_os_string)
-            .ok_or_else(|| general(pack::pack_corruption(&open.path, "no file name")))?;
-        let new = self
-            .load_pack_from_disk(&PacksDirectory::default(), &temporary)
+        let _span = crate::perf::span("cas.maintenance_remap");
+        let written = self
+            .load_pack_from_disk(&PacksDirectory::default(), staged.name())
             .map_err(general)?;
-        // The file read back is the one written and verified: its index digest
-        // is the sealed one.
-        if new.index.digest != sealed.digest {
+        if written.index.digest != pack.digest {
             return Err(general(pack::pack_corruption(
-                &open.path,
+                &written.path,
                 "maintenance pack changed after it was verified",
             )));
         }
-        let _span = crate::perf::span("cas.maintenance_remap");
-        let consolidation = Self::remap_consolidation(
-            &new,
-            (pack::new_pack_name(), sealed.digest),
-            None,
-            sealed.keys,
-            packs,
-            keys_of,
-        )?;
+        let consolidation = Self::remap_consolidation(&written, pack, packs, keys_of)?;
         Ok(BuiltPack {
-            open,
+            staged,
             consolidation,
         })
     }
@@ -327,95 +269,21 @@ impl NativeCas {
     /// (no clobber) and returns what `consolidation::register` registers.
     /// The caller checked first that every candidate is still registered as
     /// it was when the pack was built.
-    pub(crate) fn publish_maintenance(
-        &self,
-        built: BuiltPack,
-    ) -> Result<Consolidation, ConsolidationFailure> {
-        let general = |error| ConsolidationFailure { pack: None, error };
-        let BuiltPack {
-            mut open,
-            consolidation,
-        } = built;
-        let path = open.path.clone();
-        let objects = self.pinned_objects().map_err(general)?;
-        let packs_path = self.objects_dir.join(PACKS_DIR);
-        let packs_dir = objects
-            .ensure_child_unsynced(OsStr::new(PACKS_DIR))
-            .map_err(|error| general(io_error("open CAS packs directory", &packs_path, error)))?;
-        let name = consolidation.pack.0.clone();
-        let target = packs_path.join(&name);
-        if publish_no_clobber(open.file().map_err(general)?, &packs_dir, &name).map_err(general)? {
-            return Err(general(io_error(
-                "publish CAS pack",
-                &target,
-                io::Error::new(io::ErrorKind::AlreadyExists, "pack name collision"),
-            )));
-        }
-        // From here the file is the published pack: never unlink it.
-        open.published = true;
-        let installed = packs_dir
-            .open_file(&name)
-            .map_err(|error| general(io_error("reread published CAS pack", &target, error)))?;
-        if !open.file().map_err(general)?.same_file(&installed) {
-            return Err(general(pack::pack_corruption(
-                &target,
-                "published pack is not the file written",
-            )));
-        }
-        // As an ordinary publication: `packs` may have just been created (the
-        // first on-disk pack of a Store), so its entry in `objects` must be
-        // durable before the catalog drops the sources.
-        for (directory, directory_path) in
-            [(&packs_dir, &packs_path), (&objects, &self.objects_dir)]
-        {
-            sync_directory_compatible(directory.sync()).map_err(|error| {
-                general(io_error("sync CAS packs directory", directory_path, error))
-            })?;
-        }
-        self.cleanup_published_staging(open.file().map_err(general)?, &path, false)
-            .map_err(general)?;
-        let published = consolidation.identities.len() as u64;
+    pub(crate) fn publish_maintenance(&self, built: BuiltPack) -> CasResult<Consolidation> {
+        self.publish_pack_file(built.staged, &built.consolidation.pack.name)?;
+        let published = built.consolidation.identities.len() as u64;
         crate::perf::count("cas.maintenance_published", published);
-        Ok(consolidation)
+        Ok(built.consolidation)
     }
 
     /// A new pack file for maintenance, in the packs directory under a
     /// temporary name (`.maint-<id>.tmp`), with no staging lease: it is
     /// never staging, and orphan collection keeps only pack names.
     fn open_maintenance_pack(&self) -> CasResult<OpenPack> {
-        let objects = self.pinned_objects()?;
-        let packs_path = self.objects_dir.join(PACKS_DIR);
-        let packs = objects
-            .ensure_child_unsynced(OsStr::new(PACKS_DIR))
-            .map_err(|error| io_error("open CAS packs directory", &packs_path, error))?;
-        let mut last_error = None;
-        for _ in 0..64 {
-            let name = format!(".{MAINTENANCE_PREFIX}{}.tmp", staging_name());
-            match packs.create_file(OsStr::new(&name)) {
-                Ok(file) => {
-                    let path = packs_path.join(&name);
-                    let mut sink = PackSink::File(file);
-                    let builder = PackBuilder::start(&mut sink)
-                        .map_err(|error| io_error("write CAS pack", &path, error))?;
-                    return Ok(OpenPack {
-                        sink,
-                        path,
-                        builder,
-                        published: false,
-                        inline_limit: 0,
-                    });
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    last_error = Some(error);
-                }
-                Err(error) => return Err(io_error("create CAS pack", &packs_path, error)),
-            }
-        }
-        Err(io_error(
-            "allocate CAS pack",
-            &packs_path,
-            last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "collision")),
-        ))
+        let (packs, path) = self.ensure_packs_directory(&self.pinned_objects()?)?;
+        OpenPack::create_file(&packs, &path, || {
+            format!("{MAINTENANCE_TEMPORARY}{}.tmp", staging_name())
+        })
     }
 
     /// Removes the temporary maintenance packs a crashed pass left behind,

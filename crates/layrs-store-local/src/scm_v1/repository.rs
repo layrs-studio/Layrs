@@ -482,18 +482,16 @@ impl NativeScmRepository {
                 .map_err(|error| corruption(format!("invalid external chunk: {error}")))?;
             Ok(PutItem::Owned(CanonicalObject::ChunkRaw(chunk)))
         };
-        let outcomes = cas.put_ordered(|| match external.next() {
-            Some((id, length)) => Some(read_external(id, *length)),
-            None => objects.next().map(|object| Ok(PutItem::Borrowed(object))),
-        })?;
-        outcomes
-            .into_iter()
-            .map(|outcome| {
-                let outcome = outcome.map_err(cas_backend)?;
-                self.hit(RepositoryFaultPoint::AfterEachCas)?;
-                Ok(outcome)
-            })
-            .collect()
+        let outcomes = cas
+            .put_ordered(|| match external.next() {
+                Some((id, length)) => Some(read_external(id, *length)),
+                None => objects.next().map(|object| Ok(PutItem::Borrowed(object))),
+            })?
+            .map_err(cas_backend)?;
+        for _ in &outcomes {
+            self.hit(RepositoryFaultPoint::AfterEachCas)?;
+        }
+        Ok(outcomes)
     }
 
     /// Merges small packs when enough of them wait, still under the exclusive
@@ -508,8 +506,9 @@ impl NativeScmRepository {
     ) {
         use super::consolidation;
         let added = publication
-            .stats
-            .map(|stats| (publication.inline.is_some(), stats));
+            .pack
+            .as_ref()
+            .map(|pack| (pack.image.is_some(), pack.stats));
         let left = || consolidation::left_to_consolidate(store, catalog, added);
         let mut consolidated = 0;
         if left().is_some_and(|left| !left.batch_group(budget).is_empty()) {

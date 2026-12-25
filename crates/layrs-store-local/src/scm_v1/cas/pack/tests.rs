@@ -2,11 +2,7 @@ use super::identity::HISTORY_KEY_BYTES;
 use super::*;
 
 fn temp_path(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "layrs-pack-test-{}-{name}-{}",
-        std::process::id(),
-        STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ))
+    std::env::temp_dir().join(format!("layrs-pack-test-{name}-{}", staging_name()))
 }
 
 struct Written {
@@ -280,7 +276,7 @@ fn file_records_answer_by_file_chunk_and_manifest_id() {
             .add_file(
                 file,
                 FileIdentity {
-                    file_id: id_of_file(&file_id),
+                    file_id: file_id.digest_bytes(),
                     chunk_id: id_of(&StoreObjectId::ChunkRaw(value.id().clone())),
                     recipe: Recipe::Fixed,
                     manifest_id,
@@ -289,27 +285,15 @@ fn file_records_answer_by_file_chunk_and_manifest_id() {
                 None,
             )
             .unwrap();
-        let other_manifest_id = id_of(&StoreObjectId::FileManifest(other_manifest.id().clone()));
         let encoded =
             encode_object(&CanonicalObject::FileManifest(other_manifest.clone())).unwrap();
         builder
-            .add_record(
-                file,
-                StoreObjectKind::FileManifest,
-                other_manifest_id,
-                &encoded,
-                None,
-            )
+            .add_manifest(file, &other_manifest, &encoded, None)
             .unwrap();
-        builder.add_manifest_file(
-            id_of_file(other_manifest.file_id()),
-            other_manifest_id,
-            other_manifest.byte_length(),
-        );
     });
     let index = verified(&written);
     assert_eq!(index.logical_count(), 3);
-    let file = index.files.find(&id_of_file(&file_id)).unwrap();
+    let file = index.files.find(&file_id.digest_bytes()).unwrap();
     assert_eq!(index.chunk_alias_ordinal(file), 1);
     assert_eq!(index.manifest_alias_ordinal(file), 2);
     let record = index.files.records[file];
@@ -328,15 +312,11 @@ fn file_records_answer_by_file_chunk_and_manifest_id() {
     assert_eq!(rebuilt, manifest);
     let entries = index
         .manifests
-        .of_file(&id_of_file(other_manifest.file_id()));
+        .of_file(&other_manifest.file_id().digest_bytes());
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].byte_length, other_manifest.byte_length());
     assert_eq!(entries[0].ordinal, 0);
-    assert!(index.manifests.of_file(&id_of_file(&file_id)).is_empty());
-}
-
-fn id_of_file(file_id: &layrs_core::scm::FileId) -> [u8; 32] {
-    hex_digest(file_id.as_str().strip_prefix("blake3:").unwrap()).unwrap()
+    assert!(index.manifests.of_file(&file_id.digest_bytes()).is_empty());
 }
 
 #[test]
@@ -606,5 +586,5 @@ fn pack_names_are_strict() {
         "pack-0123456789abcdef0123456789abcdef.tmp"
     )));
     assert!(!valid_pack_name(OsStr::new("pack-0123.pack")));
-    assert!(valid_pack_name(&new_pack_name()));
+    assert!(valid_pack_name(OsStr::new(&new_pack_name())));
 }

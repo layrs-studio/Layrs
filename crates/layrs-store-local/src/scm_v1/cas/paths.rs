@@ -1,11 +1,17 @@
 //! Typed CAS object paths and kind decoding.
 use super::*;
-pub(super) fn object_relative_path(object_id: &StoreObjectId) -> CasResult<PathBuf> {
+
+/// The directories under `objects` that lead to the loose file of `object_id`,
+/// and its name.
+pub(super) fn object_shard(object_id: &StoreObjectId) -> CasResult<([&str; 3], &str)> {
     let digest = digest(object_id)?;
-    Ok(PathBuf::from(kind_name(object_id.kind()))
-        .join(&digest[0..2])
-        .join(&digest[2..4])
-        .join(digest))
+    let shard = [kind_name(object_id.kind()), &digest[0..2], &digest[2..4]];
+    Ok((shard, digest))
+}
+
+pub(super) fn object_relative_path(object_id: &StoreObjectId) -> CasResult<PathBuf> {
+    let (shard, name) = object_shard(object_id)?;
+    Ok(shard.iter().collect::<PathBuf>().join(name))
 }
 
 pub(super) fn digest(object_id: &StoreObjectId) -> CasResult<&str> {

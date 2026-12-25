@@ -53,8 +53,9 @@ fn a_fault_after_the_second_object_leaves_complete_files_and_no_metadata() {
     cleanup(&root);
 }
 
-/// A fault anywhere in the publication of a pack file or of a loose file
-/// leaves no metadata, and the same batch then applies.
+/// A fault anywhere in the publication of a pack file or of a loose file is the
+/// error reported, whatever objects came before; it leaves no metadata, and the
+/// same batch then applies.
 #[test]
 fn apply_batch_cas_fault_boundaries_never_publish_metadata() {
     for (index, point) in [
@@ -69,12 +70,15 @@ fn apply_batch_cas_fault_boundaries_never_publish_metadata() {
     .enumerate()
     {
         let root = unique_root(&format!("cas-boundary-{index}"));
-        let batch =
-            initialize_with_chunks(&root, &format!("casboundary{index}"), &[loose_chunk(3)]);
+        // Small chunks whose ids sort on both sides of the loose one's.
+        let mut chunks = vec![loose_chunk(3)];
+        chunks.extend((0..8).map(|byte| Chunk::new(vec![byte; 64]).unwrap()));
+        let batch = initialize_with_chunks(&root, &format!("casboundary{index}"), &chunks);
         set_inline_pack_limit(&root, Some(0));
         let mut repository =
             NativeScmRepository::with_cas_fault_injector(&root, Arc::new(FailAt::always(point)));
-        assert!(repository.apply_batch(&batch).is_err(), "{point:?}");
+        let error = repository.apply_batch(&batch).unwrap_err().to_string();
+        assert!(error.contains(&format!("injected at {point:?}")), "{error}");
         assert_no_metadata(&root, &format!("{point:?}"));
         let mut retry = NativeScmRepository::new(&root);
         assert!(matches!(

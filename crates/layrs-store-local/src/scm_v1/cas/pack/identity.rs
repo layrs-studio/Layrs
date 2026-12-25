@@ -116,7 +116,7 @@ pub(crate) fn object_id_of(kind: StoreObjectKind, digest: &[u8; 32]) -> CasResul
     parse_object_id(kind, &digest_text(digest))
 }
 
-pub(crate) fn hex_digest(hex: &str) -> Option<[u8; 32]> {
+fn hex_digest(hex: &str) -> Option<[u8; 32]> {
     let bytes = hex.as_bytes();
     if bytes.len() != 64 {
         return None;

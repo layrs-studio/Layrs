@@ -241,14 +241,20 @@ impl PackBuilder {
         Ok(())
     }
 
-    /// The FileId section entry of an explicit manifest record.
-    pub(crate) fn add_manifest_file(
+    /// An explicit manifest record, `body` its bytes, with its FileId section
+    /// entry.
+    pub(crate) fn add_manifest(
         &mut self,
-        file_id: [u8; 32],
-        manifest_id: [u8; 32],
-        length: u64,
-    ) {
-        self.manifests.push((file_id, manifest_id, length));
+        out: &mut impl Write,
+        manifest: &FileManifest,
+        body: &[u8],
+        encoded: Option<EncodedBlock>,
+    ) -> io::Result<()> {
+        let id = manifest.id().digest_bytes();
+        self.add_record(out, StoreObjectKind::FileManifest, id, body, encoded)?;
+        let file_id = manifest.file_id().digest_bytes();
+        self.manifests.push((file_id, id, manifest.byte_length()));
+        Ok(())
     }
 
     /// One file record: the raw bytes of a single-chunk File, keyed by its

@@ -1,73 +1,168 @@
-//! A pack being written: in memory while it may be registered inline, else a
-//! staging file, sealed and published once.
-use super::pack::{self, PackBuilder};
+//! A pack being written, in memory while it may be registered inline, else in
+//! a staging file; then sealed, verified and published once.
+use super::keys::PackKeys;
+use super::pack::{self, PackBuilder, PackIndex, PackSource, SealedPack};
 use super::*;
 use crate::scm_v1::forced::forced;
-use std::ffi::OsString;
 
-/// A pack's registration: its name and metadata digest.
-pub(crate) type PackRegistration = (OsString, [u8; 32]);
-
-/// Where a pack being written goes: memory while it may still be registered
-/// inline, else its staging file.
-pub(super) enum PackSink {
-    Memory(Vec<u8>),
-    File(PinnedFile),
+/// A new pack for SQLite to register.
+#[derive(Debug)]
+pub(crate) struct NewPack {
+    pub(crate) name: String,
+    /// The digest of its metadata.
+    pub(crate) digest: [u8; 32],
+    /// Its image when it is registered inline: it has no file.
+    pub(crate) image: Option<Vec<u8>>,
+    /// Its keys row.
+    pub(crate) keys: PackKeys,
+    /// What it will cost a consolidation.
+    pub(crate) stats: PackStats,
 }
 
-impl io::Write for PackSink {
+impl NewPack {
+    /// The pack that was `sealed`, whose reread `index` is, under a new name.
+    pub(super) fn of(sealed: SealedPack, index: &PackIndex, image: Option<Vec<u8>>) -> Self {
+        Self {
+            name: pack::new_pack_name(),
+            digest: sealed.digest,
+            image,
+            keys: sealed.keys,
+            stats: PackStats::of(index),
+        }
+    }
+
+    /// Registers this pack: returns its sequence.
+    pub(crate) fn register(&self, connection: &rusqlite::Connection) -> rusqlite::Result<i64> {
+        connection
+            .prepare_cached("INSERT INTO cas_packs(name,index_digest) VALUES(?1,?2)")?
+            .execute(rusqlite::params![self.name, self.digest])?;
+        let seq = connection.last_insert_rowid();
+        // Its image commits with it: durable with the transaction, no file.
+        if let Some(image) = &self.image {
+            connection
+                .prepare_cached("INSERT INTO cas_pack_inline(pack_seq,image) VALUES(?1,?2)")?
+                .execute(rusqlite::params![seq, image])?;
+        }
+        self.keys.insert(connection, seq, &self.digest)?;
+        Ok(seq)
+    }
+}
+
+/// The path errors give a pack in memory.
+const IN_MEMORY: &str = "(in memory)";
+
+/// The pack one batch or consolidation writes.
+pub(super) struct OpenPack {
+    pub(super) builder: PackBuilder,
+    pub(super) output: PackOutput,
+}
+
+/// Where a pack being written goes.
+pub(super) enum PackOutput {
+    /// An image, registered inline unless it outgrows `limit`.
+    Memory {
+        image: Vec<u8>,
+        limit: usize,
+    },
+    File(StagedPack),
+}
+
+/// A pack file under its temporary name, removed when this is dropped: an
+/// unpublished pack is never referenced.
+pub(super) struct StagedPack {
+    file: PinnedFile,
+    name: String,
+    path: PathBuf,
+    /// Its handle names the published pack (`PUBLICATION_MOVES`).
+    moved: bool,
+}
+
+impl Drop for StagedPack {
+    fn drop(&mut self) {
+        if !self.moved {
+            let _ = self.file.unlink();
+        }
+    }
+}
+
+impl PackOutput {
+    pub(super) fn path(&self) -> &Path {
+        match self {
+            Self::Memory { .. } => Path::new(IN_MEMORY),
+            Self::File(staged) => &staged.path,
+        }
+    }
+}
+
+impl io::Write for PackOutput {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Memory(image) => {
-                image.extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            Self::File(file) => file.file_mut().write(bytes),
+            Self::Memory { image, .. } => image.write(bytes),
+            Self::File(staged) => staged.file.file_mut().write(bytes),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::Memory(_) => Ok(()),
-            Self::File(file) => file.file_mut().flush(),
+            Self::Memory { image, .. } => image.flush(),
+            Self::File(staged) => staged.file.file_mut().flush(),
         }
     }
-}
-
-/// The pack being written by one `put_ordered` batch or consolidation.
-pub(super) struct OpenPack {
-    pub(super) sink: PackSink,
-    pub(super) path: PathBuf,
-    pub(super) builder: PackBuilder,
-    pub(super) published: bool,
-    /// The largest image registered inline (0: a file from the start).
-    pub(super) inline_limit: usize,
 }
 
 impl OpenPack {
-    pub(super) fn file(&self) -> CasResult<&PinnedFile> {
-        match &self.sink {
-            PackSink::File(file) => Ok(file),
-            PackSink::Memory(_) => Err(io_error(
-                "write CAS pack",
-                &self.path,
-                io::Error::other("pack is in memory"),
-            )),
-        }
+    fn start(mut output: PackOutput) -> CasResult<Self> {
+        let builder = PackBuilder::start(&mut output)
+            .map_err(|error| io_error("write CAS pack", output.path(), error))?;
+        Ok(Self { builder, output })
+    }
+
+    /// A pack file with a temporary name `new_name` makes, in `directory`,
+    /// which is at `path`.
+    pub(super) fn create_file(
+        directory: &PinnedDirectory,
+        path: &Path,
+        new_name: impl Fn() -> String,
+    ) -> CasResult<Self> {
+        StagedPack::create(directory, path, new_name)
+            .map(PackOutput::File)
+            .and_then(Self::start)
+    }
+
+    pub(super) fn write<T>(
+        &mut self,
+        write: impl FnOnce(&mut PackBuilder, &mut PackOutput) -> io::Result<T>,
+    ) -> CasResult<T> {
+        write(&mut self.builder, &mut self.output)
+            .map_err(|error| io_error("write CAS pack", self.output.path(), error))
+    }
+
+    pub(super) fn seal(mut self) -> CasResult<(PackOutput, SealedPack)> {
+        let sealed = self
+            .builder
+            .finish(&mut self.output)
+            .map_err(|error| io_error("write CAS pack index", self.output.path(), error))?;
+        Ok((self.output, sealed))
     }
 }
 
-impl Drop for OpenPack {
-    fn drop(&mut self) {
-        // An unpublished staging pack is never referenced. After a Windows
-        // rename the handle names the published pack: never unlink it.
-        #[cfg(windows)]
-        if self.published {
-            return;
-        }
-        if let PackSink::File(file) = &self.sink {
-            let _ = file.unlink();
-        }
+impl StagedPack {
+    fn create(
+        directory: &PinnedDirectory,
+        path: &Path,
+        new_name: impl Fn() -> String,
+    ) -> CasResult<Self> {
+        let (file, name) = create_new_file(directory, path, new_name)?;
+        Ok(Self {
+            file,
+            path: path.join(&name),
+            name,
+            moved: false,
+        })
+    }
+
+    pub(super) fn name(&self) -> &OsStr {
+        OsStr::new(&self.name)
     }
 }
 
@@ -89,187 +184,127 @@ impl NativeCas {
     /// A new pack: in memory while it may be registered inline (up to
     /// `inline_limit` bytes), else a staging file.
     pub(super) fn open_new_pack(&self, inline_limit: usize) -> CasResult<OpenPack> {
-        if inline_limit > 0 {
-            let mut sink = PackSink::Memory(Vec::new());
-            let path = self.staging_dir.join("inline-pack");
-            let builder = PackBuilder::start(&mut sink)
-                .map_err(|error| io_error("write CAS pack", &path, error))?;
-            return Ok(OpenPack {
-                sink,
-                path,
-                builder,
-                published: false,
-                inline_limit,
-            });
+        if inline_limit == 0 {
+            return OpenPack::create_file(&self.pinned_staging()?, &self.staging_dir, staging_name);
         }
-        let staging = self.pinned_staging()?;
-        let (file, path) = create_staging_pack(&staging, &self.staging_dir)?;
-        let mut sink = PackSink::File(file);
-        let builder = PackBuilder::start(&mut sink)
-            .map_err(|error| io_error("write CAS pack", &path, error))?;
-        Ok(OpenPack {
-            sink,
-            path,
-            builder,
-            published: false,
-            inline_limit: 0,
+        OpenPack::start(PackOutput::Memory {
+            image: Vec::new(),
+            limit: inline_limit,
         })
     }
 
     /// Moves a pack kept in memory to a staging file once it outgrows the
     /// inline limit.
-    pub(super) fn spill_if_over(&self, open: &mut OpenPack) -> CasResult<()> {
-        match &open.sink {
-            PackSink::Memory(image) if image.len() > open.inline_limit => self.spill(open),
+    pub(super) fn spill_if_over(&self, output: &mut PackOutput) -> CasResult<()> {
+        match output {
+            PackOutput::Memory { image, limit } if image.len() > *limit => {
+                *output = PackOutput::File(self.spill(image)?);
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
 
-    /// Moves a pack kept in memory to a staging file.
-    fn spill(&self, open: &mut OpenPack) -> CasResult<()> {
-        let PackSink::Memory(image) = &open.sink else {
-            return Ok(());
-        };
-        let _span = crate::perf::span("cas.pack_spill");
-        let staging = self.pinned_staging()?;
-        let (mut file, path) = create_staging_pack(&staging, &self.staging_dir)?;
-        let written = file.file_mut().write_all(image);
-        // From here the staging file is the pack (removed if it fails).
-        open.sink = PackSink::File(file);
-        open.path = path;
-        written.map_err(|error| io_error("write CAS pack", &open.path, error))
+    /// The file of a pack that is not registered inline, whatever its size.
+    pub(super) fn staged_file(&self, output: PackOutput) -> CasResult<StagedPack> {
+        match output {
+            PackOutput::Memory { image, .. } => self.spill(&image),
+            PackOutput::File(staged) => Ok(staged),
+        }
     }
 
-    /// Seals and publishes `open`: inline when it fits (its image validated
-    /// as untrusted input, as a reread file is), else as a pack file. Returns
-    /// its registration and, inline, its image.
-    #[allow(clippy::type_complexity)]
-    pub(super) fn publish_pack(
-        &self,
-        mut open: OpenPack,
-    ) -> CasResult<(
-        PackRegistration,
-        Option<Vec<u8>>,
-        PackStats,
-        super::keys::PackKeys,
-    )> {
-        let builder = std::mem::replace(&mut open.builder, empty_builder());
-        let sealed = builder
-            .finish(&mut open.sink)
-            .map_err(|error| io_error("write CAS pack index", &open.path, error))?;
-        if let PackSink::Memory(image) = &open.sink {
-            if image.len() <= open.inline_limit {
+    fn spill(&self, image: &[u8]) -> CasResult<StagedPack> {
+        let _span = crate::perf::span("cas.pack_spill");
+        let mut staged =
+            StagedPack::create(&self.pinned_staging()?, &self.staging_dir, staging_name)?;
+        staged
+            .file
+            .file_mut()
+            .write_all(image)
+            .map_err(|error| io_error("write CAS pack", &staged.path, error))?;
+        Ok(staged)
+    }
+
+    /// Seals and publishes `open`: inline when it fits, else as a pack file.
+    /// Either is reread and validated as untrusted input first.
+    pub(super) fn publish_pack(&self, open: OpenPack) -> CasResult<NewPack> {
+        let (mut output, sealed) = open.seal()?;
+        self.spill_if_over(&mut output)?;
+        match output {
+            PackOutput::Memory { image, .. } => {
                 let _span = crate::perf::span("cas.pack_inline");
-                let image = std::mem::take(match &mut open.sink {
-                    PackSink::Memory(image) => image,
-                    PackSink::File(_) => unreachable!("checked above"),
-                });
-                let name = pack::new_pack_name();
-                let path = self.inline_label(&name);
-                let index = pack::verify_written(pack::PackSource::Image(&image), &path, &sealed)?;
+                let written = PackSource::Image(&image);
+                let index = pack::verify_written(written, Path::new(IN_MEMORY), &sealed)?;
                 self.hit(CasFaultPoint::BeforePackPublication)?;
                 self.hit(CasFaultPoint::AfterPackPublication)?;
-                return Ok((
-                    (name, sealed.digest),
-                    Some(image),
-                    PackStats::of(&index),
-                    sealed.keys,
-                ));
+                Ok(NewPack::of(sealed, &index, Some(image)))
+            }
+            PackOutput::File(staged) => {
+                let _span = crate::perf::span("cas.pack_publish");
+                let index = self.sync_and_verify(&staged, &sealed)?;
+                let new = NewPack::of(sealed, &index, None);
+                self.publish_pack_file(staged, &new.name)?;
+                Ok(new)
             }
         }
-        // Not inline (decided once): the pack is a file.
-        self.spill(&mut open)?;
-        let (registration, stats) = self.publish_pack_file(open, &sealed)?;
-        Ok((registration, None, stats, sealed.keys))
     }
 
-    fn publish_pack_file(
+    /// Makes a sealed pack file durable, then rereads it.
+    pub(super) fn sync_and_verify(
         &self,
-        mut open: OpenPack,
-        sealed: &pack::SealedPack,
-    ) -> CasResult<(PackRegistration, PackStats)> {
-        let _span = crate::perf::span("cas.pack_publish");
-        let path = open.path.clone();
+        staged: &StagedPack,
+        sealed: &SealedPack,
+    ) -> CasResult<PackIndex> {
         {
             let _span = crate::perf::span("cas.pack_sync");
-            let file = open.file()?;
-            match self.batch_mode()? {
-                Some(BatchDurability::JournalOrdered) => write_through(file.file()),
-                _ => file.file().sync_all(),
-            }
-            .map_err(|error| io_error("sync CAS pack", &path, error))?;
+            self.sync_file(&staged.file, &staged.path)?;
         }
-        let stats = {
-            let _span = crate::perf::span("cas.pack_verify");
-            let source = pack::PackSource::File(open.file()?.file());
-            PackStats::of(&pack::verify_written(source, &path, sealed)?)
-        };
+        let _span = crate::perf::span("cas.pack_verify");
+        pack::verify_written(PackSource::File(staged.file.file()), &staged.path, sealed)
+    }
+
+    /// Publishes a synced and verified pack file as `name`. Its directory
+    /// entry is durable now, or with the running batch: before SQLite names it.
+    pub(super) fn publish_pack_file(&self, mut staged: StagedPack, name: &str) -> CasResult<()> {
         self.hit(CasFaultPoint::BeforePackPublication)?;
+        let name = OsStr::new(name);
         let objects = self.pinned_objects()?;
-        let packs_path = self.objects_dir.join(PACKS_DIR);
-        let packs = objects
-            .ensure_child_unsynced(OsStr::new(PACKS_DIR))
-            .map_err(|error| io_error("create CAS packs directory", &packs_path, error))?;
-        let objects_dir = self.objects_dir.clone();
-        let deferred = self.defer_directory(&objects_dir, &objects)?
-            && self.defer_directory(&packs_path, &packs)?;
-        let name = pack::new_pack_name();
-        let target = packs_path.join(&name);
-        if publish_no_clobber(open.file()?, &packs, &name)? {
+        let (packs, packs_path) = self.ensure_packs_directory(&objects)?;
+        let target = packs_path.join(name);
+        if publish_no_clobber(&staged.file, &packs, name)? {
             return Err(io_error(
                 "publish CAS pack",
                 &target,
                 io::Error::new(io::ErrorKind::AlreadyExists, "pack name collision"),
             ));
         }
-        // From here the file is the published pack (a Windows rename moved
-        // the handle): never unlink it.
-        open.published = true;
-        let installed = packs
-            .open_file(&name)
+        staged.moved = PUBLICATION_MOVES;
+        let published = packs
+            .open_file(name)
             .map_err(|error| io_error("reread published CAS pack", &target, error))?;
-        if !open.file()?.same_file(&installed) {
+        if !staged.file.same_file(&published) {
             return Err(pack::pack_corruption(
                 &target,
                 "published pack is not the file written",
             ));
         }
         self.hit(CasFaultPoint::AfterPackPublication)?;
-        if !deferred {
-            for directory in [&packs, &objects] {
-                sync_directory_compatible(directory.sync())
-                    .map_err(|error| io_error("sync CAS packs directory", &packs_path, error))?;
-            }
-        }
-        self.cleanup_published_staging(open.file()?, &path, false)?;
-        Ok(((name, sealed.digest), stats))
+        self.sync_or_defer(&packs_path, &packs)?;
+        // The packs directory may be new.
+        self.sync_or_defer(&self.objects_dir, &objects)?;
+        self.cleanup_staging(&staged.file, &staged.path, staged.moved)
     }
-}
 
-pub(super) fn empty_builder() -> PackBuilder {
-    // Only replaces a builder being finished; never written.
-    PackBuilder::start(&mut io::sink()).unwrap_or_else(|_| unreachable!("sink never fails"))
-}
-
-/// A new staging file for a pack.
-fn create_staging_pack(
-    staging: &PinnedDirectory,
-    staging_dir: &Path,
-) -> CasResult<(PinnedFile, PathBuf)> {
-    let mut last_error = None;
-    for _ in 0..64 {
-        let name = staging_name();
-        match staging.create_file(OsStr::new(&name)) {
-            Ok(file) => return Ok((file, staging_dir.join(&name))),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                last_error = Some(error);
-            }
-            Err(error) => return Err(io_error("create CAS pack", staging_dir, error)),
-        }
+    /// The packs directory in `objects`, created if needed, with its path. Its
+    /// entry in `objects` is the caller's to sync.
+    pub(super) fn ensure_packs_directory(
+        &self,
+        objects: &PinnedDirectory,
+    ) -> CasResult<(PinnedDirectory, PathBuf)> {
+        let path = self.objects_dir.join(PACKS_DIR);
+        let packs = objects
+            .ensure_child_unsynced(OsStr::new(PACKS_DIR))
+            .map_err(|error| io_error("open CAS packs directory", &path, error))?;
+        Ok((packs, path))
     }
-    Err(io_error(
-        "allocate CAS pack",
-        staging_dir,
-        last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "collision")),
-    ))
 }

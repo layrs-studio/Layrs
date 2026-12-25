@@ -22,12 +22,9 @@ fn a_transaction_reader_sees_uncommitted_rows_and_needs_an_open_transaction() {
     // Too large for a pack: one `loose_objects` row registers it.
     let chunk = Chunk::new(vec![7; 2 * 1024 * 1024]).unwrap();
     let mut source = [CanonicalObject::ChunkRaw(chunk.clone())].into_iter();
-    for outcome in cas
-        .put_ordered::<()>(|| source.next().map(|object| Ok(PutItem::Owned(object))))
+    cas.put_ordered::<()>(|| source.next().map(|object| Ok(PutItem::Owned(object))))
         .unwrap()
-    {
-        outcome.unwrap();
-    }
+        .unwrap();
 
     let connection = Mutex::new(Connection::open(exclusive.layout().sqlite_path()).unwrap());
     let execute = |sql: &str| connection.lock().unwrap().execute_batch(sql).unwrap();

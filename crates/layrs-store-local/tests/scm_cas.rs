@@ -105,7 +105,7 @@ fn plant(root: &TestRoot, label: &str, objects: &[CanonicalObject]) -> Vec<Insta
 fn put_all(
     cas: &NativeCasWriter<'_>,
     objects: &[CanonicalObject],
-) -> Vec<CasResult<InstallOutcome>> {
+) -> CasResult<Vec<InstallOutcome>> {
     let mut items = objects.iter();
     cas.put_ordered::<()>(|| items.next().map(|object| Ok(PutItem::Borrowed(object))))
         .unwrap()
@@ -203,19 +203,18 @@ fn the_same_object_several_times_in_a_batch_is_written_once() {
     let exclusive = open_exclusive(root.path()).unwrap();
     let cas = NativeCas::open_exclusive(&exclusive).unwrap();
     let small = CanonicalObject::ChunkRaw(Chunk::new(b"repeated".to_vec()).unwrap());
-    let written = put_all(&cas, &vec![small; 16])
-        .into_iter()
-        .filter(|outcome| !outcome.as_ref().unwrap().existed)
-        .count();
+    let outcomes = put_all(&cas, &vec![small; 16]).unwrap();
+    let written = outcomes.iter().filter(|outcome| !outcome.existed).count();
     assert_eq!(written, 1);
     // Concurrent installs of one loose file: the first publishes it, the
     // others take it.
     let CanonicalObject::ChunkRaw(chunk) = loose_chunk(42) else {
         unreachable!()
     };
-    for outcome in put_all(&cas, &vec![CanonicalObject::ChunkRaw(chunk.clone()); 16]) {
-        assert_eq!(fs::read(outcome.unwrap().path).unwrap(), chunk.bytes());
-    }
+    let loose = CanonicalObject::ChunkRaw(chunk.clone());
+    let path = cas.object_path(&loose.object_id()).unwrap();
+    assert_eq!(put_all(&cas, &vec![loose; 16]).unwrap().len(), 16);
+    assert_eq!(fs::read(path).unwrap(), chunk.bytes());
 }
 
 #[test]
@@ -224,16 +223,15 @@ fn a_tampered_loose_file_is_reported_and_never_overwritten() {
     drop(init_handle(&root));
     let object = loose_chunk(9);
     let id = object.object_id();
-    let path = plant(&root, "original", std::slice::from_ref(&object))[0]
-        .path
-        .clone();
-    fs::write(&path, b"tampered").unwrap();
+    plant(&root, "original", std::slice::from_ref(&object));
 
     let exclusive = open_exclusive(root.path()).unwrap();
     let cas = NativeCas::open_exclusive(&exclusive).unwrap();
+    let path = cas.object_path(&id).unwrap();
+    fs::write(&path, b"tampered").unwrap();
     assert!(matches!(cas.verify(&id), Err(CasError::IdMismatch { .. })));
     assert_eq!(
-        put_all(&cas, &[object])[0].as_ref().unwrap_err().code(),
+        put_all(&cas, &[object]).unwrap_err().code(),
         "cas_existing_object_mismatch"
     );
     assert_eq!(fs::read(&path).unwrap(), b"tampered");
@@ -301,12 +299,11 @@ fn verified_chunk_stream_stays_on_its_pinned_handle_when_path_is_replaced() {
     let CanonicalObject::ChunkRaw(chunk) = &object else {
         unreachable!()
     };
-    let path = plant(&root, "streamed", std::slice::from_ref(&object))[0]
-        .path
-        .clone();
+    plant(&root, "streamed", std::slice::from_ref(&object));
 
     let audit = open_audit(root.path()).unwrap();
     let cas = NativeCas::open_audit(&audit).unwrap();
+    let path = cas.object_path(&object.object_id()).unwrap();
     let replacement = path.with_extension("replaced-during-stream");
     let mut replaced = false;
     let mut observed = 0_u64;
@@ -338,7 +335,7 @@ fn publication_never_follows_a_preplaced_directory_link() {
         let outside = TestRoot::created("outside");
         let link = cas.objects_dir().join(directory);
         create_directory_link(outside.path(), &link);
-        assert!(put_all(&cas, &[object]).iter().any(Result::is_err));
+        assert!(put_all(&cas, &[object]).is_err());
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
         remove_directory_link(&link);
     }

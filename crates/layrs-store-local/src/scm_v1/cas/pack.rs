@@ -57,8 +57,8 @@ pub(super) use history::HistorySection;
 #[cfg(any(test, feature = "test-support"))]
 pub use identity::set_history_key_bytes;
 pub(crate) use identity::{
-    FILE_KIND, OBSERVATION_KIND, OPERATION_KIND, digest_text, hex, hex_digest, history_key,
-    identity_of, is_history_code, kind_code, kind_of_code, object_id_of, raw_digest,
+    FILE_KIND, OBSERVATION_KIND, OPERATION_KIND, digest_text, hex, history_key, identity_of,
+    is_history_code, kind_code, kind_of_code, object_id_of, raw_digest,
 };
 pub(super) use manifests::ManifestFiles;
 
@@ -273,7 +273,7 @@ pub(super) fn valid_pack_name(name: &OsStr) -> bool {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
-pub(super) fn new_pack_name() -> std::ffi::OsString {
+pub(super) fn new_pack_name() -> String {
     let hash = blake3::hash(staging_name().as_bytes());
-    std::ffi::OsString::from(format!("pack-{}{PACK_SUFFIX}", &hash.to_hex()[..32]))
+    format!("pack-{}{PACK_SUFFIX}", &hash.to_hex()[..32])
 }

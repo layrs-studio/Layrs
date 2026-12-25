@@ -688,7 +688,7 @@ fn maintain_pausing(
     }
     let consolidation = writer
         .publish_maintenance(built)
-        .map_err(|failure| failure.error.to_string())?;
+        .map_err(|error| error.to_string())?;
     register(&store, &consolidation)?;
     let retired: Vec<_> = consolidation
         .packs
@@ -1090,28 +1090,8 @@ fn register(store: &NativeStoreExclusive, consolidation: &Consolidation) -> Resu
     let transaction = connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(sql)?;
-    let (name, digest) = &consolidation.pack;
-    let name = name.to_str().ok_or("pack name is not UTF-8")?;
     let entries = consolidation.identities.len();
-    transaction
-        .execute(
-            "INSERT INTO cas_packs(name,index_digest) VALUES(?1,?2)",
-            params![name, &digest[..]],
-        )
-        .map_err(sql)?;
-    let new_seq = transaction.last_insert_rowid();
-    consolidation
-        .keys
-        .insert(&transaction, new_seq, digest)
-        .map_err(sql)?;
-    if let Some(image) = &consolidation.inline {
-        transaction
-            .execute(
-                "INSERT INTO cas_pack_inline(pack_seq,image) VALUES(?1,?2)",
-                params![new_seq, image],
-            )
-            .map_err(sql)?;
-    }
+    let new_seq = consolidation.pack.register(&transaction).map_err(sql)?;
     let by_seq: BTreeMap<i64, &super::cas::ConsolidatedPack> = consolidation
         .packs
         .iter()

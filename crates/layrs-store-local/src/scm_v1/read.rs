@@ -487,7 +487,7 @@ fn cas_open_backend(error: CasError) -> StoreError {
 
 fn cas_read_error(error: CasError) -> StoreError {
     match error {
-        CasError::Io { .. } | CasError::InjectedFault { .. } | CasError::UnsupportedPublication => {
+        CasError::Io { .. } | CasError::InjectedFault { .. } => {
             backend(format!("CAS read failed: {error}"))
         }
         CasError::InvalidObjectId { .. }

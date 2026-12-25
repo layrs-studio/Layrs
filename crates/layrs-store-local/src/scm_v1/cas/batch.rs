@@ -94,14 +94,7 @@ pub(crate) struct LooseInstall {
 /// What a batch published, for its SQLite registration.
 #[derive(Debug, Default)]
 pub(crate) struct PackPublication {
-    /// The batch's pack.
-    pub(crate) pack: Option<PackRegistration>,
-    /// Its image when it is registered inline.
-    pub(crate) inline: Option<Vec<u8>>,
-    /// Its sizes, as the consolidation budgets count them.
-    pub(crate) stats: Option<PackStats>,
-    /// Its keys row.
-    pub(crate) keys: Option<super::keys::PackKeys>,
+    pub(crate) pack: Option<NewPack>,
     pub(crate) loose: Vec<LooseInstall>,
     /// The history clock's move, (from, to), registered with the pack.
     pub(crate) history_clock: Option<(u64, u64)>,
@@ -122,8 +115,8 @@ pub(crate) struct HistoryPut {
 pub(super) struct PackBatch {
     plan: FileRecordPlan,
     pack: Option<OpenPack>,
+    /// The objects it holds, by kind code and raw id.
     members: HashSet<(u8, [u8; 32])>,
-    files: HashSet<[u8; 32]>,
     loose: Vec<LooseInstall>,
     publication: Option<PackPublication>,
     history: Vec<HistoryPut>,
@@ -148,11 +141,7 @@ impl NativeCas {
 
     /// Plans the file records of the next `put_ordered` batch.
     pub(crate) fn plan_file_records(&self, plan: FileRecordPlan) -> CasResult<()> {
-        let mut batch = self
-            .pack_batch
-            .lock()
-            .map_err(|_| io_error("lock CAS batch", &self.root, io::Error::other("poisoned")))?;
-        *batch = Some(PackBatch {
+        *lock(&self.pack_batch, &self.root)? = Some(PackBatch {
             plan,
             ..PackBatch::default()
         });
@@ -161,10 +150,7 @@ impl NativeCas {
 
     /// What the last `put_ordered` batch published.
     pub(crate) fn take_publication(&self) -> CasResult<PackPublication> {
-        Ok(self
-            .pack_batch
-            .lock()
-            .map_err(|_| io_error("lock CAS batch", &self.root, io::Error::other("poisoned")))?
+        Ok(lock(&self.pack_batch, &self.root)?
             .take()
             .and_then(|mut batch| batch.publication.take())
             .unwrap_or_default())
@@ -174,181 +160,156 @@ impl NativeCas {
     /// is reused (registered packs were durable before their registration
     /// committed); an object too large for a pack is a loose file; anything
     /// else goes into the batch's pack.
-    pub(super) fn put_in_batch(&self, object: &CanonicalObject) -> CasResult<Slot> {
+    pub(super) fn put_in_batch(&self, object: &CanonicalObject) -> CasResult<InstallOutcome> {
         let object_id = object.object_id();
         let bytes = encode_object(object)?;
-        let bytes_len = bytes.len() as u64;
-        let code = pack::kind_code(object_id.kind());
-        let packable = bytes.len() <= pack::max_record_body(code);
+        let packable = bytes.len() <= pack::max_record_body(pack::kind_code(object_id.kind()));
         let binary = if packable {
             binary_record(object, &object_id, &bytes)?
         } else {
             None
         };
         let body = binary.as_deref().unwrap_or(&bytes);
-        if self.has_registered_copy(&object_id, body, &bytes)? {
+        let existed = if self.has_registered_copy(&object_id, body, &bytes)? {
             crate::perf::count("cas.reused", 1);
-            return Ok(Slot::Done(InstallOutcome {
-                path: self.object_path(&object_id)?,
-                object_id,
-                existed: true,
-                bytes_len,
-            }));
-        }
-        if !packable {
-            return self.put_loose(object, object_id, bytes).map(Slot::Done);
-        }
-        // A whole file's chunk is verified in the file domain and stored only
-        // as its file record.
-        let whole_chunk = match object {
-            CanonicalObject::ChunkRaw(chunk) if chunk.is_whole() => Some(chunk.id().clone()),
-            _ => None,
+            true
+        } else if packable {
+            validate_new_object(object, &object_id, &bytes)?;
+            !self.put_in_pack(object, &object_id, body)?
+        } else {
+            self.put_loose(object, object_id.clone(), bytes)?;
+            // New to SQLite even when its file already existed (an orphan of a
+            // failed batch, verified).
+            false
         };
-        match &whole_chunk {
-            Some(chunk_id) => {
-                validate_file_record_chunk(chunk_id.clone(), &bytes, Recipe::Whole)?;
-            }
-            None => {
-                validate_stored_bytes(&object_id, &bytes)?;
-            }
-        }
-        let raw = pack::raw_digest(&object_id)?;
-        let mut planned = match object {
-            CanonicalObject::ChunkRaw(_) => {
-                self.batch_state(|batch| Ok(batch.plan.by_chunk.get(&raw).copied()))?
-            }
-            _ => None,
-        };
-        if let (Some(chunk_id), None) = (&whole_chunk, planned) {
-            // A whole chunk is stored only as its file's record: one not
-            // planned (its manifest is not in the batch, or a registered
-            // copy proved damaged above) gets its record now, which stands
-            // for its manifest too. One record per FileId in a batch.
-            let file_id = layrs_core::scm::FileId::from_digest_bytes(&chunk_id.digest_bytes());
-            let manifest = layrs_core::scm::FileManifest::whole(file_id, bytes_len)
-                .map_err(|error| corruption(&object_id, error.to_string()))?;
-            let identity = FileIdentity {
-                file_id: raw,
-                chunk_id: raw,
-                recipe: Recipe::Whole,
-                manifest_id: pack::raw_digest(&StoreObjectId::FileManifest(manifest.id().clone()))?,
-            };
-            let file = PlannedFile {
-                identity,
-                byte_length: bytes_len,
-            };
-            planned = self.batch_state(|batch| {
-                if batch
-                    .plan
-                    .by_chunk
-                    .values()
-                    .any(|planned| planned.identity.file_id == raw)
-                {
-                    return Err(corruption(
-                        &object_id,
-                        "a batch keeps one file record per FileId",
-                    ));
-                }
-                batch.plan.by_chunk.insert(raw, file);
-                Ok(Some(file))
-            })?;
-        }
-        let covered = matches!(object, CanonicalObject::FileManifest(_))
-            && self.batch_state(|batch| Ok(batch.plan.covered_manifests.contains(&raw)))?;
-        if covered {
-            // Written as the alias of its chunk's file record.
-            let new = self.batch_state(|batch| Ok(batch.members.insert((code, raw))))?;
-            return Ok(Slot::Packed {
-                object_id,
-                bytes_len,
-                new,
-            });
+        Ok(InstallOutcome { object_id, existed })
+    }
+
+    /// Adds a validated object to the batch's pack, `body` being its form
+    /// there; `false` when the batch holds it already.
+    fn put_in_pack(
+        &self,
+        object: &CanonicalObject,
+        object_id: &StoreObjectId,
+        body: &[u8],
+    ) -> CasResult<bool> {
+        let raw = pack::raw_digest(object_id)?;
+        let member = (pack::kind_code(object_id.kind()), raw);
+        let form = self.packed_form(object, raw)?;
+        if matches!(form, PackedForm::Covered) {
+            return self.batch_state(|batch| Ok(batch.members.insert(member)));
         }
         // A large record is compressed before taking the batch lock, so
         // workers compress in parallel.
-        let encoded =
-            if pack::is_large(body.len()) {
-                let _span = crate::perf::span("cas.encode_large");
-                Some(pack::EncodedBlock::encode(body).map_err(|error| {
-                    io_error("compress CAS pack block", &self.staging_dir, error)
-                })?)
-            } else {
-                None
-            };
+        let encoded = if pack::is_large(body.len()) {
+            let _span = crate::perf::span("cas.encode_large");
+            Some(self.encode_block(body)?)
+        } else {
+            None
+        };
         let (new, full) = self.batch_state(|batch| {
-            if !batch.members.insert((code, raw)) {
+            if !batch.members.insert(member) {
                 return Ok((false, Vec::new()));
             }
-            if batch.pack.is_none() {
-                let mut open = self.open_new_pack(self.inline_pack_limit())?;
-                open.builder.hand_out_blocks(true);
-                batch.pack = Some(open);
-            }
-            let Some(open) = batch.pack.as_mut() else {
-                return Err(io_error(
-                    "open CAS pack",
-                    &self.staging_dir,
-                    io::Error::other("no pack"),
-                ));
-            };
-            let path = open.path.clone();
-            let write = |error| io_error("write CAS pack", &path, error);
-            let sink = &mut open.sink;
-            match (planned, object) {
-                (Some(planned), CanonicalObject::ChunkRaw(_)) => {
-                    if planned.byte_length != bytes_len
-                        || !batch.files.insert(planned.identity.file_id)
-                    {
-                        return Err(corruption(
-                            &object_id,
-                            "file record plan differs from its chunk",
-                        ));
-                    }
-                    open.builder
-                        .add_file(sink, planned.identity, body, encoded)
-                        .map_err(write)?;
+            let open = self.batch_pack(batch)?;
+            open.write(|builder, output| match (form, object) {
+                (PackedForm::File(identity), _) => {
+                    builder.add_file(output, identity, body, encoded)
                 }
                 (_, CanonicalObject::FileManifest(manifest)) => {
-                    open.builder
-                        .add_record(sink, object_id.kind(), raw, body, encoded)
-                        .map_err(write)?;
-                    let file_raw = pack::hex_digest(
-                        manifest
-                            .file_id()
-                            .as_str()
-                            .strip_prefix("blake3:")
-                            .unwrap_or_default(),
-                    )
-                    .ok_or_else(|| corruption(&object_id, "invalid FileId"))?;
-                    open.builder
-                        .add_manifest_file(file_raw, raw, manifest.byte_length());
+                    builder.add_manifest(output, manifest, body, encoded)
                 }
-                _ => {
-                    open.builder
-                        .add_record(sink, object_id.kind(), raw, body, encoded)
-                        .map_err(write)?;
-                }
-            }
-            self.spill_if_over(open)?;
+                _ => builder.add_record(output, object_id.kind(), raw, body, encoded),
+            })?;
+            self.spill_if_over(&mut open.output)?;
             Ok((true, open.builder.take_handed()))
         })?;
         // Compressed outside the lock every worker shares.
-        for (index, raw) in full {
-            let encoded = pack::EncodedBlock::encode(&raw);
+        for (index, block) in full {
+            let encoded = self.encode_block(&block)?;
             self.batch_state(|batch| {
-                let Some(open) = batch.pack.as_mut() else {
-                    return Ok(());
-                };
-                encoded
-                    .and_then(|block| open.builder.append_encoded(&mut open.sink, index, block))
-                    .map_err(|error| io_error("write CAS pack", &open.path, error))?;
-                self.spill_if_over(open)
+                let open = self.batch_pack(batch)?;
+                open.write(|builder, output| builder.append_encoded(output, index, encoded))?;
+                self.spill_if_over(&mut open.output)
             })?;
         }
-        Ok(Slot::Packed {
-            object_id,
-            bytes_len,
-            new,
+        Ok(new)
+    }
+
+    fn encode_block(&self, raw: &[u8]) -> CasResult<pack::EncodedBlock> {
+        pack::EncodedBlock::encode(raw)
+            .map_err(|error| io_error("compress CAS pack block", &self.staging_dir, error))
+    }
+
+    /// The batch's pack, opened by its first record.
+    fn batch_pack<'b>(&self, batch: &'b mut PackBatch) -> CasResult<&'b mut OpenPack> {
+        match &mut batch.pack {
+            Some(open) => Ok(open),
+            none => {
+                let mut open = self.open_new_pack(self.inline_pack_limit())?;
+                open.builder.hand_out_blocks(true);
+                Ok(none.insert(open))
+            }
+        }
+    }
+
+    /// How the batch's pack holds `object`, whose raw id is `raw`.
+    fn packed_form(&self, object: &CanonicalObject, raw: [u8; 32]) -> CasResult<PackedForm> {
+        match object {
+            CanonicalObject::ChunkRaw(chunk) => {
+                let planned =
+                    self.batch_state(|batch| Ok(batch.plan.by_chunk.get(&raw).copied()))?;
+                match planned {
+                    Some(planned) if planned.byte_length != chunk.byte_length() => Err(corruption(
+                        &object.object_id(),
+                        "file record plan differs from its chunk",
+                    )),
+                    Some(planned) => Ok(PackedForm::File(planned.identity)),
+                    None if chunk.is_whole() => self.plan_whole_file(chunk).map(PackedForm::File),
+                    None => Ok(PackedForm::Explicit),
+                }
+            }
+            CanonicalObject::FileManifest(_) => self.batch_state(|batch| {
+                Ok(if batch.plan.covered_manifests.contains(&raw) {
+                    PackedForm::Covered
+                } else {
+                    PackedForm::Explicit
+                })
+            }),
+            _ => Ok(PackedForm::Explicit),
+        }
+    }
+
+    /// Plans the file record of a whole chunk that has none planned: its
+    /// manifest is not in the batch, or a registered copy proved damaged. The
+    /// record stands for the manifest too. One record per FileId in a batch.
+    fn plan_whole_file(&self, chunk: &Chunk) -> CasResult<FileIdentity> {
+        let raw = chunk.id().digest_bytes();
+        let failed =
+            |reason: String| corruption(&StoreObjectId::ChunkRaw(chunk.id().clone()), reason);
+        let manifest = FileManifest::whole(FileId::from_digest_bytes(&raw), chunk.byte_length())
+            .map_err(|error| failed(error.to_string()))?;
+        let identity = FileIdentity {
+            file_id: raw,
+            chunk_id: raw,
+            recipe: Recipe::Whole,
+            manifest_id: manifest.id().digest_bytes(),
+        };
+        self.batch_state(|batch| {
+            let planned = &mut batch.plan.by_chunk;
+            if planned.values().any(|file| file.identity.file_id == raw) {
+                return Err(failed(
+                    "a batch keeps one file record per FileId".to_owned(),
+                ));
+            }
+            planned.insert(
+                raw,
+                PlannedFile {
+                    identity,
+                    byte_length: chunk.byte_length(),
+                },
+            );
+            Ok(identity)
         })
     }
 
@@ -395,116 +356,113 @@ impl NativeCas {
         object: &CanonicalObject,
         object_id: StoreObjectId,
         bytes: Vec<u8>,
-    ) -> CasResult<InstallOutcome> {
-        let byte_length = bytes.len() as u64;
-        let outcome = match self.verified_existing(object_id.clone(), &bytes)? {
-            Some(outcome) => outcome,
-            None => {
-                let prepared = self.stage_validated(self.validated(object_id.clone(), bytes)?)?;
-                self.install(prepared)?
-            }
-        };
+    ) -> CasResult<()> {
         let file = match object {
             CanonicalObject::FileManifest(manifest) => {
                 Some((manifest.file_id().clone(), manifest.byte_length()))
             }
             _ => None,
         };
+        let install = LooseInstall {
+            object_id: object_id.clone(),
+            byte_length: bytes.len() as u64,
+            file,
+        };
+        self.install_loose(object_id, bytes)?;
         self.batch_state(|batch| {
-            batch.loose.push(LooseInstall {
-                object_id,
-                byte_length,
-                file,
-            });
+            batch.loose.push(install);
             Ok(())
-        })?;
-        // New to SQLite even when its file already existed (an orphan of a
-        // failed batch, verified above).
-        Ok(InstallOutcome {
-            existed: false,
-            ..outcome
         })
     }
 
     fn batch_state<T>(&self, f: impl FnOnce(&mut PackBatch) -> CasResult<T>) -> CasResult<T> {
-        let mut batch = self
-            .pack_batch
-            .lock()
-            .map_err(|_| io_error("lock CAS batch", &self.root, io::Error::other("poisoned")))?;
-        let batch = batch.get_or_insert_with(PackBatch::default);
-        f(batch)
+        let mut batch = lock(&self.pack_batch, &self.root)?;
+        f(batch.get_or_insert_with(PackBatch::default))
     }
 
     /// Seals and publishes the batch's pack (when it holds anything), after
     /// every worker finished cleanly and before the batch's durability step,
     /// and records what SQLite must register.
     pub(super) fn finish_pack_batch(&self) -> CasResult<()> {
-        let (mut open, loose, history, history_clock) = self.batch_state(|batch| {
-            Ok((
-                batch.pack.take(),
-                std::mem::take(&mut batch.loose),
-                std::mem::take(&mut batch.history),
-                batch.history_clock.take(),
-            ))
-        })?;
-        if let Some(open) = &mut open {
-            open.builder.hand_out_blocks(false);
-        }
-        if !history.is_empty() {
-            if open.is_none() {
-                open = Some(self.open_new_pack(self.inline_pack_limit())?);
-            }
-            if let Some(open) = open.as_mut() {
-                let path = open.path.clone();
-                // After the batch's content records, in plan order
-                // (Operations, then StepObservations): copies keep this
-                // order, which places a batch's history next to its Steps
-                // and Views.
-                for record in history {
-                    open.builder
-                        .add_history_record(
-                            &mut open.sink,
-                            record.code,
-                            record.key,
-                            &record.body,
-                            record.sequence,
-                            record.space,
-                        )
-                        .map_err(|error| io_error("write CAS pack", &path, error))?;
-                }
-            }
-        }
-        let mut publication = PackPublication {
-            pack: None,
-            inline: None,
-            stats: None,
-            keys: None,
-            loose,
-            history_clock,
-        };
-        if let Some(open) = open {
-            let (pack, inline, stats, keys) = self.publish_pack(open)?;
-            publication.pack = Some(pack);
-            publication.inline = inline;
-            publication.stats = Some(stats);
-            publication.keys = Some(keys);
-        }
         self.batch_state(|batch| {
-            batch.publication = Some(publication);
+            let history = std::mem::take(&mut batch.history);
+            if !history.is_empty() {
+                self.batch_pack(batch)?;
+            }
+            let pack = match batch.pack.take() {
+                Some(open) => Some(self.finish_batch_pack(open, history)?),
+                None => None,
+            };
+            batch.publication = Some(PackPublication {
+                pack,
+                loose: std::mem::take(&mut batch.loose),
+                history_clock: batch.history_clock.take(),
+            });
             Ok(())
         })
     }
 
-    /// Abandons the batch's pack (its staging file is removed).
+    /// Adds the history records after the content records, in plan order
+    /// (Operations, then StepObservations): copies keep this order, which
+    /// places a batch's history next to its Steps and Views.
+    fn finish_batch_pack(
+        &self,
+        mut open: OpenPack,
+        history: Vec<HistoryPut>,
+    ) -> CasResult<NewPack> {
+        // No worker is left to encode its blocks.
+        open.builder.hand_out_blocks(false);
+        for record in history {
+            open.write(|builder, output| {
+                builder.add_history_record(
+                    output,
+                    record.code,
+                    record.key,
+                    &record.body,
+                    record.sequence,
+                    record.space,
+                )
+            })?;
+        }
+        self.publish_pack(open)
+    }
+
+    /// Abandons what the batch wrote and has not published (its staging file is
+    /// removed).
     pub(super) fn abandon_pack_batch(&self) {
         if let Ok(mut batch) = self.pack_batch.lock() {
             if let Some(batch) = batch.as_mut() {
-                drop(batch.pack.take());
-                batch.loose.clear();
-                batch.history.clear();
-                batch.history_clock = None;
+                *batch = PackBatch {
+                    publication: batch.publication.take(),
+                    ..PackBatch::default()
+                };
             }
         }
+    }
+}
+
+/// How a batch's pack holds an object.
+enum PackedForm {
+    /// The record of a File of one chunk: this chunk.
+    File(FileIdentity),
+    /// A manifest that the record of its File stands for.
+    Covered,
+    /// A record of its own.
+    Explicit,
+}
+
+/// Checks that `bytes` are the canonical form of the object `object_id` names.
+/// A whole file's chunk is named in the domain of files.
+fn validate_new_object(
+    object: &CanonicalObject,
+    object_id: &StoreObjectId,
+    bytes: &[u8],
+) -> CasResult<()> {
+    match object {
+        CanonicalObject::ChunkRaw(chunk) if chunk.is_whole() => {
+            validate_file_record_chunk(chunk.id().clone(), bytes, Recipe::Whole).map(|_| ())
+        }
+        _ => validate_stored_bytes(object_id, bytes).map(|_| ()),
     }
 }
 

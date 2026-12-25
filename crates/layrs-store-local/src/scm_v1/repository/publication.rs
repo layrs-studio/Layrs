@@ -2,7 +2,7 @@
 //! registration, and which Spaces may read them.
 use super::*;
 use crate::scm_v1::cas::{
-    self, FileRecordPlan, LooseInstall, check_bitmap, raw_file_digest, raw_object_digest, set_bit,
+    FileRecordPlan, LooseInstall, check_bitmap, kind_code, raw_digest, set_bit,
 };
 use std::collections::{BTreeMap, btree_map::Entry};
 
@@ -81,8 +81,20 @@ pub(super) fn register(
     publication: &PackPublication,
 ) -> Result<DurableHorizon> {
     let mut horizon = DurableHorizon::default();
-    if publication.pack.is_some() {
-        horizon.pack_seq = Some(register_pack(connection, publication)?);
+    if let Some(pack) = &publication.pack {
+        horizon.pack_seq = Some(pack.register(connection).map_err(sql_backend)?);
+        // The clock moves with the pack holding the sequences it gave, by
+        // compare-and-set.
+        if let Some((from, to)) = publication.history_clock {
+            let moved = run(
+                connection,
+                "UPDATE history_clock SET next_sequence=?2 WHERE singleton=1 AND next_sequence=?1",
+                params![from, to],
+            )?;
+            if moved != 1 {
+                return Err(corruption("the history clock moved under the batch"));
+            }
+        }
     }
     for loose in &publication.loose {
         if register_loose(connection, loose)? {
@@ -92,58 +104,12 @@ pub(super) fn register(
     Ok(horizon)
 }
 
-fn register_pack(connection: &Connection, publication: &PackPublication) -> Result<i64> {
-    let (Some((name, digest)), Some(keys)) = (&publication.pack, &publication.keys) else {
-        return Err(native_backend("a registered pack has no keys row"));
-    };
-    let name = name
-        .to_str()
-        .ok_or_else(|| native_backend("pack name is not UTF-8"))?;
-    run(
-        connection,
-        "INSERT INTO cas_packs(name,index_digest) VALUES(?1,?2)",
-        params![name, &digest[..]],
-    )?;
-    let seq = connection.last_insert_rowid();
-    // The clock moves with the pack holding the sequences it gave, by
-    // compare-and-set.
-    if let Some((from, to)) = publication.history_clock {
-        let moved = run(
-            connection,
-            "UPDATE history_clock SET next_sequence=?2 WHERE singleton=1 AND next_sequence=?1",
-            params![from, to],
-        )?;
-        if moved != 1 {
-            return Err(corruption("the history clock moved under the batch"));
-        }
-    }
-    // A small pack's image commits with its registration: durable with the
-    // batch, no file.
-    if let Some(image) = &publication.inline {
-        run(
-            connection,
-            "INSERT INTO cas_pack_inline(pack_seq,image) VALUES(?1,?2)",
-            params![seq, image],
-        )?;
-    }
-    keys.insert(connection, seq, digest).map_err(sql_backend)?;
-    Ok(seq)
-}
-
 /// Whether the object was not registered yet; else its row says the same.
 fn register_loose(connection: &Connection, loose: &LooseInstall) -> Result<bool> {
-    let id = raw_object_digest(&loose.object_id).map_err(cas_backend)?;
-    let kind = cas::content_kind_code(loose.object_id.kind());
-    let file = match &loose.file {
-        Some((file_id, length)) => {
-            let digest = raw_file_digest(file_id);
-            Some((
-                digest.ok_or_else(|| native_backend("invalid FileId"))?,
-                length,
-            ))
-        }
-        None => None,
-    };
+    let id = raw_digest(&loose.object_id).map_err(cas_backend)?;
+    let kind = kind_code(loose.object_id.kind());
+    let file = loose.file.as_ref();
+    let file = file.map(|(file_id, length)| (file_id.digest_bytes(), length));
     let (file_id, file_length) = file.unzip();
     let row = params![
         &id[..],
@@ -211,7 +177,7 @@ pub(super) fn admit(
             set_bit(bitmap, ordinal);
         }
         if loose {
-            let id = raw_object_digest(object).map_err(cas_backend)?;
+            let id = raw_digest(object).map_err(cas_backend)?;
             run(
                 connection,
                 "INSERT OR IGNORE INTO space_loose_admissions(space_id,object_id) VALUES(?1,?2)",

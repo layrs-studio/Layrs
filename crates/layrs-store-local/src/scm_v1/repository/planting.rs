@@ -16,8 +16,6 @@ pub fn plant_records(root: impl AsRef<Path>, batch: &WriteBatch) -> Result<Vec<I
     let mut objects = batch.canonical_objects().iter();
     let outcomes = cas
         .put_ordered::<StoreError>(|| objects.next().map(|object| Ok(PutItem::Borrowed(object))))?
-        .into_iter()
-        .collect::<std::result::Result<_, _>>()
         .map_err(cas_backend)?;
     let publication = cas.take_publication().map_err(cas_backend)?;
     held.execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE")

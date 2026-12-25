@@ -80,27 +80,6 @@ impl Audited {
     }
 }
 
-impl NativeCas {
-    /// Scrub of the registered packs (loose files are walked by `scrub`
-    /// itself).
-    pub(super) fn scrub_registered(
-        &self,
-        catalog: &RegisteredCatalog,
-        report: &mut CasScrubReport,
-    ) {
-        catalog.audit_packs(self, |path, audited| {
-            report.checked_objects += 1;
-            if let Some((name, error)) = audited.failure() {
-                report.issues.push(CasScrubIssue {
-                    path: path.to_path_buf(),
-                    code: error.code(),
-                    message: format!("{name}{error}"),
-                });
-            }
-        });
-    }
-}
-
 impl RegisteredCatalog {
     /// Verifies every copy of the registered packs at its own place, never
     /// through the lookup by id (a sound copy elsewhere cannot hide a damaged
