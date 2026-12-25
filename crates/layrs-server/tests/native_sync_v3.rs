@@ -21,6 +21,8 @@ mod readers_drill;
 mod step_closure_drill;
 #[path = "support/webhook_drill.rs"]
 mod webhook_drill;
+#[path = "support/wide_drill.rs"]
+mod wide_drill;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use installation::{Account, Installation, api::Api, new_space, rows_read};
@@ -725,5 +727,6 @@ async fn a_built_project_moves_between_its_clients_and_the_server() {
     large_merge_drill::many_merges(&server.pool, &facade, &principal).await;
     large_merge_drill::many_branches(&facade, &principal).await;
     large_merge_drill::rename_conflict(&facade, &principal).await;
+    wide_drill::comment_in_a_wide_folder(&server, &repository, &facade, &principal).await;
     server.close().await;
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::v3::closure::MAX_OBJECT_BYTES;
 use types::invalid;
 
 impl PgCollaborationStore {
@@ -22,9 +23,12 @@ impl PgCollaborationStore {
         }
         for (index, name) in parts.iter().enumerate() {
             let descriptor = load_space_descriptor(self.repository.pool(), space, &tree_id).await?;
-            let bytes =
-                read_canonical_object(self.repository.cas().as_ref(), &descriptor, 4 * 1024 * 1024)
-                    .await?;
+            let bytes = read_canonical_object(
+                self.repository.cas().as_ref(),
+                &descriptor,
+                MAX_OBJECT_BYTES,
+            )
+            .await?;
             let tree: Tree = serde_json::from_slice(&bytes).map_err(bad)?;
             let entry = tree
                 .entries()
