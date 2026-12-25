@@ -524,30 +524,6 @@ impl VfsRecovery {
         state.ok_or_else(|| invalid("VFS registration has no complete reservation"))
     }
 
-    /// Namespace metadata only; never content-availability or reference-reuse
-    /// authority. NativeScmReader validates the canonical manifest/projections.
-    pub fn file_length_metadata(
-        store: &super::NativeStoreOpen,
-        id: &layrs_core::scm::FileId,
-    ) -> io::Result<u64> {
-        use layrs_store::scm::ScmReader;
-        let reader = super::NativeScmReader::new(store).map_err(io::Error::other)?;
-        let manifest_id = reader
-            .file_manifest_ids_metadata(id)
-            .map_err(io::Error::other)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| invalid("VFS file manifest metadata missing"))?;
-        let manifest = reader
-            .get_file_manifest(&manifest_id)
-            .map_err(io::Error::other)?
-            .ok_or_else(|| invalid("VFS file manifest missing"))?;
-        if manifest.file_id() != id {
-            return Err(invalid("VFS file manifest identity differs"));
-        }
-        Ok(manifest.byte_length())
-    }
-
     pub fn state(&self) -> &VfsRecoveryState {
         self.state.as_ref().expect("public journal always reserved")
     }

@@ -1394,14 +1394,9 @@ fn metadata_catalog(
                     pending.push((path, tree_id.clone(), depth + 1))
                 }
                 TreeEntryTarget::File { file_id } if !entry.executable() => {
-                    let size = match lengths.get(file_id) {
-                        Some(size) => *size,
-                        None => {
-                            let size = VfsRecovery::file_length_metadata(store, file_id)?;
-                            lengths.insert(file_id.clone(), size);
-                            size
-                        }
-                    };
+                    let size = *lengths
+                        .get(file_id)
+                        .ok_or(NativeClientError::Missing("VFS source File"))?;
                     total = total
                         .checked_add(size)
                         .ok_or(NativeClientError::InvalidState("VFS catalog size overflow"))?;
