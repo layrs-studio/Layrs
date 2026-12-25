@@ -101,10 +101,13 @@ impl PgPathPatchService {
         if source.expected_generation != target.expected_generation {
             return Err(V3StoreError::AuthorizationEpochChanged.into());
         }
-        let mut patch = scoped::sync_patch(&source)?;
-        patch.client_id = ClientId::parse("client:scoped-integration").map_err(invalid)?;
-        patch.idempotency_key = key.clone();
-        let (mut transaction, mut scope, _) = self.prepare_request(&patch).await?;
+        let identity = PatchIdentity {
+            client_id: ClientId::parse("client:scoped-integration").map_err(invalid)?,
+            idempotency_key: key.clone(),
+        };
+        let (mut transaction, mut scope, _) = self
+            .prepare_request(&source, identity, ScopedPathPatchIntent::Advance)
+            .await?;
         let step = transaction
             .steps
             .first()
@@ -122,7 +125,6 @@ impl PgPathPatchService {
         mutation.mutation_id =
             MutationId::parse(format!("mutation:{}", &key.as_str()[11..])).map_err(invalid)?;
         transaction.request_digest = transaction.computed_request_digest().map_err(invalid)?;
-        scope.request = patch;
         scope.transaction_digest = transaction.request_digest.clone();
         scope.integration = Some(path_patch_scope::ScopedIntegrationBinding {
             review_id: review_id.into(),

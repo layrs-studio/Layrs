@@ -1,5 +1,7 @@
 use super::*;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use layrs_core::scm::{Chunk, ChunkingDescriptor, FileManifest};
+use reqwest::StatusCode;
+use std::collections::BTreeMap;
 #[path = "projection_publication_drill.rs"]
 mod publication;
 #[path = "projection_refresh_drill.rs"]
@@ -9,53 +11,131 @@ mod scoped;
 #[path = "path_patch_security_drill.rs"]
 mod security;
 
-fn submission(
-    base: &SpaceBootstrap,
-    step: &StepId,
-    path: &str,
-    old: Option<FileId>,
-    bytes: &[u8],
-    key: &str,
-) -> PathPatchSubmission {
-    let mut request = PathPatchRequest {
-        schema_version: PathPatchSchema::V1,
-        space_id: base.space_id.clone(),
-        client_id: ClientId::parse("client:scoped-patch-test").unwrap(),
-        idempotency_key: IdempotencyKey::parse(format!("fixture-{key}")).unwrap(),
-        request_digest: base.current_policy_set_id.clone(),
-        layer_id: base
+/// One request and the bytes that it puts in place, each in one chunk.
+#[derive(Clone)]
+struct Patch {
+    request: ScopedPathPatchRequest,
+    files: BTreeMap<RepoPath, Vec<u8>>,
+}
+impl Patch {
+    fn new(
+        read: &Http,
+        base: &SpaceBootstrap,
+        step: &StepId,
+        path: &str,
+        old: Option<FileId>,
+        bytes: &[u8],
+        key: &str,
+    ) -> Self {
+        let canonical: Step =
+            serde_json::from_slice(&read.object(step, step.as_str(), ObjectKind::Step)).unwrap();
+        let path = RepoPath::parse(path).unwrap();
+        let entry = |id| PathPatchEntry {
+            target: TreeEntryTarget::file(id),
+            executable: false,
+        };
+        let layer = base
             .layers
             .iter()
             .find(|layer| layer.head_step_ids.contains(step))
-            .unwrap()
-            .record
-            .id()
-            .clone(),
-        base_step_id: step.clone(),
-        expected_repository_view_id: base.current_repository_view.repository_view_id.clone(),
-        expected_generation: base.current_repository_view_generation,
-        expected_policy_set_id: base.current_policy_set_id.clone(),
-        expected_authorization_epoch: base.authorization_epoch,
-        changes: vec![PathPatchChange {
-            path: RepoPath::parse(path).unwrap(),
-            expected: Nullable(old.map(|id| PathPatchEntry {
-                target: TreeEntryTarget::file(id),
-                executable: false,
-            })),
-            replacement: Nullable::some(PathPatchEntry {
-                target: TreeEntryTarget::file(FileId::from_bytes(bytes)),
-                executable: false,
-            }),
-        }],
-    };
-    request.request_digest = request.computed_request_digest().unwrap();
-    PathPatchSubmission {
-        request,
-        files: vec![PathPatchFile {
-            path: RepoPath::parse(path).unwrap(),
-            bytes_base64: STANDARD.encode(bytes),
-        }],
+            .unwrap();
+        let mut patch = Self {
+            request: ScopedPathPatchRequest {
+                schema_version: ScopedPathPatchSchema::V2,
+                intent: ScopedPathPatchIntent::Advance,
+                space_id: base.space_id.clone(),
+                client_id: ClientId::parse("client:scoped-patch-test").unwrap(),
+                idempotency_key: IdempotencyKey::parse(format!("fixture-{key}")).unwrap(),
+                request_digest: base.current_policy_set_id.clone(),
+                capture_digest: ObjectId::parse(FileId::from_bytes(key.as_bytes()).as_str())
+                    .unwrap(),
+                layer_id: layer.record.id().clone(),
+                base_step_id: step.clone(),
+                base_root_tree_id: canonical.root_tree_id().clone(),
+                expected_repository_view_id: base
+                    .current_repository_view
+                    .repository_view_id
+                    .clone(),
+                expected_generation: base.current_repository_view_generation,
+                expected_policy_set_id: base.current_policy_set_id.clone(),
+                expected_authorization_epoch: base.authorization_epoch,
+                changes: vec![PathPatchChange {
+                    path: path.clone(),
+                    expected: Nullable(old.map(entry)),
+                    replacement: Nullable::some(entry(FileId::from_bytes(bytes))),
+                }],
+                files: vec![],
+            },
+            files: BTreeMap::from([(path, bytes.to_vec())]),
+        };
+        patch.seal();
+        patch
     }
+    fn candidate(mut self) -> Self {
+        self.request.intent = ScopedPathPatchIntent::Candidate;
+        self.seal();
+        self
+    }
+    /// Makes the order, the manifests and the digest fit the content.
+    fn seal(&mut self) {
+        let fixed = ChunkingDescriptor::deterministic_fixed(SCOPED_CHUNK_BYTES).unwrap();
+        self.request.changes.sort_by(|a, b| a.path.cmp(&b.path));
+        self.request.files = self
+            .files
+            .iter()
+            .map(|(path, bytes)| ScopedPatchFile {
+                path: path.clone(),
+                manifest: FileManifest::from_chunks(
+                    fixed.clone(),
+                    &[Chunk::new(bytes.clone()).unwrap()],
+                )
+                .unwrap(),
+            })
+            .collect();
+        self.request.request_digest = self.request.computed_request_digest().unwrap();
+    }
+    fn begin(&self, read: &Http) -> Result<ScopedPatchProgress, StatusCode> {
+        accepted(read.post("path-patches/scoped", &self.request))
+    }
+    /// Begins the session and sends the bytes that it misses.
+    fn upload(&self, read: &Http) -> Result<ScopedPatchProgress, StatusCode> {
+        let progress = self.begin(read)?;
+        for chunk in &progress.missing {
+            let sent = put_chunk(read, &progress, chunk.file_index, &self.files[&chunk.path]);
+            assert!(sent.status().is_success());
+        }
+        Ok(progress)
+    }
+    fn publish(&self, read: &Http) -> Result<ScopedPathPatchReceipt, StatusCode> {
+        finalize(read, &self.upload(read)?)
+    }
+}
+fn accepted<T: serde::de::DeserializeOwned>(response: Response) -> Result<T, StatusCode> {
+    match response.status() {
+        status if status.is_success() => Ok(ok(response)),
+        status => Err(status),
+    }
+}
+fn put_chunk(read: &Http, progress: &ScopedPatchProgress, file: u32, bytes: &[u8]) -> Response {
+    let session = &progress.session_id;
+    let route = read.path(&format!(
+        "path-patches/scoped/{session}/files/{file}/chunks/0"
+    ));
+    let request = read.server.request("PUT", &route);
+    request.body(bytes.to_vec()).send().unwrap()
+}
+fn finalize_response(read: &Http, progress: &ScopedPatchProgress) -> Response {
+    let session = &progress.session_id;
+    read.post(
+        &format!("path-patches/scoped/{session}/finalize"),
+        json!({}),
+    )
+}
+fn finalize(
+    read: &Http,
+    progress: &ScopedPatchProgress,
+) -> Result<ScopedPathPatchReceipt, StatusCode> {
+    accepted(finalize_response(read, progress))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -149,7 +229,8 @@ pub(super) fn run(
     assert!(!migration_root.join("private.txt").exists());
     assert_eq!(migrated.projection.snapshot.base_step_id, *step);
     let private = read.file_id(step, "private.txt");
-    let patch = submission(
+    let patch = Patch::new(
+        read,
         &base,
         step,
         "public/allowed.txt",
@@ -157,18 +238,14 @@ pub(super) fn run(
         b"authorized edit with private sibling preserved",
         "scoped-allowed-edit",
     );
-    let receipt = reader.submit_path_patch(&patch).unwrap();
+    let receipt = patch.publish(read).unwrap();
     assert_eq!(
         receipt.receipt.status,
         ReceiptStatus::Applied,
         "{:?}",
         receipt.receipt.rejections
     );
-    assert_eq!(
-        reader.submit_path_patch(&patch).unwrap(),
-        receipt,
-        "exact retry"
-    );
+    assert_eq!(patch.publish(read).unwrap(), receipt, "exact retry");
     let next = receipt.receipt.accepted_step_ids[0].clone();
     assert_eq!(read.file_id(&next, "private.txt"), private);
     assert_eq!(
@@ -176,7 +253,8 @@ pub(super) fn run(
         FileId::from_bytes(b"authorized edit with private sibling preserved")
     );
     // Same idempotency key with a new canonical patch is not a fresh write.
-    let collision = submission(
+    let collision = Patch::new(
+        read,
         &base,
         step,
         "public/allowed.txt",
@@ -184,9 +262,10 @@ pub(super) fn run(
         b"different intent",
         "scoped-allowed-edit",
     );
-    assert!(reader.submit_path_patch(&collision).is_err());
+    assert!(collision.publish(read).is_err());
     let current = reader.bootstrap(&read.space).unwrap();
-    let hidden = submission(
+    let hidden = Patch::new(
+        read,
         &current,
         &next,
         "private.txt",
@@ -194,10 +273,7 @@ pub(super) fn run(
         b"must not replace hidden bytes",
         "scoped-hidden-denied",
     );
-    let denied = reader.submit_path_patch(&hidden).unwrap();
-    assert_eq!(denied.receipt.status, ReceiptStatus::Rejected);
-    assert!(denied.receipt.accepted_step_ids.is_empty());
-    assert_eq!(reader.submit_path_patch(&hidden).unwrap(), denied);
+    assert!(hidden.publish(read).is_err());
     assert_eq!(
         reader
             .bootstrap(&read.space)
@@ -206,7 +282,8 @@ pub(super) fn run(
         current.current_repository_view
     );
     // Knowing a hidden FileId cannot copy its contents through deduplication.
-    let mut stolen = submission(
+    let mut stolen = Patch::new(
+        read,
         &current,
         &next,
         "public/copied.txt",
@@ -221,7 +298,7 @@ pub(super) fn run(
         .unwrap()
         .target = TreeEntryTarget::file(private);
     stolen.request.request_digest = stolen.request.computed_request_digest().unwrap();
-    assert!(reader.submit_path_patch(&stolen).is_err());
+    assert!(stolen.begin(read).is_err());
     // Structural metadata and write rights are visible, but generic admission stays closed.
     let page = reader
         .projection_page(
@@ -247,7 +324,8 @@ pub(super) fn run(
                 && !entry.content_readable
                 && !entry.writable)
     );
-    let create = submission(
+    let create = Patch::new(
+        read,
         &current,
         &next,
         "public/new.txt",
@@ -256,10 +334,11 @@ pub(super) fn run(
         "scoped-create",
     );
     assert_eq!(
-        reader.submit_path_patch(&create).unwrap().receipt.status,
+        create.publish(read).unwrap().receipt.status,
         ReceiptStatus::Applied
     );
-    let stale = submission(
+    let stale = Patch::new(
+        read,
         &current,
         &next,
         "public/stale.txt",
@@ -268,7 +347,7 @@ pub(super) fn run(
         "scoped-stale-base",
     );
     assert_eq!(
-        reader.submit_path_patch(&stale).unwrap().receipt.status,
+        stale.publish(read).unwrap().receipt.status,
         ReceiptStatus::Rejected
     );
     publication::run(

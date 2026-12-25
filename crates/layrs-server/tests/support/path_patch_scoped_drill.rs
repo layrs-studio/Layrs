@@ -1,82 +1,5 @@
 use super::*;
-use layrs_core::scm::{Chunk, ChunkingDescriptor, FileManifest, LayerId, TreeId};
-
-fn request(
-    base: &SpaceBootstrap,
-    step: &StepId,
-    root: &TreeId,
-    old: &FileId,
-    bytes: &[u8],
-    key: &str,
-    capture: char,
-) -> ScopedPathPatchRequest {
-    let manifest = FileManifest::from_chunks(
-        ChunkingDescriptor::deterministic_fixed(SCOPED_CHUNK_BYTES).unwrap(),
-        &[Chunk::new(bytes.to_vec()).unwrap()],
-    )
-    .unwrap();
-    let path = RepoPath::parse("public/allowed.txt").unwrap();
-    let mut request = ScopedPathPatchRequest {
-        schema_version: ScopedPathPatchSchema::V2,
-        intent: ScopedPathPatchIntent::Candidate,
-        space_id: base.space_id.clone(),
-        client_id: ClientId::parse("client:scoped-stream-test").unwrap(),
-        idempotency_key: IdempotencyKey::parse(format!("scoped-stream-{key}")).unwrap(),
-        request_digest: base.current_policy_set_id.clone(),
-        capture_digest: ObjectId::parse(format!("blake3:{}", capture.to_string().repeat(64)))
-            .unwrap(),
-        layer_id: base
-            .layers
-            .iter()
-            .find(|layer| layer.head_step_ids.contains(step))
-            .unwrap()
-            .record
-            .id()
-            .clone(),
-        base_step_id: step.clone(),
-        base_root_tree_id: root.clone(),
-        expected_repository_view_id: base.current_repository_view.repository_view_id.clone(),
-        expected_generation: base.current_repository_view_generation,
-        expected_policy_set_id: base.current_policy_set_id.clone(),
-        expected_authorization_epoch: base.authorization_epoch,
-        changes: vec![PathPatchChange {
-            path: path.clone(),
-            expected: Nullable::some(PathPatchEntry {
-                target: TreeEntryTarget::file(old.clone()),
-                executable: false,
-            }),
-            replacement: Nullable::some(PathPatchEntry {
-                target: TreeEntryTarget::file(FileId::from_bytes(bytes)),
-                executable: false,
-            }),
-        }],
-        files: vec![ScopedPatchFile { path, manifest }],
-    };
-    request.request_digest = request.computed_request_digest().unwrap();
-    request.validate().unwrap();
-    request
-}
-
-fn begin(read: &Http, request: &ScopedPathPatchRequest) -> ScopedPatchProgress {
-    ok(read.post("path-patches/scoped", request))
-}
-
-/// Sends the only chunk of a candidate.
-fn put_chunk(read: &Http, progress: &ScopedPatchProgress, bytes: &[u8]) -> Response {
-    let route = format!(
-        "path-patches/scoped/{}/files/0/chunks/0",
-        progress.session_id
-    );
-    let request = read.server.request("PUT", &read.path(&route));
-    request.body(bytes.to_vec()).send().unwrap()
-}
-
-fn finalize(read: &Http, progress: &ScopedPatchProgress) -> ScopedPathPatchReceipt {
-    ok(read.post(
-        &format!("path-patches/scoped/{}/finalize", progress.session_id),
-        json!({}),
-    ))
-}
+use layrs_core::scm::LayerId;
 
 pub(super) fn run(
     reader: &NativeRemote,
@@ -85,32 +8,31 @@ pub(super) fn run(
     step: &StepId,
     old: &FileId,
 ) {
-    let canonical: Step =
-        serde_json::from_slice(&read.object(step, step.as_str(), ObjectKind::Step)).unwrap();
     let bytes = b"candidate streamed bytes prove per-session possession";
-    let first = request(
+    let first = Patch::new(
+        read,
         base,
         step,
-        canonical.root_tree_id(),
-        old,
+        "public/allowed.txt",
+        Some(old.clone()),
         bytes,
         "candidate-0001",
-        'b',
-    );
-    let progress = begin(read, &first);
+    )
+    .candidate();
+    let progress = first.begin(read).unwrap();
     assert_eq!(progress.missing.len(), 1);
     assert_eq!(progress.missing[0].file_index, 0);
     assert_eq!(progress.missing[0].ordinal, 0);
-    assert_eq!(begin(read, &first), progress);
-    let wrong = put_chunk(read, &progress, &vec![b'x'; bytes.len()]);
+    assert_eq!(first.begin(read).unwrap(), progress);
+    let wrong = put_chunk(read, &progress, 0, &vec![b'x'; bytes.len()]);
     assert!(
         !wrong.status().is_success(),
         "wrong body must fail before CAS admission"
     );
-    assert!(put_chunk(read, &progress, bytes).status().is_success());
-    let complete = begin(read, &first);
+    assert!(put_chunk(read, &progress, 0, bytes).status().is_success());
+    let complete = first.begin(read).unwrap();
     assert!(complete.missing.is_empty());
-    let receipt = finalize(read, &complete);
+    let receipt = finalize(read, &complete).unwrap();
     assert_eq!(
         receipt.receipt.status,
         ReceiptStatus::Applied,
@@ -118,9 +40,9 @@ pub(super) fn run(
         receipt.receipt.rejections
     );
     assert_eq!(receipt.receipt.view_result, Nullable::null());
-    assert_eq!(receipt.request_digest, first.request_digest);
-    assert_eq!(receipt.idempotency_key, first.idempotency_key);
-    assert_eq!(finalize(read, &complete), receipt);
+    assert_eq!(receipt.request_digest, first.request.request_digest);
+    assert_eq!(receipt.idempotency_key, first.request.idempotency_key);
+    assert_eq!(finalize(read, &complete).unwrap(), receipt);
     assert_eq!(
         reader
             .bootstrap(&read.space)
@@ -131,28 +53,29 @@ pub(super) fn run(
 
     // The same canonical Step may be admitted by another source capture. The
     // second session must supply its own bytes even when the chunk exists.
-    let second = request(
+    let second = Patch::new(
+        read,
         base,
         step,
-        canonical.root_tree_id(),
-        old,
+        "public/allowed.txt",
+        Some(old.clone()),
         bytes,
         "candidate-0002",
-        'c',
-    );
-    let second_progress = begin(read, &second);
+    )
+    .candidate();
+    let second_progress = second.begin(read).unwrap();
     assert_eq!(second_progress.missing.len(), 1);
-    let wrong = put_chunk(read, &second_progress, &vec![b'x'; bytes.len()]);
+    let wrong = put_chunk(read, &second_progress, 0, &vec![b'x'; bytes.len()]);
     assert!(
         !wrong.status().is_success(),
         "known ChunkId is not possession proof"
     );
     assert!(
-        put_chunk(read, &second_progress, bytes)
+        put_chunk(read, &second_progress, 0, bytes)
             .status()
             .is_success()
     );
-    let second_receipt = finalize(read, &second_progress);
+    let second_receipt = finalize(read, &second_progress).unwrap();
     assert_eq!(
         second_receipt.receipt.status,
         ReceiptStatus::Applied,
@@ -181,23 +104,22 @@ pub(super) fn review_integration(
         .unwrap()
         .head_step_ids[0]
         .clone();
-    let canonical: Step =
-        serde_json::from_slice(&read.object(&step, step.as_str(), ObjectKind::Step)).unwrap();
     let old = read.file_id(&step, "public/allowed.txt");
     let bytes = b"reviewed candidate with scoped approval";
-    let source = request(
+    let source = Patch::new(
+        read,
         &base,
         &step,
-        canonical.root_tree_id(),
-        &old,
+        "public/allowed.txt",
+        Some(old.clone()),
         bytes,
         "reviewed-0001",
-        'd',
-    );
-    let progress = begin(read, &source);
+    )
+    .candidate();
+    let progress = source.begin(read).unwrap();
     assert_eq!(progress.missing.len(), 1);
-    assert!(put_chunk(read, &progress, bytes).status().is_success());
-    let candidate = finalize(read, &progress);
+    assert!(put_chunk(read, &progress, 0, bytes).status().is_success());
+    let candidate = finalize(read, &progress).unwrap();
     assert_eq!(
         candidate.receipt.status,
         ReceiptStatus::Applied,
@@ -213,30 +135,32 @@ pub(super) fn review_integration(
         base.current_repository_view
     );
     let stale_bytes = b"candidate uploaded before a competing View advance";
-    let stale_source = request(
+    let stale_source = Patch::new(
+        read,
         &base,
         &step,
-        canonical.root_tree_id(),
-        &old,
+        "public/allowed.txt",
+        Some(old.clone()),
         stale_bytes,
         "stale-candidate-0001",
-        'e',
-    );
-    let stale_progress = begin(read, &stale_source);
+    )
+    .candidate();
+    let stale_progress = stale_source.begin(read).unwrap();
     assert!(
-        put_chunk(read, &stale_progress, stale_bytes)
+        put_chunk(read, &stale_progress, 0, stale_bytes)
             .status()
             .is_success()
     );
-    let never_uploaded = request(
+    let never_uploaded = Patch::new(
+        read,
         &base,
         &step,
-        canonical.root_tree_id(),
-        &old,
+        "public/allowed.txt",
+        Some(old.clone()),
         b"stale metadata without an uploaded Chunk",
         "stale-candidate-0002",
-        'f',
-    );
+    )
+    .candidate();
     let review: ScopedReview = ok(read.post(
         "scoped-reviews",
         ScopedReviewProposalRequest {
@@ -326,19 +250,22 @@ pub(super) fn review_integration(
             .current_repository_view,
         base.current_repository_view
     );
-    assert!(begin(read, &stale_source).missing.is_empty());
-    let stale_receipt = finalize(read, &stale_progress);
+    assert!(stale_source.begin(read).unwrap().missing.is_empty());
+    let stale_receipt = finalize(read, &stale_progress).unwrap();
     assert_eq!(stale_receipt.receipt.status, ReceiptStatus::Rejected);
     assert_eq!(
         stale_receipt.receipt.rejections[0].code,
         RejectionCode::ViewGenerationConflict
     );
-    assert_eq!(finalize(read, &stale_progress), stale_receipt);
-    let no_chunk_progress = begin(read, &never_uploaded);
+    assert_eq!(finalize(read, &stale_progress).unwrap(), stale_receipt);
+    let no_chunk_progress = never_uploaded.begin(read).unwrap();
     assert!(no_chunk_progress.missing.is_empty());
-    let no_chunk_receipt = finalize(read, &no_chunk_progress);
+    let no_chunk_receipt = finalize(read, &no_chunk_progress).unwrap();
     assert_eq!(no_chunk_receipt.receipt.status, ReceiptStatus::Rejected);
-    assert_eq!(finalize(read, &no_chunk_progress), no_chunk_receipt);
+    assert_eq!(
+        finalize(read, &no_chunk_progress).unwrap(),
+        no_chunk_receipt
+    );
     eprintln!(
         "HTTPS scoped review: candidate, redaction, integration and stale terminal replay PASS"
     );

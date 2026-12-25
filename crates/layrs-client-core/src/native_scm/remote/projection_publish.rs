@@ -6,10 +6,16 @@ use layrs_store_local::projection::{
     CompletedPublication, ProjectionIdentity, ProjectionStore, VersionedProjection,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectionPublicationReceipt {
+    pub request_digest: ObjectId,
+    pub receipt: SyncTransactionReceipt,
+}
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectionPublicationOutcome {
-    pub receipt: PathPatchReceipt,
+    pub receipt: ProjectionPublicationReceipt,
     pub projection: VersionedProjection,
     pub pending_local_acceptance: bool,
     pub historical: bool,
@@ -32,158 +38,7 @@ pub(super) fn completed_projection_publication(
         .map_err(local)?
         .map(|completed| (store.identity().clone(), completed)))
 }
-fn publication_binding(
-    worktree: &WorktreeId,
-    capture_digest: &str,
-    layer: &LayerId,
-) -> RemoteResult<(ClientId, IdempotencyKey)> {
-    let key = blake3::hash(format!("{capture_digest}\0{layer}").as_bytes());
-    Ok((
-        ClientId::parse(format!(
-            "client:{}",
-            worktree.as_str().trim_start_matches("worktree:")
-        ))
-        .map_err(local)?,
-        IdempotencyKey::parse(format!("projection-{key}")).map_err(local)?,
-    ))
-}
 impl NativeRemote {
-    pub(super) fn publish_projection_v1(
-        &self,
-        store: &ProjectionStore,
-        sequence: u64,
-        layer: &LayerId,
-    ) -> RemoteResult<ProjectionPublicationOutcome> {
-        if self.origin().trim_end_matches('/') != store.identity().origin {
-            return Err(NativeRemoteError::Invalid("projection origin mismatch"));
-        }
-        if let Some((identity, completed)) = completed_projection_publication(store, sequence)? {
-            let receipt: PathPatchReceipt = serde_json::from_slice(&completed.receipt_bytes)?;
-            receipt.receipt.validate_v3().map_err(local)?;
-            let capture = store.captured_patch(sequence).map_err(local)?;
-            let (client, key) = publication_binding(&identity.worktree_id, &capture.digest, layer)?;
-            if capture.identity != identity
-                || receipt.receipt.principal_id.as_str() != identity.principal_id
-                || receipt.receipt.space_id != identity.space_id
-                || receipt.receipt.client_id != client
-                || receipt.receipt.idempotency_key != key
-                || receipt
-                    .receipt
-                    .view_result
-                    .0
-                    .as_ref()
-                    .is_some_and(|result| result.layer_results.iter().any(|r| &r.layer_id != layer))
-            {
-                return Err(NativeRemoteError::Invalid(
-                    "completed publication identity or Layer mismatch",
-                ));
-            }
-            return Ok(ProjectionPublicationOutcome {
-                receipt,
-                projection: completed.projection,
-                pending_local_acceptance: false,
-                historical: identity != *store.identity(),
-            });
-        }
-        let state = store.state().map_err(local)?;
-        // New captures are only published by the scoped protocol: a v1 request
-        // is resumed when a released build saved it, never prepared again.
-        let pending =
-            store
-                .pending_publication()
-                .map_err(local)?
-                .ok_or(NativeRemoteError::Invalid(
-                    "partial publication changed concurrently; retry",
-                ))?;
-        let submission: PathPatchSubmission = serde_json::from_slice(&pending.request_bytes)?;
-        if pending.sequence != sequence
-            || &submission.request.layer_id != layer
-            || pending.projection_generation != state.generation
-            || pending.projection_digest != state.digest
-            || submission.request.space_id != store.identity().space_id
-            || submission.request.base_step_id != state.snapshot.base_step_id
-        {
-            return Err(NativeRemoteError::Invalid(
-                "another exact partial publication is pending",
-            ));
-        }
-        let receipt: PathPatchReceipt = match &pending.receipt_bytes {
-            Some(bytes) => serde_json::from_slice(bytes)?,
-            None => {
-                // A saved request may not have reached the server yet. Do not
-                // submit it under a different account after a session switch.
-                let principal: PrincipalId =
-                    serde_json::from_value(self.whoami()?["principal_id"].clone())?;
-                if principal.as_str() != store.identity().principal_id {
-                    return Err(NativeRemoteError::Invalid(
-                        "projection publication principal changed",
-                    ));
-                }
-                let receipt = self.submit_path_patch(&submission)?;
-                if receipt.receipt.principal_id.as_str() != store.identity().principal_id {
-                    return Err(NativeRemoteError::Invalid(
-                        "projection receipt principal mismatch",
-                    ));
-                }
-                store
-                    .record_publication_receipt(sequence, &serde_jcs::to_vec(&receipt)?)
-                    .map_err(local)?;
-                receipt
-            }
-        };
-        receipt.receipt.validate_v3().map_err(local)?;
-        if receipt.request_digest != submission.request.request_digest
-            || receipt.receipt.principal_id.as_str() != store.identity().principal_id
-            || receipt.receipt.space_id != store.identity().space_id
-            || receipt.receipt.client_id != submission.request.client_id
-            || receipt.receipt.idempotency_key != submission.request.idempotency_key
-        {
-            return Err(NativeRemoteError::Invalid(
-                "saved projection receipt correlation mismatch",
-            ));
-        }
-        if receipt.receipt.status == ReceiptStatus::Rejected {
-            let projection = store
-                .finish_publication(sequence, &serde_jcs::to_vec(&receipt)?, None)
-                .map_err(local)?;
-            return Ok(ProjectionPublicationOutcome {
-                receipt,
-                projection,
-                pending_local_acceptance: false,
-                historical: false,
-            });
-        }
-        // A committed receipt survives loss of bootstrap/read permission. Leave
-        // acceptance pending rather than inventing a root or forgetting the commit.
-        let next = match self.accepted_projection(
-            store,
-            &state.snapshot,
-            &submission.request.layer_id,
-            &submission.request.base_step_id,
-            &submission.request.changes,
-            &receipt.receipt,
-        ) {
-            Ok(next) => next,
-            Err(_) => {
-                return Ok(ProjectionPublicationOutcome {
-                    receipt,
-                    projection: state,
-                    pending_local_acceptance: true,
-                    historical: false,
-                });
-            }
-        };
-        let projection = store
-            .finish_publication(sequence, &serde_jcs::to_vec(&receipt)?, Some(&next))
-            .map_err(local)?;
-        Ok(ProjectionPublicationOutcome {
-            receipt,
-            projection,
-            pending_local_acceptance: false,
-            historical: false,
-        })
-    }
-
     pub(super) fn accepted_projection(
         &self,
         store: &ProjectionStore,

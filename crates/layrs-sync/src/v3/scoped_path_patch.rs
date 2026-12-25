@@ -1,4 +1,5 @@
-//! Metadata-only, resumable exact path patches. V1 wire identities remain unchanged.
+//! Resumable patches of exact paths: the request carries metadata only, and the
+//! bytes follow in chunks.
 use super::{
     ClientId, IdempotencyKey, PathPatchChange, SyncTransactionReceipt, V3ValidationError,
     validate_path_patch_changes,
@@ -200,6 +201,7 @@ pub struct ScopedReviewIntegrationRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v3::{MAX_PATH_PATCH_CHANGES, PathPatchEntry};
     use layrs_core::scm::{ChunkingDescriptor, FileId};
     use serde_json::json;
 
@@ -226,24 +228,69 @@ mod tests {
     }
 
     #[test]
-    fn v2_digest_binds_intent_capture_and_manifest_without_changing_v1() {
+    fn the_digest_binds_every_field_of_the_request() {
         let original = request();
         original.validate().unwrap();
-        let mut candidate_to_advance = original.clone();
-        candidate_to_advance.intent = ScopedPathPatchIntent::Advance;
-        assert!(candidate_to_advance.validate().is_err());
-        let mut other_capture = original.clone();
-        other_capture.capture_digest =
-            ObjectId::parse(format!("blake3:{}", "b".repeat(64))).unwrap();
-        assert!(other_capture.validate().is_err());
-        let mut no_manifest = original.clone();
-        no_manifest.files.clear();
-        no_manifest.request_digest = no_manifest.computed_request_digest().unwrap();
-        assert!(no_manifest.validate().is_err());
+        let other = || ObjectId::parse(format!("blake3:{}", "b".repeat(64))).unwrap();
+        let replacement = |request: &mut ScopedPathPatchRequest,
+                           change: fn(&mut PathPatchEntry)| {
+            change(request.changes[0].replacement.0.as_mut().unwrap());
+        };
+        let mutations: [&dyn Fn(&mut ScopedPathPatchRequest); 9] = [
+            &|r| r.intent = ScopedPathPatchIntent::Advance,
+            &|r| r.capture_digest = other(),
+            &|r| r.space_id = SpaceId::parse("space:foreign").unwrap(),
+            &|r| r.expected_generation += 1,
+            &|r| r.expected_policy_set_id = other(),
+            &|r| r.expected_authorization_epoch += 1,
+            &|r| r.changes[0].path = RepoPath::parse("other").unwrap(),
+            &|r| r.changes[0].expected = r.changes[0].replacement.clone(),
+            &|r| replacement(r, |entry| entry.executable = true),
+        ];
+        for mutate in mutations {
+            let mut changed = original.clone();
+            mutate(&mut changed);
+            assert_ne!(
+                changed.computed_request_digest().unwrap(),
+                original.request_digest
+            );
+            assert!(changed.validate().is_err());
+        }
         let encoded = serde_jcs::to_vec(&original).unwrap();
         assert_eq!(
             serde_json::from_slice::<ScopedPathPatchRequest>(&encoded).unwrap(),
             original
         );
+    }
+
+    #[test]
+    fn a_replacement_needs_the_manifest_of_its_own_bytes() {
+        let refused = |change: fn(&mut ScopedPathPatchRequest)| {
+            let mut request = request();
+            change(&mut request);
+            request.request_digest = request.computed_request_digest().unwrap();
+            assert!(request.validate().is_err());
+        };
+        refused(|request| request.files.clear());
+        refused(|request| {
+            request.changes[0].replacement.0.as_mut().unwrap().target =
+                TreeEntryTarget::file(FileId::from_bytes(b"other bytes"));
+        });
+    }
+
+    #[test]
+    fn a_missing_expectation_an_unknown_field_and_too_many_changes_are_refused() {
+        let original = request();
+        let mut value = serde_json::to_value(&original).unwrap();
+        value["changes"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("expected");
+        assert!(serde_json::from_value::<ScopedPathPatchRequest>(value).is_err());
+        let mut value = serde_json::to_value(&original).unwrap();
+        value["actorId"] = "actor:forged".into();
+        assert!(serde_json::from_value::<ScopedPathPatchRequest>(value).is_err());
+        let changes = vec![original.changes[0].clone(); MAX_PATH_PATCH_CHANGES + 1];
+        assert!(validate_path_patch_changes(&changes).is_err());
     }
 }

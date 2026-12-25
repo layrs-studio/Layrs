@@ -363,17 +363,17 @@ impl PgTransactionStore {
         if let Some(scope) = scope {
             if scope.integration.is_none()
                 && (prepared.authority.repository_view_id
-                    != scope.request.expected_repository_view_id
+                    != scope.source.expected_repository_view_id
                     || prepared.authority.repository_view_generation
-                        != scope.request.expected_generation
-                    || prepared.authority.policy_set_id != scope.request.expected_policy_set_id
+                        != scope.source.expected_generation
+                    || prepared.authority.policy_set_id != scope.source.expected_policy_set_id
                     || prepared.authority.authorization_epoch
-                        != scope.request.expected_authorization_epoch)
+                        != scope.source.expected_authorization_epoch)
             {
                 prepared.rejection = Some(reject(
-                    if prepared.authority.policy_set_id != scope.request.expected_policy_set_id
+                    if prepared.authority.policy_set_id != scope.source.expected_policy_set_id
                         || prepared.authority.authorization_epoch
-                            != scope.request.expected_authorization_epoch
+                            != scope.source.expected_authorization_epoch
                     {
                         RejectionCode::AuthorizationEpochChanged
                     } else {

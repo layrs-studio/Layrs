@@ -59,7 +59,8 @@ pub(super) fn run(
     assert_eq!(capture.changes.len(), 1);
     // Crash after journaling but before dispatch, then switch accounts. The new
     // principal must not execute the original account's pending intent.
-    let mut prepared = submission(
+    let mut prepared = Patch::new(
+        read,
         &base,
         &step,
         "public/allowed.txt",
@@ -77,16 +78,17 @@ pub(super) fn run(
     ))
     .unwrap();
     prepared.request.idempotency_key = IdempotencyKey::parse(format!(
-        "projection-{}",
-        blake3::hash(format!("{}\0{layer}", capture.digest).as_bytes())
+        "projection-v2-{}",
+        blake3::hash(format!("{}\0{layer}\0advance", capture.digest).as_bytes())
     ))
     .unwrap();
-    prepared.request.request_digest = prepared.request.computed_request_digest().unwrap();
+    prepared.request.capture_digest = ObjectId::parse(capture.digest.clone()).unwrap();
+    prepared.seal();
     store
         .begin_publication(
             capture.sequence,
             state.generation,
-            &serde_jcs::to_vec(&prepared).unwrap(),
+            &serde_jcs::to_vec(&prepared.request).unwrap(),
         )
         .unwrap();
     assert!(

@@ -1,16 +1,12 @@
 use super::*;
 impl PgPathPatchService {
+    /// The transaction that `patch` asks for, recorded under `identity`. A
+    /// candidate leaves the View where it is, `intent` says so.
     pub(super) async fn prepare_request(
         &self,
-        patch: &PathPatchRequest,
-    ) -> V3StoreResult<(SyncTransactionRequest, ScopedPatch, Vec<Tree>)> {
-        self.prepare_request_with_intent(patch, None).await
-    }
-
-    pub(super) async fn prepare_request_with_intent(
-        &self,
-        patch: &PathPatchRequest,
-        source: Option<&ScopedPathPatchRequest>,
+        patch: &ScopedPathPatchRequest,
+        identity: PatchIdentity,
+        intent: ScopedPathPatchIntent,
     ) -> V3StoreResult<(SyncTransactionRequest, ScopedPatch, Vec<Tree>)> {
         let bytes: String = sqlx::query_scalar("SELECT s.canonical_record_jcs FROM steps s JOIN space_steps ss ON ss.step_id=s.step_id WHERE ss.space_id=$1 AND s.step_id=$2")
             .bind(patch.space_id.as_str()).bind(patch.base_step_id.as_str()).fetch_optional(self.repository.pool()).await?.ok_or(V3StoreError::NotFound)?;
@@ -18,7 +14,7 @@ impl PgPathPatchService {
         if step.id() != &patch.base_step_id {
             return Err(V3StoreError::IdentityMismatch);
         }
-        if source.is_some_and(|source| source.base_root_tree_id != *step.root_tree_id()) {
+        if patch.base_root_tree_id != *step.root_tree_id() {
             return Err(V3StoreError::IdentityMismatch);
         }
         let bytes: String = sqlx::query_scalar("SELECT canonical_record_jcs FROM repository_views WHERE space_id=$1 AND repository_view_id=$2")
@@ -128,20 +124,17 @@ impl PgPathPatchService {
             protocol: SyncV3Protocol::V3,
             message_type: TransactionRequestType::Request,
             space_id: patch.space_id.clone(),
-            client_id: patch.client_id.clone(),
-            idempotency_key: patch.idempotency_key.clone(),
+            client_id: identity.client_id.clone(),
+            idempotency_key: identity.idempotency_key.clone(),
             request_digest: patch.request_digest.clone(),
             known_event_cursor: None,
             steps: vec![next],
             observations: vec![],
             products: vec![],
             policy_root_mutation: None,
-            view_mutation: if source
-                .is_some_and(|source| source.intent == ScopedPathPatchIntent::Candidate)
-            {
-                None
-            } else {
-                Some(RepositoryViewMutation {
+            view_mutation: match intent {
+                ScopedPathPatchIntent::Candidate => None,
+                ScopedPathPatchIntent::Advance => Some(RepositoryViewMutation {
                     mutation_id: MutationId::parse(format!(
                         "mutation:path-patch-{}",
                         &patch.request_digest.as_str()[7..]
@@ -157,20 +150,17 @@ impl PgPathPatchService {
                     }],
                     expected_policy_version_object_ids: captured_policy_version_object_ids(&policy)
                         .map_err(invalid)?,
-                })
+                }),
             },
         };
         request.request_digest = request.computed_request_digest().map_err(invalid)?;
         let scope = ScopedPatch {
-            request: patch.clone(),
+            source: patch.clone(),
+            identity,
             root: step.root_tree_id().clone(),
             transaction_digest: request.request_digest.clone(),
-            candidate: source
-                .filter(|source| source.intent == ScopedPathPatchIntent::Candidate)
-                .map(|source| path_patch_scope::ScopedCandidateSource {
-                    source_request: source.clone(),
-                    candidate_id: format!("candidate:{}", &source.request_digest.as_str()[7..]),
-                }),
+            candidate_id: (intent == ScopedPathPatchIntent::Candidate)
+                .then(|| format!("candidate:{}", &patch.request_digest.as_str()[7..])),
             integration: None,
         };
         Ok((request, scope, patched.regenerated_trees))

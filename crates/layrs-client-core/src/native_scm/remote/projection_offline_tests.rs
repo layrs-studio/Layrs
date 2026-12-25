@@ -353,7 +353,7 @@ fn corrupt_download_and_missing_captured_chunk_never_become_ready_or_remote_repa
 #[test]
 fn imported_capture_refuses_network_and_receipt_replay_uses_original_identity() {
     use layrs_store_local::projection::ProjectionIdentity;
-    for protocol in [0, 1, 2] {
+    for published in [false, true] {
         let f = Fixture::new();
         let family = f.family();
         let source_root = f.root.join("source");
@@ -372,7 +372,7 @@ fn imported_capture_refuses_network_and_receipt_replay_uses_original_identity() 
         std::fs::write(source_root.join("allowed.txt"), b"original capture").unwrap();
         let capture = source.capture_patch(1).unwrap();
         let layer = LayerId::parse("layer:test").unwrap();
-        if protocol != 0 {
+        if published {
             let request_digest = ObjectId::parse(format!("blake3:{}", "d".repeat(64))).unwrap();
             let mut receipt: serde_json::Value = serde_json::from_str(include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -380,44 +380,23 @@ fn imported_capture_refuses_network_and_receipt_replay_uses_original_identity() 
             )))
             .unwrap();
             receipt["clientId"] = serde_json::json!("client:source");
-            let key = if protocol == 1 {
-                format!(
-                    "projection-{}",
-                    blake3::hash(format!("{}\0{layer}", capture.digest).as_bytes())
-                )
-            } else {
-                format!(
-                    "projection-v2-{}",
-                    blake3::hash(format!("{}\0{layer}\0advance", capture.digest).as_bytes())
-                )
-            };
-            receipt["idempotencyKey"] = serde_json::json!(if protocol == 1 {
-                key.clone()
-            } else {
-                format!("scoped-v2-{}", &request_digest.as_str()[7..])
-            });
+            let key = blake3::hash(format!("{}\0{layer}\0advance", capture.digest).as_bytes());
+            receipt["idempotencyKey"] =
+                serde_json::json!(format!("scoped-v2-{}", &request_digest.as_str()[7..]));
             let inner: SyncTransactionReceipt = serde_json::from_value(receipt).unwrap();
             inner.validate_v3().unwrap();
-            let bytes = if protocol == 1 {
-                canonical_json(&PathPatchReceipt {
-                    request_digest: request_digest.clone(),
-                    receipt: inner,
-                })
-                .unwrap()
-            } else {
-                canonical_json(&ScopedPathPatchReceipt {
-                    request_digest,
-                    client_id: ClientId::parse("client:source").unwrap(),
-                    idempotency_key: IdempotencyKey::parse(key).unwrap(),
-                    capture_digest: ObjectId::parse(capture.digest.clone()).unwrap(),
-                    layer_id: layer.clone(),
-                    base_step_id: source.state().unwrap().snapshot.base_step_id,
-                    intent: ScopedPathPatchIntent::Advance,
-                    candidate_id: None,
-                    receipt: inner,
-                })
-                .unwrap()
-            };
+            let bytes = canonical_json(&ScopedPathPatchReceipt {
+                request_digest,
+                client_id: ClientId::parse("client:source").unwrap(),
+                idempotency_key: IdempotencyKey::parse(format!("projection-v2-{key}")).unwrap(),
+                capture_digest: ObjectId::parse(capture.digest.clone()).unwrap(),
+                layer_id: layer.clone(),
+                base_step_id: source.state().unwrap().snapshot.base_step_id,
+                intent: ScopedPathPatchIntent::Advance,
+                candidate_id: None,
+                receipt: inner,
+            })
+            .unwrap();
             source
                 .begin_publication(capture.sequence, 1, b"{\"fixture\":true}")
                 .unwrap();
@@ -440,7 +419,7 @@ fn imported_capture_refuses_network_and_receipt_replay_uses_original_identity() 
         let result = f
             .remote
             .publish_projection(&store, capture.sequence, &layer);
-        if protocol == 0 {
+        if !published {
             assert!(result
                 .unwrap_err()
                 .to_string()

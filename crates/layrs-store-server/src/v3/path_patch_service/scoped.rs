@@ -8,24 +8,12 @@ fn session_id(request: &ScopedPathPatchRequest) -> String {
     format!("scoped-patch:{}", &request.request_digest.as_str()[7..])
 }
 
-pub(super) fn sync_patch(request: &ScopedPathPatchRequest) -> V3StoreResult<PathPatchRequest> {
-    Ok(PathPatchRequest {
-        schema_version: PathPatchSchema::V1,
-        space_id: request.space_id.clone(),
+/// A session is recorded once, whatever key its client gave to the request.
+fn session_identity(request: &ScopedPathPatchRequest) -> V3StoreResult<PatchIdentity> {
+    let key = format!("scoped-v2-{}", &request.request_digest.as_str()[7..]);
+    Ok(PatchIdentity {
         client_id: request.client_id.clone(),
-        idempotency_key: IdempotencyKey::parse(format!(
-            "scoped-v2-{}",
-            &request.request_digest.as_str()[7..]
-        ))
-        .map_err(invalid)?,
-        request_digest: request.request_digest.clone(),
-        layer_id: request.layer_id.clone(),
-        base_step_id: request.base_step_id.clone(),
-        expected_repository_view_id: request.expected_repository_view_id.clone(),
-        expected_generation: request.expected_generation,
-        expected_policy_set_id: request.expected_policy_set_id.clone(),
-        expected_authorization_epoch: request.expected_authorization_epoch,
-        changes: request.changes.clone(),
+        idempotency_key: IdempotencyKey::parse(key).map_err(invalid)?,
     })
 }
 
@@ -108,6 +96,14 @@ impl PgPathPatchService {
         Ok(())
     }
 
+    async fn prepare_session(
+        &self,
+        request: &ScopedPathPatchRequest,
+    ) -> V3StoreResult<(SyncTransactionRequest, ScopedPatch, Vec<Tree>)> {
+        self.prepare_request(request, session_identity(request)?, request.intent)
+            .await
+    }
+
     async fn replay_scoped_store(
         &self,
         principal: &PrincipalContext,
@@ -182,10 +178,7 @@ impl PgPathPatchService {
                 })
                 .await?,
         )?;
-        let patch = sync_patch(request)?;
-        let (transaction, scope, _) = self
-            .prepare_request_with_intent(&patch, Some(request))
-            .await?;
+        let (transaction, scope, _) = self.prepare_session(request).await?;
         if scope
             .decisions(&self.repository, principal, &authority, &transaction, &[])
             .await?
@@ -251,8 +244,7 @@ impl PgPathPatchService {
             self.scoped_replay_authority(principal, request).await?;
             // A stale request can only reach a rejected receipt. Still validate
             // its immutable base and patch shape before recording a session.
-            self.prepare_request_with_intent(&sync_patch(request)?, Some(request))
-                .await?;
+            self.prepare_session(request).await?;
         } else {
             self.scoped_authority(principal, request).await?;
         }
@@ -457,15 +449,12 @@ impl PgPathPatchService {
         id: &str,
     ) -> Result<ScopedPathPatchReceipt, TransactionServiceError> {
         let source = self.scoped_session(principal, space, id).await?;
-        let patch = sync_patch(&source)?;
         if let Some(receipt) = self.replay_scoped(principal, &source).await? {
             self.scoped_replay_authority(principal, &source).await?;
             return Ok(receipt);
         }
         self.scoped_replay_authority(principal, &source).await?;
-        let (transaction, scope, trees) = self
-            .prepare_request_with_intent(&patch, Some(&source))
-            .await?;
+        let (transaction, scope, trees) = self.prepare_session(&source).await?;
         if !self.scoped_is_stale(&source).await? {
             let missing: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM layrs_collaboration.scoped_patch_chunks WHERE session_id=$1 AND supplied_at IS NULL",
@@ -526,9 +515,9 @@ impl PgPathPatchService {
         principal: &PrincipalContext,
         source: &ScopedPathPatchRequest,
     ) -> Result<Option<ScopedPathPatchReceipt>, TransactionServiceError> {
-        let patch = sync_patch(source)?;
+        let key = session_identity(source)?.idempotency_key;
         let row = sqlx::query("SELECT t.principal_id,t.receipt_canonical_jcs,t.request_digest,t.receipt_digest,a.canonical_record_jcs AS snapshot_jcs FROM sync_transactions t JOIN authorization_snapshots a ON a.space_id=t.space_id AND a.authorization_snapshot_id=t.authorization_snapshot_id WHERE t.space_id=$1 AND t.client_id=$2 AND t.idempotency_key=$3")
-            .bind(source.space_id.as_str()).bind(source.client_id.as_str()).bind(patch.idempotency_key.as_str()).fetch_optional(self.repository.pool()).await?;
+            .bind(source.space_id.as_str()).bind(source.client_id.as_str()).bind(key.as_str()).fetch_optional(self.repository.pool()).await?;
         let Some(row) = row else { return Ok(None) };
         if row.get::<String, _>("principal_id") != principal.principal_id.as_str() {
             return Err(V3StoreError::InvalidCapability.into());
@@ -551,7 +540,7 @@ impl PgPathPatchService {
             || snapshot.request_binding.path_patch_request_digest.as_ref()
                 != Some(&source.request_digest)
             || snapshot.request_binding.client_id != source.client_id
-            || snapshot.request_binding.idempotency_key != patch.idempotency_key
+            || snapshot.request_binding.idempotency_key != key
             || snapshot.request_binding.request_digest.as_str()
                 != row.get::<String, _>("request_digest")
             || serde_jcs::to_string(&snapshot).map_err(invalid)? != snapshot_jcs
@@ -561,7 +550,7 @@ impl PgPathPatchService {
         let receipt: SyncTransactionReceipt = serde_json::from_str(&bytes).map_err(invalid)?;
         receipt.validate_v3().map_err(invalid)?;
         if receipt.request_digest.as_str() != row.get::<String, _>("request_digest")
-            || receipt.idempotency_key != patch.idempotency_key
+            || receipt.idempotency_key != key
             || receipt.authorization_snapshot_id != snapshot.authorization_snapshot_id
             || receipt.computed_storage_digest().map_err(invalid)?.as_str()
                 != row.get::<String, _>("receipt_digest")

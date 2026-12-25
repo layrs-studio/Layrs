@@ -685,7 +685,6 @@ mod graph;
 pub(crate) mod lenses;
 mod observations;
 mod overlap;
-mod path_patch;
 mod projection;
 mod projection_namespace;
 pub use projection_namespace::{
@@ -705,7 +704,7 @@ mod projection_receive;
 mod projection_restore;
 use graph::GraphObjects;
 pub use projection_migrate::ProjectionMigrationOutcome;
-pub use projection_publish::ProjectionPublicationOutcome;
+pub use projection_publish::{ProjectionPublicationOutcome, ProjectionPublicationReceipt};
 pub use projection_restore::NativeProjectionRestorePreview;
 
 fn conflict_references(

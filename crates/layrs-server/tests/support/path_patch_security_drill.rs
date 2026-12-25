@@ -12,11 +12,6 @@ fn head(base: &SpaceBootstrap, layer: &LayerId) -> StepId {
     assert_eq!(heads.len(), 1);
     heads[0].clone()
 }
-fn seal(patch: &mut PathPatchSubmission) {
-    patch.request.changes.sort_by(|a, b| a.path.cmp(&b.path));
-    patch.files.sort_by(|a, b| a.path.cmp(&b.path));
-    patch.request.request_digest = patch.request.computed_request_digest().unwrap();
-}
 fn unchanged(before: &SpaceBootstrap, after: &SpaceBootstrap) {
     assert_eq!(
         after.current_repository_view,
@@ -116,7 +111,8 @@ pub(super) fn run(
     let access_request = verify_access(read, &base, &step);
     let private = read.file_id(&step, "private.txt");
     // One denied leaf rejects the complete batch, including the allowed edit.
-    let mut mixed = submission(
+    let mut mixed = Patch::new(
+        read,
         &base,
         &step,
         "public/atomic.txt",
@@ -124,7 +120,8 @@ pub(super) fn run(
         b"must not appear",
         "security-mixed-batch",
     );
-    let denied = submission(
+    let denied = Patch::new(
+        read,
         &base,
         &step,
         "private.txt",
@@ -134,15 +131,13 @@ pub(super) fn run(
     );
     mixed.request.changes.extend(denied.request.changes);
     mixed.files.extend(denied.files);
-    seal(&mut mixed);
-    let receipt = reader.submit_path_patch(&mixed).unwrap();
-    assert_eq!(receipt.receipt.status, ReceiptStatus::Rejected);
-    assert!(receipt.receipt.accepted_step_ids.is_empty());
-    assert_eq!(reader.submit_path_patch(&mixed).unwrap(), receipt);
+    mixed.seal();
+    assert!(mixed.publish(read).is_err());
     unchanged(&base, &reader.bootstrap(&read.space).unwrap());
 
     // Distinct simultaneous requests have one exact View CAS winner. No implicit merge.
-    let a = submission(
+    let a = Patch::new(
+        read,
         &base,
         &step,
         "public/concurrent-a.txt",
@@ -150,7 +145,8 @@ pub(super) fn run(
         b"winner a",
         "security-concurrent-a",
     );
-    let b = submission(
+    let b = Patch::new(
+        read,
         &base,
         &step,
         "public/concurrent-b.txt",
@@ -158,15 +154,16 @@ pub(super) fn run(
         b"winner b",
         "security-concurrent-b",
     );
+    let sessions = [a.upload(read).unwrap(), b.upload(read).unwrap()];
     let barrier = std::sync::Barrier::new(2);
     let (ra, rb) = std::thread::scope(|scope| {
         let one = scope.spawn(|| {
             barrier.wait();
-            reader.submit_path_patch(&a).unwrap()
+            finalize(read, &sessions[0]).unwrap()
         });
         let two = scope.spawn(|| {
             barrier.wait();
-            reader.submit_path_patch(&b).unwrap()
+            finalize(read, &sessions[1]).unwrap()
         });
         (one.join().unwrap(), two.join().unwrap())
     });
@@ -184,8 +181,8 @@ pub(super) fn run(
             .count(),
         1
     );
-    assert_eq!(reader.submit_path_patch(&a).unwrap(), ra);
-    assert_eq!(reader.submit_path_patch(&b).unwrap(), rb);
+    assert_eq!(a.publish(read).unwrap(), ra);
+    assert_eq!(b.publish(read).unwrap(), rb);
     let after = reader.bootstrap(&read.space).unwrap();
     assert_eq!(
         after.current_repository_view_generation,
@@ -225,7 +222,8 @@ pub(super) fn run(
         read.file_id(&latest, "public/new.txt"),
         FileId::from_bytes(renamed_bytes)
     );
-    let mut rename = submission(
+    let mut rename = Patch::new(
+        read,
         &after,
         &latest,
         "public/renamed.txt",
@@ -241,10 +239,10 @@ pub(super) fn run(
         }),
         replacement: Nullable::null(),
     });
-    seal(&mut rename);
-    let renamed = reader.submit_path_patch(&rename).unwrap();
+    rename.seal();
+    let renamed = rename.publish(read).unwrap();
     assert_eq!(renamed.receipt.status, ReceiptStatus::Applied);
-    assert_eq!(reader.submit_path_patch(&rename).unwrap(), renamed);
+    assert_eq!(rename.publish(read).unwrap(), renamed);
     let after = reader.bootstrap(&read.space).unwrap();
     let latest = head(&after, layer);
     assert_eq!(
@@ -272,7 +270,8 @@ pub(super) fn run(
     );
 
     // Read/write rights removed after preview invalidate the old exact request.
-    let prepared = submission(
+    let prepared = Patch::new(
+        read,
         &after,
         &latest,
         "public/revoked.txt",
@@ -280,6 +279,7 @@ pub(super) fn run(
         b"must remain local",
         "security-revoked-preview",
     );
+    let session = prepared.upload(read).unwrap();
     let active_policy = after.current_policy_set_id.clone();
     let rules = json!({"schemaVersion":"layrs.space-policy-rules.v3","rules":[],"pathPolicies":[{
         "principalIds":[after.principal_id],"read":{"default":"deny","rules":[]},"write":{"default":"deny","rules":[]}}]});
@@ -291,29 +291,30 @@ pub(super) fn run(
     assert!(revoked.authorization_epoch > after.authorization_epoch);
     let access_response = read.post("projection/access", &access_request);
     assert_eq!(access_response.status(), reqwest::StatusCode::CONFLICT);
-    // Previously applied intent remains replayable after content rights vanish.
-    // Invalid transport bytes prove replay happens before decoding new content.
-    let mut replay_only = rename.clone();
-    replay_only.files[0].bytes_base64 = "!not-base64!".into();
-    assert_eq!(reader.submit_path_patch(&replay_only).unwrap(), renamed);
-    let rejected = reader.submit_path_patch(&prepared).unwrap();
-    assert_eq!(rejected.receipt.status, ReceiptStatus::Rejected);
-    assert!(rejected.receipt.accepted_step_ids.is_empty());
+    // Without the right to read its paths, a member gets neither the receipt of
+    // an applied patch nor the outcome of one whose bytes are all there.
+    assert!(rename.publish(read).is_err());
+    assert!(finalize(read, &session).is_err());
     unchanged(&revoked, &reader.bootstrap(&read.space).unwrap());
-    assert_eq!(reader.submit_path_patch(&prepared).unwrap(), rejected);
     let restore = admin
         .preview_stored_policy(workspace, &active_policy)
         .unwrap();
     applied(admin.apply_policy_preview(workspace, &restore));
-    // Regrant does not turn a durable rejected intent into a new publication.
-    assert_eq!(reader.submit_path_patch(&prepared).unwrap(), rejected);
+    // Regrant gives the receipt back, but it does not turn a request made under
+    // the earlier rights into a new publication.
+    assert_eq!(rename.publish(read).unwrap(), renamed);
+    let rejected = finalize(read, &session).unwrap();
+    assert_eq!(rejected.receipt.status, ReceiptStatus::Rejected);
+    assert!(rejected.receipt.accepted_step_ids.is_empty());
+    assert_eq!(prepared.publish(read).unwrap(), rejected);
     let restored = reader.bootstrap(&read.space).unwrap();
     assert_eq!(head(&restored, layer), latest);
     assert_eq!(read.file_id(&latest, "private.txt"), private);
 
     // Middleware drops only the HTTP response, after the transaction committed.
     let before_loss = reader.bootstrap(&read.space).unwrap();
-    let lost = submission(
+    let lost = Patch::new(
+        read,
         &before_loss,
         &head(&before_loss, layer),
         "public/response-lost.txt",
@@ -321,8 +322,9 @@ pub(super) fn run(
         b"exact committed bytes",
         "security-response-lost",
     );
+    let session = lost.upload(read).unwrap();
     lose_response.store(true, std::sync::atomic::Ordering::SeqCst);
-    let response = read.post("path-patches", &lost);
+    let response = finalize_response(read, &session);
     assert_eq!(response.status(), reqwest::StatusCode::BAD_GATEWAY);
     assert!(!lose_response.load(std::sync::atomic::Ordering::SeqCst));
     let committed = reader.bootstrap(&read.space).unwrap();
@@ -330,9 +332,9 @@ pub(super) fn run(
         committed.current_repository_view_generation,
         before_loss.current_repository_view_generation + 1
     );
-    let replayed = reader.submit_path_patch(&lost).unwrap();
+    let replayed = lost.publish(read).unwrap();
     assert_eq!(replayed.receipt.status, ReceiptStatus::Applied);
-    assert_eq!(reader.submit_path_patch(&lost).unwrap(), replayed);
+    assert_eq!(finalize(read, &session).unwrap(), replayed);
     unchanged(&committed, &reader.bootstrap(&read.space).unwrap());
     let final_step = head(&committed, layer);
     assert_eq!(
@@ -348,7 +350,8 @@ pub(super) fn run(
         "maximumProofAgeSeconds":3600});
     ok::<Value>(admin_http.put(&protection_path, protection.clone()));
     let gated_base = reader.bootstrap(&read.space).unwrap();
-    let gated = submission(
+    let gated = Patch::new(
+        read,
         &gated_base,
         &head(&gated_base, layer),
         "public/gated.txt",
@@ -356,11 +359,11 @@ pub(super) fn run(
         b"requires review",
         "security-protected-layer",
     );
-    let blocked = reader.submit_path_patch(&gated).unwrap();
+    let blocked = gated.publish(read).unwrap();
     assert_eq!(blocked.receipt.status, ReceiptStatus::Rejected);
     assert!(blocked.receipt.accepted_step_ids.is_empty());
     unchanged(&gated_base, &reader.bootstrap(&read.space).unwrap());
-    assert_eq!(reader.submit_path_patch(&gated).unwrap(), blocked);
+    assert_eq!(gated.publish(read).unwrap(), blocked);
     protection["minimumApprovals"] = json!(0);
     ok::<Value>(admin_http.put(&protection_path, protection));
 

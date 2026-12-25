@@ -67,7 +67,7 @@ pub(crate) async fn snapshot(
             client_id: request.client_id.clone(),
             idempotency_key: request.idempotency_key.clone(),
             request_digest: request.request_digest.clone(),
-            path_patch_request_digest: scope.map(|scope| scope.request.request_digest.clone()),
+            path_patch_request_digest: scope.map(|scope| scope.source.request_digest.clone()),
         },
         decisions: vec![layrs_sync::v3::AuthorizationDecision {
             action: V3Action::ApplyTransaction.as_policy_action().into(),

@@ -4,16 +4,20 @@ use layrs_core::scm::{ObjectId, TreeId};
 use layrs_sync::v3::*;
 
 pub(crate) struct ScopedPatch {
-    pub(super) request: PathPatchRequest,
+    pub(super) source: ScopedPathPatchRequest,
+    pub(super) identity: PatchIdentity,
     pub(super) root: TreeId,
     pub(super) transaction_digest: ObjectId,
-    pub(super) candidate: Option<ScopedCandidateSource>,
+    /// Set for a patch that only proposes its Step for a review.
+    pub(super) candidate_id: Option<String>,
     pub(super) integration: Option<ScopedIntegrationBinding>,
 }
 
-pub(crate) struct ScopedCandidateSource {
-    pub source_request: ScopedPathPatchRequest,
-    pub candidate_id: String,
+/// What the transaction of a patch is recorded under.
+#[derive(Clone)]
+pub(super) struct PatchIdentity {
+    pub client_id: ClientId,
+    pub idempotency_key: IdempotencyKey,
 }
 
 pub(crate) struct ScopedIntegrationBinding {
@@ -33,24 +37,24 @@ impl ScopedPatch {
         versions: &[PolicyVersionId],
     ) -> V3StoreResult<Vec<layrs_sync::v3::AuthorizationDecision>> {
         if request.request_digest != self.transaction_digest
-            || request.space_id != self.request.space_id
-            || request.client_id != self.request.client_id
-            || request.idempotency_key != self.request.idempotency_key
+            || request.space_id != self.source.space_id
+            || request.client_id != self.identity.client_id
+            || request.idempotency_key != self.identity.idempotency_key
         {
             return Err(V3StoreError::InvalidCapability);
         }
-        let epoch_matches = authority.policy_set_id == self.request.expected_policy_set_id
-            && authority.authorization_epoch == self.request.expected_authorization_epoch;
+        let epoch_matches = authority.policy_set_id == self.source.expected_policy_set_id
+            && authority.authorization_epoch == self.source.expected_authorization_epoch;
         let mut decisions = Vec::new();
-        for change in &self.request.changes {
+        for change in &self.source.changes {
             let decision = if epoch_matches {
                 repo.authorizer()
                     .authorize(&AuthorizationCheck {
                         principal: principal.clone(),
                         action: V3Action::ScopedPathWrite,
                         target: AuthorizationTarget::ScopedPath {
-                            space_id: self.request.space_id.clone(),
-                            base_step_id: self.request.base_step_id.clone(),
+                            space_id: self.source.space_id.clone(),
+                            base_step_id: self.source.base_step_id.clone(),
                             root_tree_id: self.root.clone(),
                             repo_path: change.path.clone(),
                         },
@@ -65,7 +69,7 @@ impl ScopedPatch {
                 action: "transaction.apply".into(),
                 scope: AuthorizationScope::Path {
                     root: AuthorizationRoot::Step {
-                        step_id: self.request.base_step_id.clone(),
+                        step_id: self.source.base_step_id.clone(),
                     },
                     repo_path: change.path.clone(),
                 },

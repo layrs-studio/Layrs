@@ -113,8 +113,7 @@ All routes are under `/v3/spaces/:space`.
 | --- | --- |
 | `POST /projection` | authorized Tree by pages (`layrs.projection-page.v1`), 100,000 entries and 64 MiB at most |
 | `POST /projection/access` | rights on 1 to 200 sorted paths (`layrs.projection-access.v1`): an observation, not a permission |
-| `POST /path-patches` | small patch, `layrs.path-patch.v1`, content inline, 16 MiB |
-| `POST /path-patches/scoped`, `GET …/:session`, `PUT …/files/:n/chunks/:n`, `POST …/finalize` | patch in blocks, `layrs.path-patch.v2` |
+| `POST /path-patches/scoped`, `GET …/:session`, `PUT …/files/:n/chunks/:n`, `POST …/finalize` | patch in blocks (`layrs.path-patch.v2`) |
 | `GET` and `POST /scoped-reviews`, `GET …/:review`, `POST …/actions`, `GET …/integration-status`, `POST …/integrate` | reviews limited to paths |
 
 ### Patches
@@ -122,7 +121,7 @@ All routes are under `/v3/spaces/:space`.
 - A patch holds 1 to 1,024 changes, sorted, unique, none under another. A path
   has at most 4,096 bytes and 128 levels. `.git` and `.layrs` are reserved. A
   target is an ordinary file.
-- The digest of a v2 request (domain `layrs-scoped-path-patch-request-v2`)
+- The digest of a request (domain `layrs-scoped-path-patch-request-v2`)
   covers the intent (`advance` or `candidate`), the capture, the Layer, the base
   Step and Tree, the View and its generation, the policy and its epoch, the
   changes and one manifest per new file.
@@ -147,7 +146,7 @@ admitted policy has no effect until the PolicyRoot changes.
 
 ### Reviews limited to paths
 
-- A candidate comes from the digest of a v2 patch, and has one review. A Step
+- A candidate comes from the digest of a patch, and has one review. A Step
   alone never selects a review.
 - Proposing needs `review.write` and write access to each path. Reading needs
   `review.read` and read access to each path; a decision also needs its own

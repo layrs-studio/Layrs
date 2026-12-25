@@ -114,13 +114,6 @@ pub trait V3Facade: Send + Sync {
     ) -> Result<layrs_sync::v3::ProjectionAccess, V3ServiceError> {
         Err(V3ServiceError::Unavailable)
     }
-    async fn submit_path_patch(
-        &self,
-        _principal: &AuthenticatedPrincipal,
-        _submission: layrs_sync::v3::PathPatchSubmission,
-    ) -> Result<layrs_sync::v3::PathPatchReceipt, V3ServiceError> {
-        Err(V3ServiceError::Unavailable)
-    }
     async fn begin_scoped_patch(
         &self,
         _principal: &AuthenticatedPrincipal,

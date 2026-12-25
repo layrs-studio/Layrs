@@ -44,25 +44,10 @@ impl NativeRemote {
         sequence: u64,
         layer: &LayerId,
     ) -> RemoteResult<ProjectionPublicationOutcome> {
-        // Old durable requests/receipts keep their exact protocol and digest.
-        let legacy = if let Some((_, done)) = completed_projection_publication(store, sequence)? {
-            serde_json::from_slice::<serde_json::Value>(&done.receipt_bytes)?
-                .get("intent")
-                .is_none()
-        } else if let Some(pending) = store.pending_publication().map_err(local)? {
-            serde_json::from_slice::<serde_json::Value>(&pending.request_bytes)?
-                .get("request")
-                .is_some()
-        } else {
-            false
-        };
-        if legacy {
-            return self.publish_projection_v1(store, sequence, layer);
-        }
         let result =
             self.publish_projection_scoped(store, sequence, layer, ScopedPathPatchIntent::Advance)?;
         Ok(ProjectionPublicationOutcome {
-            receipt: PathPatchReceipt {
+            receipt: ProjectionPublicationReceipt {
                 request_digest: result.receipt.request_digest,
                 receipt: result.receipt.receipt,
             },

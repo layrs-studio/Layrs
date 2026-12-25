@@ -78,11 +78,7 @@ impl ProductionV3Facade {
             .map_err(map_error)
     }
     fn patches(&self) -> store::PgPathPatchService {
-        store::PgPathPatchService::new(
-            self.repository.clone(),
-            self.cursors.clone(),
-            self.transfer_base_url.clone(),
-        )
+        store::PgPathPatchService::new(self.repository.clone(), self.cursors.clone())
     }
     async fn context(
         &self,
@@ -238,17 +234,6 @@ impl V3Facade for ProductionV3Facade {
         let principal = self.principal(principal).await?;
         self.patches()
             .finalize_scoped(&principal, space, session_id)
-            .await
-            .map_err(map_transaction_error)
-    }
-    async fn submit_path_patch(
-        &self,
-        principal: &AuthenticatedPrincipal,
-        submission: PathPatchSubmission,
-    ) -> Result<PathPatchReceipt, V3ServiceError> {
-        let principal = self.principal(principal).await?;
-        self.patches()
-            .submit(&principal, &submission)
             .await
             .map_err(map_transaction_error)
     }

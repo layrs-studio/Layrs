@@ -20,10 +20,6 @@ pub fn router(state: V3HttpState) -> Router {
         .route("/v3/projects", post(endpoints::create_project))
         .route("/v3/projects/check-local", post(endpoints::check_local_project))
         .route("/v3/spaces/:space_id/bootstrap", get(endpoints::bootstrap))
-        .route(
-            "/v3/spaces/:space_id/path-patches",
-            post(endpoints::submit_path_patch),
-        )
         .route("/v3/spaces/:space_id/path-patches/scoped", post(endpoints::begin_scoped_patch))
         .route("/v3/spaces/:space_id/path-patches/scoped/:session_id", get(endpoints::scoped_patch_progress))
         .route("/v3/spaces/:space_id/path-patches/scoped/:session_id/files/:file_index/chunks/:ordinal", put(endpoints::upload_scoped_patch_chunk))
