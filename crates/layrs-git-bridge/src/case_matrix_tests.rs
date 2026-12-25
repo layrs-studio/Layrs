@@ -58,8 +58,8 @@ fn case_matrix_tree_cache_and_bare_export_preserve_names_checkout_obeys_platform
     assert_eq!(report.references["refs/heads/main"], head);
     let output = process::Git::new(&destination, limits).unwrap();
     assert_eq!(
-        output.object("tree", &root, limits).unwrap(),
-        git.object("tree", &root, limits).unwrap()
+        output.object("tree", &root).unwrap(),
+        git.object("tree", &root).unwrap()
     );
     for (path, bytes) in [
         ("A", b"UPPER\0\xff".as_slice()),

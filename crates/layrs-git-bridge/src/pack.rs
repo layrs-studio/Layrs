@@ -14,10 +14,10 @@ pub(crate) struct Pack {
 
 pub(crate) struct ObjectBuffer(BoundedBytes);
 impl ObjectBuffer {
-    pub(crate) fn new(cap: usize, initial: &[u8]) -> Result<Self> {
+    pub(crate) fn new(initial: &[u8]) -> Result<Self> {
         let mut buffer = Self(BoundedBytes {
             bytes: Vec::new(),
-            cap,
+            cap: MAX_OBJECT_BYTES,
         });
         buffer.extend_from_slice(initial)?;
         Ok(buffer)
@@ -68,7 +68,7 @@ impl Pack {
             "tag" => 4,
             _ => return Err(invalid("unsupported pack object kind")),
         };
-        if bytes.len() > self.limits.max_object_bytes {
+        if bytes.len() > MAX_OBJECT_BYTES {
             return Err(BridgeError::Limit("Git pack object bytes"));
         }
         let header = format!("{kind} {}\0", bytes.len());
@@ -208,13 +208,9 @@ mod tests {
             pack.insert("blob", b"x"),
             Err(BridgeError::Limit(_))
         ));
-        let mut pack = Pack::new(GitBridgeLimits {
-            max_object_bytes: 1,
-            ..GitBridgeLimits::default()
-        })
-        .unwrap();
+        let mut pack = Pack::new(GitBridgeLimits::default()).unwrap();
         assert!(matches!(
-            pack.insert("blob", b"xx"),
+            pack.insert("blob", &vec![0; MAX_OBJECT_BYTES + 1]),
             Err(BridgeError::Limit(_))
         ));
         let mut pack = Pack::new(GitBridgeLimits {

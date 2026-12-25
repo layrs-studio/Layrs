@@ -90,11 +90,7 @@ fn selected_export_preserves_complete_merge_history_and_exact_resume_scope() {
         "4"
     );
     let merge = git
-        .object(
-            "commit",
-            &report.references["refs/heads/main"],
-            GitBridgeLimits::default(),
-        )
+        .object("commit", &report.references["refs/heads/main"])
         .unwrap();
     assert_eq!(
         import::parse_headers(&merge)
@@ -123,12 +119,8 @@ fn selected_export_preserves_complete_merge_history_and_exact_resume_scope() {
         original_tag.split_once('\n').unwrap().1
     );
     assert_eq!(
-        git.object(
-            "tag",
-            &report.references["refs/tags/base"],
-            GitBridgeLimits::default()
-        )
-        .unwrap(),
+        git.object("tag", &report.references["refs/tags/base"])
+            .unwrap(),
         expected_tag.as_bytes()
     );
     let refs = git

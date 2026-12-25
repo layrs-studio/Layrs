@@ -1,6 +1,5 @@
 use super::*;
 use crate::objects::{ObjectReader, ObjectSource};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub fn scan_git_selected(
@@ -20,7 +19,7 @@ pub fn scan_git_selected_with_progress(
     callback: &mut ProgressCallback<'_>,
 ) -> Result<ImportPlan> {
     let git = process::Git::for_import(source.as_ref(), limits)?;
-    let mut objects = ObjectReader::open(&git, limits)?;
+    let mut objects = ObjectReader::open(&git)?;
     let (scan, references) = acquire(&git, &mut objects, selection, limits, callback)?;
     convert(scan, &mut objects, limits, callback, || {
         references.verify(&git, limits)
@@ -117,7 +116,7 @@ pub(crate) fn acquire(
     let config = git.run(
         &["config", "--local", "--includes", "--null", "--list"],
         None,
-        limits.max_object_bytes,
+        MAX_OBJECT_BYTES,
     )?;
     for record in config.split(|b| *b == 0) {
         let text = String::from_utf8_lossy(record).to_ascii_lowercase();

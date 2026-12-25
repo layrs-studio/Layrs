@@ -248,7 +248,7 @@ fn acquisition_keeps_the_binding_validated_before_source_replacement() {
     std::fs::rename(&source, temp.0.join("retained-source")).unwrap();
     std::fs::rename(&replacement, &source).unwrap();
     assert!(
-        objects::ObjectReader::open(&bound, GitBridgeLimits::default())
+        objects::ObjectReader::open(&bound)
             .and_then(|mut objects| import::acquire(
                 &bound,
                 &mut objects,

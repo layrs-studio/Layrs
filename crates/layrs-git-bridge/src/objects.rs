@@ -41,7 +41,6 @@ const ASKED_TOGETHER: usize = 32;
 /// history of any size passes through with a single object in memory.
 pub(crate) struct ObjectReader<'a> {
     git: &'a process::Git,
-    max_object_bytes: usize,
     requests: ChildStdin,
     answers: BufReader<ChildStdout>,
     errors: ChildStderr,
@@ -78,7 +77,7 @@ impl ObjectSource for ObjectReader<'_> {
 }
 impl<'a> ObjectReader<'a> {
     /// Reads the objects of `git` until its deadline.
-    pub(crate) fn open(git: &'a process::Git, limits: GitBridgeLimits) -> Result<Self> {
+    pub(crate) fn open(git: &'a process::Git) -> Result<Self> {
         let mut running = git.spawn(&["cat-file", "--batch"], true)?;
         let requests = running.child.stdin.take().expect("piped stdin");
         let answers = running.child.stdout.take().expect("piped stdout");
@@ -91,7 +90,6 @@ impl<'a> ObjectReader<'a> {
         });
         Ok(Self {
             git,
-            max_object_bytes: limits.max_object_bytes,
             requests,
             answers: BufReader::new(answers),
             errors,
@@ -137,7 +135,7 @@ impl<'a> ObjectReader<'a> {
             return Err(invalid("batch object binding"));
         }
         let size: usize = size.parse().map_err(invalid)?;
-        if size > self.max_object_bytes {
+        if size > MAX_OBJECT_BYTES {
             return Err(BridgeError::Limit("Git object bytes"));
         }
         let mut bytes = vec![0; size + 1];

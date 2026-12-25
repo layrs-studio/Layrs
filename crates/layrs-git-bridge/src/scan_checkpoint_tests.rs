@@ -292,18 +292,6 @@ fn checkpoint_rejects_wrong_pin_truncation_corruption_counts_and_inconsistent_gr
         )
         .is_err()
     );
-    assert!(
-        resume_git_scan_checkpoint(
-            &checkpoint.path,
-            &checkpoint.digest,
-            GitBridgeLimits {
-                max_object_bytes: 1,
-                ..GitBridgeLimits::default()
-            },
-            &mut |_| true
-        )
-        .is_err()
-    );
 }
 
 #[test]

@@ -272,7 +272,7 @@ impl Git {
         Ok(ids)
     }
     #[cfg(test)]
-    pub fn object(&self, kind: &str, id: &str, limits: GitBridgeLimits) -> Result<Vec<u8>> {
-        ObjectReader::open(self, limits)?.object(kind, id)
+    pub fn object(&self, kind: &str, id: &str) -> Result<Vec<u8>> {
+        ObjectReader::open(self)?.object(kind, id)
     }
 }

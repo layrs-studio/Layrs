@@ -1,5 +1,4 @@
 use super::*;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use std::collections::BTreeSet;
 
 /// Validate annotated-tag bindings and the complete selected commit ancestry;
@@ -48,20 +47,11 @@ pub(super) fn validate(
             if !name.starts_with("refs/tags/") {
                 return Err(invalid("checkpoint branch cannot be an annotated tag"));
             }
-            if encoded.len()
-                > limits
-                    .max_object_bytes
-                    .saturating_add(2)
-                    .saturating_div(3)
-                    .saturating_mul(4)
-            {
-                return Err(BridgeError::Limit("checkpoint tag bytes"));
-            }
-            let raw = STANDARD.decode(encoded).map_err(invalid)?;
+            let raw = decode_provenance(encoded)?;
             tag_bytes = tag_bytes
                 .checked_add(raw.len())
                 .ok_or(BridgeError::Limit("checkpoint tag bytes"))?;
-            if tag_bytes > limits.max_total_bytes || raw.len() > limits.max_object_bytes {
+            if tag_bytes > limits.max_total_bytes {
                 return Err(BridgeError::Limit("checkpoint tag bytes"));
             }
             objects.object("tag", &git_id("tag", &raw, commit.len()))?;

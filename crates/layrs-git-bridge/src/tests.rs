@@ -511,12 +511,8 @@ fn git_native_git_roundtrip_preserves_content_modes_parents_refs_and_provenance(
         .unwrap();
     for record in &plan.report.commits {
         let after = &exported.commits[&record.step_id];
-        let original = git
-            .object("commit", &record.git_id, GitBridgeLimits::default())
-            .unwrap();
-        let rebuilt = output
-            .object("commit", after, GitBridgeLimits::default())
-            .unwrap();
+        let original = git.object("commit", &record.git_id).unwrap();
+        let rebuilt = output.object("commit", after).unwrap();
         assert_eq!(
             import::header(&import::parse_headers(&original).unwrap(), "tree").unwrap(),
             import::header(&import::parse_headers(&rebuilt).unwrap(), "tree").unwrap()
@@ -717,11 +713,7 @@ fn snapshot_export_is_explicitly_parentless_and_budgets_reject_work() {
     .unwrap();
     let git = process::Git::new(&out, GitBridgeLimits::default()).unwrap();
     let raw = git
-        .object(
-            "commit",
-            &report.references["refs/heads/snapshot"],
-            GitBridgeLimits::default(),
-        )
+        .object("commit", &report.references["refs/heads/snapshot"])
         .unwrap();
     assert!(
         !import::parse_headers(&raw)
@@ -739,16 +731,29 @@ fn snapshot_export_is_explicitly_parentless_and_budgets_reject_work() {
         )
         .is_err()
     );
-    assert!(
-        scan_git(
-            &out,
-            GitBridgeLimits {
-                max_object_bytes: 2,
-                ..GitBridgeLimits::default()
-            }
-        )
-        .is_err()
+}
+
+#[test]
+fn a_blob_may_be_as_large_as_a_chunk_and_no_larger() {
+    let temp = Temp::new();
+    let source = temp.directory("source");
+    let git = bare(&source);
+    let limits = GitBridgeLimits::default();
+    let scan_of = |bytes: usize| {
+        let root = tree(&git, &[(b"file", &vec![7; bytes], "100644")]);
+        reference(
+            &git,
+            "refs/heads/main",
+            &commit(&git, &root, &[], "one file"),
+        );
+        scan_git(&source, limits)
+    };
+    assert_eq!(
+        scan_of(MAX_OBJECT_BYTES).unwrap().contents.descriptors()[0].1,
+        MAX_FIXED_CHUNK_BYTES
     );
+    let refused = scan_of(MAX_OBJECT_BYTES + 1).err().unwrap();
+    assert!(matches!(refused, BridgeError::Limit(_)), "{refused}");
 }
 
 #[test]
@@ -836,18 +841,10 @@ fn signatures_remain_provenance_and_import_ids_are_scoped_to_space() {
     .unwrap();
     let output = process::Git::new(&destination, GitBridgeLimits::default()).unwrap();
     let commit = output
-        .object(
-            "commit",
-            &report.references["refs/heads/main"],
-            GitBridgeLimits::default(),
-        )
+        .object("commit", &report.references["refs/heads/main"])
         .unwrap();
     let tag = output
-        .object(
-            "tag",
-            &report.references["refs/tags/signed"],
-            GitBridgeLimits::default(),
-        )
+        .object("tag", &report.references["refs/tags/signed"])
         .unwrap();
     assert!(signature_start(&commit).is_none());
     assert!(signature_start(&tag).is_none());

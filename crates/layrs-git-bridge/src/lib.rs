@@ -1,6 +1,7 @@
 //! Explicit Git interoperability boundary. Native capture/admission never call
 //! this crate. Plumbing commands read/write object bytes without checkout,
 //! filters, credential helpers, hooks or network access.
+use base64::{Engine, engine::general_purpose::STANDARD};
 use layrs_client_core::native_scm::SnapshotChunkSpool;
 use layrs_core::scm::*;
 use layrs_store::scm::CanonicalObject;
@@ -110,13 +111,15 @@ fn invalid(e: impl std::fmt::Display) -> BridgeError {
     BridgeError::Invalid(e.to_string())
 }
 
+/// The largest Git object, read or written: an import keeps a blob as one chunk.
+const MAX_OBJECT_BYTES: usize = MAX_FIXED_CHUNK_BYTES as usize;
+
 #[derive(Debug, Clone, Copy)]
 pub struct GitBridgeLimits {
     pub max_commits: usize,
     pub max_objects: usize,
     pub max_paths: usize,
     pub max_depth: usize,
-    pub max_object_bytes: usize,
     /// Commits, tags and Trees of an import, which stay in memory until its
     /// batch is written.
     pub max_history_bytes: usize,
@@ -133,7 +136,6 @@ impl Default for GitBridgeLimits {
             max_objects: 100_000,
             max_paths: layrs_core::scm::MAX_CHECKOUT_ENTRIES,
             max_depth: 64,
-            max_object_bytes: 16 * 1024 * 1024,
             max_history_bytes: 256 * 1024 * 1024,
             max_content_bytes: 4 * 1024 * 1024 * 1024,
             max_total_bytes: 64 * 1024 * 1024,
@@ -196,6 +198,13 @@ fn hex_id(text: &str) -> Result<&str> {
         return Err(invalid("expected full lowercase Git object ID"));
     }
     Ok(text)
+}
+/// The raw commit or tag that a report keeps.
+fn decode_provenance(encoded: &str) -> Result<Vec<u8>> {
+    if encoded.len() > MAX_OBJECT_BYTES.div_ceil(3) * 4 {
+        return Err(BridgeError::Limit("Git provenance bytes"));
+    }
+    STANDARD.decode(encoded).map_err(invalid)
 }
 fn utf8(bytes: &[u8]) -> Result<&str> {
     std::str::from_utf8(bytes).map_err(invalid)

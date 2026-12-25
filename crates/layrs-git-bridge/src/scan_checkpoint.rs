@@ -58,7 +58,7 @@ pub fn prepare_git_scan_checkpoint(
     }
     let publication =
         layrs_store_local::anchored_export::ScanCheckpointDestination::capture(&destination)?;
-    let mut objects = ObjectReader::open(&source_git, limits)?;
+    let mut objects = ObjectReader::open(&source_git)?;
     let (AcquiredScan { metadata, .. }, references) =
         import::acquire(&source_git, &mut objects, selection, limits, callback)?;
     validation::validate(&metadata, &mut objects, limits)?;
@@ -222,7 +222,7 @@ fn open(
             return Err(invalid("checkpoint object order/duplicate"));
         }
         let size = file.number()?;
-        if size > limits.max_object_bytes {
+        if size > MAX_OBJECT_BYTES {
             return Err(BridgeError::Limit("scan checkpoint bytes"));
         }
         index.insert(id, (*kind, file.position, size));

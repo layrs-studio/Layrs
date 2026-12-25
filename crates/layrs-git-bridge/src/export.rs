@@ -1,6 +1,5 @@
 use super::*;
 use crate::Result;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use layrs_client_core::native_scm::NativeWorkspace;
 use layrs_graph::scm::StepDag;
 use layrs_store::scm::*;
@@ -473,8 +472,7 @@ pub fn export_workspace_reviewed(
                 }
             }
         }
-        let mut raw =
-            pack::ObjectBuffer::new(limits.max_object_bytes, format!("tree {tree}\n").as_bytes())?;
+        let mut raw = pack::ObjectBuffer::new(format!("tree {tree}\n").as_bytes())?;
         for parent in parents {
             raw.extend_from_slice(
                 format!(
@@ -488,7 +486,7 @@ pub fn export_workspace_reviewed(
             )?;
         }
         let message = if let Some(meta) = metadata {
-            let original = decode_provenance(&meta.raw_commit_base64, limits)?;
+            let original = decode_provenance(&meta.raw_commit_base64)?;
             let headers = import::parse_headers(&original)?;
             import::header(&headers, "author")?;
             import::header(&headers, "committer")?;
@@ -533,12 +531,9 @@ pub fn export_workspace_reviewed(
     for (index, reference) in references.into_iter().enumerate() {
         let mut oid = result.commits[&reference.step].clone();
         if let Some(annotation) = reference.annotation {
-            let original = decode_provenance(&annotation, limits)?;
+            let original = decode_provenance(&annotation)?;
             let headers = import::parse_headers(&original)?;
-            let mut raw = pack::ObjectBuffer::new(
-                limits.max_object_bytes,
-                format!("object {oid}\n").as_bytes(),
-            )?;
+            let mut raw = pack::ObjectBuffer::new(format!("object {oid}\n").as_bytes())?;
             for (key, value) in headers {
                 if key != "object" {
                     raw.extend_from_slice(key.as_bytes())?;
@@ -635,23 +630,6 @@ pub fn export_workspace_reviewed(
         git.processes(),
     );
     Ok(result)
-}
-
-fn decode_provenance(encoded: &str, limits: GitBridgeLimits) -> Result<Vec<u8>> {
-    let max_encoded = limits
-        .max_object_bytes
-        .checked_add(2)
-        .and_then(|n| n.checked_div(3))
-        .and_then(|n| n.checked_mul(4))
-        .ok_or(BridgeError::Limit("Git provenance bytes"))?;
-    if encoded.len() > max_encoded {
-        return Err(BridgeError::Limit("Git provenance bytes"));
-    }
-    let bytes = STANDARD.decode(encoded).map_err(invalid)?;
-    if bytes.len() > limits.max_object_bytes {
-        return Err(BridgeError::Limit("Git provenance bytes"));
-    }
-    Ok(bytes)
 }
 
 fn validate_resume_directory(root: &Path, limits: GitBridgeLimits) -> Result<bool> {
@@ -784,7 +762,7 @@ impl Loader<'_> {
         Ok(())
     }
     fn charge(&mut self, n: usize) -> Result<()> {
-        if n > self.limits.max_object_bytes {
+        if n > MAX_OBJECT_BYTES {
             return Err(BridgeError::Limit("export object bytes"));
         }
         self.bytes = self
@@ -876,7 +854,7 @@ impl Loader<'_> {
         self.count(&StoreObjectId::FileManifest(manifest.id().clone()))?;
         self.charge(manifest.canonical_payload().map_err(invalid)?.len())?;
         let size = usize::try_from(manifest.byte_length()).map_err(invalid)?;
-        if size > self.limits.max_object_bytes {
+        if size > MAX_OBJECT_BYTES {
             return Err(BridgeError::Limit("export file bytes"));
         }
         self.charge(size)?;
@@ -930,7 +908,7 @@ impl Writer<'_, '_> {
                     .and_then(|n| n.checked_add(28))
             })
             .ok_or(BridgeError::Limit("Git tree bytes"))?;
-        if length > self.objects.limits.max_object_bytes {
+        if length > MAX_OBJECT_BYTES {
             return Err(BridgeError::Limit("Git tree bytes"));
         }
         let mut input = Vec::with_capacity(length);
