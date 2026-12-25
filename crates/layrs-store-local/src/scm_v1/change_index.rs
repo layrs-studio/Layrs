@@ -19,105 +19,31 @@
 //! exact projection compared against. Such an entry is trusted only once that
 //! very projection is supplied again (`resolve`); until then its file is read,
 //! as for an entry that does not exist.
-use super::checkout::{CheckoutProjectionContent, CheckoutProjectionEntry};
-use super::varint::{Reader, put_signed, put_varint};
+use super::checkout::CheckoutProjectionEntry;
+use super::derived_cache::{self, Presence, Stored};
+use super::status_view::{self, Proof};
 use layrs_core::scm::{FileId, TreeId, WorktreeId};
-use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    fs, io,
-    path::Path,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 
-const SCHEMA: &str = "layrs.change-index.v1";
+mod codec;
+mod projection;
+mod stat;
+#[cfg(test)]
+mod tests;
+
+use projection::ProjectionCursor;
+pub use projection::projection_digest;
+pub(crate) use stat::margin_nanos;
+pub use stat::{StatKey, nanos, now};
+
 /// Bound on what a corrupt or hostile file can make a capture allocate.
 const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
-/// NTFS and ReFS stamp times from the system clock (one tick is <= 16 ms).
-const FINE_MARGIN_NANOS: i64 = 100_000_000;
-/// FAT keeps 2 s modification times; unknown volumes get the same margin.
-const COARSE_MARGIN_NANOS: i64 = 2_000_000_000;
 
-/// The listing metadata that identifies one observed version of a file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StatKey {
-    pub length: u64,
-    pub modified: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inode: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub changed: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<u32>,
-}
-
-impl StatKey {
-    /// `None` when the platform reports no modification time (never trusted).
-    pub fn of(metadata: &fs::Metadata) -> Option<Self> {
-        if !metadata.is_file() {
-            return None;
-        }
-        let modified = nanos(metadata.modified().ok()?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Some(Self {
-                length: metadata.len(),
-                modified,
-                created: None,
-                inode: Some(metadata.ino()),
-                changed: metadata
-                    .ctime()
-                    .checked_mul(1_000_000_000)
-                    .and_then(|s| s.checked_add(metadata.ctime_nsec())),
-                mode: Some(metadata.mode()),
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            Some(Self {
-                length: metadata.len(),
-                modified,
-                created: metadata.created().ok().and_then(nanos),
-                inode: None,
-                changed: None,
-                mode: Some(u32::from(metadata.permissions().readonly())),
-            })
-        }
-    }
-}
-
-impl StatKey {
-    /// From a Windows directory listing (FILETIME values, attributes): the
-    /// same key `StatKey::of` derives from that file's std metadata.
-    pub fn from_listing(
-        length: u64,
-        last_write: i64,
-        creation: i64,
-        attributes: u32,
-    ) -> Option<Self> {
-        Some(Self {
-            length,
-            modified: filetime_nanos(last_write)?,
-            created: Some(filetime_nanos(creation)?),
-            inode: None,
-            changed: None,
-            mode: Some(attributes & 1),
-        })
-    }
-}
-
-/// FILETIME (100 ns since 1601) to nanoseconds since the Unix epoch.
-fn filetime_nanos(value: i64) -> Option<i64> {
-    const EPOCH_DIFFERENCE: i64 = 116_444_736_000_000_000;
-    value.checked_sub(EPOCH_DIFFERENCE)?.checked_mul(100)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexEntry {
     pub file_id: FileId,
     pub length: u64,
@@ -127,7 +53,6 @@ pub struct IndexEntry {
     /// taken no later than the observation that produced `stat`.
     pub verified_at: i64,
     /// Native file number of a virtual placeholder created for this path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<u64>,
 }
 
@@ -142,7 +67,7 @@ pub struct ChangeIndex {
     unreadable: bool,
     /// The status view sections of the bound projection (`status_view`),
     /// built by `bind` and saved with the index while no entry changed.
-    status_sections: Option<std::sync::Arc<Vec<u8>>>,
+    status_sections: Option<Arc<Vec<u8>>>,
     /// The base Step whose root the bound projection is, when known.
     base_step: Option<String>,
 }
@@ -165,18 +90,49 @@ enum Slot {
     Known { entry: IndexEntry, bound: bool },
     /// Read without its FileId, length and executable bit, before the bound
     /// projection was supplied: never trusted.
-    Unresolved(Omitted),
+    Unresolved(Listing),
 }
 
-/// What an entry written against the bound projection keeps.
+/// What an entry keeps besides the FileId, length and executable bit of its
+/// file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Omitted {
-    /// `None` when the listed length is the projection's length.
-    stat_length: Option<u64>,
-    /// The listing key; its `length` is set from the projection on resolve.
+struct Listing {
+    /// The listed length, when it is not the file's.
+    length: Option<u64>,
+    /// The listing key, but for its `length`.
     stat: StatKey,
     verified_at: i64,
     native: Option<u64>,
+}
+
+impl Listing {
+    fn of(entry: &IndexEntry) -> Self {
+        Self {
+            length: (entry.stat.length != entry.length).then_some(entry.stat.length),
+            stat: entry.stat,
+            verified_at: entry.verified_at,
+            native: entry.native,
+        }
+    }
+
+    /// The listing key, for a file of `length` bytes.
+    fn stat_of(&self, length: u64) -> StatKey {
+        StatKey {
+            length: self.length.unwrap_or(length),
+            ..self.stat
+        }
+    }
+
+    fn entry_of(&self, file_id: FileId, length: u64, executable: bool) -> IndexEntry {
+        IndexEntry {
+            file_id,
+            length,
+            executable,
+            stat: self.stat_of(length),
+            verified_at: self.verified_at,
+            native: self.native,
+        }
+    }
 }
 
 impl Slot {
@@ -188,126 +144,38 @@ impl Slot {
     }
 }
 
-/// Digest of a checkout projection, entries in path order: what binds an index
-/// to exactly the projection it was compared against. An index being loaded
-/// early (`ChangeIndex::prefetch`): its Store root, Worktree and loading
-/// thread.
-type Prefetched = (
-    std::path::PathBuf,
-    WorktreeId,
-    std::thread::JoinHandle<Option<ChangeIndex>>,
-);
+/// An index being loaded early (`ChangeIndex::prefetch`): its Store root,
+/// Worktree and loading thread.
+type Prefetched = (PathBuf, WorktreeId, JoinHandle<Option<ChangeIndex>>);
 
-fn prefetched() -> &'static std::sync::Mutex<Option<Prefetched>> {
-    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<Prefetched>>> =
-        std::sync::OnceLock::new();
+fn prefetched() -> &'static Mutex<Option<Prefetched>> {
+    static SLOT: OnceLock<Mutex<Option<Prefetched>>> = OnceLock::new();
     SLOT.get_or_init(Default::default)
 }
 
-pub fn projection_digest(projection: &[CheckoutProjectionEntry]) -> [u8; 32] {
-    // The same byte stream, its slices encoded on a few threads (decoding
-    // each FileId's digest is most of the work) and hashed in order.
-    const SLICE: usize = 8_192;
-    let slices: Vec<&[CheckoutProjectionEntry]> = projection.chunks(SLICE).collect();
-    let threads = crate::parallelism().clamp(1, 8).min(slices.len());
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"layrs.change-index.projection.v1\0");
-    if threads <= 1 {
-        for slice in &slices {
-            hasher.update(&digest_stream(slice));
-        }
-    } else {
-        let per_thread = slices.len().div_ceil(threads);
-        let streams: Vec<Vec<u8>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = slices
-                .chunks(per_thread)
-                .map(|group| {
-                    scope.spawn(move || {
-                        let mut stream = Vec::new();
-                        for slice in group {
-                            stream.extend_from_slice(&digest_stream(slice));
-                        }
-                        stream
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| match handle.join() {
-                    Ok(stream) => stream,
-                    Err(panic) => std::panic::resume_unwind(panic),
-                })
-                .collect()
-        });
-        for stream in &streams {
-            hasher.update(stream);
-        }
-    }
-    *hasher.finalize().as_bytes()
-}
-
-/// `projection_digest`'s stream for `entries`.
-fn digest_stream(entries: &[CheckoutProjectionEntry]) -> Vec<u8> {
-    let mut buffer = Vec::with_capacity(entries.len() * 64);
-    for entry in entries {
-        put_varint(&mut buffer, entry.path.len() as u64);
-        buffer.extend_from_slice(entry.path.as_bytes());
-        match &entry.content {
-            CheckoutProjectionContent::File {
-                file_id,
-                byte_length,
-                executable,
-            } => {
-                buffer.push(0);
-                buffer.extend_from_slice(&file_id.digest_bytes());
-                put_varint(&mut buffer, *byte_length);
-                buffer.push(u8::from(*executable));
-            }
-            CheckoutProjectionContent::Symlink { target } => {
-                buffer.push(1);
-                put_varint(&mut buffer, target.len() as u64);
-                buffer.extend_from_slice(target.as_bytes());
-            }
-        }
-    }
-    buffer
-}
-
-/// Looks up a projection's files by path, for paths asked in increasing
-/// order (a merge walk over two sorted sequences).
-struct ProjectionCursor<'a> {
-    projection: &'a [CheckoutProjectionEntry],
-    at: usize,
-}
-
-impl<'a> ProjectionCursor<'a> {
-    fn new(projection: &'a [CheckoutProjectionEntry]) -> Self {
-        Self { projection, at: 0 }
-    }
-
-    /// The file content at `path`: FileId, length, executable bit.
-    fn file(&mut self, path: &str) -> Option<(&'a FileId, u64, bool)> {
-        while let Some(entry) = self.projection.get(self.at) {
-            match entry.path.as_str().cmp(path) {
-                std::cmp::Ordering::Less => self.at += 1,
-                std::cmp::Ordering::Greater => return None,
-                std::cmp::Ordering::Equal => {
-                    return match &entry.content {
-                        CheckoutProjectionContent::File {
-                            file_id,
-                            byte_length,
-                            executable,
-                        } => Some((file_id, *byte_length, *executable)),
-                        CheckoutProjectionContent::Symlink { .. } => None,
-                    };
-                }
-            }
-        }
-        None
-    }
+/// Takes the early load of this index, if there is one.
+fn take_prefetched(
+    store_root: &Path,
+    worktree_id: &WorktreeId,
+) -> Option<JoinHandle<Option<ChangeIndex>>> {
+    let mut slot = prefetched().lock().ok()?;
+    slot.take_if(|(root, worktree, _)| root == store_root && worktree == worktree_id)
+        .map(|(_, _, loading)| loading)
 }
 
 impl ChangeIndex {
+    fn empty(worktree_id: &WorktreeId, margin_nanos: i64) -> Self {
+        Self {
+            worktree_id: worktree_id.clone(),
+            margin_nanos,
+            entries: BTreeMap::new(),
+            binding: None,
+            unreadable: false,
+            status_sections: None,
+            base_step: None,
+        }
+    }
+
     /// Turns the mechanism on for a Worktree whose checkout is `checkout_root`
     /// (an empty index). Existing entries are kept.
     pub fn enable(
@@ -318,24 +186,15 @@ impl ChangeIndex {
         if Self::is_enabled(store_root, worktree_id) {
             return Ok(());
         }
-        Self {
-            worktree_id: worktree_id.clone(),
-            margin_nanos: margin_nanos(checkout_root),
-            entries: BTreeMap::new(),
-            binding: None,
-            unreadable: false,
-            status_sections: None,
-            base_step: None,
-        }
-        .save(store_root)
+        Self::empty(worktree_id, margin_nanos(checkout_root)).save(store_root)
     }
 
     /// Whether an index exists for this Worktree (an unreadable cache
     /// database may hold one: it counts as existing, read as empty).
     pub fn is_enabled(store_root: &Path, worktree_id: &WorktreeId) -> bool {
         !matches!(
-            super::derived_cache::change_index_presence(store_root, worktree_id.as_str()),
-            super::derived_cache::Presence::Missing
+            derived_cache::change_index_presence(store_root, worktree_id.as_str()),
+            Presence::Missing
         )
     }
 
@@ -357,64 +216,30 @@ impl ChangeIndex {
     /// `None` when the mechanism is off for this Worktree. A damaged index is
     /// returned empty, with the conservative margin: every file is read.
     pub fn load(store_root: &Path, worktree_id: &WorktreeId) -> Option<Self> {
-        let early = prefetched().lock().ok().and_then(|mut slot| {
-            slot.take_if(|(root, worktree, _)| root == store_root && worktree == worktree_id)
-        });
-        match early {
-            Some((_, _, loading)) => loading.join().ok().flatten(),
+        match take_prefetched(store_root, worktree_id) {
+            Some(loading) => loading.join().ok().flatten(),
             None => Self::load_now(store_root, worktree_id),
         }
     }
 
     fn load_now(store_root: &Path, worktree_id: &WorktreeId) -> Option<Self> {
         let _span = crate::perf::span("change_index.load");
-        let empty = || Self {
-            worktree_id: worktree_id.clone(),
-            margin_nanos: COARSE_MARGIN_NANOS,
-            entries: BTreeMap::new(),
-            binding: None,
-            unreadable: false,
-            status_sections: None,
-            base_step: None,
+        let empty = Self::empty(worktree_id, stat::COARSE_MARGIN_NANOS);
+        let stored = {
+            let _span = crate::perf::span("change_index.read");
+            derived_cache::change_index_get(store_root, worktree_id.as_str(), MAX_INDEX_BYTES)
         };
-        let read = crate::perf::span("change_index.read");
-        let bytes = match super::derived_cache::change_index_get(
-            store_root,
-            worktree_id.as_str(),
-            MAX_INDEX_BYTES,
-        ) {
-            super::derived_cache::Stored::Present(bytes) => Some(bytes),
-            super::derived_cache::Stored::Unreadable => {
-                return Some(Self {
-                    unreadable: true,
-                    ..empty()
-                });
-            }
-            // A damaged value: read as empty, and replaced by the next save.
-            super::derived_cache::Stored::Malformed => None,
-            super::derived_cache::Stored::Missing => return None,
-        };
-        drop(read);
-        let _decode = crate::perf::span("change_index.decode");
-        let parsed = bytes
-            .and_then(|bytes| decode_bound(&bytes))
-            .filter(|document| {
-                document.schema == SCHEMA
-                    && &document.worktree_id == worktree_id
-                    && document.margin_nanos >= FINE_MARGIN_NANOS
-            });
-        Some(match parsed {
-            Some(document) => Self {
-                worktree_id: document.worktree_id,
-                margin_nanos: document.margin_nanos,
-                entries: document.entries,
-                binding: document.binding,
-                unreadable: false,
-                status_sections: None,
-                base_step: None,
-            },
-            None => empty(),
-        })
+        let _span = crate::perf::span("change_index.decode");
+        match stored {
+            Stored::Missing => None,
+            Stored::Unreadable => Some(Self {
+                unreadable: true,
+                ..empty
+            }),
+            // Replaced by the next save.
+            Stored::Malformed => Some(empty),
+            Stored::Present(bytes) => Some(codec::decode(&bytes, worktree_id).unwrap_or(empty)),
+        }
     }
 
     /// Replaces the stored index in the derived cache database, without
@@ -422,68 +247,47 @@ impl ChangeIndex {
     /// capture read more (a torn value fails its checksum).
     pub fn save(&self, store_root: &Path) -> io::Result<()> {
         let _span = crate::perf::span("change_index.save");
-        // An early copy of this index (`prefetch`) would now be stale.
-        if let Ok(mut slot) = prefetched().lock() {
-            slot.take_if(|(root, worktree, _)| root == store_root && *worktree == self.worktree_id);
-        }
+        // An early copy would now be stale.
+        drop(take_prefetched(store_root, &self.worktree_id));
         if self.unreadable {
             crate::perf::count("change_index.save_skipped_unreadable", 1);
             return Ok(());
         }
-        // With its status view, when the entries are still those it was
-        // built from, in the same transaction (a cache too); both encoded
-        // at once.
-        let (bytes, view) = std::thread::scope(|scope| {
-            let view = scope.spawn(|| match (&self.status_sections, &self.binding) {
-                (Some(sections), Some(binding)) => Some(super::status_view::encode(
-                    binding.tree.as_str(),
-                    self.base_step.as_deref(),
-                    self.margin_nanos,
-                    sections,
-                )),
-                _ => None,
-            });
-            let bytes = encode_bound(self);
-            let view = match view.join() {
-                Ok(view) => view,
-                Err(panic) => std::panic::resume_unwind(panic),
-            };
-            (bytes, view)
+        let worktree = self.worktree_id.as_str();
+        // With its status view, a cache too, in the same transaction; both
+        // encoded at once.
+        let (index, view) = std::thread::scope(|scope| {
+            let view = scope.spawn(|| self.encode_status_view());
+            let index = codec::encode(self);
+            let view = view.join();
+            (
+                index,
+                view.unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            )
         });
         match view {
-            Some(view) => {
-                let key = super::status_view::key(self.worktree_id.as_str());
-                super::derived_cache::change_index_put_all(
-                    store_root,
-                    &[(self.worktree_id.as_str(), &bytes), (&key, &view)],
-                )?;
-            }
-            None => super::derived_cache::change_index_put(
+            Some(view) => derived_cache::change_index_put_all(
                 store_root,
-                self.worktree_id.as_str(),
-                &bytes,
-            )?,
+                &[(worktree, &index), (&status_view::key(worktree), &view)],
+            ),
+            None => derived_cache::change_index_put(store_root, worktree, &index),
         }
-        Ok(())
+    }
+
+    /// The status view, when the entries are still those it was built from.
+    fn encode_status_view(&self) -> Option<Vec<u8>> {
+        let (sections, binding) = (self.status_sections.as_ref()?, self.binding.as_ref()?);
+        Some(status_view::encode(
+            binding.tree.as_str(),
+            self.base_step.as_deref(),
+            self.margin_nanos,
+            sections,
+        ))
     }
 
     pub fn remove(store_root: &Path, worktree_id: &WorktreeId) {
-        super::derived_cache::change_index_delete(store_root, worktree_id.as_str());
-        super::status_view::remove(store_root, worktree_id.as_str());
-    }
-
-    /// The stored bytes of an index (tests that damage them).
-    #[cfg(test)]
-    fn stored_bytes(store_root: &Path, worktree_id: &WorktreeId) -> Vec<u8> {
-        match super::derived_cache::change_index_get(store_root, worktree_id.as_str(), u64::MAX) {
-            super::derived_cache::Stored::Present(bytes) => bytes,
-            _ => panic!("no stored index"),
-        }
-    }
-
-    #[cfg(test)]
-    fn store_bytes(store_root: &Path, worktree_id: &WorktreeId, bytes: &[u8]) {
-        super::derived_cache::change_index_put(store_root, worktree_id.as_str(), bytes).unwrap();
+        derived_cache::change_index_delete(store_root, worktree_id.as_str());
+        status_view::remove(store_root, worktree_id.as_str());
     }
 
     /// The proven entry for `path` if `stat` still identifies it.
@@ -503,6 +307,7 @@ impl ChangeIndex {
     pub fn entry(&self, path: &str) -> Option<&IndexEntry> {
         self.entries.get(path)?.known()
     }
+
     /// Whether every entry is bound to the bound projection (a capture's
     /// next index, recorded before its acceptance ends, must be: an unbound
     /// entry would vouch for content the Store may never receive).
@@ -521,10 +326,12 @@ impl ChangeIndex {
             && self.binding == other.binding
             && self.entries == other.entries
     }
+
     /// Every recorded path, resolved or not.
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.entries.keys().map(String::as_str)
     }
+
     pub fn insert(&mut self, path: String, entry: IndexEntry) {
         self.status_sections = None;
         self.entries.insert(
@@ -535,10 +342,12 @@ impl ChangeIndex {
             },
         );
     }
+
     pub fn remove_path(&mut self, path: &str) {
         self.status_sections = None;
         self.entries.remove(path);
     }
+
     /// Keeps the proven entries `keep` accepts, and every unresolved one.
     pub fn retain(&mut self, mut keep: impl FnMut(&str, &IndexEntry) -> bool) {
         self.status_sections = None;
@@ -589,51 +398,28 @@ impl ChangeIndex {
             self.entries
                 .retain(|_, slot| !matches!(slot, Slot::Unresolved(_)));
         }
-        use super::status_view::Proof;
-        // Each projection entry's proof, found in the same walk of both sorted
+        // Each projection entry's proof, found in the walk of both sorted
         // sequences that decides which entries are bound.
         let mut proofs = vec![Proof::None; projection.len()];
-        let mut at = 0;
+        let mut cursor = ProjectionCursor::new(projection);
         for (path, slot) in &mut self.entries {
-            while projection
-                .get(at)
-                .is_some_and(|entry| entry.path.as_str() < path.as_str())
-            {
-                at += 1;
-            }
-            let found = projection
-                .get(at)
-                .filter(|entry| entry.path == *path)
-                .and_then(|entry| match &entry.content {
-                    CheckoutProjectionContent::File {
-                        file_id,
-                        byte_length,
-                        executable,
-                    } => Some((file_id, *byte_length, *executable)),
-                    CheckoutProjectionContent::Symlink { .. } => None,
-                });
-            match slot {
+            let file = cursor.file(path);
+            let proof = match slot {
                 Slot::Known { entry, bound } => {
-                    *bound = found == Some((&entry.file_id, entry.length, entry.executable));
-                    if found.is_some() {
-                        proofs[at] = if *bound {
-                            Proof::Base(entry.stat, entry.verified_at)
-                        } else {
-                            Proof::Other(entry.stat, entry.verified_at)
-                        };
+                    *bound = file == Some((&entry.file_id, entry.length, entry.executable));
+                    if *bound {
+                        Proof::Base(entry.stat, entry.verified_at)
+                    } else {
+                        Proof::Other(entry.stat, entry.verified_at)
                     }
                 }
-                Slot::Unresolved(omitted) => {
-                    if let Some((_, length, _)) = found {
-                        proofs[at] = Proof::Base(
-                            StatKey {
-                                length: omitted.stat_length.unwrap_or(length),
-                                ..omitted.stat
-                            },
-                            omitted.verified_at,
-                        );
-                    }
+                Slot::Unresolved(listing) => {
+                    let length = file.map_or(0, |(_, length, _)| length);
+                    Proof::Base(listing.stat_of(length), listing.verified_at)
                 }
+            };
+            if file.is_some() {
+                proofs[cursor.position()] = proof;
             }
         }
         self.binding = Some(Binding {
@@ -641,7 +427,7 @@ impl ChangeIndex {
             digest: *digest,
         });
         // What `layrs status` reads instead.
-        self.status_sections = Some(std::sync::Arc::new(super::status_view::encode_sections(
+        self.status_sections = Some(Arc::new(status_view::encode_sections(
             projection,
             self.margin_nanos,
             &|position, _| proofs[position],
@@ -686,23 +472,13 @@ impl ChangeIndex {
         let mut cursor = ProjectionCursor::new(projection);
         let mut lost = Vec::new();
         for (path, slot) in &mut self.entries {
-            let Slot::Unresolved(omitted) = *slot else {
+            let Slot::Unresolved(listing) = *slot else {
                 continue;
             };
             match cursor.file(path) {
                 Some((file_id, length, executable)) => {
                     *slot = Slot::Known {
-                        entry: IndexEntry {
-                            file_id: file_id.clone(),
-                            length,
-                            executable,
-                            stat: StatKey {
-                                length: omitted.stat_length.unwrap_or(length),
-                                ..omitted.stat
-                            },
-                            verified_at: omitted.verified_at,
-                            native: omitted.native,
-                        },
+                        entry: listing.entry_of(file_id.clone(), length, executable),
                         bound: true,
                     };
                 }
@@ -716,10 +492,12 @@ impl ChangeIndex {
         }
         true
     }
+
     pub fn clear(&mut self) {
         self.status_sections = None;
         self.entries.clear();
     }
+
     /// An index read as empty (damaged, or in another encoding) holds the
     /// conservative margin, which every later save would keep: a capture
     /// about to fill it asks the volume of `checkout_root` again.
@@ -728,725 +506,16 @@ impl ChangeIndex {
             self.margin_nanos = margin_nanos(checkout_root);
         }
     }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
     pub fn worktree_id(&self) -> &WorktreeId {
         &self.worktree_id
-    }
-}
-
-/// Stored encoding: the index's binding (root Tree and projection digest) in
-/// the header, then the entries, with 32-byte FileIds, each path stored as the
-/// length it shares with the previous path plus its own suffix, unsigned and
-/// zigzag varints, and times as differences (modification from the previous
-/// entry's, the others from the entry's own). A flag (0x80) marks an entry
-/// written without its FileId, length and executable bit, which come from the
-/// bound projection; the flags byte precedes the FileId. A blake3 trailer
-/// covers it; a damaged index, or one in another encoding, decodes to nothing
-/// (read as empty).
-const BOUND_MAGIC: &[u8; 8] = b"LYRSIDX1";
-const FLAG_BOUND: u8 = 0x80;
-
-/// A decoded index file.
-struct Decoded {
-    schema: String,
-    worktree_id: WorktreeId,
-    margin_nanos: i64,
-    binding: Option<Binding>,
-    entries: BTreeMap<String, Slot>,
-}
-
-fn encode_bound(index: &ChangeIndex) -> Vec<u8> {
-    let mut out = Vec::with_capacity(96 + index.entries.len() * 24);
-    out.extend_from_slice(BOUND_MAGIC);
-    for text in [SCHEMA, index.worktree_id.as_str()] {
-        put_varint(&mut out, text.len() as u64);
-        out.extend_from_slice(text.as_bytes());
-    }
-    out.extend_from_slice(&index.margin_nanos.to_le_bytes());
-    match &index.binding {
-        None => out.push(0),
-        Some(binding) => {
-            out.push(1);
-            put_varint(&mut out, binding.tree.as_str().len() as u64);
-            out.extend_from_slice(binding.tree.as_str().as_bytes());
-            out.extend_from_slice(&binding.digest);
-        }
-    }
-    let bound = index.binding.is_some();
-    // Unresolved entries exist only under a binding (they were read under
-    // one, and another binding drops them).
-    let count = index
-        .entries
-        .values()
-        .filter(|slot| bound || matches!(slot, Slot::Known { .. }))
-        .count();
-    put_varint(&mut out, count as u64);
-    let mut previous_path: &[u8] = &[];
-    let mut previous_modified = 0_i64;
-    for (path, slot) in &index.entries {
-        // (flags of the FileId part, explicit entry, listed length if it
-        // differs, listing key, proof time, native number)
-        let (head, explicit, stat_length, stat, verified_at, native) = match slot {
-            Slot::Known { entry, bound: omit } => {
-                let omit = *omit && bound;
-                let differs = entry.stat.length != entry.length;
-                (
-                    if omit {
-                        FLAG_BOUND
-                    } else {
-                        u8::from(entry.executable)
-                    },
-                    (!omit).then_some(entry),
-                    differs.then_some(entry.stat.length),
-                    entry.stat,
-                    entry.verified_at,
-                    entry.native,
-                )
-            }
-            Slot::Unresolved(omitted) if bound => (
-                FLAG_BOUND,
-                None,
-                omitted.stat_length,
-                omitted.stat,
-                omitted.verified_at,
-                omitted.native,
-            ),
-            Slot::Unresolved(_) => continue,
-        };
-        let path = path.as_bytes();
-        let shared = path
-            .iter()
-            .zip(previous_path)
-            .take_while(|(a, b)| a == b)
-            .count();
-        put_varint(&mut out, shared as u64);
-        put_varint(&mut out, (path.len() - shared) as u64);
-        out.extend_from_slice(&path[shared..]);
-        previous_path = path;
-        let flags = head
-            | (u8::from(stat.created.is_some()) << 1)
-            | (u8::from(stat.inode.is_some()) << 2)
-            | (u8::from(stat.changed.is_some()) << 3)
-            | (u8::from(stat.mode.is_some()) << 4)
-            | (u8::from(native.is_some()) << 5)
-            | (u8::from(stat_length.is_some()) << 6);
-        out.push(flags);
-        if let Some(entry) = explicit {
-            out.extend_from_slice(&entry.file_id.digest_bytes());
-            put_varint(&mut out, entry.length);
-        }
-        if let Some(length) = stat_length {
-            put_varint(&mut out, length);
-        }
-        put_signed(&mut out, stat.modified.wrapping_sub(previous_modified));
-        previous_modified = stat.modified;
-        if let Some(created) = stat.created {
-            put_signed(&mut out, created.wrapping_sub(stat.modified));
-        }
-        if let Some(inode) = stat.inode {
-            put_varint(&mut out, inode);
-        }
-        if let Some(changed) = stat.changed {
-            put_signed(&mut out, changed.wrapping_sub(stat.modified));
-        }
-        if let Some(mode) = stat.mode {
-            put_varint(&mut out, u64::from(mode));
-        }
-        put_signed(&mut out, verified_at.wrapping_sub(stat.modified));
-        if let Some(native) = native {
-            put_varint(&mut out, native);
-        }
-    }
-    let checksum = blake3::hash(&out);
-    out.extend_from_slice(checksum.as_bytes());
-    out
-}
-
-fn decode_bound(bytes: &[u8]) -> Option<Decoded> {
-    if bytes.len() < BOUND_MAGIC.len() + 32 || !bytes.starts_with(BOUND_MAGIC) {
-        return None;
-    }
-    let (body, trailer) = bytes.split_at(bytes.len() - 32);
-    if blake3::hash(body).as_bytes() != trailer {
-        return None;
-    }
-    let mut reader = Reader::new(&body[BOUND_MAGIC.len()..]);
-    let schema = reader.text()?.to_owned();
-    let worktree_id = WorktreeId::parse(reader.text()?).ok()?;
-    let margin_nanos = i64::from_le_bytes(reader.array()?);
-    let binding = match reader.u8()? {
-        0 => None,
-        1 => Some(Binding {
-            tree: TreeId::parse(reader.text()?).ok()?,
-            digest: reader.array()?,
-        }),
-        _ => return None,
-    };
-    let count = usize::try_from(reader.varint()?).ok()?;
-    let mut entries: Vec<(String, Slot)> = Vec::with_capacity(count.min(1 << 20));
-    let mut previous_path: Vec<u8> = Vec::new();
-    let mut previous_modified = 0_i64;
-    for index in 0..count {
-        let shared = usize::try_from(reader.varint()?).ok()?;
-        let suffix = usize::try_from(reader.varint()?).ok()?;
-        if shared > previous_path.len() {
-            return None;
-        }
-        let tail = reader.take(suffix)?;
-        // Strictly greater than the previous path.
-        if index > 0 && tail <= &previous_path[shared..] {
-            return None;
-        }
-        previous_path.truncate(shared);
-        previous_path.extend_from_slice(tail);
-        let path = std::str::from_utf8(&previous_path).ok()?.to_owned();
-        let flags = reader.u8()?;
-        let omitted = flags & FLAG_BOUND != 0;
-        // A bound entry needs a binding, which also gives its executable bit.
-        if omitted && (binding.is_none() || flags & 0x01 != 0) {
-            return None;
-        }
-        let explicit = if omitted {
-            None
-        } else {
-            let digest: [u8; 32] = reader.array()?;
-            Some((FileId::from_digest_bytes(&digest), reader.varint()?))
-        };
-        let stat_length = optional(&mut reader, flags & 0x40 != 0)?;
-        let modified = previous_modified.wrapping_add(reader.signed()?);
-        previous_modified = modified;
-        let created = if flags & 0x02 != 0 {
-            Some(modified.wrapping_add(reader.signed()?))
-        } else {
-            None
-        };
-        let inode = optional(&mut reader, flags & 0x04 != 0)?;
-        let changed = if flags & 0x08 != 0 {
-            Some(modified.wrapping_add(reader.signed()?))
-        } else {
-            None
-        };
-        let mode = match optional(&mut reader, flags & 0x10 != 0)? {
-            Some(mode) => Some(u32::try_from(mode).ok()?),
-            None => None,
-        };
-        let verified_at = modified.wrapping_add(reader.signed()?);
-        let native = optional(&mut reader, flags & 0x20 != 0)?;
-        let slot = match explicit {
-            Some((file_id, length)) => {
-                // One encoding per document: the flag means "differs".
-                if stat_length == Some(length) {
-                    return None;
-                }
-                Slot::Known {
-                    entry: IndexEntry {
-                        file_id,
-                        length,
-                        executable: flags & 0x01 != 0,
-                        stat: StatKey {
-                            length: stat_length.unwrap_or(length),
-                            modified,
-                            created,
-                            inode,
-                            changed,
-                            mode,
-                        },
-                        verified_at,
-                        native,
-                    },
-                    bound: false,
-                }
-            }
-            None => Slot::Unresolved(Omitted {
-                stat_length,
-                stat: StatKey {
-                    length: 0,
-                    modified,
-                    created,
-                    inode,
-                    changed,
-                    mode,
-                },
-                verified_at,
-                native,
-            }),
-        };
-        entries.push((path, slot));
-    }
-    (reader.remaining() == 0).then(|| Decoded {
-        schema,
-        worktree_id,
-        margin_nanos,
-        binding,
-        entries: entries.into_iter().collect(),
-    })
-}
-
-/// The varint a flag says is there.
-fn optional(reader: &mut Reader<'_>, present: bool) -> Option<Option<u64>> {
-    if present {
-        reader.varint().map(Some)
-    } else {
-        Some(None)
-    }
-}
-
-/// Nanoseconds since the Unix epoch (negative before it); `None` on overflow.
-/// The key `StatKey::of` gives a regular file of `length` bytes, from its
-/// creation and last write times (FILETIME intervals since 1601) and its
-/// attributes, as one basic information request returns them.
-#[cfg(windows)]
-pub fn stat_from_basic(
-    length: u64,
-    created: i64,
-    written: i64,
-    attributes: u32,
-) -> Option<StatKey> {
-    // 100 ns intervals from 1601-01-01 to 1970-01-01.
-    const UNIX_EPOCH_INTERVALS: i64 = 116_444_736_000_000_000;
-    let since_epoch = |intervals: i64| {
-        intervals
-            .checked_sub(UNIX_EPOCH_INTERVALS)?
-            .checked_mul(100)
-    };
-    const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
-    Some(StatKey {
-        length,
-        modified: since_epoch(written)?,
-        created: since_epoch(created),
-        inode: None,
-        changed: None,
-        mode: Some(u32::from(attributes & FILE_ATTRIBUTE_READONLY != 0)),
-    })
-}
-
-pub fn nanos(time: SystemTime) -> Option<i64> {
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(after) => i64::try_from(after.as_nanos()).ok(),
-        Err(before) => i64::try_from(before.duration().as_nanos()).ok().map(|n| -n),
-    }
-}
-
-/// The current time, for `IndexEntry::verified_at`. Take it before the
-/// observation it qualifies.
-pub fn now() -> i64 {
-    nanos(SystemTime::now()).unwrap_or(i64::MIN)
-}
-
-/// Timestamp margin for the volume holding `root`.
-pub(crate) fn margin_nanos(root: &Path) -> i64 {
-    #[cfg(windows)]
-    if let Some("NTFS" | "ReFS") = volume_file_system(root).as_deref() {
-        return FINE_MARGIN_NANOS;
-    }
-    let _ = root;
-    COARSE_MARGIN_NANOS
-}
-
-#[cfg(windows)]
-pub(crate) fn volume_file_system(root: &Path) -> Option<String> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, GetVolumeInformationByHandleW,
-    };
-    let directory = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(root)
-        .ok()?;
-    let mut name = [0u16; 64];
-    let ok = unsafe {
-        GetVolumeInformationByHandleW(
-            directory.as_raw_handle() as _,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            name.as_mut_ptr(),
-            name.len() as u32,
-        )
-    };
-    if ok == 0 {
-        return None;
-    }
-    let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
-    Some(String::from_utf16_lossy(&name[..end]))
-}
-
-/// Whether `root` is on a local NTFS volume: the condition under which
-/// directory updates are ordered by the NTFS journal and one flush makes every
-/// earlier one durable. A share that merely reports NTFS (SMB, Samba) is
-/// remote: it answers `FileRemoteProtocolInfo`, which a local volume does not.
-#[cfg(windows)]
-pub(crate) fn local_ntfs(root: &Path) -> bool {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_REMOTE_PROTOCOL_INFO, FileRemoteProtocolInfo,
-        GetFileInformationByHandleEx,
-    };
-    if volume_file_system(root).as_deref() != Some("NTFS") {
-        return false;
-    }
-    let Ok(directory) = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(root)
-    else {
-        return false;
-    };
-    // SAFETY: an all-zero FILE_REMOTE_PROTOCOL_INFO is a valid output buffer.
-    let mut info: FILE_REMOTE_PROTOCOL_INFO = unsafe { std::mem::zeroed() };
-    // SAFETY: `directory` is live; the buffer is writable and sized.
-    let remote = unsafe {
-        GetFileInformationByHandleEx(
-            directory.as_raw_handle() as _,
-            FileRemoteProtocolInfo,
-            (&raw mut info).cast(),
-            std::mem::size_of::<FILE_REMOTE_PROTOCOL_INFO>() as u32,
-        )
-    };
-    remote == 0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(windows)]
-    #[test]
-    fn the_temporary_folder_is_on_a_local_ntfs_volume_here() {
-        // The machines that run this suite keep TEMP on a local NTFS disk.
-        if volume_file_system(&std::env::temp_dir()).as_deref() == Some("NTFS") {
-            assert!(local_ntfs(&std::env::temp_dir()));
-        }
-    }
-
-    fn temp() -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!("layrs-change-index-{}", uuid_like()));
-        fs::create_dir_all(path.join("metadata")).unwrap();
-        path
-    }
-    fn uuid_like() -> String {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        format!(
-            "{}-{}-{}",
-            std::process::id(),
-            now(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        )
-    }
-    fn worktree() -> WorktreeId {
-        WorktreeId::parse("worktree:00000000-0000-4000-8000-000000000001".to_owned()).unwrap()
-    }
-    fn entry(stat: StatKey, verified_at: i64) -> IndexEntry {
-        IndexEntry {
-            file_id: FileId::from_bytes(b"x"),
-            length: stat.length,
-            executable: false,
-            stat,
-            verified_at,
-            native: None,
-        }
-    }
-    fn stat(modified: i64) -> StatKey {
-        StatKey {
-            length: 1,
-            modified,
-            created: Some(1),
-            inode: None,
-            changed: None,
-            mode: None,
-        }
-    }
-    fn file(path: &str, content: &[u8], length: u64) -> CheckoutProjectionEntry {
-        CheckoutProjectionEntry {
-            path: path.into(),
-            content: CheckoutProjectionContent::File {
-                file_id: FileId::from_bytes(content),
-                byte_length: length,
-                executable: false,
-            },
-        }
-    }
-    fn tree(name: &[u8]) -> TreeId {
-        TreeId::from_digest_bytes(blake3::hash(name).as_bytes())
-    }
-
-    #[test]
-    fn binary_round_trips_every_field_and_rejects_damage() {
-        let store = temp();
-        let id = worktree();
-        ChangeIndex::enable(&store, &id, &store).unwrap();
-        let mut index = ChangeIndex::load(&store, &id).unwrap();
-        let full = StatKey {
-            length: 7,
-            modified: -5,
-            created: Some(3),
-            inode: Some(u64::MAX),
-            changed: Some(i64::MIN),
-            mode: Some(0o755),
-        };
-        let mut rich = entry(full, 99);
-        rich.length = 7;
-        rich.executable = true;
-        rich.native = Some(42);
-        index.insert("d/rich".into(), rich.clone());
-        index.insert("plain".into(), entry(stat(10), 20));
-        index.insert("plain2".into(), entry(stat(i64::MAX), i64::MIN));
-        let mut mismatched = entry(stat(1), 2);
-        mismatched.length = 8;
-        index.insert("d/rich2".into(), mismatched);
-        index.save(&store).unwrap();
-        let bound = ChangeIndex::stored_bytes(&store, &id);
-        assert!(bound.starts_with(BOUND_MAGIC));
-        let reloaded = ChangeIndex::load(&store, &id).unwrap();
-        assert!(reloaded.same_entries(&index));
-        // Truncated or extended documents are refused.
-        let body = &bound[..bound.len() - 32];
-        for damaged in [&body[..body.len() - 1], &[body, &[0][..]].concat()[..]] {
-            let mut bytes = damaged.to_vec();
-            bytes.extend_from_slice(blake3::hash(damaged).as_bytes());
-            assert!(decode_bound(&bytes).is_none());
-        }
-        // So is an intact document in another encoding.
-        let mut other = body.to_vec();
-        other[..BOUND_MAGIC.len()].copy_from_slice(b"LYRSIDX0");
-        other.extend_from_slice(blake3::hash(&other).as_bytes());
-        assert!(decode_bound(&other).is_none());
-        // A damaged binary index loads empty: every file is read.
-        index.save(&store).unwrap();
-        let mut bytes = ChangeIndex::stored_bytes(&store, &id);
-        let middle = bytes.len() / 2;
-        bytes[middle] ^= 1;
-        ChangeIndex::store_bytes(&store, &id, &bytes);
-        assert!(ChangeIndex::load(&store, &id).unwrap().is_empty());
-        let _ = fs::remove_dir_all(&store);
-    }
-
-    #[test]
-    fn disabled_until_enabled_and_round_trips() {
-        let store = temp();
-        let id = worktree();
-        assert!(ChangeIndex::load(&store, &id).is_none());
-        ChangeIndex::enable(&store, &id, &store).unwrap();
-        let mut index = ChangeIndex::load(&store, &id).unwrap();
-        assert!(index.is_empty());
-        index.insert("a.txt".into(), entry(stat(10), 10 + 3_000_000_000));
-        index.save(&store).unwrap();
-        let reloaded = ChangeIndex::load(&store, &id).unwrap();
-        assert_eq!(reloaded.entry("a.txt"), index.entry("a.txt"));
-        // Enabling again keeps the entries.
-        ChangeIndex::enable(&store, &id, &store).unwrap();
-        assert_eq!(ChangeIndex::load(&store, &id).unwrap().len(), 1);
-        ChangeIndex::remove(&store, &id);
-        assert!(ChangeIndex::load(&store, &id).is_none());
-        let _ = fs::remove_dir_all(store);
-    }
-
-    #[test]
-    fn racy_or_different_stats_are_never_trusted() {
-        let store = temp();
-        let id = worktree();
-        ChangeIndex::enable(&store, &id, &store).unwrap();
-        let mut index = ChangeIndex::load(&store, &id).unwrap();
-        let margin = index.margin_nanos;
-        index.insert("old".into(), entry(stat(0), margin + 1));
-        index.insert("racy".into(), entry(stat(0), margin));
-        assert!(index.trusted("old", &stat(0)).is_some());
-        assert!(
-            index.trusted("racy", &stat(0)).is_none(),
-            "same tick as proof"
-        );
-        assert!(index.trusted("old", &stat(1)).is_none(), "other mtime");
-        let mut grown = stat(0);
-        grown.length = 2;
-        assert!(index.trusted("old", &grown).is_none(), "other length");
-        assert!(index.trusted("missing", &stat(0)).is_none());
-        let _ = fs::remove_dir_all(store);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn listing_and_metadata_derive_the_same_key() {
-        use std::os::windows::fs::MetadataExt;
-        let store = temp();
-        let file = store.join("file.txt");
-        fs::write(&file, b"content").unwrap();
-        let metadata = fs::metadata(&file).unwrap();
-        assert_eq!(
-            StatKey::of(&metadata),
-            StatKey::from_listing(
-                metadata.len(),
-                metadata.last_write_time() as i64,
-                metadata.creation_time() as i64,
-                metadata.file_attributes(),
-            )
-        );
-        let _ = fs::remove_dir_all(store);
-    }
-
-    #[test]
-    fn damaged_or_foreign_index_reads_as_empty() {
-        let store = temp();
-        let id = worktree();
-        ChangeIndex::enable(&store, &id, &store).unwrap();
-        ChangeIndex::store_bytes(&store, &id, b"{not json");
-        let index = ChangeIndex::load(&store, &id).unwrap();
-        assert!(index.is_empty());
-        assert_eq!(index.margin_nanos, COARSE_MARGIN_NANOS);
-        // The capture that fills it again keeps the volume's own margin.
-        let mut refilled = ChangeIndex::load(&store, &id).unwrap();
-        refilled.restore_margin(&store);
-        refilled.insert("a".into(), entry(stat(0), i64::MAX));
-        refilled.save(&store).unwrap();
-        let reloaded = ChangeIndex::load(&store, &id).unwrap();
-        assert_eq!(reloaded.margin_nanos, margin_nanos(&store));
-        assert_eq!(reloaded.len(), 1);
-        let other =
-            WorktreeId::parse("worktree:00000000-0000-4000-8000-000000000002".to_owned()).unwrap();
-        let mut foreign = ChangeIndex::load(&store, &id).unwrap();
-        foreign.worktree_id = other;
-        foreign.insert("a".into(), entry(stat(0), i64::MAX));
-        let bytes = encode_bound(&foreign);
-        ChangeIndex::store_bytes(&store, &id, &bytes);
-        assert!(ChangeIndex::load(&store, &id).unwrap().is_empty());
-        let _ = fs::remove_dir_all(store);
-    }
-
-    #[test]
-    fn a_bound_index_omits_what_the_projection_holds_and_trusts_it_only_once_resolved() {
-        let store = temp();
-        let id = worktree();
-        ChangeIndex::enable(&store, &id, &store).unwrap();
-        let mut index = ChangeIndex::load(&store, &id).unwrap();
-        let margin = index.margin_nanos;
-        let projection = vec![
-            file("a.txt", b"a", 1),
-            file("b.txt", b"b", 1),
-            CheckoutProjectionEntry {
-                path: "link".into(),
-                content: CheckoutProjectionContent::Symlink {
-                    target: "a.txt".into(),
-                },
-            },
-        ];
-        let proven = |content: &[u8]| IndexEntry {
-            file_id: FileId::from_bytes(content),
-            length: 1,
-            executable: false,
-            stat: stat(0),
-            verified_at: margin + 1,
-            native: None,
-        };
-        // a.txt equals the projection, b.txt was edited, c.txt is new.
-        index.insert("a.txt".into(), proven(b"a"));
-        index.insert("b.txt".into(), proven(b"B"));
-        index.insert("c.txt".into(), proven(b"c"));
-        let base = tree(b"base");
-        // The same header, matching no entry.
-        let mut unmatched = index.clone();
-        unmatched.bind(&base, &[]);
-        index.bind(&base, &projection);
-        assert_eq!(index.bound_tree(), Some(&base));
-        index.save(&store).unwrap();
-        // One FileId (32 bytes) and its length fewer.
-        assert!(encode_bound(&index).len() + 32 <= encode_bound(&unmatched).len());
-
-        let mut loaded = ChangeIndex::load(&store, &id).unwrap();
-        assert!(loaded.has_unresolved());
-        // Not resolved: a.txt is read again; the explicit entries are trusted.
-        assert!(loaded.trusted("a.txt", &stat(0)).is_none());
-        assert_eq!(loaded.trusted("b.txt", &stat(0)), index.entry("b.txt"));
-        assert_eq!(loaded.trusted("c.txt", &stat(0)), index.entry("c.txt"));
-        assert_eq!(loaded.len(), 3);
-        // Another projection resolves nothing.
-        let mut changed = projection.clone();
-        changed[0] = file("a.txt", b"x", 1);
-        assert!(!loaded.resolve(&changed));
-        assert!(loaded.trusted("a.txt", &stat(0)).is_none());
-        assert!(!loaded.is_bound_to(&projection_digest(&changed)));
-        assert!(loaded.is_bound_to(&projection_digest(&projection)));
-        // The exact projection resolves it, back to the saved index.
-        assert!(loaded.resolve(&projection));
-        assert!(!loaded.has_unresolved());
-        assert_eq!(loaded.trusted("a.txt", &stat(0)), index.entry("a.txt"));
-        assert!(loaded.same_entries(&index));
-
-        // Saving unresolved entries under the same binding keeps them.
-        let unresolved = ChangeIndex::load(&store, &id).unwrap();
-        unresolved.save(&store).unwrap();
-        let mut again = ChangeIndex::load(&store, &id).unwrap();
-        assert!(again.resolve(&projection));
-        assert!(again.same_entries(&index));
-        // Binding to another projection drops them (read again, never wrong).
-        let mut rebound = ChangeIndex::load(&store, &id).unwrap();
-        rebound.bind(&tree(b"next"), &changed);
-        assert!(rebound.entry("a.txt").is_none());
-        assert!(!rebound.has_unresolved());
-        assert_eq!(rebound.len(), 2);
-        let _ = fs::remove_dir_all(store);
-    }
-
-    #[test]
-    fn a_bound_entry_keeps_a_listed_length_that_differs_and_a_native_number() {
-        let store = temp();
-        let id = worktree();
-        ChangeIndex::enable(&store, &id, &store).unwrap();
-        let mut index = ChangeIndex::load(&store, &id).unwrap();
-        let projection = vec![file("p", b"p", 5)];
-        let mut listed = stat(7);
-        listed.length = 9;
-        listed.inode = Some(3);
-        listed.mode = Some(1);
-        index.insert(
-            "p".into(),
-            IndexEntry {
-                file_id: FileId::from_bytes(b"p"),
-                length: 5,
-                executable: false,
-                stat: listed,
-                verified_at: 77,
-                native: Some(12),
-            },
-        );
-        let base = tree(b"base");
-        index.bind(&base, &projection);
-        index.save(&store).unwrap();
-        let mut loaded = ChangeIndex::load(&store, &id).unwrap();
-        assert!(loaded.entry("p").is_none());
-        assert!(loaded.resolve(&projection));
-        assert_eq!(loaded.entry("p"), index.entry("p"));
-        let _ = fs::remove_dir_all(store);
-    }
-
-    #[test]
-    fn a_projection_digest_covers_every_field_and_the_order() {
-        let a = vec![file("a", b"a", 1), file("b", b"b", 1)];
-        let digest = projection_digest(&a);
-        let mut executable = a.clone();
-        if let CheckoutProjectionContent::File {
-            executable: bit, ..
-        } = &mut executable[1].content
-        {
-            *bit = true;
-        }
-        let variants = [
-            vec![file("a", b"a", 1)],
-            vec![file("a", b"a", 1), file("b", b"b", 2)],
-            vec![file("a", b"a", 1), file("c", b"b", 1)],
-            vec![file("b", b"b", 1), file("a", b"a", 1)],
-            executable,
-        ];
-        for variant in variants {
-            assert_ne!(projection_digest(&variant), digest);
-        }
-        assert_eq!(projection_digest(&a.clone()), digest);
     }
 }

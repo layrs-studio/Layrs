@@ -211,8 +211,8 @@ impl Dating {
     #[cfg(windows)]
     fn stamp(&self, job: &FileJob<'_>, file: &fs::File) -> io::Result<Option<StatKey>> {
         let (created, written, attributes) = crate::secure_fs::basic_times(file)?;
-        Ok(change_index::stat_from_basic(
-            job.length, created, written, attributes,
+        Ok(StatKey::from_listing(
+            job.length, written, created, attributes,
         ))
     }
 

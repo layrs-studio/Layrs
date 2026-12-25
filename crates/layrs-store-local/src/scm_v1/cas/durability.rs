@@ -260,7 +260,7 @@ fn sync_directories(directories: BTreeMap<PathBuf, PinnedDirectory>) -> CasResul
 fn batch_durability_for(root: &Path) -> BatchDurability {
     #[cfg(windows)]
     {
-        if super::super::change_index::local_ntfs(root) {
+        if super::super::volume::local_ntfs(root) {
             return BatchDurability::JournalOrdered;
         }
     }

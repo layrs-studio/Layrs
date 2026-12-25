@@ -33,6 +33,8 @@ mod sqlite;
 pub mod status_view;
 mod varint;
 pub mod vfs_recovery;
+#[cfg(windows)]
+mod volume;
 pub mod worktree_audit;
 pub mod worktrees;
 mod write_batch;

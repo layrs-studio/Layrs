@@ -82,7 +82,7 @@ pub(super) fn apply(
 /// the metadata commit makes every earlier one durable.
 #[cfg(windows)]
 fn renames_are_ordered(write: &CheckoutWrite<'_>, checkout: &PinnedDirectory) -> bool {
-    checkout.same_volume(&write.store.directory) && change_index::local_ntfs(write.root())
+    checkout.same_volume(&write.store.directory) && super::super::volume::local_ntfs(write.root())
 }
 #[cfg(not(windows))]
 fn renames_are_ordered(_: &CheckoutWrite<'_>, _: &PinnedDirectory) -> bool {
