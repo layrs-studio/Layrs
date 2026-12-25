@@ -76,7 +76,7 @@ impl NativeRemote {
         if steps.len() > MAX_TRANSACTION_STEPS {
             return Err(NativeRemoteError::Invalid(
                 "this project has more than 10000 unpublished Steps, the most a publication \
-                 carries",
+                 carries: `layrs squash` makes one Step of a linear range",
             ));
         }
         for objects in graph.uploads()? {

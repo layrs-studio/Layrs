@@ -1,6 +1,9 @@
 //! What new Steps name, in one answer.
 use super::*;
-use crate::native_scm::remote::graph::Names;
+use crate::native_scm::remote::{
+    closure::{named_steps, Walk},
+    graph::Names,
+};
 
 /// How the service answers for whole Steps, right unless told otherwise.
 #[derive(Default)]
@@ -126,6 +129,27 @@ fn a_clone_takes_one_answer() {
     assert_eq!((fixture.counts().plans, fixture.counts().gets), (0, 0));
     let audit = scm_v1::fsck_existing(clone.store_root(), scm_v1::FsckOptions::default()).unwrap();
     assert!(audit.is_clean(), "{:?}", audit.findings);
+}
+
+#[test]
+fn what_the_store_holds_takes_no_room_in_an_answer() {
+    let fixture = ahead(3);
+    let bootstrap = fixture.bootstrap();
+    let receive = |filled| {
+        let (remote, binding) = (&fixture.remote, &fixture.binding);
+        let mut walk = Walk::new(remote, binding, &bootstrap, Some(&fixture.workspace)).unwrap();
+        walk.graph.metadata_bytes = filled;
+        walk.steps(named_steps(&bootstrap))
+    };
+    let new = receive(0).unwrap();
+    let held = whole_graph(&fixture.workspace).objects;
+    assert!(held.len() > new.objects.len());
+    let mut state = fixture.state.lock().unwrap();
+    state.step_closures.as_mut().unwrap().added = held.into_values().collect();
+    drop(state);
+    let graph = receive(MAX_TOTAL - new.metadata_bytes).unwrap();
+    assert!(graph.objects.keys().eq(new.objects.keys()));
+    assert!(receive(MAX_TOTAL - new.metadata_bytes + 1).is_err());
 }
 
 #[test]

@@ -50,6 +50,12 @@ impl Names {
             None => target.file_id().is_some_and(|id| self.files.contains(id)),
         }
     }
+    pub(super) fn contains_object(&self, id: &StoreObjectId, object: &CanonicalObject) -> bool {
+        match object {
+            CanonicalObject::FileManifest(file) => self.files.contains(file.file_id()),
+            _ => self.objects.contains(id),
+        }
+    }
 }
 
 /// The object an entry names, or `None` for a File.
@@ -221,7 +227,10 @@ impl GraphObjects {
         let heads = state.view.layer_heads().iter();
         let mut wanted: BTreeSet<_> = heads.flat_map(|h| h.step_ids()).cloned().collect();
         let mut content = Vec::new();
-        let mut graph = Self::default();
+        let mut graph = Self {
+            published: true,
+            ..Self::default()
+        };
         for product in products {
             let product = CanonicalProduct::from_envelope(product.clone())?;
             for id in product.direct_dependencies() {
@@ -296,7 +305,9 @@ impl GraphObjects {
             return self.insert(CanonicalObject::FileManifest(manifest));
         }
         for chunk in manifest.chunks() {
-            self.check_room()?;
+            if !self.has_room(0) {
+                return Err(self.full());
+            }
             self.chunks
                 .name(chunk.chunk_id().clone(), chunk.byte_length());
         }

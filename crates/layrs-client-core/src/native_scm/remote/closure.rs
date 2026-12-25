@@ -108,12 +108,14 @@ impl NativeRemote {
 
 /// Follows what the wanted objects name. The Store admits an object with all
 /// that it names: nothing is asked for beyond one it has.
-struct Walk<'a> {
+pub(super) struct Walk<'a> {
     remote: &'a NativeRemote,
     binding: &'a Binding,
     bootstrap: &'a SpaceBootstrap,
     admitted: Option<Admitted<'a>>,
-    graph: GraphObjects,
+    pub(super) graph: GraphObjects,
+    /// What the answers brought that was not looked up in the Store yet.
+    received: Vec<StoreObjectId>,
     /// What was followed so far.
     met: Names,
     conflicts: BTreeSet<ConflictId>,
@@ -121,7 +123,7 @@ struct Walk<'a> {
     terms: Vec<Placed>,
 }
 impl<'a> Walk<'a> {
-    fn new(
+    pub(super) fn new(
         remote: &'a NativeRemote,
         binding: &'a Binding,
         bootstrap: &'a SpaceBootstrap,
@@ -137,6 +139,7 @@ impl<'a> Walk<'a> {
                 bootstrap,
             }),
             graph: GraphObjects::default(),
+            received: Vec::new(),
             met: Names::default(),
             conflicts: BTreeSet::new(),
             terms: Vec::new(),
@@ -194,7 +197,7 @@ impl<'a> Walk<'a> {
     }
 
     /// Ends with the graph of what the Store lacks of `wanted`, verified.
-    fn steps(mut self, wanted: BTreeSet<StepId>) -> RemoteResult<GraphObjects> {
+    pub(super) fn steps(mut self, wanted: BTreeSet<StepId>) -> RemoteResult<GraphObjects> {
         let wanted = self.missing_steps(wanted)?;
         if !wanted.is_empty() {
             let held = self.known_steps()?;
@@ -292,7 +295,7 @@ impl<'a> Walk<'a> {
         loop {
             self.remote.transfer_check()?;
             match records.object(MAX_OBJECT) {
-                Ok(Some((kind, bytes))) => self.graph.insert(decode(kind, &bytes)?)?,
+                Ok(Some((kind, bytes))) => self.insert_received(decode(kind, &bytes)?)?,
                 Ok(None) => return Ok(()),
                 // The connection ended or went silent. Anything else is an
                 // answer that no request will make right.
@@ -306,6 +309,22 @@ impl<'a> Walk<'a> {
             }
             request.received_objects = records.objects();
         }
+    }
+
+    /// A server also sends what the held Steps name at another depth, as when a
+    /// folder moves: it leaves a full graph, so that only what is new counts.
+    /// This is safe here, where nothing of the graph was followed yet.
+    fn insert_received(&mut self, object: CanonicalObject) -> RemoteResult<()> {
+        let Some(admitted) = self.admitted else {
+            return self.graph.insert(object);
+        };
+        let id = object.object_id();
+        let received = &mut self.received;
+        self.graph.insert_making_room(object, |graph| {
+            graph.drop_held(std::mem::take(received), admitted)
+        })?;
+        self.received.push(id);
+        Ok(())
     }
 
     /// Follows the Steps from `wanted` up to those the Store admits.

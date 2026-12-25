@@ -1,6 +1,7 @@
 //! Bounded transfer graph: the objects of one verified closure. What a receive
 //! leaves out of it, because the Store admits it, is read there.
 use super::closure::named_steps;
+use super::download::local::Admitted;
 use super::*;
 use layrs_store_local::scm_v1::checkout::{
     projection_tree_id, CheckoutProjectionContent, CheckoutProjectionEntry,
@@ -19,6 +20,8 @@ pub(super) struct GraphObjects {
     manifests: BTreeMap<FileId, FileManifestId>,
     chunks: chunk_spool::ChunkSpool,
     pub(super) metadata_bytes: usize,
+    /// Whether these objects leave the Store, rather than come to it.
+    pub(super) published: bool,
 }
 impl GraphObjects {
     /// The object `id`, from the Store when this graph leaves it out.
@@ -356,35 +359,53 @@ impl GraphObjects {
         }
         Ok(lengths)
     }
-    fn check_room(&self) -> RemoteResult<()> {
-        if self.objects.len() + self.chunks.len() >= MAX_OBJECTS {
-            return Err(NativeRemoteError::Invalid(
-                "this history has more than 100000 objects, the most a transfer carries: publish \
-                 it in parts, or take some of its paths with `layrs remote clone-partial`",
-            ));
-        }
-        Ok(())
+    /// Whether one more object fits, of `metadata` bytes unless it is a chunk.
+    fn has_room(&self, metadata: usize) -> bool {
+        self.objects.len() + self.chunks.len() < MAX_OBJECTS
+            && self.metadata_bytes + metadata <= MAX_TOTAL
+    }
+    fn full(&self) -> NativeRemoteError {
+        NativeRemoteError::Invalid(match self.published {
+            true => {
+                "the unpublished Steps hold more than 100000 objects or 256 MiB of folders, the \
+                 most a publication carries: `layrs squash` makes one Step of a linear range, \
+                 without what only its older Steps hold"
+            }
+            false => {
+                "this history holds more than 100000 objects or 256 MiB of folders, the most a \
+                 transfer carries: take some of its paths with `layrs remote clone-partial`"
+            }
+        })
     }
     pub(super) fn insert(&mut self, object: CanonicalObject) -> RemoteResult<()> {
+        self.insert_making_room(object, |_| Ok(()))
+    }
+    /// Calls `make_room` before it refuses an object that does not fit.
+    pub(super) fn insert_making_room(
+        &mut self,
+        object: CanonicalObject,
+        make_room: impl FnOnce(&mut Self) -> RemoteResult<()>,
+    ) -> RemoteResult<()> {
         if self.contains(&object.object_id()) {
             return Ok(());
         }
-        self.check_room()?;
+        let metadata = match &object {
+            CanonicalObject::ChunkRaw(_) => 0,
+            object => encode(object)?.1.len(),
+        };
+        if !self.has_room(metadata) {
+            make_room(self)?;
+        }
+        if !self.has_room(metadata) {
+            return Err(self.full());
+        }
         if let CanonicalObject::ChunkRaw(chunk) = object {
             if chunk.bytes().len() as u64 > MAX_OBJECT {
                 return Err(NativeRemoteError::Invalid("chunk exceeds limit"));
             }
-            self.chunks.insert(&chunk)?;
-            return Ok(());
+            return self.chunks.insert(&chunk);
         }
-        self.metadata_bytes = self
-            .metadata_bytes
-            .checked_add(encode(&object)?.1.len())
-            .filter(|bytes| *bytes <= MAX_TOTAL)
-            .ok_or(NativeRemoteError::Invalid(
-                "the folders of this history take more than 256 MiB, the most a transfer carries: \
-                 publish it in parts, or take some of its paths with `layrs remote clone-partial`",
-            ))?;
+        self.metadata_bytes += metadata;
         if let CanonicalObject::Step(step) = &object {
             self.steps.insert(step.id().clone(), step.clone());
         }
@@ -417,14 +438,45 @@ impl GraphObjects {
     /// Drops what `names` does not contain: a server may send more than was
     /// asked for.
     pub(super) fn retain(&mut self, names: &Names) {
-        self.objects.retain(|id, object| match object {
-            CanonicalObject::FileManifest(file) => names.files.contains(file.file_id()),
-            _ => names.objects.contains(id),
+        self.keep(|id, object| names.contains_object(id, object));
+    }
+    /// Drops what the Store holds of the objects `ids`.
+    pub(super) fn drop_held(
+        &mut self,
+        ids: Vec<StoreObjectId>,
+        admitted: Admitted,
+    ) -> RemoteResult<()> {
+        let mut names = Names::default();
+        for id in ids {
+            match self.objects.get(&id) {
+                Some(CanonicalObject::FileManifest(file)) => {
+                    names.files.insert(file.file_id().clone());
+                }
+                Some(_) => drop(names.objects.insert(id)),
+                // A chunk goes with the Files made of it.
+                None => (),
+            }
+        }
+        let held = admitted.held(&names)?;
+        self.keep(|id, object| !held.contains_object(id, object));
+        Ok(())
+    }
+    /// Drops the objects that `kept` refuses, and the chunks no File needs then.
+    fn keep(&mut self, kept: impl Fn(&StoreObjectId, &CanonicalObject) -> bool) {
+        let mut dropped = 0;
+        self.objects.retain(|id, object| {
+            let kept = kept(id, object);
+            if !kept {
+                dropped += encode(object).map_or(0, |(_, bytes)| bytes.len());
+            }
+            kept
         });
+        self.metadata_bytes -= dropped;
         let objects = &self.objects;
         let kept = |id: &StepId| objects.contains_key(&StoreObjectId::Step(id.clone()));
         self.steps.retain(|id, _| kept(id));
-        self.manifests.retain(|id, _| names.files.contains(id));
+        self.manifests
+            .retain(|_, id| objects.contains_key(&StoreObjectId::FileManifest(id.clone())));
         let manifests = objects.values().filter_map(|object| match object {
             CanonicalObject::FileManifest(manifest) => Some(manifest),
             _ => None,

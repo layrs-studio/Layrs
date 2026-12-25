@@ -143,6 +143,12 @@ fn closure_and_materialization_limits_fail_before_unbounded_allocation() {
         .insert(CanonicalObject::Tree(Tree::new(vec![]).unwrap()))
         .unwrap_err();
     assert!(full.to_string().contains("clone-partial"), "{full}");
+    graph.published = true;
+    let full = graph
+        .insert(CanonicalObject::Tree(Tree::new(vec![]).unwrap()))
+        .unwrap_err();
+    assert!(full.to_string().contains("layrs squash"), "{full}");
+    assert!(!full.to_string().contains("clone-partial"), "{full}");
     let mut graph = GraphObjects::default();
     let mut tree = Tree::new(vec![]).unwrap();
     graph.insert(CanonicalObject::Tree(tree.clone())).unwrap();
