@@ -22,7 +22,7 @@ impl<'a> ByPath<'a> {
         )
     }
 
-    fn from_pairs(
+    pub fn from_pairs(
         pairs: impl IntoIterator<Item = (&'a str, &'a CheckoutProjectionContent)>,
     ) -> io::Result<Self> {
         let mut pairs: Vec<_> = pairs.into_iter().collect();
@@ -96,6 +96,9 @@ pub(super) struct Change<'a> {
     pub next: ByPath<'a>,
     /// Every path that differs, sorted.
     pub paths: Vec<&'a str>,
+    /// The two names of each file that the write renames only by their case,
+    /// where the checkout opens both as one file; each by the other.
+    respelled: BTreeMap<&'a str, &'a str>,
 }
 
 impl<'a> Change<'a> {
@@ -114,6 +117,7 @@ impl<'a> Change<'a> {
             prior,
             next,
             paths,
+            respelled: BTreeMap::new(),
         })
     }
 
@@ -135,6 +139,23 @@ impl<'a> Change<'a> {
             .iter()
             .copied()
             .filter(|path| self.next.contains(path))
+    }
+
+    /// The changed paths that hold a leaf before the write and none after.
+    pub fn removed_leaves(&self) -> impl Iterator<Item = &'a str> {
+        self.old_leaves().filter(|path| !self.next.contains(path))
+    }
+
+    /// What the file that `path` opens holds before the write.
+    fn before_at(&self, path: &str) -> Option<&'a CheckoutProjectionContent> {
+        let other = || self.prior.get(self.respelled.get(path)?);
+        self.prior.get(path).or_else(other)
+    }
+
+    /// What the file that `path` opens holds after the write.
+    pub fn after_at(&self, path: &str) -> Option<&'a CheckoutProjectionContent> {
+        let other = || self.next.get(self.respelled.get(path)?);
+        self.next.get(path).or_else(other)
     }
 
     /// Whether the write is small enough to hold the exclusive Store from its
@@ -191,13 +212,19 @@ impl<'a> Change<'a> {
         root: &Path,
         fast_forward: bool,
     ) -> io::Result<()> {
+        let added = self.new_leaves().filter(|path| !self.prior.contains(path));
+        for (new, old) in respelled(self.removed_leaves(), added) {
+            if leaves::same_file(checkout, new, old)? {
+                self.respelled.extend([(new, old), (old, new)]);
+            }
+        }
         let mut written = Vec::new();
         let mut edited = Vec::new();
         for path in &self.paths {
             let current = leaves::current(checkout, path)?;
             let holds =
                 |content| leaves::matches_content(current.as_ref(), content, &mut || Ok(()));
-            let (original, new) = (self.prior.get(path), self.next.get(path));
+            let (original, new) = (self.before_at(path), self.after_at(path));
             if holds(original)? && (original.is_some() || self.is_free(root, path)?) {
                 continue;
             }
@@ -271,6 +298,62 @@ impl<'a> Change<'a> {
     }
 }
 
+/// Whether the volumes of this platform open a name whatever its case.
+const CASELESS: bool = cfg!(windows);
+
+/// Each path of `new` that differs from one of `old` only by its case, with that
+/// one: a caseless volume opens most of them as the same file. None elsewhere.
+pub(super) fn respelled<'a>(
+    old: impl Iterator<Item = &'a str>,
+    new: impl Iterator<Item = &'a str>,
+) -> Vec<(&'a str, &'a str)> {
+    if CASELESS {
+        same_but_for_case(old, new)
+    } else {
+        Vec::new()
+    }
+}
+
+fn same_but_for_case<'a>(
+    old: impl Iterator<Item = &'a str>,
+    new: impl Iterator<Item = &'a str>,
+) -> Vec<(&'a str, &'a str)> {
+    let old: BTreeMap<String, &str> = old.map(|path| (path.to_uppercase(), path)).collect();
+    new.filter_map(|path| Some((path, *old.get(&path.to_uppercase())?)))
+        .collect()
+}
+
+/// The folders that the `removed` leaves were in and that none of `kept` is in.
+pub(super) fn left_folders<'a>(
+    removed: impl Iterator<Item = &'a str>,
+    kept: &ByPath<'_>,
+) -> BTreeSet<&'a str> {
+    let mut left: BTreeSet<&str> = removed.flat_map(folders).collect();
+    left.retain(|folder| kept.below(folder).next().is_none());
+    left
+}
+
+/// Those of them that the `added` leaves make again under a name that differs
+/// only by its case. Removed first once empty, or they keep the old one.
+pub(super) fn respelled_folders<'a>(
+    removed: impl Iterator<Item = &'a str>,
+    kept: &ByPath<'_>,
+    added: impl Iterator<Item = &'a str>,
+) -> BTreeSet<&'a str> {
+    if !CASELESS {
+        return BTreeSet::new();
+    }
+    let left = left_folders(removed, kept);
+    respelled(left.into_iter(), added.flat_map(folders))
+        .into_iter()
+        .map(|(_, old)| old)
+        .collect()
+}
+
+fn folders(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(move |(end, _)| &path[..end])
+}
+
 fn would_overwrite(edited: &[&str]) -> io::Error {
     const NAMED: usize = 5;
     let mut names = edited[..edited.len().min(NAMED)].join(", ");
@@ -335,6 +418,13 @@ mod tests {
             byte_length: length,
             executable: false,
         }
+    }
+
+    #[test]
+    fn a_rename_by_case_is_paired_with_its_old_name() {
+        let (old, new) = (["Docs/a", "Gone"], ["docs/A", "new"]);
+        let pairs = same_but_for_case(old.into_iter(), new.into_iter());
+        assert_eq!(pairs, [("docs/A", "Docs/a")]);
     }
 
     /// Past any bound, or when a file and a directory trade places, a write

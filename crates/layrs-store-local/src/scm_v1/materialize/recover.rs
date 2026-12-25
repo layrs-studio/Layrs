@@ -24,6 +24,7 @@ pub fn recover_checkout(
         let backups = store.metadata.open_child_for_traversal(BACKUPS.as_ref())?;
         Replaced {
             paths: &plan.paths,
+            respelled: respelled(&plan.paths),
             checkout: open_checkout(&plan.checkout_root, &plan.filesystem_identity)?,
             backup: backups.open_child(folder.as_ref())?,
             lease: &mut lease,
@@ -94,10 +95,30 @@ pub(super) fn complete(
 /// folder as `old-N`, new files installed or still staged there.
 struct Replaced<'a, 'k> {
     paths: &'a [RecoveryPath],
+    /// The two names of each file renamed only by its case, each by the other.
+    respelled: BTreeMap<&'a str, &'a RecoveryPath>,
     checkout: PinnedDirectory,
     backup: PinnedDirectory,
     lease: &'a mut LeaseKeeper<'k>,
     faults: &'a dyn MaterializationFaults,
+}
+
+fn respelled(paths: &[RecoveryPath]) -> BTreeMap<&str, &RecoveryPath> {
+    let side = |old: bool| {
+        paths.iter().filter(move |path| {
+            let evidence = &path.evidence;
+            evidence.before.is_some() == old && evidence.after.is_none() == old
+        })
+    };
+    let names = |old| side(old).map(|path| path.path.as_str());
+    let by_name: BTreeMap<&str, &RecoveryPath> = side(true)
+        .chain(side(false))
+        .map(|path| (path.path.as_str(), path))
+        .collect();
+    paths::respelled(names(true), names(false))
+        .into_iter()
+        .flat_map(|(new, old)| [(new, by_name[old]), (old, by_name[new])])
+        .collect()
 }
 
 impl Replaced<'_, '_> {
@@ -113,6 +134,16 @@ impl Replaced<'_, '_> {
                 .filter(move |path| content(&path.evidence))
                 .map(|path| path.path.as_str())
         };
+        let before = ByPath::from_pairs(self.paths.iter().filter_map(|path| {
+            let content = path.evidence.before.as_ref()?;
+            Some((path.path.as_str(), content))
+        }))?;
+        let respelled = respelled_folders(
+            holding(|evidence| evidence.before.is_none()),
+            &before,
+            holding(|evidence| evidence.before.is_some()),
+        );
+        leaves::remove_empty_folders(&self.checkout, respelled);
         leaves::clear_obstructing_directories(
             &self.checkout,
             holding(|evidence| evidence.after.is_some()),
@@ -124,10 +155,13 @@ impl Replaced<'_, '_> {
         for (index, path) in self.paths.iter().enumerate() {
             self.restore(index, &path.path)?;
         }
-        for RecoveryPath { path, evidence } in self.paths {
+        for path in self.paths {
             self.lease.tick()?;
-            let current = current(&self.checkout, path)?;
-            if !self.holds(current.as_ref(), evidence.before.as_ref())? {
+            if self.opens_old_name(path)? {
+                continue;
+            }
+            let current = current(&self.checkout, &path.path)?;
+            if !self.holds(current.as_ref(), path.evidence.before.as_ref())? {
                 return Err(error(
                     "recovered checkout differs from original; backup retained",
                 ));
@@ -136,9 +170,23 @@ impl Replaced<'_, '_> {
         Ok(())
     }
 
+    /// Whether a path that the write added opens the file of the old name that
+    /// it changes only by its case: what is there is judged by that name.
+    fn opens_old_name(&self, path: &RecoveryPath) -> io::Result<bool> {
+        match self.respelled.get(path.path.as_str()) {
+            Some(old) if path.evidence.before.is_none() => {
+                leaves::same_file(&self.checkout, &path.path, &old.path)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Moves what the write installed at a path into the attempt folder.
     fn set_aside(&mut self, index: usize, path: &RecoveryPath) -> io::Result<()> {
         self.tick()?;
+        if self.opens_old_name(path)? {
+            return Ok(());
+        }
         let RecoveryPath { path, evidence } = path;
         let current = current(&self.checkout, path)?;
         let original = self.original(index)?;
@@ -161,8 +209,13 @@ impl Replaced<'_, '_> {
         // Our own file whose unflushed bytes did not survive goes aside too,
         // unless something wrote to it after us: its identity says where it
         // comes from, not that an edit made since may be moved.
-        if !self.holds(Some(&current), evidence.after.as_ref())?
-            && !written_by_us(&current, evidence)
+        let new_name = self.respelled.get(path.as_str());
+        let installed = match new_name {
+            Some(new) if evidence.before.is_some() => &new.evidence,
+            _ => evidence,
+        };
+        if !self.holds(Some(&current), installed.after.as_ref())?
+            && !written_by_us(&current, installed)
         {
             return Err(error(
                 "checkout edited after interruption; both current and backup preserved",

@@ -101,7 +101,6 @@ impl<'w> DirectWrite<'w> {
             return Err(self.put_originals_back(failure));
         }
         self.install(staged)?;
-        self.remove_emptied_folders();
         let (checkout, root) = (&self.checkout, self.write.root());
         staging::check_installed(&self.write.change, staged, checkout, root, &mut || Ok(()))?
             .ok_or_else(|| {
@@ -121,7 +120,11 @@ impl<'w> DirectWrite<'w> {
             change.old_leaves(),
             change.new_leaves(),
             &mut || Ok(()),
-        )
+        )?;
+        // As git does.
+        let left = left_folders(change.removed_leaves(), &change.next);
+        leaves::remove_empty_folders(&self.checkout, left);
+        Ok(())
     }
 
     fn move_original(
@@ -137,7 +140,7 @@ impl<'w> DirectWrite<'w> {
         self.checkout.verify_path_identity()?;
         let Some(original) = leaves::current(&self.checkout, path)? else {
             // Somebody else removed it, which is all this write may have to do.
-            return match self.write.change.next.get(path) {
+            return match self.write.change.after_at(path) {
                 None => Ok(()),
                 Some(_) => Err(changed()),
             };
@@ -220,28 +223,5 @@ impl<'w> DirectWrite<'w> {
             }
         }
         Ok(())
-    }
-
-    /// Removes the folders this write emptied, as git does: each only while it
-    /// is empty and no longer holds a tracked path. Best effort.
-    fn remove_emptied_folders(&self) {
-        let change = &self.write.change;
-        let removed = change
-            .old_leaves()
-            .filter(|path| !change.next.contains(path));
-        let folders: BTreeSet<&str> = removed
-            .flat_map(|path| path.match_indices('/').map(move |(end, _)| &path[..end]))
-            .collect();
-        // Every folder before the one that holds it.
-        for folder in folders.into_iter().rev() {
-            if change.next.below(folder).next().is_some() {
-                continue;
-            }
-            if let Ok((parent, name)) = self.checkout.existing_parent(Path::new(folder)) {
-                if parent.remove_empty_child_unsynced(&name).is_ok() {
-                    crate::perf::count("materialize.emptied_folders", 1);
-                }
-            }
-        }
     }
 }

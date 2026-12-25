@@ -135,6 +135,10 @@ impl Replacing<'_> {
                 write.change.new_leaves(),
                 &mut || self.lease.tick(),
             )?;
+            let change = &write.change;
+            let respelled =
+                respelled_folders(change.removed_leaves(), &change.next, change.new_leaves());
+            leaves::remove_empty_folders(&self.checkout, respelled);
             write
                 .faults
                 .check(MaterializationPoint::AfterDirectoryRemoval)?;

@@ -31,6 +31,16 @@ pub(super) fn current(checkout: &PinnedDirectory, path: &str) -> io::Result<Opti
     })
 }
 
+/// Whether both paths open the same file.
+pub(super) fn same_file(checkout: &PinnedDirectory, left: &str, right: &str) -> io::Result<bool> {
+    let identity = |path| {
+        let leaf = current(checkout, path)?;
+        io::Result::Ok(leaf.map(|leaf| leaf.identity_token()))
+    };
+    let left = identity(left)?;
+    Ok(left.is_some() && left == identity(right)?)
+}
+
 /// Whether `leaf` holds exactly `expected` (nothing, when none).
 pub(super) fn matches_content(
     leaf: Option<&PinnedLeaf>,
@@ -166,6 +176,18 @@ pub(super) fn clear_obstructing_directories<'a>(
         }
     }
     Ok(())
+}
+
+/// Removes each of `folders` that is empty. Best effort.
+pub(super) fn remove_empty_folders(checkout: &PinnedDirectory, folders: BTreeSet<&str>) {
+    // Every folder before the one that holds it.
+    for folder in folders.into_iter().rev() {
+        if let Ok((parent, name)) = checkout.existing_parent(Path::new(folder)) {
+            if parent.remove_empty_child_unsynced(&name).is_ok() {
+                crate::perf::count("materialize.emptied_folders", 1);
+            }
+        }
+    }
 }
 
 /// Pins `directory` (a checkout path, `""` at the root) and its ancestors

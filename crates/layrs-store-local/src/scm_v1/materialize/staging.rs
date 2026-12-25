@@ -73,7 +73,7 @@ pub(super) fn check_installed(
     checkout.verify_path_identity()?;
     for path in &change.paths {
         progress()?;
-        let content = change.next.get(path);
+        let content = change.after_at(path);
         let vouched = staged.get(path).zip(content).and_then(|(staged, content)| {
             let at = path
                 .split('/')

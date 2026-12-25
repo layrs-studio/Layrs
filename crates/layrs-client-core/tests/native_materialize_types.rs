@@ -7,7 +7,9 @@ use layrs_store_local::scm_v1::{
     materialize::{MaterializationFaults, MaterializationPoint},
 };
 use std::{
+    collections::BTreeMap,
     fs,
+    path::Path,
     sync::atomic::{AtomicUsize, Ordering},
 };
 use temp_dir::TempDir;
@@ -208,5 +210,67 @@ fn recovery_itself_can_be_interrupted_and_restarted_in_both_directions() {
             f.assert_shape(!target_directory);
             assert!(!w.is_dirty().unwrap());
         }
+    }
+}
+
+fn head(w: &NativeWorkspace) -> StepId {
+    w.worktree_base_step(w.worktree_id()).unwrap()
+}
+
+/// Every file of `folder` but the Store's, by its path as the folder spells it.
+/// An emptied folder may stay.
+fn listing(folder: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    let mut pending = vec![String::new()];
+    while let Some(parent) = pending.pop() {
+        for entry in fs::read_dir(folder.join(&parent)).unwrap() {
+            let entry = entry.unwrap();
+            let path = format!("{parent}{}", entry.file_name().to_str().unwrap());
+            if entry.file_type().unwrap().is_file() {
+                found.insert(path, fs::read(entry.path()).unwrap());
+            } else if path != ".layrs" {
+                pending.push(format!("{path}/"));
+            }
+        }
+    }
+    found
+}
+
+/// Where names are compared without their case, both names of such a rename
+/// open the same file.
+#[test]
+fn a_rename_by_case_is_written_and_recovered_both_ways() {
+    for renamed in [b"same", b"new!"] {
+        let folder = TempDir::best_effort("case-rename");
+        fs::write(folder.join("Readme"), b"same").unwrap();
+        fs::create_dir(folder.join("Docs")).unwrap();
+        fs::write(folder.join("Docs/a"), b"a").unwrap();
+        let w = NativeWorkspace::initialize(&folder, "case").unwrap();
+        let old = (head(&w), listing(&folder));
+        fs::rename(folder.join("Readme"), folder.join("README")).unwrap();
+        fs::write(folder.join("README"), renamed).unwrap();
+        fs::rename(folder.join("Docs"), folder.join("docs")).unwrap();
+        w.capture().unwrap();
+        let new = (head(&w), listing(&folder));
+        assert_ne!(old, new);
+
+        for point in [
+            MaterializationPoint::AfterJournal,
+            MaterializationPoint::AfterBackup,
+            MaterializationPoint::AfterDirectoryRemoval,
+            MaterializationPoint::AfterPath,
+            MaterializationPoint::BeforeMetadata,
+        ] {
+            w.restore_step_with_faults(&old.0, None, &Stop::at(point))
+                .unwrap_err();
+            assert_eq!(w.recover().unwrap(), 1, "{point:?}");
+            assert_eq!(listing(&folder), new.1, "{point:?}");
+        }
+        w.undo().unwrap();
+        assert_eq!(listing(&folder), old.1, "undone");
+        let layer = w.layer_named("main").unwrap();
+        assert!(w.fast_forward_layer(&layer, &old.0, &new.0).unwrap());
+        assert_eq!(listing(&folder), new.1, "fast-forwarded");
+        assert!(!w.is_dirty().unwrap());
     }
 }
