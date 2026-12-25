@@ -242,28 +242,7 @@ impl NativeWorkspace {
         step: &StepId,
     ) -> Result<bool> {
         let _total = layrs_store_local::perf::span("room.fast_forward");
-        let mut retries = 0_u32;
-        loop {
-            match self.fast_forward_layer_once(target, expected_head, step) {
-                Err(error) if stale_batch(&error) => {
-                    if retries == 8 {
-                        // Reported as the Store's CAS mismatch it is.
-                        return Err(match error {
-                            NativeClientError::Filesystem(error) => error
-                                .into_inner()
-                                .and_then(|inner| inner.downcast::<StoreError>().ok())
-                                .map_or(NativeClientError::NeedsIntegration, |inner| {
-                                    NativeClientError::Store(*inner)
-                                }),
-                            other => other,
-                        });
-                    }
-                    retries += 1;
-                    layrs_store_local::perf::count("room.fast_forward_retry", 1);
-                }
-                result => return result,
-            }
-        }
+        retry_stale(|| self.fast_forward_layer_once(target, expected_head, step))
     }
 
     /// Whether `layer` already holds `step`: one of its heads is that Step or
@@ -737,11 +716,26 @@ fn read_file(reader: &NativeScmReader<'_>, id: &FileId) -> Result<Vec<u8>> {
     Ok(manifest.reconstruct(|id| chunks.get(id).map(|chunk| chunk.bytes().to_vec()))?)
 }
 
-/// A batch refused because the Store moved since it was prepared (its CAS
-/// no longer holds), whether reported directly or through the materializer.
-fn stale_batch(error: &NativeClientError) -> bool {
+/// Makes `attempt` again when another Store write came between its reads and
+/// its commit: it was refused before it wrote any file.
+pub(super) fn retry_stale<T>(attempt: impl Fn() -> Result<T>) -> Result<T> {
+    for _ in 0..8 {
+        match attempt() {
+            Err(error) if is_stale(&error) => {
+                layrs_store_local::perf::count("room.merge_retry", 1);
+            }
+            result => return result,
+        }
+    }
+    attempt()
+}
+
+/// Whether the Worktree or the Store (its CAS, reported directly or through
+/// the materializer) moved since the refused change was prepared.
+fn is_stale(error: &NativeClientError) -> bool {
     match error {
-        NativeClientError::Store(StoreError::CasMismatch { .. }) => true,
+        NativeClientError::StaleCapture
+        | NativeClientError::Store(StoreError::CasMismatch { .. }) => true,
         NativeClientError::Filesystem(error) => error
             .get_ref()
             .and_then(|inner| inner.downcast_ref::<StoreError>())

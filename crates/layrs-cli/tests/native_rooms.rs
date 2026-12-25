@@ -758,6 +758,34 @@ fn room_names_and_folders_are_validated() {
     run(&project, &["room", "drop", "missing"], false);
 }
 
+/// Rooms captured and merged into one Layer at once all reach it: a merge
+/// waits for the one before, and is prepared again when the Store moved.
+#[test]
+fn rooms_merged_at_once_all_reach_the_layer() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let names = ["one", "two", "three", "four", "five", "six"];
+    for name in names {
+        let folder = fixture.room_dir(name);
+        run(&project, &["room", "new", name, "--dir", &folder], true);
+        fs::write(Path::new(&folder).join(format!("{name}.txt")), name).unwrap();
+    }
+    let merges = names.map(|name| {
+        let mut command = layrs(&project, &["room", "merge", name, "--capture"]);
+        command.stdout(std::process::Stdio::piped());
+        command.spawn().unwrap()
+    });
+    for merge in merges {
+        let output = merge.wait_with_output().unwrap();
+        let answer = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{answer}");
+    }
+    for name in names {
+        let file = project.join(format!("{name}.txt"));
+        assert_eq!(fs::read_to_string(file).unwrap(), name);
+    }
+}
+
 /// Two agents that ask for the same Room at once: one gets it, and the other
 /// leaves no folder and no Layer behind.
 #[test]

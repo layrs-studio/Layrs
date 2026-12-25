@@ -674,6 +674,10 @@ fn merge(
     // Layer names and ids are those discovery read: the Room's capture
     // changes only its own Layer's head. An unknown target refuses here.
     let target_id = NativeWorkspace::layer_named_in(project_state, &target).map_err(error)?;
+    let _turn = (!preview)
+        .then(|| project.lock_merges())
+        .transpose()
+        .map_err(error)?;
     let merge = RoomMerge {
         project,
         target,
@@ -799,24 +803,21 @@ impl RoomMerge<'_> {
     /// captured: its working changes are carried, unrecorded; acceptance writes
     /// only the paths the result changes, each proven to hold its base content.
     fn weave(&self, room: &mut RoomRecord, preview: bool) -> Result<Rendered, CliError> {
-        let span = layrs_store_local::perf::span("room.merge.weave_prepare");
-        let plan = self
-            .project
-            .prepare_named_weave_without_capture(self.head.as_str(), &self.target)
-            .map_err(error)?;
-        drop(span);
-        let conflicts: Vec<Value> = plan
-            .plan()
-            .conflicts()
-            .values()
-            .map(|conflict| serde_json::to_value(conflict).unwrap_or(Value::Null))
-            .collect();
-        if preview || !conflicts.is_empty() {
+        let (project, head) = (self.project, self.head.as_str());
+        let (plan, accepted) = if preview {
+            let plan = project.prepare_named_weave_without_capture(head, &self.target);
+            (plan.map_err(error)?, None)
+        } else {
+            let merged = project.merge_named_without_capture(head, &self.target);
+            merged.map_err(error)?
+        };
+        let Some(accepted) = accepted else {
+            let conflicts = plan.plan().conflicts().values();
+            let conflicts: Vec<Value> = conflicts
+                .map(|conflict| serde_json::to_value(conflict).unwrap_or(Value::Null))
+                .collect();
             return self.not_merged(room, preview, &conflicts);
-        }
-        let span = layrs_store_local::perf::span("room.merge.weave_accept");
-        let accepted = self.project.accept_merge(&plan).map_err(error)?;
-        drop(span);
+        };
         self.record(room)?;
         let how = format!("Step {}", accepted.step_id);
         let data = json!({ "merged": true, "weave": accepted });

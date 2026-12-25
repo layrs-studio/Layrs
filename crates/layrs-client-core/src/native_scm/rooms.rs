@@ -354,6 +354,18 @@ impl NativeWorkspace {
         lock_file(&directory.join(format!(".{name}.lock")))
     }
 
+    /// Held by a whole Room merge: two of them never write the project folder
+    /// at once. The held session is released before a wait, or the other merge
+    /// could not write.
+    pub fn lock_merges(&self) -> Result<std::fs::File> {
+        let file = open_lock(&self.rooms_registry().join("merge.lock"))?;
+        if fs2::FileExt::try_lock_exclusive(&file).is_err() {
+            self.release_session();
+            fs2::FileExt::lock_exclusive(&file)?;
+        }
+        Ok(file)
+    }
+
     /// Deletes a retired Room Worktree's change index (a cache).
     pub fn forget_change_index(&self, id: &str) -> Result<()> {
         let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;
@@ -411,14 +423,18 @@ fn lock_registry(directory: &Path) -> Result<std::fs::File> {
 }
 
 fn lock_file(path: &Path) -> Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
+    let file = open_lock(path)?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(file)
+}
+
+fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(path)?;
-    fs2::FileExt::lock_exclusive(&file)?;
-    Ok(file)
+        .open(path)
 }
 
 /// Refuses unless the record at `path` is `room` itself: the same name,

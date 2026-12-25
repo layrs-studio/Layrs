@@ -1,5 +1,6 @@
 use super::{
-    references::layer_heads, NativeClientError, NativeMergePreview, NativeWorkspace, Result,
+    references::layer_heads, restore::retry_stale, NativeAcceptedMerge, NativeClientError,
+    NativeMergePreview, NativeWorkspace, Result,
 };
 use layrs_core::scm::*;
 use layrs_store::scm::{ScmReader, StoreObjectId};
@@ -138,6 +139,24 @@ impl NativeWorkspace {
         target: &str,
     ) -> Result<NativeMergePreview> {
         self.named_weave(source, target, None)
+    }
+    /// Merges as `prepare_named_weave_without_capture` prepares it, unless it
+    /// conflicts. Prepared again, as a fast-forward is, when the target or the
+    /// Store moved before it was accepted.
+    pub fn merge_named_without_capture(
+        &self,
+        source: &str,
+        target: &str,
+    ) -> Result<(NativeMergePreview, Option<NativeAcceptedMerge>)> {
+        retry_stale(|| {
+            let span = layrs_store_local::perf::span("room.merge.weave_prepare");
+            let plan = self.prepare_named_weave_without_capture(source, target)?;
+            drop(span);
+            let _span = layrs_store_local::perf::span("room.merge.weave_accept");
+            let clean = plan.plan().conflicts().is_empty();
+            let accepted = clean.then(|| self.accept_merge(&plan)).transpose()?;
+            Ok((plan, accepted))
+        })
     }
     /// Read-only preview; pending edits must be captured explicitly first.
     pub fn preview_named_weave(&self, source: &str, target: &str) -> Result<NativeMergePreview> {
