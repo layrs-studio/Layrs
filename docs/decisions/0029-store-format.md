@@ -132,6 +132,8 @@ it is asked for.
   each pack's keys, so a key it excludes is truly absent.
 - Readers answer what a readable copy proves. Writers act only on that. An
   admission proves that an object was admitted, not that a copy is readable.
+- A damaged copy never blocks a write that carries the same content: a sound one
+  joins it in a new pack, or takes the place of a file of its own.
 - A full capture stores lost content again: the folder may hold the last copy.
   For the same reason an operation that rewrites the folder reads every file
   first, and a virtual Room is not dropped.

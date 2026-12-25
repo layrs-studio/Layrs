@@ -21,20 +21,18 @@ impl Validated {
         })
     }
 
-    /// Checks that the file at `path`, published under this object's name,
-    /// holds its bytes.
-    fn verify_published(&self, file: &mut PinnedFile, path: &Path) -> CasResult<()> {
-        let bytes = read_pinned(file.file_mut(), path)?;
-        if bytes != self.bytes {
-            return Err(self.mismatch());
-        }
-        if blake3::hash(&bytes) != self.hash {
+    /// Whether the file at `path`, published under this object's name, holds
+    /// its bytes. One that cannot be read does not.
+    fn is_held_by(&self, file: &mut PinnedFile, path: &Path) -> CasResult<bool> {
+        let bytes = read_pinned(file.file_mut(), path);
+        // Before a sound file is taken for a damaged one.
+        if blake3::hash(&self.bytes) != self.hash {
             return Err(corruption(
                 &self.object_id,
                 "object changed in memory after its validation",
             ));
         }
-        Ok(())
+        Ok(bytes.is_ok_and(|bytes| bytes == self.bytes))
     }
 
     fn mismatch(&self) -> CasError {
@@ -54,9 +52,9 @@ struct StagedObject {
 }
 
 impl NativeCas {
-    /// Makes sure the loose file of `object_id` holds `bytes`: published now
-    /// (no name is ever replaced), or found there and verified. It is durable
-    /// once the running batch ends.
+    /// Makes sure the loose file of `object_id` holds `bytes`: published now,
+    /// or found there and verified. Only a damaged file is ever replaced. It
+    /// is durable once the running batch ends.
     pub(super) fn install_loose(&self, object_id: StoreObjectId, bytes: Vec<u8>) -> CasResult<()> {
         let object = Validated::new(object_id, bytes)?;
         if self.take_published(&object)? {
@@ -67,7 +65,7 @@ impl NativeCas {
     }
 
     /// Whether `object` was published already: its file is then verified and
-    /// taken, without staging. Its directory is synced with the batch, as the
+    /// taken, without staging; a damaged one is not. Its directory is synced with the batch, as the
     /// process that published it may have died before it did.
     fn take_published(&self, object: &Validated) -> CasResult<bool> {
         let (shard, name) = object_shard(&object.object_id)?;
@@ -87,7 +85,9 @@ impl NativeCas {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(io_error("inspect publication target", &target, error)),
         };
-        object.verify_published(&mut existing, &target)?;
+        if !object.is_held_by(&mut existing, &target)? {
+            return Ok(false);
+        }
         self.sync_or_defer(&path, &directory)?;
         crate::perf::count("cas.put_existing", 1);
         Ok(true)
@@ -117,8 +117,9 @@ impl NativeCas {
         Ok(StagedObject { object, name, path })
     }
 
-    /// Publishes a staged object without replacing an existing file: one that
-    /// another worker published meanwhile must hold the same bytes.
+    /// Publishes a staged object. A file already there is kept if it holds the
+    /// object (another worker published it meanwhile), else it is damaged: the
+    /// staged copy, synced and reread, takes its place.
     fn publish(&self, staged: &StagedObject) -> CasResult<()> {
         let _span = crate::perf::span("cas.install");
         let object = &staged.object;
@@ -136,12 +137,24 @@ impl NativeCas {
         let (directory, path) = self.ensure_shard(shard)?;
         let (name, target) = (OsStr::new(name), path.join(name));
         self.hit(CasFaultPoint::BeforePublication)?;
-        let taken = publish_no_clobber(&source, &directory, name)?;
-        let mut published = directory
-            .open_file(name)
-            .map_err(|error| io_error("reread published object", &target, error))?;
-        object.verify_published(&mut published, &target)?;
-        if !taken && !source.same_file(&published) {
+        let reread = || {
+            directory
+                .open_file(name)
+                .map_err(|error| io_error("reread published object", &target, error))
+        };
+        let mut taken = publish_no_clobber(&source, &directory, name)?;
+        let mut published = reread()?;
+        if taken && !object.is_held_by(&mut published, &target)? {
+            published
+                .unlink()
+                .map_err(|error| io_error("remove damaged object", &target, error))?;
+            // Windows frees the name once the last handle is closed.
+            drop(published);
+            taken = publish_no_clobber(&source, &directory, name)?;
+            published = reread()?;
+        }
+        if !object.is_held_by(&mut published, &target)? || (!taken && !source.same_file(&published))
+        {
             return Err(object.mismatch());
         }
         self.hit(CasFaultPoint::AfterPublication)?;

@@ -202,7 +202,7 @@ fn the_same_object_several_times_in_a_batch_is_written_once() {
 }
 
 #[test]
-fn a_tampered_loose_file_is_reported_and_never_overwritten() {
+fn a_damaged_loose_file_is_reported_then_replaced_by_the_same_content() {
     let root = TestRoot::new("tamper");
     drop(init_handle(&root));
     let object = loose_chunk(9);
@@ -214,22 +214,23 @@ fn a_tampered_loose_file_is_reported_and_never_overwritten() {
     let path = cas.object_path(&id).unwrap();
     fs::write(&path, b"tampered").unwrap();
     assert!(matches!(cas.read(&id), Err(CasError::IdMismatch { .. })));
-    assert_eq!(
-        put_all(&cas, &[object]).unwrap_err().code(),
-        "cas_existing_object_mismatch"
-    );
-    assert_eq!(fs::read(&path).unwrap(), b"tampered");
     drop(cas);
     drop(exclusive);
-    let report = fsck_existing(root.path(), FsckOptions::default()).unwrap();
+    let findings = || {
+        let report = fsck_existing(root.path(), FsckOptions::default()).unwrap();
+        report.findings
+    };
+    let reported = findings();
     assert!(
-        report.findings.iter().any(|finding| {
+        reported.iter().any(|finding| {
             finding.path.as_deref() == Some(path.as_path())
                 && finding.message.contains("cas_id_mismatch")
         }),
-        "{:?}",
-        report.findings
+        "{reported:?}"
     );
+
+    plant(&root, "again", &[object]);
+    assert_eq!(findings(), []);
 }
 
 #[test]

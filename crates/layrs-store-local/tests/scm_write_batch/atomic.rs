@@ -330,16 +330,15 @@ fn every_reachable_precommit_fault_boundary_leaves_no_logical_metadata() {
 }
 
 #[test]
-fn other_bytes_at_a_loose_path_abort_the_batch_and_are_kept() {
+fn a_folder_at_a_loose_path_aborts_the_batch_and_is_kept() {
     let root = unique_root("cas-failure");
     let chunk = loose_chunk(7);
     let batch = initialize_with_chunks(&root, "casfailure", std::slice::from_ref(&chunk));
     let path = object_path(&root, &StoreObjectId::ChunkRaw(chunk.id().clone()));
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, b"deliberately-invalid").unwrap();
+    fs::create_dir_all(&path).unwrap();
     let mut repository = NativeScmRepository::new(&root);
     assert!(repository.apply_batch(&batch).is_err());
-    assert_eq!(fs::read(&path).unwrap(), b"deliberately-invalid");
-    assert_no_metadata(&root, "other bytes");
+    assert!(path.is_dir());
+    assert_no_metadata(&root, "folder in the way");
     cleanup(&root);
 }
