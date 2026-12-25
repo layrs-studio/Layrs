@@ -5,8 +5,35 @@ use objects::{ObjectReader, ObjectSource};
 use std::{
     io::{Read, Write},
     process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
+
+/// The most bytes of errors a Git process may write.
+const MAX_ERRORS: usize = 64 * 1024;
+
+/// Reads `pipe` to its end on its own thread; past `cap`, stops and says so in
+/// `over`.
+fn read_bounded(
+    pipe: impl Read + Send + 'static,
+    cap: usize,
+    over: &Arc<AtomicBool>,
+) -> JoinHandle<std::io::Result<Vec<u8>>> {
+    let over = Arc::clone(over);
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.take(cap.saturating_add(1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > cap {
+            over.store(true, Ordering::Release);
+        }
+        Ok(bytes)
+    })
+}
 
 /// A Git process on its anchored repository, stopped when dropped.
 pub(super) struct Running {
@@ -24,7 +51,7 @@ pub(crate) struct Git {
     root: std::path::PathBuf,
     pub(super) deadline: Instant,
     processes: std::cell::Cell<usize>,
-    export: Option<std::sync::Arc<layrs_store_local::anchored_export::ExportLease>>,
+    export: Option<Arc<layrs_store_local::anchored_export::ExportLease>>,
     export_source: Option<ExpectedBridgeState>,
     import_source: Option<layrs_store_local::anchored_export::GitImportSource>,
 }
@@ -77,7 +104,7 @@ impl Git {
         Ok(())
     }
     pub fn for_export(
-        lease: std::sync::Arc<layrs_store_local::anchored_export::ExportLease>,
+        lease: Arc<layrs_store_local::anchored_export::ExportLease>,
         expected: &ExpectedBridgeState,
         limits: GitBridgeLimits,
     ) -> Result<Self> {
@@ -94,41 +121,21 @@ impl Git {
     pub fn run_owned(&self, args: &[&str], input: Option<Vec<u8>>, cap: usize) -> Result<Vec<u8>> {
         let mut running = self.spawn(args, input.is_some())?;
         let child = &mut running.child;
-        let stdin = input.map(|input| {
-            let mut pipe = child.stdin.take().unwrap();
-            let bytes = input;
-            std::thread::spawn(move || pipe.write_all(&bytes))
+        let writer = input.map(|input| {
+            let mut pipe = child.stdin.take().expect("piped stdin");
+            std::thread::spawn(move || pipe.write_all(&input))
         });
-        let output = child.stdout.take().unwrap();
-        let error = child.stderr.take().unwrap();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let err_sender = sender.clone();
-        let out_thread = std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let result = output
-                .take(cap.saturating_add(1) as u64)
-                .read_to_end(&mut bytes);
-            let _ = sender.send((false, result.map(|_| bytes)));
-        });
-        let err_thread = std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let result = error.take(65537).read_to_end(&mut bytes);
-            let _ = err_sender.send((true, result.map(|_| bytes)));
-        });
-        let mut stdout = None;
-        let mut stderr = None;
+        let over = Arc::new(AtomicBool::new(false));
+        let output = read_bounded(child.stdout.take().expect("piped stdout"), cap, &over);
+        let errors = read_bounded(
+            child.stderr.take().expect("piped stderr"),
+            MAX_ERRORS,
+            &over,
+        );
         let mut limit = None;
         let status = loop {
-            while let Ok((is_error, result)) = receiver.try_recv() {
-                let bytes = result?;
-                if bytes.len() > if is_error { 65536 } else { cap } {
-                    limit = Some("Git output");
-                }
-                if is_error {
-                    stderr = Some(bytes);
-                } else {
-                    stdout = Some(bytes);
-                }
+            if over.load(Ordering::Acquire) {
+                limit = Some("Git output");
             }
             if Instant::now() >= self.deadline {
                 limit = Some("Git deadline");
@@ -142,42 +149,38 @@ impl Git {
             }
             std::thread::sleep(Duration::from_millis(2));
         };
-        out_thread
+        let output = output
             .join()
-            .map_err(|_| invalid("Git output reader failed"))?;
-        err_thread
+            .map_err(|_| invalid("Git output reader failed"))??;
+        let errors = errors
             .join()
-            .map_err(|_| invalid("Git error reader failed"))?;
-        while let Ok((is_error, result)) = receiver.try_recv() {
-            let bytes = result?;
-            if bytes.len() > if is_error { 65536 } else { cap } {
-                limit = Some("Git output");
-            }
-            if is_error {
-                stderr = Some(bytes);
-            } else {
-                stdout = Some(bytes);
-            }
+            .map_err(|_| invalid("Git error reader failed"))??;
+        if over.load(Ordering::Acquire) {
+            limit = Some("Git output");
         }
-        if let Some(thread) = stdin {
-            let _ = thread.join();
+        if let Some(writer) = writer {
+            let _ = writer.join();
         }
+        self.verify_anchors()?;
+        if let Some(limit) = limit {
+            return Err(BridgeError::Limit(limit));
+        }
+        if !status.success() {
+            return Err(BridgeError::Git(
+                String::from_utf8_lossy(&errors).into_owned(),
+            ));
+        }
+        Ok(output)
+    }
+    /// The anchored directories are still the ones Git ran on.
+    fn verify_anchors(&self) -> Result<()> {
         if let Some(export) = &self.export {
             export.verify()?;
         }
         if let Some(source) = &self.export_source {
             source.accept_guard().map_err(invalid)?;
         }
-        self.verify_import_source()?;
-        if let Some(limit) = limit {
-            return Err(BridgeError::Limit(limit));
-        }
-        if !status.success() {
-            return Err(BridgeError::Git(
-                String::from_utf8_lossy(&stderr.unwrap_or_default()).into_owned(),
-            ));
-        }
-        Ok(stdout.unwrap_or_default())
+        self.verify_import_source()
     }
     /// Starts Git on this repository, without the caller's Git configuration.
     pub(super) fn spawn(&self, args: &[&str], reads_input: bool) -> Result<Running> {

@@ -31,8 +31,12 @@ impl ObjectBuffer {
             }
         })
     }
-    pub(crate) fn push(&mut self, byte: u8) -> Result<()> {
-        self.extend_from_slice(&[byte])
+    /// A header of a commit or a tag.
+    pub(crate) fn header(&mut self, key: &str, value: &[u8]) -> Result<()> {
+        self.extend_from_slice(key.as_bytes())?;
+        self.extend_from_slice(b" ")?;
+        self.extend_from_slice(value)?;
+        self.extend_from_slice(b"\n")
     }
 }
 impl std::ops::Deref for ObjectBuffer {

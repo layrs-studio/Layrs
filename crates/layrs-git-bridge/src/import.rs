@@ -18,14 +18,16 @@ pub fn scan_git_selected_with_progress(
     limits: GitBridgeLimits,
     callback: &mut ProgressCallback<'_>,
 ) -> Result<ImportPlan> {
+    let mut progress = Progress::start(callback);
     let git = process::Git::for_import(source.as_ref(), limits)?;
     let mut objects = ObjectReader::open(&git)?;
-    let (scan, references) = acquire(&git, &mut objects, selection, limits, callback)?;
-    convert(scan, &mut objects, limits, callback, || {
+    let (scan, references) = acquire(&git, &mut objects, selection, limits, &mut progress)?;
+    convert(scan, &mut objects, limits, &mut progress, || {
         references.verify(&git, limits)
     })
 }
 
+/// What a scan selected; its objects are read from their source when needed.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FrozenMetadata {
@@ -35,11 +37,88 @@ pub(crate) struct FrozenMetadata {
     pub(crate) tag_bytes: usize,
     pub(crate) warnings: Vec<String>,
 }
-/// What a scan selected; its objects are read from their source when needed.
-pub(crate) struct AcquiredScan {
-    pub(crate) metadata: FrozenMetadata,
-    pub(crate) processes: usize,
-    pub(crate) started: std::time::Instant,
+impl FrozenMetadata {
+    /// Takes the branches and commit tags of `listing`, or only the `requested`
+    /// ones. Returns the objects they name, a line each.
+    fn select(
+        &mut self,
+        listing: &[u8],
+        requested: Option<&BTreeSet<&str>>,
+        objects: &mut impl ObjectSource,
+        limits: GitBridgeLimits,
+    ) -> Result<String> {
+        let mut tips = String::new();
+        for row in listing.split(|b| *b == b'\n').filter(|row| !row.is_empty()) {
+            let [name, oid, kind] = row.split(|b| *b == 0).collect::<Vec<_>>()[..] else {
+                return Err(invalid("Git ref framing"));
+            };
+            let name = utf8(name)?;
+            if requested.is_some_and(|names| !names.contains(name)) {
+                continue;
+            }
+            if !is_branch_or_tag(name) {
+                self.warnings
+                    .push(format!("Reference not imported: {name}"));
+                continue;
+            }
+            if self.references.len() >= limits.max_objects {
+                return Err(BridgeError::Limit("Git references"));
+            }
+            let oid = hex_id(utf8(oid)?)?;
+            tips.push_str(oid);
+            tips.push('\n');
+            let (commit, tag) = match kind {
+                b"commit" => (oid.to_owned(), None),
+                b"tag" => {
+                    let raw = objects.object("tag", oid)?;
+                    (
+                        self.tagged_commit(name, &raw, limits)?,
+                        Some(STANDARD.encode(raw)),
+                    )
+                }
+                _ => {
+                    return Err(BridgeError::Unsupported(format!(
+                        "non-commit reference: {name}"
+                    )));
+                }
+            };
+            self.references.push((name.to_owned(), commit, tag));
+        }
+        if requested.is_some_and(|names| names.len() != self.references.len()) {
+            return Err(invalid(
+                "selected Git reference missing; no import prepared",
+            ));
+        }
+        if requested.is_some() {
+            self.warnings.push("Explicit reference selection; each selected tip includes its complete ancestor closure, other references are omitted".into());
+        }
+        if self.references.is_empty() {
+            return Err(BridgeError::Unsupported(
+                "no local branches or commit tags to import".into(),
+            ));
+        }
+        Ok(tips)
+    }
+
+    /// The commit the annotated tag `name`, `raw`, stands for.
+    fn tagged_commit(&mut self, name: &str, raw: &[u8], limits: GitBridgeLimits) -> Result<String> {
+        self.tag_bytes = self
+            .tag_bytes
+            .checked_add(raw.len())
+            .filter(|total| *total <= limits.max_total_bytes)
+            .ok_or(BridgeError::Limit("tag bytes"))?;
+        let headers = parse_headers(raw)?;
+        if header(&headers, "type")? != b"commit" {
+            return Err(BridgeError::Unsupported(
+                "tag that does not directly target a commit".into(),
+            ));
+        }
+        if signature_start(raw).is_some() {
+            self.warnings
+                .push(format!("Tag signature kept only as provenance: {name}"));
+        }
+        Ok(hex_id(utf8(header(&headers, "object")?)?)?.to_owned())
+    }
 }
 
 const LIST_REFERENCES: [&str; 2] = [
@@ -69,47 +148,64 @@ pub(crate) fn acquire(
     objects: &mut impl ObjectSource,
     selection: &ImportSelection,
     limits: GitBridgeLimits,
-    callback: &mut ProgressCallback<'_>,
-) -> Result<(AcquiredScan, SourceReferences)> {
-    let requested = match selection {
-        ImportSelection::AllLocalReferences => None,
-        ImportSelection::References(names) => {
-            if names.is_empty() {
-                return Err(invalid("empty Git reference selection"));
-            }
-            if names.len() > limits.max_objects {
-                return Err(BridgeError::Limit("Git selected references"));
-            }
-            let mut total = 0usize;
-            let mut unique = BTreeSet::new();
-            for name in names {
-                total = total
-                    .checked_add(name.len())
-                    .ok_or(BridgeError::Limit("Git selection bytes"))?;
-                if total > limits.max_total_bytes {
-                    return Err(BridgeError::Limit("Git selection bytes"));
-                }
-                if (!name.starts_with("refs/heads/") && !name.starts_with("refs/tags/"))
-                    || name.bytes().any(|b| b < 32 || b == 127)
-                    || !unique.insert(name.as_str())
-                {
-                    return Err(invalid("select unique full local branch or tag names"));
-                }
-            }
-            Some(unique)
-        }
+    progress: &mut Progress<'_, '_>,
+) -> Result<(FrozenMetadata, SourceReferences)> {
+    let requested = requested_names(selection, limits)?;
+    progress.tell(BridgePhase::ScanReferences, 0, None, 0, 0)?;
+    refuse_incomplete(git)?;
+    let format = utf8(&git.run(&["rev-parse", "--show-object-format"], None, 16)?)?
+        .trim()
+        .to_owned();
+    if !["sha1", "sha256"].contains(&format.as_str()) {
+        return Err(BridgeError::Unsupported("Git object format".into()));
+    }
+    let listing = git.run(&LIST_REFERENCES, None, limits.max_total_bytes)?;
+    let mut scan = FrozenMetadata {
+        format,
+        references: vec![],
+        commits: vec![],
+        tag_bytes: 0,
+        warnings: vec!["Selection includes local branches and commit tags only; detached-only commits, reflogs and remote-tracking references are not imported".into()],
     };
-    let started = std::time::Instant::now();
-    progress(
-        callback,
-        started,
-        BridgePhase::ScanReferences,
-        0,
-        None,
-        0,
-        0,
-        0,
-    )?;
+    let tips = scan.select(&listing, requested.as_ref(), objects, limits)?;
+    scan.commits = ancestry(git, &scan.references, limits)?;
+    progress.git_processes = git.processes();
+    Ok((scan, SourceReferences { listing, tips }))
+}
+
+/// The names a selection asks for; `None` when it takes them all.
+fn requested_names(
+    selection: &ImportSelection,
+    limits: GitBridgeLimits,
+) -> Result<Option<BTreeSet<&str>>> {
+    let ImportSelection::References(names) = selection else {
+        return Ok(None);
+    };
+    if names.is_empty() {
+        return Err(invalid("empty Git reference selection"));
+    }
+    if names.len() > limits.max_objects {
+        return Err(BridgeError::Limit("Git selected references"));
+    }
+    let mut total = 0usize;
+    let mut unique = BTreeSet::new();
+    for name in names {
+        total = total
+            .checked_add(name.len())
+            .filter(|total| *total <= limits.max_total_bytes)
+            .ok_or(BridgeError::Limit("Git selection bytes"))?;
+        if !is_branch_or_tag(name)
+            || name.bytes().any(|b| b < 32 || b == 127)
+            || !unique.insert(name.as_str())
+        {
+            return Err(invalid("select unique full local branch or tag names"));
+        }
+    }
+    Ok(Some(unique))
+}
+
+/// Refuses a repository that may lack a part of its history or contents.
+fn refuse_incomplete(git: &process::Git) -> Result<()> {
     if utf8(&git.run(&["rev-parse", "--is-shallow-repository"], None, 16)?)?.trim() != "false" {
         return Err(BridgeError::Unsupported("shallow Git repository".into()));
     }
@@ -132,91 +228,18 @@ pub(crate) fn acquire(
             ));
         }
     }
-    let format = utf8(&git.run(&["rev-parse", "--show-object-format"], None, 16)?)?
-        .trim()
-        .to_owned();
-    if !["sha1", "sha256"].contains(&format.as_str()) {
-        return Err(BridgeError::Unsupported("Git object format".into()));
-    }
-    let listing = git.run(&LIST_REFERENCES, None, limits.max_total_bytes)?;
-    let mut references = vec![];
-    let mut selected = BTreeSet::new();
-    let mut tips = String::new();
-    let mut warnings = vec!["Selection includes local branches and commit tags only; detached-only commits, reflogs and remote-tracking references are not imported".into()];
-    let mut tag_bytes = 0usize;
-    for row in listing.split(|b| *b == b'\n').filter(|row| !row.is_empty()) {
-        let fields = row.split(|b| *b == 0).collect::<Vec<_>>();
-        if fields.len() != 3 {
-            return Err(invalid("Git ref framing"));
-        }
-        let name = utf8(fields[0])?.to_owned();
-        if requested
-            .as_ref()
-            .is_some_and(|names| !names.contains(name.as_str()))
-        {
-            continue;
-        }
-        if !name.starts_with("refs/heads/") && !name.starts_with("refs/tags/") {
-            warnings.push(format!("Reference not imported: {name}"));
-            continue;
-        }
-        if references.len() >= limits.max_objects {
-            return Err(BridgeError::Limit("Git references"));
-        }
-        let oid = hex_id(utf8(fields[1])?)?.to_owned();
-        tips.push_str(&oid);
-        tips.push('\n');
-        let (commit, tag) = match fields[2] {
-            b"commit" => (oid.clone(), None),
-            b"tag" => {
-                let raw = objects.object("tag", &oid)?;
-                tag_bytes = tag_bytes
-                    .checked_add(raw.len())
-                    .ok_or(BridgeError::Limit("tag bytes"))?;
-                if tag_bytes > limits.max_total_bytes {
-                    return Err(BridgeError::Limit("tag bytes"));
-                }
-                let headers = parse_headers(&raw)?;
-                if header(&headers, "type")? != b"commit" {
-                    return Err(BridgeError::Unsupported(
-                        "tag that does not directly target a commit".into(),
-                    ));
-                }
-                if signature_start(&raw).is_some() {
-                    warnings.push(format!("Tag signature kept only as provenance: {name}"));
-                }
-                (
-                    hex_id(utf8(header(&headers, "object")?)?)?.to_owned(),
-                    Some(STANDARD.encode(raw)),
-                )
-            }
-            _ => {
-                return Err(BridgeError::Unsupported(format!(
-                    "non-commit reference: {name}"
-                )));
-            }
-        };
-        selected.insert(commit.clone());
-        references.push((name, commit, tag));
-    }
-    if requested
-        .as_ref()
-        .is_some_and(|names| names.len() != references.len())
-    {
-        return Err(invalid(
-            "selected Git reference missing; no import prepared",
-        ));
-    }
-    if requested.is_some() {
-        warnings.push("Explicit reference selection; each selected tip includes its complete ancestor closure, other references are omitted".into());
-    }
-    if selected.is_empty() {
-        return Err(BridgeError::Unsupported(
-            "no local branches or commit tags to import".into(),
-        ));
-    }
+    Ok(())
+}
+
+/// The commits the references reach, parents first.
+fn ancestry(
+    git: &process::Git,
+    references: &[(String, String, Option<String>)],
+    limits: GitBridgeLimits,
+) -> Result<Vec<String>> {
+    let selected: BTreeSet<_> = references.iter().map(|(_, commit, _)| commit).collect();
     let mut input = String::new();
-    for id in &selected {
+    for id in selected {
         input.push_str(id);
         input.push('\n');
     }
@@ -225,22 +248,11 @@ pub(crate) fn acquire(
         Some(input.as_bytes()),
         limits.max_commits.saturating_mul(65),
     )?;
-    let commits = utf8(&order)?.lines().collect::<Vec<_>>();
+    let commits: Vec<_> = utf8(&order)?.lines().map(str::to_owned).collect();
     if commits.len() > limits.max_commits {
         return Err(BridgeError::Limit("Git commits"));
     }
-    let scan = AcquiredScan {
-        metadata: FrozenMetadata {
-            format,
-            references,
-            commits: commits.into_iter().map(str::to_owned).collect(),
-            tag_bytes,
-            warnings,
-        },
-        processes: git.processes(),
-        started,
-    };
-    Ok((scan, SourceReferences { listing, tips }))
+    Ok(commits)
 }
 
 /// The bytes read from Git, by where they wait for the import to be written.
@@ -272,120 +284,30 @@ impl ReadBytes {
 /// Converts what the scan selected, and asks `verify_source` once every object
 /// is read.
 pub(crate) fn convert(
-    acquired: AcquiredScan,
+    scan: FrozenMetadata,
     git: &mut impl ObjectSource,
     limits: GitBridgeLimits,
-    callback: &mut ProgressCallback<'_>,
+    progress: &mut Progress<'_, '_>,
     verify_source: impl FnOnce() -> Result<()>,
 ) -> Result<ImportPlan> {
-    let started = acquired.started;
-    let processes = acquired.processes;
-    let FrozenMetadata {
-        format,
-        references,
-        commits,
-        tag_bytes,
-        warnings,
-    } = acquired.metadata;
-    let mut bytes = ReadBytes::default();
-    bytes.add("tag", tag_bytes, limits)?;
-    let mut reader = Converted {
-        limits,
-        objects: BTreeMap::new(),
-        contents: SnapshotChunkSpool::new()?,
-        native: 0,
-        trees: BTreeMap::new(),
-        blobs: HashSet::new(),
-        files: HashMap::new(),
-        links: HashMap::new(),
-        bytes,
-        paths: 0,
-        warnings,
-    };
-    let mut mapping = BTreeMap::new();
-    let mut steps = HashSet::new();
-    let mut provenance = vec![];
-    let count = commits.len();
-    progress(
-        callback,
-        started,
-        BridgePhase::ImportCommits,
-        0,
-        Some(count),
-        0,
-        reader.bytes.total(),
-        processes,
-    )?;
-    let ids: Vec<_> = commits.iter().map(String::as_str).collect();
-    let mut raw_commits = Vec::with_capacity(count);
-    git.read_each(&ids, |_, kind, bytes| {
-        if kind != "commit" {
-            return Err(invalid("Git object kind mismatch"));
-        }
-        reader.bytes.add(kind, bytes.len(), limits)?;
-        raw_commits.push(bytes);
-        Ok(())
-    })?;
-    for (index, (oid, raw)) in commits.iter().zip(raw_commits).enumerate() {
-        let headers = parse_headers(&raw)?;
-        if headers
-            .iter()
-            .any(|(key, _)| key == "gpgsig" || key == "gpgsig-sha256")
-        {
-            reader
-                .warnings
-                .push(format!("Commit signature kept only as provenance: {oid}"));
-        }
-        let root = reader.tree(git, hex_id(utf8(header(&headers, "tree")?)?)?, 0)?;
-        let parents = headers
-            .iter()
-            .filter(|(key, _)| key == "parent")
-            .map(|(_, bytes)| Ok(hex_id(utf8(bytes)?)?.to_owned()))
-            .collect::<Result<Vec<_>>>()?;
-        let mut native_parents = parents
-            .iter()
-            .map(|id| {
-                mapping
-                    .get(id)
-                    .cloned()
-                    .ok_or_else(|| invalid("Git topological parent missing"))
-            })
-            .collect::<Result<Vec<StepId>>>()?;
-        native_parents.sort();
-        native_parents.dedup();
-        if native_parents.len() != parents.len() {
-            reader.warnings.push(format!("Canonical parent identities coalesced for Git commit {oid}; original parent list retained"));
-        }
-        let step = Step::new(native_parents, root).map_err(invalid)?;
-        if !steps.insert(step.id().clone()) {
-            reader.warnings.push(format!(
-                "Git commit {oid} shares canonical Step {}; distinct provenance retained",
-                step.id()
-            ));
-        }
-        mapping.insert(oid.to_owned(), step.id().clone());
-        provenance.push(GitCommitMapping {
-            git_id: oid.to_owned(),
-            step_id: step.id().clone(),
-            parent_git_ids: parents,
-            raw_commit_base64: STANDARD.encode(raw),
-        });
-        reader.insert(CanonicalObject::Step(step))?;
-        progress(
-            callback,
-            started,
-            BridgePhase::ImportCommits,
-            index + 1,
-            Some(count),
-            reader.native,
-            reader.bytes.total(),
-            processes,
-        )?;
+    let mut native = Converted::new(limits, scan.warnings)?;
+    native.bytes.add("tag", scan.tag_bytes, limits)?;
+    let count = scan.commits.len();
+    let phase = BridgePhase::ImportCommits;
+    progress.tell(phase, 0, Some(count), 0, native.bytes.total())?;
+    let mut commits = Vec::with_capacity(count);
+    let raw_commits = native.raw_commits(git, &scan.commits)?;
+    for (oid, raw) in scan.commits.iter().zip(raw_commits) {
+        commits.push(native.commit(git, oid, &raw)?);
+        let (objects, bytes) = (native.count, native.bytes.total());
+        progress.tell(phase, commits.len(), Some(count), objects, bytes)?;
     }
-    let references = references
+    let references = scan
+        .references
         .into_iter()
         .map(|(git_ref, git_id, annotated_tag_base64)| {
-            let step_id = mapping
+            let step_id = native
+                .steps
                 .get(&git_id)
                 .ok_or_else(|| invalid("reference commit missing"))?
                 .clone();
@@ -400,41 +322,39 @@ pub(crate) fn convert(
     verify_source()?;
     let mut report = ImportReport {
         import_id: String::new(),
-        object_format: format,
-        commits: provenance,
+        object_format: scan.format,
+        commits,
         references,
-        warnings: reader.warnings,
-        source_bytes: reader.bytes.total(),
+        warnings: native.warnings,
+        source_bytes: native.bytes.total(),
     };
     let bytes = canonical_json(&report).map_err(invalid)?;
     if bytes.len() > limits.max_total_bytes {
         return Err(BridgeError::Limit("import provenance"));
     }
     report.import_id = blake3::hash(&bytes).to_hex().to_string();
-    progress(
-        callback,
-        started,
-        BridgePhase::ImportComplete,
-        count,
-        Some(count),
-        reader.native,
-        report.source_bytes,
-        processes,
-    )?;
+    let phase = BridgePhase::ImportComplete;
+    progress.tell(phase, count, Some(count), native.count, report.source_bytes)?;
     Ok(ImportPlan {
         report,
-        objects: reader.objects.into_values().collect(),
-        contents: reader.contents,
+        objects: native.objects.into_values().collect(),
+        contents: native.contents,
     })
 }
 
-pub(crate) fn parse_headers(raw: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+/// The headers of a raw commit or tag, and its message.
+pub(crate) fn split_message(raw: &[u8]) -> Result<(&[u8], &[u8])> {
     let split = raw
         .windows(2)
         .position(|w| w == b"\n\n")
         .ok_or_else(|| invalid("Git object header terminator missing"))?;
+    Ok((&raw[..split], &raw[split + 2..]))
+}
+
+pub(crate) fn parse_headers(raw: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+    let (lines, _) = split_message(raw)?;
     let mut headers: Vec<(String, Vec<u8>)> = vec![];
-    for line in raw[..split].split(|b| *b == b'\n') {
+    for line in lines.split(|b| *b == b'\n') {
         if line.starts_with(b" ") {
             let (_, value) = headers
                 .last_mut()
@@ -507,7 +427,9 @@ struct Converted {
     objects: BTreeMap<String, CanonicalObject>,
     contents: SnapshotChunkSpool,
     /// Distinct native objects, contents included.
-    native: usize,
+    count: usize,
+    /// The Step of each Git commit.
+    steps: BTreeMap<String, StepId>,
     trees: BTreeMap<String, TreeId>,
     /// Git blobs already charged to the budgets.
     blobs: HashSet<String>,
@@ -519,21 +441,101 @@ struct Converted {
     warnings: Vec<String>,
 }
 impl Converted {
+    fn new(limits: GitBridgeLimits, warnings: Vec<String>) -> Result<Self> {
+        Ok(Self {
+            limits,
+            objects: BTreeMap::new(),
+            contents: SnapshotChunkSpool::new()?,
+            count: 0,
+            steps: BTreeMap::new(),
+            trees: BTreeMap::new(),
+            blobs: HashSet::new(),
+            files: HashMap::new(),
+            links: HashMap::new(),
+            bytes: ReadBytes::default(),
+            paths: 0,
+            warnings,
+        })
+    }
     fn count_native(&mut self) -> Result<()> {
-        if self.native >= self.limits.max_objects {
+        if self.count >= self.limits.max_objects {
             return Err(BridgeError::Limit("native objects"));
         }
-        self.native += 1;
+        self.count += 1;
         Ok(())
     }
-    fn insert(&mut self, object: CanonicalObject) -> Result<()> {
+    /// Keeps `object`; whether it is a new one.
+    fn insert(&mut self, object: CanonicalObject) -> Result<bool> {
         let id = object.object_id().as_str().to_owned();
         if self.objects.contains_key(&id) {
-            return Ok(());
+            return Ok(false);
         }
         self.count_native()?;
         self.objects.insert(id, object);
-        Ok(())
+        Ok(true)
+    }
+    fn raw_commits(
+        &mut self,
+        git: &mut impl ObjectSource,
+        commits: &[String],
+    ) -> Result<Vec<Vec<u8>>> {
+        let ids: Vec<_> = commits.iter().map(String::as_str).collect();
+        let mut raw_commits = Vec::with_capacity(ids.len());
+        git.read_each(&ids, |_, kind, bytes| {
+            if kind != "commit" {
+                return Err(invalid("Git object kind mismatch"));
+            }
+            self.bytes.add(kind, bytes.len(), self.limits)?;
+            raw_commits.push(bytes);
+            Ok(())
+        })?;
+        Ok(raw_commits)
+    }
+    /// Takes a commit in, after its parents.
+    fn commit(
+        &mut self,
+        git: &mut impl ObjectSource,
+        oid: &str,
+        raw: &[u8],
+    ) -> Result<GitCommitMapping> {
+        let headers = parse_headers(raw)?;
+        if headers
+            .iter()
+            .any(|(key, _)| key == "gpgsig" || key == "gpgsig-sha256")
+        {
+            self.warnings
+                .push(format!("Commit signature kept only as provenance: {oid}"));
+        }
+        let root = self.tree(git, hex_id(utf8(header(&headers, "tree")?)?)?, 0)?;
+        let parent_git_ids = headers
+            .iter()
+            .filter(|(key, _)| key == "parent")
+            .map(|(_, bytes)| Ok(hex_id(utf8(bytes)?)?.to_owned()))
+            .collect::<Result<Vec<_>>>()?;
+        let mut parents = parent_git_ids
+            .iter()
+            .map(|id| self.steps.get(id).cloned())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| invalid("Git topological parent missing"))?;
+        parents.sort();
+        parents.dedup();
+        if parents.len() != parent_git_ids.len() {
+            self.warnings.push(format!("Canonical parent identities coalesced for Git commit {oid}; original parent list retained"));
+        }
+        let step = Step::new(parents, root).map_err(invalid)?;
+        let step_id = step.id().clone();
+        if !self.insert(CanonicalObject::Step(step))? {
+            self.warnings.push(format!(
+                "Git commit {oid} shares canonical Step {step_id}; distinct provenance retained"
+            ));
+        }
+        self.steps.insert(oid.to_owned(), step_id.clone());
+        Ok(GitCommitMapping {
+            git_id: oid.to_owned(),
+            step_id,
+            parent_git_ids,
+            raw_commit_base64: STANDARD.encode(raw),
+        })
     }
     /// Takes a blob in, once, whatever it is converted to.
     fn blob(&mut self, id: &str, kind: &str, bytes: &[u8]) -> Result<()> {

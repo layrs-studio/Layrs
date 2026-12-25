@@ -23,9 +23,7 @@ pub(super) fn normalize(mode: ExportMode, limits: GitBridgeLimits) -> Result<Exp
         if bytes > limits.max_total_bytes.min(16_384) {
             return Err(BridgeError::Limit("export selection checkpoint bytes"));
         }
-        if (!reference.starts_with("refs/heads/") && !reference.starts_with("refs/tags/"))
-            || reference.bytes().any(|b| b < 32 || b == 127)
-        {
+        if !is_branch_or_tag(reference) || reference.bytes().any(|b| b < 32 || b == 127) {
             return Err(invalid("select exact exported branch or tag names"));
         }
     }

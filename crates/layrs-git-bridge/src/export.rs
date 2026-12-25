@@ -1,13 +1,21 @@
 use super::*;
 use crate::Result;
-use layrs_client_core::native_scm::NativeWorkspace;
+use layrs_client_core::native_scm::{NativeWorkspace, WorkspaceState};
 use layrs_graph::scm::StepDag;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::NativeScmReader;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+#[path = "export_references.rs"]
+mod references;
 #[path = "export_selection.rs"]
 mod selection;
+use references::Reference;
+
+/// Beside an export until it is complete: what it is an export of.
+const CHECKPOINT: &str = "layrs-export.incomplete";
+/// Beside a complete one: its `ExportReport`.
+const REPORT: &str = "layrs-export-report.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -41,12 +49,6 @@ pub struct ExportReport {
     pub references: BTreeMap<String, String>,
     pub warnings: Vec<String>,
 }
-struct Reference {
-    name: String,
-    step: StepId,
-    annotation: Option<String>,
-}
-
 /// Exports the current native state to `destination`, both observed now.
 /// See `export_workspace_reviewed` for `resume`.
 pub fn export_workspace(
@@ -96,261 +98,26 @@ pub fn export_workspace_reviewed(
 ) -> Result<ExportReport> {
     expected.validate(workspace)?;
     reviewed_destination.verify_review().map_err(invalid)?;
-    let started = std::time::Instant::now();
-    progress(callback, started, BridgePhase::ExportPlan, 0, None, 0, 0, 0)?;
+    let mut progress = Progress::start(callback);
+    progress.tell(BridgePhase::ExportPlan, 0, None, 0, 0)?;
     let mode = selection::normalize(mode, limits)?;
-    let destination = reviewed_destination.path();
-    if destination.try_exists()? && !resume {
+    if reviewed_destination.path().try_exists()? && !resume {
         return Err(invalid("Git export destination must not exist"));
     }
     let state = expected.state();
-    let checkpoint = serde_json::json!({"schemaVersion":"layrs.git-export-checkpoint.v1","spaceId":state.space.id(),"operationId":state.operation.id(),"viewId":state.view.id(),"mode":&mode});
-    let checkpoint_bytes = canonical_json(&checkpoint).map_err(invalid)?;
-    if checkpoint_bytes.len() > 16_384 {
-        return Err(BridgeError::Limit("export checkpoint bytes"));
-    }
+    let checkpoint = checkpoint(state, &mode)?;
     let initialize = if resume {
-        let checkpoint_only = validate_resume_directory(destination, limits)?;
-        let bytes = reviewed_destination
-            .read_incomplete_checkpoint()
-            .map_err(invalid)?;
-        if bytes.len() > 16384 || bytes != checkpoint_bytes {
-            return Err(invalid(
-                "export checkpoint does not match exact native snapshot/mode",
-            ));
-        }
-        checkpoint_only
+        verify_resumed(reviewed_destination, &checkpoint, limits)?
     } else {
         true
     };
     let store = workspace.open_store().map_err(invalid)?;
     let reader = NativeScmReader::new(&store).map_err(invalid)?;
-    let mut provenance: BTreeMap<StepId, Vec<GitCommitMapping>> = BTreeMap::new();
-    let mut reports = BTreeMap::new();
-    let mut references = vec![];
     let snapshot = matches!(mode, ExportMode::Snapshot { .. });
-    let selected = match &mode {
-        ExportMode::SelectedHistory { references } => {
-            Some(references.iter().cloned().collect::<BTreeSet<_>>())
-        }
-        _ => None,
-    };
-    match mode {
-        ExportMode::Snapshot { step_id, reference } => references.push(Reference {
-            name: reference,
-            step: step_id,
-            annotation: None,
-        }),
-        ExportMode::History | ExportMode::SelectedHistory { .. } => {
-            for layer in &state.layers {
-                let base = metadata_value(layer.metadata(), "git.ref")
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("refs/heads/layrs/{}", escape_ref(layer.name())));
-                let heads = state
-                    .view
-                    .layer_heads()
-                    .iter()
-                    .find(|h| h.layer_id() == layer.id())
-                    .ok_or_else(|| invalid("Layer heads missing"))?;
-                // Load provenance before selection: an unselected imported
-                // Layer can still own the commits of a selected native head.
-                // A clone keeps the Layer, not its import Operation: such a
-                // report is only required once a head is selected (below).
-                load_provenance(
-                    &reader,
-                    state.space.id(),
-                    layer.metadata(),
-                    &mut reports,
-                    false,
-                )?;
-                for step in heads.step_ids() {
-                    let name = if heads.step_ids().len() == 1 {
-                        base.clone()
-                    } else {
-                        format!("{base}/head-{}", &step.as_str()[7..])
-                    };
-                    if selected
-                        .as_ref()
-                        .is_some_and(|names| !names.contains(&name))
-                    {
-                        continue;
-                    }
-                    if references.len() >= limits.max_objects {
-                        return Err(BridgeError::Limit("export references"));
-                    }
-                    load_provenance(
-                        &reader,
-                        state.space.id(),
-                        layer.metadata(),
-                        &mut reports,
-                        true,
-                    )?;
-                    references.push(Reference {
-                        name,
-                        step: step.clone(),
-                        annotation: None,
-                    });
-                }
-            }
-            for id in state.view.marker_ids() {
-                let marker = reader
-                    .get_marker(id)
-                    .map_err(invalid)?
-                    .ok_or_else(|| invalid("Marker missing"))?;
-                let name = metadata_value(marker.metadata(), "git.ref")
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("refs/tags/layrs/{}", escape_ref(marker.name())));
-                load_provenance(
-                    &reader,
-                    state.space.id(),
-                    marker.metadata(),
-                    &mut reports,
-                    false,
-                )?;
-                if selected
-                    .as_ref()
-                    .is_some_and(|names| !names.contains(&name))
-                {
-                    continue;
-                }
-                if references.len() >= limits.max_objects {
-                    return Err(BridgeError::Limit("export references"));
-                }
-                load_provenance(
-                    &reader,
-                    state.space.id(),
-                    marker.metadata(),
-                    &mut reports,
-                    true,
-                )?;
-                let annotation = metadata_value(marker.metadata(), "git.importId")
-                    .and_then(|id| reports.get(id))
-                    .and_then(|report| report.references.iter().find(|r| r.git_ref == name))
-                    .and_then(|r| r.annotated_tag_base64.clone());
-                references.push(Reference {
-                    name,
-                    step: marker.target_step_id().clone(),
-                    annotation,
-                });
-            }
-        }
-    }
-    if selected.as_ref().is_some_and(|names| {
-        names
-            .iter()
-            .any(|name| !references.iter().any(|reference| &reference.name == name))
-    }) {
-        return Err(invalid(
-            "selected export reference missing or ambiguous Layer base; choose exact exported head names",
-        ));
-    }
-    for report in reports.values() {
-        for commit in &report.commits {
-            let known = provenance.entry(commit.step_id.clone()).or_default();
-            // Separate imports of overlapping refs repeat the same Git commit.
-            // Only distinct commits make provenance ambiguous; equal object ids
-            // imply one object format, and the exact bytes must also match.
-            if !known.iter().any(|k| {
-                k.git_id == commit.git_id && k.raw_commit_base64 == commit.raw_commit_base64
-            }) {
-                known.push(commit.clone());
-            }
-        }
-    }
-    if references.is_empty() {
-        return Err(invalid("no native references to export"));
-    }
-    references.sort_by(|a, b| a.name.cmp(&b.name));
-    for pair in references.windows(2) {
-        if pair[0].name == pair[1].name || pair[1].name.starts_with(&(pair[0].name.clone() + "/")) {
-            return Err(invalid(
-                "Git reference namespace collision; select an unambiguous snapshot",
-            ));
-        }
-    }
-    // Git's loose refs use filesystem paths. Windows cannot faithfully publish
-    // case aliases or a file/directory alias; reject before creating the export.
-    // Tree object names themselves remain canonical and may retain both cases.
-    #[cfg(windows)]
-    {
-        let folded = references
-            .iter()
-            .map(|reference| reference.name.to_uppercase())
-            .collect::<BTreeSet<_>>();
-        if folded.len() != references.len()
-            || folded.iter().any(|name| {
-                name.match_indices('/')
-                    .any(|(index, _)| folded.contains(&name[..index]))
-            })
-        {
-            return Err(invalid(
-                "Git reference case collision on Windows; select unambiguous refs",
-            ));
-        }
-    }
-    let mut loader = Loader {
-        reader: &reader,
-        space: state.space.id(),
-        limits,
-        steps: BTreeMap::new(),
-        trees: HashMap::new(),
-        files: HashMap::new(),
-        links: HashMap::new(),
-        bytes: 0,
-        paths: 0,
-        conflicted: BTreeSet::new(),
-        admitted_objects: HashSet::new(),
-        tombstones: BTreeSet::new(),
-    };
-    let mut pending = references
-        .iter()
-        .map(|r| r.step.clone())
-        .collect::<Vec<_>>();
-    while let Some(id) = pending.pop() {
-        if loader.steps.contains_key(&id) {
-            continue;
-        }
-        if loader.steps.len() >= limits.max_commits {
-            return Err(BridgeError::Limit("export Steps"));
-        }
-        loader.admitted(StoreObjectId::Step(id.clone()))?;
-        let step = reader
-            .get_step(&id)
-            .map_err(invalid)?
-            .ok_or_else(|| invalid("Step missing"))?;
-        loader.charge(step.canonical_payload().len())?;
-        if !snapshot {
-            pending.extend_from_slice(step.parent_step_ids());
-        }
-        if loader.tree(step.root_tree_id(), 0)? {
-            loader.conflicted.insert(id.clone());
-        }
-        loader.steps.insert(id, step);
-        progress(
-            callback,
-            started,
-            BridgePhase::ExportPlan,
-            loader.steps.len(),
-            None,
-            loader.admitted_objects.len(),
-            loader.bytes,
-            0,
-        )?;
-    }
-    if !loader.conflicted.is_empty() {
-        return Err(BridgeError::Unsupported(format!(
-            "history contains conflicted Steps: {:?}; select a clean snapshot explicitly",
-            loader.conflicted
-        )));
-    }
-    let order = if snapshot {
-        loader.steps.keys().cloned().collect()
-    } else {
-        StepDag::from_steps(loader.steps.values())
-            .map_err(invalid)?
-            .topological()
-            .map_err(invalid)?
-    };
+    let selected = matches!(mode, ExportMode::SelectedHistory { .. });
+    let (references, imports) = references::plan(&reader, state, mode, limits)?;
+    let mut loader = Loader::new(&reader, state.space.id(), limits);
+    let order = loader.history(&references, snapshot, &mut progress)?;
     // No source repository is mutated. A failed new export keeps its explicit
     // incomplete marker so it cannot be mistaken for a validated destination.
     // A callback or another process may have changed references during planning.
@@ -360,10 +127,66 @@ pub fn export_workspace_reviewed(
     let lease = reviewed_destination.begin(resume).map_err(invalid)?;
     if !resume {
         lease
-            .write_file("layrs-export.incomplete", &checkpoint_bytes, false)
+            .write_file(CHECKPOINT, &checkpoint, false)
             .map_err(invalid)?;
     }
     let git = process::Git::for_export(std::sync::Arc::clone(&lease), expected, limits)?;
+    open_repository(&git, initialize)?;
+    let published = published_references(&git, &references, limits)?;
+    progress.git_processes = git.processes();
+    let mut writer = Writer::new(&loader, limits)?;
+    if selected {
+        writer.report.warnings.push("Explicit reference selection; every selected head includes its complete ancestor closure, other references are omitted".into());
+    }
+    writer.commits(&order, &Origins::of(&imports), snapshot, &mut progress)?;
+    writer.references(references, &published, &mut progress)?;
+    let Writer { pack, report, .. } = writer;
+    let packed = pack.finish()?;
+    expected.validate(workspace)?;
+    install(&git, packed, &report, &published, limits)?;
+    expected.accept_guard().map_err(invalid)?;
+    let encoded = canonical_json(&report).map_err(invalid)?;
+    lease.write_file(REPORT, &encoded, true).map_err(invalid)?;
+    lease.remove_file(CHECKPOINT).map_err(invalid)?;
+    progress.git_processes = git.processes();
+    // Completion is a notification, not a cancellable pre-commit boundary.
+    let _ = loader.tell(
+        &mut progress,
+        BridgePhase::ExportComplete,
+        report.commits.len(),
+        Some(report.commits.len()),
+    );
+    Ok(report)
+}
+
+/// What an export is of: only the same one may be resumed.
+fn checkpoint(state: &WorkspaceState, mode: &ExportMode) -> Result<Vec<u8>> {
+    let checkpoint = serde_json::json!({"schemaVersion":"layrs.git-export-checkpoint.v1","spaceId":state.space.id(),"operationId":state.operation.id(),"viewId":state.view.id(),"mode":mode});
+    let bytes = canonical_json(&checkpoint).map_err(invalid)?;
+    if bytes.len() > 16_384 {
+        return Err(BridgeError::Limit("export checkpoint bytes"));
+    }
+    Ok(bytes)
+}
+
+/// Checks that `destination` holds an incomplete export of `checkpoint`; whether
+/// it stopped before Git made its repository.
+fn verify_resumed(
+    destination: &ExportDestination,
+    checkpoint: &[u8],
+    limits: GitBridgeLimits,
+) -> Result<bool> {
+    let checkpoint_only = validate_resume_directory(destination.path(), limits)?;
+    let found = destination.read_incomplete_checkpoint().map_err(invalid)?;
+    if found != checkpoint {
+        return Err(invalid(
+            "export checkpoint does not match exact native snapshot/mode",
+        ));
+    }
+    Ok(checkpoint_only)
+}
+
+fn open_repository(git: &process::Git, initialize: bool) -> Result<()> {
     // A crash before init leaves only the exact checkpoint. Once Git files
     // exist, never reinitialize them: a damaged HEAD must fail closed.
     if initialize {
@@ -380,12 +203,21 @@ pub fn export_workspace_reviewed(
             "export destination must be the exact bare SHA1 repository",
         ));
     }
-    let mut existing = BTreeMap::new();
+    Ok(())
+}
+
+/// What an interrupted export already published of the `references`, by name.
+fn published_references(
+    git: &process::Git,
+    references: &[Reference],
+    limits: GitBridgeLimits,
+) -> Result<BTreeMap<String, String>> {
     let output = git.run(
         &["for-each-ref", "--format=%(refname) %(objectname)"],
         None,
         limits.max_total_bytes,
     )?;
+    let mut published = BTreeMap::new();
     for line in utf8(&output)?.lines() {
         let (name, id) = line
             .split_once(' ')
@@ -395,187 +227,27 @@ pub fn export_workspace_reviewed(
                 "incomplete export contains an unexpected reference",
             ));
         }
-        existing.insert(name.to_owned(), hex_id(id)?.to_owned());
+        published.insert(name.to_owned(), hex_id(id)?.to_owned());
     }
-    for reference in &references {
-        if !reference.name.starts_with("refs/heads/") && !reference.name.starts_with("refs/tags/") {
+    for reference in references {
+        if !is_branch_or_tag(&reference.name) {
             return Err(invalid("export reference must be a branch or tag"));
         }
         git.run(&["check-ref-format", &reference.name], None, 256)?;
     }
-    let mut writer = Writer {
-        pack: pack::Pack::new(limits)?,
-        objects: &loader,
-        trees: HashMap::new(),
-        blobs: HashMap::new(),
-    };
-    let mut result = ExportReport {
-        commits: BTreeMap::new(),
-        references: BTreeMap::new(),
-        warnings: vec![],
-    };
-    if selected.is_some() {
-        result.warnings.push("Explicit reference selection; every selected head includes its complete ancestor closure, other references are omitted".into());
-    }
-    if !loader.tombstones.is_empty() {
-        result.warnings.push(format!(
-            "{} native Tombstones exported as absent paths; deletion provenance remains native",
-            loader.tombstones.len()
-        ));
-    }
-    let imported: Vec<BTreeMap<&str, &StepId>> = reports
-        .values()
-        .map(|report| {
-            let commits = report.commits.iter();
-            commits.map(|c| (c.git_id.as_str(), &c.step_id)).collect()
-        })
-        .collect();
-    let total = order.len();
-    progress(
-        callback,
-        started,
-        BridgePhase::ExportCommits,
-        0,
-        Some(total),
-        loader.admitted_objects.len(),
-        loader.bytes,
-        git.processes(),
-    )?;
-    for (index, id) in order.into_iter().enumerate() {
-        let step = &loader.steps[&id];
-        let tree = writer.tree(step.root_tree_id())?;
-        let metadata = provenance
-            .get(&id)
-            .filter(|all| all.len() == 1)
-            .map(|all| &all[0]);
-        let mut parents = if snapshot {
-            vec![]
-        } else {
-            step.parent_step_ids().to_vec()
-        };
-        if let Some(meta) = metadata {
-            let source = imported
-                .iter()
-                .find(|commits| commits.contains_key(meta.git_id.as_str()));
-            if let Some(commits) = source {
-                let original = meta
-                    .parent_git_ids
-                    .iter()
-                    .filter_map(|git| commits.get(git.as_str()).map(|step| (*step).clone()))
-                    .collect::<Vec<_>>();
-                if !snapshot
-                    && original.iter().cloned().collect::<BTreeSet<_>>()
-                        == parents.iter().cloned().collect()
-                    && original.len() == parents.len()
-                {
-                    parents = original;
-                }
-            }
-        }
-        let mut raw = pack::ObjectBuffer::new(format!("tree {tree}\n").as_bytes())?;
-        for parent in parents {
-            raw.extend_from_slice(
-                format!(
-                    "parent {}\n",
-                    result
-                        .commits
-                        .get(&parent)
-                        .ok_or_else(|| invalid("export parent missing"))?
-                )
-                .as_bytes(),
-            )?;
-        }
-        let message = if let Some(meta) = metadata {
-            let original = decode_provenance(&meta.raw_commit_base64)?;
-            let headers = import::parse_headers(&original)?;
-            import::header(&headers, "author")?;
-            import::header(&headers, "committer")?;
-            for (key, value) in headers {
-                if ["tree", "parent"].contains(&key.as_str()) {
-                    continue;
-                }
-                if ["gpgsig", "gpgsig-sha256", "mergetag"].contains(&key.as_str()) {
-                    result.warnings.push(format!("Signature header {key} removed from rebuilt Step {id}; raw provenance remains native"));
-                    continue;
-                }
-                raw.extend_from_slice(key.as_bytes())?;
-                raw.push(b' ')?;
-                raw.extend_from_slice(&value)?;
-                raw.push(b'\n')?;
-            }
-            let split = original.windows(2).position(|w| w == b"\n\n").unwrap();
-            original[split + 2..].to_vec()
-        } else {
-            raw.extend_from_slice(b"author Layrs Export <layrs-export@localhost> 0 +0000\ncommitter Layrs Export <layrs-export@localhost> 0 +0000\n")?;
-            result.warnings.push(format!(
-                "Synthetic attribution for Step {id}: no unique Git provenance"
-            ));
-            format!("Layrs Step {id}\n").into_bytes()
-        };
-        raw.push(b'\n')?;
-        raw.extend_from_slice(&message)?;
-        let oid = writer.pack.insert("commit", &raw)?;
-        result.commits.insert(id, oid);
-        progress(
-            callback,
-            started,
-            BridgePhase::ExportCommits,
-            index + 1,
-            Some(total),
-            loader.admitted_objects.len(),
-            loader.bytes,
-            git.processes(),
-        )?;
-    }
-    let total = references.len();
-    for (index, reference) in references.into_iter().enumerate() {
-        let mut oid = result.commits[&reference.step].clone();
-        if let Some(annotation) = reference.annotation {
-            let original = decode_provenance(&annotation)?;
-            let headers = import::parse_headers(&original)?;
-            let mut raw = pack::ObjectBuffer::new(format!("object {oid}\n").as_bytes())?;
-            for (key, value) in headers {
-                if key != "object" {
-                    raw.extend_from_slice(key.as_bytes())?;
-                    raw.push(b' ')?;
-                    raw.extend_from_slice(&value)?;
-                    raw.push(b'\n')?;
-                }
-            }
-            raw.push(b'\n')?;
-            let start = original.windows(2).position(|w| w == b"\n\n").unwrap() + 2;
-            let mut message = &original[start..];
-            if let Some(signature) = signature_start(message) {
-                message = &message[..signature];
-                result.warnings.push(format!(
-                    "Tag signature removed from {}; original retained natively",
-                    reference.name
-                ));
-            }
-            raw.extend_from_slice(message)?;
-            oid = writer.pack.insert("tag", &raw)?;
-        }
-        if existing.get(&reference.name).is_some_and(|old| old != &oid) {
-            return Err(invalid(
-                "incomplete export reference differs from expected immutable result",
-            ));
-        }
-        result.references.insert(reference.name, oid);
-        progress(
-            callback,
-            started,
-            BridgePhase::ExportReferences,
-            index + 1,
-            Some(total),
-            loader.admitted_objects.len(),
-            loader.bytes,
-            git.processes(),
-        )?;
-    }
-    // Git validates and installs one complete self-contained pack. No object
-    // database files are written directly by this bridge, including on resume.
-    let packed = writer.pack.finish()?;
-    expected.validate(workspace)?;
+    Ok(published)
+}
+
+/// Git validates and installs one complete self-contained pack, then its
+/// references. No object database files are written directly by this bridge,
+/// including on resume.
+fn install(
+    git: &process::Git,
+    packed: Vec<u8>,
+    report: &ExportReport,
+    published: &BTreeMap<String, String>,
+    limits: GitBridgeLimits,
+) -> Result<()> {
     let checksum = pack::hex_bytes(&packed[packed.len() - 20..]);
     let indexed = git.run_owned(&["index-pack", "--stdin", "--strict"], Some(packed), 128)?;
     if utf8(&indexed)?.trim() != format!("pack\t{checksum}") {
@@ -584,10 +256,10 @@ pub fn export_workspace_reviewed(
         ));
     }
     let mut updates = String::from("start\n");
-    for (name, id) in &result.references {
+    for (name, id) in &report.references {
         updates.push_str(&format!(
             "update {name} {id} {}\n",
-            existing
+            published
                 .get(name)
                 .map(String::as_str)
                 .unwrap_or("0000000000000000000000000000000000000000")
@@ -595,41 +267,70 @@ pub fn export_workspace_reviewed(
     }
     updates.push_str("prepare\ncommit\n");
     git.run(&["update-ref", "--stdin"], Some(updates.as_bytes()), 4096)?;
-    if let Some(branch) = result
+    if let Some(branch) = report
         .references
         .keys()
         .find(|name| name.starts_with("refs/heads/"))
     {
         git.run(&["symbolic-ref", "HEAD", branch], None, 256)?;
     }
-    git.run(
-        &["fsck", "--strict", "--full"],
-        None,
-        limits.max_total_bytes,
-    )?;
-    expected.accept_guard().map_err(invalid)?;
-    lease
-        .write_file(
-            "layrs-export-report.json",
-            &canonical_json(&result).map_err(invalid)?,
-            true,
-        )
-        .map_err(invalid)?;
-    lease
-        .remove_file("layrs-export.incomplete")
-        .map_err(invalid)?;
-    // Completion is a notification, not a cancellable pre-commit boundary.
-    let _ = progress(
-        callback,
-        started,
-        BridgePhase::ExportComplete,
-        result.commits.len(),
-        Some(result.commits.len()),
-        loader.admitted_objects.len(),
-        loader.bytes,
-        git.processes(),
-    );
-    Ok(result)
+    let max_output = limits.max_total_bytes;
+    git.run(&["fsck", "--strict", "--full"], None, max_output)?;
+    Ok(())
+}
+
+/// The Git commits that imports made Steps of.
+struct Origins<'a> {
+    /// By Step: several when distinct commits gave the same one.
+    commits: BTreeMap<&'a StepId, Vec<&'a GitCommitMapping>>,
+    /// By import, the Step of each commit.
+    imports: Vec<BTreeMap<&'a str, &'a StepId>>,
+}
+impl<'a> Origins<'a> {
+    fn of(imports: &'a BTreeMap<String, ImportReport>) -> Self {
+        let mut commits: BTreeMap<_, Vec<&GitCommitMapping>> = BTreeMap::new();
+        for commit in imports.values().flat_map(|report| &report.commits) {
+            let known = commits.entry(&commit.step_id).or_default();
+            // Separate imports of overlapping refs repeat the same Git commit.
+            // Only distinct commits make provenance ambiguous; equal object ids
+            // imply one object format, and the exact bytes must also match.
+            if !known.iter().any(|k| {
+                k.git_id == commit.git_id && k.raw_commit_base64 == commit.raw_commit_base64
+            }) {
+                known.push(commit);
+            }
+        }
+        let steps = |report: &'a ImportReport| {
+            let commits = report.commits.iter();
+            commits.map(|c| (c.git_id.as_str(), &c.step_id)).collect()
+        };
+        let imports = imports.values().map(steps).collect();
+        Self { commits, imports }
+    }
+
+    /// The one commit `step` comes from.
+    fn commit(&self, step: &StepId) -> Option<&'a GitCommitMapping> {
+        match self.commits.get(step)?[..] {
+            [commit] => Some(commit),
+            _ => None,
+        }
+    }
+
+    /// The parents of `step`, in the order its `commit` names them: a Step
+    /// keeps them sorted.
+    fn parents(&self, step: &Step, commit: Option<&GitCommitMapping>) -> Vec<StepId> {
+        let parents = step.parent_step_ids();
+        let named = commit.and_then(|commit| {
+            let mut imports = self.imports.iter();
+            let steps = imports.find(|steps| steps.contains_key(commit.git_id.as_str()))?;
+            let ids = commit.parent_git_ids.iter();
+            let named: Vec<_> = ids.filter_map(|id| steps.get(id.as_str())).collect();
+            let same = named.len() == parents.len()
+                && named.iter().map(|id| **id).collect::<BTreeSet<_>>() == parents.iter().collect();
+            same.then(|| named.into_iter().map(|id| (*id).clone()).collect())
+        });
+        named.unwrap_or_else(|| parents.to_vec())
+    }
 }
 
 fn validate_resume_directory(root: &Path, limits: GitBridgeLimits) -> Result<bool> {
@@ -664,8 +365,8 @@ fn validate_resume_directory(root: &Path, limits: GitBridgeLimits) -> Result<boo
                         "objects",
                         "refs",
                         "packed-refs",
-                        "layrs-export.incomplete",
-                        "layrs-export-report.json",
+                        CHECKPOINT,
+                        REPORT,
                     ]
                     .contains(
                         &entry
@@ -687,45 +388,6 @@ fn validate_resume_directory(root: &Path, limits: GitBridgeLimits) -> Result<boo
     Ok(visited == 2)
 }
 
-fn escape_ref(name: &str) -> String {
-    name.as_bytes()
-        .iter()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || [b'-', b'_'].contains(b) {
-                (*b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
-}
-fn load_provenance(
-    reader: &dyn ScmReader,
-    space: &SpaceId,
-    metadata: &Metadata,
-    reports: &mut BTreeMap<String, ImportReport>,
-    required: bool,
-) -> Result<()> {
-    if let Some(id) = metadata_value(metadata, "git.importId") {
-        if !reports.contains_key(id) {
-            let operation = reader
-                .get_operation(&install::import_operation_id(id, space)?)
-                .map_err(invalid)?;
-            let Some(operation) = operation else {
-                // Only an exported reference requires its report; the
-                // others' commits fall back to synthetic attribution.
-                return if required {
-                    Err(invalid("import provenance Operation missing"))
-                } else {
-                    Ok(())
-                };
-            };
-            reports.insert(id.to_owned(), install::read_report(operation.metadata())?);
-        }
-    }
-    Ok(())
-}
-
 struct Loader<'a> {
     reader: &'a dyn ScmReader,
     space: &'a SpaceId,
@@ -736,11 +398,79 @@ struct Loader<'a> {
     links: HashMap<SymlinkId, Symlink>,
     bytes: usize,
     paths: usize,
-    conflicted: BTreeSet<StepId>,
     admitted_objects: HashSet<StoreObjectId>,
     tombstones: BTreeSet<TombstoneId>,
 }
-impl Loader<'_> {
+impl<'a> Loader<'a> {
+    fn new(reader: &'a dyn ScmReader, space: &'a SpaceId, limits: GitBridgeLimits) -> Self {
+        Self {
+            reader,
+            space,
+            limits,
+            steps: BTreeMap::new(),
+            trees: HashMap::new(),
+            files: HashMap::new(),
+            links: HashMap::new(),
+            bytes: 0,
+            paths: 0,
+            admitted_objects: HashSet::new(),
+            tombstones: BTreeSet::new(),
+        }
+    }
+    fn tell(
+        &self,
+        progress: &mut Progress<'_, '_>,
+        phase: BridgePhase,
+        completed: usize,
+        total: Option<usize>,
+    ) -> Result<()> {
+        let objects = self.admitted_objects.len();
+        progress.tell(phase, completed, total, objects, self.bytes)
+    }
+    /// Loads what the references reach, a `snapshot` without its parents.
+    /// Returns the Steps, parents first.
+    fn history(
+        &mut self,
+        references: &[Reference],
+        snapshot: bool,
+        progress: &mut Progress<'_, '_>,
+    ) -> Result<Vec<StepId>> {
+        let mut conflicted = BTreeSet::new();
+        let mut pending: Vec<_> = references.iter().map(|r| r.step.clone()).collect();
+        while let Some(id) = pending.pop() {
+            if self.steps.contains_key(&id) {
+                continue;
+            }
+            if self.steps.len() >= self.limits.max_commits {
+                return Err(BridgeError::Limit("export Steps"));
+            }
+            self.admitted(StoreObjectId::Step(id.clone()))?;
+            let step = self
+                .reader
+                .get_step(&id)
+                .map_err(invalid)?
+                .ok_or_else(|| invalid("Step missing"))?;
+            self.charge(step.canonical_payload().len())?;
+            if !snapshot {
+                pending.extend_from_slice(step.parent_step_ids());
+            }
+            if self.tree(step.root_tree_id(), 0)? {
+                conflicted.insert(id.clone());
+            }
+            self.steps.insert(id, step);
+            self.tell(progress, BridgePhase::ExportPlan, self.steps.len(), None)?;
+        }
+        if !conflicted.is_empty() {
+            return Err(BridgeError::Unsupported(format!(
+                "history contains conflicted Steps: {conflicted:?}; select a clean snapshot explicitly"
+            )));
+        }
+        if snapshot {
+            return Ok(self.steps.keys().cloned().collect());
+        }
+        let dag = StepDag::from_steps(self.steps.values()).map_err(invalid)?;
+        dag.topological().map_err(invalid)
+    }
     fn count(&mut self, id: &StoreObjectId) -> Result<()> {
         self.admitted_objects.insert(id.clone());
         if self.admitted_objects.len() > self.limits.max_objects {
@@ -880,8 +610,144 @@ struct Writer<'a, 'b> {
     objects: &'a Loader<'b>,
     trees: HashMap<TreeId, String>,
     blobs: HashMap<String, String>,
+    report: ExportReport,
 }
-impl Writer<'_, '_> {
+impl<'a, 'b> Writer<'a, 'b> {
+    fn new(objects: &'a Loader<'b>, limits: GitBridgeLimits) -> Result<Self> {
+        Ok(Self {
+            pack: pack::Pack::new(limits)?,
+            objects,
+            trees: HashMap::new(),
+            blobs: HashMap::new(),
+            report: ExportReport {
+                commits: BTreeMap::new(),
+                references: BTreeMap::new(),
+                warnings: vec![],
+            },
+        })
+    }
+    fn commits(
+        &mut self,
+        order: &[StepId],
+        origins: &Origins<'_>,
+        snapshot: bool,
+        progress: &mut Progress<'_, '_>,
+    ) -> Result<()> {
+        let objects = self.objects;
+        if !objects.tombstones.is_empty() {
+            self.report.warnings.push(format!(
+                "{} native Tombstones exported as absent paths; deletion provenance remains native",
+                objects.tombstones.len()
+            ));
+        }
+        let (phase, total) = (BridgePhase::ExportCommits, Some(order.len()));
+        objects.tell(progress, phase, 0, total)?;
+        for (index, id) in order.iter().enumerate() {
+            self.commit(id, origins, snapshot)?;
+            objects.tell(progress, phase, index + 1, total)?;
+        }
+        Ok(())
+    }
+    fn commit(&mut self, id: &StepId, origins: &Origins<'_>, snapshot: bool) -> Result<()> {
+        let objects = self.objects;
+        let step = &objects.steps[id];
+        let tree = self.tree(step.root_tree_id())?;
+        let origin = origins.commit(id);
+        let parents = if snapshot {
+            vec![]
+        } else {
+            origins.parents(step, origin)
+        };
+        let mut raw = pack::ObjectBuffer::new(format!("tree {tree}\n").as_bytes())?;
+        for parent in parents {
+            let commits = &self.report.commits;
+            let parent = commits
+                .get(&parent)
+                .ok_or_else(|| invalid("export parent missing"))?;
+            raw.header("parent", parent.as_bytes())?;
+        }
+        if let Some(origin) = origin {
+            self.original_commit(id, origin, &mut raw)?;
+        } else {
+            raw.extend_from_slice(b"author Layrs Export <layrs-export@localhost> 0 +0000\ncommitter Layrs Export <layrs-export@localhost> 0 +0000\n\n")?;
+            raw.extend_from_slice(format!("Layrs Step {id}\n").as_bytes())?;
+            self.report.warnings.push(format!(
+                "Synthetic attribution for Step {id}: no unique Git provenance"
+            ));
+        }
+        let oid = self.pack.insert("commit", &raw)?;
+        self.report.commits.insert(id.clone(), oid);
+        Ok(())
+    }
+    /// Ends the commit of Step `id` as `origin` was, but for its signatures: the
+    /// commits they cover are written again.
+    fn original_commit(
+        &mut self,
+        id: &StepId,
+        origin: &GitCommitMapping,
+        raw: &mut pack::ObjectBuffer,
+    ) -> Result<()> {
+        let original = decode_provenance(&origin.raw_commit_base64)?;
+        let headers = import::parse_headers(&original)?;
+        import::header(&headers, "author")?;
+        import::header(&headers, "committer")?;
+        for (key, value) in &headers {
+            match key.as_str() {
+                "tree" | "parent" => {}
+                "gpgsig" | "gpgsig-sha256" | "mergetag" => self.report.warnings.push(format!("Signature header {key} removed from rebuilt Step {id}; raw provenance remains native")),
+                _ => raw.header(key, value)?,
+            }
+        }
+        raw.extend_from_slice(b"\n")?;
+        raw.extend_from_slice(import::split_message(&original)?.1)
+    }
+    fn references(
+        &mut self,
+        references: Vec<Reference>,
+        published: &BTreeMap<String, String>,
+        progress: &mut Progress<'_, '_>,
+    ) -> Result<()> {
+        let total = Some(references.len());
+        for (index, reference) in references.into_iter().enumerate() {
+            let mut oid = self.report.commits[&reference.step].clone();
+            if let Some(annotation) = &reference.annotation {
+                oid = self.tag(&reference.name, annotation, &oid)?;
+            }
+            if published
+                .get(&reference.name)
+                .is_some_and(|old| old != &oid)
+            {
+                return Err(invalid(
+                    "incomplete export reference differs from expected immutable result",
+                ));
+            }
+            self.report.references.insert(reference.name, oid);
+            self.objects
+                .tell(progress, BridgePhase::ExportReferences, index + 1, total)?;
+        }
+        Ok(())
+    }
+    /// Writes the annotated tag `name` as it was, on the exported `commit` and
+    /// without its signature.
+    fn tag(&mut self, name: &str, annotation: &str, commit: &str) -> Result<String> {
+        let original = decode_provenance(annotation)?;
+        let mut raw = pack::ObjectBuffer::new(format!("object {commit}\n").as_bytes())?;
+        for (key, value) in import::parse_headers(&original)? {
+            if key != "object" {
+                raw.header(&key, &value)?;
+            }
+        }
+        raw.extend_from_slice(b"\n")?;
+        let (_, mut message) = import::split_message(&original)?;
+        if let Some(signature) = signature_start(message) {
+            message = &message[..signature];
+            self.report.warnings.push(format!(
+                "Tag signature removed from {name}; original retained natively"
+            ));
+        }
+        raw.extend_from_slice(message)?;
+        self.pack.insert("tag", &raw)
+    }
     fn tree(&mut self, id: &TreeId) -> Result<String> {
         if let Some(oid) = self.trees.get(id) {
             return Ok(oid.clone());

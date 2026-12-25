@@ -254,7 +254,7 @@ fn acquisition_keeps_the_binding_validated_before_source_replacement() {
                 &mut objects,
                 &ImportSelection::AllLocalReferences,
                 GitBridgeLimits::default(),
-                &mut |_| true
+                &mut Progress::start(&mut |_| true)
             ))
             .is_err()
     );

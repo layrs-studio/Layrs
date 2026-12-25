@@ -3,7 +3,7 @@
 //! native object or claimed import report is trusted as an installation plan.
 use super::*;
 use crate::Result;
-use import::{AcquiredScan, FrozenMetadata, ReadBytes};
+use import::{FrozenMetadata, ReadBytes};
 use objects::{KINDS, ObjectReader, ObjectSource, git_id, verify_git_id};
 use sha2::{Digest, Sha256};
 use std::{
@@ -39,6 +39,7 @@ pub fn prepare_git_scan_checkpoint(
     limits: GitBridgeLimits,
     callback: &mut ProgressCallback<'_>,
 ) -> Result<GitScanCheckpoint> {
+    let mut progress = Progress::start(callback);
     let source = fs::canonicalize(source)?;
     let destination = std::path::absolute(destination)?;
     let parent = fs::canonicalize(
@@ -59,8 +60,8 @@ pub fn prepare_git_scan_checkpoint(
     let publication =
         layrs_store_local::anchored_export::ScanCheckpointDestination::capture(&destination)?;
     let mut objects = ObjectReader::open(&source_git)?;
-    let (AcquiredScan { metadata, .. }, references) =
-        import::acquire(&source_git, &mut objects, selection, limits, callback)?;
+    let (metadata, references) =
+        import::acquire(&source_git, &mut objects, selection, limits, &mut progress)?;
     validation::validate(&metadata, &mut objects, limits)?;
     let ids = source_git.reachable(&references.tips, limits)?;
     let header = canonical_json(&metadata).map_err(invalid)?;
@@ -116,15 +117,10 @@ pub fn resume_git_scan_checkpoint(
     limits: GitBridgeLimits,
     callback: &mut ProgressCallback<'_>,
 ) -> Result<ImportPlan> {
-    let started = std::time::Instant::now();
+    let mut progress = Progress::start(callback);
     let (metadata, mut objects) = open(checkpoint.as_ref(), expected_digest, limits)?;
     validation::validate(&metadata, &mut objects, limits)?;
-    let scan = AcquiredScan {
-        metadata,
-        processes: 0,
-        started,
-    };
-    import::convert(scan, &mut objects, limits, callback, || Ok(()))
+    import::convert(metadata, &mut objects, limits, &mut progress, || Ok(()))
 }
 
 /// The objects of a pinned scan, read from its file when asked for.

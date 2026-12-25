@@ -82,29 +82,39 @@ pub struct BridgeProgress {
     pub git_processes: usize,
 }
 pub type ProgressCallback<'a> = dyn FnMut(&BridgeProgress) -> bool + 'a;
-#[allow(clippy::too_many_arguments)]
-fn progress(
-    callback: &mut ProgressCallback<'_>,
-    start: std::time::Instant,
-    phase: BridgePhase,
-    completed: usize,
-    total: Option<usize>,
-    objects: usize,
-    bytes: usize,
+/// How a long command tells its caller how far it is; the answer may stop it.
+struct Progress<'a, 'b> {
+    callback: &'a mut ProgressCallback<'b>,
+    started: std::time::Instant,
+    /// The Git processes started so far.
     git_processes: usize,
-) -> Result<()> {
-    if callback(&BridgeProgress {
-        phase,
-        completed,
-        total,
-        objects,
-        bytes,
-        elapsed_ms: start.elapsed().as_millis().min(u64::MAX as u128) as u64,
-        git_processes,
-    }) {
-        Ok(())
-    } else {
-        Err(BridgeError::Cancelled)
+}
+impl<'a, 'b> Progress<'a, 'b> {
+    fn start(callback: &'a mut ProgressCallback<'b>) -> Self {
+        Self {
+            callback,
+            started: std::time::Instant::now(),
+            git_processes: 0,
+        }
+    }
+    fn tell(
+        &mut self,
+        phase: BridgePhase,
+        completed: usize,
+        total: Option<usize>,
+        objects: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        let proceed = (self.callback)(&BridgeProgress {
+            phase,
+            completed,
+            total,
+            objects,
+            bytes,
+            elapsed_ms: self.started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            git_processes: self.git_processes,
+        });
+        proceed.then_some(()).ok_or(BridgeError::Cancelled)
     }
 }
 fn invalid(e: impl std::fmt::Display) -> BridgeError {
@@ -198,6 +208,10 @@ fn hex_id(text: &str) -> Result<&str> {
         return Err(invalid("expected full lowercase Git object ID"));
     }
     Ok(text)
+}
+/// Whether an import or an export may name this reference.
+fn is_branch_or_tag(name: &str) -> bool {
+    name.starts_with("refs/heads/") || name.starts_with("refs/tags/")
 }
 /// The raw commit or tag that a report keeps.
 fn decode_provenance(encoded: &str) -> Result<Vec<u8>> {

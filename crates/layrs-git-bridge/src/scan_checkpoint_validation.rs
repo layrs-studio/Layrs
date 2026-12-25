@@ -82,7 +82,7 @@ pub(super) fn validate(
 }
 
 fn validate_ref(name: &str) -> Result<()> {
-    if (!name.starts_with("refs/heads/") && !name.starts_with("refs/tags/"))
+    if !is_branch_or_tag(name)
         || name.ends_with('.')
         || name.contains("..")
         || name.contains("@{")

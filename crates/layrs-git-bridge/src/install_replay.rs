@@ -21,16 +21,15 @@ pub(super) fn validate(
         .map_err(invalid)?
         .ok_or_else(|| invalid("import historical View missing"))?;
     for reference in &report.references {
-        let suffix = reference.git_ref.strip_prefix("refs/heads/");
-        let id = named_id(scope, &reference.git_ref);
-        let metadata = if let Some(suffix) = suffix {
-            let layer_id = LayerId::parse(format!("layer:git-{id}")).map_err(invalid)?;
+        let name = native_name(reference)?;
+        let metadata = if reference.git_ref.starts_with("refs/heads/") {
+            let layer_id = layer_id(scope, reference)?;
             let layer = reader
                 .get_layer(&layer_id)
                 .map_err(invalid)?
                 .ok_or_else(|| invalid("import Layer missing"))?;
             if layer.space_id() != space
-                || layer.name() != format!("git/{suffix}")
+                || layer.name() != name
                 || !view.layer_heads().iter().any(|head| {
                     head.layer_id() == &layer_id && head.step_ids() == [reference.step_id.clone()]
                 })
@@ -39,17 +38,13 @@ pub(super) fn validate(
             }
             layer.metadata().clone()
         } else {
-            let suffix = reference
-                .git_ref
-                .strip_prefix("refs/tags/")
-                .ok_or_else(|| invalid("unsupported import reference"))?;
-            let marker_id = MarkerId::parse(format!("marker:git-{id}")).map_err(invalid)?;
+            let marker_id = marker_id(scope, reference)?;
             let marker = reader
                 .get_marker(&marker_id)
                 .map_err(invalid)?
                 .ok_or_else(|| invalid("import Marker missing"))?;
             if marker.space_id() != space
-                || marker.name() != format!("git/{suffix}")
+                || marker.name() != name
                 || marker.target_step_id() != &reference.step_id
                 || !view.marker_ids().contains(&marker_id)
             {
@@ -57,32 +52,30 @@ pub(super) fn validate(
             }
             marker.metadata().clone()
         };
-        if metadata_value(&metadata, "git.importId") != Some(report.import_id.as_str())
-            || metadata_value(&metadata, "git.ref") != Some(reference.git_ref.as_str())
-            || metadata_value(&metadata, "git.commitId") != Some(reference.git_id.as_str())
-        {
+        if !has_origin(&metadata, &reference_origin(&report.import_id, reference)) {
             return Err(invalid("import reference provenance does not match report"));
         }
     }
     for commit in &report.commits {
-        let id = ObservationId::parse(format!(
-            "observation:git-{}",
-            named_id(scope, &commit.git_id)
-        ))
-        .map_err(invalid)?;
         let observation = reader
-            .get_step_observation(&id)
+            .get_step_observation(&observation_id(scope, commit)?)
             .map_err(invalid)?
             .ok_or_else(|| invalid("import observation missing"))?;
         if observation.step_id() != &commit.step_id
             || observation.operation_id() != Some(operation.id())
-            || metadata_value(observation.metadata(), "git.commitId")
-                != Some(commit.git_id.as_str())
-            || metadata_value(observation.metadata(), "git.importId")
-                != Some(report.import_id.as_str())
+            || !has_origin(
+                observation.metadata(),
+                &commit_origin(&report.import_id, commit),
+            )
         {
             return Err(invalid("import observation does not match report"));
         }
     }
     Ok(())
+}
+
+fn has_origin(metadata: &Metadata, origin: &[(&str, &str)]) -> bool {
+    origin
+        .iter()
+        .all(|(key, value)| metadata_value(metadata, key) == Some(*value))
 }
