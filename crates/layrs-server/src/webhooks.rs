@@ -222,7 +222,7 @@ impl WebhookService {
     pub async fn dispatch_once(&self) -> Result<bool> {
         let pool = self.repository.pool();
         sqlx::query("UPDATE layrs_collaboration.webhook_deliveries d SET state='dead',lease_until=NULL,last_error='attempts_exhausted' WHERE d.state='sending' AND d.lease_until<clock_timestamp() AND d.attempts>=8 AND EXISTS(SELECT 1 FROM layrs_collaboration.webhooks h JOIN spaces s ON s.space_id=h.space_id JOIN workspaces w ON w.workspace_id=s.workspace_id LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=w.deployment_id WHERE h.webhook_id=d.webhook_id AND ((c.kind='personal' AND dc.personal_projects_enabled) OR (COALESCE(c.kind,'organisation')<>'personal' AND (dc.multi_organisation_enabled OR dc.primary_workspace_id=w.workspace_id))))").execute(pool).await?;
-        sqlx::query("INSERT INTO layrs_collaboration.webhook_deliveries(webhook_id,notification_sequence,delivery_id) SELECT h.webhook_id,n.sequence,h.webhook_id||':'||n.sequence FROM layrs_collaboration.webhooks h JOIN layrs_collaboration.notifications n ON n.space_id=h.space_id AND n.sequence>h.start_sequence AND n.event_kind=ANY(h.event_kinds) JOIN spaces s ON s.space_id=h.space_id JOIN workspaces w ON w.workspace_id=s.workspace_id LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=w.deployment_id WHERE h.enabled AND ((c.kind='personal' AND dc.personal_projects_enabled) OR (COALESCE(c.kind,'organisation')<>'personal' AND (dc.multi_organisation_enabled OR dc.primary_workspace_id=w.workspace_id))) AND NOT EXISTS(SELECT 1 FROM layrs_collaboration.webhook_deliveries d WHERE d.webhook_id=h.webhook_id AND d.notification_sequence=n.sequence) ORDER BY n.sequence LIMIT 1000 ON CONFLICT DO NOTHING").execute(pool).await?;
+        sqlx::query("INSERT INTO layrs_collaboration.webhook_deliveries(webhook_id,notification_sequence,delivery_id) SELECT h.webhook_id,n.sequence,h.webhook_id||':'||n.sequence FROM layrs_collaboration.webhooks h CROSS JOIN LATERAL (SELECT sequence FROM layrs_collaboration.notifications WHERE space_id=h.space_id AND event_kind=ANY(h.event_kinds) AND sequence>GREATEST(h.start_sequence,(SELECT max(d.notification_sequence) FROM layrs_collaboration.webhook_deliveries d WHERE d.webhook_id=h.webhook_id)) ORDER BY sequence LIMIT 1000) n JOIN spaces s ON s.space_id=h.space_id JOIN workspaces w ON w.workspace_id=s.workspace_id LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=w.deployment_id WHERE h.enabled AND ((c.kind='personal' AND dc.personal_projects_enabled) OR (COALESCE(c.kind,'organisation')<>'personal' AND (dc.multi_organisation_enabled OR dc.primary_workspace_id=w.workspace_id))) ORDER BY n.sequence LIMIT 1000 ON CONFLICT DO NOTHING").execute(pool).await?;
         let mut tx = pool.begin().await?;
         let row=sqlx::query("SELECT d.webhook_id,d.notification_sequence,d.delivery_id,d.attempts,h.space_id,h.url,h.secret_generation,h.created_by,n.actor_principal_id,n.event_kind,n.subject_id,n.evidence_object_id,n.created_at::text FROM layrs_collaboration.webhook_deliveries d JOIN layrs_collaboration.webhooks h USING(webhook_id) JOIN layrs_collaboration.notifications n ON n.sequence=d.notification_sequence JOIN spaces s ON s.space_id=h.space_id JOIN workspaces w ON w.workspace_id=s.workspace_id LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=w.deployment_id WHERE h.enabled AND ((c.kind='personal' AND dc.personal_projects_enabled) OR (COALESCE(c.kind,'organisation')<>'personal' AND (dc.multi_organisation_enabled OR dc.primary_workspace_id=w.workspace_id))) AND ((d.state='pending' AND d.next_attempt_at<=clock_timestamp()) OR (d.state='sending' AND d.lease_until<clock_timestamp())) ORDER BY d.next_attempt_at,d.delivery_id LIMIT 1 FOR UPDATE OF d SKIP LOCKED").fetch_optional(&mut *tx).await?;
         let Some(row) = row else { return Ok(false) };
@@ -238,8 +238,13 @@ impl WebhookService {
             let check = authority.check(&principal, V3Action::AdministerPolicy);
             self.repository.authorizer().authorize(&check).await
         }
-        .await
-        .ok();
+        .await;
+        let authorization = match authorization {
+            Ok(decision) => Some(decision),
+            Err(V3StoreError::InvalidCapability | V3StoreError::NotFound) => None,
+            // Nothing says that the right is gone: the delivery waits for its lease.
+            Err(error) => return Err(error.into()),
+        };
         let mode_hidden = authorization
             .as_ref()
             .is_some_and(|decision| decision.reason_code == "organisation_hidden");

@@ -11,7 +11,10 @@ use layrs_server::{
     identity::BearerVerifier,
     webhooks::{WebhookPolicy, WebhookService, sign},
 };
-use layrs_store_server::v3::{PgCollaborationStore, ReviewProposalRequest};
+use layrs_store_server::v3::{
+    AuthorizationCheck, AuthorizationDecision, PgCollaborationStore, PolicyAuthorizer,
+    ReviewProposalRequest, V3StoreError, V3StoreResult,
+};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -29,6 +32,12 @@ impl BearerVerifier for Unreachable {
         _token: &str,
     ) -> std::result::Result<PrincipalId, V3ServiceError> {
         Err(V3ServiceError::Unavailable)
+    }
+}
+#[async_trait]
+impl PolicyAuthorizer for Unreachable {
+    async fn authorize(&self, _: &AuthorizationCheck) -> V3StoreResult<AuthorizationDecision> {
+        Err(V3StoreError::Backend("unreachable".into()))
     }
 }
 #[derive(Clone)]
@@ -196,6 +205,22 @@ pub async fn run(
         )
         .await
         .expect(StatusCode::NO_CONTENT);
+    // The creator's right that cannot be read is not a revoked one: the
+    // delivery comes back when its lease ends.
+    let unread = PgV3Repository::new(
+        repository.pool().clone(),
+        repository.cas().clone(),
+        repository.capabilities().clone(),
+        down,
+    );
+    let unread = WebhookService::new(
+        unread,
+        installation.identity.clone(),
+        policy.clone(),
+        key.clone(),
+    );
+    assert!(unread.unwrap().dispatch_once().await.is_err());
+    sqlx::query("UPDATE layrs_collaboration.webhook_deliveries SET lease_until=clock_timestamp()-interval '1 second' WHERE state='sending'").execute(repository.pool()).await.unwrap();
     assert!(service.dispatch_once().await.unwrap());
     let list = admin.get(&base).await.body;
     // Simulate a worker loss after its durable claim but before recording success.
@@ -206,6 +231,14 @@ pub async fn run(
             .to_string()
             .contains(rotated["secret"].as_str().unwrap())
     );
+    // What was handed over is not looked at again. Autovacuum gives a server
+    // these statistics; a database this young has none yet.
+    let analyze = "ANALYZE layrs_collaboration.notifications";
+    let analyzed = sqlx::query(analyze).execute(&installation.maintenance);
+    analyzed.await.unwrap();
+    let read = rows_read(repository.pool(), &["notifications"]).await;
+    assert!(!service.dispatch_once().await.unwrap());
+    assert_eq!(rows_read(repository.pool(), &["notifications"]).await, read);
     // Private DNS/IP requires the separate explicit private-origin permission.
     store
         .propose_review(&principal, space, None, create("webhook-review-000002"))
