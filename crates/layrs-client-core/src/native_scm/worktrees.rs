@@ -2,7 +2,7 @@
 //! completed materialization publishes a Ready checkout.
 use super::Result;
 use super::*;
-use crate::native_scm::worktree_operations::Frontier;
+use crate::native_scm::worktree_operations::{next_view, own_worktree, ready_on, Frontier};
 use layrs_core::scm::*;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{self, NativeScmReader};
@@ -274,14 +274,7 @@ impl NativeWorkspace {
             Self::register_reserved_worktree(&locator, &lease, None)?;
         }
         let workspace = Self::open(root)?;
-        let state = workspace.state()?;
-        let status = state
-            .view
-            .worktrees()
-            .iter()
-            .find(|w| w.worktree_id() == workspace.worktree_id())
-            .ok_or(NativeClientError::Missing("Worktree state"))?
-            .status();
+        let status = own_worktree(&workspace.state()?)?.status();
         if status == WorktreeStatus::Stale {
             workspace.finish_worktree_creation(&NoMaterializationFaults, &lease)?;
         } else if status != WorktreeStatus::Ready || workspace.needs_repair()? {
@@ -434,12 +427,7 @@ impl NativeWorkspace {
             source.worktree.checkout_root(),
             Some(lease.checkout_identity()),
         )?;
-        let state = source
-            .view
-            .worktrees()
-            .iter()
-            .find(|w| w.worktree_id() == self.worktree_id())
-            .ok_or(NativeClientError::Missing("Worktree state"))?;
+        let state = own_worktree(&source)?;
         if state.status() != WorktreeStatus::Stale
             || state.materialized_tree_id() != Some(Tree::new(vec![])?.id())
         {
@@ -455,31 +443,11 @@ impl NativeWorkspace {
             .ok_or(NativeClientError::Missing("Worktree base Step"))?;
         let after = self.read_step_projection_with(&store, source.space.id(), step_id)?;
         let tree_id = projection_tree_id(&after)?;
-        let states = source
-            .view
-            .worktrees()
-            .iter()
-            .map(|w| {
-                if w.worktree_id() == self.worktree_id() {
-                    WorktreeViewState::new(
-                        w.worktree_id().clone(),
-                        w.active_layer_id().cloned(),
-                        Some(step_id.clone()),
-                        Some(tree_id.clone()),
-                        WorktreeStatus::Ready,
-                    )
-                } else {
-                    w.clone()
-                }
-            })
-            .collect();
-        let view = RepositoryView::new(
-            source.space.id().clone(),
-            source.view.layer_heads().to_vec(),
-            source.view.marker_ids().to_vec(),
-            source.view.release_ids().to_vec(),
-            states,
-        )?;
+        let layer = state
+            .active_layer_id()
+            .ok_or(NativeClientError::Missing("Worktree Layer"))?;
+        let ready = ready_on(&source, layer, step_id, &tree_id);
+        let view = next_view(&source, source.view.layer_heads().to_vec(), ready)?;
         let stamp = MutationStamp::fresh()?;
         let operation = prepare::operation(
             &stamp,

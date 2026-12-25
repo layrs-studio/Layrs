@@ -68,13 +68,7 @@ impl NativeWorkspace {
         filter: &StepHistoryFilter,
     ) -> Result<StepHistoryPage> {
         validate_page(limit, cursor.map_or(0, |c| c.offset))?;
-        let since = filter.since.as_ref().map(instant).transpose()?;
-        let until = filter.until.as_ref().map(instant).transpose()?;
-        if since.zip(until).is_some_and(|(a, b)| a > b) {
-            return Err(NativeClientError::InvalidState(
-                "history since must precede until",
-            ));
-        }
+        let (since, until) = period(&filter.since, &filter.until)?;
         if let Some(path) = path {
             RepoPath::parse(path)?;
         }
@@ -186,13 +180,7 @@ impl NativeWorkspace {
         filter: &OperationHistoryFilter,
     ) -> Result<OperationHistoryPage> {
         validate_page(limit, cursor.map_or(0, |c| c.offset))?;
-        let since = filter.since.as_ref().map(instant).transpose()?;
-        let until = filter.until.as_ref().map(instant).transpose()?;
-        if since.zip(until).is_some_and(|(a, b)| a > b) {
-            return Err(NativeClientError::InvalidState(
-                "history since must precede until",
-            ));
-        }
+        let (since, until) = period(&filter.since, &filter.until)?;
         if search.len() > 1024 || cursor.is_some_and(|c| c.search != search || c.filter != *filter)
         {
             return Err(NativeClientError::InvalidState(
@@ -270,12 +258,27 @@ impl NativeWorkspace {
         })
     }
 }
-fn instant(timestamp: &Timestamp) -> Result<time::OffsetDateTime> {
-    time::OffsetDateTime::parse(
+fn instant(timestamp: &Timestamp) -> Result<Instant> {
+    Instant::parse(
         timestamp.as_str(),
         &time::format_description::well_known::Rfc3339,
     )
     .map_err(|_| NativeClientError::InvalidState("invalid history timestamp"))
+}
+type Instant = time::OffsetDateTime;
+
+fn period(
+    since: &Option<Timestamp>,
+    until: &Option<Timestamp>,
+) -> Result<(Option<Instant>, Option<Instant>)> {
+    let since = since.as_ref().map(instant).transpose()?;
+    let until = until.as_ref().map(instant).transpose()?;
+    if since.zip(until).is_some_and(|(a, b)| a > b) {
+        return Err(NativeClientError::InvalidState(
+            "history since must precede until",
+        ));
+    }
+    Ok((since, until))
 }
 fn validate_page(limit: usize, offset: usize) -> Result<()> {
     if !(1..=500).contains(&limit) || offset > 100_000 {
@@ -295,11 +298,7 @@ fn path_entry(reader: &impl ScmReader, root: &TreeId, path: &str) -> Result<Opti
         let tree = reader
             .get_tree(&id)?
             .ok_or(NativeClientError::Missing("history Tree"))?;
-        let Some(entry) = tree
-            .entries()
-            .iter()
-            .find(|entry| entry.name().as_str() == *part)
-        else {
+        let Some(entry) = tree.entry_named(part) else {
             return Ok(None);
         };
         if index + 1 == parts.len() {
