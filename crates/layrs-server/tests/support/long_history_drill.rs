@@ -55,7 +55,7 @@ fn read(database: &PgPool, tables: &[&str]) -> i64 {
 
 pub fn run(
     remote: &NativeRemote,
-    [database, owner]: [&PgPool; 2],
+    database: &PgPool,
     workspace: &NativeWorkspace,
     source: &Path,
     target: &Path,
@@ -86,7 +86,7 @@ pub fn run(
     assert_eq!(planned(database, &space), (0, first + 3));
     partial_clone(
         remote,
-        [database, owner],
+        database,
         &space,
         &clone,
         &target.with_extension("partial"),
@@ -123,7 +123,7 @@ fn late_branch(
 /// neither the history below that Step nor what the Space holds elsewhere.
 fn partial_clone(
     remote: &NativeRemote,
-    [database, owner]: [&PgPool; 2],
+    database: &PgPool,
     space: &SpaceId,
     clone: &NativeWorkspace,
     target: &Path,
@@ -132,9 +132,6 @@ fn partial_clone(
     let guides = GUIDES.map(|path| RepoPath::parse(path).unwrap());
     let guides = ProjectionSelection::selected(guides.into(), vec![], PathSemantics::CaseSensitive);
     std::fs::create_dir(target).unwrap();
-    // PostgreSQL would read the whole tables if it last saw them almost empty.
-    let analyze = sqlx::query("ANALYZE canonical_object_edges, step_parents");
-    Handle::current().block_on(analyze.execute(owner)).unwrap();
     let tables = ["canonical_object_edges", "step_parents"];
     let before = read(database, &tables);
     remote

@@ -45,6 +45,10 @@ impl Database {
         let admin = connect(options.clone(), 2).await;
         let name = format!("layrs_{label}_{}", uuid::Uuid::new_v4().simple());
         execute(&admin, format!("CREATE DATABASE {name}")).await;
+        // Whether a table this small is read whole depends on when autovacuum
+        // passed: `rows_read` counts what a query has no index for.
+        let indexed = format!("ALTER DATABASE {name} SET enable_seqscan=off");
+        execute(&admin, indexed).await;
         Self {
             options: options.database(&name),
             admin,
