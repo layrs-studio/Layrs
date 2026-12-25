@@ -64,7 +64,7 @@ pub(super) async fn validate(
         conflicts: closure.conflict_documents.clone(),
         ..MergeObjects::default()
     };
-    let mut pending = Vec::new();
+    let mut level = BTreeSet::new();
     for conflict in objects
         .conflicts
         .values()
@@ -73,7 +73,7 @@ pub(super) async fn validate(
         for id in conflict.document()["originStepIds"].as_array().unwrap() {
             let id =
                 StepId::parse(id.as_str().unwrap()).map_err(|_| V3StoreError::IdentityMismatch)?;
-            pending.push((steps.get(&id).await?.root_tree_id().clone(), 0usize));
+            level.insert(steps.get(&id).await?.root_tree_id().clone());
         }
         // The merge library finds the bases of the sides again.
         let sides = origins(conflict, "sides").into_iter().map(StepId::parse);
@@ -84,44 +84,22 @@ pub(super) async fn validate(
     }
     objects.steps = steps.read().clone();
     let mut seen = BTreeSet::new();
-    let mut paths = 0usize;
-    while let Some((id, depth)) = pending.pop() {
-        if !seen.insert(id.clone()) {
-            continue;
+    let mut paths = 0;
+    let mut depth = 0;
+    while !level.is_empty() {
+        within(depth, limits.max_depth, "depth of the merged Trees")?;
+        read_trees(repo, space, &level, &mut objects.trees, byte_budget).await?;
+        let mut next = BTreeSet::new();
+        for id in level {
+            let entries = objects.trees[&id].entries();
+            paths += entries.len();
+            within(paths, limits.max_input_paths, "paths of the merged Trees")?;
+            next.extend(entries.iter().filter_map(|e| e.target().tree_id().cloned()));
+            seen.insert(id);
         }
-        if depth > limits.max_depth || seen.len() > limits.max_paths {
-            return Err(V3StoreError::InvalidDescriptor(
-                "rename source Tree budget".into(),
-            ));
-        }
-        if !objects.trees.contains_key(&id) {
-            let object = ObjectId::parse(id.as_str()).expect("typed Tree");
-            let descriptor = load_space_descriptor(repo.pool(), space, &object).await?;
-            if descriptor.kind != ObjectKind::Tree {
-                return Err(V3StoreError::IdentityMismatch);
-            }
-            charge_closure(byte_budget, descriptor.canonical_byte_len)?;
-            let bytes =
-                read_canonical_object(repo.cas().as_ref(), &descriptor, MAX_OBJECT_BYTES).await?;
-            let tree: Tree = serde_json::from_slice(&bytes)
-                .map_err(|e| V3StoreError::CorruptObject(e.to_string()))?;
-            if tree.id() != &id {
-                return Err(V3StoreError::IdentityMismatch);
-            }
-            objects.trees.insert(id.clone(), tree);
-        }
-        let tree = &objects.trees[&id];
-        paths = paths.saturating_add(tree.entries().len());
-        if paths > limits.max_paths {
-            return Err(V3StoreError::InvalidDescriptor(
-                "rename source path budget".into(),
-            ));
-        }
-        for entry in tree.entries() {
-            if let Some(child) = entry.target().tree_id() {
-                pending.push((child.clone(), depth + 1));
-            }
-        }
+        next.retain(|id| !seen.contains(id));
+        level = next;
+        depth += 1;
     }
     // Origin snapshots are proof input, not additional live result roots.
     // Their old Conflict objects must not be added to the Weave conflict set.
@@ -136,4 +114,45 @@ pub(super) async fn validate(
     }
     validate_conflict_layout(&objects, &roots.iter().cloned().collect::<Vec<_>>(), limits)
         .map_err(|e| V3StoreError::CorruptObject(e.to_string()))
+}
+
+fn within(count: usize, limit: usize, resource: &'static str) -> V3StoreResult<()> {
+    if count > limit {
+        let limit = limit as u64;
+        return Err(V3StoreError::LimitExceeded { resource, limit });
+    }
+    Ok(())
+}
+
+/// Adds to `trees` those of `ids` it lacks.
+async fn read_trees(
+    repo: &PgV3Repository,
+    space: &SpaceId,
+    ids: &BTreeSet<TreeId>,
+    trees: &mut BTreeMap<TreeId, Tree>,
+    byte_budget: &mut u64,
+) -> V3StoreResult<()> {
+    let lacking: Vec<_> = ids.iter().filter(|id| !trees.contains_key(id)).collect();
+    let names = lacking.iter().map(|id| id.as_str()).collect();
+    let descriptors = load_descriptors(repo, space, names).await?;
+    let mut wanted = Vec::with_capacity(lacking.len());
+    for id in &lacking {
+        let descriptor = descriptors.get(id.as_str()).ok_or(V3StoreError::NotFound)?;
+        if descriptor.kind != ObjectKind::Tree {
+            return Err(V3StoreError::IdentityMismatch);
+        }
+        charge_closure(byte_budget, descriptor.canonical_byte_len)?;
+        wanted.push(descriptor);
+    }
+    let mut read = read_ahead(repo, wanted.into_iter());
+    for id in lacking {
+        let bytes = read.next().await.expect("one read per Tree")?;
+        let tree: Tree = serde_json::from_slice(&bytes)
+            .map_err(|e| V3StoreError::CorruptObject(e.to_string()))?;
+        if tree.id() != id {
+            return Err(V3StoreError::IdentityMismatch);
+        }
+        trees.insert(id.clone(), tree);
+    }
+    Ok(())
 }

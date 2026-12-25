@@ -4,12 +4,17 @@ use super::{V3StoreError, V3StoreResult};
 use layrs_core::scm::{SpaceId, Step, StepId};
 use layrs_graph::scm::Ancestry;
 use sqlx::PgPool;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+};
 
 /// A Space holds no more: one answer still carries its whole history.
 const MAX_SPACE_STEPS: usize = 100_000;
 /// Steps first read above one that a walk lacks, then twice as many each time.
-const NEAREST: i64 = 64;
+const NEAREST: usize = 64;
+
+type ReadParents<'a> = &'a mut (dyn FnMut(&StepId) -> Result<Vec<StepId>, Infallible> + 'a);
 
 pub(crate) struct SpaceSteps {
     pool: PgPool,
@@ -92,13 +97,12 @@ impl SpaceSteps {
 
     /// How `heads` relate.
     pub async fn ancestry(&mut self, heads: &[StepId]) -> V3StoreResult<Ancestry> {
-        self.walk(|steps| Ancestry::read(heads, parents_in(steps)))
-            .await
+        self.walk(|parents| Ancestry::read(heads, parents)).await
     }
 
     /// The maximal common ancestors of `heads`, sorted.
     pub async fn merge_bases(&mut self, heads: &[StepId]) -> V3StoreResult<Vec<StepId>> {
-        self.walk(|steps| Ancestry::read(heads, parents_in(steps))?.merge_bases(parents_in(steps)))
+        self.walk(|parents| Ancestry::read(heads, &mut *parents)?.merge_bases(parents))
             .await
     }
 
@@ -107,22 +111,31 @@ impl SpaceSteps {
         &self.steps
     }
 
-    /// Walks the Steps read, again with more of them each time one is lacking.
+    /// Walks the Steps read, again with more of them as long as some are
+    /// lacking. A lacking Step has no parent for the walk, which so goes on and
+    /// meets the others: all are read together.
     async fn walk<T>(
         &mut self,
-        walk: impl Fn(&BTreeMap<StepId, Step>) -> Result<T, StepId>,
+        walk: impl Fn(ReadParents) -> Result<T, Infallible>,
     ) -> V3StoreResult<T> {
         let mut above = NEAREST;
         loop {
-            let lacking = match walk(&self.steps) {
-                Ok(answer) => return Ok(answer),
-                Err(lacking) => lacking,
-            };
-            self.load([&lacking], above).await?;
-            if !self.steps.contains_key(&lacking) {
+            let mut lacking = BTreeSet::new();
+            let Ok(answer) = walk(&mut |id| {
+                let step = self.steps.get(id);
+                if step.is_none() {
+                    lacking.insert(id.clone());
+                }
+                Ok(step.map_or(vec![], |step| step.parent_step_ids().to_vec()))
+            });
+            if lacking.is_empty() {
+                return Ok(answer);
+            }
+            self.load(&lacking, above).await?;
+            if lacking.iter().any(|id| !self.steps.contains_key(id)) {
                 return Err(V3StoreError::NotFound);
             }
-            above *= 2;
+            above = (above * 2).min(MAX_SPACE_STEPS);
         }
     }
 
@@ -131,7 +144,7 @@ impl SpaceSteps {
     async fn load(
         &mut self,
         ids: impl IntoIterator<Item = &StepId>,
-        above: i64,
+        above: usize,
     ) -> V3StoreResult<()> {
         let ids = ids.into_iter().filter(|id| !self.steps.contains_key(*id));
         let ids: Vec<_> = ids.map(StepId::as_str).collect();
@@ -156,7 +169,7 @@ impl SpaceSteps {
         )
         .bind(self.space.as_str())
         .bind(ids)
-        .bind(above)
+        .bind(above as i64)
         .fetch_all(&self.pool)
         .await?;
         for record in records {
@@ -165,14 +178,5 @@ impl SpaceSteps {
             self.steps.insert(step.id().clone(), step);
         }
         Ok(())
-    }
-}
-
-fn parents_in(
-    steps: &BTreeMap<StepId, Step>,
-) -> impl FnMut(&StepId) -> Result<Vec<StepId>, StepId> {
-    |id| match steps.get(id) {
-        Some(step) => Ok(step.parent_step_ids().to_vec()),
-        None => Err(id.clone()),
     }
 }

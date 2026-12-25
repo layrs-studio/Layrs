@@ -9,6 +9,8 @@ mod collaboration_drill;
 mod history_pages;
 #[path = "support/installation.rs"]
 mod installation;
+#[path = "support/large_merge_drill.rs"]
+mod large_merge_drill;
 #[path = "support/published_observations.rs"]
 mod published_observations;
 #[path = "support/webhook_drill.rs"]
@@ -697,5 +699,19 @@ async fn a_projection_page_reads_only_the_folders_it_lists_however_wide() {
     assert!(listed == paths, "{} entries listed", listed.len());
     // The first page is in the first folder, the last one in the last folder.
     assert_eq!(read.first(), read.last(), "{read:?}");
+    server.close().await;
+}
+
+/// The two sides hold the same limits: what a client merged is not refused.
+#[tokio::test]
+#[ignore = "requires LAYRS_TEST_DATABASE_URL disposable PostgreSQL administrator endpoint"]
+async fn a_large_merge_is_admitted_as_its_client_accepted_it() {
+    let server = Installation::new("merges", &[]).await;
+    let repository = server.repository().await;
+    let facade = server.facade(&repository);
+    let alice = Account::new(&server.router(&repository), server.bootstrap().await);
+    let principal = facade.authenticate_bearer(alice.token()).await.unwrap();
+    large_merge_drill::many_branches(&facade, &principal).await;
+    large_merge_drill::rename_conflict(&facade, &principal).await;
     server.close().await;
 }

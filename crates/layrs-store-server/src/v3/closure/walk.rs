@@ -5,7 +5,7 @@ use layrs_core::scm::Step;
 use layrs_weave::graph_merge::PlannedConflict;
 use std::collections::btree_map::Entry;
 
-const MAX_OBJECTS: usize = 100_000;
+pub(super) const MAX_OBJECTS: usize = 100_000;
 
 pub(super) struct ClosureWalk<'a> {
     repo: &'a PgV3Repository,
