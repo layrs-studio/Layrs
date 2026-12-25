@@ -5,86 +5,42 @@
 //! A projection is a pure function of its root Tree (content-addressed, and
 //! each FileId fixes its length), so a cached value never goes stale and a
 //! capture may record it before its Step is admitted. Callers still check
-//! the Step's admission; the cache only answers what the Tree projects to. It is derived data, like the change
-//! index (ADR 0025) or git's index and commit-graph:
+//! the Step's admission; the cache only answers what the Tree projects to. It is
+//! derived data, like the change index (ADR 0025) or git's index and
+//! commit-graph:
 //!
 //! - Each projection is one value of the derived cache database
 //!   (`derived_cache`), written without sync.
 //! - A value whose binding, structure or trailing blake3 checksum is wrong
 //!   is ignored and the projection is read from the Store again.
 //! - Callers sample hits against a recomputation and delete a wrong value.
-//!
-//! The format, in order:
-//!
-//! 1. `LYRSPRJ1`, which names this encoding.
-//! 2. The binding: the root Tree id, then the projection's own Tree id (as
-//!    `projection_tree_id` computes it; it differs from the root only when
-//!    the root holds what a checkout cannot represent, such as Tombstones).
-//! 3. The packs its entries name: their count, then each one's 32-byte
-//!    registered digest.
-//! 4. The form: complete (0) or delta (1).
-//! 5. A complete projection: its entries, sorted by path.
-//!    Each holds its path as the byte count it shares with the previous path
-//!    plus its own suffix (varints), a kind byte, and then:
-//!  - a File (plain or executable) its Store holds as a file record of a large
-//!      pack: that pack's position in the table and the record's ordinal
-//!      (varints; `FileRefs`). The record gives the FileId and length exactly,
-//!      and a pack no longer registered leaves the value unreadable (removed,
-//!      then read from the Store again);
-//!  - any other File: the 32-byte FileId digest and the length (varint);
-//!  - a symlink: its target.
-//!
-//!  A delta: the root Tree of the complete projection it applies to and that
-//! file's own checksum (so it applies to those exact bytes only), then the
-//! paths it removes or sets, sorted, encoded as entries where a removed path
-//! has kind 0. Successive projections differ by a few paths: each is a few
-//! bytes, not another copy of every FileId.
-//! 6. The blake3 checksum of everything before it.
 use super::checkout::{CheckoutProjectionContent, CheckoutProjectionEntry};
-use super::derived_cache::{Access, Projections};
-use super::varint::{Reader, put_varint};
-use layrs_core::scm::{FileId, TreeId};
+use super::derived_cache::{Access, Projections, Unread};
+use layrs_core::scm::TreeId;
+use std::io;
 use std::path::Path;
 
-const MAGIC: &[u8; 8] = b"LYRSPRJ1";
+mod format;
+mod memory;
+mod retention;
+
+pub use format::FileRefs;
+use format::{
+    ChangeRef, Decoding, Form, Parsed, apply, changes_between, encode, parse, verify, well_formed,
+};
+use memory::{
+    forget_complete, generation, last_complete, lift_quarantine, quarantine, quarantined,
+    remember_complete,
+};
+pub use retention::KEPT_COMPLETE;
+use retention::{KEPT, prune};
+pub(crate) use retention::{newest_seq, trim};
+
 /// Bound on what a corrupt file can make a reader allocate.
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ENTRIES: usize = layrs_core::scm::MAX_CHECKOUT_ENTRIES;
-const KIND_FILE: u8 = 1;
-const KIND_SYMLINK: u8 = 2;
-const KIND_EXECUTABLE: u8 = 3;
-/// A File named by a file record (`FileRefs`).
-const KIND_FILE_REF: u8 = 4;
-const KIND_EXECUTABLE_REF: u8 = 5;
-/// Packs one value may name.
-const MAX_PACKS: usize = 1024;
-/// In a delta: the path is absent from the result.
-const KIND_REMOVED: u8 = 0;
-const FORM_COMPLETE: u8 = 0;
-const FORM_DELTA: u8 = 1;
 /// A delta is written while it changes at most this share of the paths.
 const DELTA_MAX_PERCENT: usize = 25;
-/// Largest complete projection a process keeps in memory for its deltas
-/// (about 400 000 paths).
-const REMEMBERED_MAX_BYTES: usize = 16 * 1024 * 1024;
-
-/// Exact positions naming Files in the Store (its large packs' file
-/// records), so a projection holds a few bytes per File instead of its
-/// 32-byte FileId. Without them, values that use positions are not read
-/// (`load` answers `None` and keeps them).
-pub trait FileRefs: Sync {
-    /// A position naming `file_id` (whose length is `length`), if any.
-    fn reference(&self, file_id: &FileId, length: u64) -> Option<([u8; 32], u32)>;
-    /// The FileId and length a position names, while its pack is registered.
-    fn resolve(&self, pack: &[u8; 32], ordinal: u32) -> Option<(FileId, u64)>;
-}
-
-/// How a value is decoded: with the Store's positions, if any, and whether
-/// it needed them without having them.
-struct Decoding<'a> {
-    refs: Option<&'a dyn FileRefs>,
-    needs_refs: std::cell::Cell<bool>,
-}
 
 /// The cached projection of `root_tree`, if a value exists whose binding,
 /// structure and checksum are all intact (and, for a delta, those of the
@@ -97,59 +53,26 @@ pub fn load(
 ) -> Option<Vec<CheckoutProjectionEntry>> {
     let _span = crate::perf::span("projection_cache.load");
     let cache = Projections::open(store_root, Access::Read);
-    let decoding = Decoding {
-        refs,
-        needs_refs: std::cell::Cell::new(false),
-    };
-    let decoding = &decoding;
+    let decoding = Decoding::new(refs);
     let mut stored = false;
-    let loaded = cache.as_ref().and_then(|cache| {
-        let parsed = read(cache, root_tree, &mut stored, decoding)?;
-        match parsed.form {
-            Form::Complete(entries) => Some((parsed.projection_tree, entries)),
-            Form::Delta {
-                base_root,
-                base_checksum,
-                changes,
-            } => {
-                let base = match last_complete(&base_root, &base_checksum) {
-                    Some(bytes) => parse(
-                        &bytes[..bytes.len() - 32],
-                        &base_root,
-                        base_checksum,
-                        decoding,
-                    ),
-                    None => read(cache, &base_root, &mut false, decoding),
-                }?;
-                let Form::Complete(base_entries) = base.form else {
-                    return None;
-                };
-                (base.checksum == base_checksum)
-                    .then(|| apply(base_entries, changes))
-                    .flatten()
-                    .map(|entries| (parsed.projection_tree, entries))
-            }
-        }
-    });
+    let loaded = cache
+        .as_ref()
+        .and_then(|cache| resolve(cache, root_tree, &mut stored, &decoding));
     let checked = {
         let _span = crate::perf::span("projection_cache.well_formed");
         loaded.filter(|(_, entries)| well_formed(entries))
     };
     let Some((projection_tree, entries)) = checked else {
-        if decoding.needs_refs.get() {
+        if decoding.lacked_refs() {
             // Sound for a caller with the Store's positions: kept.
             return None;
         }
-        // Removed, then forgotten: a read that saw the value began before the
-        // forget, so it cannot remember it again.
+        drop(cache);
         if stored {
-            // Through a writer: readers' connections are read-only.
-            drop(cache);
-            if let Some(writer) = Projections::open(store_root, Access::Write) {
-                writer.remove(root_tree.as_str());
-            }
+            remove(store_root, root_tree);
+        } else {
+            forget_complete(root_tree);
         }
-        forget_complete(root_tree);
         return None;
     };
     {
@@ -159,20 +82,35 @@ pub fn load(
     Some(entries)
 }
 
-enum Form {
-    Complete(Vec<CheckoutProjectionEntry>),
-    Delta {
-        base_root: TreeId,
-        base_checksum: [u8; 32],
-        /// Sorted paths, `None` removed.
-        changes: Vec<(String, Option<CheckoutProjectionContent>)>,
-    },
-}
-
-struct Parsed {
-    projection_tree: TreeId,
-    form: Form,
-    checksum: [u8; 32],
+/// The projection of `root_tree` with its own Tree, a delta applied to its
+/// base; `stored` is set when a value was found at all.
+fn resolve(
+    cache: &Projections,
+    root_tree: &TreeId,
+    stored: &mut bool,
+    decoding: &Decoding<'_>,
+) -> Option<(TreeId, Vec<CheckoutProjectionEntry>)> {
+    let value = read(cache, root_tree, stored, decoding)?;
+    let entries = match value.form {
+        Form::Complete(entries) => entries,
+        Form::Delta {
+            base_root,
+            base_checksum,
+            changes,
+        } => {
+            let base = match last_complete(&base_root, &base_checksum) {
+                Some(bytes) => parse(&bytes, &base_root, base_checksum, decoding),
+                None => read(cache, &base_root, &mut false, decoding),
+            }?;
+            match base.form {
+                Form::Complete(entries) if base.checksum == base_checksum => {
+                    apply(entries, changes)?
+                }
+                _ => return None,
+            }
+        }
+    };
+    Some((value.projection_tree, entries))
 }
 
 /// One cached value bound to `root_tree`, its checksum checked; `stored` is
@@ -186,378 +124,30 @@ fn read(
     if quarantined(root_tree) {
         return None;
     }
-    // Taken before the read: bytes read before a projection is forgotten are
-    // never remembered after it.
-    let generation = memo_generation().load(std::sync::atomic::Ordering::Acquire);
+    let generation = generation();
     let fetched = {
         let _span = crate::perf::span("projection_cache.read_file");
         cache.fetch(root_tree.as_str(), MAX_BYTES)
     };
     // A value there, or a damaged one, is removed if it fails; one the database
     // could not answer (busy) is kept.
-    *stored = matches!(
-        fetched,
-        Ok(Some(_)) | Err(super::derived_cache::Unread::Malformed)
-    );
+    *stored = matches!(fetched, Ok(Some(_)) | Err(Unread::Malformed));
     verified(fetched.ok()??, root_tree, generation, decoding)
 }
 
-/// `bytes` parsed if their checksum holds; a complete projection's bytes are
-/// remembered (`remember_complete`).
+/// `verify`, remembering the bytes of a complete projection read at
+/// `generation`.
 fn verified(
     bytes: Vec<u8>,
     root_tree: &TreeId,
     generation: u64,
     decoding: &Decoding<'_>,
 ) -> Option<Parsed> {
-    if bytes.len() < 40 {
-        return None;
-    }
-    let (body, trailer) = bytes.split_at(bytes.len() - 32);
-    let checksum = {
-        let _span = crate::perf::span("projection_cache.checksum");
-        *blake3::hash(body).as_bytes()
-    };
-    if checksum != trailer {
-        return None;
-    }
-    let parsed = parse(body, root_tree, checksum, decoding)?;
+    let parsed = verify(&bytes, root_tree, decoding)?;
     if matches!(parsed.form, Form::Complete(_)) {
-        remember_complete(root_tree, checksum, bytes, generation);
+        remember_complete(root_tree, parsed.checksum, bytes, generation);
     }
     Some(parsed)
-}
-
-/// The verified bytes of the last complete projection this process read,
-/// and when they were read.
-type Verified = (
-    TreeId,
-    [u8; 32],
-    std::sync::Arc<Vec<u8>>,
-    std::time::Instant,
-);
-
-/// How long remembered bytes may answer a delta: the loads of one command,
-/// not a long-lived process's later commands. Another process removing the
-/// projection meanwhile is no more exposed than a read just before it.
-const REMEMBERED_FOR: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// Incremented whenever a projection is forgotten.
-fn memo_generation() -> &'static std::sync::atomic::AtomicU64 {
-    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    &GENERATION
-}
-
-fn verified_complete() -> &'static std::sync::Mutex<Option<Verified>> {
-    static LAST: std::sync::OnceLock<std::sync::Mutex<Option<Verified>>> =
-        std::sync::OnceLock::new();
-    LAST.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-/// Kept so a delta bound to these exact bytes (its base checksum) applies to
-/// them without reading the file again: a command often loads two
-/// projections that are deltas to the same complete one. Only bytes whose
-/// checksum was verified, only one projection per process, and only up to
-/// `REMEMBERED_MAX_BYTES` (a larger one is read again).
-fn remember_complete(root_tree: &TreeId, checksum: [u8; 32], bytes: Vec<u8>, generation: u64) {
-    // A quarantined root is never remembered; one quarantined after this check
-    // was forgotten after it, which the generation below catches.
-    if quarantined(root_tree) {
-        return;
-    }
-    if let Ok(mut last) = verified_complete().lock() {
-        // Under the lock `forget_complete` takes: a projection forgotten
-        // since these bytes were read is not remembered again.
-        if memo_generation().load(std::sync::atomic::Ordering::Acquire) != generation {
-            return;
-        }
-        *last = (bytes.len() <= REMEMBERED_MAX_BYTES).then(|| {
-            (
-                root_tree.clone(),
-                checksum,
-                std::sync::Arc::new(bytes),
-                std::time::Instant::now(),
-            )
-        });
-    }
-}
-
-/// Forgets the remembered projection of `root_tree`: a projection removed as
-/// wrong must not keep answering its deltas.
-fn forget_complete(root_tree: &TreeId) {
-    let mut last = verified_complete()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    memo_generation().fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    if last.as_ref().is_some_and(|(tree, ..)| tree == root_tree) {
-        *last = None;
-    }
-}
-
-/// The remembered bytes of `root_tree`'s complete projection, if they are
-/// exactly those of `checksum` and were read within `REMEMBERED_FOR`.
-fn last_complete(root_tree: &TreeId, checksum: &[u8; 32]) -> Option<std::sync::Arc<Vec<u8>>> {
-    if quarantined(root_tree) {
-        return None;
-    }
-    let mut last = verified_complete().lock().ok()?;
-    let (tree, sum, bytes, read_at) = last.as_ref()?;
-    if read_at.elapsed() >= REMEMBERED_FOR {
-        // Expired: a long-lived process does not keep it.
-        *last = None;
-        return None;
-    }
-    (tree == root_tree && sum == checksum).then(|| {
-        crate::perf::count("projection_cache.base_remembered", 1);
-        bytes.clone()
-    })
-}
-
-/// A cache file's body (its checksum already verified) bound to `root_tree`.
-fn parse(
-    body: &[u8],
-    root_tree: &TreeId,
-    checksum: [u8; 32],
-    decoding: &Decoding<'_>,
-) -> Option<Parsed> {
-    let _span = crate::perf::span("projection_cache.parse");
-    let mut reader = Reader::new(body);
-    if reader.take(8)? != MAGIC {
-        return None;
-    }
-    if read_string(&mut reader)? != root_tree.as_str() {
-        return None;
-    }
-    let projection_tree = TreeId::parse(read_string(&mut reader)?).ok()?;
-    let pack_count = usize::try_from(read_u32(&mut reader)?).ok()?;
-    if pack_count > MAX_PACKS {
-        return None;
-    }
-    let packs = (0..pack_count)
-        .map(|_| reader.array())
-        .collect::<Option<Vec<[u8; 32]>>>()?;
-    let form = match reader.u8()? {
-        FORM_COMPLETE => Form::Complete(
-            read_entries(&mut reader, false, &packs, decoding)?
-                .into_iter()
-                .map(|(path, content)| {
-                    content.map(|content| CheckoutProjectionEntry { path, content })
-                })
-                .collect::<Option<Vec<_>>>()?,
-        ),
-        FORM_DELTA => {
-            let base_root = TreeId::parse(read_string(&mut reader)?).ok()?;
-            let base_checksum: [u8; 32] = reader.array()?;
-            Form::Delta {
-                base_root,
-                base_checksum,
-                changes: read_entries(&mut reader, true, &packs, decoding)?,
-            }
-        }
-        _ => return None,
-    };
-    (reader.remaining() == 0).then_some(Parsed {
-        projection_tree,
-        form,
-        checksum,
-    })
-}
-
-/// Sorted, prefix-shared entries; `removals` admits kind 0 (`None`). Read
-/// in two passes: the bytes in order (each path rebuilt from the previous
-/// one, its order checked), then the paths and contents built (UTF-8,
-/// FileIds, file records resolved), on a few threads for a large value.
-fn read_entries(
-    reader: &mut Reader<'_>,
-    removals: bool,
-    packs: &[[u8; 32]],
-    decoding: &Decoding<'_>,
-) -> Option<Vec<(String, Option<CheckoutProjectionContent>)>> {
-    let count = usize::try_from(read_u32(reader)?).ok()?;
-    if count > MAX_ENTRIES {
-        return None;
-    }
-    let read_span = crate::perf::span("projection_cache.read_raw");
-    // Every path's bytes, one after another, and each entry's raw content.
-    let mut paths: Vec<u8> = Vec::new();
-    let mut raw: Vec<(std::ops::Range<usize>, RawContent<'_>)> = Vec::with_capacity(count);
-    let mut previous: Vec<u8> = Vec::new();
-    for index in 0..count {
-        let shared = usize::try_from(reader.varint()?).ok()?;
-        let suffix = usize::try_from(reader.varint()?).ok()?;
-        if shared > previous.len() {
-            return None;
-        }
-        let tail = reader.take(suffix)?;
-        // Strictly increasing paths, checked as they are read.
-        if index > 0 && tail <= &previous[shared..] {
-            return None;
-        }
-        previous.truncate(shared);
-        previous.extend_from_slice(tail);
-        let at = paths.len();
-        paths.extend_from_slice(&previous);
-        let content = match reader.u8()? {
-            kind @ (KIND_FILE | KIND_EXECUTABLE) => {
-                let digest: [u8; 32] = reader.array()?;
-                RawContent::File {
-                    digest,
-                    byte_length: reader.varint()?,
-                    executable: kind == KIND_EXECUTABLE,
-                }
-            }
-            kind @ (KIND_FILE_REF | KIND_EXECUTABLE_REF) => {
-                let pack = packs.get(usize::try_from(reader.varint()?).ok()?)?;
-                let ordinal = u32::try_from(reader.varint()?).ok()?;
-                if decoding.refs.is_none() {
-                    decoding.needs_refs.set(true);
-                    return None;
-                }
-                RawContent::Record {
-                    pack,
-                    ordinal,
-                    executable: kind == KIND_EXECUTABLE_REF,
-                }
-            }
-            KIND_SYMLINK => RawContent::Symlink(read_string(reader)?),
-            KIND_REMOVED if removals => RawContent::Removed,
-            _ => return None,
-        };
-        raw.push((at..paths.len(), content));
-    }
-    drop(read_span);
-    let _build_span = crate::perf::span("projection_cache.build");
-    let refs = decoding.refs;
-    let build = |(range, content): &(std::ops::Range<usize>, RawContent<'_>)| {
-        let path = std::str::from_utf8(&paths[range.clone()]).ok()?.to_owned();
-        let content = match content {
-            RawContent::File {
-                digest,
-                byte_length,
-                executable,
-            } => Some(CheckoutProjectionContent::File {
-                file_id: FileId::from_digest_bytes(digest),
-                byte_length: *byte_length,
-                executable: *executable,
-            }),
-            RawContent::Record {
-                pack,
-                ordinal,
-                executable,
-            } => {
-                let (file_id, byte_length) = refs?.resolve(pack, *ordinal)?;
-                Some(CheckoutProjectionContent::File {
-                    file_id,
-                    byte_length,
-                    executable: *executable,
-                })
-            }
-            RawContent::Symlink(target) => Some(CheckoutProjectionContent::Symlink {
-                target: (*target).to_owned(),
-            }),
-            RawContent::Removed => None,
-        };
-        Some((path, content))
-    };
-    const PER_THREAD: usize = 16_384;
-    let threads = crate::parallelism()
-        .clamp(1, 8)
-        .min(count.div_ceil(PER_THREAD));
-    if threads <= 1 {
-        return raw.iter().map(build).collect();
-    }
-    let size = count.div_ceil(threads);
-    let parts: Vec<Option<Vec<_>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = raw
-            .chunks(size)
-            .map(|part| {
-                let build = &build;
-                scope.spawn(move || part.iter().map(build).collect::<Option<Vec<_>>>())
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().ok().flatten())
-            .collect()
-    });
-    let mut entries = Vec::with_capacity(count);
-    for part in parts {
-        entries.extend(part?);
-    }
-    Some(entries)
-}
-
-/// An entry's content as read, before it is built (`read_entries`).
-enum RawContent<'a> {
-    File {
-        digest: [u8; 32],
-        byte_length: u64,
-        executable: bool,
-    },
-    Record {
-        pack: &'a [u8; 32],
-        ordinal: u32,
-        executable: bool,
-    },
-    Symlink(&'a str),
-    Removed,
-}
-
-/// `base` with every change applied (both sorted by path); a removal of an
-/// absent path is malformed.
-fn apply(
-    base: Vec<CheckoutProjectionEntry>,
-    changes: Vec<(String, Option<CheckoutProjectionContent>)>,
-) -> Option<Vec<CheckoutProjectionEntry>> {
-    let mut result = Vec::with_capacity(base.len() + changes.len());
-    let mut base = base.into_iter().peekable();
-    for (path, content) in changes {
-        while base.peek().is_some_and(|entry| entry.path < path) {
-            result.extend(base.next());
-        }
-        let replaced = base.next_if(|entry| entry.path == path).is_some();
-        match content {
-            Some(content) => result.push(CheckoutProjectionEntry { path, content }),
-            None if replaced => {}
-            None => return None,
-        }
-    }
-    result.extend(base);
-    Some(result)
-}
-
-/// The changes turning `base` into `next` (both sorted by path).
-fn changes_between<'a>(
-    base: &'a [CheckoutProjectionEntry],
-    next: &'a [CheckoutProjectionEntry],
-) -> Vec<(&'a str, Option<&'a CheckoutProjectionContent>)> {
-    let mut changes = Vec::new();
-    let (mut b, mut n) = (0, 0);
-    while b < base.len() || n < next.len() {
-        match (base.get(b), next.get(n)) {
-            (Some(old), Some(new)) if old.path == new.path => {
-                if old.content != new.content {
-                    changes.push((new.path.as_str(), Some(&new.content)));
-                }
-                b += 1;
-                n += 1;
-            }
-            (Some(old), Some(new)) if old.path < new.path => {
-                changes.push((old.path.as_str(), None));
-                b += 1;
-            }
-            (_, Some(new)) => {
-                changes.push((new.path.as_str(), Some(&new.content)));
-                n += 1;
-            }
-            (Some(old), None) => {
-                changes.push((old.path.as_str(), None));
-                b += 1;
-            }
-            (None, None) => break,
-        }
-    }
-    changes
 }
 
 /// Records the projection of `root_tree`. Best effort: a cache that cannot
@@ -572,7 +162,13 @@ pub fn save(
     entries: &[CheckoutProjectionEntry],
     refs: Option<&dyn FileRefs>,
 ) {
-    record(store_root, root_tree, projection_tree, entries, refs, false);
+    let projection = Projection {
+        root_tree,
+        projection_tree,
+        entries,
+        refs,
+    };
+    projection.record(store_root, false);
 }
 
 /// Replaces the cached projection of `root_tree` (found to differ from its
@@ -588,338 +184,127 @@ pub fn replace(
     entries: &[CheckoutProjectionEntry],
     refs: Option<&dyn FileRefs>,
 ) {
-    if let Ok(mut quarantined) = quarantine().lock() {
-        quarantined.insert(root_tree.clone());
-    }
-    // Forgotten after the quarantine: no read of the wrong bytes can be
-    // remembered again.
-    forget_complete(root_tree);
-    // `record` lifts the quarantine once the replacement is written.
-    for _ in 0..3 {
-        if record(store_root, root_tree, projection_tree, entries, refs, true) {
-            return;
-        }
-    }
-    crate::perf::count("projection_cache.replace_failed", 1);
-}
-
-/// Roots found wrong whose replacement this process could not write yet.
-fn quarantine() -> &'static std::sync::Mutex<std::collections::BTreeSet<TreeId>> {
-    static QUARANTINE: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<TreeId>>> =
-        std::sync::OnceLock::new();
-    QUARANTINE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()))
-}
-
-fn quarantined(root_tree: &TreeId) -> bool {
-    quarantine()
-        .lock()
-        .map_or(true, |quarantined| quarantined.contains(root_tree))
-}
-
-/// Writes the projection; whether it is recorded. A replacement is always a
-/// complete form: it never reads a delta base, which may be the very value it
-/// replaces.
-fn record(
-    store_root: &Path,
-    root_tree: &TreeId,
-    projection_tree: &TreeId,
-    entries: &[CheckoutProjectionEntry],
-    refs: Option<&dyn FileRefs>,
-    replacing: bool,
-) -> bool {
-    let _span = crate::perf::span("projection_cache.save");
-    if entries.len() > MAX_ENTRIES || !well_formed(entries) {
-        return replacing
-            && Projections::open(store_root, Access::Create)
-                .is_some_and(|cache| cache.remove(root_tree.as_str()));
-    }
-    let Some(cache) = Projections::open(store_root, Access::Create) else {
-        return false;
-    };
-    // A root this process found wrong is written again, never kept by a touch.
-    let quarantined_root = quarantined(root_tree);
-    let replacing = replacing || quarantined_root;
-    if !replacing && cache.touch(root_tree.as_str()) {
-        // Recorded already: only marked recent, so pruning keeps it.
-        return true;
-    }
-    let decoding = Decoding {
+    quarantine(root_tree);
+    let projection = Projection {
+        root_tree,
+        projection_tree,
+        entries,
         refs,
-        needs_refs: std::cell::Cell::new(false),
     };
-    let mut packs: Vec<[u8; 32]> = Vec::new();
-    let mut form = Vec::with_capacity(16 + entries.len() * 16);
-    // Taken before the base is read: bytes read before a projection is
-    // forgotten are never remembered after it.
-    let generation = memo_generation().load(std::sync::atomic::Ordering::Acquire);
-    let delta = (!replacing)
-        .then(|| cache.newest_complete(MAX_BYTES, refs.is_some()))
-        .flatten()
-        .and_then(|(base_root, base_seq, bytes)| {
-            let base_root = TreeId::parse(base_root).ok()?;
-            // Never a base this process found wrong.
-            if quarantined(&base_root) {
-                return None;
-            }
-            let base = verified(bytes, &base_root, generation, &decoding)?;
-            let Form::Complete(base_entries) = &base.form else {
-                return None;
-            };
-            let changes = changes_between(base_entries, entries);
-            (changes.len() * 100 <= entries.len() * DELTA_MAX_PERCENT)
-                .then(|| (base_root, base_seq, base.checksum, changes_owned(&changes)))
-        });
-    let complete = delta.is_none();
-    let base = delta
-        .as_ref()
-        .map(|(base_root, base_seq, ..)| (base_root.as_str().to_owned(), *base_seq));
-    match delta {
-        Some((base_root, _, base_checksum, changes)) => {
-            form.push(FORM_DELTA);
-            put_string(&mut form, base_root.as_str());
-            form.extend_from_slice(&base_checksum);
-            put_entries(
-                &mut form,
-                changes
-                    .iter()
-                    .map(|(path, content)| (path.as_str(), content.as_ref())),
-                changes.len(),
-                refs,
-                &mut packs,
-            );
-        }
-        None => {
-            form.push(FORM_COMPLETE);
-            put_entries(
-                &mut form,
-                entries
-                    .iter()
-                    .map(|entry| (entry.path.as_str(), Some(&entry.content))),
-                entries.len(),
-                refs,
-                &mut packs,
-            );
-        }
-    }
-    let mut body = Vec::with_capacity(96 + packs.len() * 32 + form.len());
-    body.extend_from_slice(MAGIC);
-    put_string(&mut body, root_tree.as_str());
-    put_string(&mut body, projection_tree.as_str());
-    body.extend_from_slice(&(packs.len() as u32).to_le_bytes());
-    for pack in &packs {
-        body.extend_from_slice(pack);
-    }
-    body.extend_from_slice(&form);
-    let checksum = blake3::hash(&body);
-    body.extend_from_slice(checksum.as_bytes());
-    match cache.insert(
-        root_tree.as_str(),
-        base.as_ref().map(|(root, seq)| (root.as_str(), *seq)),
-        !packs.is_empty(),
-        &body,
-    ) {
-        Ok(true) => {}
-        // The complete projection it applies to was removed or changed
-        // meanwhile (maintenance's trim, another writer): written complete
-        // instead.
-        Ok(false) if !replacing => {
-            drop(cache);
-            return record(store_root, root_tree, projection_tree, entries, refs, true);
-        }
-        Ok(false) | Err(_) => return false,
-    }
-    // Pruning is only needed once a complete projection was added (at most
-    // `KEPT_COMPLETE` stay) or more than `KEPT` are recorded. A delta added
-    // within `KEPT` breaks neither rule.
-    if complete || cache.count() > KEPT {
-        prune(&cache, root_tree.as_str());
-    }
-    if quarantined_root {
-        if let Ok(mut quarantined) = quarantine().lock() {
-            quarantined.remove(root_tree);
-        }
-        forget_complete(root_tree);
-    }
-    true
-}
-
-fn changes_owned(
-    changes: &[(&str, Option<&CheckoutProjectionContent>)],
-) -> Vec<(String, Option<CheckoutProjectionContent>)> {
-    changes
-        .iter()
-        .map(|(path, content)| ((*path).to_owned(), content.cloned()))
-        .collect()
-}
-
-fn put_entries<'a>(
-    body: &mut Vec<u8>,
-    entries: impl Iterator<Item = (&'a str, Option<&'a CheckoutProjectionContent>)>,
-    count: usize,
-    refs: Option<&dyn FileRefs>,
-    packs: &mut Vec<[u8; 32]>,
-) {
-    body.extend_from_slice(&(count as u32).to_le_bytes());
-    let mut previous: &[u8] = &[];
-    for (path, content) in entries {
-        let path = path.as_bytes();
-        let shared = path
-            .iter()
-            .zip(previous)
-            .take_while(|(a, b)| a == b)
-            .count();
-        put_varint(body, shared as u64);
-        put_varint(body, (path.len() - shared) as u64);
-        body.extend_from_slice(&path[shared..]);
-        previous = path;
-        match content {
-            Some(CheckoutProjectionContent::File {
-                file_id,
-                byte_length,
-                executable,
-            }) => {
-                let named = refs
-                    .and_then(|refs| refs.reference(file_id, *byte_length))
-                    .and_then(|(pack, ordinal)| {
-                        let at = match packs.iter().position(|known| known == &pack) {
-                            Some(at) => at,
-                            None if packs.len() < MAX_PACKS => {
-                                packs.push(pack);
-                                packs.len() - 1
-                            }
-                            None => return None,
-                        };
-                        Some((at, ordinal))
-                    });
-                match named {
-                    Some((at, ordinal)) => {
-                        body.push(if *executable {
-                            KIND_EXECUTABLE_REF
-                        } else {
-                            KIND_FILE_REF
-                        });
-                        put_varint(body, at as u64);
-                        put_varint(body, u64::from(ordinal));
-                    }
-                    None => {
-                        body.push(if *executable {
-                            KIND_EXECUTABLE
-                        } else {
-                            KIND_FILE
-                        });
-                        body.extend_from_slice(&file_id.digest_bytes());
-                        put_varint(body, *byte_length);
-                    }
-                }
-            }
-            Some(CheckoutProjectionContent::Symlink { target }) => {
-                body.push(KIND_SYMLINK);
-                put_string(body, target);
-            }
-            None => body.push(KIND_REMOVED),
-        }
+    // `record` lifts the quarantine once the replacement is written.
+    if !(0..3).any(|_| projection.record(store_root, true)) {
+        crate::perf::count("projection_cache.replace_failed", 1);
     }
 }
 
-/// Projections kept: those of the Trees most recently written (each Worktree
-/// and Room base, recent Steps), most of them small deltas.
-const KEPT: usize = 8;
-/// Complete projections kept, each about 40 bytes per path: the bases of a
-/// project and two Rooms on other Steps keep theirs.
-pub const KEPT_COMPLETE: usize = 3;
+/// What a caller found `root_tree` to project to.
+struct Projection<'a> {
+    root_tree: &'a TreeId,
+    projection_tree: &'a TreeId,
+    entries: &'a [CheckoutProjectionEntry],
+    refs: Option<&'a dyn FileRefs>,
+}
 
-/// Keeps the `KEPT` most recently written projections (`kept`, just
-/// written, always) and the complete projections they apply to, with at most
-/// `KEPT_COMPLETE` complete ones; a delta whose complete projection goes goes
-/// too. Best effort: a removed projection is read from the Store when needed.
-fn prune(cache: &Projections, kept: &str) {
-    let mut rows = cache.rows();
-    if let Some(at) = rows.iter().position(|row| row.root == kept) {
-        let just = rows.remove(at);
-        rows.insert(0, just);
-    }
-    // The newest complete projections, by root.
-    let complete: Vec<&str> = rows
-        .iter()
-        .filter(|row| row.base.is_none())
-        .map(|row| row.root.as_str())
-        .take(KEPT_COMPLETE)
-        .collect();
-    // Deltas fill what the complete projections leave of `KEPT`.
-    let mut retained = complete.len();
-    let mut removed_complete = Vec::new();
-    let mut removed_deltas = Vec::new();
-    for row in &rows {
-        let keep = match &row.base {
-            Some(base) => {
-                let keep = complete.contains(&base.as_str()) && retained < KEPT;
-                retained += usize::from(keep);
-                keep
-            }
-            None => complete.contains(&row.root.as_str()),
+/// The complete projection a delta may apply to, as its row was read.
+struct Base {
+    root: TreeId,
+    seq: i64,
+    checksum: [u8; 32],
+    entries: Vec<CheckoutProjectionEntry>,
+}
+
+impl Projection<'_> {
+    /// Writes the projection; whether it is recorded. A replacement is always
+    /// a complete form: it never reads a delta base, which may be the very
+    /// value it replaces.
+    fn record(&self, store_root: &Path, replacing: bool) -> bool {
+        let _span = crate::perf::span("projection_cache.save");
+        let root = self.root_tree.as_str();
+        if self.entries.len() > MAX_ENTRIES || !well_formed(self.entries) {
+            return replacing
+                && Projections::open(store_root, Access::Create)
+                    .is_some_and(|cache| cache.remove(root));
+        }
+        let Some(cache) = Projections::open(store_root, Access::Create) else {
+            return false;
         };
-        if keep || row.root == kept {
-            continue;
+        // A root this process found wrong is written again, never kept by a
+        // touch.
+        let quarantined = quarantined(self.root_tree);
+        let replacing = replacing || quarantined;
+        if !replacing && cache.touch(root) {
+            // Recorded already: only marked recent, so pruning keeps it.
+            return true;
         }
-        if row.base.is_some() {
-            removed_deltas.push(row);
+        let as_delta = if replacing {
+            Ok(false)
         } else {
-            removed_complete.push(row);
+            self.write_delta(&cache)
+        };
+        let Ok(as_delta) = as_delta else {
+            return false;
+        };
+        if !as_delta && !self.write(&cache, None).unwrap_or(false) {
+            return false;
         }
-    }
-    // Deltas first, then the complete projections, each only while it is as
-    // read and no delta applies to it: a value written or touched since stays.
-    for row in removed_deltas.into_iter().chain(removed_complete) {
-        cache.remove_unused(&row.root, row.seq);
-    }
-}
-
-/// The sequence of the most recently written or touched projection of the
-/// Store at `store_root` (0 when none); `None` without a readable cache.
-pub(crate) fn newest_seq(store_root: &Path) -> Option<i64> {
-    Projections::open(store_root, Access::Write)?.newest_seq()
-}
-
-/// Maintenance, as `git gc` keeps only the index: removes the projections
-/// recorded at or before sequence `through` whose root is not `needed` (the
-/// Trees Worktrees and Rooms stand on, read after `through`) and that no kept
-/// delta applies to. A value written or touched since `through` stays, and so
-/// does the complete projection it applies to. Best effort: a removed
-/// projection is read from the Store when needed. How many were removed.
-pub(crate) fn trim(
-    store_root: &Path,
-    needed: &std::collections::BTreeSet<String>,
-    through: i64,
-) -> usize {
-    let Some(cache) = Projections::open(store_root, Access::Write) else {
-        return 0;
-    };
-    let rows = cache.rows();
-    let kept =
-        |row: &super::derived_cache::ProjectionRow| row.seq > through || needed.contains(&row.root);
-    let bases: std::collections::BTreeSet<&str> = rows
-        .iter()
-        .filter(|row| kept(row))
-        .filter_map(|row| row.base.as_deref())
-        .collect();
-    let mut removed = 0;
-    // Deltas first, then the complete projections, each only if no delta still
-    // applies to it (`remove_unused`, in one statement): a delta recorded
-    // meanwhile keeps its base.
-    for deltas in [true, false] {
-        for row in &rows {
-            if row.base.is_some() != deltas || kept(row) || bases.contains(row.root.as_str()) {
-                continue;
-            }
-            if cache.remove_unused(&row.root, row.seq) {
-                removed += 1;
-                if let Ok(tree) = TreeId::parse(row.root.clone()) {
-                    forget_complete(&tree);
-                }
-            }
+        // Pruning is only needed once a complete projection was added (at most
+        // `KEPT_COMPLETE` stay) or more than `KEPT` are recorded. A delta added
+        // within `KEPT` breaks neither rule.
+        if !as_delta || cache.count() > KEPT {
+            prune(&cache, root);
         }
+        if quarantined {
+            lift_quarantine(self.root_tree);
+        }
+        true
     }
-    removed
+
+    /// Writes the projection as a delta to the newest complete one, when few
+    /// paths differ. Not written either when that one was removed or changed
+    /// meanwhile (maintenance's trim, another writer).
+    fn write_delta(&self, cache: &Projections) -> io::Result<bool> {
+        let Some(base) = self.newest_base(cache) else {
+            return Ok(false);
+        };
+        let changes = changes_between(&base.entries, self.entries);
+        if changes.len() * 100 > self.entries.len() * DELTA_MAX_PERCENT {
+            return Ok(false);
+        }
+        self.write(cache, Some((&base, &changes)))
+    }
+
+    /// Writes the projection complete, or as the changes to a base.
+    fn write(
+        &self,
+        cache: &Projections,
+        delta: Option<(&Base, &[ChangeRef<'_>])>,
+    ) -> io::Result<bool> {
+        let encoded = delta.map(|(base, changes)| (&base.root, &base.checksum, changes));
+        let (root, tree) = (self.root_tree, self.projection_tree);
+        let (value, uses_refs) = encode(root, tree, self.entries, encoded, self.refs);
+        let base = delta.map(|(base, _)| (base.root.as_str(), base.seq));
+        cache.insert(root.as_str(), base, uses_refs, &value)
+    }
+
+    fn newest_base(&self, cache: &Projections) -> Option<Base> {
+        let generation = generation();
+        let (root, seq, bytes) = cache.newest_complete(MAX_BYTES, self.refs.is_some())?;
+        let root = TreeId::parse(root).ok()?;
+        // Never a base this process found wrong.
+        if quarantined(&root) {
+            return None;
+        }
+        let value = verified(bytes, &root, generation, &Decoding::new(self.refs))?;
+        let Form::Complete(entries) = value.form else {
+            return None;
+        };
+        Some(Base {
+            root,
+            seq,
+            checksum: value.checksum,
+            entries,
+        })
+    }
 }
 
 /// Forgets a cached projection found to differ from its recomputation.
@@ -930,87 +315,6 @@ pub fn remove(store_root: &Path, root_tree: &TreeId) {
         cache.remove(root_tree.as_str());
     }
     forget_complete(root_tree);
-}
-
-/// Structure a projection always has: non-empty relative paths without empty
-/// components, strictly sorted (hence unique), and no path both a leaf and a
-/// directory prefix of another leaf.
-fn well_formed(entries: &[CheckoutProjectionEntry]) -> bool {
-    // Slices checked on a few threads, each against its predecessor's last
-    // path (the order across slices) and the whole projection (leaves).
-    const SLICE: usize = 16_384;
-    if entries.len() <= SLICE {
-        return well_formed_slice(entries, entries, None);
-    }
-    let threads = crate::parallelism().clamp(1, 8);
-    let size = entries.len().div_ceil(threads).max(SLICE);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = entries
-            .chunks(size)
-            .enumerate()
-            .map(|(index, slice)| {
-                let before = (index > 0).then(|| entries[index * size - 1].path.as_str());
-                scope.spawn(move || well_formed_slice(entries, slice, before))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .all(|handle| handle.join().unwrap_or(false))
-    })
-}
-
-/// `well_formed` of `slice`, a part of `entries` that follows the path
-/// `before` (if any).
-fn well_formed_slice(
-    entries: &[CheckoutProjectionEntry],
-    slice: &[CheckoutProjectionEntry],
-    before: Option<&str>,
-) -> bool {
-    let mut previous: Option<&str> = before;
-    // Strictly sorted (checked below), so a leaf is found by bisection.
-    let is_leaf = |candidate: &str| {
-        entries
-            .binary_search_by(|entry| entry.path.as_str().cmp(candidate))
-            .is_ok()
-    };
-    // The directory of the previous entry, already proven to hold no leaf
-    // among its ancestors: most entries share it.
-    let mut checked_directory: Option<&str> = None;
-    for entry in slice {
-        let path = entry.path.as_str();
-        if path.is_empty()
-            || path.starts_with('/')
-            || path.ends_with('/')
-            || path.contains("//")
-            || path.contains('\\')
-            || previous.is_some_and(|previous| previous >= path)
-        {
-            return false;
-        }
-        let directory = path.rsplit_once('/').map(|(directory, _)| directory);
-        if directory.is_some() && directory != checked_directory {
-            if path.match_indices('/').any(|(at, _)| is_leaf(&path[..at])) {
-                return false;
-            }
-            checked_directory = directory;
-        }
-        previous = Some(path);
-    }
-    true
-}
-
-fn put_string(body: &mut Vec<u8>, value: &str) {
-    body.extend_from_slice(&(value.len() as u32).to_le_bytes());
-    body.extend_from_slice(value.as_bytes());
-}
-
-fn read_u32(reader: &mut Reader<'_>) -> Option<u32> {
-    reader.array().map(u32::from_le_bytes)
-}
-
-fn read_string<'a>(reader: &mut Reader<'a>) -> Option<&'a str> {
-    let length = usize::try_from(read_u32(reader)?).ok()?;
-    std::str::from_utf8(reader.take(length)?).ok()
 }
 
 #[cfg(test)]

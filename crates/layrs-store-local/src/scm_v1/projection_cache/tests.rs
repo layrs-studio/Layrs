@@ -1,4 +1,5 @@
 use super::*;
+use layrs_core::scm::FileId;
 use std::fs;
 
 fn entries() -> Vec<CheckoutProjectionEntry> {
@@ -566,7 +567,10 @@ fn applying_the_changes_between_two_projections_gives_the_second() {
         let (a, b) = (next(), next());
         let base = pick(a, a % 60);
         let target = pick(b, b % 60);
-        let changes = changes_owned(&changes_between(&base, &target));
+        let changes = changes_between(&base, &target)
+            .into_iter()
+            .map(|(path, content)| (path.to_owned(), content.cloned()))
+            .collect();
         assert_eq!(apply(base.clone(), changes), Some(target.clone()));
         assert!(changes_between(&target, &target).is_empty());
     }
