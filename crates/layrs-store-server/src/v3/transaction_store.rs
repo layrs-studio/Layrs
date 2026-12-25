@@ -3,6 +3,7 @@
 mod commit;
 mod prepare;
 mod recheck;
+pub(crate) use commit::insert_view;
 
 use super::closure::VerifiedClosure;
 use super::path_patch_scope::ScopedPatch;

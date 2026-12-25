@@ -1,6 +1,11 @@
 //! Creates Spaces for an authenticated local account. Existing Workspace
 //! memberships and Space permissions are not widened by project creation;
 //! the selected company context may grant the caller its baseline membership.
+use super::transaction_policy::{PreparedPolicies, first_version, policy_set, unset_object_id};
+use super::transaction_products::{
+    PreparedProduct, insert_products, install_layer_definitions, product_root,
+};
+use super::transaction_store::insert_view;
 use super::*;
 use bytes::Bytes;
 use layrs_core::scm::{
@@ -9,7 +14,7 @@ use layrs_core::scm::{
 };
 use layrs_sync::v3::*;
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{Postgres, Row, Transaction};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -108,20 +113,7 @@ impl PgV3Repository {
         request: &CheckLocalProjectRequest,
     ) -> V3StoreResult<CheckLocalProjectResponse> {
         let mut tx = self.pool().begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,18))")
-            .bind(&principal.deployment_id)
-            .execute(&mut *tx)
-            .await?;
-        let live_human: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principals p JOIN deployments d USING(deployment_id) WHERE p.principal_id=$1 AND p.actor_id=$2 AND p.subject_digest=$3 AND p.deployment_id=$4 AND p.status='active' AND p.principal_kind IN ('account','bootstrap_admin') AND d.status='ready' FOR SHARE OF p,d)")
-            .bind(principal.principal_id.as_str())
-            .bind(principal.actor_id.as_str())
-            .bind(&principal.subject_digest)
-            .bind(&principal.deployment_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        if !live_human {
-            return Err(V3StoreError::InvalidCapability);
-        }
+        lock_account(&mut tx, principal).await?;
         let primary: Option<String> = if request.context_id.is_none() {
             sqlx::query_scalar::<_, Option<String>>("SELECT primary_workspace_id FROM layrs_collaboration.deployment_project_contexts WHERE deployment_id=$1")
                 .bind(&principal.deployment_id)
@@ -139,15 +131,7 @@ impl PgV3Repository {
         if !context_id.starts_with("workspace:") || context_id.len() > 128 {
             return Err(V3StoreError::InvalidCapability);
         }
-        let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspaces w LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id JOIN workspace_memberships m ON m.workspace_id=w.workspace_id JOIN deployments d ON d.deployment_id=w.deployment_id JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=d.deployment_id WHERE w.workspace_id=$1 AND w.deployment_id=$2 AND m.principal_id=$3 AND m.state='active' AND ((c.kind='personal' AND dc.personal_projects_enabled AND c.owner_principal_id=$3 AND m.role='owner') OR (COALESCE(c.kind,'organisation')<>'personal' AND (dc.multi_organisation_enabled OR dc.primary_workspace_id=w.workspace_id) AND (c.kind='company' AND m.role IN ('owner','administrator','member') OR COALESCE(c.kind,'organisation')='organisation' AND m.role IN ('owner','administrator')))) FOR SHARE OF m,d)")
-            .bind(&context_id)
-            .bind(&principal.deployment_id)
-            .bind(principal.principal_id.as_str())
-            .fetch_one(&mut *tx)
-            .await?;
-        if !allowed {
-            return Err(V3StoreError::InvalidCapability);
-        }
+        lock_context_membership(&mut tx, principal, &context_id).await?;
         let occupied: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM spaces WHERE space_id=$1)")
                 .bind(request.space_id.as_str())
@@ -216,297 +200,292 @@ impl PgV3Repository {
         lens_configuration: Option<&InitialLensConfig>,
     ) -> V3StoreResult<ProvisionSpaceResponse> {
         request.validate()?;
-        let workspace_id = workspace_id.to_owned();
-        let space_seed = blake3::hash(format!("{workspace_id}/{}", request.space_slug).as_bytes())
-            .to_hex()
-            .to_string();
-        let space_id = match &request.initial_layer {
-            Some(layer) => layer.space_id().clone(),
-            None => SpaceId::parse(format!("space:{space_seed}")).map_err(bad)?,
-        };
-        let layer_id = match &request.initial_layer {
-            Some(layer) => layer.id().clone(),
-            None => LayerId::parse(format!("layer:{space_seed}:main")).map_err(bad)?,
-        };
-        let response = ProvisionSpaceResponse {
-            workspace_id: workspace_id.clone(),
-            space_id: space_id.clone(),
-            layer_id: layer_id.clone(),
-        };
-        let timestamp = collaboration::now()?;
-        let placeholder =
-            ObjectId::parse(format!("blake3:{}", "0".repeat(64))).expect("valid placeholder");
-        let layer = match &request.initial_layer {
-            Some(layer) => layer.clone(),
-            None => Layer::new(
-                layer_id.clone(),
-                space_id.clone(),
-                "main",
-                LayerKind::Base,
-                LayerStatus::Active,
-                vec![],
-                LayerSettings::new(true, 1000).map_err(bad)?,
-                timestamp.clone(),
-                Metadata::empty(),
-            )
-            .map_err(bad)?,
-        };
-        let mut layer_product = ProductEnvelope::Layer {
-            product_id: layer_id.clone(),
-            product_object_id: placeholder.clone(),
-            depends_on_step_ids: vec![],
-            depends_on_product_ids: vec![],
-            previous_product_object_id: Nullable::null(),
-            record: layer,
-        };
-        let layer_object_id = layer_product.computed_object_id().map_err(bad)?;
-        if let ProductEnvelope::Layer {
-            product_object_id, ..
-        } = &mut layer_product
-        {
-            *product_object_id = layer_object_id.clone();
-        }
-        let rules = SpacePolicyRules {
-            schema_version: SpacePolicyRulesVersion::V1,
-            rules: vec![SpacePolicyRule {
-                effect: RuleEffect::Allow,
-                principal_ids: vec![principal.principal_id.clone()],
-                actions: vec![
-                    "space.bootstrap",
-                    "object.plan_upload",
-                    "object.complete_upload",
-                    "object.plan_fetch",
-                    "object.fetch",
-                    "event.read",
-                    "transaction.apply",
-                    "policy.administer",
-                    "audit.read_evidence",
-                    "review.read",
-                    "review.write",
-                    "review.approve",
-                    "proof.run",
-                    "release.read",
-                    "release.publish",
-                    "release.revoke",
-                ]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-            }],
-        };
-        let rules_bytes = serde_jcs::to_vec(&rules).map_err(bad)?;
-        let rules_id = evidence_object_id(&rules_bytes);
-        let policy_id = PolicyId::parse(format!("policy:{space_seed}:owner")).map_err(bad)?;
-        let policy_version_id =
-            PolicyVersionId::parse(format!("policy-version:{space_seed}:initial")).map_err(bad)?;
-        let mut policy_product = ProductEnvelope::Policy {
-            product_id: policy_id.clone(),
-            product_object_id: placeholder.clone(),
-            depends_on_step_ids: vec![],
-            depends_on_product_ids: vec![],
-            previous_product_object_id: Nullable::null(),
-            record: PolicyRecord {
-                schema_version: PolicySchemaVersion::V1,
-                policy_id: policy_id.clone(),
-                version_id: policy_version_id.clone(),
-                space_id: space_id.clone(),
-                rules_object_id: rules_id.clone(),
-                created_at: timestamp,
-            },
-        };
-        let policy_product_id = policy_product.computed_object_id().map_err(bad)?;
-        if let ProductEnvelope::Policy {
-            product_object_id, ..
-        } = &mut policy_product
-        {
-            *product_object_id = policy_product_id.clone();
-        }
-        let mut policy_set = PolicySet {
-            schema_version: PolicySetSchemaVersion::V1,
-            policy_set_id: placeholder,
-            space_id: space_id.clone(),
-            policy_versions: vec![PolicyVersionEntry {
-                policy_id: policy_id.clone(),
-                policy_version_id: policy_version_id.clone(),
-                policy_product_object_id: policy_product_id.clone(),
-                dependency_object_ids: vec![rules_id.clone()],
-            }],
-        };
-        policy_set.policy_set_id = policy_set.computed_id().map_err(bad)?;
-        let view = RepositoryView::new(
-            space_id.clone(),
-            vec![LayerHeadSet::new(layer_id.clone(), vec![]).map_err(bad)?],
-            vec![],
-            vec![],
-            vec![],
-        )
-        .map_err(bad)?;
-        let mut prepared = vec![];
-        for (kind, id, bytes) in [
-            (ObjectKind::Evidence, rules_id.clone(), rules_bytes),
-            (
-                ObjectKind::Product,
-                layer_object_id.clone(),
-                layer_product.canonical_bytes().map_err(bad)?,
-            ),
-            (
-                ObjectKind::Product,
-                policy_product_id.clone(),
-                policy_product.canonical_bytes().map_err(bad)?,
-            ),
-            (
-                ObjectKind::PolicySet,
-                policy_set.policy_set_id.clone(),
-                serde_jcs::to_vec(&policy_set).map_err(bad)?,
-            ),
-        ] {
-            prepared.push(self.cas().store_canonical(kind, id, bytes).await?);
-        }
-        prepared.push(
-            self.cas()
-                .prepare_generated(
-                    ObjectKind::RepositoryView,
-                    Bytes::from(serde_jcs::to_vec(&view).map_err(bad)?),
-                )
-                .await?,
-        );
+        let seed = blake3::hash(format!("{workspace_id}/{}", request.space_slug).as_bytes());
+        let seed = seed.to_hex();
+        let first = self
+            .first_records(principal, request.initial_layer.as_ref(), &seed)
+            .await?;
         let _budget_writer = self.cas_budget_writer().await;
         let mut tx = self.pool().begin().await?;
         self.lock_cas_budget(&mut tx).await?;
-        sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,18))")
-            .bind(&principal.deployment_id)
-            .execute(&mut *tx)
-            .await?;
-        let expected_store:Option<String>=sqlx::query_scalar("SELECT d.store_id FROM principals p JOIN deployments d ON d.deployment_id=p.deployment_id WHERE p.principal_id=$1 AND p.actor_id=$2 AND p.subject_digest=$3 AND p.deployment_id=$4 AND p.status='active' AND p.principal_kind IN ('account','bootstrap_admin') AND d.status='ready' FOR SHARE OF p,d")
-            .bind(principal.principal_id.as_str()).bind(principal.actor_id.as_str()).bind(&principal.subject_digest).bind(&principal.deployment_id).fetch_optional(&mut *tx).await?;
-        let expected_store = expected_store.ok_or(V3StoreError::InvalidCapability)?;
-        if prepared
-            .iter()
-            .any(|object| object.store_id != expected_store)
-        {
+        if lock_account(&mut tx, principal).await? != first.layer.object.store_id {
             return Err(V3StoreError::InvalidCapability);
         }
         // Serialize deterministic creation, then return the existing identity on an exact replay.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-            .bind(&workspace_id)
+            .bind(workspace_id)
             .execute(&mut *tx)
             .await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,5))")
-            .bind(format!("product:{layer_id}"))
+            .bind(format!("product:{}", first.layer_id))
             .execute(&mut *tx)
             .await?;
         let used_elsewhere: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM products WHERE logical_id=$1 AND space_id<>$2)",
         )
-        .bind(layer_id.as_str())
-        .bind(space_id.as_str())
+        .bind(first.layer_id.as_str())
+        .bind(first.space_id.as_str())
         .fetch_one(&mut *tx)
         .await?;
         if used_elsewhere {
-            return Err(V3StoreError::InvalidDescriptor(
-                "Layer ID already belongs to another Space".into(),
-            ));
+            return Err(bad("Layer ID already belongs to another Space"));
         }
-        let workspace_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspaces WHERE workspace_id=$1)")
-                .bind(&workspace_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        if workspace_exists {
-            let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspaces w LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id JOIN workspace_memberships m ON m.workspace_id=w.workspace_id JOIN deployments d ON d.deployment_id=w.deployment_id JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=d.deployment_id WHERE w.workspace_id=$1 AND w.deployment_id=$2 AND m.principal_id=$3 AND m.state='active' AND ((c.kind='personal' AND dc.personal_projects_enabled AND c.owner_principal_id=$3 AND m.role='owner') OR (COALESCE(c.kind,'organisation')<>'personal' AND (dc.multi_organisation_enabled OR dc.primary_workspace_id=w.workspace_id) AND (c.kind='company' AND m.role IN ('owner','administrator','member') OR COALESCE(c.kind,'organisation')='organisation' AND m.role IN ('owner','administrator')))) FOR SHARE OF m,d)")
-                .bind(&workspace_id).bind(&principal.deployment_id).bind(principal.principal_id.as_str()).fetch_one(&mut *tx).await?;
-            if !allowed {
-                return Err(V3StoreError::InvalidCapability);
-            }
-        } else {
-            return Err(V3StoreError::InvalidCapability);
+        lock_context_membership(&mut tx, principal, workspace_id).await?;
+        let project = Project {
+            principal,
+            request,
+            workspace_id,
+            lens_configuration,
+        };
+        if !project.exists(&mut tx, &first).await? {
+            let catalog = PgCatalogStore::new(self.clone());
+            project.create(&mut tx, &catalog, &first).await?;
         }
-        let existing = sqlx::query(
-            "SELECT s.display_name,s.created_by_principal_id,s.workspace_id,s.slug FROM spaces s WHERE s.space_id=$1",
-        )
-        .bind(space_id.as_str())
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(existing) = existing {
-            if existing.get::<String, _>("display_name") != request.name
-                || existing.get::<String, _>("workspace_id") != workspace_id
-                || existing.get::<String, _>("slug") != request.space_slug
-                || existing.get::<String, _>("created_by_principal_id")
-                    != principal.principal_id.as_str()
-            {
-                return Err(V3StoreError::InvalidDescriptor(
-                    "Space already exists with different parameters".into(),
-                ));
-            }
-            let actual: String = sqlx::query_scalar("SELECT current_product_object_id FROM current_layer_definitions WHERE space_id=$1 AND layer_id=$2")
-                .bind(space_id.as_str()).bind(layer_id.as_str()).fetch_one(&mut *tx).await?;
-            if request.initial_layer.is_some() && actual != layer_object_id.as_str() {
-                return Err(V3StoreError::InvalidDescriptor(
-                    "Space exists with different Layer definition".into(),
-                ));
-            }
-            if let Some(config) = lens_configuration {
-                if !initial_lens_config_matches(&mut tx, &space_id, config).await? {
-                    return Err(V3StoreError::InvalidDescriptor(
-                        "project already exists with different lenses".into(),
-                    ));
-                }
-            }
-            tx.commit().await?;
-            return Ok(response);
-        }
-        let occupied_slug: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM spaces WHERE workspace_id=$1 AND slug=$2 AND space_id<>$3)")
-            .bind(&workspace_id).bind(&request.space_slug).bind(space_id.as_str()).fetch_one(&mut *tx).await?;
-        if occupied_slug {
-            return Err(V3StoreError::InvalidDescriptor(
-                "project slug already exists".into(),
-            ));
-        }
-        sqlx::query("INSERT INTO spaces(space_id,workspace_id,slug,display_name,lifecycle_state,current_repository_view_id,current_policy_set_id,created_by_principal_id) VALUES($1,$2,$3,$4,'provisioning',$5,$6,$7)").bind(space_id.as_str()).bind(&workspace_id).bind(&request.space_slug).bind(&request.name).bind(view.id().as_str()).bind(policy_set.policy_set_id.as_str()).bind(principal.principal_id.as_str()).execute(&mut *tx).await?;
-        if let Some(config) = lens_configuration {
-            validate_and_insert_initial_lens_config(&mut tx, &space_id, config).await?;
-        }
-        PgCatalogStore::new(self.clone())
-            .install(&mut tx, &space_id, &prepared.iter().collect::<Vec<_>>())
-            .await?;
-        for (kind, logical, id, product) in [
-            ("layer", layer_id.as_str(), &layer_object_id, &layer_product),
-            (
-                "policy",
-                policy_id.as_str(),
-                &policy_product_id,
-                &policy_product,
-            ),
-        ] {
-            sqlx::query("INSERT INTO products(product_object_id,space_id,product_kind,logical_id,canonical_envelope_jcs) VALUES($1,$2,$3,$4,$5)").bind(id.as_str()).bind(space_id.as_str()).bind(kind).bind(logical).bind(serde_jcs::to_string(product).map_err(bad)?).execute(&mut *tx).await?;
-        }
-        sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,0,'policy_dependency',$2)").bind(policy_product_id.as_str()).bind(rules_id.as_str()).execute(&mut *tx).await?;
-        sqlx::query("SELECT layrs_cas_layer_definition($1,$2,NULL,0,$3,NULL)")
-            .bind(space_id.as_str())
-            .bind(layer_id.as_str())
-            .bind(layer_object_id.as_str())
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("INSERT INTO repository_views(repository_view_id,space_id,canonical_record_jcs) VALUES($1,$2,$3)").bind(view.id().as_str()).bind(space_id.as_str()).bind(serde_jcs::to_string(&view).map_err(bad)?).execute(&mut *tx).await?;
-        sqlx::query(
-            "INSERT INTO policy_sets(policy_set_id,space_id,canonical_record_jcs) VALUES($1,$2,$3)",
-        )
-        .bind(policy_set.policy_set_id.as_str())
-        .bind(space_id.as_str())
-        .bind(serde_jcs::to_string(&policy_set).map_err(bad)?)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("INSERT INTO policy_set_entries(space_id,policy_set_id,ordinal,policy_id,policy_version_id,policy_product_object_id,dependency_object_ids_jcs) VALUES($1,$2,0,$3,$4,$5,$6)").bind(space_id.as_str()).bind(policy_set.policy_set_id.as_str()).bind(policy_id.as_str()).bind(policy_version_id.as_str()).bind(policy_product_id.as_str()).bind(serde_jcs::to_string(&vec![rules_id]).map_err(bad)?).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO repository_view_history(space_id,generation,repository_view_id) VALUES($1,0,$2)").bind(space_id.as_str()).bind(view.id().as_str()).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO policy_root_history(space_id,authorization_epoch,policy_set_id) VALUES($1,1,$2)").bind(space_id.as_str()).bind(policy_set.policy_set_id.as_str()).execute(&mut *tx).await?;
-        sqlx::query("UPDATE spaces SET lifecycle_state='ready' WHERE space_id=$1")
-            .bind(space_id.as_str())
-            .execute(&mut *tx)
-            .await?;
         tx.commit().await?;
-        Ok(response)
+        Ok(ProvisionSpaceResponse {
+            workspace_id: workspace_id.to_owned(),
+            space_id: first.space_id,
+            layer_id: first.layer_id,
+        })
+    }
+
+    async fn first_records(
+        &self,
+        principal: &PrincipalContext,
+        initial_layer: Option<&Layer>,
+        seed: &str,
+    ) -> V3StoreResult<FirstRecords> {
+        let layer = match initial_layer {
+            Some(layer) => layer.clone(),
+            None => main_layer(seed)?,
+        };
+        let (space_id, layer_id) = (layer.space_id().clone(), layer.id().clone());
+        let cas = self.cas();
+        let layer = ProductEnvelope::Layer {
+            product_id: layer_id.clone(),
+            product_object_id: unset_object_id(),
+            depends_on_step_ids: vec![],
+            depends_on_product_ids: vec![],
+            previous_product_object_id: Nullable::null(),
+            record: layer,
+        };
+        let layer = layer.identified().map_err(bad)?;
+        let bytes = layer.canonical_bytes().map_err(bad)?;
+        let object = cas
+            .store_canonical(ObjectKind::Product, layer.object_id().clone(), bytes)
+            .await?;
+        let layer = PreparedProduct {
+            root: product_root(&layer).expect("a Layer has a root"),
+            envelope: layer,
+            object,
+            dependencies: vec![],
+            availability: vec![],
+            existing: false,
+        };
+        let owner = first_version(
+            cas.as_ref(),
+            &space_id,
+            PolicyId::parse(format!("policy:{seed}:owner")).map_err(bad)?,
+            PolicyVersionId::parse(format!("policy-version:{seed}:initial")).map_err(bad)?,
+            &owner_rules(principal),
+        )
+        .await?;
+        let set = policy_set(cas.as_ref(), &space_id, vec![owner.entry]).await?;
+        let heads = LayerHeadSet::new(layer_id.clone(), vec![]).map_err(bad)?;
+        let view = RepositoryView::new(space_id.clone(), vec![heads], vec![], vec![], vec![])
+            .map_err(bad)?;
+        let bytes = Bytes::from(serde_jcs::to_vec(&view).map_err(bad)?);
+        let view_object = cas
+            .prepare_generated(ObjectKind::RepositoryView, bytes)
+            .await?;
+        Ok(FirstRecords {
+            space_id,
+            layer_id,
+            layer,
+            rules: owner.rules,
+            policy_set_id: set.0.policy_set_id.clone(),
+            policies: PreparedPolicies {
+                products: vec![owner.product],
+                proposed: Some(set),
+                ..Default::default()
+            },
+            view,
+            view_object,
+        })
     }
 }
+
+/// What a Space starts with, durable but not admitted yet.
+struct FirstRecords {
+    space_id: SpaceId,
+    layer_id: LayerId,
+    layer: PreparedProduct,
+    rules: PreparedCasObject,
+    policies: PreparedPolicies,
+    policy_set_id: ObjectId,
+    view: RepositoryView,
+    view_object: PreparedCasObject,
+}
+
+struct Project<'a> {
+    principal: &'a PrincipalContext,
+    request: &'a ProvisionSpaceRequest,
+    workspace_id: &'a str,
+    lens_configuration: Option<&'a InitialLensConfig>,
+}
+
+impl Project<'_> {
+    /// Whether an equal request created this Space already.
+    async fn exists(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        first: &FirstRecords,
+    ) -> V3StoreResult<bool> {
+        let request = self.request;
+        let space = first.space_id.as_str();
+        let existing = sqlx::query(
+            "SELECT display_name,created_by_principal_id,workspace_id,slug FROM spaces WHERE space_id=$1",
+        )
+        .bind(space)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(existing) = existing else {
+            return Ok(false);
+        };
+        if existing.get::<String, _>("display_name") != request.name
+            || existing.get::<String, _>("workspace_id") != self.workspace_id
+            || existing.get::<String, _>("slug") != request.space_slug
+            || existing.get::<String, _>("created_by_principal_id")
+                != self.principal.principal_id.as_str()
+        {
+            return Err(bad("Space already exists with different parameters"));
+        }
+        let layer: String = sqlx::query_scalar("SELECT current_product_object_id FROM current_layer_definitions WHERE space_id=$1 AND layer_id=$2")
+            .bind(space).bind(first.layer_id.as_str()).fetch_one(&mut **tx).await?;
+        if request.initial_layer.is_some() && layer != first.layer.envelope.object_id().as_str() {
+            return Err(bad("Space exists with different Layer definition"));
+        }
+        if let Some(config) = self.lens_configuration {
+            if !initial_lens_config_matches(tx, &first.space_id, config).await? {
+                return Err(bad("project already exists with different lenses"));
+            }
+        }
+        Ok(true)
+    }
+
+    async fn create(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        catalog: &PgCatalogStore,
+        first: &FirstRecords,
+    ) -> V3StoreResult<()> {
+        let space = &first.space_id;
+        let slug = &self.request.space_slug;
+        let occupied: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM spaces WHERE workspace_id=$1 AND slug=$2)",
+        )
+        .bind(self.workspace_id)
+        .bind(slug)
+        .fetch_one(&mut **tx)
+        .await?;
+        if occupied {
+            return Err(bad("project slug already exists"));
+        }
+        sqlx::query("INSERT INTO spaces(space_id,workspace_id,slug,display_name,lifecycle_state,current_repository_view_id,current_policy_set_id,created_by_principal_id) VALUES($1,$2,$3,$4,'provisioning',$5,$6,$7)")
+            .bind(space.as_str()).bind(self.workspace_id).bind(slug).bind(&self.request.name).bind(first.view.id().as_str()).bind(first.policy_set_id.as_str()).bind(self.principal.principal_id.as_str()).execute(&mut **tx).await?;
+        if let Some(config) = self.lens_configuration {
+            validate_and_insert_initial_lens_config(tx, space, config).await?;
+        }
+        let layer = std::slice::from_ref(&first.layer);
+        insert_products(tx, catalog, space, layer).await?;
+        install_layer_definitions(tx, space, layer, None).await?;
+        catalog.install(tx, space, &[&first.rules]).await?;
+        transaction_policy::install(tx, catalog, space, &first.policies).await?;
+        transaction_policy::set_root(tx, space, 1, &first.policy_set_id).await?;
+        insert_view(tx, catalog, &first.view, &first.view_object).await?;
+        sqlx::query("INSERT INTO repository_view_history(space_id,generation,repository_view_id) VALUES($1,0,$2)")
+            .bind(space.as_str()).bind(first.view.id().as_str()).execute(&mut **tx).await?;
+        sqlx::query("UPDATE spaces SET lifecycle_state='ready' WHERE space_id=$1")
+            .bind(space.as_str())
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Holds an active human account of a ready deployment. Returns the Store of
+/// that deployment.
+async fn lock_account(
+    tx: &mut Transaction<'_, Postgres>,
+    principal: &PrincipalContext,
+) -> V3StoreResult<String> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,18))")
+        .bind(&principal.deployment_id)
+        .execute(&mut **tx)
+        .await?;
+    let store: Option<String> = sqlx::query_scalar("SELECT d.store_id FROM principals p JOIN deployments d ON d.deployment_id=p.deployment_id WHERE p.principal_id=$1 AND p.actor_id=$2 AND p.subject_digest=$3 AND p.deployment_id=$4 AND p.status='active' AND p.principal_kind IN ('account','bootstrap_admin') AND d.status='ready' FOR SHARE OF p,d")
+        .bind(principal.principal_id.as_str()).bind(principal.actor_id.as_str()).bind(&principal.subject_digest).bind(&principal.deployment_id).fetch_optional(&mut **tx).await?;
+    store.ok_or(V3StoreError::InvalidCapability)
+}
+
+/// Holds the membership that lets an account create projects in a context.
+async fn lock_context_membership(
+    tx: &mut Transaction<'_, Postgres>,
+    principal: &PrincipalContext,
+    workspace_id: &str,
+) -> V3StoreResult<()> {
+    let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspaces w LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id JOIN workspace_memberships m ON m.workspace_id=w.workspace_id JOIN deployments d ON d.deployment_id=w.deployment_id JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=d.deployment_id WHERE w.workspace_id=$1 AND w.deployment_id=$2 AND m.principal_id=$3 AND m.state='active' AND ((c.kind='personal' AND dc.personal_projects_enabled AND c.owner_principal_id=$3 AND m.role='owner') OR (COALESCE(c.kind,'organisation')<>'personal' AND (dc.multi_organisation_enabled OR dc.primary_workspace_id=w.workspace_id) AND (c.kind='company' AND m.role IN ('owner','administrator','member') OR COALESCE(c.kind,'organisation')='organisation' AND m.role IN ('owner','administrator')))) FOR SHARE OF m,d)")
+        .bind(workspace_id).bind(&principal.deployment_id).bind(principal.principal_id.as_str()).fetch_one(&mut **tx).await?;
+    if !allowed {
+        return Err(V3StoreError::InvalidCapability);
+    }
+    Ok(())
+}
+
+fn main_layer(seed: &str) -> V3StoreResult<Layer> {
+    Layer::new(
+        LayerId::parse(format!("layer:{seed}:main")).map_err(bad)?,
+        SpaceId::parse(format!("space:{seed}")).map_err(bad)?,
+        "main",
+        LayerKind::Base,
+        LayerStatus::Active,
+        vec![],
+        LayerSettings::new(true, 1000).map_err(bad)?,
+        collaboration::now()?,
+        Metadata::empty(),
+    )
+    .map_err(bad)
+}
+
+fn owner_rules(principal: &PrincipalContext) -> SpacePolicyRules {
+    let actions = [
+        "space.bootstrap",
+        "object.plan_upload",
+        "object.complete_upload",
+        "object.plan_fetch",
+        "object.fetch",
+        "event.read",
+        "transaction.apply",
+        "policy.administer",
+        "audit.read_evidence",
+        "review.read",
+        "review.write",
+        "review.approve",
+        "proof.run",
+        "release.read",
+        "release.publish",
+        "release.revoke",
+    ];
+    SpacePolicyRules {
+        schema_version: SpacePolicyRulesVersion::V1,
+        rules: vec![SpacePolicyRule {
+            effect: RuleEffect::Allow,
+            principal_ids: vec![principal.principal_id.clone()],
+            actions: actions.map(str::to_owned).to_vec(),
+        }],
+    }
+}
+
 fn bad(error: impl std::fmt::Display) -> V3StoreError {
     V3StoreError::InvalidDescriptor(error.to_string())
 }

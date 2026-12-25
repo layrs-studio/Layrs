@@ -9,6 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 #[path = "transaction_policy_tests.rs"]
 mod tests;
 
+const MAX_POLICIES: usize = 32;
+const MAX_OBJECT_BYTES: usize = 1024 * 1024;
+const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Default)]
 pub(crate) struct PreparedPolicies {
     pub products: Vec<(ProductEnvelope, PreparedCasObject)>,
@@ -39,7 +43,12 @@ async fn object(
     if descriptor.kind != kind {
         return Err(V3StoreError::IdentityMismatch);
     }
-    read_canonical_object(repository.cas().as_ref(), &descriptor, 1024 * 1024).await
+    read_canonical_object(
+        repository.cas().as_ref(),
+        &descriptor,
+        MAX_OBJECT_BYTES as u64,
+    )
+    .await
 }
 
 async fn validate_product(
@@ -132,118 +141,173 @@ fn validate_predecessor(product: &ProductEnvelope, parent: &ProductEnvelope) -> 
     Ok(())
 }
 
-pub(crate) async fn prepare(
-    repository: &PgV3Repository,
-    request: &SyncTransactionRequest,
-) -> V3StoreResult<PreparedPolicies> {
-    let mut result = PreparedPolicies::default();
-    let mut overlay = BTreeMap::new();
-    let mut total = 0usize;
-    for product in request
-        .products
-        .iter()
-        .filter(|p| matches!(p, ProductEnvelope::Policy { .. }))
-    {
-        if result.products.len() >= 32 {
-            return Err(invalid());
-        }
-        let dependencies = validate_product(repository, &request.space_id, product).await?;
-        result.availability.extend(dependencies);
+/// A Policy without a predecessor, durable but not admitted yet.
+pub(crate) struct FirstVersion {
+    pub rules: PreparedCasObject,
+    pub product: (ProductEnvelope, PreparedCasObject),
+    pub entry: PolicyVersionEntry,
+}
+
+pub(crate) async fn first_version(
+    cas: &dyn CatalogedCas,
+    space: &SpaceId,
+    policy_id: PolicyId,
+    version_id: PolicyVersionId,
+    rules: &SpacePolicyRules,
+) -> V3StoreResult<FirstVersion> {
+    let bytes = serde_jcs::to_vec(rules).map_err(bad)?;
+    let rules_id = evidence_object_id(&bytes);
+    let rules = cas
+        .store_canonical(ObjectKind::Evidence, rules_id.clone(), bytes)
+        .await?;
+    let product = ProductEnvelope::Policy {
+        product_id: policy_id.clone(),
+        product_object_id: unset_object_id(),
+        depends_on_step_ids: vec![],
+        depends_on_product_ids: vec![],
+        previous_product_object_id: Nullable::null(),
+        record: PolicyRecord {
+            schema_version: PolicySchemaVersion::V1,
+            policy_id: policy_id.clone(),
+            version_id: version_id.clone(),
+            space_id: space.clone(),
+            rules_object_id: rules_id.clone(),
+            created_at: collaboration::now()?,
+        },
+    };
+    let product = product.identified().map_err(bad)?;
+    product.validate_v3().map_err(bad)?;
+    let id = product.object_id().clone();
+    let bytes = product.canonical_bytes().map_err(bad)?;
+    let object = cas
+        .store_canonical(ObjectKind::Product, id.clone(), bytes)
+        .await?;
+    Ok(FirstVersion {
+        rules,
+        product: (product, object),
+        entry: PolicyVersionEntry {
+            policy_id,
+            policy_version_id: version_id,
+            policy_product_object_id: id,
+            dependency_object_ids: vec![rules_id],
+        },
+    })
+}
+
+/// The set of `versions`, durable but not admitted yet.
+pub(crate) async fn policy_set(
+    cas: &dyn CatalogedCas,
+    space: &SpaceId,
+    mut versions: Vec<PolicyVersionEntry>,
+) -> V3StoreResult<(PolicySet, PreparedCasObject)> {
+    versions.sort_by(|a, b| a.policy_id.as_str().cmp(b.policy_id.as_str()));
+    if versions.len() > MAX_POLICIES {
+        return Err(V3StoreError::InvalidDescriptor(
+            "policy_member_limit".into(),
+        ));
+    }
+    let mut set = PolicySet {
+        schema_version: PolicySetSchemaVersion::V1,
+        policy_set_id: unset_object_id(),
+        space_id: space.clone(),
+        policy_versions: versions,
+    };
+    set.policy_set_id = set.computed_id().map_err(bad)?;
+    let bytes = serde_jcs::to_vec(&set).map_err(bad)?;
+    let object = cas
+        .store_canonical(ObjectKind::PolicySet, set.policy_set_id.clone(), bytes)
+        .await?;
+    Ok((set, object))
+}
+
+/// What a record holds until its identity is computed.
+pub(crate) fn unset_object_id() -> ObjectId {
+    ObjectId::parse(format!("blake3:{}", "0".repeat(64))).expect("typed ObjectId")
+}
+
+impl PreparedPolicies {
+    async fn validate(
+        &mut self,
+        repository: &PgV3Repository,
+        space: &SpaceId,
+        product: &ProductEnvelope,
+    ) -> V3StoreResult<Vec<ObjectId>> {
+        let dependencies = validate_product(repository, space, product).await?;
+        self.availability.extend(dependencies.iter().cloned());
         if let ProductEnvelope::Policy {
             previous_product_object_id,
             ..
         } = product
         {
-            result
-                .predecessors
+            self.predecessors
                 .extend(previous_product_object_id.as_ref().cloned());
         }
+        Ok(dependencies)
+    }
+
+    /// The Product of a set entry: one of this request, or a stored one, which
+    /// is admitted with the set.
+    async fn entry_product(
+        &mut self,
+        repository: &PgV3Repository,
+        space: &SpaceId,
+        id: &ObjectId,
+        total: &mut usize,
+    ) -> V3StoreResult<ProductEnvelope> {
+        if let Some((product, _)) = self.products.iter().find(|(p, _)| p.object_id() == id) {
+            return Ok(product.clone());
+        }
+        let descriptor = load_space_descriptor(repository.pool(), space, id).await?;
+        let bytes = object(repository, space, id, ObjectKind::Product).await?;
+        *total += bytes.len();
+        if *total > MAX_REQUEST_BYTES {
+            return Err(invalid());
+        }
+        let product: ProductEnvelope = serde_json::from_slice(&bytes).map_err(bad)?;
+        if product.object_id() != id {
+            return Err(V3StoreError::IdentityMismatch);
+        }
+        self.availability.insert(id.clone());
+        let prepared = repository.cas().verify_existing(&descriptor).await?;
+        self.products.push((product.clone(), prepared));
+        Ok(product)
+    }
+}
+
+pub(crate) async fn prepare(
+    repository: &PgV3Repository,
+    request: &SyncTransactionRequest,
+) -> V3StoreResult<PreparedPolicies> {
+    let space = &request.space_id;
+    let mut result = PreparedPolicies::default();
+    let mut total = 0usize;
+    for product in &request.products {
+        if !matches!(product, ProductEnvelope::Policy { .. }) {
+            continue;
+        }
+        if result.products.len() >= MAX_POLICIES {
+            return Err(invalid());
+        }
+        result.validate(repository, space, product).await?;
         let bytes = product.canonical_bytes().map_err(bad)?;
         total += bytes.len();
-        if bytes.len() > 1024 * 1024 || total > 8 * 1024 * 1024 {
+        if bytes.len() > MAX_OBJECT_BYTES || total > MAX_REQUEST_BYTES {
             return Err(invalid());
         }
         let prepared = repository
             .cas()
             .store_canonical(ObjectKind::Product, product.object_id().clone(), bytes)
             .await?;
-        overlay.insert(product.object_id().clone(), product.clone());
         result.products.push((product.clone(), prepared));
     }
     if let Some(mutation) = &request.policy_root_mutation {
-        let set: PolicySet = match &mutation.proposed_policy_set {
-            ProposedPolicySet::Inline { policy_set } => policy_set.clone(),
-            ProposedPolicySet::Stored { policy_set_id } => {
-                let bytes = object(
-                    repository,
-                    &request.space_id,
-                    policy_set_id,
-                    ObjectKind::PolicySet,
-                )
-                .await?;
-                let value: PolicySet = serde_json::from_slice(&bytes).map_err(bad)?;
-                if value.policy_set_id != *policy_set_id {
-                    return Err(V3StoreError::IdentityMismatch);
-                }
-                result.availability.insert(policy_set_id.clone());
-                value
-            }
-        };
-        set.validate_v3().map_err(bad)?;
-        if set.space_id != request.space_id
-            || set.computed_id().map_err(bad)? != set.policy_set_id
-            || set.policy_versions.len() > 32
-        {
-            return Err(invalid());
-        }
+        let set = proposed_set(repository, space, mutation, &mut result).await?;
         for entry in &set.policy_versions {
-            let product = match overlay.get(&entry.policy_product_object_id) {
-                Some(product) => product.clone(),
-                None => {
-                    let bytes = object(
-                        repository,
-                        &request.space_id,
-                        &entry.policy_product_object_id,
-                        ObjectKind::Product,
-                    )
-                    .await?;
-                    total += bytes.len();
-                    if total > 8 * 1024 * 1024 {
-                        return Err(invalid());
-                    }
-                    let product: ProductEnvelope = serde_json::from_slice(&bytes).map_err(bad)?;
-                    if product.object_id() != &entry.policy_product_object_id {
-                        return Err(V3StoreError::IdentityMismatch);
-                    }
-                    result
-                        .availability
-                        .insert(entry.policy_product_object_id.clone());
-                    // Uploaded Products must also become admitted immutable policy records.
-                    let prepared = repository
-                        .cas()
-                        .verify_existing(
-                            &load_space_descriptor(
-                                repository.pool(),
-                                &request.space_id,
-                                &entry.policy_product_object_id,
-                            )
-                            .await?,
-                        )
-                        .await?;
-                    result.products.push((product.clone(), prepared));
-                    product
-                }
-            };
-            let dependencies = validate_product(repository, &request.space_id, &product).await?;
-            if let ProductEnvelope::Policy {
-                previous_product_object_id,
-                ..
-            } = &product
-            {
-                result
-                    .predecessors
-                    .extend(previous_product_object_id.as_ref().cloned());
-            }
+            let id = &entry.policy_product_object_id;
+            let product = result
+                .entry_product(repository, space, id, &mut total)
+                .await?;
+            let dependencies = result.validate(repository, space, &product).await?;
             let ProductEnvelope::Policy { record, .. } = &product else {
                 return Err(invalid());
             };
@@ -253,10 +317,9 @@ pub(crate) async fn prepare(
             {
                 return Err(invalid());
             }
-            result.availability.extend(dependencies);
         }
         let bytes = serde_jcs::to_vec(&set).map_err(bad)?;
-        if bytes.len() > 1024 * 1024 {
+        if bytes.len() > MAX_OBJECT_BYTES {
             return Err(invalid());
         }
         let prepared = repository
@@ -265,13 +328,38 @@ pub(crate) async fn prepare(
             .await?;
         result.proposed = Some((set, prepared));
     }
-    result
-        .products
-        .sort_by(|a, b| a.0.object_id().cmp(b.0.object_id()));
-    result
-        .products
-        .dedup_by(|a, b| a.0.object_id() == b.0.object_id());
+    let products = &mut result.products;
+    products.sort_by(|a, b| a.0.object_id().cmp(b.0.object_id()));
+    products.dedup_by(|a, b| a.0.object_id() == b.0.object_id());
     Ok(result)
+}
+
+async fn proposed_set(
+    repository: &PgV3Repository,
+    space: &SpaceId,
+    mutation: &PolicyRootMutation,
+    result: &mut PreparedPolicies,
+) -> V3StoreResult<PolicySet> {
+    let set = match &mutation.proposed_policy_set {
+        ProposedPolicySet::Inline { policy_set } => policy_set.clone(),
+        ProposedPolicySet::Stored { policy_set_id } => {
+            let bytes = object(repository, space, policy_set_id, ObjectKind::PolicySet).await?;
+            let set: PolicySet = serde_json::from_slice(&bytes).map_err(bad)?;
+            if set.policy_set_id != *policy_set_id {
+                return Err(V3StoreError::IdentityMismatch);
+            }
+            result.availability.insert(policy_set_id.clone());
+            set
+        }
+    };
+    set.validate_v3().map_err(bad)?;
+    if set.space_id != *space
+        || set.computed_id().map_err(bad)? != set.policy_set_id
+        || set.policy_versions.len() > MAX_POLICIES
+    {
+        return Err(invalid());
+    }
+    Ok(set)
 }
 
 pub(crate) async fn recheck(
@@ -387,4 +475,25 @@ pub(crate) async fn install(
     }
     accepted.sort();
     Ok(accepted)
+}
+
+/// Puts the Space under an admitted `set`, from `epoch` on.
+pub(crate) async fn set_root(
+    tx: &mut Transaction<'_, Postgres>,
+    space: &SpaceId,
+    epoch: u64,
+    set: &ObjectId,
+) -> V3StoreResult<()> {
+    let epoch = i64_from_u64(epoch)?;
+    sqlx::query("INSERT INTO policy_root_history(space_id,authorization_epoch,policy_set_id) VALUES($1,$2,$3)")
+        .bind(space.as_str()).bind(epoch).bind(set.as_str()).execute(&mut **tx).await?;
+    sqlx::query(
+        "UPDATE spaces SET current_policy_set_id=$2,authorization_epoch=$3 WHERE space_id=$1",
+    )
+    .bind(space.as_str())
+    .bind(set.as_str())
+    .bind(epoch)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }

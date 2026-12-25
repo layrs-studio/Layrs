@@ -307,7 +307,7 @@ pub(crate) async fn install_layer_definitions(
     tx: &mut Transaction<'_, Postgres>,
     space: &SpaceId,
     products: &[PreparedProduct],
-    transaction: &TransactionId,
+    transaction: Option<&TransactionId>,
 ) -> V3StoreResult<()> {
     for product in products {
         if !product.existing {
@@ -316,7 +316,7 @@ pub(crate) async fn install_layer_definitions(
                     .bind(space.as_str())
                     .bind(product_id.as_str())
                     .bind(product.envelope.object_id().as_str())
-                    .bind(transaction.as_str())
+                    .bind(transaction.map(TransactionId::as_str))
                     .execute(&mut **tx)
                     .await?;
             }

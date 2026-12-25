@@ -43,7 +43,7 @@ impl PgTransactionStore {
         let canonical_jcs = commit.insert_receipt(prepared.content.is_ok()).await?;
         if let Ok(content) = &prepared.content {
             commit.record_candidate().await?;
-            let transaction = &commit.events.transaction_id;
+            let transaction = Some(&commit.events.transaction_id);
             install_layer_definitions(commit.tx, &request.space_id, &content.products, transaction)
                 .await?;
             commit.record_integration().await?;
@@ -343,8 +343,7 @@ impl<'a> Commit<'a, '_> {
         });
         if changed {
             let space = self.space();
-            sqlx::query("INSERT INTO policy_root_history(space_id,authorization_epoch,policy_set_id) VALUES($1,$2,$3)").bind(space.as_str()).bind(i64_from_u64(epoch)?).bind(set.policy_set_id.as_str()).execute(&mut **self.tx).await?;
-            sqlx::query("UPDATE spaces SET current_policy_set_id=$2,authorization_epoch=$3 WHERE space_id=$1").bind(space.as_str()).bind(set.policy_set_id.as_str()).bind(i64_from_u64(epoch)?).execute(&mut **self.tx).await?;
+            transaction_policy::set_root(self.tx, space, epoch, &set.policy_set_id).await?;
             let payload = PolicyRootChangedPayload {
                 mutation_id: mutation.mutation_id.clone(),
                 old_policy_set_id: old_policy_set.clone(),
@@ -476,7 +475,7 @@ impl<'a> Commit<'a, '_> {
     }
 }
 
-async fn insert_view(
+pub(crate) async fn insert_view(
     tx: &mut Transaction<'_, Postgres>,
     catalog: &PgCatalogStore,
     view: &RepositoryView,

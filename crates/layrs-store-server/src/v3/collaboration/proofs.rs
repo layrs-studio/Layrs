@@ -1,5 +1,6 @@
 use super::*;
 use crate::v3::transaction_plan::decided;
+use crate::v3::transaction_policy::unset_object_id;
 use layrs_core::scm::{LayerId, ProofId, StepId};
 use layrs_sync::v3::*;
 use types::{invalid, validate_key};
@@ -84,7 +85,7 @@ impl PgCollaborationStore {
         let (product, object) = self
             .product(ProductEnvelope::GateEvaluation {
                 product_id: evaluation_id.clone(),
-                product_object_id: placeholder()?,
+                product_object_id: unset_object_id(),
                 depends_on_step_ids: vec![step.clone()],
                 depends_on_product_ids: dependencies,
                 record: GateEvaluationRecord {
@@ -160,25 +161,13 @@ impl PgCollaborationStore {
     }
     async fn product(
         &self,
-        mut product: ProductEnvelope,
+        product: ProductEnvelope,
     ) -> V3StoreResult<(ProductEnvelope, PreparedCasObject)> {
-        let id = product.computed_object_id().map_err(bad)?;
-        match &mut product {
-            ProductEnvelope::Proof {
-                product_object_id, ..
-            }
-            | ProductEnvelope::GateDefinition {
-                product_object_id, ..
-            }
-            | ProductEnvelope::GateEvaluation {
-                product_object_id, ..
-            } => *product_object_id = id.clone(),
-            _ => return Err(invalid("unsupported_collaboration_product")),
-        }
+        let product = product.identified().map_err(bad)?;
         let object = self
             .prepare(
                 ObjectKind::Product,
-                id,
+                product.object_id().clone(),
                 product.canonical_bytes().map_err(bad)?,
             )
             .await?;
@@ -261,7 +250,7 @@ impl PgCollaborationStore {
         let (gate, gate_object) = self
             .product(ProductEnvelope::GateDefinition {
                 product_id: gate_id.clone(),
-                product_object_id: placeholder()?,
+                product_object_id: unset_object_id(),
                 depends_on_step_ids: vec![],
                 depends_on_product_ids: policies.iter().map(|(_, id)| id.clone()).collect(),
                 previous_product_object_id: Nullable::null(),
@@ -448,7 +437,7 @@ impl PgCollaborationStore {
         let (proof, object) = self
             .product(ProductEnvelope::Proof {
                 product_id: proof_id.clone(),
-                product_object_id: placeholder()?,
+                product_object_id: unset_object_id(),
                 depends_on_step_ids: vec![step.clone()],
                 depends_on_product_ids: policies.iter().map(|(_, id)| id.clone()).collect(),
                 record: ProofRecord {
@@ -491,7 +480,4 @@ impl PgCollaborationStore {
             serde_json::json!({"runId":run,"proofObjectId":object.descriptor.object_id,"outcome":request.outcome}),
         )
     }
-}
-fn placeholder() -> V3StoreResult<ObjectId> {
-    parse(format!("blake3:{}", "0".repeat(64)))
 }
