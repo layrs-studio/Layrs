@@ -1,15 +1,13 @@
 //! Explicit Store-local declarations, never remote authentication credentials.
 use super::{NativeStoreExclusive, NativeStoreOpen};
-use crate::layout::{
-    create_new_file_no_follow, open_read_no_follow, reject_reparse_components, sync_directory,
-};
+use crate::layout::{open_read_no_follow, reject_reparse_components};
 use layrs_core::scm::{ActorId, DeviceId, StoreId, canonical_json};
 use layrs_store::scm::{Result, StoreError};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Read, Write},
+    io::Read,
     path::Path,
 };
 
@@ -136,27 +134,7 @@ pub fn configure_local_identity(
         return Err(invalid("local identity registry exceeds byte limit"));
     }
     let parent = store.layout().metadata_dir();
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| invalid("identity clock unavailable"))?
-        .as_nanos();
-    let temporary = parent.join(format!(
-        ".local-identities-{}-{nonce}.tmp",
-        std::process::id()
-    ));
-    let path = parent.join(FILE);
-    let result = (|| -> std::io::Result<()> {
-        let mut file = create_new_file_no_follow(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        sync_directory(parent)?;
-        super::format::atomic_replace(&temporary, &path)?;
-        sync_directory(parent)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result.map_err(io_error)?;
+    super::durable_file::replace(parent, FILE, &bytes).map_err(io_error)?;
     Ok(identity)
 }
 fn validate_name(name: &str) -> Result<()> {

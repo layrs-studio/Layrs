@@ -1,7 +1,7 @@
 //! The packs consolidation leaves out: those it could not copy (damaged
 //! records, malformed bitmaps).
 use super::super::cas::{RegisteredCatalog, check_bitmap};
-use super::super::{NativeStoreExclusive, sqlite};
+use super::super::{NativeStoreExclusive, durable_file, sqlite};
 use super::notes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -50,7 +50,7 @@ pub(super) fn remember(
         .filter(|(position, name)| damaged.contains(position) || before.contains(*name))
         .map(|(_, name)| format!("{name}\n"))
         .collect();
-    let _ = notes::write(metadata, NOTE, &String::from_iter(text));
+    let _ = durable_file::replace(metadata, NOTE, String::from_iter(text).as_bytes());
 }
 
 /// The `candidates` (positions in `catalog`) one of whose admission bitmaps

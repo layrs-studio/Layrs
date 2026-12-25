@@ -133,14 +133,7 @@ pub fn retire_worktree(
     }
     let bytes =
         serde_json::to_vec(&retired.into_iter().collect::<Vec<_>>()).map_err(io::Error::other)?;
-    let staged = metadata.join(format!(".{RETIRED}.{}.tmp", std::process::id()));
-    {
-        let mut file = fs::File::create(&staged)?;
-        io::Write::write_all(&mut file, &bytes)?;
-        file.sync_all()?;
-    }
-    crate::rename(&staged, &metadata.join(RETIRED))?;
-    PinnedDirectory::open(&metadata)?.sync()?;
+    super::durable_file::replace(&metadata, RETIRED, &bytes)?;
     drop(store);
     Ok(())
 }

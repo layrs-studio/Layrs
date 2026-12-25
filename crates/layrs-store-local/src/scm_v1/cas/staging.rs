@@ -10,7 +10,7 @@ static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub(super) const PUBLICATION_MOVES: bool = cfg!(windows);
 
 /// A name no other staging file has.
-pub(super) fn staging_name() -> String {
+pub(crate) fn staging_name() -> String {
     let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

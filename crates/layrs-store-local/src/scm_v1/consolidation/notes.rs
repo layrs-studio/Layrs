@@ -1,6 +1,7 @@
 //! Small text files under `metadata/`: what consolidation and maintenance
 //! remember between sessions. They only ever leave work out or put it off.
-use std::io::{self, Read, Write};
+use crate::scm_v1::durable_file;
+use std::io::Read;
 use std::path::Path;
 
 /// The most bytes a note may hold.
@@ -22,23 +23,6 @@ pub(super) fn read(metadata: &Path, name: &str) -> Option<String> {
     let mut text = String::new();
     file.take(MAX_BYTES + 1).read_to_string(&mut text).ok()?;
     (text.len() as u64 <= MAX_BYTES).then_some(text)
-}
-
-/// Replaces a note, durably, with a new file renamed over it: whatever the
-/// entry was (a link included), it is replaced, never written through.
-pub(super) fn write(metadata: &Path, name: &str, text: &str) -> io::Result<()> {
-    let staged = metadata.join(format!(".{name}.{}.tmp", std::process::id()));
-    let mut file = crate::layout::create_new_file_no_follow(&staged)?;
-    let written = file
-        .write_all(text.as_bytes())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    written
-        .and_then(|()| super::super::format::atomic_replace(&staged, &metadata.join(name)))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&staged);
-        })?;
-    crate::layout::sync_directory(metadata)
 }
 
 /// The note counting the general failures in a row of one kind of work: their
@@ -66,7 +50,7 @@ impl Failures<'_> {
             Err(message) => {
                 let count = self.last().map_or(0, |(count, _)| count) + 1;
                 let text = format!("{count} {}\n{message}\n", now_ms());
-                let _ = write(self.metadata, self.name, &text);
+                let _ = durable_file::replace(self.metadata, self.name, text.as_bytes());
             }
         }
     }

@@ -2,7 +2,9 @@
 //! random key order, as `git gc` repacks refs.
 use super::super::acquisition::{SHORT_WAIT, acquire_unless_busy};
 use super::super::forced::forced;
-use super::super::{NativeStoreExclusive, NativeStoreInspection, format, open_exclusive, sqlite};
+use super::super::{
+    NativeStoreExclusive, NativeStoreInspection, durable_file, format, open_exclusive, sqlite,
+};
 use super::notes::{self, Failures};
 use std::path::Path;
 
@@ -125,12 +127,9 @@ fn rewrite(
     if outcome != MetadataRewrite::NotDue {
         // Without it the next pass would rewrite again: its failure is the
         // rewrite's.
-        notes::write(
-            layout.metadata_dir(),
-            REWRITTEN_NOTE,
-            &format!("{before}\n"),
-        )
-        .map_err(|error| format!("record the metadata rewrite: {error}"))?;
+        let note = format!("{before}\n");
+        durable_file::replace(layout.metadata_dir(), REWRITTEN_NOTE, note.as_bytes())
+            .map_err(|error| format!("record the metadata rewrite: {error}"))?;
     }
     Ok(outcome)
 }

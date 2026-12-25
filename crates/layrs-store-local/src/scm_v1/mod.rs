@@ -14,6 +14,7 @@ mod checkout_paths;
 pub mod compaction;
 mod consolidation;
 mod derived_cache;
+mod durable_file;
 mod entity_tables;
 mod forced;
 mod format;

@@ -75,6 +75,7 @@ pub(crate) use pack::{
 };
 pub(crate) use paths::{kind_name, parse_kind, valid_object_id};
 pub use put_ordered::{InstallOutcome, PutItem};
+pub(crate) use staging::staging_name;
 pub use writer::NativeCasWriter;
 
 const OBJECTS_DIR: &str = "objects";
