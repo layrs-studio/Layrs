@@ -90,15 +90,13 @@ impl ProjectionStore {
         source: &RestoreSource,
     ) -> Result<RestorePreview> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            access.with_content(|c, scope| database::require_mutable_with_scope(c, self, scope))?;
-            let state = database::current(&access.connection)?;
+        access.run(|c, held| {
+            database::require_mutable(c)?;
+            let state = database::current(c)?;
             if state.generation != expected_generation {
                 return Err(invalid("restore projection changed"));
             }
-            let preview =
-                access.with_content(|c, scope| preview(self, c, &state, source, Some(scope)))?;
-            access.verify()?;
+            let preview = preview(c, held, &state, source)?;
             Ok(preview)
         })
     }
@@ -193,19 +191,18 @@ fn validate_paths(
 }
 fn targets(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     source: &RestoreSource,
-    scope: Option<&format::Held>,
 ) -> Result<BTreeMap<RepoPath, Option<CapturedFile>>> {
     match source {
         RestoreSource::Version { version, paths } => {
-            offline::restore_targets_with_scope(c, store, version, paths, scope)
+            offline::restore_targets(c, held, version, paths)
         }
         RestoreSource::Capture { sequence, paths } => {
             if paths.is_empty() || paths.len() > 1024 {
                 return Err(invalid("restore requires1..1024 paths"));
             }
-            let patch = capture::storage::load_with_scope(c, store, *sequence, scope)?;
+            let patch = capture::storage::load(c, held, *sequence)?;
             let mut result = BTreeMap::new();
             for path in paths {
                 let change = patch
@@ -223,22 +220,21 @@ fn targets(
             Ok(result)
         }
         RestoreSource::Inverse { operation_id } => {
-            let journal = engine::history_with_scope(c, store, operation_id, scope)?
+            let journal = engine::history(c, held, operation_id)?
                 .ok_or_else(|| invalid("restore operation unknown"))?;
             Ok(journal.0.preview.before)
         }
     }
 }
 fn preview(
-    store: &ProjectionStore,
     c: &Connection,
+    held: &format::Held,
     state: &VersionedProjection,
     source: &RestoreSource,
-    scope: Option<&format::Held>,
 ) -> Result<RestorePreview> {
-    let after = targets(c, store, source, scope)?;
+    let after = targets(c, held, source)?;
     validate_paths(&state.snapshot, &after)?;
-    let scan = capture::scan::scan_with_scope(store, c, &state.snapshot, false, scope)?;
+    let scan = capture::scan::scan(c, held, &state.snapshot)?;
     let mut resulting = scan.files.clone();
     let mut before = BTreeMap::new();
     for (path, target) in &after {
@@ -250,7 +246,7 @@ fn preview(
         before.insert(path.clone(), old);
         resulting.insert(path.to_string(), target.clone());
         if let Some(file) = target {
-            capture::storage::file_manifest_with_scope(c, store, file, scope)?;
+            capture::storage::file_manifest(c, held, file)?;
         }
     }
     validate_paths(&state.snapshot, &before)?;
@@ -279,7 +275,7 @@ fn preview(
         return Err(invalid("restore would exceed capture budget"));
     }
     let mut value = RestorePreview {
-        destination: destination(store),
+        destination: destination(&held.store),
         operation_id: format!(
             "{}-{}",
             std::time::SystemTime::now()

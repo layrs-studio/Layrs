@@ -75,10 +75,10 @@ pub(super) fn install_selected(
 ) -> Result<VersionedProjection> {
     target.canonical_bytes()?;
     let access = format::access(store, SessionMode::Exclusive)?;
-    access.run(|access: &mut format::Access| -> Result<_> {
-        database::require_mutable(&access.connection)?;
-        let current = database::current(&access.connection)?;
-        let before_selection = selection::current(&access.connection)?;
+    access.run(|c, held| {
+        database::require_mutable(c)?;
+        let current = database::current(c)?;
+        let before_selection = selection::current(c)?;
         let after_selection = expanded.unwrap_or(&before_selection);
         if !after_selection.is_expansion_of(&before_selection) {
             return Err(invalid(
@@ -102,12 +102,17 @@ pub(super) fn install_selected(
         if paths.is_empty() && after_selection == &before_selection {
             return Ok(current);
         }
-        let root = PinnedDirectory::open(&store.root)?;
+        let root = PinnedDirectory::open(&held.store.root)?;
         for path in &paths {
-            files::destination_selected_absent(&root, &store.root, path, target.path_semantics)?;
+            files::destination_selected_absent(
+                &root,
+                &held.store.root,
+                path,
+                target.path_semantics,
+            )?;
         }
-        retention::require_no_staging(&access.connection, store)?;
-        let staging = PinnedDirectory::open(&store.root.join(".layrs"))?
+        retention::require_no_staging(c, held)?;
+        let staging = PinnedDirectory::open(&held.store.root.join(".layrs"))?
             .ensure_child("projection-staging".as_ref())?;
         let stage_directory = format!(
             "install-{}-{}",
@@ -117,7 +122,8 @@ pub(super) fn install_selected(
                 .as_nanos(),
             SERIAL.fetch_add(1, Ordering::Relaxed)
         );
-        let stage_path = store
+        let stage_path = held
+            .store
             .root
             .join(".layrs/projection-staging")
             .join(&stage_directory);
@@ -125,8 +131,8 @@ pub(super) fn install_selected(
         staging.sync()?;
         let stage = staging.open_child(stage_directory.as_ref())?;
         retention::track_directory(
-            &access.connection,
-            store,
+            c,
+            held,
             &format!("install:{}", shared::digest(target)?),
             &format!(".layrs/projection-staging/{stage_directory}"),
             &stage,
@@ -187,7 +193,7 @@ pub(super) fn install_selected(
         if bytes.len() > 64 * 1024 * 1024 {
             return Err(invalid("projection install journal exceeds64MiB"));
         }
-        access.verify()?;
+        held.validate(c)?;
         let retained = journal
             .files
             .iter()
@@ -198,22 +204,20 @@ pub(super) fn install_selected(
             })
             .collect::<Vec<_>>();
         retention::reserve(
-            &access.connection,
-            store,
+            c,
+            held,
             &format!("install:{}", shared::digest(target)?),
             &journal.expected_digest,
             &retained,
             bytes.len() as u64,
         )?;
-        let tx = access
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if store.marker.shared.is_some() {
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if held.store.marker.shared.is_some() {
             for (record, file) in journal.files.iter().zip(&retained) {
                 let pin = stage.open_file(record.stage_name.as_ref())?;
                 retention::retain_pinned(
                     &tx,
-                    store,
+                    held,
                     &pin,
                     file,
                     "install",
@@ -222,10 +226,10 @@ pub(super) fn install_selected(
             }
         }
         tx.execute("INSERT INTO projection_install VALUES(1,?1)", [bytes])?;
-        retention::accept_staging(&tx, store, &format!("install:{}", shared::digest(target)?))?;
+        retention::accept_staging(&tx, held, &format!("install:{}", shared::digest(target)?))?;
         tx.commit()?;
         faults.check(InstallPoint::JournalDurable)?;
-        finish(store, access, &journal, faults)
+        finish(c, held, &journal, faults)
     })
 }
 
@@ -274,11 +278,10 @@ fn validate_transition(
 }
 
 pub(in crate::projection) fn resume_with_access(
-    store: &ProjectionStore,
     access: format::Access,
 ) -> Result<VersionedProjection> {
-    access.run(|access: &mut format::Access| -> Result<_> {
-        let length: u64 = access.connection.query_row(
+    access.run(|c, held| {
+        let length: u64 = c.query_row(
             "SELECT length(payload) FROM projection_install WHERE singleton=1",
             [],
             |r| r.get(0),
@@ -286,7 +289,7 @@ pub(in crate::projection) fn resume_with_access(
         if length > 64 * 1024 * 1024 {
             return Err(invalid("installation journal exceeds limit"));
         }
-        let bytes: Vec<u8> = access.connection.query_row(
+        let bytes: Vec<u8> = c.query_row(
             "SELECT payload FROM projection_install WHERE singleton=1",
             [],
             |r| r.get(0),
@@ -295,24 +298,24 @@ pub(in crate::projection) fn resume_with_access(
         if layrs_core::scm::canonical_json(&journal).map_err(invalid)? != bytes {
             return Err(invalid("installation journal is not canonical"));
         }
-        finish(store, access, &journal, &NoInstallFaults)
+        finish(c, held, &journal, &NoInstallFaults)
     })
 }
 
 fn finish(
-    store: &ProjectionStore,
-    access: &mut format::Access,
+    c: &mut rusqlite::Connection,
+    held: &format::Held,
     journal: &Journal,
     faults: &dyn InstallFaults,
 ) -> Result<VersionedProjection> {
-    let conflicts: bool = access.connection.query_row(
+    let conflicts: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM projection_namespace_pending) OR EXISTS(SELECT 1 FROM projection_refresh_pending) OR EXISTS(SELECT 1 FROM projection_restore_pending) OR EXISTS(SELECT 1 FROM projection_publication_pending) OR EXISTS(SELECT 1 FROM projection_rebase_pending)",
         [], |r| r.get(0))?;
     if conflicts {
         return Err(invalid("another operation blocks installation recovery"));
     }
-    let current = database::current(&access.connection)?;
-    let before_selection = selection::current(&access.connection)?;
+    let current = database::current(c)?;
+    let before_selection = selection::current(c)?;
     let after_selection = journal.selection.as_ref().unwrap_or(&before_selection);
     if !after_selection.is_expansion_of(&before_selection) {
         return Err(invalid("installation cannot shrink selection"));
@@ -336,12 +339,13 @@ fn finish(
     {
         return Err(invalid("invalid installation journal paths"));
     }
-    let stage_path = store
+    let stage_path = held
+        .store
         .root
         .join(".layrs/projection-staging")
         .join(&journal.stage_directory);
     let stage = PinnedDirectory::open(&stage_path)?;
-    let root = PinnedDirectory::open(&store.root)?;
+    let root = PinnedDirectory::open(&held.store.root)?;
     let targets: std::collections::BTreeMap<_, _> = journal
         .target
         .entries
@@ -375,13 +379,13 @@ fn finish(
                 files::verify_file(&staged, record)?;
                 files::destination_selected_absent(
                     &root,
-                    &store.root,
+                    &held.store.root,
                     path,
                     journal.target.path_semantics,
                 )?;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                files::verify_file(&store.root.join(path), record)?
+                files::verify_file(&held.store.root.join(path), record)?
             }
             Err(e) => return Err(e.into()),
         }
@@ -394,7 +398,7 @@ fn finish(
                 files::verify_file(&staged, record)?;
                 files::destination_selected_absent(
                     &root,
-                    &store.root,
+                    &held.store.root,
                     &record.path,
                     journal.target.path_semantics,
                 )?;
@@ -411,18 +415,20 @@ fn finish(
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
         }
-        files::verify_file(&store.root.join(&record.path), record)?;
+        files::verify_file(&held.store.root.join(&record.path), record)?;
         faults.check(InstallPoint::PathInstalled)?;
     }
     faults.check(InstallPoint::BeforeCommit)?;
     for record in &journal.files {
-        files::reject_aliases(&store.root, &record.path, journal.target.path_semantics)?;
-        files::verify_file(&store.root.join(&record.path), record)?;
+        files::reject_aliases(
+            &held.store.root,
+            &record.path,
+            journal.target.path_semantics,
+        )?;
+        files::verify_file(&held.store.root.join(&record.path), record)?;
     }
-    access.verify()?;
-    let tx = access
-        .connection
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    held.validate(c)?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let after = database::advance(&tx, &current, &journal.target)?;
     if after_selection != &before_selection {
         selection::insert(&tx, after.generation, after_selection)?;
@@ -430,15 +436,15 @@ fn finish(
     tx.execute("DELETE FROM projection_install WHERE singleton=1", [])?;
     retention::transfer(
         &tx,
-        store,
+        held,
         "install",
         &journal.stage_directory,
         "generation",
         &after.digest,
     )?;
-    retention::finish_budget(&tx, store)?;
+    retention::finish_budget(&tx, held)?;
     tx.commit()?;
     faults.check(InstallPoint::AfterCommit)?;
-    access.verify()?;
+    held.validate(c)?;
     Ok(after)
 }

@@ -2,12 +2,10 @@ use super::*;
 use rusqlite::{OptionalExtension, params};
 
 pub(in crate::projection) fn resume_with_access(
-    store: &ProjectionStore,
     access: format::Access,
 ) -> Result<VersionedProjection> {
-    access.run(|access: &mut format::Access| -> Result<_> {
-        let length: Option<u64> = access
-            .connection
+    access.run(|c, held| {
+        let length: Option<u64> = c
             .query_row(
                 "SELECT length(payload) FROM projection_refresh_pending WHERE singleton=1",
                 [],
@@ -15,14 +13,14 @@ pub(in crate::projection) fn resume_with_access(
             )
             .optional()?;
         let Some(length) = length else {
-            database::require_idle(&access.connection)?;
-            access.verify()?;
-            return database::current(&access.connection);
+            database::require_idle(c)?;
+            held.validate(c)?;
+            return database::current(c);
         };
         if length > 64 * 1024 * 1024 {
             return Err(invalid("refresh journal exceeds64MiB"));
         }
-        let bytes: Vec<u8> = access.connection.query_row(
+        let bytes: Vec<u8> = c.query_row(
             "SELECT payload FROM projection_refresh_pending WHERE singleton=1",
             [],
             |r| r.get(0),
@@ -31,26 +29,26 @@ pub(in crate::projection) fn resume_with_access(
         if encode(&journal)? != bytes {
             return Err(invalid("refresh journal is not canonical"));
         }
-        let current = validate(access, &journal)?;
+        let current = validate(c, &journal)?;
         if !journal.ready {
             // Only private staging may exist. No checkout operation precedes Ready.
             // Incomplete staged bytes are retained privately; retry supplies bytes again.
-            access.verify()?;
-            access.connection.execute(
+            held.validate(c)?;
+            c.execute(
                 "DELETE FROM projection_refresh_pending WHERE singleton=1",
                 [],
             )?;
             return Ok(current);
         }
-        finish(store, access, &journal, &NoRefreshFaults)
+        finish(c, held, &journal, &NoRefreshFaults)
     })
 }
 
-fn validate(access: &format::Access, journal: &Journal) -> Result<VersionedProjection> {
-    let current = database::current(&access.connection)?;
-    selection::verify_target(&access.connection, &journal.target)?;
+fn validate(c: &rusqlite::Connection, journal: &Journal) -> Result<VersionedProjection> {
+    let current = database::current(c)?;
+    selection::verify_target(c, &journal.target)?;
     validate_snapshot(&current, journal)?;
-    let other: bool = access.connection.query_row(
+    let other: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM projection_install) OR EXISTS(SELECT 1 FROM projection_namespace_pending) OR EXISTS(SELECT 1 FROM projection_publication_pending) OR EXISTS(SELECT 1 FROM projection_restore_pending) OR EXISTS(SELECT 1 FROM projection_rebase_pending)", [], |r| r.get(0))?;
     if other {
         return Err(invalid("another local operation blocks refresh recovery"));
@@ -132,23 +130,24 @@ pub(super) fn validate_snapshot(current: &VersionedProjection, journal: &Journal
 }
 
 pub(super) fn finish(
-    store: &ProjectionStore,
-    access: &mut format::Access,
+    c: &mut rusqlite::Connection,
+    held: &format::Held,
     journal: &Journal,
     faults: &dyn RefreshFaults,
 ) -> Result<VersionedProjection> {
-    let current = validate(access, journal)?;
+    let current = validate(c, journal)?;
     if !journal.ready {
         return Err(invalid("refresh staging incomplete"));
     }
-    let root = PinnedDirectory::open(&store.root)?;
-    let parent = PinnedDirectory::open(&store.root.join(".layrs"))?
+    let root = PinnedDirectory::open(&held.store.root)?;
+    let parent = PinnedDirectory::open(&held.store.root.join(".layrs"))?
         .ensure_private_child("projection-quarantine".as_ref())?;
     let directory = parent.ensure_private_child(journal.directory.as_ref())?;
     if Some(directory.identity_token()) != journal.directory_identity {
         return Err(invalid("refresh quarantine directory replaced"));
     }
-    let directory_path = store
+    let directory_path = held
+        .store
         .root
         .join(".layrs/projection-quarantine")
         .join(&journal.directory);
@@ -163,10 +162,14 @@ pub(super) fn finish(
         }
     }
     for record in &journal.new {
-        install::files::reject_aliases(&store.root, &record.path, journal.target.path_semantics)?;
+        install::files::reject_aliases(
+            &held.store.root,
+            &record.path,
+            journal.target.path_semantics,
+        )?;
         if files::present(&directory_path.join(&record.name))? {
             files::read_verify(&directory, &record.name, record)?;
-            files::destination(store, &record.path, &removed)?;
+            files::destination(&held.store, &record.path, &removed)?;
         } else {
             files::read_verify(&root, &record.path, record)?;
         }
@@ -183,14 +186,14 @@ pub(super) fn finish(
         }
         files::read_verify(&directory, &record.name, record)?;
         root.verify_path_identity()?;
-        access.verify()?;
+        held.validate(c)?;
         faults.check(RefreshPoint::PathQuarantined)?;
     }
     for record in &journal.new {
         if files::present(&directory_path.join(&record.name))? {
             install::files::destination_selected_absent(
                 &root,
-                &store.root,
+                &held.store.root,
                 &record.path,
                 journal.target.path_semantics,
             )?;
@@ -204,7 +207,7 @@ pub(super) fn finish(
         }
         files::read_verify(&root, &record.path, record)?;
         root.verify_path_identity()?;
-        access.verify()?;
+        held.validate(c)?;
         faults.check(RefreshPoint::PathInstalled)?;
     }
     faults.check(RefreshPoint::BeforeCommit)?;
@@ -216,7 +219,11 @@ pub(super) fn finish(
         }
     }
     for record in &journal.new {
-        install::files::reject_aliases(&store.root, &record.path, journal.target.path_semantics)?;
+        install::files::reject_aliases(
+            &held.store.root,
+            &record.path,
+            journal.target.path_semantics,
+        )?;
         files::read_verify(&root, &record.path, record)?;
     }
     // A revoked/deleted leaf must not have reappeared while other files moved.
@@ -225,15 +232,13 @@ pub(super) fn finish(
             .new
             .iter()
             .any(|r| r.path == *path || r.path.starts_with(&format!("{path}/")))
-            && files::present(&store.root.join(path))?
+            && files::present(&held.store.root.join(path))?
         {
             return Err(invalid("revoked path reappeared during refresh"));
         }
     }
-    access.verify()?;
-    let tx = access
-        .connection
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    held.validate(c)?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let after = database::advance(&tx, &current, &journal.target)?;
     tx.execute(
         "INSERT INTO projection_refresh_history VALUES(?1,?2)",
@@ -245,7 +250,7 @@ pub(super) fn finish(
     )?;
     retention::transfer(
         &tx,
-        store,
+        held,
         "refresh",
         &journal.directory,
         "generation",
@@ -256,15 +261,15 @@ pub(super) fn finish(
     // them without contaminating the new generation's base dependencies.
     retention::transfer(
         &tx,
-        store,
+        held,
         "refresh-old-base",
         &journal.directory,
         "generation",
         &current.digest,
     )?;
-    retention::finish_budget(&tx, store)?;
+    retention::finish_budget(&tx, held)?;
     tx.commit()?;
     faults.check(RefreshPoint::AfterCommit)?;
-    access.verify()?;
+    held.validate(c)?;
     Ok(after)
 }

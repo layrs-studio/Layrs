@@ -97,11 +97,11 @@ fn a_database_that_changed_its_schema_is_refused_by_the_operation_fence() {
         .connection
         .pragma_update(None, "user_version", NEWER)
         .unwrap();
-    refused("verify", NEWER, access.verify());
+    refused("verify", NEWER, access.held.validate(&access.connection));
     refused(
         "scan",
         NEWER,
-        crate::projection::capture::scan::scan(&store, &access.connection, &hydration().0, false),
+        crate::projection::capture::scan::scan(&access.connection, &access.held, &hydration().0),
     );
 }
 

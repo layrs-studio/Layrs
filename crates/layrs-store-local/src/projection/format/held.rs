@@ -22,7 +22,7 @@ impl Held {
         if root.to_str() != Some(marker.checkout_root.as_str()) {
             return Err(invalid("projection checkout root moved"));
         }
-        let family = shared::for_store_discovery(store)?;
+        let family = shared::for_store(store)?;
         let path = marker.metadata_path(root);
         let owner = StoreLock::acquire_existing(&path.join("layrs.lock"), mode).map_err(invalid)?;
         let held = Self {
@@ -82,17 +82,10 @@ impl Held {
         Ok(lease.registered_state(&self.store.marker)? == "ready")
     }
 
-    /// `store` is the checkout held, and `connection` its database.
-    pub(in crate::projection) fn validate(
-        &self,
-        connection: &Connection,
-        store: &ProjectionStore,
-    ) -> Result<()> {
-        if self.store != *store {
-            return Err(invalid("operation on another partial checkout"));
-        }
+    /// Nothing was replaced, and `c` still reads a schema this version knows.
+    pub(in crate::projection) fn validate(&self, c: &Connection) -> Result<()> {
         self.verify()?;
-        database::require_known_schema(connection)
+        database::require_known_schema(c)
     }
 
     fn require_accepted(&self, connection: &Connection) -> Result<()> {
@@ -110,12 +103,11 @@ impl Held {
         }
         let connection = self.connect(write)?;
         self.require_accepted(&connection)?;
-        let access = Access {
+        self.validate(&connection)?;
+        Ok(Access {
             connection,
             held: self,
-        };
-        access.verify()?;
-        Ok(access)
+        })
     }
 }
 
@@ -125,56 +117,14 @@ pub(in crate::projection) struct Access {
     pub held: Held,
 }
 impl Access {
-    /// Borrow the already-held owner and family together with the connection.
-    /// No authority is inferred from an arbitrary caller transaction.
-    pub(in crate::projection) fn with_content<T>(
-        &mut self,
+    /// Runs an operation on the checkout and its database. Every way out, early
+    /// errors after a commit included, closes the database before the locks go.
+    pub(in crate::projection) fn run<T>(
+        mut self,
         operation: impl FnOnce(&mut Connection, &Held) -> Result<T>,
     ) -> Result<T> {
-        self.verify()?;
-        operation(&mut self.connection, &self.held)
-    }
-
-    /// All operation paths, including early errors after COMMIT, end here.
-    /// The connection is positively closed before the owner/family scopes drop.
-    pub fn run<T>(mut self, operation: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let result = operation(&mut self);
-        let result = result.and_then(|value| self.verify().map(|_| value));
+        let result = operation(&mut self.connection, &self.held)
+            .and_then(|value| self.held.validate(&self.connection).map(|()| value));
         connection::finish(self.connection, result)
-    }
-
-    pub fn verify(&self) -> Result<()> {
-        self.held.verify()?;
-        database::require_known_schema(&self.connection)
-    }
-}
-
-/// The family of the content an operation reads: the one it holds already, or
-/// one leased for this read.
-#[allow(clippy::large_enum_variant)] // One short-lived value per operation.
-pub(in crate::projection) enum ContentFamily<'a> {
-    Borrowed(Option<&'a shared::Lease>),
-    Owned(Option<shared::Lease>),
-}
-impl ContentFamily<'_> {
-    pub(in crate::projection) fn as_ref(&self) -> Option<&shared::Lease> {
-        match self {
-            Self::Borrowed(lease) => *lease,
-            Self::Owned(lease) => lease.as_ref(),
-        }
-    }
-}
-
-pub(in crate::projection) fn content_family<'a>(
-    c: &Connection,
-    store: &ProjectionStore,
-    held: Option<&'a Held>,
-) -> Result<ContentFamily<'a>> {
-    if let Some(held) = held {
-        held.validate(c, store)?;
-        Ok(ContentFamily::Borrowed(held.family.as_ref()))
-    } else {
-        database::require_known_schema(c)?;
-        Ok(ContentFamily::Owned(shared::for_store(store)?))
     }
 }

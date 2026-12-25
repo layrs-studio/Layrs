@@ -4,10 +4,10 @@ use rusqlite::{OptionalExtension, params};
 
 pub(super) fn completed(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     preview: &RebasePreview,
 ) -> Result<Option<CapturedPatch>> {
-    let Some((journal, captured)) = record(c, store, &preview.operation_id)? else {
+    let Some((journal, captured)) = record(c, held, &preview.operation_id)? else {
         return Ok(None);
     };
     if journal.preview != *preview {
@@ -18,7 +18,7 @@ pub(super) fn completed(
 
 pub(super) fn completed_id(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     operation_id: &str,
 ) -> Result<Option<CapturedPatch>> {
     if operation_id.is_empty()
@@ -29,13 +29,10 @@ pub(super) fn completed_id(
     {
         return Err(invalid("invalid rebase operation identity"));
     }
-    Ok(record(c, store, operation_id)?.map(|(_, captured)| captured))
+    Ok(record(c, held, operation_id)?.map(|(_, captured)| captured))
 }
 
-pub(in crate::projection) fn verify_history(
-    c: &Connection,
-    store: &ProjectionStore,
-) -> Result<u64> {
+pub(in crate::projection) fn verify_history(c: &Connection, held: &format::Held) -> Result<u64> {
     let mut statement =
         c.prepare("SELECT operation_id FROM projection_rebase_history ORDER BY generation")?;
     let ids = statement
@@ -45,14 +42,14 @@ pub(in crate::projection) fn verify_history(
         return Err(invalid("rebase history exceeds validation budget"));
     }
     for id in &ids {
-        record(c, store, id)?.ok_or_else(|| invalid("rebase history disappeared"))?;
+        record(c, held, id)?.ok_or_else(|| invalid("rebase history disappeared"))?;
     }
     Ok(ids.len() as u64)
 }
 
 fn record(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     operation_id: &str,
 ) -> Result<Option<(Journal, CapturedPatch)>> {
     let row: Option<(u64,u64,u64)> = c.query_row(
@@ -119,7 +116,7 @@ fn record(
     {
         return Err(invalid("rebase resulting projection differs"));
     }
-    let old_capture = capture::storage::load(c, store, p.capture_sequence)?;
+    let old_capture = capture::storage::load(c, held, p.capture_sequence)?;
     if old_capture.projection_generation != p.projection_generation
         || old_capture.projection_digest != p.projection_digest
         || old_capture.digest != p.capture_digest
@@ -172,7 +169,7 @@ fn record(
         {
             return Err(invalid("rebase old witness differs"));
         }
-        capture::storage::file_manifest(c, store, file)?;
+        capture::storage::file_manifest(c, held, file)?;
     }
     for (index, (record, (path, file))) in journal.new.iter().zip(expected_new).enumerate() {
         if record.path != *path
@@ -183,7 +180,7 @@ fn record(
             return Err(invalid("rebase new witness differs"));
         }
     }
-    let captured = capture::storage::load(c, store, sequence)?;
+    let captured = capture::storage::load(c, held, sequence)?;
     if captured.projection_generation != generation
         || captured.projection_digest != next.0
         || captured.sequence

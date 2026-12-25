@@ -43,22 +43,21 @@ pub(super) fn apply(
         return Err(invalid("namespace preview digest mismatch"));
     }
     let access = format::access(store, SessionMode::Exclusive)?;
-    access.run(|access: &mut format::Access| -> Result<_> {
-        database::require_mutable(&access.connection)?;
-        if let Some(capture) = completed(&access.connection, store, expected, create_bytes)? {
+    access.run(|c, held| {
+        database::require_mutable(c)?;
+        if let Some(capture) = completed(c, held, expected, create_bytes)? {
             return Ok(capture);
         }
-        let state = database::current(&access.connection)?;
-        let mut actual = preview(store, &access.connection, &state, &expected.mutation)?;
+        let state = database::current(c)?;
+        let mut actual = preview(c, held, &state, &expected.mutation)?;
         actual.operation_id = expected.operation_id.clone();
         actual.digest = actual.computed_digest()?;
         if &actual != expected {
             return Err(invalid("namespace preview is stale"));
         }
-        retention::require_no_staging(&access.connection, store)?;
+        retention::require_no_staging(c, held)?;
         // Deterministic capture limits must fail before accepting a durable budget.
-        let scan =
-            super::super::capture::scan::scan(store, &access.connection, &state.snapshot, false)?;
+        let scan = super::super::capture::scan::scan(c, held, &state.snapshot)?;
         match (&expected.mutation, create_bytes) {
             (NamespaceMutation::Create { .. }, Some(bytes)) => {
                 let total: u64 = scan
@@ -102,7 +101,7 @@ pub(super) fn apply(
             }
             _ => return Err(invalid("namespace mutation content mismatch")),
         }
-        if store.marker.shared.is_some() {
+        if held.store.marker.shared.is_some() {
             let mut changes = std::collections::BTreeMap::new();
             match (&expected.mutation, create_bytes) {
                 (NamespaceMutation::Create { destination }, Some(bytes)) => {
@@ -128,25 +127,20 @@ pub(super) fn apply(
                 _ => return Err(invalid("namespace mutation content mismatch")),
             }
             retention::reserve_checkout(
-                &access.connection,
-                store,
+                c,
+                held,
                 &format!("namespace:{}", expected.operation_id),
                 &state.snapshot,
                 &changes,
             )?;
         }
-        let root = PinnedDirectory::open(&store.root)?;
+        let root = PinnedDirectory::open(&held.store.root)?;
         let (source_path, file) = match (&expected.mutation, create_bytes) {
             (NamespaceMutation::Create { .. }, Some(bytes)) => {
                 if bytes.len() > MAX_PATCH_BYTES {
                     return Err(invalid("create exceeds16MiB"));
                 }
-                let scan = super::super::capture::scan::scan(
-                    store,
-                    &access.connection,
-                    &state.snapshot,
-                    false,
-                )?;
+                let scan = super::super::capture::scan::scan(c, held, &state.snapshot)?;
                 let total: u64 = scan
                     .changes
                     .iter()
@@ -163,8 +157,8 @@ pub(super) fn apply(
                 let name = unique_id()?;
                 let mut file = staging.create_file(name.as_ref())?;
                 retention::track_file(
-                    &access.connection,
-                    store,
+                    c,
+                    held,
                     &format!("namespace:{}", expected.operation_id),
                     &format!(".layrs/namespace-staging/{name}"),
                     &file,
@@ -192,12 +186,7 @@ pub(super) fn apply(
                     .source_file
                     .clone()
                     .ok_or_else(|| invalid("missing move source descriptor"))?;
-                let scan = super::super::capture::scan::scan(
-                    store,
-                    &access.connection,
-                    &state.snapshot,
-                    false,
-                )?;
+                let scan = super::super::capture::scan::scan(c, held, &state.snapshot)?;
                 let remaining: Vec<_> = scan.changes.iter().filter(|c| &c.path != source).collect();
                 let total: u64 = remaining
                     .iter()
@@ -222,7 +211,7 @@ pub(super) fn apply(
                 ));
             }
         };
-        let identity = super::super::file::DatabasePin::open(&store.root.join(&source_path))?
+        let identity = super::super::file::DatabasePin::open(&held.store.root.join(&source_path))?
             .identity()
             .to_owned();
         let journal = Journal {
@@ -232,20 +221,18 @@ pub(super) fn apply(
             file,
             identity,
         };
-        verify_file(&root, &store.root, &journal.source_path, &journal)?;
+        verify_file(&root, &held.store.root, &journal.source_path, &journal)?;
         let bytes = canonical_json(&journal).map_err(invalid)?;
         if bytes.len() > 64 * 1024 {
             return Err(invalid("namespace journal exceeds64KiB"));
         }
-        access.verify()?;
-        let tx = access
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if store.marker.shared.is_some() {
+        held.validate(c)?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if held.store.marker.shared.is_some() {
             let pin = root.open_relative_file(Path::new(&journal.source_path))?;
             retention::retain_pinned(
                 &tx,
-                store,
+                held,
                 &pin,
                 &journal.file,
                 "namespace",
@@ -256,24 +243,21 @@ pub(super) fn apply(
             "INSERT INTO projection_namespace_pending VALUES(1,?1)",
             [bytes],
         )?;
-        retention::accept_staging(&tx, store, &format!("namespace:{}", expected.operation_id))?;
+        retention::accept_staging(&tx, held, &format!("namespace:{}", expected.operation_id))?;
         tx.commit()?;
         faults.check(NamespacePoint::JournalDurable)?;
-        finish(store, access, &journal, faults)
+        finish(c, held, &journal, faults)
     })
 }
-pub(in crate::projection) fn resume_with_access(
-    store: &ProjectionStore,
-    access: format::Access,
-) -> Result<CapturedPatch> {
-    access.run(|access: &mut format::Access| -> Result<_> {
-    let conflicts:bool=access.connection.query_row("SELECT EXISTS(SELECT 1 FROM projection_install) OR EXISTS(SELECT 1 FROM projection_publication_pending) OR EXISTS(SELECT 1 FROM projection_refresh_pending) OR EXISTS(SELECT 1 FROM projection_restore_pending) OR EXISTS(SELECT 1 FROM projection_rebase_pending)",[],|r|r.get(0))?;
+pub(in crate::projection) fn resume_with_access(access: format::Access) -> Result<CapturedPatch> {
+    access.run(|c, held| {
+    let conflicts:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM projection_install) OR EXISTS(SELECT 1 FROM projection_publication_pending) OR EXISTS(SELECT 1 FROM projection_refresh_pending) OR EXISTS(SELECT 1 FROM projection_restore_pending) OR EXISTS(SELECT 1 FROM projection_rebase_pending)",[],|r|r.get(0))?;
     if conflicts {
         return Err(invalid(
             "incompatible simultaneous projection recovery journals",
         ));
     }
-    let len: u64 = access.connection.query_row(
+    let len: u64 = c.query_row(
         "SELECT length(payload) FROM projection_namespace_pending WHERE singleton=1",
         [],
         |r| r.get(0),
@@ -281,14 +265,14 @@ pub(in crate::projection) fn resume_with_access(
     if len > 8 * 1024 * 1024 {
         return Err(invalid("namespace journal exceeds8MiB"));
     }
-    let bytes: Vec<u8> = access.connection.query_row(
+    let bytes: Vec<u8> = c.query_row(
         "SELECT payload FROM projection_namespace_pending WHERE singleton=1",
         [],
         |r| r.get(0),
     )?;
     let tag: SchemaTag = serde_json::from_slice(&bytes).map_err(invalid)?;
     if tag.schema_version == "layrs.projection-directory-move-journal.v1" {
-        return super::super::directory_move::resume_payload(store, access, &bytes);
+        return super::super::directory_move::resume_payload(c, held, &bytes);
     }
     if len > 64 * 1024 {
         return Err(invalid("namespace journal exceeds64KiB"));
@@ -297,16 +281,16 @@ pub(in crate::projection) fn resume_with_access(
     if canonical_json(&journal).map_err(invalid)? != bytes {
         return Err(invalid("namespace journal is not canonical"));
     }
-    finish(store, access, &journal, &NoNamespaceFaults)
+    finish(c, held, &journal, &NoNamespaceFaults)
     })
 }
 fn finish(
-    store: &ProjectionStore,
-    access: &mut format::Access,
+    c: &mut rusqlite::Connection,
+    held: &format::Held,
     journal: &Journal,
     faults: &dyn NamespaceFaults,
 ) -> Result<CapturedPatch> {
-    let state = database::current(&access.connection)?;
+    let state = database::current(c)?;
     let expected = &journal.preview;
     if journal.schema_version != "layrs.projection-namespace.v1"
         || expected.digest != expected.computed_digest()?
@@ -337,12 +321,12 @@ fn finish(
         }
         _ => return Err(invalid("namespace journal source mismatch")),
     }
-    let root = PinnedDirectory::open(&store.root)?;
+    let root = PinnedDirectory::open(&held.store.root)?;
     let destination = expected.mutation.destination().as_str();
-    match fs::symlink_metadata(store.root.join(&journal.source_path)) {
+    match fs::symlink_metadata(held.store.root.join(&journal.source_path)) {
         Ok(_) => {
-            let source = verify_file(&root, &store.root, &journal.source_path, journal)?;
-            super::super::install::files::destination_absent(&root, &store.root, destination)?;
+            let source = verify_file(&root, &held.store.root, &journal.source_path, journal)?;
+            super::super::install::files::destination_absent(&root, &held.store.root, destination)?;
             let (target_parent, target_name) = root.components_to_parent(Path::new(destination))?;
             if source.rename_to(&target_parent, &target_name)? {
                 return Err(invalid(
@@ -356,20 +340,17 @@ fn finish(
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
     }
-    verify_file(&root, &store.root, destination, journal)?;
+    verify_file(&root, &held.store.root, destination, journal)?;
     faults.check(NamespacePoint::PathApplied)?;
-    let first =
-        super::super::capture::scan::scan(store, &access.connection, &state.snapshot, false)?;
-    let scan = super::super::capture::scan::scan(store, &access.connection, &state.snapshot, true)?;
+    let first = super::super::capture::scan::scan(c, held, &state.snapshot)?;
+    let scan = super::super::capture::scan::scan(c, held, &state.snapshot)?;
     if first.files != scan.files {
         return Err(invalid("checkout changed during namespace finalization"));
     }
-    verify_file(&root, &store.root, destination, journal)?;
-    access.verify()?;
-    let tx = access
-        .connection
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let capture = super::super::capture::storage::persist_in_transaction(&tx, store, &state, scan)?;
+    verify_file(&root, &held.store.root, destination, journal)?;
+    held.validate(c)?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let capture = super::super::capture::storage::persist_in_transaction(&tx, held, &state, scan)?;
     let bytes = canonical_json(journal).map_err(invalid)?;
     tx.execute(
         "INSERT INTO projection_namespace_operations VALUES(?1,?2,?3)",
@@ -381,7 +362,7 @@ fn finish(
     )?;
     retention::transfer(
         &tx,
-        store,
+        held,
         "namespace",
         &expected.operation_id,
         "namespace-history",
@@ -390,7 +371,7 @@ fn finish(
     faults.check(NamespacePoint::BeforeCommit)?;
     tx.commit()?;
     faults.check(NamespacePoint::AfterCommit)?;
-    access.verify()?;
+    held.validate(c)?;
     Ok(capture)
 }
 fn verify_file(
@@ -425,7 +406,7 @@ fn verify_file(
 }
 fn completed(
     c: &rusqlite::Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     preview: &NamespacePreview,
     bytes: Option<&[u8]>,
 ) -> Result<Option<CapturedPatch>> {
@@ -458,14 +439,14 @@ fn completed(
         _ => return Err(invalid("namespace replay bytes differ")),
     }
     Ok(Some(super::super::capture::storage::load(
-        c, store, sequence,
+        c, held, sequence,
     )?))
 }
 
 /// Verify immutable namespace history without touching live checkout files.
 pub(in crate::projection) fn verify_history(
     c: &rusqlite::Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
 ) -> Result<u64> {
     let count: u64 = c.query_row(
         "SELECT COUNT(*) FROM projection_namespace_operations",
@@ -491,9 +472,7 @@ pub(in crate::projection) fn verify_history(
         )?;
         let tag: SchemaTag = serde_json::from_slice(&payload).map_err(invalid)?;
         if tag.schema_version == "layrs.projection-directory-move-journal.v1" {
-            super::super::directory_move::verify_history_record(
-                c, store, &key, sequence, &payload,
-            )?;
+            super::super::directory_move::verify_history_record(c, held, &key, sequence, &payload)?;
             continue;
         }
         if length > 64 * 1024 {
@@ -507,7 +486,7 @@ pub(in crate::projection) fn verify_history(
         {
             return Err(invalid("namespace history canonical identity mismatch"));
         }
-        let capture = super::super::capture::storage::load(c, store, sequence)?;
+        let capture = super::super::capture::storage::load(c, held, sequence)?;
         if capture.projection_generation != journal.preview.projection_generation
             || capture.projection_digest != journal.preview.projection_digest
         {

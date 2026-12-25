@@ -11,11 +11,8 @@ struct OwnedStage {
     identity: String,
     files: Option<Vec<String>>,
 }
-pub(in crate::projection) fn require_no_staging(
-    c: &Connection,
-    store: &ProjectionStore,
-) -> Result<()> {
-    if store.is_shared()
+pub(in crate::projection) fn require_no_staging(c: &Connection, held: &format::Held) -> Result<()> {
+    if held.store.is_shared()
         && c.query_row(
             "SELECT EXISTS(SELECT 1 FROM projection_prejournal)",
             [],
@@ -31,7 +28,7 @@ pub(in crate::projection) fn require_no_staging(
 
 pub(in crate::projection) fn track_directory(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     operation: &str,
     path: &str,
     directory: &PinnedDirectory,
@@ -39,7 +36,7 @@ pub(in crate::projection) fn track_directory(
 ) -> Result<()> {
     track(
         c,
-        store,
+        held,
         OwnedStage {
             operation: operation.into(),
             path: path.into(),
@@ -50,14 +47,14 @@ pub(in crate::projection) fn track_directory(
 }
 pub(in crate::projection) fn track_file(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     operation: &str,
     path: &str,
     file: &PinnedFile,
 ) -> Result<()> {
     track(
         c,
-        store,
+        held,
         OwnedStage {
             operation: operation.into(),
             path: path.into(),
@@ -100,8 +97,8 @@ fn validate(value: &OwnedStage) -> Result<()> {
     }
     Ok(())
 }
-fn track(c: &Connection, store: &ProjectionStore, value: OwnedStage) -> Result<()> {
-    if !store.is_shared() {
+fn track(c: &Connection, held: &format::Held, value: OwnedStage) -> Result<()> {
+    if !held.store.is_shared() {
         return Ok(());
     }
     validate(&value)?;
@@ -119,10 +116,10 @@ fn track(c: &Connection, store: &ProjectionStore, value: OwnedStage) -> Result<(
 }
 pub(in crate::projection) fn accept_staging(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     operation: &str,
 ) -> Result<()> {
-    if store.is_shared() {
+    if held.store.is_shared() {
         c.execute(
             "DELETE FROM projection_prejournal WHERE operation=?1",
             [operation],
@@ -130,7 +127,7 @@ pub(in crate::projection) fn accept_staging(
     }
     Ok(())
 }
-pub(super) fn cancel(c: &Connection, store: &ProjectionStore) -> Result<()> {
+pub(super) fn cancel(c: &Connection, held: &format::Held) -> Result<()> {
     let mut q=c.prepare("SELECT path,operation,digest,payload,state FROM projection_prejournal ORDER BY path LIMIT 1025")?;
     let rows = q
         .query_map([], |r| {
@@ -147,7 +144,7 @@ pub(super) fn cancel(c: &Connection, store: &ProjectionStore) -> Result<()> {
     if rows.len() > 1024 {
         return Err(invalid("too many prejournal staging records; retained"));
     }
-    let root = PinnedDirectory::open(&store.root)?;
+    let root = PinnedDirectory::open(&held.store.root)?;
     for (path, operation, digest, payload, state) in rows {
         let plan: OwnedStage = serde_json::from_slice(&payload).map_err(invalid)?;
         validate(&plan)?;
@@ -194,7 +191,7 @@ pub(super) fn cancel(c: &Connection, store: &ProjectionStore) -> Result<()> {
                     ));
                 }
                 let mut actual = Vec::new();
-                for item in fs::read_dir(store.root.join(&path))?.take(files.len() + 1) {
+                for item in fs::read_dir(held.store.root.join(&path))?.take(files.len() + 1) {
                     let file = item?.file_name();
                     if !files.iter().any(|n| file == std::ffi::OsStr::new(n)) {
                         return Err(invalid("unexpected entry in owned staging; retained"));

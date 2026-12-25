@@ -18,29 +18,14 @@ pub(in crate::projection) struct Scan {
 }
 
 pub(in crate::projection) fn scan(
-    store: &ProjectionStore,
     c: &rusqlite::Connection,
+    held: &format::Held,
     snapshot: &ProjectionSnapshot,
-    _retain: bool,
 ) -> Result<Scan> {
-    scan_with_scope(store, c, snapshot, _retain, None)
-}
-
-pub(in crate::projection) fn scan_with_scope(
-    store: &ProjectionStore,
-    c: &rusqlite::Connection,
-    snapshot: &ProjectionSnapshot,
-    _retain: bool,
-    scope: Option<&format::Held>,
-) -> Result<Scan> {
-    if let Some(scope) = scope {
-        scope.validate(c, store)?;
-    } else {
-        database::require_known_schema(c)?;
-    }
+    held.validate(c)?;
     let selection = super::super::selection::for_scan(c, snapshot)?;
-    let root = PinnedDirectory::open(&store.root)?;
-    let present = namespace(&root, &store.root, snapshot, &selection)?;
+    let root = PinnedDirectory::open(&held.store.root)?;
+    let present = namespace(&root, &held.store.root, snapshot, &selection)?;
     let mut result = Scan {
         files: BTreeMap::new(),
         changes: Vec::new(),
@@ -120,7 +105,7 @@ pub(in crate::projection) fn scan_with_scope(
         }
         result.files.insert(path.to_owned(), actual);
     }
-    if namespace(&root, &store.root, snapshot, &selection)? != present {
+    if namespace(&root, &held.store.root, snapshot, &selection)? != present {
         return Err(invalid("checkout namespace changed during capture"));
     }
     root.verify_path_identity()?;

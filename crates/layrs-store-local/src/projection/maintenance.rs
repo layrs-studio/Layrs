@@ -26,10 +26,9 @@ impl ProjectionStore {
     /// Check all immutable history. Does not alter or validate live checkout edits.
     pub fn fsck(&self) -> Result<ProjectionCheck> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-        database::require_idle(&access.connection)?;
-        let c = &access.connection;
-        retention::fsck(c, self)?;
+        access.run(|c, held| {
+        database::require_idle(c)?;
+        retention::fsck(c, held)?;
         let integrity: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         if integrity != "ok" {
             return Err(invalid("projection SQLite integrity failure"));
@@ -90,7 +89,7 @@ impl ProjectionStore {
         let mut completed_publications = 0;
         let mut shared_captured = std::collections::BTreeMap::new();
         for sequence in 1..=captures {
-            let patch = capture::storage::load(c, self, sequence)?;
+            let patch = capture::storage::load(c, held, sequence)?;
             if self.is_shared() {
                 for file in patch.changes.into_iter().filter_map(|v| v.replacement) {
                     if shared_captured
@@ -101,7 +100,7 @@ impl ProjectionStore {
                     }
                 }
             }
-            if publication::storage::completed_record(c, self, sequence)?.is_some() {
+            if publication::storage::completed_record(c, held, sequence)?.is_some() {
                 completed_publications += 1;
             }
         }
@@ -119,7 +118,7 @@ impl ProjectionStore {
                 executable: false,
                 bytes: len,
             };
-            capture::storage::file_manifest(c, self, &file)?;
+            capture::storage::file_manifest(c, held, &file)?;
             captured_files += 1;
             captured_bytes = captured_bytes
                 .checked_add(len)
@@ -132,13 +131,12 @@ impl ProjectionStore {
                     .ok_or_else(|| invalid("shared capture size overflow"))
             })?;
         }
-        let publication_pending = publication::storage::pending(c, self)?.is_some();
-        let namespace_operations = namespace::verify_history(c, self)?;
+        let publication_pending = publication::storage::pending(c, held)?.is_some();
+        let namespace_operations = namespace::verify_history(c, held)?;
         let refresh_operations = refresh::verify_history(c)?;
-        let restore_operations = restore::verify_history(c, self)?;
-        let rebase_operations = rebase::verify_history(c, self)?;
-        rebase_preview::verify(c, self)?;
-        access.verify()?;
+        let restore_operations = restore::verify_history(c, held)?;
+        let rebase_operations = rebase::verify_history(c, held)?;
+        rebase_preview::verify(c, held)?;
         Ok(ProjectionCheck {
             snapshots: count,
             captures,
@@ -163,9 +161,9 @@ impl ProjectionStore {
             return Err(invalid("capture history limit must be 1..100"));
         }
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-        access.with_content(|c, scope| database::require_idle_with_scope(c, self, scope))?;
-        let mut statement=access.connection.prepare(
+        access.run(|c, held| {
+        database::require_idle(c)?;
+        let mut statement=c.prepare(
             "SELECT sequence FROM projection_captures WHERE sequence<?1 ORDER BY sequence DESC LIMIT ?2")?;
         let sequences = statement
             .query_map(
@@ -178,12 +176,8 @@ impl ProjectionStore {
         let mut captures = Vec::new();
         drop(statement);
         for sequence in sequences.into_iter().take(usize::from(limit)) {
-            // Admitted provenance is interpreted only through the borrowed scope.
-            captures.push(access.with_content(|c, scope| {
-                capture::storage::load_with_scope(c, self, sequence, Some(scope))
-            })?);
+            captures.push(capture::storage::load(c, held, sequence)?);
         }
-        access.verify()?;
         Ok(ProjectionHistoryPage {
             captures,
             next_before,

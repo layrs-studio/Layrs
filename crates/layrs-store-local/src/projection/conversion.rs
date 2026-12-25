@@ -60,30 +60,28 @@ fn database_digest(file: &std::fs::File) -> Result<String> {
     Ok(hash.finalize().to_hex().to_string())
 }
 fn receipt(
-    source: &ProjectionStore,
-    access: &format::Access,
+    c: &Connection,
+    held: &format::Held,
     destination: ProjectionIdentity,
 ) -> Result<ConversionReceipt> {
+    let source = &held.store;
     require_unshared(source)?;
-    database::require_mutable(&access.connection)?;
-    let state = database::current(&access.connection)?;
-    let scan = capture::scan::scan(source, &access.connection, &state.snapshot, false)?;
-    let count: u64 =
-        access
-            .connection
-            .query_row("SELECT COUNT(*) FROM projection_captures", [], |r| r.get(0))?;
+    database::require_mutable(c)?;
+    let state = database::current(c)?;
+    let scan = capture::scan::scan(c, held, &state.snapshot)?;
+    let count: u64 = c.query_row("SELECT COUNT(*) FROM projection_captures", [], |r| r.get(0))?;
     let mut head = None;
     for n in 1..=count {
-        head = Some(capture::storage::load(&access.connection, source, n)?.digest);
+        head = Some(capture::storage::load(c, held, n)?.digest);
     }
     for n in 0..=state.generation {
-        offline::snapshot_at(&access.connection, n, None)?;
+        offline::snapshot_at(c, n, None)?;
     }
-    namespace::verify_history(&access.connection, source)?;
-    refresh::verify_history(&access.connection)?;
-    restore::verify_history(&access.connection, source)?;
-    rebase::verify_history(&access.connection, source)?;
-    let mut q=access.connection.prepare("SELECT sequence,request_digest,receipt_digest FROM projection_publications ORDER BY sequence")?;
+    namespace::verify_history(c, held)?;
+    refresh::verify_history(c)?;
+    restore::verify_history(c, held)?;
+    rebase::verify_history(c, held)?;
+    let mut q=c.prepare("SELECT sequence,request_digest,receipt_digest FROM projection_publications ORDER BY sequence")?;
     let rows = q
         .query_map([], |r| {
             Ok((
@@ -94,13 +92,13 @@ fn receipt(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for row in &rows {
-        publication::storage::completed_record(&access.connection, source, row.0)?;
+        publication::storage::completed_record(c, held, row.0)?;
     }
     Ok(ConversionReceipt {
         source_checkout: source.root.clone(),
         source_identity: source.identity().clone(),
         source_marker: source.marker.bytes()?,
-        source_database_digest: database_digest(&access.held.database.file)?,
+        source_database_digest: database_digest(&held.database.file)?,
         source_generation: state.generation,
         source_projection_digest: state.digest,
         imported_capture_count: count,
@@ -204,10 +202,10 @@ fn require_unshared(store: &ProjectionStore) -> Result<()> {
 }
 pub(super) fn validate_capture_identity(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     patch: &CapturedPatch,
 ) -> Result<()> {
-    if let Some(import) = provenance(c, store)? {
+    if let Some(import) = provenance(c, &held.store)? {
         if patch.sequence <= import.imported_capture_count {
             if patch.identity != import.source_identity
                 || patch.projection_generation > import.source_generation
@@ -217,29 +215,30 @@ pub(super) fn validate_capture_identity(
             return Ok(());
         }
     }
-    if patch.identity != *store.identity() {
+    if patch.identity != *held.store.identity() {
         return Err(invalid("capture Worktree identity mismatch"));
     }
     Ok(())
 }
-pub(super) fn imported(c: &Connection, store: &ProjectionStore, sequence: u64) -> Result<bool> {
-    Ok(provenance(c, store)?.is_some_and(|p| sequence > 0 && sequence <= p.imported_capture_count))
+pub(super) fn imported(c: &Connection, held: &format::Held, sequence: u64) -> Result<bool> {
+    Ok(provenance(c, &held.store)?
+        .is_some_and(|p| sequence > 0 && sequence <= p.imported_capture_count))
 }
 
 /// Connection-local dispatch also used by bounded SQL qualification. Physical
 /// access remains the caller's responsibility, including ordinary family gates.
 pub(super) fn imported_publication_record(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     sequence: u64,
 ) -> Result<Option<(ProjectionIdentity, CompletedPublication)>> {
-    let Some(p) = provenance(c, store)? else {
+    let Some(p) = provenance(c, &held.store)? else {
         return Ok(None);
     };
     if sequence == 0 || sequence > p.imported_capture_count {
         return Ok(None);
     }
-    Ok(publication::storage::completed_record(c, store, sequence)?
+    Ok(publication::storage::completed_record(c, held, sequence)?
         .map(|(v, _)| (p.source_identity, v)))
 }
 
@@ -252,17 +251,12 @@ impl ProjectionStore {
         let store = Self { root, marker };
         require_unshared(&store)?;
         let access = format::access(&store, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<()> {
-            database::require_mutable(&access.connection)?;
-            access.verify()
-        })?;
+        access.run(|c, _| database::require_mutable(c))?;
         Ok(store)
     }
     pub fn is_imported_capture(&self, sequence: u64) -> Result<bool> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            imported(&access.connection, self, sequence)
-        })
+        access.run(|c, held| imported(c, held, sequence))
     }
     pub fn require_publishable_capture(&self, sequence: u64) -> Result<()> {
         if self.is_imported_capture(sequence)? {
@@ -278,9 +272,7 @@ impl ProjectionStore {
         sequence: u64,
     ) -> Result<Option<(ProjectionIdentity, CompletedPublication)>> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            imported_publication_record(&access.connection, self, sequence)
-        })
+        access.run(|c, held| imported_publication_record(c, held, sequence))
     }
     pub fn convert_into_family(
         &self,
@@ -314,7 +306,7 @@ impl ProjectionStore {
             ));
         }
         let source_access = format::access(self, SessionMode::Exclusive)?;
-        source_access.run(|source_access: &mut format::Access| -> Result<_> {
+        source_access.run(|c, held| {
             let identity = ProjectionIdentity {
                 store_id: family.identity().store_id.clone(),
                 worktree_id,
@@ -322,9 +314,9 @@ impl ProjectionStore {
                 origin: family.identity().origin.clone(),
                 principal_id: family.identity().principal_id.clone(),
             };
-            let proof = receipt(self, source_access, identity.clone())?;
-            let initial = offline::snapshot_at(&source_access.connection, 0, None)?;
-            let selection = selection::at(&source_access.connection, 0)?;
+            let proof = receipt(c, held, identity.clone())?;
+            let initial = offline::snapshot_at(c, 0, None)?;
+            let selection = selection::at(c, 0)?;
             let target = format::create_shared(
                 &destination,
                 family,
@@ -335,7 +327,7 @@ impl ProjectionStore {
                 &NoCreationFaults,
             )?;
             faults.check(ConversionPoint::DestinationCreated)?;
-            convert(self, source_access, target, proof, faults)
+            convert(c, held, target, proof, faults)
         })
     }
     pub fn resume_conversion_into(
@@ -348,16 +340,16 @@ impl ProjectionStore {
             return Err(invalid("destination has no recognizable conversion intent"));
         }
         let source_access = format::access(self, SessionMode::Exclusive)?;
-        source_access.run(|source_access: &mut format::Access| -> Result<_> {
-            let proof = receipt(self, source_access, marker.identity.clone())?;
+        source_access.run(|c, held| {
+            let proof = receipt(c, held, marker.identity.clone())?;
             if marker.import_digest.as_deref() != Some(shared::digest(&proof)?.as_str()) {
                 return Err(invalid(
                     "conversion source changed; retained source and destination require inspection",
                 ));
             }
             convert(
-                self,
-                source_access,
+                c,
+                held,
                 ProjectionStore { root, marker },
                 proof,
                 &NoConversionFaults,
@@ -367,8 +359,8 @@ impl ProjectionStore {
 }
 
 fn convert(
-    source: &ProjectionStore,
-    source_access: &format::Access,
+    c: &Connection,
+    source: &format::Held,
     target: ProjectionStore,
     proof: ConversionReceipt,
     faults: &dyn ConversionFaults,
@@ -376,31 +368,29 @@ fn convert(
     let held = format::Held::open(&target, SessionMode::Exclusive)?;
     held.lease()?.registered_state(&target.marker)?;
     let mut conversion = Conversion {
-        connection: copy_database(source, source_access, &held, &proof)?,
+        connection: copy_database(c, source, &held, &proof)?,
         held,
+        source_connection: c,
         source,
-        source_access,
-        target,
         proof,
     };
     if conversion.is_accepted()? {
         // Private acceptance may have committed just before registry publication
         // or the caller's response failed. Never allocate or copy again here.
-        retention::fsck(&conversion.connection, &conversion.target)?;
+        retention::fsck(&conversion.connection, &conversion.held)?;
         return conversion.publish(&NoConversionFaults);
     }
     faults.check(ConversionPoint::DatabaseCopied)?;
-    let state = database::current(&source_access.connection)?;
-    let files =
-        capture::scan::scan(source, &source_access.connection, &state.snapshot, false)?.files;
+    let state = database::current(c)?;
+    let files = capture::scan::scan(c, source, &state.snapshot)?.files;
     let captured = conversion.captured()?;
     let reservation = conversion.reserve(&captured, &files)?;
     for file in &captured {
         conversion.install_captured(file, &reservation)?;
     }
     faults.check(ConversionPoint::ContentInstalled)?;
-    let from = PinnedDirectory::open(&source.root)?;
-    let to = PinnedDirectory::open(&conversion.target.root)?;
+    let from = PinnedDirectory::open(&source.store.root)?;
+    let to = PinnedDirectory::open(&conversion.held.store.root)?;
     for (path, file) in &files {
         if let Some(file) = file {
             let input = from.open_relative_file(Path::new(path))?;
@@ -418,12 +408,12 @@ fn convert(
 /// Makes the private database of the member `held`: the one of the source, with
 /// the member's identity and the `proof` of where it comes from.
 fn copy_database(
-    source: &ProjectionStore,
-    source_access: &format::Access,
+    source_connection: &Connection,
+    source: &format::Held,
     held: &format::Held,
     proof: &ConversionReceipt,
 ) -> Result<Connection> {
-    let target = &held.store;
+    let (source, target) = (&source.store, &held.store);
     let read = held.connect(false)?;
     // An interruption between the SQLite backup and the transaction that gives
     // the copy its own identity leaves an exact copy of the source: resumable.
@@ -442,7 +432,7 @@ fn copy_database(
             r.get::<_, bool>(0)
         })?;
     if !imported {
-        rusqlite::backup::Backup::new(&source_access.connection, &mut c)?.run_to_completion(
+        rusqlite::backup::Backup::new(source_connection, &mut c)?.run_to_completion(
             128,
             Duration::from_millis(1),
             None,
@@ -506,9 +496,8 @@ struct Conversion<'a> {
     // Closed before the locks are released.
     connection: Connection,
     held: format::Held,
-    source: &'a ProjectionStore,
-    source_access: &'a format::Access,
-    target: ProjectionStore,
+    source_connection: &'a Connection,
+    source: &'a format::Held,
     proof: ConversionReceipt,
 }
 impl Conversion<'_> {
@@ -522,7 +511,7 @@ impl Conversion<'_> {
 
     /// The contents the captures of the source keep.
     fn captured(&self) -> Result<Vec<CapturedFile>> {
-        let mut q = self.source_access.connection.prepare("SELECT file_id,SUM(length(bytes)) FROM projection_capture_chunks GROUP BY file_id ORDER BY file_id")?;
+        let mut q = self.source_connection.prepare("SELECT file_id,SUM(length(bytes)) FROM projection_capture_chunks GROUP BY file_id ORDER BY file_id")?;
         q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?
             .map(|row| {
                 let (id, bytes) = row?;
@@ -550,7 +539,7 @@ impl Conversion<'_> {
         let files: Vec<_> = captured.iter().chain(checkout).cloned().collect();
         retention::reserve(
             &self.connection,
-            &self.target,
+            &self.held,
             &format!("conversion:{}", shared::digest(&self.proof)?),
             &self.proof.checkout_digest,
             &files,
@@ -561,8 +550,7 @@ impl Conversion<'_> {
 
     fn install_captured(&mut self, file: &CapturedFile, reservation: &str) -> Result<()> {
         let mut spool = crate::private_spool_file()?;
-        let c = &self.source_access.connection;
-        capture::storage::stream_file(c, self.source, file, &mut spool)?;
+        capture::storage::stream_file(self.source_connection, self.source, file, &mut spool)?;
         let digest = self.proof.source_database_digest.clone();
         self.install(spool, file, reservation, "import", &digest)
     }
@@ -592,27 +580,27 @@ impl Conversion<'_> {
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        retention::accept_claim(&tx, &self.target, lease, kind, owner, &[manifest])?;
+        retention::accept_claim(&tx, &self.held, kind, owner, &[manifest])?;
         Ok(tx.commit()?)
     }
 
     /// The source did not change, and the copy is whole.
     fn verify_copy(&self, snapshot: &ProjectionSnapshot) -> Result<()> {
-        let (c, target, proof) = (&self.connection, &self.target, &self.proof);
+        let (c, held, proof) = (&self.connection, &self.held, &self.proof);
         let identity = proof.destination_identity.clone();
-        if receipt(self.source, self.source_access, identity)? != *proof {
+        if receipt(self.source_connection, self.source, identity)? != *proof {
             return Err(invalid(
                 "conversion source changed; destination remains unready",
             ));
         }
-        let copied = capture::scan::scan(target, c, snapshot, false)?.files;
+        let copied = capture::scan::scan(c, held, snapshot)?.files;
         if shared::digest(&copied)? != proof.checkout_digest {
             return Err(invalid("converted checkout differs from source witness"));
         }
-        retention::fsck(c, target)?;
+        retention::fsck(c, held)?;
         for sequence in 1..=proof.imported_capture_count {
-            capture::storage::load(c, target, sequence)?;
-            publication::storage::completed_record(c, target, sequence)?;
+            capture::storage::load(c, held, sequence)?;
+            publication::storage::completed_record(c, held, sequence)?;
         }
         Ok(())
     }
@@ -627,7 +615,7 @@ impl Conversion<'_> {
             "UPDATE projection_conversion SET ready=1 WHERE singleton=1",
             [],
         )?;
-        retention::finish_budget(&tx, &self.target)?;
+        retention::finish_budget(&tx, &self.held)?;
         Ok(tx.commit()?)
     }
 
@@ -636,20 +624,15 @@ impl Conversion<'_> {
         self,
         faults: &dyn ConversionFaults,
     ) -> Result<(ProjectionStore, ConversionReceipt)> {
-        self.held.lease()?.register(&self.target.marker, true)?;
+        self.held.lease()?.register(&self.held.store.marker, true)?;
         faults.check(ConversionPoint::ReadyRegistered)?;
-        retention::settle(&self.connection, &self.target)?;
-        self.source_access.verify()?;
-        let Self {
-            connection,
-            held,
-            target,
-            proof,
-            ..
-        } = self;
-        drop(connection);
-        drop(held);
-        Ok((ProjectionStore::open(&target.root)?, proof))
+        retention::settle(&self.connection, &self.held)?;
+        self.source.validate(self.source_connection)?;
+        let root = self.held.store.root.clone();
+        let proof = self.proof;
+        drop(self.connection);
+        drop(self.held);
+        Ok((ProjectionStore::open(root)?, proof))
     }
 }
 

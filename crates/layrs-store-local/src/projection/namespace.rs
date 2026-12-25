@@ -88,10 +88,10 @@ impl ProjectionStore {
             return Err(invalid("absence observation requires1..1024 paths"));
         }
         let access = format::access(self, SessionMode::Exclusive)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            database::require_mutable(&access.connection)?;
-            let current = database::current(&access.connection)?;
-            selection::check_paths(&access.connection, paths)?;
+        access.run(|c, held| {
+            database::require_mutable(c)?;
+            let current = database::current(c)?;
+            selection::check_paths(c, paths)?;
             if current.generation != expected_generation || current.digest != expected_digest {
                 return Err(invalid("absence observation projection changed"));
             }
@@ -129,13 +129,10 @@ impl ProjectionStore {
             if !changed {
                 return Ok(current);
             }
-            access.verify()?;
-            let tx = access
-                .connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            held.validate(c)?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let accepted = database::advance(&tx, &current, &next)?;
             tx.commit()?;
-            access.verify()?;
             Ok(accepted)
         })
     }
@@ -145,17 +142,16 @@ impl ProjectionStore {
         mutation: &NamespaceMutation,
     ) -> Result<NamespacePreview> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            database::require_mutable(&access.connection)?;
-            let state = database::current(&access.connection)?;
+        access.run(|c, held| {
+            database::require_mutable(c)?;
+            let state = database::current(c)?;
             if state.generation != expected_generation {
                 return Err(ProjectionStoreError::Stale {
                     expected: expected_generation,
                     actual: state.generation,
                 });
             }
-            let result = preview(self, &access.connection, &state, mutation)?;
-            access.verify()?;
+            let result = preview(c, held, &state, mutation)?;
             Ok(result)
         })
     }
@@ -216,15 +212,19 @@ fn validate_mutation(snapshot: &ProjectionSnapshot, mutation: &NamespaceMutation
     Ok(())
 }
 fn preview(
-    store: &ProjectionStore,
     c: &rusqlite::Connection,
+    held: &format::Held,
     state: &VersionedProjection,
     mutation: &NamespaceMutation,
 ) -> Result<NamespacePreview> {
     validate_mutation(&state.snapshot, mutation)?;
-    let root = PinnedDirectory::open(&store.root)?;
-    super::install::files::destination_absent(&root, &store.root, mutation.destination().as_str())?;
-    let scan = super::capture::scan::scan(store, c, &state.snapshot, false)?;
+    let root = PinnedDirectory::open(&held.store.root)?;
+    super::install::files::destination_absent(
+        &root,
+        &held.store.root,
+        mutation.destination().as_str(),
+    )?;
+    let scan = super::capture::scan::scan(c, held, &state.snapshot)?;
     let source_file = if let NamespaceMutation::Move { source, .. } = mutation {
         let file = scan
             .files

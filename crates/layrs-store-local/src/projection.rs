@@ -166,19 +166,17 @@ impl ProjectionStore {
     }
     pub fn state(&self) -> Result<VersionedProjection> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            access.with_content(|c, scope| database::require_idle_with_scope(c, self, scope))?;
-            let result = database::current(&access.connection)?;
-            access.verify()?;
-            Ok(result)
+        access.run(|c, _| {
+            database::require_idle(c)?;
+            database::current(c)
         })
     }
     /// Moves on to `next`, whatever the checkout holds.
     #[cfg(any(test, feature = "test-support"))]
     pub fn advance_generation(&self, next: &ProjectionSnapshot) -> Result<VersionedProjection> {
         let access = format::access(self, SessionMode::Exclusive)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            let tx = access.connection.transaction()?;
+        access.run(|c, _| {
+            let tx = c.transaction()?;
             let current = database::current(&tx)?;
             let after = database::advance(&tx, &current, next)?;
             tx.commit()?;

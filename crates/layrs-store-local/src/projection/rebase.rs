@@ -113,24 +113,16 @@ impl ProjectionStore {
         resolutions: &BTreeMap<RepoPath, Option<CapturedFile>>,
     ) -> Result<RebasePreview> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            database::require_mutable(&access.connection)?;
-            let current = database::current(&access.connection)?;
+        access.run(|c, held| {
+            database::require_mutable(c)?;
+            let current = database::current(c)?;
             if current.generation != expected_generation {
                 return Err(ProjectionStoreError::Stale {
                     expected: expected_generation,
                     actual: current.generation,
                 });
             }
-            let value = preview(
-                self,
-                &access.connection,
-                &current,
-                capture_sequence,
-                target,
-                resolutions,
-            )?;
-            access.verify()?;
+            let value = preview(c, held, &current, capture_sequence, target, resolutions)?;
             Ok(value)
         })
     }
@@ -153,17 +145,16 @@ impl ProjectionStore {
     /// Validate and return a durable completed result without reading live checkout files.
     pub fn completed_rebase(&self, operation_id: &str) -> Result<Option<CapturedPatch>> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            let result = history::completed_id(&access.connection, self, operation_id)?;
-            access.verify()?;
+        access.run(|c, held| {
+            let result = history::completed_id(c, held, operation_id)?;
             Ok(result)
         })
     }
 }
 
 fn preview(
-    store: &ProjectionStore,
     c: &Connection,
+    held: &format::Held,
     current: &VersionedProjection,
     capture_sequence: u64,
     target: &ProjectionSnapshot,
@@ -172,15 +163,15 @@ fn preview(
     selection::verify_target(c, target)?;
     validate_target(&current.snapshot, target, &selection::current(c)?)?;
     validate_resolutions(target, resolutions)?;
-    let scan = capture::scan::scan(store, c, &current.snapshot, false)?;
-    let captured = exact_current_capture(c, store, current, capture_sequence, &scan)?;
-    let root = PinnedDirectory::open(&store.root)?;
+    let scan = capture::scan::scan(c, held, &current.snapshot)?;
+    let captured = exact_current_capture(c, held, current, capture_sequence, &scan)?;
+    let root = PinnedDirectory::open(&held.store.root)?;
     let mut before = BTreeMap::new();
     let mut after = scan.files.clone();
     for (path, resolved) in resolutions {
         let actual = scan.files.get(path.as_str()).cloned().unwrap_or(None);
         if !scan.files.contains_key(path.as_str()) {
-            install::files::destination_absent(&root, &store.root, path.as_str())?;
+            install::files::destination_absent(&root, &held.store.root, path.as_str())?;
         }
         before.insert(path.clone(), actual);
         after.insert(path.to_string(), resolved.clone());
@@ -350,7 +341,7 @@ fn validate_after(
 }
 fn exact_current_capture(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     current: &VersionedProjection,
     sequence: u64,
     scan: &capture::scan::Scan,
@@ -362,7 +353,7 @@ fn exact_current_capture(
     if latest != Some(sequence) {
         return Err(invalid("rebase capture is not the latest"));
     }
-    let patch = capture::storage::load(c, store, sequence)?;
+    let patch = capture::storage::load(c, held, sequence)?;
     if patch.projection_generation != current.generation
         || patch.projection_digest != current.digest
         || patch.changes != scan.changes

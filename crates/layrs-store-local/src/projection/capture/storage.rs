@@ -13,92 +13,77 @@ use std::{
     path::Path,
 };
 
-pub(super) fn persist_with_scope(
+pub(super) fn persist(
     c: &mut Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     state: &VersionedProjection,
     scan: scan::Scan,
     faults: &dyn CaptureFaults,
-    scope: Option<&format::Held>,
 ) -> Result<CapturedPatch> {
-    validate_content_scope(c, store, scope)?;
+    held.validate(c)?;
     let files = scan
         .changes
         .iter()
         .filter_map(|v| v.replacement.clone())
         .collect::<Vec<_>>();
-    retention::reserve_with_scope(
+    retention::reserve(
         c,
-        store,
+        held,
         &format!("capture:{}", state.digest),
         &shared::digest(&scan.files)?,
         &files,
         0,
-        scope,
     )?;
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let patch = persist_in_transaction_with_scope(&tx, store, state, scan, scope)?;
+    let patch = persist_in_transaction(&tx, held, state, scan)?;
     faults.check(CapturePoint::BeforeCommit)?;
     tx.commit()?;
     faults.check(CapturePoint::AfterCommit)?;
     Ok(patch)
 }
+
 pub(in crate::projection) fn persist_in_transaction(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     state: &VersionedProjection,
     scan: scan::Scan,
 ) -> Result<CapturedPatch> {
-    persist_in_transaction_with_scope(c, store, state, scan, None)
-}
-
-pub(in crate::projection) fn persist_in_transaction_with_scope(
-    c: &Connection,
-    store: &ProjectionStore,
-    state: &VersionedProjection,
-    scan: scan::Scan,
-    scope: Option<&format::Held>,
-) -> Result<CapturedPatch> {
-    persist_transaction(c, store, state, scan, scope, true)
+    persist_transaction(c, held, state, scan, true)
 }
 
 /// A new restore operation must advance the capture frontier even when its
 /// file changes match the previous capture. Otherwise appending its receipt
 /// could change an already committed import's historical rowset. Content
 /// storage still deduplicates; replay of an existing restore returns earlier.
-pub(in crate::projection) fn persist_restore_in_transaction_with_scope(
+pub(in crate::projection) fn persist_restore_in_transaction(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     state: &VersionedProjection,
     scan: scan::Scan,
-    scope: Option<&format::Held>,
 ) -> Result<CapturedPatch> {
-    persist_transaction(c, store, state, scan, scope, false)
+    persist_transaction(c, held, state, scan, false)
 }
 
 fn persist_transaction(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     state: &VersionedProjection,
     scan: scan::Scan,
-    scope: Option<&format::Held>,
     reuse_previous: bool,
 ) -> Result<CapturedPatch> {
-    validate_content_scope(c, store, scope)?;
+    held.validate(c)?;
     let previous: Option<u64> =
         c.query_row("SELECT MAX(sequence) FROM projection_captures", [], |r| {
             r.get(0)
         })?;
-    let parent = previous
-        .map(|n| load_with_scope(c, store, n, scope))
-        .transpose()?;
+    let parent = previous.map(|n| load(c, held, n)).transpose()?;
     if let Some(previous) = &parent {
         if reuse_previous
-            && previous.identity == *store.identity()
+            && previous.identity == *held.store.identity()
             && previous.projection_digest == state.digest
             && previous.changes == scan.changes
         {
-            retention::finish_budget(c, store)?;
+            retention::finish_budget(c, held)?;
             return Ok(previous.clone());
         }
     }
@@ -113,7 +98,7 @@ fn persist_transaction(
         previous_patch_digest: parent.map(|p| p.digest),
         projection_generation: state.generation,
         projection_digest: state.digest.clone(),
-        identity: store.identity().clone(),
+        identity: held.store.identity().clone(),
         changes: scan.changes.clone(),
         digest: String::new(),
     };
@@ -124,52 +109,43 @@ fn persist_transaction(
     }
     for change in &patch.changes {
         if let Some(file) = &change.replacement {
-            persist_file(c, store, &change.path, file, scope)?;
+            persist_file(c, held, &change.path, file)?;
         }
     }
-    if scan::scan_with_scope(store, c, &state.snapshot, false, scope)?.files != scan.files {
+    if scan::scan(c, held, &state.snapshot)?.files != scan.files {
         return Err(invalid("checkout changed while storing partial capture"));
     }
     c.execute("INSERT INTO projection_captures(sequence,digest,projection_generation,payload) VALUES(?1,?2,?3,?4)",params![sequence,patch.digest,state.generation,payload])?;
-    retention::finish_budget(c, store)?;
+    retention::finish_budget(c, held)?;
     // Final validation sees the committed budget state before COMMIT, so the
     // transient WRITE/active exception cannot admit unreferenced claims.
     // Existing deduplicated bytes are also hashed before acknowledgement.
-    validate_with_bytes(c, store, &patch, true, scope)?;
+    validate_with_bytes(c, held, &patch, true)?;
     Ok(patch)
 }
+
 pub(in crate::projection) fn load(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     sequence: u64,
 ) -> Result<CapturedPatch> {
-    load_with_scope(c, store, sequence, None)
-}
-
-pub(in crate::projection) fn load_with_scope(
-    c: &Connection,
-    store: &ProjectionStore,
-    sequence: u64,
-    scope: Option<&format::Held>,
-) -> Result<CapturedPatch> {
-    load_inner(c, store, sequence, true, scope)
+    load_inner(c, held, sequence, true)
 }
 pub(in crate::projection) fn load_metadata(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     sequence: u64,
 ) -> Result<CapturedPatch> {
-    load_inner(c, store, sequence, false, None)
+    load_inner(c, held, sequence, false)
 }
 fn load_inner(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     sequence: u64,
     verify_bytes: bool,
-    scope: Option<&format::Held>,
 ) -> Result<CapturedPatch> {
     let patch = load_record(c, sequence)?;
-    validate_with_bytes(c, store, &patch, verify_bytes, scope)?;
+    validate_with_bytes(c, held, &patch, verify_bytes)?;
     Ok(patch)
 }
 
@@ -199,16 +175,15 @@ fn load_record(c: &Connection, sequence: u64) -> Result<CapturedPatch> {
 }
 fn validate_with_bytes(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     patch: &CapturedPatch,
     verify_bytes: bool,
-    scope: Option<&format::Held>,
 ) -> Result<()> {
     if verify_bytes {
-        validate_content_scope(c, store, scope)?;
+        held.validate(c)?;
     }
     validate_patch_header(patch)?;
-    conversion::validate_capture_identity(c, store, patch)?;
+    conversion::validate_capture_identity(c, held, patch)?;
     let prior: Option<String> = if patch.sequence == 1 {
         None
     } else {
@@ -227,22 +202,10 @@ fn validate_with_bytes(
     }
     validate_changes(patch, &snapshot, |file| {
         if verify_bytes {
-            file_manifest_with_scope(c, store, file, scope)?;
+            file_manifest(c, held, file)?;
         }
         Ok(())
     })
-}
-
-fn validate_content_scope(
-    c: &Connection,
-    store: &ProjectionStore,
-    scope: Option<&format::Held>,
-) -> Result<()> {
-    if let Some(scope) = scope {
-        scope.validate(c, store)
-    } else {
-        database::require_known_schema(c)
-    }
 }
 
 fn validate_patch_header(patch: &CapturedPatch) -> Result<()> {
@@ -336,15 +299,14 @@ fn validate_changes(
 }
 fn persist_file(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     path: &RepoPath,
     file: &CapturedFile,
-    scope: Option<&format::Held>,
 ) -> Result<()> {
-    let root = PinnedDirectory::open(&store.root)?;
+    let root = PinnedDirectory::open(&held.store.root)?;
     let (parent, name) = root.existing_parent(Path::new(path.as_str()))?;
     let pinned = parent.open_file(&name)?;
-    persist_pinned_file_with_scope(c, store, &pinned, file, scope)?;
+    persist_pinned_file(c, held, &pinned, file)?;
     parent.verify_path_identity()?;
     if !pinned.same_file(&parent.open_file(&name)?) {
         return Err(invalid("capture file replaced while storing"));
@@ -352,32 +314,22 @@ fn persist_file(
     root.verify_path_identity()?;
     Ok(())
 }
+
 pub(in crate::projection) fn persist_pinned_file(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     pinned: &PinnedFile,
     file: &CapturedFile,
 ) -> Result<()> {
-    persist_pinned_file_with_scope(c, store, pinned, file, None)
-}
-
-pub(in crate::projection) fn persist_pinned_file_with_scope(
-    c: &Connection,
-    store: &ProjectionStore,
-    pinned: &PinnedFile,
-    file: &CapturedFile,
-    scope: Option<&format::Held>,
-) -> Result<()> {
-    validate_content_scope(c, store, scope)?;
-    if store.marker.shared.is_some() {
-        return retention::retain_pinned_with_scope(
+    held.validate(c)?;
+    if held.store.marker.shared.is_some() {
+        return retention::retain_pinned(
             c,
-            store,
+            held,
             pinned,
             file,
             "captured-content",
             file.file_id.as_str(),
-            scope,
         );
     }
     let mut input = pinned.file();
@@ -429,7 +381,7 @@ pub(in crate::projection) fn persist_pinned_file_with_scope(
         return Err(invalid("capture file changed while storing"));
     }
     pinned.verify_parent()?;
-    file_manifest_with_scope(c, store, file, scope)?;
+    file_manifest(c, held, file)?;
     Ok(())
 }
 /// Visit the verified chunks of a stored file in order. An empty file has no
@@ -476,23 +428,15 @@ fn for_each_chunk(
     }
     Ok(())
 }
+
 pub(in crate::projection) fn file_manifest(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     file: &CapturedFile,
 ) -> Result<layrs_core::scm::FileManifest> {
-    file_manifest_with_scope(c, store, file, None)
-}
-
-pub(in crate::projection) fn file_manifest_with_scope(
-    c: &Connection,
-    store: &ProjectionStore,
-    file: &CapturedFile,
-    scope: Option<&format::Held>,
-) -> Result<layrs_core::scm::FileManifest> {
-    validate_content_scope(c, store, scope)?;
-    if store.marker.shared.is_some() {
-        return retention::manifest_with_scope(c, store, file, scope);
+    held.validate(c)?;
+    if held.store.marker.shared.is_some() {
+        return retention::manifest(c, held, file);
     }
     if file.bytes > MAX_CAPTURE_FILE_BYTES {
         return Err(invalid("capture file exceeds1GiB"));
@@ -517,25 +461,16 @@ pub(in crate::projection) fn file_manifest_with_scope(
     )
     .map_err(invalid)
 }
+
 pub(in crate::projection) fn stream_file(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     file: &CapturedFile,
     out: &mut dyn Write,
 ) -> Result<()> {
-    stream_file_with_scope(c, store, file, out, None)
-}
-
-pub(in crate::projection) fn stream_file_with_scope(
-    c: &Connection,
-    store: &ProjectionStore,
-    file: &CapturedFile,
-    out: &mut dyn Write,
-    scope: Option<&format::Held>,
-) -> Result<()> {
-    let manifest = file_manifest_with_scope(c, store, file, scope)?;
-    let family = format::content_family(c, store, scope)?;
-    if let Some(lease) = family.as_ref() {
+    let manifest = file_manifest(c, held, file)?;
+    held.validate(c)?;
+    if let Some(lease) = &held.family {
         return lease.stream(&manifest, out);
     }
     let mut verifier = manifest.verifier();
@@ -547,18 +482,17 @@ pub(in crate::projection) fn stream_file_with_scope(
     verifier.finish().map_err(invalid)?;
     Ok(())
 }
-pub(in crate::projection) fn read_chunk_with_scope(
+pub(in crate::projection) fn read_chunk(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     file: &CapturedFile,
     ordinal: usize,
     expected_chunk: &FileChunk,
     out: &mut dyn Write,
-    scope: Option<&format::Held>,
 ) -> Result<()> {
-    let family = format::content_family(c, store, scope)?;
-    if let Some(lease) = family.as_ref() {
-        let manifest = retention::manifest_with_scope(c, store, file, scope)?;
+    held.validate(c)?;
+    if let Some(lease) = &held.family {
+        let manifest = retention::manifest(c, held, file)?;
         if manifest.chunks().get(ordinal) != Some(expected_chunk) {
             return Err(invalid("shared capture representation changed"));
         }

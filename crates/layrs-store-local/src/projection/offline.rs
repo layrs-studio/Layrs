@@ -42,7 +42,7 @@ fn preparation_record(c: &Connection, id: &str) -> Result<Option<(OfflinePrepara
     .transpose()
 }
 
-fn prune_released(c: &Connection, store: &ProjectionStore, lease: &shared::Lease) -> Result<()> {
+fn prune_released(c: &Connection, held: &format::Held) -> Result<()> {
     // Cleanup precedes deletion: a crash keeps the exact reservation owner
     // available for retry, rather than turning it into an untracked attempt.
     let mut q = c.prepare("SELECT id FROM projection_preparations WHERE status='released' ORDER BY rowid DESC LIMIT -1 OFFSET ?1")?;
@@ -50,6 +50,7 @@ fn prune_released(c: &Connection, store: &ProjectionStore, lease: &shared::Lease
         .query_map([RETAINED_RELEASED_PREPARATIONS], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(q);
+    let (lease, owner) = (held.lease()?, &held.store.identity().worktree_id);
     for id in ids {
         let (p, reservation) = preparation_record(c, &id)?
             .ok_or_else(|| invalid("released preparation disappeared"))?;
@@ -59,8 +60,8 @@ fn prune_released(c: &Connection, store: &ProjectionStore, lease: &shared::Lease
         )? {
             return Err(invalid("released preparation still has accepted claims"));
         }
-        lease.cancel_installations(&reservation, &store.identity().worktree_id)?;
-        lease.release_reservation(&reservation, &store.identity().worktree_id)?;
+        lease.cancel_installations(&reservation, owner)?;
+        lease.release_reservation(&reservation, owner)?;
         c.execute(
             "DELETE FROM projection_preparations WHERE id=?1 AND status='released'",
             [&id],
@@ -167,24 +168,19 @@ pub(super) fn snapshot_at(
         snapshot,
     })
 }
-pub(super) fn resolve_with_scope(
+pub(super) fn resolve(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     version: &ProjectionVersion,
-    scope: Option<&format::Held>,
 ) -> Result<VersionState> {
-    if let Some(scope) = scope {
-        scope.validate(c, store)?;
-    } else {
-        database::require_known_schema(c)?;
-    }
+    held.validate(c)?;
     match version {
         ProjectionVersion::Generation {
             worktree_id,
             generation,
             digest,
         } => {
-            if worktree_id != &store.identity().worktree_id {
+            if worktree_id != &held.store.identity().worktree_id {
                 return Err(invalid("version belongs to another Worktree"));
             }
             let snapshot = snapshot_at(c, *generation, Some(digest))?.snapshot;
@@ -200,19 +196,15 @@ pub(super) fn resolve_with_scope(
             sequence,
             digest,
         } => {
-            if worktree_id != &store.identity().worktree_id {
+            if worktree_id != &held.store.identity().worktree_id {
                 return Err(invalid("capture version belongs to another Worktree"));
             }
             // Accepted replacements are durable local history. Missing or damaged
             // replacement bytes are corruption, never a remote acquisition miss.
-            let patch = capture::storage::load_metadata(c, store, *sequence)?;
-            let family = format::content_family(c, store, scope)?;
-            let lease = family
-                .as_ref()
-                .ok_or_else(|| invalid("capture version requires shared family"))?;
-            let roots = retention::root_metadata(c, store, lease)?;
+            let patch = capture::storage::load_metadata(c, held, *sequence)?;
+            let roots = retention::root_metadata(c, held)?;
             for file in patch.changes.iter().filter_map(|v| v.replacement.as_ref()) {
-                let manifest = retention::lookup_with_roots(c, lease, &file.file_id, &roots)?
+                let manifest = retention::lookup_with_roots(c, held, &file.file_id, &roots)?
                     .ok_or_else(|| {
                         invalid(
                             "captured replacement missing; corruption is not an acquisition miss",
@@ -318,17 +310,15 @@ fn needs_content(operation: Op, same_content: bool) -> bool {
 /// plans use the existing capture/restore preflight, not a path-only ready receipt.
 fn preparation_dependencies(
     c: &Connection,
-    store: &ProjectionStore,
-    lease: &shared::Lease,
+    held: &format::Held,
     request: &AvailabilityRequest,
-    scope: Option<&format::Held>,
 ) -> Result<Vec<(ProjectionVersion, RepoPath, FileId, bool)>> {
     if matches!(request.operation, Op::Capture | Op::Restore) {
         return Err(invalid(
             "offline_preparation_unsupported: capture and restore require their whole-checkout preflight; prepare immutable restore target bytes with Read",
         ));
     }
-    let coverage = availability_with_scope(c, store, lease, request, scope)?;
+    let coverage = availability(c, held, request)?;
     if !coverage.blockers.is_empty()
         || coverage
             .paths
@@ -340,11 +330,11 @@ fn preparation_dependencies(
             serde_json::to_string(&coverage).map_err(invalid)?
         )));
     }
-    let first = resolve_with_scope(c, store, &request.version, scope)?;
+    let first = resolve(c, held, &request.version)?;
     let second = request
         .other
         .as_ref()
-        .map(|v| resolve_with_scope(c, store, v, scope))
+        .map(|v| resolve(c, held, v))
         .transpose()?;
     let mut dependencies = Vec::new();
     for path in &request.paths {
@@ -373,27 +363,21 @@ fn preparation_dependencies(
     Ok(dependencies)
 }
 
-pub(super) fn availability_with_scope(
+pub(super) fn availability(
     c: &Connection,
-    store: &ProjectionStore,
-    lease: &shared::Lease,
+    held: &format::Held,
     request: &AvailabilityRequest,
-    scope: Option<&format::Held>,
 ) -> Result<ProjectionAvailability> {
-    if let Some(scope) = scope {
-        scope.validate(c, store)?;
-    } else {
-        database::require_known_schema(c)?;
-    }
+    held.validate(c)?;
     request.validate()?;
-    let first = resolve_with_scope(c, store, &request.version, scope)?;
+    let first = resolve(c, held, &request.version)?;
     let second = request
         .other
         .as_ref()
-        .map(|v| resolve_with_scope(c, store, v, scope))
+        .map(|v| resolve(c, held, v))
         .transpose()?;
     let current = database::current(c)?;
-    let roots = retention::root_metadata(c, store, lease)?;
+    let roots = retention::root_metadata(c, held)?;
     let effective_paths = if request.operation == Op::Capture {
         selection::current(c)?.validate_snapshot(&current.snapshot)?;
         current
@@ -423,7 +407,7 @@ pub(super) fn availability_with_scope(
     if matches!(request.operation, Op::Edit | Op::Capture)
         && request.version
             != (ProjectionVersion::Generation {
-                worktree_id: store.identity().worktree_id.clone(),
+                worktree_id: held.store.identity().worktree_id.clone(),
                 generation: current.generation,
                 digest: current.digest.clone(),
             })
@@ -462,8 +446,7 @@ pub(super) fn availability_with_scope(
                         }
                         Some(TreeEntryTarget::File { file_id }) => {
                             row.file_id = Some(file_id.clone());
-                            if let Some(m) =
-                                retention::lookup_with_roots(c, lease, file_id, &roots)?
+                            if let Some(m) = retention::lookup_with_roots(c, held, file_id, &roots)?
                             {
                                 row.retained = roots.contains_key(m.id());
                                 row.manifest_id = Some(m.id().clone());
@@ -504,14 +487,14 @@ pub(super) fn availability_with_scope(
         && !pending(c)?
         && result.paths.iter().all(|row| row.blockers.is_empty())
     {
-        match capture::scan::scan_with_scope(store, c, &current.snapshot, false, scope) {
+        match capture::scan::scan(c, held, &current.snapshot) {
             Ok(scan) => {
                 let mut changes = BTreeMap::new();
                 if request.operation == Op::Restore {
                     for row in &result.paths {
                         let file = match &row.manifest_id {
                             Some(id) => {
-                                let manifest = lease.manifest(id)?;
+                                let manifest = held.lease()?.manifest(id)?;
                                 Some(CapturedFile {
                                     file_id: manifest.file_id().clone(),
                                     bytes: manifest.byte_length(),
@@ -526,7 +509,7 @@ pub(super) fn availability_with_scope(
                 }
                 let (files, staging) =
                     retention::checkout_requirements(&scan.files, &current.snapshot, &changes)?;
-                if !retention::capacity_available(store, lease, &files, staging)? {
+                if !retention::capacity_available(held, &files, staging)? {
                     result.blockers.push(Block::Quota);
                 }
                 if c.query_row(
@@ -536,16 +519,12 @@ pub(super) fn availability_with_scope(
                 )? {
                     result.blockers.push(Block::PendingOperation);
                 }
-                if capture::scan::scan_with_scope(store, c, &current.snapshot, false, scope)?.files
-                    != scan.files
-                {
+                if capture::scan::scan(c, held, &current.snapshot)?.files != scan.files {
                     result.blockers.push(Block::ChangedCheckout);
                 }
             }
             Err(_) => {
-                if let Some(scope) = scope {
-                    scope.validate(c, store)?;
-                }
+                held.validate(c)?;
                 result.blockers.push(Block::ChangedCheckout);
             }
         }
@@ -572,9 +551,8 @@ pub(super) fn availability_with_scope(
 impl ProjectionStore {
     pub fn generation_version(&self, generation: u64) -> Result<ProjectionVersion> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            let state = snapshot_at(&access.connection, generation, None)?;
-            access.verify()?;
+        access.run(|c, _| {
+            let state = snapshot_at(c, generation, None)?;
             Ok(ProjectionVersion::Generation {
                 worktree_id: self.identity().worktree_id.clone(),
                 generation,
@@ -593,17 +571,7 @@ impl ProjectionStore {
     pub fn availability(&self, request: &AvailabilityRequest) -> Result<ProjectionAvailability> {
         require_shared(self)?;
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            access.with_content(|c, scope| {
-                let family = format::content_family(c, self, Some(scope))?;
-                let lease = family
-                    .as_ref()
-                    .ok_or_else(|| invalid("missing shared reader lease"))?;
-                let result = availability_with_scope(c, self, lease, request, Some(scope))?;
-                scope.validate(c, self)?;
-                Ok(result)
-            })
-        })
+        access.run(|c, held| availability(c, held, request))
     }
     /// Resolve immutable metadata only from the named version. Capture changes
     /// overlay their own recorded base; this does not supply acquisition authority.
@@ -613,12 +581,9 @@ impl ProjectionStore {
     ) -> Result<(ProjectionSnapshot, ProjectionSelection)> {
         require_shared(self)?;
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            access.with_content(|c, scope| {
-                let state = resolve_with_scope(c, self, version, Some(scope))?;
-                scope.validate(c, self)?;
-                Ok((state.snapshot, state.selection))
-            })
+        access.run(|c, held| {
+            let state = resolve(c, held, version)?;
+            Ok((state.snapshot, state.selection))
         })
     }
     /// Accept a complete correlated server observation only while the caller's
@@ -633,11 +598,9 @@ impl ProjectionStore {
         require_shared(self)?;
         selection.validate_snapshot(snapshot)?;
         let access = format::access(self, SessionMode::Exclusive)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            database::require_mutable(&access.connection)?;
-            let tx = access
-                .connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        access.run(|c, _| {
+            database::require_mutable(c)?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             require_generation(&tx, expected_generation)?;
             let value = Observation {
                 snapshot: snapshot.clone(),
@@ -653,7 +616,6 @@ impl ProjectionStore {
                 params![digest, payload],
             )?;
             tx.commit()?;
-            access.verify()?;
             Ok(ProjectionVersion::Remote {
                 step_id: snapshot.base_step_id.clone(),
                 root_tree_id: snapshot.base_root_tree_id.clone(),
@@ -671,26 +633,19 @@ impl ProjectionStore {
     ) -> Result<()> {
         require_shared(self)?;
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            access.with_content(|c, scope| {
-                let family = format::content_family(c, self, Some(scope))?;
-                let lease = family
-                    .as_ref()
-                    .ok_or_else(|| invalid("missing version reader lease"))?;
-                let state = resolve_with_scope(c, self, version, Some(scope))?;
-                let e = entry(&state, path)
-                    .ok_or_else(|| invalid(format!("offline_missing_metadata: {path}")))?;
-                if e.state == EntryState::Reserved {
-                    return Err(invalid("offline path is protected"));
-                }
-                let Some(TreeEntryTarget::File { file_id }) = &e.target else {
-                    return Err(invalid("version path is absent or is not a regular file"));
-                };
-                let manifest = retention::lookup(c, self, lease, file_id)?
-                    .ok_or_else(|| invalid(format!("offline_missing_content: {path} {file_id}")))?;
-                lease.stream(&manifest, out)?;
-                scope.validate(c, self)
-            })
+        access.run(|c, held| {
+            let state = resolve(c, held, version)?;
+            let e = entry(&state, path)
+                .ok_or_else(|| invalid(format!("offline_missing_metadata: {path}")))?;
+            if e.state == EntryState::Reserved {
+                return Err(invalid("offline path is protected"));
+            }
+            let Some(TreeEntryTarget::File { file_id }) = &e.target else {
+                return Err(invalid("version path is absent or is not a regular file"));
+            };
+            let manifest = retention::lookup(c, held, file_id)?
+                .ok_or_else(|| invalid(format!("offline_missing_content: {path} {file_id}")))?;
+            held.lease()?.stream(&manifest, out)
         })
     }
     pub fn compare_versions(
@@ -702,52 +657,42 @@ impl ProjectionStore {
         }
         require_shared(self)?;
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            access.with_content(|c, scope| {
-                let family = format::content_family(c, self, Some(scope))?;
-                let lease = family
+        access.run(|c, held| {
+            let coverage = availability(c, held, request)?;
+            if !coverage.available {
+                return Err(invalid(format!(
+                    "offline_compare_unavailable: {}",
+                    serde_json::to_string(&coverage).map_err(invalid)?
+                )));
+            }
+            let first = resolve(c, held, &request.version)?;
+            let second = resolve(
+                c,
+                held,
+                request
+                    .other
                     .as_ref()
-                    .ok_or_else(|| invalid("missing compare lease"))?;
-                let coverage = availability_with_scope(c, self, lease, request, Some(scope))?;
-                if !coverage.available {
-                    return Err(invalid(format!(
-                        "offline_compare_unavailable: {}",
-                        serde_json::to_string(&coverage).map_err(invalid)?
-                    )));
+                    .ok_or_else(|| invalid("missing comparison operand"))?,
+            )?;
+            let mut rows = Vec::new();
+            for path in &request.paths {
+                let a = entry(&first, path).ok_or_else(|| invalid("unknown comparison path"))?;
+                let b = entry(&second, path).ok_or_else(|| invalid("unknown comparison path"))?;
+                if a.target != b.target || a.executable != b.executable {
+                    let id = |e: &layrs_core::projection::ProjectionEntry| match &e.target {
+                        Some(TreeEntryTarget::File { file_id }) => Some(file_id.clone()),
+                        _ => None,
+                    };
+                    rows.push(VersionDifference {
+                        path: path.clone(),
+                        before: id(a),
+                        after: id(b),
+                        before_executable: a.executable,
+                        after_executable: b.executable,
+                    });
                 }
-                let first = resolve_with_scope(c, self, &request.version, Some(scope))?;
-                let second = resolve_with_scope(
-                    c,
-                    self,
-                    request
-                        .other
-                        .as_ref()
-                        .ok_or_else(|| invalid("missing comparison operand"))?,
-                    Some(scope),
-                )?;
-                let mut rows = Vec::new();
-                for path in &request.paths {
-                    let a =
-                        entry(&first, path).ok_or_else(|| invalid("unknown comparison path"))?;
-                    let b =
-                        entry(&second, path).ok_or_else(|| invalid("unknown comparison path"))?;
-                    if a.target != b.target || a.executable != b.executable {
-                        let id = |e: &layrs_core::projection::ProjectionEntry| match &e.target {
-                            Some(TreeEntryTarget::File { file_id }) => Some(file_id.clone()),
-                            _ => None,
-                        };
-                        rows.push(VersionDifference {
-                            path: path.clone(),
-                            before: id(a),
-                            after: id(b),
-                            before_executable: a.executable,
-                            after_executable: b.executable,
-                        });
-                    }
-                }
-                scope.validate(c, self)?;
-                Ok(rows)
-            })
+            }
+            Ok(rows)
         })
     }
     pub fn begin_preparation_at_generation(
@@ -758,65 +703,60 @@ impl ProjectionStore {
         require_shared(self)?;
         request.validate()?;
         let access = format::access(self, SessionMode::Exclusive)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            access.with_content(|c, scope| {
-                database::require_mutable(c)?;
-                require_generation(c, expected_generation)?;
-                let active: u64 = c.query_row(
-                    "SELECT COUNT(*) FROM projection_preparations WHERE status!='released'",
-                    [],
-                    |r| r.get(0),
-                )?;
-                if active >= MAX_ACTIVE_PREPARATIONS {
-                    return Err(invalid(
-                        "active preparation limit reached; release an existing preparation",
-                    ));
-                }
-                let family = format::content_family(c, self, Some(scope))?;
-                let lease = family
-                    .as_ref()
-                    .ok_or_else(|| invalid("missing preparation lease"))?;
-                let dependencies = preparation_dependencies(c, self, lease, request, Some(scope))?;
-                // Retain existing representations now. Missing files acquire their
-                // spool plus installation capacity before every write, by actual length.
-                let reserve = 65536u64;
-                let mut seen = std::collections::BTreeSet::new();
-                let mut retained = Vec::new();
-                for (_, _, file_id, _) in &dependencies {
-                    if seen.insert(file_id) {
-                        let available = match retention::lookup(c, self, lease, file_id)? {
-                            Some(exact) => Some(exact),
-                            None => lease.manifest_for(file_id)?,
-                        };
-                        if let Some(manifest) = available {
-                            lease.check_manifest_resident(&manifest)?;
-                            retained.push(manifest);
-                        }
+        access.run(|c, held| {
+            database::require_mutable(c)?;
+            require_generation(c, expected_generation)?;
+            let active: u64 = c.query_row(
+                "SELECT COUNT(*) FROM projection_preparations WHERE status!='released'",
+                [],
+                |r| r.get(0),
+            )?;
+            if active >= MAX_ACTIVE_PREPARATIONS {
+                return Err(invalid(
+                    "active preparation limit reached; release an existing preparation",
+                ));
+            }
+            held.validate(c)?;
+            let lease = held.lease()?;
+            let dependencies = preparation_dependencies(c, held, request)?;
+            // Retain existing representations now. Missing files acquire their
+            // spool plus installation capacity before every write, by actual length.
+            let reserve = 65536u64;
+            let mut seen = std::collections::BTreeSet::new();
+            let mut retained = Vec::new();
+            for (_, _, file_id, _) in &dependencies {
+                if seen.insert(file_id) {
+                    let available = match retention::lookup(c, held, file_id)? {
+                        Some(exact) => Some(exact),
+                        None => lease.manifest_for(file_id)?,
+                    };
+                    if let Some(manifest) = available {
+                        lease.check_manifest_resident(&manifest)?;
+                        retained.push(manifest);
                     }
                 }
-                let id = shared::unique_id()?;
-                let reservation = lease.reserve(
-                    &self.identity().worktree_id,
-                    &format!("preparation:{id}"),
-                    reserve,
-                )?;
-                let preparation = OfflinePreparation {
-                    id: id.clone(),
-                    request: request.clone(),
-                    status: "acquiring".into(),
-                };
-                let payload = canonical_json(&preparation).map_err(invalid)?;
-                let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                require_generation(&tx, expected_generation)?;
-                retention::accept_claim(&tx, self, lease, "preparation", &id, &retained)?;
-                tx.execute(
-                    "INSERT INTO projection_preparations VALUES(?1,?2,'acquiring',NULL,?3)",
-                    params![id, payload, reservation],
-                )?;
-                tx.commit()?;
-                scope.validate(c, self)?;
-                Ok(preparation)
-            })
+            }
+            let id = shared::unique_id()?;
+            let reservation = lease.reserve(
+                &self.identity().worktree_id,
+                &format!("preparation:{id}"),
+                reserve,
+            )?;
+            let preparation = OfflinePreparation {
+                id: id.clone(),
+                request: request.clone(),
+                status: "acquiring".into(),
+            };
+            let payload = canonical_json(&preparation).map_err(invalid)?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            require_generation(&tx, expected_generation)?;
+            retention::accept_claim(&tx, held, "preparation", &id, &retained)?;
+            tx.execute(
+                "INSERT INTO projection_preparations VALUES(?1,?2,'acquiring',NULL,?3)",
+                params![id, payload, reservation],
+            )?;
+            tx.commit()?;
+            Ok(preparation)
         })
     }
     /// The writer must only copy already authorized, verified local input. Both
@@ -854,14 +794,11 @@ impl ProjectionStore {
     ) -> Result<OfflinePreparation> {
         require_shared(self)?;
         let access = format::access(self, SessionMode::Exclusive)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            access.with_content(|c, scope| {
-                database::require_mutable(c)?;
+        access.run(|c, held| {
+            database::require_mutable(c)?;
                 require_generation(c, expected_generation)?;
-                let family = format::content_family(c, self, Some(scope))?;
-                let lease = family
-                    .as_ref()
-                    .ok_or_else(|| invalid("missing preparation lease"))?;
+                held.validate(c)?;
+let lease = held.lease()?;
                 let (payload,status,reservation):(Vec<u8>,String,String)=c.query_row("SELECT payload,status,reservation FROM projection_preparations WHERE id=?1 AND length(payload)<=16777216",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
                 let mut p: OfflinePreparation = serde_json::from_slice(&payload).map_err(invalid)?;
                 if p.id != id || p.status != status || canonical_json(&p).map_err(invalid)? != payload {
@@ -870,10 +807,10 @@ impl ProjectionStore {
                 if status == "released" {
                     return Err(invalid("preparation released"));
                 }
-                let dependencies = preparation_dependencies(c, self, lease, &p.request, Some(scope))?;
+                let dependencies = preparation_dependencies(c, held, &p.request)?;
                 if status == "ready" {
                     lease.release_reservation(&reservation, &self.identity().worktree_id)?;
-                    scope.validate(c, self)?;
+                    held.validate(c)?;
                     return Ok(p);
                 }
                 faults.check(PreparationPoint::IntentDurable)?;
@@ -882,7 +819,7 @@ impl ProjectionStore {
                 lease.cancel_installations(&reservation, &self.identity().worktree_id)?;
                 let mut manifests = Vec::new();
                 for (version, path, file_id, executable) in dependencies {
-                    let available = match retention::lookup(c, self, lease, &file_id)? {
+                    let available = match retention::lookup(c, held, &file_id)? {
                         Some(exact) => Some(exact),
                         None => lease.manifest_for(&file_id)?,
                     };
@@ -916,14 +853,7 @@ impl ProjectionStore {
                     };
                     // Preserve successful acquisition progress across a later file's
                     // failure. Release removes these exact private preparation claims.
-                    retention::accept_claim(
-                        c,
-                        self,
-                        lease,
-                        "preparation",
-                        &p.id,
-                        std::slice::from_ref(&manifest),
-                    )?;
+                    retention::accept_claim(c, held, "preparation", &p.id, std::slice::from_ref(&manifest))?;
                     manifests.push(manifest);
                 }
                 faults.check(PreparationPoint::ContentVerified)?;
@@ -949,9 +879,7 @@ impl ProjectionStore {
                 tx.commit()?;
                 faults.check(PreparationPoint::ReadyDurable)?;
                 lease.release_reservation(&reservation, &self.identity().worktree_id)?;
-                scope.validate(c, self)?;
                 Ok(p)
-            })
         })
     }
     /// Exact lookup is independent of listing/history bounds. Pruned released
@@ -959,9 +887,8 @@ impl ProjectionStore {
     pub fn preparation(&self, id: &str) -> Result<Option<OfflinePreparation>> {
         require_shared(self)?;
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            let result = preparation_record(&access.connection, id)?.map(|(p, _)| p);
-            access.verify()?;
+        access.run(|c, _| {
+            let result = preparation_record(c, id)?.map(|(p, _)| p);
             Ok(result)
         })
     }
@@ -969,34 +896,31 @@ impl ProjectionStore {
     pub fn preparations(&self) -> Result<Vec<OfflinePreparation>> {
         require_shared(self)?;
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
+        access.run(|c, _| {
         let mut out = Vec::new();
-        let mut q = access.connection.prepare("SELECT id FROM projection_preparations ORDER BY status='released',rowid DESC LIMIT ?1")?;
+        let mut q = c.prepare("SELECT id FROM projection_preparations ORDER BY status='released',rowid DESC LIMIT ?1")?;
         let limit = MAX_ACTIVE_PREPARATIONS + RETAINED_RELEASED_PREPARATIONS;
         for id in q.query_map([limit], |r| r.get::<_, String>(0))? {
             out.push(
-                preparation_record(&access.connection, &id?)?
+                preparation_record(c, &id?)?
                     .ok_or_else(|| invalid("listed preparation disappeared"))?
                     .0,
             );
         }
-        access.verify()?;
         Ok(out)
         })
     }
     pub fn release_preparation(&self, id: &str) -> Result<()> {
         require_shared(self)?;
         let access = format::access(self, SessionMode::Exclusive)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            database::require_mutable(&access.connection)?;
-            let (mut p, reservation) = preparation_record(&access.connection, id)?
+        access.run(|c, held| {
+            database::require_mutable(c)?;
+            let (mut p, reservation) = preparation_record(c, id)?
                 .ok_or_else(|| invalid("preparation unknown or released history expired"))?;
-            let lease = access.held.lease()?;
+            let lease = held.lease()?;
             lease.cancel_installations(&reservation, &self.identity().worktree_id)?;
             p.status = "released".into();
-            let tx = access
-                .connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
                 "DELETE FROM projection_claims WHERE kind='preparation' AND owner=?1",
                 [id],
@@ -1006,33 +930,27 @@ impl ProjectionStore {
                 params![canonical_json(&p).map_err(invalid)?, id],
             )?;
             tx.commit()?;
-            access
-                .held
-                .lease()?
+            held.lease()?
                 .release_reservation(&reservation, &self.identity().worktree_id)?;
-            prune_released(&access.connection, self, lease)?;
+            prune_released(c, held)?;
             // Shared root removal requires exclusive reconciliation of every owner.
-            access.verify()
+            Ok(())
         })
     }
 }
 
-pub(super) fn restore_targets_with_scope(
+pub(super) fn restore_targets(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     version: &ProjectionVersion,
     paths: &[RepoPath],
-    scope: Option<&format::Held>,
 ) -> Result<BTreeMap<RepoPath, Option<CapturedFile>>> {
-    require_shared(store)?;
     if paths.is_empty() || paths.len() > 1024 || paths.windows(2).any(|p| p[0] >= p[1]) {
         return Err(invalid("restore version paths must be sorted and unique"));
     }
-    let family = format::content_family(c, store, scope)?;
-    let lease = family
-        .as_ref()
-        .ok_or_else(|| invalid("missing restore content lease"))?;
-    let state = resolve_with_scope(c, store, version, scope)?;
+    held.validate(c)?;
+    let lease = held.lease()?;
+    let state = resolve(c, held, version)?;
     let mut out = BTreeMap::new();
     for path in paths {
         let e = entry(&state, path).ok_or_else(|| invalid("offline_restore_missing_metadata"))?;
@@ -1042,7 +960,7 @@ pub(super) fn restore_targets_with_scope(
         let file = match &e.target {
             None if e.state == EntryState::Absent => None,
             Some(TreeEntryTarget::File { file_id }) => {
-                let m = retention::lookup(c, store, lease, file_id)?.ok_or_else(|| {
+                let m = retention::lookup(c, held, file_id)?.ok_or_else(|| {
                     invalid(format!("offline_restore_missing_content: {path} {file_id}"))
                 })?;
                 lease.verify_manifest(&m)?;

@@ -18,7 +18,7 @@ pub(super) fn json_digest(domain: &[u8], bytes: &[u8]) -> Result<String> {
 }
 pub(in crate::projection) fn pending(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
 ) -> Result<Option<PendingPublication>> {
     let exists: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM projection_publication_pending)",
@@ -45,7 +45,7 @@ pub(in crate::projection) fn pending(
     if actual_digest != receipt_digest {
         return Err(invalid("pending publication receipt corruption"));
     }
-    let capture = super::super::capture::storage::load(c, store, pending.sequence)?;
+    let capture = super::super::capture::storage::load(c, held, pending.sequence)?;
     if pending.capture_digest != capture.digest
         || pending.projection_generation != capture.projection_generation
         || pending.projection_digest != capture.projection_digest
@@ -58,12 +58,12 @@ pub(in crate::projection) fn pending(
 }
 pub(super) fn completed(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     sequence: u64,
     receipt: &[u8],
     next: Option<&[u8]>,
 ) -> Result<Option<VersionedProjection>> {
-    let Some((record, stored_next)) = completed_record(c, store, sequence)? else {
+    let Some((record, stored_next)) = completed_record(c, held, sequence)? else {
         return Ok(None);
     };
     if record.receipt_bytes != receipt || stored_next.as_deref() != next {
@@ -73,7 +73,7 @@ pub(super) fn completed(
 }
 pub(in crate::projection) fn completed_record(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     sequence: u64,
 ) -> Result<Option<(CompletedPublication, Option<Vec<u8>>)>> {
     let exists: bool = c.query_row(
@@ -122,7 +122,7 @@ pub(in crate::projection) fn completed_record(
     {
         return Err(invalid("completed publication snapshot changed"));
     }
-    let capture = super::super::capture::storage::load(c, store, sequence)?;
+    let capture = super::super::capture::storage::load(c, held, sequence)?;
     match &stored_next {
         Some(next) => {
             if next != &snapshot

@@ -10,7 +10,7 @@ use crate::{
 };
 pub(super) use family::create as create_shared;
 use file::DatabasePin;
-pub(in crate::projection) use held::{Access, Held, content_family};
+pub(in crate::projection) use held::{Access, Held};
 pub use recovery::{
     ProjectionInspection, ProjectionRecovery, ProjectionRecoveryReason, RecoveryBinding,
 };
@@ -275,7 +275,7 @@ pub(super) fn open(root: &Path) -> Result<ProjectionStore> {
     let result = ProjectionStore { root, marker };
     if result.marker.shared.is_some() {
         // Exclusive access settles what an interrupted operation left reserved.
-        access(&result, SessionMode::Exclusive)?.run(|_| Ok(()))?;
+        access(&result, SessionMode::Exclusive)?.run(|_, _| Ok(()))?;
     }
     let current = result.state()?;
     validate_platform(&current.snapshot)?;
@@ -286,8 +286,8 @@ pub(super) fn open_for_recovery(root: &Path) -> Result<ProjectionStore> {
     let root = std::path::absolute(root)?;
     let marker = read_marker(&root)?;
     let result = ProjectionStore { root, marker };
-    access(&result, SessionMode::Shared)?.run(|access| {
-        let current = database::current(&access.connection)?;
+    access(&result, SessionMode::Shared)?.run(|c, _| {
+        let current = database::current(c)?;
         validate_platform(&current.snapshot)
     })?;
     Ok(result)
@@ -299,8 +299,7 @@ pub(super) fn access(store: &ProjectionStore, mode: SessionMode) -> Result<Acces
     }
     let access = held.access(mode)?;
     if mode == SessionMode::Exclusive {
-        let family = access.held.family.as_ref();
-        retention::settle_with_lease(&access.connection, store, family)?;
+        retention::settle(&access.connection, &access.held)?;
     }
     Ok(access)
 }

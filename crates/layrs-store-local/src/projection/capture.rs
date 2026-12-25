@@ -87,59 +87,43 @@ impl ProjectionStore {
         faults: &dyn CaptureFaults,
     ) -> Result<CapturedPatch> {
         let access = format::access(self, SessionMode::Exclusive)?;
-        access.run(|access| {
-            access.with_content(|c, scope| database::require_mutable_with_scope(c, self, scope))?;
-            let state = database::current(&access.connection)?;
+        access.run(|c, held| {
+            database::require_mutable(c)?;
+            let state = database::current(c)?;
             if state.generation != expected_generation {
                 return Err(ProjectionStoreError::Stale {
                     expected: expected_generation,
                     actual: state.generation,
                 });
             }
-            let first = access.with_content(|c, scope| {
-                scan::scan_with_scope(self, c, &state.snapshot, false, Some(scope))
-            })?;
+            let first = scan::scan(c, held, &state.snapshot)?;
             faults.check(CapturePoint::FirstScan)?;
-            let captured = access.with_content(|c, scope| {
-                scan::scan_with_scope(self, c, &state.snapshot, true, Some(scope))
-            })?;
+            let captured = scan::scan(c, held, &state.snapshot)?;
             if first.files != captured.files {
                 return Err(invalid("checkout changed during partial capture; retry"));
             }
-            access.verify()?;
-            let result = access.with_content(|c, scope| {
-                storage::persist_with_scope(c, self, &state, captured, faults, Some(scope))
-            })?;
-            access.verify()?;
+            held.validate(c)?;
+            let result = storage::persist(c, held, &state, captured, faults)?;
             Ok(result)
         })
     }
     pub fn captured_patch(&self, sequence: u64) -> Result<CapturedPatch> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access| {
-            access.with_content(|c, scope| database::require_idle_with_scope(c, self, scope))?;
-            let patch = access.with_content(|c, scope| {
-                storage::load_with_scope(c, self, sequence, Some(scope))
-            })?;
-            access.verify()?;
+        access.run(|c, held| {
+            database::require_idle(c)?;
+            let patch = storage::load(c, held, sequence)?;
             Ok(patch)
         })
     }
     pub fn latest_captured_patch(&self) -> Result<Option<CapturedPatch>> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access| {
-            access.with_content(|c, scope| database::require_idle_with_scope(c, self, scope))?;
-            let sequence: Option<u64> = access.connection.query_row(
-                "SELECT MAX(sequence) FROM projection_captures",
-                [],
-                |r| r.get(0),
-            )?;
-            let result = access.with_content(|c, scope| {
-                sequence
-                    .map(|n| storage::load_with_scope(c, self, n, Some(scope)))
-                    .transpose()
-            })?;
-            access.verify()?;
+        access.run(|c, held| {
+            database::require_idle(c)?;
+            let sequence: Option<u64> =
+                c.query_row("SELECT MAX(sequence) FROM projection_captures", [], |r| {
+                    r.get(0)
+                })?;
+            let result = sequence.map(|n| storage::load(c, held, n)).transpose()?;
             Ok(result)
         })
     }
@@ -152,21 +136,16 @@ impl ProjectionStore {
         out: &mut dyn io::Write,
     ) -> Result<()> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access| {
-            access.with_content(|c, scope| database::require_idle_with_scope(c, self, scope))?;
-            let patch = access.with_content(|c, scope| {
-                storage::load_with_scope(c, self, sequence, Some(scope))
-            })?;
+        access.run(|c, held| {
+            database::require_idle(c)?;
+            let patch = storage::load(c, held, sequence)?;
             let file = patch
                 .changes
                 .iter()
                 .find(|c| &c.path == path)
                 .and_then(|c| c.replacement.as_ref())
                 .ok_or_else(|| invalid("capture has no replacement file at this path"))?;
-            access.with_content(|c, scope| {
-                storage::stream_file_with_scope(c, self, file, out, Some(scope))
-            })?;
-            access.verify()?;
+            storage::stream_file(c, held, file, out)?;
             Ok(())
         })
     }
@@ -179,14 +158,11 @@ impl ProjectionStore {
         path: &RepoPath,
     ) -> Result<VerifiedCapturedFile> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access| {
-            access.with_content(|c, scope| database::require_idle_with_scope(c, self, scope))?;
-            let patch = storage::load_metadata(&access.connection, self, sequence)?;
+        access.run(|c, held| {
+            database::require_idle(c)?;
+            let patch = storage::load_metadata(c, held, sequence)?;
             let file = replacement(&patch, path)?;
-            let manifest = access.with_content(|c, scope| {
-                storage::file_manifest_with_scope(c, self, file, Some(scope))
-            })?;
-            access.verify()?;
+            let manifest = storage::file_manifest(c, held, file)?;
             Ok(VerifiedCapturedFile {
                 sequence,
                 path: path.clone(),
@@ -202,9 +178,9 @@ impl ProjectionStore {
         out: &mut dyn io::Write,
     ) -> Result<()> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access| {
-            access.with_content(|c, scope| database::require_idle_with_scope(c, self, scope))?;
-            let patch = storage::load_metadata(&access.connection, self, verified.sequence)?;
+        access.run(|c, held| {
+            database::require_idle(c)?;
+            let patch = storage::load_metadata(c, held, verified.sequence)?;
             let file = replacement(&patch, &verified.path)?;
             if patch.digest != verified.capture_digest
                 || &file.file_id != verified.manifest.file_id()
@@ -217,10 +193,7 @@ impl ProjectionStore {
                 .chunks()
                 .get(ordinal)
                 .ok_or_else(|| invalid("capture chunk ordinal out of range"))?;
-            access.with_content(|c, scope| {
-                storage::read_chunk_with_scope(c, self, file, ordinal, chunk, out, Some(scope))
-            })?;
-            access.verify()?;
+            storage::read_chunk(c, held, file, ordinal, chunk, out)?;
             Ok(())
         })
     }

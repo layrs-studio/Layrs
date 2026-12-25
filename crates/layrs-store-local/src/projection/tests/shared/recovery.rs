@@ -23,7 +23,7 @@ fn installation_intent_replays_each_boundary_without_duplicate_staging_charge() 
         let access = format::access(&store, SessionMode::Exclusive).unwrap();
         retention::reserve(
             &access.connection,
-            &store,
+            &access.held,
             "capture:test",
             "test",
             std::slice::from_ref(&expected),
@@ -361,7 +361,7 @@ fn interrupted_installation_protects_reused_cas_chunks_from_eviction() {
         let access = format::access(&store, SessionMode::Exclusive).unwrap();
         retention::reserve(
             &access.connection,
-            &store,
+            &access.held,
             "capture:first",
             "first",
             std::slice::from_ref(&first),
@@ -392,7 +392,7 @@ fn interrupted_installation_protects_reused_cas_chunks_from_eviction() {
         let access = format::access(&store, SessionMode::Exclusive).unwrap();
         retention::reserve(
             &access.connection,
-            &store,
+            &access.held,
             "capture:next",
             "next",
             std::slice::from_ref(&next),
@@ -458,7 +458,7 @@ fn unknown_stage_entry_refuses_cancellation_and_keeps_its_reservation() {
         let access = format::access(&store, SessionMode::Exclusive).unwrap();
         retention::reserve(
             &access.connection,
-            &store,
+            &access.held,
             "capture:ambiguous",
             "same",
             std::slice::from_ref(&file),

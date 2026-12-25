@@ -85,17 +85,17 @@ impl ProjectionStore {
         faults: &dyn RefreshFaults,
     ) -> Result<VersionedProjection> {
         let access = format::access(self, SessionMode::Exclusive)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            database::require_mutable(&access.connection)?;
-            let current = database::current(&access.connection)?;
-            selection::verify_target(&access.connection, target)?;
+        access.run(|c, held| {
+            database::require_mutable(c)?;
+            let current = database::current(c)?;
+            selection::verify_target(c, target)?;
             if current.generation != expected_generation {
                 return Err(ProjectionStoreError::Stale {
                     expected: expected_generation,
                     actual: current.generation,
                 });
             }
-            let planned = plan::prepare(self, &current.snapshot, target)?;
+            let planned = plan::prepare(&held.store, &current.snapshot, target)?;
             if planned.target == current.snapshot {
                 return Ok(current);
             }
@@ -118,9 +118,9 @@ impl ProjectionStore {
                 old: planned.old,
                 new: vec![],
             };
-            access.verify()?;
+            held.validate(c)?;
             let payload = encode(&journal)?;
-            access.connection.execute(
+            c.execute(
                 "INSERT INTO projection_refresh_pending VALUES(1,?1)",
                 [payload],
             )?;
@@ -165,7 +165,7 @@ impl ProjectionStore {
             parent.sync()?;
             faults.check(RefreshPoint::Staged)?;
             journal.ready = true;
-            access.verify()?;
+            held.validate(c)?;
             let retained = journal
                 .old
                 .iter()
@@ -177,23 +177,21 @@ impl ProjectionStore {
                 })
                 .collect::<Vec<_>>();
             retention::reserve(
-                &access.connection,
-                self,
+                c,
+                held,
                 &format!("refresh:{}", journal.expected_digest),
                 &journal.expected_digest,
                 &retained,
                 encode(&journal)?.len() as u64,
             )?;
-            let tx = access
-                .connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if self.marker.shared.is_some() {
                 let checkout = PinnedDirectory::open(&self.root)?;
                 for record in &journal.old {
                     let pin = checkout.open_relative_file(Path::new(&record.path))?;
                     retention::retain_pinned(
                         &tx,
-                        self,
+                        held,
                         &pin,
                         &CapturedFile {
                             file_id: record.file_id.clone(),
@@ -208,7 +206,7 @@ impl ProjectionStore {
                     let pin = directory.open_file(record.name.as_ref())?;
                     retention::retain_pinned(
                         &tx,
-                        self,
+                        held,
                         &pin,
                         &CapturedFile {
                             file_id: record.file_id.clone(),
@@ -226,7 +224,7 @@ impl ProjectionStore {
             )?;
             tx.commit()?;
             faults.check(RefreshPoint::JournalDurable)?;
-            recovery::finish(self, access, &journal, faults)
+            recovery::finish(c, held, &journal, faults)
         })
     }
 }

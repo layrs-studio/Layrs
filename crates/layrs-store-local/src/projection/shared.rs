@@ -112,15 +112,7 @@ impl ProjectionStore {
     /// database and family identities through the ordinary reader access path.
     pub fn shared_family(&self) -> Result<Option<PartialStoreFamily>> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access| {
-            let family = access
-                .held
-                .family
-                .as_ref()
-                .map(|lease| lease.family.clone());
-            access.verify()?;
-            Ok(family)
-        })
+        access.run(|_, held| Ok(held.family.as_ref().map(|lease| lease.family.clone())))
     }
 }
 
@@ -340,14 +332,8 @@ impl PartialStoreFamily {
         self.root.join("worktrees").join(key).join("metadata")
     }
 }
+/// The lease of the family that `store` belongs to.
 pub(super) fn for_store(store: &ProjectionStore) -> Result<Option<Lease>> {
-    let lease = for_store_discovery(store)?;
-    if let Some(lease) = &lease {
-        drop(lease.catalog(false)?);
-    }
-    Ok(lease)
-}
-pub(super) fn for_store_discovery(store: &ProjectionStore) -> Result<Option<Lease>> {
     let Some(binding) = &store.marker.shared else {
         return Ok(None);
     };

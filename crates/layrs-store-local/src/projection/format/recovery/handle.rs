@@ -97,26 +97,26 @@ impl ProjectionRecovery {
     }
     pub fn resume_initialization(&self) -> Result<ProjectionInspection> {
         let access = self.access(true)?;
-        access.run(|access| super::super::family::finish_initialization(&self.store, access))?;
+        access.run(super::super::family::finish_initialization)?;
         inspect(&self.store.root, false, Some(&self.binding))
     }
     pub fn resume_installation(&self) -> Result<VersionedProjection> {
-        install::resume_with_access(&self.store, self.access(false)?)
+        install::resume_with_access(self.access(false)?)
     }
     pub fn resume_refresh(&self) -> Result<VersionedProjection> {
-        refresh::resume_with_access(&self.store, self.access(false)?)
+        refresh::resume_with_access(self.access(false)?)
     }
     pub fn resume_namespace(&self) -> Result<CapturedPatch> {
-        namespace::resume_with_access(&self.store, self.access(false)?)
+        namespace::resume_with_access(self.access(false)?)
     }
     pub fn resume_restore(&self) -> Result<RestoreReceipt> {
-        restore::resume_with_access(&self.store, self.access(false)?)
+        restore::resume_with_access(self.access(false)?)
     }
     pub fn resume_rebase(&self) -> Result<CapturedPatch> {
-        rebase::resume_with_access(&self.store, self.access(false)?)
+        rebase::resume_with_access(self.access(false)?)
     }
     pub fn cancel_shared_reservation(&self) -> Result<()> {
-        retention::cancel_with_access(&self.store, self.access(false)?)
+        retention::cancel_with_access(self.access(false)?)
     }
 }
 

@@ -62,46 +62,40 @@ pub(super) fn apply(
         return Err(invalid("restore preview digest mismatch"));
     }
     let access = format::access(store, SessionMode::Exclusive)?;
-    access.run(|access: &mut format::Access| -> Result<_> {
-        validate_destination(store, expected)?;
-        database::require_mutable(&access.connection)?;
-        if let Some((journal, capture)) = access.with_content(|c, scope| {
-            history_with_scope(c, store, &expected.operation_id, Some(scope))
-        })? {
+    access.run(|c, held| {
+        validate_destination(&held.store, expected)?;
+        database::require_mutable(c)?;
+        if let Some((journal, capture)) = history(c, held, &expected.operation_id)? {
             if journal.preview != *expected {
                 return Err(invalid("restore replay differs"));
             }
-            access.verify()?;
+            held.validate(c)?;
             return Ok(RestoreReceipt {
                 operation_id: expected.operation_id.clone(),
                 capture,
             });
         }
-        let state = database::current(&access.connection)?;
-        let mut actual = access
-            .with_content(|c, scope| preview(store, c, &state, &expected.source, Some(scope)))?;
+        let state = database::current(c)?;
+        let mut actual = preview(c, held, &state, &expected.source)?;
         actual.operation_id = expected.operation_id.clone();
         actual.digest = preview_digest(&actual)?;
         if actual != *expected {
             return Err(invalid("restore preview is stale"));
         }
-        retention::require_no_staging(&access.connection, store)?;
+        retention::require_no_staging(c, held)?;
         let changes = expected
             .after
             .iter()
             .map(|(p, f)| (p.to_string(), f.clone()))
             .collect();
-        access.with_content(|c, scope| {
-            retention::reserve_checkout_with_scope(
-                c,
-                store,
-                &format!("restore:{}", expected.operation_id),
-                &state.snapshot,
-                &changes,
-                Some(scope),
-            )
-        })?;
-        let root = PinnedDirectory::open(&store.root)?;
+        retention::reserve_checkout(
+            c,
+            held,
+            &format!("restore:{}", expected.operation_id),
+            &state.snapshot,
+            &changes,
+        )?;
+        let root = PinnedDirectory::open(&held.store.root)?;
         let parent = root
             .open_child(".layrs".as_ref())?
             .ensure_private_child("projection-quarantine".as_ref())?;
@@ -117,8 +111,8 @@ pub(super) fn apply(
         );
         let directory = parent.ensure_private_child(directory_name.as_ref())?;
         retention::track_directory(
-            &access.connection,
-            store,
+            c,
+            held,
             &format!("restore:{}", expected.operation_id),
             &format!(".layrs/projection-quarantine/{directory_name}"),
             &directory,
@@ -146,15 +140,7 @@ pub(super) fn apply(
             }
             if let Some(new) = &expected.after[path] {
                 let mut staged = directory.create_file(format!("new-{index:04}").as_ref())?;
-                access.with_content(|c, scope| {
-                    capture::storage::stream_file_with_scope(
-                        c,
-                        store,
-                        new,
-                        staged.file_mut(),
-                        Some(scope),
-                    )
-                })?;
+                capture::storage::stream_file(c, held, new, staged.file_mut())?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -175,74 +161,47 @@ pub(super) fn apply(
         directory.sync()?;
         parent.sync()?;
         faults.check(RestorePoint::Staged)?;
-        if access.with_content(|c, scope| {
-            checkout_digest(
-                &capture::scan::scan_with_scope(store, c, &state.snapshot, false, Some(scope))?
-                    .files,
-            )
-        })? != expected.checkout_digest
+        if checkout_digest(&capture::scan::scan(c, held, &state.snapshot)?.files)?
+            != expected.checkout_digest
         {
             return Err(invalid("checkout changed during restore staging"));
         }
-        access.verify()?;
-        access.with_content(|c, scope| {
-            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            for (path, old) in &expected.before {
-                if let Some(old) = old {
-                    let pin =
-                        files::verified(&root, path.as_str(), old, &journal.old_identity[path])?;
-                    capture::storage::persist_pinned_file_with_scope(
-                        &tx,
-                        store,
-                        &pin,
-                        old,
-                        Some(scope),
-                    )?;
-                }
+        held.validate(c)?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for (path, old) in &expected.before {
+            if let Some(old) = old {
+                let pin = files::verified(&root, path.as_str(), old, &journal.old_identity[path])?;
+                capture::storage::persist_pinned_file(&tx, held, &pin, old)?;
             }
-            if checkout_digest(
-                &capture::scan::scan_with_scope(store, &tx, &state.snapshot, false, Some(scope))?
-                    .files,
-            )? != expected.checkout_digest
-            {
-                return Err(invalid("checkout changed during restore preservation"));
-            }
-            tx.execute(
-                "INSERT INTO projection_restore_pending VALUES(1,?1)",
-                [encode(&journal)?],
-            )?;
-            retention::accept_staging(&tx, store, &format!("restore:{}", expected.operation_id))?;
-            let family = format::content_family(&tx, store, Some(scope))?;
-            if let Some(lease) = family.as_ref() {
-                let manifests = expected
-                    .before
-                    .values()
-                    .chain(expected.after.values())
-                    .flatten()
-                    .map(|f| retention::manifest_with_scope(&tx, store, f, Some(scope)))
-                    .collect::<Result<Vec<_>>>()?;
-                retention::accept_claim(
-                    &tx,
-                    store,
-                    lease,
-                    "restore",
-                    &expected.operation_id,
-                    &manifests,
-                )?;
-            }
-            tx.commit()?;
-            Ok(())
-        })?;
+        }
+        if checkout_digest(&capture::scan::scan(&tx, held, &state.snapshot)?.files)?
+            != expected.checkout_digest
+        {
+            return Err(invalid("checkout changed during restore preservation"));
+        }
+        tx.execute(
+            "INSERT INTO projection_restore_pending VALUES(1,?1)",
+            [encode(&journal)?],
+        )?;
+        retention::accept_staging(&tx, held, &format!("restore:{}", expected.operation_id))?;
+        if held.family.is_some() {
+            let manifests = expected
+                .before
+                .values()
+                .chain(expected.after.values())
+                .flatten()
+                .map(|f| retention::manifest(&tx, held, f))
+                .collect::<Result<Vec<_>>>()?;
+            retention::accept_claim(&tx, held, "restore", &expected.operation_id, &manifests)?;
+        }
+        tx.commit()?;
         faults.check(RestorePoint::JournalDurable)?;
-        finish(store, access, &journal, faults)
+        finish(c, held, &journal, faults)
     })
 }
-pub(in crate::projection) fn resume_with_access(
-    store: &ProjectionStore,
-    access: format::Access,
-) -> Result<RestoreReceipt> {
-    access.run(|access: &mut format::Access| -> Result<_> {
-        let length: u64 = access.connection.query_row(
+pub(in crate::projection) fn resume_with_access(access: format::Access) -> Result<RestoreReceipt> {
+    access.run(|c, held| {
+        let length: u64 = c.query_row(
             "SELECT length(payload) FROM projection_restore_pending WHERE singleton=1",
             [],
             |r| r.get(0),
@@ -250,39 +209,39 @@ pub(in crate::projection) fn resume_with_access(
         if length > 8 * 1024 * 1024 {
             return Err(invalid("restore journal exceeds8MiB"));
         }
-        let bytes: Vec<u8> = access.connection.query_row(
+        let bytes: Vec<u8> = c.query_row(
             "SELECT payload FROM projection_restore_pending WHERE singleton=1",
             [],
             |r| r.get(0),
         )?;
-        finish(store, access, &decode(&bytes)?, &NoRestoreFaults)
+        finish(c, held, &decode(&bytes)?, &NoRestoreFaults)
     })
 }
 fn finish(
-    store: &ProjectionStore,
-    access: &mut format::Access,
+    c: &mut Connection,
+    held: &format::Held,
     journal: &Journal,
     faults: &dyn RestoreFaults,
 ) -> Result<RestoreReceipt> {
-    let conflicts: bool = access.connection.query_row("SELECT EXISTS(SELECT 1 FROM projection_install) OR EXISTS(SELECT 1 FROM projection_refresh_pending) OR EXISTS(SELECT 1 FROM projection_namespace_pending) OR EXISTS(SELECT 1 FROM projection_publication_pending) OR EXISTS(SELECT 1 FROM projection_rebase_pending)", [], |r| r.get(0))?;
+    let conflicts: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM projection_install) OR EXISTS(SELECT 1 FROM projection_refresh_pending) OR EXISTS(SELECT 1 FROM projection_namespace_pending) OR EXISTS(SELECT 1 FROM projection_publication_pending) OR EXISTS(SELECT 1 FROM projection_rebase_pending)", [], |r| r.get(0))?;
     if conflicts {
         return Err(invalid("another operation blocks restore recovery"));
     }
-    let state = database::current(&access.connection)?;
+    let state = database::current(c)?;
     let expected = &journal.preview;
     decode(&encode(journal)?)?;
-    validate_destination(store, expected)?;
+    validate_destination(&held.store, expected)?;
     if state.generation != expected.projection_generation
         || state.digest != expected.projection_digest
-        || access.with_content(|c, scope| targets(c, store, &expected.source, Some(scope)))?
-            != expected.after
+        || targets(c, held, &expected.source)? != expected.after
     {
         return Err(invalid("restore base or source changed"));
     }
     validate_paths(&state.snapshot, &expected.before)?;
     validate_paths(&state.snapshot, &expected.after)?;
-    let root = PinnedDirectory::open(&store.root)?;
-    let directory_path = store
+    let root = PinnedDirectory::open(&held.store.root)?;
+    let directory_path = held
+        .store
         .root
         .join(".layrs/projection-quarantine")
         .join(&journal.directory);
@@ -323,7 +282,7 @@ fn finish(
                 directory.sync()?;
             }
             files::verified(&directory, &old_name, old, &journal.old_identity[path])?;
-            access.verify()?;
+            held.validate(c)?;
             faults.check(RestorePoint::PathQuarantined)?;
         }
     }
@@ -331,7 +290,7 @@ fn finish(
         let new_name = format!("new-{index:04}");
         if let Some(new) = new {
             if files::present(&directory_path.join(&new_name))? {
-                install::files::destination_absent(&root, &store.root, path.as_str())?;
+                install::files::destination_absent(&root, &held.store.root, path.as_str())?;
                 let pin = files::verified(&directory, &new_name, new, &journal.new_identity[path])?;
                 let (parent, name) = root.components_to_parent(Path::new(path.as_str()))?;
                 if pin.rename_to(&parent, &name)? {
@@ -341,53 +300,42 @@ fn finish(
                 parent.sync()?;
             }
             files::verified(&root, path.as_str(), new, &journal.new_identity[path])?;
-        } else if files::present(&store.root.join(path.as_str()))? {
+        } else if files::present(&held.store.root.join(path.as_str()))? {
             return Err(invalid("restored deletion reappeared"));
         }
-        access.verify()?;
+        held.validate(c)?;
         faults.check(RestorePoint::PathInstalled)?;
     }
-    let scan = access.with_content(|c, scope| {
-        capture::scan::scan_with_scope(store, c, &state.snapshot, true, Some(scope))
-    })?;
+    let scan = capture::scan::scan(c, held, &state.snapshot)?;
     if checkout_digest(&scan.files)? != expected.after_checkout_digest {
         return Err(invalid("checkout changed during restoration"));
     }
-    verify_installed(&root, &store.root, expected, journal)?;
-    access.verify()?;
-    let capture = access.with_content(|c, scope| {
-        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let capture = capture::storage::persist_restore_in_transaction_with_scope(
-            &tx,
-            store,
-            &state,
-            scan,
-            Some(scope),
-        )?;
-        verify_installed(&root, &store.root, expected, journal)?;
-        tx.execute(
-            "INSERT INTO projection_restore_history VALUES(?1,?2,?3)",
-            params![expected.operation_id, capture.sequence, encode(journal)?],
-        )?;
-        tx.execute(
-            "DELETE FROM projection_restore_pending WHERE singleton=1",
-            [],
-        )?;
-        retention::transfer(
-            &tx,
-            store,
-            "restore",
-            &expected.operation_id,
-            "restore-history",
-            &expected.operation_id,
-        )?;
-        faults.check(RestorePoint::BeforeCommit)?;
-        verify_installed(&root, &store.root, expected, journal)?;
-        tx.commit()?;
-        Ok(capture)
-    })?;
+    verify_installed(&root, &held.store.root, expected, journal)?;
+    held.validate(c)?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let capture = capture::storage::persist_restore_in_transaction(&tx, held, &state, scan)?;
+    verify_installed(&root, &held.store.root, expected, journal)?;
+    tx.execute(
+        "INSERT INTO projection_restore_history VALUES(?1,?2,?3)",
+        params![expected.operation_id, capture.sequence, encode(journal)?],
+    )?;
+    tx.execute(
+        "DELETE FROM projection_restore_pending WHERE singleton=1",
+        [],
+    )?;
+    retention::transfer(
+        &tx,
+        held,
+        "restore",
+        &expected.operation_id,
+        "restore-history",
+        &expected.operation_id,
+    )?;
+    faults.check(RestorePoint::BeforeCommit)?;
+    verify_installed(&root, &held.store.root, expected, journal)?;
+    tx.commit()?;
     faults.check(RestorePoint::AfterCommit)?;
-    access.verify()?;
+    held.validate(c)?;
     Ok(RestoreReceipt {
         operation_id: expected.operation_id.clone(),
         capture,
@@ -408,11 +356,10 @@ fn verify_installed(
     }
     Ok(())
 }
-pub(super) fn history_with_scope(
+pub(super) fn history(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     id: &str,
-    scope: Option<&format::Held>,
 ) -> Result<Option<(Journal, CapturedPatch)>> {
     let length: Option<u64> = c
         .query_row(
@@ -433,13 +380,13 @@ pub(super) fn history_with_scope(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let journal = decode(&bytes)?;
-    let capture = capture::storage::load_with_scope(c, store, sequence, scope)?;
+    let capture = capture::storage::load(c, held, sequence)?;
     // An imported operation keeps the destination it was reviewed for, the
     // source checkout. Applying it again needs a new preview.
-    let marker = if capture.identity == *store.identity() {
-        store.marker.clone()
+    let marker = if capture.identity == *held.store.identity() {
+        held.store.marker.clone()
     } else {
-        let import = conversion::provenance(c, store)?
+        let import = conversion::provenance(c, &held.store)?
             .ok_or_else(|| invalid("restore history has no import provenance"))?;
         serde_json::from_slice::<format::Marker>(&import.source_marker).map_err(invalid)?
     };
@@ -466,7 +413,7 @@ pub(super) fn history_with_scope(
         .chain(journal.preview.after.values())
         .flatten()
     {
-        capture::storage::file_manifest_with_scope(c, store, file, scope)?;
+        capture::storage::file_manifest(c, held, file)?;
     }
     Ok(Some((journal, capture)))
 }
@@ -510,18 +457,14 @@ fn validate_history_preview(
     }
     Ok(())
 }
-pub(in crate::projection) fn verify_history(
-    c: &Connection,
-    store: &ProjectionStore,
-) -> Result<u64> {
+pub(in crate::projection) fn verify_history(c: &Connection, held: &format::Held) -> Result<u64> {
     let mut statement =
         c.prepare("SELECT operation_id FROM projection_restore_history ORDER BY operation_id")?;
     let mut rows = statement.query([])?;
     let mut count = 0;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
-        history_with_scope(c, store, &id, None)?
-            .ok_or_else(|| invalid("restore history missing"))?;
+        history(c, held, &id)?.ok_or_else(|| invalid("restore history missing"))?;
         count += 1;
     }
     Ok(count)

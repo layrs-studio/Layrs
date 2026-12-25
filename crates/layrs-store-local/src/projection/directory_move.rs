@@ -82,17 +82,16 @@ impl ProjectionStore {
         destination: &RepoPath,
     ) -> Result<DirectoryMovePreview> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            database::require_mutable(&access.connection)?;
-            let state = database::current(&access.connection)?;
+        access.run(|c, held| {
+            database::require_mutable(c)?;
+            let state = database::current(c)?;
             if state.generation != expected_generation {
                 return Err(ProjectionStoreError::Stale {
                     expected: expected_generation,
                     actual: state.generation,
                 });
             }
-            let preview = preview(self, &access.connection, &state, source, destination)?;
-            access.verify()?;
+            let preview = preview(c, held, &state, source, destination)?;
             Ok(preview)
         })
     }
@@ -108,24 +107,18 @@ impl ProjectionStore {
             return Err(invalid("directory move preview digest mismatch"));
         }
         let access = format::access(self, SessionMode::Exclusive)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            database::require_mutable(&access.connection)?;
-            if let Some(capture) = completed(&access.connection, self, expected)? {
+        access.run(|c, held| {
+            database::require_mutable(c)?;
+            if let Some(capture) = completed(c, held, expected)? {
                 return Ok(capture);
             }
-            let state = database::current(&access.connection)?;
+            let state = database::current(c)?;
             if state.generation != expected.projection_generation
                 || state.digest != expected.projection_digest
             {
                 return Err(invalid("directory move projection changed"));
             }
-            let mut actual = preview(
-                self,
-                &access.connection,
-                &state,
-                &expected.source,
-                &expected.destination,
-            )?;
+            let mut actual = preview(c, held, &state, &expected.source, &expected.destination)?;
             actual.operation_id = expected.operation_id.clone();
             actual.digest = actual.computed_digest()?;
             if &actual != expected {
@@ -144,8 +137,8 @@ impl ProjectionStore {
                     );
                 }
                 retention::reserve_checkout(
-                    &access.connection,
-                    self,
+                    c,
+                    held,
                     &format!("directory-move:{}", expected.operation_id),
                     &state.snapshot,
                     &changes,
@@ -160,17 +153,15 @@ impl ProjectionStore {
             if bytes.len() > MAX_JOURNAL {
                 return Err(invalid("directory move journal exceeds8MiB"));
             }
-            access.verify()?;
-            let tx = access
-                .connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            held.validate(c)?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if self.marker.shared.is_some() {
                 let root = PinnedDirectory::open(&self.root)?;
                 for (path, file) in &expected.source_files {
                     let pin = root.open_relative_file(Path::new(path))?;
                     retention::retain_pinned(
                         &tx,
-                        self,
+                        held,
                         &pin,
                         file,
                         "directory-move",
@@ -184,14 +175,14 @@ impl ProjectionStore {
             )?;
             tx.commit()?;
             faults.check(NamespacePoint::JournalDurable)?;
-            finish(self, access, &journal, faults)
+            finish(c, held, &journal, faults)
         })
     }
 }
 
 fn preview(
-    store: &ProjectionStore,
     c: &Connection,
+    held: &format::Held,
     state: &VersionedProjection,
     source: &RepoPath,
     destination: &RepoPath,
@@ -203,14 +194,14 @@ fn preview(
         ));
     }
     validate_roots(&state.snapshot, source, destination)?;
-    let root = PinnedDirectory::open(&store.root)?;
+    let root = PinnedDirectory::open(&held.store.root)?;
     let (source_parent, source_name) = root.existing_parent(Path::new(source.as_str()))?;
     let source_dir = source_parent.open_child_for_traversal(&source_name)?;
     let (destination_parent, _) = root.existing_parent(Path::new(destination.as_str()))?;
-    absent(&store.root.join(destination.as_str()))?;
-    let scan = capture::scan::scan(store, c, &state.snapshot, false)?;
+    absent(&held.store.root.join(destination.as_str()))?;
+    let scan = capture::scan::scan(c, held, &state.snapshot)?;
     let source_files = source_files(&scan.files, source)?;
-    validate_directory_mapping(store, c, &state.snapshot, source, destination)?;
+    validate_directory_mapping(c, held, &state.snapshot, source, destination)?;
     let after = mapped_files(
         &state.snapshot,
         &scan.files,
@@ -277,8 +268,8 @@ fn source_files(
     Ok(result)
 }
 fn validate_directory_mapping(
-    store: &ProjectionStore,
     c: &Connection,
+    held: &format::Held,
     snapshot: &ProjectionSnapshot,
     source: &RepoPath,
     destination: &RepoPath,
@@ -287,12 +278,12 @@ fn validate_directory_mapping(
     let traversal = selection.traversal(snapshot.path_semantics)?;
     let mut pending = vec![(
         String::new(),
-        PinnedDirectory::open(&store.root.join(source.as_str()))?,
+        PinnedDirectory::open(&held.store.root.join(source.as_str()))?,
     )];
     let mut count = 0usize;
     while let Some((relative, directory)) = pending.pop() {
         directory.verify_path_identity()?;
-        for item in fs::read_dir(store.root.join(source.as_str()).join(&relative))? {
+        for item in fs::read_dir(held.store.root.join(source.as_str()).join(&relative))? {
             let item = item?;
             let name = item
                 .file_name()
@@ -426,14 +417,14 @@ fn mapped_files(
 }
 
 fn finish(
-    store: &ProjectionStore,
-    access: &mut format::Access,
+    c: &mut Connection,
+    held: &format::Held,
     journal: &Journal,
     faults: &dyn NamespaceFaults,
 ) -> Result<CapturedPatch> {
     let expected = &journal.preview;
-    let state = database::current(&access.connection)?;
-    let selection = selection::current(&access.connection)?;
+    let state = database::current(c)?;
+    let selection = selection::current(c)?;
     if !selection.includes_subtree(&expected.source)
         || !selection.includes_subtree(&expected.destination)
     {
@@ -448,18 +439,18 @@ fn finish(
         return Err(invalid("directory move recovery identity mismatch"));
     }
     validate_record_plan(&state.snapshot, expected)?;
-    let root = PinnedDirectory::open(&store.root)?;
+    let root = PinnedDirectory::open(&held.store.root)?;
     let (source_parent, source_name) = root.existing_parent(Path::new(expected.source.as_str()))?;
     let (destination_parent, destination_name) =
         root.existing_parent(Path::new(expected.destination.as_str()))?;
-    match fs::symlink_metadata(store.root.join(expected.source.as_str())) {
+    match fs::symlink_metadata(held.store.root.join(expected.source.as_str())) {
         Ok(_) => {
             let source_dir = source_parent.open_child_for_traversal(&source_name)?;
             if source_dir.identity_token() != expected.source_directory_identity {
                 return Err(invalid("directory source identity changed"));
             }
-            absent(&store.root.join(expected.destination.as_str()))?;
-            let before = capture::scan::scan(store, &access.connection, &state.snapshot, false)?;
+            absent(&held.store.root.join(expected.destination.as_str()))?;
+            let before = capture::scan::scan(c, held, &state.snapshot)?;
             if checkout_digest(&before.files)? != expected.checkout_digest
                 || source_files(&before.files, &expected.source)? != expected.source_files
             {
@@ -468,8 +459,8 @@ fn finish(
                 ));
             }
             validate_directory_mapping(
-                store,
-                &access.connection,
+                c,
+                held,
                 &state.snapshot,
                 &expected.source,
                 &expected.destination,
@@ -489,17 +480,17 @@ fn finish(
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
     }
-    absent(&store.root.join(expected.source.as_str()))?;
+    absent(&held.store.root.join(expected.source.as_str()))?;
     let destination_dir = destination_parent.open_child_for_traversal(&destination_name)?;
     if destination_dir.identity_token() != expected.source_directory_identity {
         return Err(invalid("directory destination identity changed"));
     }
-    let first = capture::scan::scan(store, &access.connection, &state.snapshot, false)?;
+    let first = capture::scan::scan(c, held, &state.snapshot)?;
     if checkout_digest(&first.files)? != expected.after_checkout_digest {
         return Err(invalid("directory destination content changed"));
     }
     faults.check(NamespacePoint::PathApplied)?;
-    let second = capture::scan::scan(store, &access.connection, &state.snapshot, true)?;
+    let second = capture::scan::scan(c, held, &state.snapshot)?;
     if first.files != second.files
         || checkout_digest(&second.files)? != expected.after_checkout_digest
     {
@@ -507,13 +498,11 @@ fn finish(
     }
     destination_dir.verify_path_identity()?;
     root.verify_path_identity()?;
-    access.verify()?;
-    let tx = access
-        .connection
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let capture = capture::storage::persist_in_transaction(&tx, store, &state, second)?;
+    held.validate(c)?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let capture = capture::storage::persist_in_transaction(&tx, held, &state, second)?;
     destination_dir.verify_path_identity()?;
-    absent(&store.root.join(expected.source.as_str()))?;
+    absent(&held.store.root.join(expected.source.as_str()))?;
     let mut completed = journal.clone();
     completed.capture_digest = Some(capture.digest.clone());
     let bytes = canonical_json(&completed).map_err(invalid)?;
@@ -527,24 +516,24 @@ fn finish(
     )?;
     retention::transfer(
         &tx,
-        store,
+        held,
         "directory-move",
         &expected.operation_id,
         "namespace-history",
         &capture.digest,
     )?;
     faults.check(NamespacePoint::BeforeCommit)?;
-    let final_scan = capture::scan::scan(store, &tx, &state.snapshot, false)?;
+    let final_scan = capture::scan::scan(&tx, held, &state.snapshot)?;
     if checkout_digest(&final_scan.files)? != expected.after_checkout_digest {
         return Err(invalid("directory checkout changed before commit"));
     }
     destination_dir.verify_path_identity()?;
-    absent(&store.root.join(expected.source.as_str()))?;
+    absent(&held.store.root.join(expected.source.as_str()))?;
     root.verify_path_identity()?;
-    access.held.verify()?;
+    held.verify()?;
     tx.commit()?;
     faults.check(NamespacePoint::AfterCommit)?;
-    access.verify()?;
+    held.validate(c)?;
     Ok(capture)
 }
 
@@ -592,8 +581,8 @@ fn validate_record_plan(
 }
 
 pub(super) fn resume_payload(
-    store: &ProjectionStore,
-    access: &mut format::Access,
+    c: &mut Connection,
+    held: &format::Held,
     bytes: &[u8],
 ) -> Result<CapturedPatch> {
     if bytes.len() > MAX_JOURNAL {
@@ -603,12 +592,12 @@ pub(super) fn resume_payload(
     if canonical_json(&journal).map_err(invalid)? != bytes {
         return Err(invalid("directory move journal is not canonical"));
     }
-    finish(store, access, &journal, &NoNamespaceFaults)
+    finish(c, held, &journal, &NoNamespaceFaults)
 }
 
 fn completed(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     expected: &DirectoryMovePreview,
 ) -> Result<Option<CapturedPatch>> {
     let exists: bool = c.query_row(
@@ -628,26 +617,26 @@ fn completed(
         [&expected.digest],
         |r| r.get(0),
     )?;
-    let journal = verify_record(c, store, &expected.digest, sequence, &bytes)?;
+    let journal = verify_record(c, held, &expected.digest, sequence, &bytes)?;
     if journal.preview != *expected {
         return Err(invalid("directory move replay identity changed"));
     }
-    Ok(Some(capture::storage::load(c, store, sequence)?))
+    Ok(Some(capture::storage::load(c, held, sequence)?))
 }
 
 pub(in crate::projection) fn verify_history_record(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     key: &str,
     sequence: u64,
     bytes: &[u8],
 ) -> Result<()> {
-    verify_record(c, store, key, sequence, bytes)?;
+    verify_record(c, held, key, sequence, bytes)?;
     Ok(())
 }
 fn verify_record(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     key: &str,
     sequence: u64,
     bytes: &[u8],
@@ -664,7 +653,7 @@ fn verify_record(
     {
         return Err(invalid("directory move history identity mismatch"));
     }
-    let capture = capture::storage::load(c, store, sequence)?;
+    let capture = capture::storage::load(c, held, sequence)?;
     if capture.projection_generation != preview.projection_generation
         || capture.projection_digest != preview.projection_digest
         || journal.capture_digest.as_deref() != Some(capture.digest.as_str())

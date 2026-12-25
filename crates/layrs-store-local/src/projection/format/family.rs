@@ -124,31 +124,31 @@ pub(in crate::projection) fn create(
 /// an exclusive owner lock, and a validated writer. No root reopen
 /// or caller-supplied snapshot may substitute a different member at acceptance.
 pub(in crate::projection) fn finish_initialization(
-    store: &ProjectionStore,
-    access: &Access,
+    c: &mut rusqlite::Connection,
+    held: &Held,
 ) -> Result<()> {
-    if store.marker.shared.is_none() || store.marker.import_digest.is_some() {
+    let marker = &held.store.marker;
+    if marker.shared.is_none() || marker.import_digest.is_some() {
         return Err(invalid(
             "ordinary initialization requires a non-import shared member",
         ));
     }
-    if access.held.is_ready()? {
+    if held.is_ready()? {
         return Ok(());
     }
-    database::require_mutable(&access.connection)?;
-    let current = database::current(&access.connection)?;
-    let initial = super::super::offline::snapshot_at(&access.connection, 0, None)?.snapshot;
-    let selection = super::super::selection::at(&access.connection, 0)?;
-    store.marker.validate_initial_selection(&selection)?;
+    database::require_mutable(c)?;
+    let current = database::current(c)?;
+    let initial = super::super::offline::snapshot_at(c, 0, None)?.snapshot;
+    let selection = super::super::selection::at(c, 0)?;
+    marker.validate_initial_selection(&selection)?;
     validate_platform(&initial)?;
     if current.generation != 0 || current.snapshot != initial
-        || super::super::selection::current(&access.connection)? != selection
+        || super::super::selection::current(c)? != selection
         || initial.entries.iter().any(|e| e.state == layrs_core::projection::EntryState::Materialized)
-        || access.connection.query_row("SELECT EXISTS(SELECT 1 FROM projection_captures) OR EXISTS(SELECT 1 FROM projection_claims) OR EXISTS(SELECT 1 FROM projection_preparations) OR EXISTS(SELECT 1 FROM projection_budgets) OR EXISTS(SELECT 1 FROM projection_prejournal) OR EXISTS(SELECT 1 FROM projection_publications)", [], |r| r.get::<_, bool>(0))?
+        || c.query_row("SELECT EXISTS(SELECT 1 FROM projection_captures) OR EXISTS(SELECT 1 FROM projection_claims) OR EXISTS(SELECT 1 FROM projection_preparations) OR EXISTS(SELECT 1 FROM projection_budgets) OR EXISTS(SELECT 1 FROM projection_prejournal) OR EXISTS(SELECT 1 FROM projection_publications)", [], |r| r.get::<_, bool>(0))?
     {
         return Err(invalid("bootstrap already contains accepted work"));
     }
-    access.verify()?;
-    access.held.lease()?.register(&store.marker, true)?;
-    access.verify()
+    held.validate(c)?;
+    held.lease()?.register(marker, true)
 }

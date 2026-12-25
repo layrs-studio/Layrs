@@ -93,12 +93,11 @@ impl ProjectionStore {
     /// One shared lock binds the selection and snapshot to the same generation.
     pub fn state_with_selection(&self) -> Result<(VersionedProjection, ProjectionSelection)> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            access.with_content(|c, scope| database::require_idle_with_scope(c, self, scope))?;
-            let state = database::current(&access.connection)?;
-            let selection = current(&access.connection)?;
+        access.run(|c, _| {
+            database::require_idle(c)?;
+            let state = database::current(c)?;
+            let selection = current(c)?;
             selection.validate_snapshot(&state.snapshot)?;
-            access.verify()?;
             Ok((state, selection))
         })
     }

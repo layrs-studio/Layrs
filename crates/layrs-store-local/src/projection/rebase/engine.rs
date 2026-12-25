@@ -26,25 +26,18 @@ pub(super) fn apply(
         return Err(invalid("rebase preview digest mismatch"));
     }
     let access = format::access(store, SessionMode::Exclusive)?;
-    access.run(|access: &mut format::Access| -> Result<_> {
-    database::require_mutable(&access.connection)?;
-    if let Some(capture) = history::completed(&access.connection, store, expected)? {
+    access.run(|c, held| {
+    database::require_mutable(c)?;
+    if let Some(capture) = history::completed(c, held, expected)? {
         return Ok(capture);
     }
-    let state = database::current(&access.connection)?;
+    let state = database::current(c)?;
     if state.generation != expected.projection_generation
         || state.digest != expected.projection_digest
     {
         return Err(invalid("rebase projection changed"));
     }
-    let mut actual = preview(
-        store,
-        &access.connection,
-        &state,
-        expected.capture_sequence,
-        &expected.target,
-        &expected.resolutions,
-    )?;
+    let mut actual = preview(c, held, &state, expected.capture_sequence, &expected.target, &expected.resolutions)?;
     actual.operation_id = expected.operation_id.clone();
     actual.digest = actual.computed_digest()?;
     if actual != *expected {
@@ -56,27 +49,27 @@ pub(super) fn apply(
         .map(|(p, f)| (p.to_string(), f.clone()))
         .collect();
     retention::reserve_checkout_against(
-        &access.connection,
-        store,
+        c,
+        held,
         &format!("rebase:{}", expected.operation_id),
         &state.snapshot,
         &expected.target,
         &changes,
     )?;
     let mut base_manifests = Vec::new();
-    if let Some(lease) = &access.held.family {
+    if let Some(lease) = &held.family {
         for entry in &expected.target.entries {
             if entry.state != EntryState::Materialized {
                 continue;
             }
             if let Some(TreeEntryTarget::File { file_id }) = &entry.target {
-                let manifest = retention::lookup(&access.connection,store,lease,file_id)?.ok_or_else(|| invalid(format!("offline_missing_rebase_base: {} {file_id}; prepare incoming base bytes separately from resolved checkout bytes",entry.path)))?;
+                let manifest = retention::lookup(c, held, file_id)?.ok_or_else(|| invalid(format!("offline_missing_rebase_base: {} {file_id}; prepare incoming base bytes separately from resolved checkout bytes",entry.path)))?;
                 lease.verify_manifest(&manifest)?;
                 base_manifests.push(manifest);
             }
         }
     }
-    let root = PinnedDirectory::open(&store.root)?;
+    let root = PinnedDirectory::open(&held.store.root)?;
     let directory_name = format!(
         "rebase-{}-{}-{}",
         &expected.digest[7..23],
@@ -111,12 +104,12 @@ pub(super) fn apply(
             verify_pin(&pin, &record)?;
             journal.old.push(record);
         } else if expected.resolutions[path].is_some() {
-            install::files::destination_absent(&root, &store.root, path.as_str())?;
+            install::files::destination_absent(&root, &held.store.root, path.as_str())?;
         }
     }
     root.verify_path_identity()?;
-    access.verify()?;
-    access.connection.execute(
+    held.validate(c)?;
+    c.execute(
         "INSERT INTO projection_rebase_pending VALUES(1,?1)",
         [encode(&journal)?],
     )?;
@@ -157,32 +150,24 @@ pub(super) fn apply(
     directory.sync()?;
     parent.sync()?;
     faults.check(RebasePoint::Staged)?;
-    let scan = capture::scan::scan(store, &access.connection, &state.snapshot, false)?;
+    let scan = capture::scan::scan(c, held, &state.snapshot)?;
     if checkout_digest(&scan.files)? != expected.checkout_digest
         || scan.changes
-            != capture::storage::load(&access.connection, store, expected.capture_sequence)?.changes
+            != capture::storage::load(c, held, expected.capture_sequence)?.changes
     {
         return Err(invalid("checkout changed while staging rebase"));
     }
     journal.ready = true;
-    access.verify()?;
-    let tx = access
-        .connection
+    held.validate(c)?;
+    let tx = c
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if let Some(lease) = &access.held.family {
-        retention::accept_claim(
-            &tx,
-            store,
-            lease,
-            "rebase",
-            &expected.operation_id,
-            &base_manifests,
-        )?;
+    if held.family.is_some() {
+        retention::accept_claim(&tx, held, "rebase", &expected.operation_id, &base_manifests)?;
         for old in &journal.old {
             let pin = root.open_relative_file(Path::new(old.path.as_str()))?;
             retention::retain_pinned(
                 &tx,
-                store,
+                held,
                 &pin,
                 &old.file,
                 "rebase",
@@ -193,7 +178,7 @@ pub(super) fn apply(
             let pin = directory.open_file(new.name.as_ref())?;
             retention::retain_pinned(
                 &tx,
-                store,
+                held,
                 &pin,
                 &new.file,
                 "rebase",
@@ -207,24 +192,20 @@ pub(super) fn apply(
     )?;
     tx.commit()?;
     faults.check(RebasePoint::JournalDurable)?;
-    finish(store, access, &journal, faults)
+    finish(c, held, &journal, faults)
     })
 }
 
-pub(in crate::projection) fn resume_with_access(
-    store: &ProjectionStore,
-    access: format::Access,
-) -> Result<CapturedPatch> {
-    access.run(|access: &mut format::Access| -> Result<_> {
-    let conflicts: bool = access.connection.query_row(
+pub(in crate::projection) fn resume_with_access(access: format::Access) -> Result<CapturedPatch> {
+    access.run(|c, held| {
+    let conflicts: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM projection_install) OR EXISTS(SELECT 1 FROM projection_namespace_pending) OR EXISTS(SELECT 1 FROM projection_refresh_pending) OR EXISTS(SELECT 1 FROM projection_restore_pending) OR EXISTS(SELECT 1 FROM projection_publication_pending)", [], |r| r.get(0))?;
     if conflicts {
         return Err(invalid(
             "another projection operation blocks rebase recovery",
         ));
     }
-    let length: Option<u64> = access
-        .connection
+    let length: Option<u64> = c
         .query_row(
             "SELECT length(payload) FROM projection_rebase_pending WHERE singleton=1",
             [],
@@ -235,25 +216,25 @@ pub(in crate::projection) fn resume_with_access(
     if length > MAX_JOURNAL as u64 {
         return Err(invalid("rebase journal exceeds64MiB"));
     }
-    let bytes: Vec<u8> = access.connection.query_row(
+    let bytes: Vec<u8> = c.query_row(
         "SELECT payload FROM projection_rebase_pending WHERE singleton=1",
         [],
         |r| r.get(0),
     )?;
     let journal = decode(&bytes)?;
-    let current = database::current(&access.connection)?;
-    validate_journal(&access.connection, store, &current, &journal)?;
+    let current = database::current(c)?;
+    validate_journal(c, held, &current, &journal)?;
     if !journal.ready {
-        let scan = capture::scan::scan(store, &access.connection, &current.snapshot, false)?;
+        let scan = capture::scan::scan(c, held, &current.snapshot)?;
         if checkout_digest(&scan.files)? != journal.preview.checkout_digest {
             return Err(invalid("incomplete rebase staging changed checkout"));
         }
-        let root = PinnedDirectory::open(&store.root)?;
+        let root = PinnedDirectory::open(&held.store.root)?;
         for old in &journal.old {
             verify_path(&root, old.path.as_str(), old)?;
         }
-        access.verify()?;
-        access.connection.execute(
+        held.validate(c)?;
+        c.execute(
             "DELETE FROM projection_rebase_pending WHERE singleton=1",
             [],
         )?;
@@ -261,22 +242,22 @@ pub(in crate::projection) fn resume_with_access(
             "rebase staging incomplete; retry with prepared bytes",
         ));
     }
-    finish(store, access, &journal, &NoRebaseFaults)
+    finish(c, held, &journal, &NoRebaseFaults)
     })
 }
 
 fn finish(
-    store: &ProjectionStore,
-    access: &mut format::Access,
+    c: &mut Connection,
+    held: &format::Held,
     journal: &Journal,
     faults: &dyn RebaseFaults,
 ) -> Result<CapturedPatch> {
-    let current = database::current(&access.connection)?;
-    validate_journal(&access.connection, store, &current, journal)?;
+    let current = database::current(c)?;
+    validate_journal(c, held, &current, journal)?;
     if !journal.ready {
         return Err(invalid("rebase staging incomplete"));
     }
-    let root = PinnedDirectory::open(&store.root)?;
+    let root = PinnedDirectory::open(&held.store.root)?;
     let parent = root
         .open_child(".layrs".as_ref())?
         .open_child("projection-quarantine".as_ref())?;
@@ -284,7 +265,8 @@ fn finish(
     if Some(directory.identity_token()) != journal.directory_identity {
         return Err(invalid("rebase quarantine directory replaced"));
     }
-    let directory_path = store
+    let directory_path = held
+        .store
         .root
         .join(".layrs/projection-quarantine")
         .join(&journal.directory);
@@ -299,7 +281,7 @@ fn finish(
         if present(&directory_path.join(&record.name))? {
             verify_path(&directory, &record.name, record)?;
             if !journal.old.iter().any(|old| old.path == record.path) {
-                install::files::destination_absent(&root, &store.root, record.path.as_str())?;
+                install::files::destination_absent(&root, &held.store.root, record.path.as_str())?;
             }
         } else {
             verify_path(&root, record.path.as_str(), record)?;
@@ -315,12 +297,12 @@ fn finish(
             directory.sync()?;
         }
         verify_path(&directory, &record.name, record)?;
-        access.verify()?;
+        held.validate(c)?;
         faults.check(RebasePoint::PathQuarantined)?;
     }
     for record in &journal.new {
         if present(&directory_path.join(&record.name))? {
-            install::files::destination_absent(&root, &store.root, record.path.as_str())?;
+            install::files::destination_absent(&root, &held.store.root, record.path.as_str())?;
             let pin = verify_path(&directory, &record.name, record)?;
             let (target_parent, target_name) =
                 root.components_to_parent(Path::new(record.path.as_str()))?;
@@ -331,7 +313,7 @@ fn finish(
             directory.sync()?;
         }
         verify_path(&root, record.path.as_str(), record)?;
-        access.verify()?;
+        held.validate(c)?;
         faults.check(RebasePoint::PathInstalled)?;
     }
     for record in &journal.old {
@@ -343,38 +325,36 @@ fn finish(
     for (path, old) in &journal.preview.before {
         if old.is_some()
             && journal.preview.resolutions[path].is_none()
-            && present(&store.root.join(path.as_str()))?
+            && present(&held.store.root.join(path.as_str()))?
         {
             return Err(invalid("rebase deleted path reappeared"));
         }
     }
-    let first = capture::scan::scan(store, &access.connection, &journal.preview.target, false)?;
+    let first = capture::scan::scan(c, held, &journal.preview.target)?;
     if checkout_digest(&first.files)? != journal.preview.after_checkout_digest {
         return Err(invalid("rebase resulting checkout differs from preview"));
     }
-    let second = capture::scan::scan(store, &access.connection, &journal.preview.target, true)?;
+    let second = capture::scan::scan(c, held, &journal.preview.target)?;
     if first.files != second.files
         || checkout_digest(&second.files)? != journal.preview.after_checkout_digest
     {
         return Err(invalid("rebase checkout changed during finalization"));
     }
-    access.verify()?;
-    let tx = access
-        .connection
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    held.validate(c)?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     for old in &journal.old {
         let pin = verify_path(&directory, &old.name, old)?;
-        capture::storage::persist_pinned_file(&tx, store, &pin, &old.file)?;
+        capture::storage::persist_pinned_file(&tx, held, &pin, &old.file)?;
     }
     let state = database::advance(&tx, &current, &journal.preview.target)?;
-    let captured = capture::storage::persist_in_transaction(&tx, store, &state, second)?;
+    let captured = capture::storage::persist_in_transaction(&tx, held, &state, second)?;
     for old in &journal.old {
         verify_path(&directory, &old.name, old)?;
     }
     for new in &journal.new {
         verify_path(&root, new.path.as_str(), new)?;
     }
-    if checkout_digest(&capture::scan::scan(store, &tx, &state.snapshot, false)?.files)?
+    if checkout_digest(&capture::scan::scan(&tx, held, &state.snapshot)?.files)?
         != journal.preview.after_checkout_digest
     {
         return Err(invalid("rebase checkout changed before commit"));
@@ -394,7 +374,7 @@ fn finish(
     )?;
     retention::transfer(
         &tx,
-        store,
+        held,
         "rebase",
         &journal.preview.operation_id,
         "rebase-history",
@@ -412,25 +392,25 @@ fn finish(
     }
     for (path, value) in &journal.preview.resolutions {
         if value.is_none() {
-            install::files::destination_absent(&root, &store.root, path.as_str())?;
+            install::files::destination_absent(&root, &held.store.root, path.as_str())?;
         }
     }
-    if checkout_digest(&capture::scan::scan(store, &tx, &state.snapshot, false)?.files)?
+    if checkout_digest(&capture::scan::scan(&tx, held, &state.snapshot)?.files)?
         != journal.preview.after_checkout_digest
     {
         return Err(invalid("rebase checkout changed at commit boundary"));
     }
     root.verify_path_identity()?;
-    access.held.verify()?;
+    held.verify()?;
     tx.commit()?;
     faults.check(RebasePoint::AfterCommit)?;
-    access.verify()?;
+    held.validate(c)?;
     Ok(captured)
 }
 
 fn validate_journal(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     current: &VersionedProjection,
     journal: &Journal,
 ) -> Result<()> {
@@ -452,7 +432,7 @@ fn validate_journal(
     if expected.before.keys().ne(expected.resolutions.keys()) {
         return Err(invalid("rebase before/resolution paths differ"));
     }
-    let patch = capture::storage::load(c, store, expected.capture_sequence)?;
+    let patch = capture::storage::load(c, held, expected.capture_sequence)?;
     let latest: Option<u64> =
         c.query_row("SELECT MAX(sequence) FROM projection_captures", [], |r| {
             r.get(0)
