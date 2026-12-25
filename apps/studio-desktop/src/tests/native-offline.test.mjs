@@ -180,16 +180,9 @@ test("database recovery requires typed rollback evidence and preserves applicati
   assert.throws(() => m.recoveredInspection({ ...after, shared: false }, before));
 });
 
-test("initialization recovery requires only the exact typed initializing reason", () => {
-  const pending = { identity: status.identity, binding: binding(), shared: true, recovery: ["initializing"], conversion: { allowed: false, reason: "initializing" } };
-  assert.deepEqual(plain(m.initializationRecoveryRequest(pending)), { action: "resumeInitialization", expected: pending.binding });
-  for (const recovery of [[], ["conversion"], ...["familyRollback", "worktreeRollback", "conversion", "filesystemOperation", "publication"].map(r => ["initializing", r])]) assert.throws(() => m.initializationRecoveryRequest({ ...pending, recovery }));
-});
-
-for (const reason of ["worktreeRollback", "initializing"]) test(`recovery reply preserves the full native binding with equal logical identity (${reason})`, () => {
-  const before = { identity: status.identity, binding: binding(), shared: true, recovery: [reason], conversion: { allowed: false, reason } };
-  const sent = reason === "initializing" ? m.initializationRecoveryRequest(before) : m.databaseRecoveryRequest(before);
-  assert.equal(sent.expected, before.binding);
+test("recovery reply preserves the full native binding with equal logical identity", () => {
+  const before = { identity: status.identity, binding: binding(), shared: true, recovery: ["worktreeRollback"], conversion: { allowed: false, reason: "worktreeRollback" } };
+  assert.equal(m.databaseRecoveryRequest(before).expected, before.binding);
   const after = { ...before, recovery: [], binding: Object.fromEntries(Object.entries(before.binding).reverse()) };
   after.binding.identity = Object.fromEntries(Object.entries(before.identity).reverse());
   assert.equal(m.recoveredInspection(after, before), after);
@@ -224,7 +217,6 @@ test("every recovery request retains the entire native binding and refuses missi
   const cases = [
     [[], value => m.reservationRecoveryRequest(value)],
     [["familyRollback"], value => m.databaseRecoveryRequest(value)],
-    [["initializing"], value => m.initializationRecoveryRequest(value)],
     ...["resumeInstallation", "resumeNamespace", "resumeRefresh", "resumeRestore", "resumeRebase"].map(action => [["filesystemOperation"], value => m.filesystemRecoveryRequest(value, action)]),
   ];
   for (const [recovery, send] of cases) {

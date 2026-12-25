@@ -119,36 +119,3 @@ fn create_member_directory(
     metadata.sync()?;
     Ok(metadata)
 }
-
-/// The bound recovery handle already holds the exact marker/private database,
-/// an exclusive owner lock, and a validated writer. No root reopen
-/// or caller-supplied snapshot may substitute a different member at acceptance.
-pub(in crate::projection) fn finish_initialization(
-    c: &mut rusqlite::Connection,
-    held: &Held,
-) -> Result<()> {
-    let marker = &held.store.marker;
-    if marker.shared.is_none() || marker.import_digest.is_some() {
-        return Err(invalid(
-            "ordinary initialization requires a non-import shared member",
-        ));
-    }
-    if held.is_ready()? {
-        return Ok(());
-    }
-    database::require_mutable(c)?;
-    let current = database::current(c)?;
-    let initial = super::super::offline::snapshot_at(c, 0, None)?.snapshot;
-    let selection = super::super::selection::at(c, 0)?;
-    marker.validate_initial_selection(&selection)?;
-    validate_platform(&initial)?;
-    if current.generation != 0 || current.snapshot != initial
-        || super::super::selection::current(c)? != selection
-        || initial.entries.iter().any(|e| e.state == layrs_core::projection::EntryState::Materialized)
-        || c.query_row("SELECT EXISTS(SELECT 1 FROM projection_captures) OR EXISTS(SELECT 1 FROM projection_claims) OR EXISTS(SELECT 1 FROM projection_preparations) OR EXISTS(SELECT 1 FROM projection_budgets) OR EXISTS(SELECT 1 FROM projection_prejournal) OR EXISTS(SELECT 1 FROM projection_publications)", [], |r| r.get::<_, bool>(0))?
-    {
-        return Err(invalid("bootstrap already contains accepted work"));
-    }
-    held.validate(c)?;
-    held.lease()?.register(marker, true)
-}

@@ -84,9 +84,15 @@ impl ProjectionRecovery {
             caller,
         })
     }
-    fn access(&self, initializing: bool) -> Result<Access> {
+    /// No implicit SQLite rollback or claim settlement.
+    fn access(&self) -> Result<Access> {
         self.caller.verify_path_identity()?;
-        access(&self.store, &self.binding, initializing)
+        let held = Held::open(&self.store, SessionMode::Exclusive)?;
+        self.binding.require(&held)?;
+        if !held.is_ready()? {
+            return Err(invalid("Worktree registration is not ready"));
+        }
+        held.access(SessionMode::Exclusive)
     }
     /// A checkout alone can roll back its private database explicitly. Shared
     /// private or family hot journals cannot prove their backend and
@@ -95,44 +101,22 @@ impl ProjectionRecovery {
         self.caller.verify_path_identity()?;
         inspect(&self.store.root, true, Some(&self.binding))
     }
-    pub fn resume_initialization(&self) -> Result<ProjectionInspection> {
-        let access = self.access(true)?;
-        access.run(super::super::family::finish_initialization)?;
-        inspect(&self.store.root, false, Some(&self.binding))
-    }
     pub fn resume_installation(&self) -> Result<VersionedProjection> {
-        install::resume_with_access(self.access(false)?)
+        install::resume_with_access(self.access()?)
     }
     pub fn resume_refresh(&self) -> Result<VersionedProjection> {
-        refresh::resume_with_access(self.access(false)?)
+        refresh::resume_with_access(self.access()?)
     }
     pub fn resume_namespace(&self) -> Result<CapturedPatch> {
-        namespace::resume_with_access(self.access(false)?)
+        namespace::resume_with_access(self.access()?)
     }
     pub fn resume_restore(&self) -> Result<RestoreReceipt> {
-        restore::resume_with_access(self.access(false)?)
+        restore::resume_with_access(self.access()?)
     }
     pub fn resume_rebase(&self) -> Result<CapturedPatch> {
-        rebase::resume_with_access(self.access(false)?)
+        rebase::resume_with_access(self.access()?)
     }
     pub fn cancel_shared_reservation(&self) -> Result<()> {
-        retention::cancel_with_access(self.access(false)?)
+        retention::cancel_with_access(self.access()?)
     }
-}
-
-/// No implicit SQLite rollback or claim settlement.
-fn access(
-    store: &ProjectionStore,
-    expected: &RecoveryBinding,
-    initializing: bool,
-) -> Result<Access> {
-    let held = Held::open(store, SessionMode::Exclusive)?;
-    expected.require(&held)?;
-    if initializing && store.marker.import_digest.is_some() {
-        return Err(invalid("conversion requires source-preserving recovery"));
-    }
-    if !held.is_ready()? && !initializing {
-        return Err(invalid("Worktree registration is not ready"));
-    }
-    held.access(SessionMode::Exclusive)
 }

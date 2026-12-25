@@ -218,11 +218,6 @@ export function recoveryActionBlocker(inspection: ConversionInspection | null, a
     if (source.recovery.some(r => ["familyRollback", "worktreeRollback", "initializing", "conversion"].includes(r))) return "Reprenez les bases, l’initialisation ou la conversion avant cette opération sur les fichiers.";
   }
 }
-export function initializationRecoveryRequest(inspection: ConversionInspection) {
-  const { recovery } = conversionInspection(inspection);
-  if (recovery.length !== 1 || recovery[0] !== "initializing") return fail("La reprise de l’initialisation exige de traiter les autres besoins d’abord.");
-  return { action: "resumeInitialization", expected: inspection.binding };
-}
 export function recoveredInspection(reply: unknown, before: ConversionInspection): ConversionInspection {
   const next = conversionInspection(reply);
   const sameBinding = (["checkoutIdentity", "databaseIdentity", "markerDigest", "familyMarkerDigest"] as const).every(k => next.binding[k] === before.binding[k]);

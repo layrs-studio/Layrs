@@ -181,20 +181,10 @@ fn initializing_hot_owner_is_discovered_but_recovery_refuses_private_rollback() 
             ProjectionRecoveryReason::WorktreeRollback
         ]
     );
-    assert!(
-        ProjectionStore::open_bound_recovery(&root, &inspection.binding)
-            .and_then(|recovery| recovery.resume_initialization())
-            .is_err()
-    );
     assert_unchanged_database(&fs::read(&db).unwrap(), &spilled);
     assert!(
         ProjectionStore::open_bound_recovery(&root, &inspection.binding)
             .and_then(|recovery| recovery.recover_databases())
-            .is_err()
-    );
-    assert!(
-        ProjectionStore::open_bound_recovery(&root, &inspection.binding)
-            .and_then(|recovery| recovery.resume_initialization())
             .is_err()
     );
     assert_unchanged_database(&fs::read(&db).unwrap(), &spilled);
@@ -250,11 +240,6 @@ fn unready_conversion_hot_owner_refuses_recovery_and_preserves_source_and_files(
     assert!(
         ProjectionStore::open_bound_recovery(&destination, &inspection.binding)
             .and_then(|recovery| recovery.recover_databases())
-            .is_err()
-    );
-    assert!(
-        ProjectionStore::open_bound_recovery(&destination, &inspection.binding)
-            .and_then(|recovery| recovery.resume_initialization())
             .is_err()
     );
     assert_unchanged_database(&fs::read(&db).unwrap(), &spilled);

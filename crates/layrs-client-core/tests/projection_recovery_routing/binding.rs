@@ -8,11 +8,7 @@ const RESUMES: [&str; 5] = [
     "resumeRestore",
     "resumeRebase",
 ];
-const OFFLINE: [&str; 3] = [
-    "recoverDatabases",
-    "resumeInitialization",
-    "cancelSharedReservation",
-];
+const OFFLINE: [&str; 2] = ["recoverDatabases", "cancelSharedReservation"];
 
 fn requests(expected: &RecoveryBinding) -> Vec<Value> {
     RESUMES

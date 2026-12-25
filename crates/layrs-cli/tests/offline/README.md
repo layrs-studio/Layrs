@@ -24,15 +24,12 @@ These CLI tests do not yet qualify end-to-end online hydration.
 
 ## Explicit recovery entrypoints
 
-Database rollback recovery and interrupted initialization currently have
-Desktop-only user entrypoints on the Health page. Its read-only `inspectRecovery`
-action supplies the validated `binding` passed unchanged as `expected` to:
+Database rollback recovery currently has one Desktop-only user entrypoint, on the
+Health page. Its read-only `inspectRecovery` action supplies the validated
+`binding` passed unchanged as `expected` to `recoverDatabases`, for a reported
+family or Worktree database rollback.
 
-- `recoverDatabases`, for reported family or Worktree database rollback;
-- `resumeInitialization`, once initialization is the only remaining recovery need.
-
-These actions call `execute_projection_offline` through the Desktop adapter.
-There is currently no corresponding CLI database/init recovery syntax. Existing
-CLI filesystem resume and reservation cancellation commands are distinct and
-must not be presented as substitutes. Adding CLI parity remains separate work;
-this test correction adds no commands or automatic recovery.
+It calls `execute_projection_offline` through the Desktop adapter. There is
+currently no corresponding CLI database recovery syntax. The CLI
+filesystem resume and reservation cancellation commands are distinct and no
+substitute for it.

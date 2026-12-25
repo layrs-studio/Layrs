@@ -3,7 +3,6 @@ use super::*;
 
 fn reject_all(handle: &ProjectionRecovery) {
     assert!(handle.recover_databases().is_err());
-    assert!(handle.resume_initialization().is_err());
     assert!(handle.resume_installation().is_err());
     assert!(handle.resume_namespace().is_err());
     assert!(handle.resume_refresh().is_err());
@@ -66,11 +65,6 @@ fn inspected_binding_refuses_independently_valid_replacement_even_with_same_logi
         assert!(
             ProjectionStore::open_bound_recovery(&root, &a_binding)
                 .and_then(|recovery| recovery.recover_databases())
-                .is_err()
-        );
-        assert!(
-            ProjectionStore::open_bound_recovery(&root, &a_binding)
-                .and_then(|recovery| recovery.resume_initialization())
                 .is_err()
         );
         assert_unchanged_database(&fs::read(&db).unwrap(), &before);

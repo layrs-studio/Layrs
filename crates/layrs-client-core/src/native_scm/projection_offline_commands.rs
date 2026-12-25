@@ -29,9 +29,6 @@ pub enum ProjectionOfflineAction {
     RecoverDatabases {
         expected: RecoveryBinding,
     },
-    ResumeInitialization {
-        expected: RecoveryBinding,
-    },
     CurrentVersion {},
     Availability {
         request: AvailabilityRequest,
@@ -101,9 +98,6 @@ pub fn execute_projection_offline(
         }
         Action::RecoverDatabases { expected } => {
             inspection_result(recovery(&expected)?.recover_databases())
-        }
-        Action::ResumeInitialization { expected } => {
-            inspection_result(recovery(&expected)?.resume_initialization())
         }
         Action::CancelSharedReservation { expected } => {
             recovery(&expected)?

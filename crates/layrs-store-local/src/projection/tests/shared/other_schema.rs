@@ -75,7 +75,6 @@ fn every_entry_refuses_another_schema_before_effects() {
             refused("recover databases", version, handle.recover_databases());
             if store.is_shared() {
                 refused("cancel", version, handle.cancel_shared_reservation());
-                refused("initialize", version, handle.resume_initialization());
             } else {
                 let source = ProjectionStore::open_conversion_source(root);
                 refused("conversion source", version, source);
