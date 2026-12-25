@@ -181,6 +181,42 @@ fn maintenance_consolidates_the_packs_batches_leave_out() {
     );
 }
 
+/// A clone or an import is one pack of a whole history, of more records than an
+/// automatic pass rewrites for the few of the others, even beside a pack of its
+/// size. An explicit pass merges both, and a second one has nothing to do.
+#[test]
+fn only_an_explicit_pass_rewrites_a_pack_of_many_records() {
+    let root = TestRoot::new("many-records");
+    create(&root.0, "many-records");
+    let history = many(17_000, Recipe::Whole);
+    let few = file("noise.bin", &noise(1024 * 1024, 1), Recipe::Whole);
+    apply(&root.0, &carrying("history", file_objects(&history)));
+    apply(&root.0, &carrying("few", file_objects(&[few])));
+    let packs = registered_packs(&root.0);
+    assert_eq!(packs.len(), 2);
+
+    assert_eq!(maintain(&root.0).unwrap(), MaintenanceOutcome::NothingToDo);
+    assert_eq!(registered_packs(&root.0), packs);
+    assert_eq!(
+        maintain_explicit(&root.0).unwrap(),
+        MaintenanceOutcome::Consolidated { packs: 2 }
+    );
+    assert_eq!(
+        maintain_explicit(&root.0).unwrap(),
+        MaintenanceOutcome::NothingToDo
+    );
+    forget_loaded_packs();
+    let repository = NativeScmRepository::new(&root.0);
+    for file in history.iter().step_by(1_000) {
+        let chunk = &file.chunks[0];
+        assert_eq!(
+            repository.get_chunk(chunk.id()).unwrap().as_ref(),
+            Some(chunk)
+        );
+    }
+    assert_fsck_clean(&root.0);
+}
+
 /// Admissions made while the maintenance pack is built are kept: the
 /// registration remaps the bitmaps as they are then.
 #[test]

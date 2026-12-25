@@ -4,13 +4,11 @@ use super::pack;
 use super::*;
 use crate::scm_v1::forced::forced;
 
-/// The most records a batch's own consolidation, or an explicit maintenance
-/// pass's group of every pack, rewrites. A rewrite costs about 17 µs per record
-/// here (each is read, checked and remapped: 1.6 s for a pack of 99,000 files,
-/// inside a `step`), where git commits without repacking and `git gc` reuses
-/// its packed objects (0.6 s there): a larger group waits for maintenance's
-/// geometric groups, run detached after a batch, as git leaves a pack past
-/// `gc.bigPackThreshold`.
+/// The most records a batch's own consolidation rewrites. A rewrite costs about
+/// 17 µs per record here (each is read, checked and remapped: 1.6 s for a pack
+/// of 99,000 files, inside a `step`), where git commits without repacking: a
+/// larger group waits for maintenance's geometric groups, run detached after a
+/// batch.
 const QUICK_REWRITE_RECORDS: u64 = 16 * 1024;
 
 /// Registered packs that trigger a consolidation: above this count, every
@@ -228,9 +226,12 @@ impl Candidates {
 
     /// The packs an explicit `layrs maintenance` consolidates into one, as `git
     /// gc` repacks all into one: every pack, inline or not, smallest first
-    /// while they hold at most `QUICK_REWRITE_RECORDS` records and their
-    /// decompressed total stays within `CLUSTER_MAX_RAW`; a pack past them is
-    /// left as it is, to the geometric groups. Empty when fewer than two.
+    /// while their decompressed total stays within `CLUSTER_MAX_RAW`. That
+    /// bounds what the user waits for, the memory and the second copy on disk,
+    /// however many records they hold: a clone or an import is one pack of a
+    /// whole history. A pack past it is left as it is, to the geometric groups.
+    /// Empty when fewer than two: `init` writes a pack of its own, so a pack
+    /// alone is one a consolidation wrote.
     pub(crate) fn whole_group(&self) -> Vec<usize> {
         let mut all = [&self.files[..], &self.inline[..]].concat();
         // Outside the Store lock, the Trees to rebuild need no bound.
@@ -240,7 +241,6 @@ impl Candidates {
         all.sort_unstable();
         let budget = Budget {
             raw: CLUSTER_MAX_RAW,
-            records: QUICK_REWRITE_RECORDS,
             ..Budget::MAINTENANCE
         };
         let group = bounded_group(&all, false, budget);

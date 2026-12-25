@@ -20,9 +20,9 @@ use layrs_store_local::scm_v1::{
     CasFaultPoint, CasLocation, FsckFindingCode, FsckOptions, MaintenanceOutcome, MetadataRewrite,
     NativeCas, NativeScmReader, NativeScmRepository, RepositoryFaultPoint,
     blocks_read_on_this_thread, existence_proofs_on_this_thread, forget_loaded_packs,
-    fsck_existing, held_pack_files, init, maintain, maintain_with_pause, maintenance_paused, open,
-    open_exclusive, rewrite_metadata, set_consolidation_budget, set_inline_pack_limit,
-    set_vacuum_min_pages, take_maintenance_due,
+    fsck_existing, held_pack_files, init, maintain, maintain_explicit, maintain_with_pause,
+    maintenance_paused, open, open_exclusive, rewrite_metadata, set_consolidation_budget,
+    set_inline_pack_limit, set_vacuum_min_pages, take_maintenance_due,
 };
 use rusqlite::Connection;
 

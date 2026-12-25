@@ -138,9 +138,12 @@ it is asked for.
   decompressed, 16,384 records. It holds the lock, so a larger group waits for
   maintenance. Packs merge by size tier, each byte a logarithmic number of times.
 - Maintenance runs detached when it is due (`LAYRS_AUTO_MAINTENANCE=0` disables
-  it), or as `layrs maintenance`, which puts what it can into one pack and
-  removes the projections nothing stands on. It builds outside the exclusive
-  lock, one pass at a time.
+  it), and rewrites a pack of more records only once the others hold half as
+  many. It builds outside the exclusive lock, one pass at a time.
+- `layrs maintenance` first puts every pack into one, up to 64 MiB decompressed.
+  That total bounds its time, its memory and the second copy on disk, so records
+  are not counted: a clone or an import is one pack of a whole history. It also
+  removes the projections nothing stands on.
 - The new pack is published, then one transaction registers it, remaps the
   admissions as they are then, and retires the old ones. The admitted set never
   shrinks. Retired files are removed later, under the exclusive lock.
