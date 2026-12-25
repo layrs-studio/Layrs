@@ -145,10 +145,12 @@ it is asked for.
 - `layrs maintenance` first puts every pack into one, up to 64 MiB decompressed.
   That total bounds its time, its memory and the second copy on disk, so records
   are not counted: a clone or an import is one pack of a whole history. A larger
-  pack joins when wide Trees in full are more than a quarter of it: they become
-  deltas, so once is enough. 10,000 files over 400 Steps go from 60 MB to 7 MB in
-  one second; without such Trees a large pack would shrink by 5%. It also removes
-  the projections nothing stands on.
+  pack, or a lone one, joins when it holds no delta yet and the wide Trees that
+  may become one are more than a quarter of it. 10,000 files over 400 Steps go
+  from 60 MB to 7 MB in one second; without such Trees a large pack would shrink
+  by 5%. When those Trees have nothing in common, the pass finds it out by
+  building the pack, and writes nothing. It also removes the projections nothing
+  stands on.
 - Up to 64 MiB decompressed, the versions of a file are written side by side in
   large blocks. A File does not know its path: the ones that start with the same
   64 bytes go together, which on this repository's sources saves nearly as much
