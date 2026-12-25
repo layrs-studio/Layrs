@@ -145,7 +145,7 @@ fn root_creation_lease_waits_beyond_short_store_transaction_budget() {
     let primary = fixture.primary();
     let root = fixture.directory("long-creation");
     let held = lease(&primary, &root);
-    let store_id = held.store_id().clone();
+    let store_id = primary.open_store().unwrap().store_id().clone();
     let identity = held.checkout_identity().to_owned();
     std::thread::scope(|scope| {
         let (started, started_rx) = mpsc::channel();

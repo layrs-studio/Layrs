@@ -104,7 +104,9 @@ pub(crate) fn memo_scope_of(store_id: &StoreId, root: &std::path::Path) -> Strin
 
 impl<'a> CompositeAdmissionResolver<'a> {
     /// The complete resolver: the whole reachable Step and Operation history
-    /// is loaded and checked again (bounded by `MAX_GRAPH_NODES`).
+    /// is loaded and checked again (bounded by `MAX_GRAPH_NODES`). Writes reach
+    /// it through `bounded`, beside an unreadable pack.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(reader: &'a dyn ScmReader, batch: &'a WriteBatch) -> Result<Self> {
         Self::build(reader, batch, false)
     }

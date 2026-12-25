@@ -327,11 +327,6 @@ impl ChangeIndex {
             && self.entries == other.entries
     }
 
-    /// Every recorded path, resolved or not.
-    pub fn paths(&self) -> impl Iterator<Item = &str> {
-        self.entries.keys().map(String::as_str)
-    }
-
     pub fn insert(&mut self, path: String, entry: IndexEntry) {
         self.status_sections = None;
         self.entries.insert(
@@ -513,9 +508,5 @@ impl ChangeIndex {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
-    }
-
-    pub fn worktree_id(&self) -> &WorktreeId {
-        &self.worktree_id
     }
 }

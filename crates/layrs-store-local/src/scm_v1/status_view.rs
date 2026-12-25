@@ -323,8 +323,9 @@ enum Entry<'a> {
 }
 
 impl StatusView {
-    /// Forgets the view of `worktree` (the next `status` takes the full
-    /// comparison).
+    /// Test support: forgets the view of `worktree`, so that the next `status`
+    /// takes the full comparison.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn discard(store_root: &Path, worktree: &str) {
         remove(store_root, worktree);
     }
