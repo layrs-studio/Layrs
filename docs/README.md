@@ -13,7 +13,7 @@ Ces documents décrivent les sources actuelles.
 | Développer et vérifier une modification | [Développement et tests](development/testing.md), [matrice](development/test-matrix.md) |
 | Variables d'environnement | [Liste](development/environment-variables.md) |
 | Architecture du moteur | [SCM natif](architecture/scm-v1-target.md) |
-| Décisions d'architecture | [ADR](decisions/), dont [Store format 8](decisions/0029-store-format-8.md) ; [journal du conseil](decisions/council-log.md) cité par le code |
+| Décisions d'architecture | [ADR](decisions/), dont [le format du Store](decisions/0029-store-format.md) et [les Rooms](decisions/0025-rooms.md) |
 | Projections partielles, familles partagées et placeholders | [Contrat](contracts/partial-projections.md) |
 | Identité visuelle et parcours attendus | [Refonte](design/redesign/README.md) |
 | Couverture réellement livrée de la refonte | [Registre de livraison](design/redesign/03-delivery.md) |
@@ -27,5 +27,4 @@ versionnés conservent leur rôle technique ; leur numéro de version n’est pa
 le statut de la livraison.
 
 Un nouvel état modifie `STATUS.md`, le registre concerné ou le travail ouvert. Une
-décision qui engage le code va dans un ADR ou dans le journal du conseil. Les
-anciens journaux, mesures et points de reprise sont dans l'[archive](archive.md).
+décision qui engage le code va dans un ADR. Les anciens journaux, mesures et points de reprise sont dans l'[archive](archive.md).

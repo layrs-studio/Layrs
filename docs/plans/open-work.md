@@ -65,41 +65,16 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - `layrs room` n'a pas de guide utilisateur : seuls l'[ADR 0025](../decisions/0025-rooms.md)
   et l'aide de la commande le décrivent.
 
-## Store format 8
-
-Before it becomes the default ([ADR 0029](../decisions/0029-store-format-8.md),
-details in [store-format-8.md](store-format-8.md)):
-
-- `layrs store convert` from formats 5, 6 and 7. It checks each former receipt's
-  id and digest against its row before it writes the compact one.
-- Freeze schema v4 and packs v4, then change what `init` creates.
-- History keys of 16 bytes: an escape to full keys, or a secret per Store,
-  checked where the default changes.
-- Measure the size at 10,000 Steps, a received Store of many Steps, and the time
-  `VACUUM` holds the lock on a large Store. `VACUUM INTO` with a journaled swap
-  is the alternative.
-- Missing tests: a block replaced in the file, a sequence reused after a stop
-  between content and commit, the horizon with the batch's own Operation, a
-  damaged history block, paging across a consolidation, many observations.
-- Wide folders: Tree deltas in packs (draft 13), after a prototype. Packs grow
-  faster than git's at 99,000 files.
-
 ## Store and engine
 
 - `layrs store repair`, and a state for a pack declared lost (the column
   `lost_at_ms` is reserved and never set).
-- Make `fsck` decode every replay receipt, and raise its default budget, which
-  is exceeded near 100,000 files.
 - Check the free space before a large write, and decode large binary Trees as a
   stream.
-- `consolidation_due` counts the skipped packs, so a batch may open the CAS for
-  nothing.
 - Direct fast-forward: bound the open files, use the index proofs in the
   precheck, reuse prepared files between retries, add fault points.
-- One index per Worktree instead of the change index and the status view
-  (council s22).
-- Incremental Room capture, only with an observer proven complete
-  (council s7 Q2).
+- One index per Worktree instead of the change index and the status view.
+- Incremental Room capture, only with an observer proven complete.
 - `diff`, `revert`, `replay` and `squash` of old Steps take 5 to 19 s at 99,000
   files.
 - Retry a rename refused by Windows with error 5.

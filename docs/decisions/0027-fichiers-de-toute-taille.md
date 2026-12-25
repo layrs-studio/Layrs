@@ -1,8 +1,6 @@
 # 0027 — Fichiers de toute taille
 
-Date : 5 novembre 2026. Statut : implémenté le 5 novembre 2026 (non commité).
-Demandé par l'utilisateur le 5 novembre 2026 (« ajoute le support des fichiers
-de n'importe quelle taille »).
+Date : 5 novembre 2026. Statut : accepté.
 
 ## Problème
 
@@ -76,7 +74,7 @@ Avant ce changement, l'admission relisait et re-hachait tout le contenu admis :
 - **Admission d'un manifeste prouvé** : son FileId n'est pas relu. La clôture
   exige toujours la présence et l'admission de chaque morceau.
 - **Présence d'un morceau** (`ScmReader::chunk_present_metadata`) : elle est
-  lue sur la ligne `objects` vérifiée. Les octets d'un morceau sont vérifiés à
+  lue dans l'index du pack, ou sur la ligne de l'objet séparé. Les octets d'un morceau sont vérifiés à
   l'installation et à chaque lecture.
 - **Spool** : les morceaux déjà admis à l'Espace en sont retirés avant le lot
   (les parties inchangées d'un fichier modifié). Ils ne sont ni relus, ni
@@ -120,7 +118,7 @@ Fichier aléatoire de 1,5 Gio, édition de 64 Kio :
 Le parcours complet passe à 1,5 Gio et à 5 Gio, avec un contenu vérifié par
 SHA-1 à chaque étape : `init`, `status`, `step`, Room virtuelle (lecture,
 step, fusion), Room physique, `drop` et `diff`. Le Store fait 5,0 Gio après la
-fusion à 5 Gio. Script : `bigfile_e2e.sh`.
+fusion à 5 Gio.
 
 ## Risques et suites
 

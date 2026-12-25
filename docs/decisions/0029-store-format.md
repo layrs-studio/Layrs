@@ -1,0 +1,155 @@
+# 0029 — The Store format
+
+Date: 24 December 2026. Status: accepted. Replaces ADR 0026 (first packs) and
+ADR 0028 (compact Store).
+
+A Store is the `.layrs` folder of a project: immutable objects in packs, and a
+SQLite database for what changes. There is one format, number 8. A Store of
+another number is refused before any change
+([ADR 0013](0013-self-hosting-and-no-legacy.md)): no earlier format was ever
+released. Numbers 3 and 4 name the Stores of partial checkouts, which are
+another kind of Store ([contract](../contracts/partial-projections.md)).
+
+## Aim
+
+A Store no larger than git's for the same project, its history included, and no
+command slower than git's. Guarantees come first: an acknowledged write survives
+a crash, and no byte is served without a check against its id.
+
+## Files
+
+```text
+FORMAT                     marker: magic, format, state, Store id
+objects/packs/pack-*.lp2   packs
+objects/<kind>/aa/bb/<id>  an object too large for a pack
+staging/                   files being written
+metadata/layrs.sqlite3     what changes, and the catalog of packs
+metadata/derived.sqlite3   caches, rebuilt when lost
+metadata/layrs.lock        the Store lock: shared to read, exclusive to write
+```
+
+## Packs
+
+A pack is one immutable file: header, blocks of records, index, footer. One
+batch writes it and publishes it with one rename that replaces nothing. A pack
+of a small batch (256 KiB) is an image in SQLite instead, committed with its
+registration, which saves the durable creation of a file.
+
+- **Registration.** `cas_packs` holds each pack's name and the blake3 of its
+  index, written in the batch's transaction. A pack without its row is never
+  present. A registered pack whose index has another digest is damage, never
+  absence.
+- **Blocks.** Records share a zstd block: up to 16 KiB as a batch writes them;
+  after consolidation 256 KiB, and 1 MiB for Trees, similar records side by
+  side. The index holds the blake3 of each block's raw bytes, so its registered
+  digest covers every byte. A damaged byte loses its whole block, as a damaged
+  base loses its deltas in git.
+- **Index.** Untrusted input: its bounds, order, uniqueness and ranges are
+  checked before use. Ids live only there.
+- **Size.** A record holds up to 1 MiB, a Tree or a history record up to 64 MiB.
+  A larger object is a file of its own, registered in `loose_objects`.
+- **Files.** A file of 1 byte to 1 MiB is one record, and its only chunk is named
+  by its FileId: one digest is computed and stored. Its manifest and its chunk
+  are rebuilt on demand, byte for byte. The network carries the chunked form
+  only, because servers name chunks in the chunk domain. A Store keeps one form
+  of a file.
+- **Encoding.** Trees, Steps, Views, Operations and StepObservations have one
+  binary form, decoded back before it is written. An id is always computed on
+  the canonical JSON, never on the stored bytes. Dictionaries and tag codes are
+  part of the format. Budgets charge the expanded size, before anything is
+  decoded.
+
+<!-- TREES -->
+
+## Admission
+
+An object belongs to a Space only when it was admitted there. The admission is a
+bitmap over a pack's records, one row for each Space and pack, or a row of
+`space_loose_admissions`. It is never deduced from Trees, and never removed: the
+proof that a Step is closed rests on that.
+
+- A batch is validated before its transaction commits. While it is, records that
+  are not content are read only from packs registered before it (the **durable
+  horizon**). Its own new Steps must not look durable, or a missing parent would
+  pass.
+- Every reference is checked by the writer, recovery included
+  (`scm_v1/references.rs`), and by `fsck`: SQLite no longer holds the rows its
+  foreign keys would need.
+- Admission reads the batch and the records it names, not the history. A write
+  costs the same however long the history is, and damage in old history is the
+  business of `fsck`.
+
+## History
+
+Operations and StepObservations are records of their batch's pack. Their ids are
+not content addresses, hence their own rules:
+
+- The index key is the first 16 bytes of a digest of the kind and id. Each read
+  checks the id of the decoded record. An id whose key another id holds is
+  refused, never merged. Ids are random, so that takes a deliberate forgery:
+  2^64 work, for a refusal.
+- One registered copy per key. Two copies that differ are an error, never a
+  choice.
+- A **sequence** orders history. It is assigned under the exclusive lock from the
+  one row of `history_clock`, which moves by compare-and-set in the transaction
+  that registers the pack. Sequences are dense from 1: a gap is a loss, and
+  `fsck` reports it. Consolidation copies them, so cursors stay valid.
+- A replay is decided by its **receipt**, which stays in SQLite so that it does
+  not depend on a pack. A tag binds it to its transaction id and digest.
+
+SQLite keeps no projection of the objects. `fsck` and garbage collection derive
+what they need from the records, and an incomplete inventory never allows a
+deletion.
+
+## A pack that cannot be read
+
+- What it may hold is **unknown**, not missing. `cas_pack_keys` keeps a filter of
+  each pack's keys, so a key it excludes is truly absent.
+- Readers answer what a readable copy proves. Writers act only on that. An
+  admission proves that an object was admitted, not that a copy is readable.
+- A full capture stores lost content again: the folder may hold the last copy.
+  For the same reason an operation that rewrites the folder reads every file
+  first, and a virtual Room is not dropped.
+
+## Consolidation
+
+- A batch merges small packs when a group fits its bounds: 64 MiB stored, 256 MiB
+  decompressed, 16,384 records. It holds the lock, so a larger group waits for
+  maintenance. Packs merge by size tier, each byte a logarithmic number of times.
+- Maintenance runs detached when it is due (`LAYRS_AUTO_MAINTENANCE=0` disables
+  it), or as `layrs maintenance`, which puts what it can into one pack and
+  removes the projections nothing stands on. It builds outside the exclusive
+  lock, one pass at a time.
+- The new pack is published, then one transaction registers it, remaps the
+  admissions as they are then, and retires the old ones. The admitted set never
+  shrinks. Retired files are removed later, under the exclusive lock.
+- A damaged pack is named in `metadata/consolidation-skipped`, keeps its file and
+  rows, and does not stop the others.
+- Maintenance rewrites the database (`VACUUM`) once it has grown by a quarter.
+  The automatic one stops at 16 MiB, because the rewrite holds the exclusive
+  lock.
+
+## Durability
+
+- A batch writes all its data, syncs it once, then publishes, then commits. A
+  crash can leave a pack that nothing names, never a name without its content.
+- SQLite opens through a guarded VFS (`scm_v1/guarded_vfs.rs`) that sees only the
+  database and its `-wal`: a journal planted beside them is never replayed, and a
+  link is never followed.
+- Pack files stay open only during a bulk read, 16 per catalog and 32 per
+  process: an open file cannot be removed on Windows.
+- `metadata/derived.sqlite3` is not synced. Each value carries its own checksum
+  and binding, and a damaged one is rebuilt.
+
+## Rejected
+
+- **A row per file in SQLite.** Even with binary ids it costs 2.5 times all of
+  `.git`.
+- **One zstd frame per object.** 186 KiB of content where blocks take 37.
+- **Full 32-byte history keys.** A quarter of a pack's size at 2,000 Steps, to
+  turn a refusal that needs 2^64 work into an answer.
+- **A second copy of the ids beside the records**, so that a scrub can name an
+  object without the index. It costs more than all of git's pack; reachability
+  names the object.
+- **A converter from the earlier formats.** Publish or export the project with
+  the Layrs that created it, then clone or import it.

@@ -17,11 +17,8 @@ pilote humain encadré et critères externes sont dans le
   [parcours natifs](native-workflows.md) et le
   [modèle SCM](architecture/scm-v1-target.md).
 - Une seule implémentation, `layrs-client-core`, pour la CLI et Desktop.
-- `init` crée un Store au format 5. Les formats 6, 7 et 8, compacts, se
-  demandent avec `LAYRS_STORE_FORMAT`. Le format 8 est un brouillon : un Store
-  d'un brouillon antérieur est refusé. Voir les ADR
-  [0028](decisions/0028-store-compact.md) et
-  [0029](decisions/0029-store-format-8.md).
+- Un seul [format de Store](decisions/0029-store-format.md), compact. Un Store
+  d'un autre format est refusé sans être modifié, avec la marche à suivre.
 - `layrs maintenance` regroupe les packs. La CLI et Desktop la lancent aussi en arrière-plan.
 
 ### Espaces de travail
