@@ -15,6 +15,42 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     retry_while_held(|| fs::rename(from, to))
 }
 
+/// Gives `source` the name `destination`, at once in place of the file that has
+/// it. The caller syncs the folder.
+#[cfg(windows)]
+pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    #[link(name = "Kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, replacement: *const u16, flags: u32) -> i32;
+    }
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
+    let destination: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
+    retry_while_held(|| {
+        // SAFETY: both path buffers are NUL-terminated and live for the native call.
+        let moved = unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    })
+}
+
+#[cfg(not(windows))]
+pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::rename(source, destination)
+}
+
 /// Runs `rename` until Windows no longer answers that another program holds
 /// the file: a scanner or an indexer opens each new file for a moment. Any
 /// other error, or a file held for longer than `PATIENCE`, is returned.

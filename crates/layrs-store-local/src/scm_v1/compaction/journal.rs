@@ -162,7 +162,7 @@ pub fn publish(layout: &NativeStoreLayout, record: &Journal) -> CompactionResult
     write_new(&record.report.backup_directory.join("journal.json"), &bytes)?;
     let staged = record.report.backup_directory.join("active.json");
     write_new(&staged, &bytes)?;
-    super::super::format::atomic_replace(&staged, &layout.metadata_dir().join(ACTIVE))?;
+    crate::rename::atomic_replace(&staged, &layout.metadata_dir().join(ACTIVE))?;
     sync_directory(&record.report.backup_directory)?;
     sync_directory(layout.metadata_dir())?;
     Ok(())

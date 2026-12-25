@@ -1,22 +1,23 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use layrs_core::scm::{StoreId, canonical_json};
 use serde::{Deserialize, Serialize};
 
-use super::layout::{NativeStoreAudit, NativeStoreExclusive, NativeStoreLayout, NativeStoreOpen};
+use super::durable_file;
+use super::layout::{
+    FORMAT_FILE_NAME, NativeStoreAudit, NativeStoreExclusive, NativeStoreLayout, NativeStoreOpen,
+};
 
 use super::sqlite::{self, ScmSchemaError};
 use super::vfs_recovery::remove_pinned_contents;
 use crate::StoreError;
-use crate::layout::{
-    create_dir_all_durable, create_new_file_no_follow, open_read_no_follow, sync_directory,
-};
+use crate::layout::{create_dir_all_durable, open_read_no_follow, sync_directory};
 use crate::lock::{SessionMode, StoreLock};
 use crate::secure_fs::PinnedDirectory;
 
@@ -26,8 +27,6 @@ pub const FORMAT_SCHEMA: &str = "layrs.store-format.v1";
 /// Stores of partial checkouts share the magic, with versions of their own.
 pub const FORMAT_VERSION: u32 = 8;
 pub const MAX_FORMAT_BYTES: u64 = 64 * 1024;
-const STAGED_MARKER_PREFIX: &str = ".FORMAT-";
-const STAGED_MARKER_SUFFIX: &str = ".tmp";
 
 /// Nothing converts a Store another Layrs made: its work leaves through the
 /// Layrs that created it.
@@ -638,7 +637,12 @@ fn publish_marker(
     layout: &NativeStoreLayout,
     marker: &FormatMarker,
 ) -> Result<(), NativeStoreError> {
-    publish_marker_with(layout, marker, atomic_replace)
+    let bytes = marker.canonical_bytes()?;
+    Ok(durable_file::replace(
+        layout.root(),
+        FORMAT_FILE_NAME,
+        &bytes,
+    )?)
 }
 
 /// The marker of a Store that has no lock yet: never in place of another one,
@@ -647,89 +651,16 @@ fn publish_first_marker(
     layout: &NativeStoreLayout,
     marker: &FormatMarker,
 ) -> Result<(), NativeStoreError> {
-    publish_marker_with(layout, marker, |staged, published| {
-        fs::hard_link(staged, published)?;
-        fs::remove_file(staged)
-    })
-}
-
-fn publish_marker_with(
-    layout: &NativeStoreLayout,
-    marker: &FormatMarker,
-    publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
-) -> Result<(), NativeStoreError> {
     let bytes = marker.canonical_bytes()?;
-    let temporary_path = unique_marker_temp(layout.root());
-    let result = (|| -> io::Result<()> {
-        let mut temporary = create_new_file_no_follow(&temporary_path)?;
-        temporary.write_all(&bytes)?;
-        temporary.sync_all()?;
-        sync_directory(layout.root())?;
-        publish(&temporary_path, layout.format_path())?;
-        sync_directory(layout.root())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary_path);
-        let _ = sync_directory(layout.root());
-    }
-    result.map_err(NativeStoreError::Io)
+    Ok(durable_file::create(
+        layout.root(),
+        FORMAT_FILE_NAME,
+        &bytes,
+    )?)
 }
 
-fn unique_marker_temp(root: &Path) -> PathBuf {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_nanos())
-        .unwrap_or_default();
-    root.join(format!(
-        "{STAGED_MARKER_PREFIX}{}-{timestamp}{STAGED_MARKER_SUFFIX}",
-        std::process::id()
-    ))
-}
-
-/// Whether `entry` is a file that `unique_marker_temp` named.
 fn is_staged_marker(entry: &fs::DirEntry) -> bool {
-    let name = entry.file_name();
-    let number = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
-    name.to_str()
-        .and_then(|name| name.strip_prefix(STAGED_MARKER_PREFIX))
-        .and_then(|name| name.strip_suffix(STAGED_MARKER_SUFFIX))
-        .and_then(|name| name.split_once('-'))
-        .is_some_and(|(process, time)| number(process) && number(time))
-        && entry.file_type().is_ok_and(|kind| kind.is_file())
-}
-
-#[cfg(windows)]
-pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-    #[link(name = "Kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(existing: *const u16, replacement: *const u16, flags: u32) -> i32;
-    }
-    let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
-    let destination: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
-    crate::rename::retry_while_held(|| {
-        // SAFETY: both path buffers are NUL-terminated and live for the native call.
-        let moved = unsafe {
-            MoveFileExW(
-                source.as_ptr(),
-                destination.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if moved == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    })
-}
-
-#[cfg(not(windows))]
-pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
-    fs::rename(source, destination)
+    durable_file::is_left_of(FORMAT_FILE_NAME, entry)
 }
 
 fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
@@ -769,7 +700,9 @@ mod tests {
     use super::*;
 
     fn temporary(name: &str) -> PathBuf {
-        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let since = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap();
         let path = std::env::temp_dir().join(format!(
             "layrs-{name}-{}-{}",
             std::process::id(),

@@ -67,7 +67,7 @@ fn give_own_file(path: &Path, linked: impl Fn(&Path) -> Result<bool>) -> Result<
         let _ = remove_regular_staged_file(&staged);
         return Err(error.into());
     }
-    crate::scm_v1::format::atomic_replace(&staged, path)?;
+    crate::rename::atomic_replace(&staged, path)?;
     sync_directory(parent)?;
     if linked(path)? {
         return Err(ScmSchemaError::InvalidMetadata(format!(

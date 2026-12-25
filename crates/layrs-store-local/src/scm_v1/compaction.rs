@@ -165,7 +165,7 @@ fn finish(
         }
         verify_rows(&candidate)?;
         database::require_empty_sidecars(layout.sqlite_path())?;
-        super::format::atomic_replace(&candidate, layout.sqlite_path())?;
+        crate::rename::atomic_replace(&candidate, layout.sqlite_path())?;
         sync_directory(record.report.backup_directory.as_path())?;
         sync_directory(layout.metadata_dir())?;
     } else if current != record.after_hash {

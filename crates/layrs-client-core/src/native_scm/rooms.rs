@@ -5,7 +5,7 @@
 //! tree by default so tools scanning the project never see Room copies.
 use super::{NativeClientError, NativeWorkspace, Result, WorkspaceState};
 use layrs_core::projection::{PathSemantics, ReservedPaths};
-use layrs_store_local::scm_v1::NativeStoreOpen;
+use layrs_store_local::scm_v1::{durable_file, NativeStoreOpen};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -246,21 +246,18 @@ impl NativeWorkspace {
 
     pub fn room(&self, name: &str) -> Result<RoomRecord> {
         validate_room_name(name)?;
-        read_record(&self.rooms_registry().join(format!("{name}.json")))
+        read_record(&self.rooms_registry().join(record_name(name)))
     }
 
     /// Records a Room; refuses to replace an existing record of that name.
     pub fn record_room(&self, record: &RoomRecord) -> Result<()> {
         validate_room_name(&record.name)?;
-        std::fs::create_dir_all(self.rooms_registry())?;
-        let staged = self.stage_record(record)?;
-        // A hard link never replaces an existing record.
-        match std::fs::hard_link(&staged.staged, &staged.target) {
-            Ok(()) => Ok(()),
+        layrs_store_local::create_dir_all_durable(&self.rooms_registry())?;
+        match self.stage_record(record)?.create() {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(
                 NativeClientError::InvalidState("a Room with this name already exists"),
             ),
-            Err(error) => Err(error.into()),
+            created => Ok(created?),
         }
     }
 
@@ -275,33 +272,22 @@ impl NativeWorkspace {
     /// and replaces it only on `commit`; dropped uncommitted, it is removed.
     pub fn stage_room_update(&self, record: &RoomRecord) -> Result<StagedRoomUpdate> {
         self.room(&record.name)?;
-        self.stage_record(record)
+        Ok(StagedRoomUpdate {
+            staged: self.stage_record(record)?,
+            directory: self.rooms_registry(),
+            room: record.clone(),
+        })
     }
 
-    /// Writes and syncs `record` under a name of its own in the registry.
-    fn stage_record(&self, record: &RoomRecord) -> Result<StagedRoomUpdate> {
-        let directory = self.rooms_registry();
-        let target = directory.join(format!("{}.json", record.name));
-        let staged = directory.join(format!(".{}.{}.tmp", record.name, uuid::Uuid::new_v4()));
+    fn stage_record(&self, record: &RoomRecord) -> Result<durable_file::Staged> {
         let bytes = serde_json::to_vec_pretty(record)
             .map_err(|_| NativeClientError::InvalidState("Room record encoding failed"))?;
-        let update = StagedRoomUpdate {
-            staged,
-            target,
-            directory,
-            room: record.clone(),
-            committed: false,
-        };
-        {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&update.staged)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        Ok(update)
+        let name = record_name(&record.name);
+        Ok(durable_file::Staged::write(
+            &self.rooms_registry(),
+            &name,
+            &bytes,
+        )?)
     }
 
     /// Retires a Room's Worktree: its history stays, but it is no longer
@@ -459,7 +445,7 @@ impl NativeWorkspace {
     pub fn forget_room(&self, room: &RoomRecord) -> Result<()> {
         validate_room_name(&room.name)?;
         let directory = self.rooms_registry();
-        let target = directory.join(format!("{}.json", room.name));
+        let target = directory.join(record_name(&room.name));
         let _lock = lock_registry(&directory)?;
         check_same_room(&target, room)?;
         std::fs::remove_file(&target)?;
@@ -471,6 +457,10 @@ impl NativeWorkspace {
 /// which Room a record is and writing it are one step: a delayed update
 /// never resurrects a dropped Room or replaces a later one of the same name.
 /// A creation needs no lock: it never replaces a record.
+fn record_name(room: &str) -> String {
+    format!("{room}.json")
+}
+
 fn lock_registry(directory: &Path) -> Result<std::fs::File> {
     lock_file(&directory.join(".lock"))
 }
@@ -592,31 +582,22 @@ fn read_record(path: &Path) -> Result<RoomRecord> {
 /// A Room record written and synced beside the one it replaces
 /// (`NativeWorkspace::stage_room_update`).
 pub struct StagedRoomUpdate {
-    staged: PathBuf,
-    target: PathBuf,
+    staged: durable_file::Staged,
     directory: PathBuf,
     room: RoomRecord,
-    committed: bool,
 }
 
 impl StagedRoomUpdate {
     /// Replaces the Room's record with the staged one, only while it is
     /// still that Room: a Room dropped meanwhile stays dropped, and one
     /// created again under its name keeps its own record.
-    pub fn commit(mut self) -> Result<()> {
+    pub fn commit(self) -> Result<()> {
         let _lock = lock_registry(&self.directory)?;
-        check_same_room(&self.target, &self.room)?;
-        layrs_store_local::rename(&self.staged, &self.target)?;
-        self.committed = true;
-        Ok(())
-    }
-}
-
-impl Drop for StagedRoomUpdate {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = std::fs::remove_file(&self.staged);
-        }
+        check_same_room(
+            &self.directory.join(record_name(&self.room.name)),
+            &self.room,
+        )?;
+        Ok(self.staged.replace()?)
     }
 }
 

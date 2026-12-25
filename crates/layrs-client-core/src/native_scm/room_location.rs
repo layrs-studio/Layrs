@@ -9,6 +9,7 @@
 //!   different projects never collide.
 use super::{rooms, NativeClientError, NativeWorkspace, Result};
 use crate::user_folder::user_configuration_folder;
+use layrs_store_local::scm_v1::durable_file;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -137,30 +138,20 @@ fn write_setting(path: &Path, parent: Option<&Path>) -> Result<Option<PathBuf>> 
             "Rooms location exists and is not a folder",
         ));
     }
-    let directory = path.parent().ok_or(NativeClientError::InvalidState(
-        "setting file has no folder",
-    ))?;
+    let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(NativeClientError::InvalidState(
+            "setting file has no folder",
+        ));
+    };
     std::fs::create_dir_all(directory)?;
+    // The user's configuration folder may be a link of theirs.
+    let directory = std::fs::canonicalize(directory)?;
     let bytes = serde_json::to_vec_pretty(&LocationSetting {
         schema: SCHEMA.into(),
         parent: text,
     })
     .map_err(|_| NativeClientError::InvalidState("Rooms location encoding failed"))?;
-    let staged = directory.join(format!(".rooms-location.{}.tmp", uuid::Uuid::new_v4()));
-    {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-    }
-    // A setting, not history: replacing the previous choice is intended.
-    if let Err(error) = layrs_store_local::rename(&staged, path) {
-        let _ = std::fs::remove_file(&staged);
-        return Err(error.into());
-    }
+    durable_file::replace(&directory, &name.to_string_lossy(), &bytes)?;
     Ok(Some(parent))
 }
 

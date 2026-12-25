@@ -125,11 +125,6 @@ pub(super) fn save_first_binding(
     workspace: &NativeWorkspace,
     binding: &Binding,
 ) -> RemoteResult<()> {
-    let staged = format!("native-remote-{}.tmp", uuid::Uuid::new_v4());
     let bytes = serde_json::to_vec(binding)?;
-    durable_file::replace(workspace.store_root(), &staged, &bytes)?;
-    let staged = workspace.store_root().join(staged);
-    let linked = std::fs::hard_link(&staged, binding_path(workspace));
-    let _ = std::fs::remove_file(&staged);
-    Ok(linked?)
+    Ok(durable_file::create(workspace.store_root(), FILE, &bytes)?)
 }

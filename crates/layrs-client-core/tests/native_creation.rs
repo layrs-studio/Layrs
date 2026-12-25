@@ -22,6 +22,10 @@ fn assert_works(root: &Path) {
     assert!(report.is_clean(), "{:?}", report.findings);
 }
 
+/// What a creation killed before it published its marker leaves.
+const STAGED_MARKER: &str =
+    ".FORMAT.scm-v1-1-0000000000000000000000000000000a-0000000000000000.pending";
+
 #[test]
 fn init_starts_over_where_a_creation_stopped_before_its_first_step() {
     let stopped = StoreId::parse("store:stopped").unwrap();
@@ -32,7 +36,7 @@ fn init_starts_over_where_a_creation_stopped_before_its_first_step() {
     let stops: [(&str, Stop); 3] = [
         ("before its marker", &|store| {
             fs::create_dir(store).unwrap();
-            fs::write(store.join(".FORMAT-1-1.tmp"), &marker).unwrap();
+            fs::write(store.join(STAGED_MARKER), &marker).unwrap();
         }),
         ("before it was ready", &|store| {
             fs::create_dir(store).unwrap();
@@ -54,7 +58,7 @@ fn init_starts_over_where_a_creation_stopped_before_its_first_step() {
         if let Err(error) = NativeWorkspace::initialize(&*root, "Again") {
             panic!("{moment}: {error}");
         }
-        for left in [".FORMAT-1-1.tmp", "native-remote.json"] {
+        for left in [STAGED_MARKER, "native-remote.json"] {
             assert!(!store.join(left).exists(), "{moment}: {left} stays");
         }
         assert_works(&root);
@@ -64,7 +68,7 @@ fn init_starts_over_where_a_creation_stopped_before_its_first_step() {
 
 #[test]
 fn init_refuses_what_only_looks_like_a_staged_marker() {
-    for name in [".FORMAT-1-1.tmp/mine", ".FORMAT-notes.tmp"] {
+    for name in [&format!("{STAGED_MARKER}/mine"), ".FORMAT.notes.pending"] {
         let root = folder("creation-lookalike");
         let kept = root.join(".layrs").join(name);
         fs::create_dir_all(kept.parent().unwrap()).unwrap();

@@ -1,24 +1,79 @@
-//! Small files of the Store that are replaced whole.
-use super::{cas::staging_name, format::atomic_replace};
+//! Small files that are written whole: a reader finds the old one or the new
+//! one, also after a crash.
+use super::cas::{is_staging_name, staging_name};
 use crate::layout::{create_new_file_no_follow, sync_directory};
+use crate::rename::atomic_replace;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// Replaces `name` in `directory`, durably, with a new file renamed over it:
-/// whatever the entry was (a link included), it is replaced, never written
-/// through.
+/// Replaces `name` in `directory`, durably: whatever the entry was (a link
+/// included), it is replaced, never written through.
 pub fn replace(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
-    let staged = directory.join(format!(".{name}.{}", staging_name()));
-    let mut file = create_new_file_no_follow(&staged)?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    written
-        .and_then(|()| atomic_replace(&staged, &directory.join(name)))
-        .inspect_err(|_| {
-            let _ = fs::remove_file(&staged);
-        })?;
-    sync_directory(directory)
+    Staged::write(directory, name, bytes)?.replace()
+}
+
+/// Creates `name` in `directory`, durably. `AlreadyExists` if it is there.
+pub fn create(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    Staged::write(directory, name, bytes)?.create()
+}
+
+/// The bytes of a file, synced beside the name they are for. Dropped before
+/// they have it, they are removed. Those of a killed writer stay: no reader
+/// opens them.
+#[derive(Debug)]
+pub struct Staged {
+    directory: PathBuf,
+    path: PathBuf,
+    target: PathBuf,
+}
+
+impl Staged {
+    pub fn write(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<Self> {
+        let path = directory.join(format!(".{name}.{}", staging_name()));
+        let mut file = create_new_file_no_follow(&path)?;
+        let staged = Self {
+            directory: directory.to_owned(),
+            path,
+            target: directory.join(name),
+        };
+        file.write_all(bytes).and_then(|()| file.sync_all())?;
+        Ok(staged)
+    }
+
+    /// Takes the name, in place of what has it.
+    pub fn replace(self) -> io::Result<()> {
+        atomic_replace(&self.path, &self.target)?;
+        sync_directory(&self.directory)
+    }
+
+    /// Takes the name. `AlreadyExists` if something has it: a hard link never
+    /// replaces an entry.
+    pub fn create(self) -> io::Result<()> {
+        fs::hard_link(&self.path, &self.target)?;
+        sync_directory(&self.directory)
+    }
+}
+
+/// Whether `entry` is a file that a killed writer staged for `name`.
+pub(crate) fn is_left_of(name: &str, entry: &fs::DirEntry) -> bool {
+    let staged = entry.file_name();
+    staged
+        .to_str()
+        .and_then(|staged| {
+            staged
+                .strip_prefix('.')?
+                .strip_prefix(name)?
+                .strip_prefix('.')
+        })
+        .is_some_and(is_staging_name)
+        && entry.file_type().is_ok_and(|kind| kind.is_file())
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 #[cfg(test)]
@@ -35,6 +90,18 @@ mod tests {
         fs::write(left, "half a no").unwrap();
         replace(&directory, "note", b"whole note").unwrap();
         assert_eq!(fs::read(directory.join("note")).unwrap(), b"whole note");
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_creation_replaces_nothing_and_leaves_nothing() {
+        let directory = std::env::temp_dir().join(staging_name());
+        fs::create_dir(&directory).unwrap();
+        create(&directory, "note", b"first").unwrap();
+        let refused = create(&directory, "note", b"second").unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(directory.join("note")).unwrap(), b"first");
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
         fs::remove_dir_all(&directory).unwrap();
     }
 }

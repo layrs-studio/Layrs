@@ -22,6 +22,22 @@ pub(crate) fn staging_name() -> String {
     )
 }
 
+/// Whether `staging_name` gave `name`.
+pub(crate) fn is_staging_name(name: &str) -> bool {
+    let hex = |part: &str, length| {
+        part.len() == length && part.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    name.strip_prefix(STAGING_PREFIX)
+        .and_then(|name| name.strip_suffix(".pending"))
+        .map(|name| name.split('-').collect::<Vec<_>>())
+        .is_some_and(|parts| match parts[..] {
+            [process, nanos, sequence] => {
+                process.parse::<u32>().is_ok() && hex(nanos, 32) && hex(sequence, 16)
+            }
+            _ => false,
+        })
+}
+
 /// A new file in `directory`, which is at `path`, and the name `new_name`
 /// gave it.
 pub(super) fn create_new_file(

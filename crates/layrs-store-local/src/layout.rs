@@ -39,7 +39,9 @@ pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-pub(crate) fn create_dir_all_durable(path: &Path) -> io::Result<()> {
+/// `std::fs::create_dir_all`, once each new folder has its name for good. A link
+/// on the way is refused.
+pub fn create_dir_all_durable(path: &Path) -> io::Result<()> {
     let path = absolute_lexical(path)?;
     let mut missing = Vec::new();
     let mut cursor = path.as_path();
