@@ -19,6 +19,36 @@ pub enum ConflictChoices<'a> {
     Blocks(&'a BTreeMap<ConflictId, BTreeMap<ObjectId, ConflictBlockResolution>>),
 }
 
+impl ConflictChoices<'_> {
+    /// The conflicts chosen for.
+    fn len(&self) -> usize {
+        match self {
+            Self::Terms(terms) => terms.len(),
+            Self::Replacements(replacements) => replacements.len(),
+            Self::Blocks(blocks) => blocks.len(),
+        }
+    }
+
+    /// The bytes the user wrote.
+    fn written(&self) -> Vec<&[u8]> {
+        match self {
+            Self::Terms(_) => Vec::new(),
+            Self::Replacements(replacements) => {
+                replacements.values().map(|r| &r.bytes[..]).collect()
+            }
+            Self::Blocks(blocks) => {
+                let choices = blocks.values().flat_map(BTreeMap::values);
+                choices
+                    .filter_map(|choice| match choice {
+                        ConflictBlockResolution::Manual { bytes, .. } => Some(&bytes[..]),
+                        _ => None,
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
 /// Creates a descendant Step of an immutable conflicted Step. No input object
 /// is changed.
 pub fn resolve_conflicts(
@@ -28,38 +58,22 @@ pub fn resolve_conflicts(
     choices: ConflictChoices<'_>,
     limits: GraphMergeLimits,
 ) -> MergeResult<InstallationBundle> {
-    let (no_terms, no_replacements, no_blocks) = Default::default();
-    let (choices, replacements, block_choices) = match choices {
-        ConflictChoices::Terms(terms) => (terms, &no_replacements, &no_blocks),
-        ConflictChoices::Replacements(replacements) => (&no_terms, replacements, &no_blocks),
-        ConflictChoices::Blocks(blocks) => (&no_terms, &no_replacements, blocks),
-    };
-    if choices.is_empty() && replacements.is_empty() && block_choices.is_empty() {
+    if choices.len() == 0 {
         return Err(GraphMergeError::NoChanges);
     }
-    if choices
-        .len()
-        .saturating_add(replacements.len())
-        .saturating_add(block_choices.len())
-        > limits.max_paths
-    {
+    if choices.len() > limits.max_paths {
         return Err(GraphMergeError::Limit("resolution choices"));
+    }
+    if let ConflictChoices::Blocks(blocks) = choices {
+        if blocks.values().map(BTreeMap::len).sum::<usize>() > limits.max_paths {
+            return Err(GraphMergeError::Limit("block choices"));
+        }
     }
     // Reject caller-supplied payloads before hashing/copying or serializing any
     // replacement content. Base64 expansion is reserved before allocation too.
     let mut replacement_bytes = 0usize;
     let mut replacement_wire = 0usize;
-    let manual = block_choices
-        .values()
-        .flat_map(|choices| choices.values())
-        .filter_map(|choice| match choice {
-            ConflictBlockResolution::Manual { bytes, .. } => Some(bytes),
-            _ => None,
-        });
-    if block_choices.values().map(BTreeMap::len).sum::<usize>() > limits.max_paths {
-        return Err(GraphMergeError::Limit("block choices"));
-    }
-    for bytes in replacements.values().map(|r| &r.bytes).chain(manual) {
+    for bytes in choices.written() {
         replacement_bytes = replacement_bytes
             .checked_add(bytes.len())
             .ok_or(GraphMergeError::Limit("replacement input bytes"))?;
@@ -85,8 +99,6 @@ pub fn resolve_conflicts(
         objects,
         input: &input,
         choices,
-        replacements,
-        block_choices,
         proposed_conflicts: BTreeMap::new(),
         files: BTreeMap::new(),
         limits,
@@ -95,7 +107,7 @@ pub fn resolve_conflicts(
         bytes: replacement_wire,
     };
     let root = resolution.tree(parent_step.root_tree_id(), "", 0)?;
-    if resolution.applied.len() != choices.len() + replacements.len() + block_choices.len() {
+    if resolution.applied.len() != choices.len() {
         return Err(invalid(
             "choice names a conflict not reached by this resolution",
         ));
@@ -103,31 +115,14 @@ pub fn resolve_conflicts(
     let step = Step::new(vec![parent.clone()], root).map_err(invalid)?;
     let mut conflicts = BTreeMap::new();
     resolution.conflicts(step.root_tree_id(), 0, &mut conflicts)?;
-    let mut chunks = BTreeMap::new();
-    let mut manifests = BTreeMap::new();
-    for (id, bytes) in resolution.files {
-        let manifest = if bytes.is_empty() {
-            FileManifest::empty(ChunkingDescriptor::single()).map_err(invalid)?
-        } else {
-            let chunk = Chunk::new(bytes.to_vec()).map_err(invalid)?;
-            let manifest = FileManifest::new(
-                id,
-                bytes.len() as u64,
-                ChunkingDescriptor::single(),
-                vec![FileChunk::new(chunk.id().clone(), 0, bytes.len() as u64).map_err(invalid)?],
-            )
-            .map_err(invalid)?;
-            chunks.insert(chunk.id().clone(), chunk);
-            manifest
-        };
-        manifests.insert(manifest.id().clone(), manifest);
-    }
+    let files = resolution.files.iter().map(|(id, bytes)| (id, &bytes[..]));
+    let (chunks, file_manifests) = single_chunks(files)?;
     let bundle = InstallationBundle {
         step,
         trees: resolution.trees.into_values().collect(),
         conflicts: conflicts.into_values().collect(),
-        chunks: chunks.into_values().collect(),
-        file_manifests: manifests.into_values().collect(),
+        chunks,
+        file_manifests,
     };
     if bundle.canonical_len()? > limits.max_output_bytes {
         return Err(GraphMergeError::Limit("serialized output bytes"));
@@ -138,9 +133,7 @@ pub fn resolve_conflicts(
 struct Resolution<'a> {
     objects: &'a MergeObjects,
     input: &'a Files<'a>,
-    choices: &'a BTreeMap<ConflictId, ObjectId>,
-    replacements: &'a BTreeMap<ConflictId, ConflictReplacement>,
-    block_choices: &'a BTreeMap<ConflictId, BTreeMap<ObjectId, ConflictBlockResolution>>,
+    choices: ConflictChoices<'a>,
     proposed_conflicts: BTreeMap<ConflictId, PlannedConflict>,
     files: BTreeMap<FileId, std::borrow::Cow<'a, [u8]>>,
     limits: GraphMergeLimits,
@@ -171,57 +164,9 @@ impl Resolution<'_> {
                     .conflicts
                     .get(id)
                     .ok_or_else(|| GraphMergeError::Missing(id.to_string()))?;
-                if conflict.is_multi_placement()
-                    && (self.replacements.contains_key(id) || self.block_choices.contains_key(id))
-                {
-                    return Err(GraphMergeError::Unsupported("multi-placement conflicts require one complete canonical term; single-file/manual replacement is unavailable".into()));
-                }
-                if let Some(replacement) = self.replacements.get(id) {
-                    self.applied.insert(id.clone());
-                    let file = FileId::from_bytes(&replacement.bytes);
-                    self.files
-                        .insert(file.clone(), std::borrow::Cow::Borrowed(&replacement.bytes));
-                    entry = TreeEntry::new(
-                        entry.name().clone(),
-                        TreeEntryTarget::file(file),
-                        replacement.executable,
-                    );
-                } else if let Some(choices) = self.block_choices.get(id) {
-                    let result = semantic_blocks::resolve_blocks(
-                        conflict,
-                        choices,
-                        self.input,
-                        self.limits.max_output_bytes.saturating_sub(self.bytes),
-                    )?;
-                    self.applied.insert(id.clone());
-                    for (id, bytes) in result.files {
-                        self.bytes = self
-                            .bytes
-                            .checked_add(bytes.len())
-                            .ok_or(GraphMergeError::Limit("block output"))?;
-                        if self.bytes > self.limits.max_output_bytes {
-                            return Err(GraphMergeError::Limit("block output"));
-                        }
-                        self.files.insert(id, std::borrow::Cow::Owned(bytes));
-                    }
-                    if let Some(conflict) = result.conflict {
-                        let id = conflict.id();
-                        self.proposed_conflicts.insert(id.clone(), conflict);
-                        entry = TreeEntry::new(
-                            entry.name().clone(),
-                            TreeEntryTarget::conflict(id),
-                            false,
-                        );
-                    } else if let Some((file, mode)) = result.file {
-                        entry =
-                            TreeEntry::new(entry.name().clone(), TreeEntryTarget::file(file), mode);
-                    }
-                } else if let Some(chosen) = self.choices.get(id) {
-                    self.applied.insert(id.clone());
-                    match conflict.selected_at(chosen, &path)? {
-                        Some(selected) => entry = selected,
-                        None => continue,
-                    }
+                match self.chosen(conflict, id, &entry, &path)? {
+                    Some(chosen) => entry = chosen,
+                    None => continue,
                 }
             }
             if let Some(id) = entry.target().tree_id() {
@@ -236,17 +181,78 @@ impl Resolution<'_> {
         let tree = Tree::new(entries).map_err(invalid)?;
         let id = tree.id().clone();
         if !self.trees.contains_key(&id) {
-            self.bytes = self
-                .bytes
-                .checked_add(tree.identity_len().map_err(invalid)?)
-                .ok_or(GraphMergeError::Limit("output bytes"))?;
-            if self.bytes > self.limits.max_output_bytes {
-                return Err(GraphMergeError::Limit("output bytes"));
-            }
+            self.charge(tree.identity_len().map_err(invalid)?, "output bytes")?;
             self.trees.insert(id.clone(), tree);
         }
         Ok(id)
     }
+    /// What the choice for `conflict`, met at `path` as `entry`, puts there:
+    /// `entry` itself without a choice, `None` for nothing.
+    fn chosen(
+        &mut self,
+        conflict: &PlannedConflict,
+        id: &ConflictId,
+        entry: &TreeEntry,
+        path: &str,
+    ) -> MergeResult<Option<TreeEntry>> {
+        let placed = |target, executable| TreeEntry::new(entry.name().clone(), target, executable);
+        let one_file = || {
+            match conflict.is_multi_placement() {
+            true => Err(GraphMergeError::Unsupported("multi-placement conflicts require one complete canonical term; single-file/manual replacement is unavailable".into())),
+            false => Ok(()),
+        }
+        };
+        let chosen = match self.choices {
+            ConflictChoices::Terms(terms) => {
+                let Some(term) = terms.get(id) else {
+                    return Ok(Some(entry.clone()));
+                };
+                conflict.selected_at(term, path)?
+            }
+            ConflictChoices::Replacements(replacements) => {
+                let Some(replacement) = replacements.get(id) else {
+                    return Ok(Some(entry.clone()));
+                };
+                one_file()?;
+                let file = FileId::from_bytes(&replacement.bytes);
+                let bytes = std::borrow::Cow::Borrowed(&replacement.bytes[..]);
+                self.files.insert(file.clone(), bytes);
+                Some(placed(TreeEntryTarget::file(file), replacement.executable))
+            }
+            ConflictChoices::Blocks(blocks) => {
+                let Some(choices) = blocks.get(id) else {
+                    return Ok(Some(entry.clone()));
+                };
+                one_file()?;
+                let room = self.limits.max_output_bytes.saturating_sub(self.bytes);
+                let result = semantic_blocks::resolve_blocks(conflict, choices, self.input, room)?;
+                for (id, bytes) in result.files {
+                    self.charge(bytes.len(), "block output")?;
+                    self.files.insert(id, std::borrow::Cow::Owned(bytes));
+                }
+                if let Some(conflict) = result.conflict {
+                    let id = conflict.id();
+                    self.proposed_conflicts.insert(id.clone(), conflict);
+                    Some(placed(TreeEntryTarget::conflict(id), false))
+                } else if let Some((file, executable)) = result.file {
+                    Some(placed(TreeEntryTarget::file(file), executable))
+                } else {
+                    Some(entry.clone())
+                }
+            }
+        };
+        self.applied.insert(id.clone());
+        Ok(chosen)
+    }
+
+    fn charge(&mut self, bytes: usize, resource: &'static str) -> MergeResult<()> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > self.limits.max_output_bytes {
+            return Err(GraphMergeError::Limit(resource));
+        }
+        Ok(())
+    }
+
     fn conflicts(
         &self,
         id: &TreeId,

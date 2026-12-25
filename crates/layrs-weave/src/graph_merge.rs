@@ -175,39 +175,45 @@ pub struct GraphMergePlan {
     pub(crate) enforced_host: Option<EnforcedProfile>,
 }
 
+/// The Chunks and the Manifests of `files`, in the order of their ids: each
+/// file is one Chunk.
+fn single_chunks<'f>(
+    files: impl IntoIterator<Item = (&'f FileId, &'f [u8])>,
+) -> MergeResult<(Vec<Chunk>, Vec<FileManifest>)> {
+    let mut chunks = BTreeMap::new();
+    let mut manifests = BTreeMap::new();
+    for (id, bytes) in files {
+        let descriptor = ChunkingDescriptor::single();
+        let manifest = if bytes.is_empty() {
+            FileManifest::empty(descriptor)
+        } else {
+            let chunk = Chunk::new(bytes.to_vec()).map_err(invalid)?;
+            let length = bytes.len() as u64;
+            let whole = FileChunk::new(chunk.id().clone(), 0, length).map_err(invalid)?;
+            chunks.insert(chunk.id().clone(), chunk);
+            FileManifest::new(id.clone(), length, descriptor, vec![whole])
+        };
+        let manifest = manifest.map_err(invalid)?;
+        manifests.insert(manifest.id().clone(), manifest);
+    }
+    Ok((
+        chunks.into_values().collect(),
+        manifests.into_values().collect(),
+    ))
+}
+
 impl GraphMergePlan {
     /// Canonical objects to install alongside the pre-existing immutable input
     /// closure. This transport-neutral bundle is not an acceptance transaction.
     pub fn installation_bundle(&self) -> MergeResult<InstallationBundle> {
-        let mut chunks = vec![];
-        let mut manifests = vec![];
-        for (id, bytes) in &self.files {
-            if bytes.is_empty() {
-                manifests.push(FileManifest::empty(ChunkingDescriptor::single()).map_err(invalid)?);
-            } else {
-                let chunk = Chunk::new(bytes.clone()).map_err(invalid)?;
-                let manifest = FileManifest::new(
-                    id.clone(),
-                    bytes.len() as u64,
-                    ChunkingDescriptor::single(),
-                    vec![
-                        FileChunk::new(chunk.id().clone(), 0, bytes.len() as u64)
-                            .map_err(invalid)?,
-                    ],
-                )
-                .map_err(invalid)?;
-                chunks.push(chunk);
-                manifests.push(manifest);
-            }
-        }
-        chunks.sort_by(|a, b| a.id().cmp(b.id()));
-        manifests.sort_by(|a, b| a.id().cmp(b.id()));
+        let files = self.files.iter().map(|(id, bytes)| (id, &bytes[..]));
+        let (chunks, file_manifests) = single_chunks(files)?;
         Ok(InstallationBundle {
             step: self.step.clone(),
             trees: self.trees.values().cloned().collect(),
             conflicts: self.conflicts.values().cloned().collect(),
             chunks,
-            file_manifests: manifests,
+            file_manifests,
         })
     }
     pub fn step(&self) -> &Step {
