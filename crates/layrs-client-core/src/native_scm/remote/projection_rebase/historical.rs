@@ -33,9 +33,7 @@ impl NativeRemote {
         let eligible: BTreeSet<_> = target
             .entries
             .iter()
-            .filter(|e| {
-                e.writable && matches!(e.state, EntryState::Materialized | EntryState::Absent)
-            })
+            .filter(|e| is_open(e))
             .map(|e| e.path.clone())
             .collect();
         let paths = if selection.paths.is_empty() {
@@ -50,7 +48,7 @@ impl NativeRemote {
         }
         let mut entries = BTreeMap::new();
         let mut historical_root = None;
-        for chunk in paths.chunks(200) {
+        for chunk in paths.chunks(ACCESS_PATHS) {
             let access = self.projection_access(
                 &base.space_id,
                 &ProjectionAccessRequest {

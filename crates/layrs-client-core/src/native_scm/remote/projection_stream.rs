@@ -1,4 +1,5 @@
 //! Resumable metadata-only Store3 publications; each upload carries at most 1MiB.
+use super::projection::*;
 use super::projection_publish::completed_projection_publication;
 use super::*;
 use layrs_store_local::projection::{ProjectionIdentity, ProjectionStore, VersionedProjection};
@@ -10,9 +11,6 @@ pub struct ScopedProjectionPublicationOutcome {
     pub projection: VersionedProjection,
     pub pending_local_acceptance: bool,
     pub historical: bool,
-}
-fn local(error: impl std::fmt::Display) -> NativeRemoteError {
-    NativeRemoteError::Io(std::io::Error::other(error.to_string()))
 }
 fn binding(
     identity: &ProjectionIdentity,
@@ -71,9 +69,7 @@ impl NativeRemote {
         layer: &LayerId,
         intent: ScopedPathPatchIntent,
     ) -> RemoteResult<ScopedProjectionPublicationOutcome> {
-        if self.origin().trim_end_matches('/') != store.identity().origin {
-            return Err(NativeRemoteError::Invalid("projection origin mismatch"));
-        }
+        self.require_origin(store)?;
         let completed = completed_projection_publication(store, sequence)?;
         let capture = store.captured_patch(sequence).map_err(local)?;
         let identity = completed
@@ -134,13 +130,7 @@ impl NativeRemote {
         let receipt: ScopedPathPatchReceipt = match &pending.receipt_bytes {
             Some(bytes) => serde_json::from_slice(bytes)?,
             None => {
-                let principal: PrincipalId =
-                    serde_json::from_value(self.whoami()?["principal_id"].clone())?;
-                if principal.as_str() != store.identity().principal_id {
-                    return Err(NativeRemoteError::Invalid(
-                        "projection publication principal changed",
-                    ));
-                }
+                self.require_owner(store)?;
                 let receipt = self.submit_scoped_projection(store, sequence, &request)?;
                 validate_receipt(
                     store.identity(),
@@ -225,16 +215,11 @@ impl NativeRemote {
                 "partial capture is empty or stale",
             ));
         }
-        let base = self.bootstrap(&store.identity().space_id)?;
-        if base.principal_id.as_str() != store.identity().principal_id
-            || base.current_policy_set_id != state.snapshot.observed_policy_set_id
-            || base.authorization_epoch != state.snapshot.observed_authorization_epoch
-            || !base.layers.iter().any(|l| {
-                l.record.id() == layer && l.head_step_ids == [state.snapshot.base_step_id.clone()]
-            })
-        {
+        let base = self.projection_base(store)?;
+        require_observed(&base, &state.snapshot)?;
+        if layer_heads(&base, layer)? != [state.snapshot.base_step_id.clone()] {
             return Err(NativeRemoteError::Invalid(
-                "receive current head and permissions before publishing",
+                "receive the current head before publishing",
             ));
         }
         let mut files = Vec::new();

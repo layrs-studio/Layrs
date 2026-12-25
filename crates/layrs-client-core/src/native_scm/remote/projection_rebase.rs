@@ -2,20 +2,19 @@
 //! merge work precede the local journal's exclusive lock.
 mod historical;
 mod merge;
+use super::projection::*;
 use super::*;
 pub use historical::ProjectionHistoricalSelection;
 use layrs_core::projection::{
-    AvailabilityRequest, EntryState, OfflineOperation, ProjectionEntry, ProjectionSnapshot,
-    ProjectionVersion,
+    AvailabilityRequest, EntryState, OfflineOperation, ProjectionEntry, ProjectionSelection,
+    ProjectionSnapshot, ProjectionVersion,
 };
 use layrs_store_local::projection::{
-    CapturedFile, CapturedPatch, ProjectionIdentity, ProjectionStore, RebasePreview,
+    CapturedChange, CapturedFile, CapturedPatch, ProjectionIdentity, ProjectionStore,
+    RebasePreview, VersionedProjection,
 };
 use std::io::{Seek, SeekFrom};
 
-fn local(e: impl std::fmt::Display) -> NativeRemoteError {
-    NativeRemoteError::Io(std::io::Error::other(e.to_string()))
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ProjectionMergeChoice {
@@ -48,22 +47,111 @@ pub struct NativeProjectionRebasePreview {
     pub files: Vec<ProjectionMergeFile>,
     pub local: RebasePreview,
 }
-struct Prepared {
+struct Prepared<'a> {
     preview: NativeProjectionRebasePreview,
-    graph: GraphObjects,
-    spools: BTreeMap<FileId, File>,
+    inputs: MergeInputs<'a>,
 }
-impl Prepared {
+
+/// The verified files of the sides of a merge: downloaded, or copied from the Store.
+struct MergeInputs<'a> {
+    store: &'a ProjectionStore,
+    /// The number of the capture to merge.
+    sequence: u64,
+    downloads: Downloads<'a>,
+    copies: BTreeMap<FileId, File>,
+}
+
+impl MergeInputs<'_> {
     fn write(&mut self, file: &FileId, out: &mut dyn Write) -> RemoteResult<()> {
-        if let Some(spool) = self.spools.get_mut(file) {
-            spool.seek(SeekFrom::Start(0))?;
-            std::io::copy(spool, out)?;
+        if let Some(copy) = self.copies.get_mut(file) {
+            copy.seek(SeekFrom::Start(0))?;
+            std::io::copy(copy, out)?;
         } else {
-            self.graph.write_file(file, out)?;
+            self.downloads.graph.write_file(file, out)?;
         }
         Ok(())
     }
+
+    /// The file that `entry` has in `step`.
+    fn downloaded(
+        &mut self,
+        step: &StepId,
+        entry: Option<&ProjectionEntry>,
+    ) -> RemoteResult<Option<CapturedFile>> {
+        let Some((entry, file)) = mergeable(entry)? else {
+            return Ok(None);
+        };
+        Ok(Some(CapturedFile {
+            file_id: file.clone(),
+            executable: entry.executable,
+            bytes: self.downloads.fetch(step, &entry.path, file)?,
+        }))
+    }
+
+    /// The file that the capture started from. A shared Store retains it, and a
+    /// missing or corrupt copy is fatal: it is not repaired from the server.
+    fn base(
+        &mut self,
+        before: &VersionedProjection,
+        path: &RepoPath,
+    ) -> RemoteResult<Option<CapturedFile>> {
+        let entry = entry_at(&before.snapshot, path);
+        if !self.store.is_shared() {
+            return self.downloaded(&before.snapshot.base_step_id, entry);
+        }
+        let Some((entry, file)) = mergeable(entry)? else {
+            return Ok(None);
+        };
+        let version = ProjectionVersion::Generation {
+            worktree_id: self.store.identity().worktree_id.clone(),
+            generation: before.generation,
+            digest: before.digest.clone(),
+        };
+        let mut copy = layrs_store_local::private_spool_file()?;
+        self.store
+            .read_version_file(&version, path, &mut copy)
+            .map_err(local)?;
+        let bytes = copy.seek(SeekFrom::End(0))?;
+        self.downloads.count(bytes)?;
+        self.copies.insert(file.clone(), copy);
+        Ok(Some(CapturedFile {
+            file_id: file.clone(),
+            executable: entry.executable,
+            bytes,
+        }))
+    }
+
+    /// The file that the capture left at the path of `change`.
+    fn captured(&mut self, change: &CapturedChange) -> RemoteResult<Option<CapturedFile>> {
+        if let Some(file) = &change.replacement {
+            let mut copy = layrs_store_local::private_spool_file()?;
+            self.store
+                .write_captured_file(self.sequence, &change.path, &mut copy)
+                .map_err(local)?;
+            self.copies.insert(file.file_id.clone(), copy);
+        }
+        Ok(change.replacement.clone())
+    }
 }
+
+/// The file that a merge changes at `entry`, if there is one.
+fn mergeable(entry: Option<&ProjectionEntry>) -> RemoteResult<Option<(&ProjectionEntry, &FileId)>> {
+    let Some(entry) = entry.filter(|entry| entry.target.is_some()) else {
+        return Ok(None);
+    };
+    match &entry.target {
+        Some(TreeEntryTarget::File { file_id }) if is_open(entry) => Ok(Some((entry, file_id))),
+        _ => Err(NativeRemoteError::Invalid(
+            "partial merge changes a protected path or no regular file",
+        )),
+    }
+}
+
+/// Whether a merge may write at `entry`, which holds a file or nothing.
+fn is_open(entry: &ProjectionEntry) -> bool {
+    entry.writable && matches!(entry.state, EntryState::Materialized | EntryState::Absent)
+}
+
 impl NativeRemote {
     pub fn preview_projection_rebase(
         &self,
@@ -97,7 +185,8 @@ impl NativeRemote {
         preview: &NativeProjectionRebasePreview,
         choices: &BTreeMap<RepoPath, ProjectionMergeChoice>,
     ) -> RemoteResult<CapturedPatch> {
-        self.rebase_identity(store)?;
+        self.require_owner(store)?;
+        require_settled(store)?;
         let stored = store
             .rebase_draft()
             .map_err(local)?
@@ -107,18 +196,7 @@ impl NativeRemote {
                 "partial merge differs from saved draft",
             ));
         }
-        if choices
-            .keys()
-            .any(|p| !preview.files.iter().any(|f| &f.path == p && f.conflict))
-            || preview
-                .files
-                .iter()
-                .any(|f| f.conflict && !choices.contains_key(&f.path))
-        {
-            return Err(NativeRemoteError::Invalid(
-                "choose exactly one value for every merge conflict",
-            ));
-        }
+        let resolutions = resolutions(preview, choices)?;
         // The durable operation binds both the draft and every explicit choice.
         let bytes = canonical_json(&(preview, choices))?;
         let digest = blake3::hash(&bytes);
@@ -142,20 +220,6 @@ impl NativeRemote {
                 "partial merge draft is stale; preview again",
             ));
         }
-        let resolutions: BTreeMap<_, _> = preview
-            .files
-            .iter()
-            .map(|f| {
-                let file = match choices.get(&f.path) {
-                    Some(ProjectionMergeChoice::Base) => f.base.clone(),
-                    Some(ProjectionMergeChoice::Local) => f.local.clone(),
-                    Some(ProjectionMergeChoice::Remote) => f.remote.clone(),
-                    Some(ProjectionMergeChoice::Delete) => None,
-                    None => f.automatic.clone(),
-                };
-                (f.path.clone(), file)
-            })
-            .collect();
         let plan = store
             .preview_rebase(
                 preview.local.projection_generation,
@@ -167,65 +231,7 @@ impl NativeRemote {
             .with_operation_id(&operation)
             .map_err(local)?;
         if store.is_shared() {
-            // The callback below writes resolved checkout values. Preserve the
-            // independently verified incoming base first, including read-only
-            // selected leaves, so the two versions cannot be confused.
-            let (_, selection) = store.state_with_selection().map_err(local)?;
-            let version = store
-                .record_version_observation_at_generation(
-                    preview.local.projection_generation,
-                    &plan.target,
-                    &selection,
-                )
-                .map_err(local)?;
-            let paths: Vec<_> = plan
-                .target
-                .entries
-                .iter()
-                .filter(|e| {
-                    e.state == EntryState::Materialized
-                        && matches!(e.target, Some(TreeEntryTarget::File { .. }))
-                })
-                .map(|e| e.path.clone())
-                .collect();
-            for paths in paths.chunks(1024) {
-                let request = AvailabilityRequest {
-                    version: version.clone(),
-                    other: None,
-                    paths: paths.to_vec(),
-                    operation: OfflineOperation::Read,
-                };
-                store
-                    .prepare_offline_at_generation(
-                        preview.local.projection_generation,
-                        &request,
-                        &mut |actual, path, out| {
-                            if actual != &version {
-                                return Err(std::io::Error::other("incoming base version changed"));
-                            }
-                            let entry = plan
-                                .target
-                                .entries
-                                .binary_search_by(|e| e.path.cmp(path))
-                                .ok()
-                                .map(|n| &plan.target.entries[n])
-                                .ok_or_else(|| {
-                                    std::io::Error::other("incoming base path missing")
-                                })?;
-                            let Some(TreeEntryTarget::File { file_id }) = &entry.target else {
-                                return Err(std::io::Error::other(
-                                    "incoming base is not a regular file",
-                                ));
-                            };
-                            prepared
-                                .graph
-                                .write_file(file_id, out)
-                                .map_err(std::io::Error::other)?;
-                            Ok(())
-                        },
-                    )
-                    .map_err(local)?;
-            }
+            retain_incoming_base(store, &plan, &prepared.inputs.downloads.graph)?;
         }
         store
             .apply_rebase(&plan, &mut |path, out| {
@@ -234,36 +240,22 @@ impl NativeRemote {
                     .and_then(Option::as_ref)
                     .ok_or_else(|| std::io::Error::other("missing resolved partial file"))?;
                 prepared
+                    .inputs
                     .write(&file.file_id, out)
                     .map_err(std::io::Error::other)
             })
             .map_err(local)
     }
-    fn rebase_identity(&self, store: &ProjectionStore) -> RemoteResult<()> {
-        if self.origin().trim_end_matches('/') != store.identity().origin {
-            return Err(NativeRemoteError::Invalid("partial merge origin mismatch"));
-        }
-        let principal: PrincipalId =
-            serde_json::from_value(self.whoami()?["principal_id"].clone())?;
-        if principal.as_str() != store.identity().principal_id {
-            return Err(NativeRemoteError::Invalid(
-                "partial merge principal changed",
-            ));
-        }
-        if store.pending_publication().map_err(local)?.is_some() {
-            return Err(NativeRemoteError::PublicationPending);
-        }
-        Ok(())
-    }
-    fn prepare_projection_rebase(
-        &self,
-        store: &ProjectionStore,
+    fn prepare_projection_rebase<'a>(
+        &'a self,
+        store: &'a ProjectionStore,
         sequence: u64,
         layer: &LayerId,
         operation: Option<&str>,
         historical: Option<&ProjectionHistoricalSelection>,
-    ) -> RemoteResult<Prepared> {
-        self.rebase_identity(store)?;
+    ) -> RemoteResult<Prepared<'a>> {
+        self.require_owner(store)?;
+        require_settled(store)?;
         let (before, selection) = store.state_with_selection().map_err(local)?;
         let capture = store.captured_patch(sequence).map_err(local)?;
         if capture.projection_generation != before.generation
@@ -273,223 +265,59 @@ impl NativeRemote {
                 "capture belongs to another partial base",
             ));
         }
-        let base = self.bootstrap(&store.identity().space_id)?;
-        let heads = &base
-            .layers
-            .iter()
-            .find(|l| l.record.id() == layer)
-            .ok_or(NativeRemoteError::Invalid("partial merge Layer missing"))?
-            .head_step_ids;
-        if historical.is_none() && heads.len() != 1 {
-            return Err(NativeRemoteError::Invalid(
-                "partial merge requires one selected remote head",
-            ));
-        }
-        let step = if historical.is_some() {
-            &before.snapshot.base_step_id
-        } else {
-            &heads[0]
+        let base = self.projection_base(store)?;
+        layer_heads(&base, layer)?;
+        let step = match historical {
+            Some(_) => &before.snapshot.base_step_id,
+            None => single_head(&base, layer)?,
         };
-        let (root, entries) = self.collect_projection(&base, step)?;
-        let mut target = ProjectionSnapshot {
-            schema_version: before.snapshot.schema_version.clone(),
-            base_step_id: step.clone(),
-            base_root_tree_id: root,
-            observed_policy_set_id: base.current_policy_set_id.clone(),
-            observed_authorization_epoch: base.authorization_epoch,
-            path_semantics: before.snapshot.path_semantics,
-            entries: entries
-                .into_iter()
-                .filter(|e| !matches!(e.target, TreeEntryTarget::Tree { .. }))
-                .map(|e| ProjectionEntry {
-                    path: e.path.clone(),
-                    target: Some(e.target.clone()),
-                    executable: e.executable,
-                    writable: e.writable && e.content_readable,
-                    state: if !e.content_readable {
-                        EntryState::Reserved
-                    } else if matches!(e.target, TreeEntryTarget::File { .. })
-                        && selection.includes(&e.path)
-                        && !(cfg!(windows) && e.executable)
-                    {
-                        EntryState::Materialized
-                    } else {
-                        EntryState::Unavailable
-                    },
-                })
-                .collect(),
+        let target = self.merge_target(&base, step, &before.snapshot, &selection)?;
+        let mut inputs = MergeInputs {
+            store,
+            sequence,
+            downloads: Downloads::new(self, &base),
+            copies: BTreeMap::new(),
         };
-        // Deleted and explicitly absent local leaves must be reclassified under
-        // current authority; local absence is never permission to create.
-        let missing: Vec<_> = before
-            .snapshot
-            .entries
-            .iter()
-            .filter(|e| {
-                selection.includes(&e.path) && !target.entries.iter().any(|n| n.path == e.path)
-            })
-            .map(|e| e.path.clone())
-            .collect();
-        for paths in missing.chunks(200) {
-            let access = self.projection_access(
-                &base.space_id,
-                &ProjectionAccessRequest {
-                    step_id: step.clone(),
-                    expected_policy_set_id: base.current_policy_set_id.clone(),
-                    expected_authorization_epoch: base.authorization_epoch,
-                    paths: paths.to_vec(),
-                },
-            )?;
-            if access.root_tree_id != target.base_root_tree_id
-                || access.principal_id != base.principal_id
-            {
-                return Err(NativeRemoteError::Invalid(
-                    "partial merge absence authority mismatch",
-                ));
-            }
-            for e in access.entries {
-                if e.target.is_some() || !e.content_readable || !e.writable {
-                    return Err(NativeRemoteError::Invalid(
-                        "partial merge removed path is protected or structural",
-                    ));
-                }
-                target.entries.push(ProjectionEntry {
-                    path: e.path,
-                    target: None,
-                    executable: false,
-                    writable: true,
-                    state: EntryState::Absent,
-                });
-            }
-        }
-        target.entries.sort_by(|a, b| a.path.cmp(&b.path));
-        target.validate().map_err(local)?;
-        selection.validate_snapshot(&target).map_err(local)?;
-        let historic_entries = historical
-            .map(|selection| self.historical_entries(&base, &target, selection))
-            .transpose()?;
-        let binding = Binding::new(self, &base.space_id, Some(base.clone()));
-        let mut graph = GraphObjects::default();
-        let mut spools = BTreeMap::new();
+        let theirs = match historical {
+            Some(selection) => Theirs::Restored {
+                step: &selection.step_id,
+                entries: self.historical_entries(&base, &target, selection)?,
+            },
+            None => Theirs::Incoming(step),
+        };
         let mut files = Vec::new();
-        let mut total = 0u64;
-        for next in target.entries.iter().filter(|e| {
-            e.writable && matches!(e.state, EntryState::Materialized | EntryState::Absent)
-        }) {
-            let old = before.snapshot.entries.iter().find(|e| e.path == next.path);
-            let original = if store.is_shared() {
-                retained_base(store, &before, old, &mut spools, &mut total)?
-            } else {
-                self.rebase_file(
-                    &binding,
-                    &before.snapshot.base_step_id,
-                    old,
-                    &mut graph,
-                    &mut total,
-                )?
-            };
-            let remote = if let (Some(selection), Some(entries)) = (historical, &historic_entries) {
-                if let Some(entry) = entries.get(&next.path) {
-                    self.rebase_file(
-                        &binding,
-                        &selection.step_id,
-                        Some(entry),
-                        &mut graph,
-                        &mut total,
-                    )?
-                } else {
-                    original.clone()
-                }
-            } else {
-                self.rebase_file(&binding, step, Some(next), &mut graph, &mut total)?
-            };
-            let changed = capture.changes.iter().find(|c| c.path == next.path);
-            let local_file = changed.map_or_else(|| original.clone(), |c| c.replacement.clone());
-            if let Some(file) = changed.and_then(|c| c.replacement.as_ref()) {
-                let mut spool = layrs_store_local::private_spool_file()?;
-                store
-                    .write_captured_file(sequence, &next.path, &mut spool)
-                    .map_err(local)?;
-                spools.insert(file.file_id.clone(), spool);
-            }
-            if let Some(entries) = &historic_entries {
-                files.push(ProjectionMergeFile {
-                    path: next.path.clone(),
-                    base: original,
-                    local: local_file.clone(),
-                    remote: remote.clone(),
-                    conflict: false,
-                    automatic: if entries.contains_key(&next.path) {
-                        remote
-                    } else {
-                        local_file
-                    },
-                });
-            } else {
-                files.push(merge::reconcile(&next.path, original, local_file, remote));
-            }
+        for entry in target.entries.iter().filter(|entry| is_open(entry)) {
+            files.push(merged_file(&mut inputs, &before, &capture, &theirs, entry)?);
         }
         if store.is_shared() {
-            for entry in target
-                .entries
-                .iter()
-                .filter(|e| e.state == EntryState::Materialized)
-            {
-                let Some(TreeEntryTarget::File { file_id }) = &entry.target else {
-                    continue;
-                };
-                // Prove the incoming Step/path even when the same FileId was
-                // fetched for the original or historical comparison operand.
-                let actual = self.fetch_authorized_file(
-                    &binding,
-                    &target.base_step_id,
-                    &entry.path,
-                    &mut graph,
-                )?;
-                if &actual != file_id
-                    || graph
-                        .steps
-                        .get(&target.base_step_id)
-                        .is_none_or(|s| s.root_tree_id() != &target.base_root_tree_id)
-                {
-                    return Err(NativeRemoteError::Invalid(
-                        "incoming rebase base identity mismatch",
-                    ));
+            // Prove the incoming path even when the same file was fetched for
+            // the original or historical side.
+            for entry in &target.entries {
+                if entry.state == EntryState::Materialized {
+                    if let Some(TreeEntryTarget::File { file_id }) = &entry.target {
+                        inputs.downloads.fetch_in(&target, &entry.path, file_id)?;
+                    }
                 }
-                let manifest = graph.manifest(file_id)?;
-                graph.verify_file(manifest)?;
-                total = total
-                    .checked_add(manifest.byte_length())
-                    .filter(|n| *n <= MAX_STREAM_BYTES)
-                    .ok_or(NativeRemoteError::Invalid(
-                        "partial merge transfer exceeds4GiB",
-                    ))?;
             }
         }
-        let current = self.bootstrap(&base.space_id)?;
-        if current.principal_id != base.principal_id
-            || current.principal_id.as_str() != store.identity().principal_id
-            || current.authorization_epoch != base.authorization_epoch
-            || current.current_policy_set_id != base.current_policy_set_id
-            || current.current_repository_view.repository_view_id
-                != base.current_repository_view.repository_view_id
+        let current = self.with_same_rights(&base)?;
+        if current.current_repository_view.repository_view_id
+            != base.current_repository_view.repository_view_id
             || current.current_repository_view_generation != base.current_repository_view_generation
         {
             return Err(NativeRemoteError::Invalid(
-                "partial merge remote authority or View changed",
+                "partial merge remote View changed",
             ));
         }
         let provisional = files
             .iter()
-            .map(|f| {
-                (
-                    f.path.clone(),
-                    if f.conflict {
-                        f.local.clone()
-                    } else {
-                        f.automatic.clone()
-                    },
-                )
+            .map(|file| {
+                let kept = if file.conflict {
+                    &file.local
+                } else {
+                    &file.automatic
+                };
+                (file.path.clone(), kept.clone())
             })
             .collect();
         let mut local_plan = store
@@ -509,99 +337,163 @@ impl NativeRemote {
                 files,
                 local: local_plan,
             },
-            graph,
-            spools,
+            inputs,
         })
     }
-    fn rebase_file(
+
+    /// What the checkout becomes on `step`. The selected paths of `before` that
+    /// the Step has not are classified under the current rights: that a path is
+    /// absent here never permits to create it.
+    fn merge_target(
         &self,
-        binding: &Binding,
+        base: &SpaceBootstrap,
         step: &StepId,
-        entry: Option<&ProjectionEntry>,
-        graph: &mut GraphObjects,
-        total: &mut u64,
-    ) -> RemoteResult<Option<CapturedFile>> {
-        let Some(entry) = entry else { return Ok(None) };
-        if entry.state == EntryState::Absent && entry.target.is_none() {
-            return Ok(None);
+        before: &ProjectionSnapshot,
+        selection: &ProjectionSelection,
+    ) -> RemoteResult<ProjectionSnapshot> {
+        let mut target = self.observed_snapshot(base, step, before.path_semantics, selection)?;
+        let missing: Vec<_> = before
+            .entries
+            .iter()
+            .filter(|e| selection.includes(&e.path) && entry_at(&target, &e.path).is_none())
+            .map(|e| e.path.clone())
+            .collect();
+        let principal = base.principal_id.as_str();
+        for entry in self.observed_access(&base.space_id, principal, &target, &missing)? {
+            if entry.target.is_some() || !entry.content_readable || !entry.writable {
+                return Err(NativeRemoteError::Invalid(
+                    "partial merge removed path is protected or structural",
+                ));
+            }
+            target.entries.push(ProjectionEntry {
+                path: entry.path,
+                target: None,
+                executable: false,
+                writable: true,
+                state: EntryState::Absent,
+            });
         }
-        let Some(TreeEntryTarget::File { file_id }) = &entry.target else {
-            return Err(NativeRemoteError::Invalid(
-                "partial merge requires regular files",
-            ));
-        };
-        if entry.state != EntryState::Materialized || !entry.writable {
-            return Err(NativeRemoteError::Invalid(
-                "partial merge changes protected path",
-            ));
-        }
-        // Always obtain a current exact-path authorization even for deduped files.
-        let actual = self.fetch_authorized_file(binding, step, &entry.path, graph)?;
-        if &actual != file_id {
-            return Err(NativeRemoteError::Invalid(
-                "partial merge file identity changed",
-            ));
-        }
-        let bytes = graph.manifest(file_id)?.byte_length();
-        graph.verify_file(graph.manifest(file_id)?)?;
-        *total = total
-            .checked_add(bytes)
-            .filter(|v| *v <= MAX_STREAM_BYTES)
-            .ok_or(NativeRemoteError::Invalid(
-                "partial merge transfer exceeds4GiB",
-            ))?;
-        Ok(Some(CapturedFile {
-            file_id: file_id.clone(),
-            executable: entry.executable,
-            bytes,
-        }))
+        target.entries.sort_by(|a, b| a.path.cmp(&b.path));
+        selection.validate_snapshot(&target).map_err(local)?;
+        Ok(target)
     }
 }
 
-fn retained_base(
+/// The side that a capture is merged with.
+enum Theirs<'a> {
+    /// The files of a new remote head.
+    Incoming(&'a StepId),
+    /// The files to restore from an older Step, which win over the local ones.
+    Restored {
+        step: &'a StepId,
+        entries: BTreeMap<RepoPath, ProjectionEntry>,
+    },
+}
+
+fn merged_file(
+    inputs: &mut MergeInputs,
+    before: &VersionedProjection,
+    capture: &CapturedPatch,
+    theirs: &Theirs,
+    entry: &ProjectionEntry,
+) -> RemoteResult<ProjectionMergeFile> {
+    let path = &entry.path;
+    let base = inputs.base(before, path)?;
+    let change = capture.changes.iter().find(|change| &change.path == path);
+    let local = match change {
+        Some(change) => inputs.captured(change)?,
+        None => base.clone(),
+    };
+    let (step, entries) = match theirs {
+        Theirs::Incoming(step) => {
+            let remote = inputs.downloaded(step, Some(entry))?;
+            return Ok(merge::reconcile(path, base, local, remote));
+        }
+        Theirs::Restored { step, entries } => (step, entries),
+    };
+    let (remote, automatic) = match entries.get(path) {
+        Some(entry) => {
+            let restored = inputs.downloaded(step, Some(entry))?;
+            (restored.clone(), restored)
+        }
+        None => (base.clone(), local.clone()),
+    };
+    Ok(ProjectionMergeFile {
+        path: path.clone(),
+        base,
+        local,
+        remote,
+        conflict: false,
+        automatic,
+    })
+}
+
+/// The file of each path once every conflict has its choice.
+fn resolutions(
+    preview: &NativeProjectionRebasePreview,
+    choices: &BTreeMap<RepoPath, ProjectionMergeChoice>,
+) -> RemoteResult<BTreeMap<RepoPath, Option<CapturedFile>>> {
+    let conflicts = preview.files.iter().filter(|file| file.conflict);
+    let conflicts: BTreeSet<_> = conflicts.map(|file| &file.path).collect();
+    if !choices.keys().eq(conflicts) {
+        return Err(NativeRemoteError::Invalid(
+            "choose exactly one value for every merge conflict",
+        ));
+    }
+    let resolved = preview.files.iter().map(|file| {
+        let chosen = match choices.get(&file.path) {
+            Some(ProjectionMergeChoice::Base) => &file.base,
+            Some(ProjectionMergeChoice::Local) => &file.local,
+            Some(ProjectionMergeChoice::Remote) => &file.remote,
+            Some(ProjectionMergeChoice::Delete) => &None,
+            None => &file.automatic,
+        };
+        (file.path.clone(), chosen.clone())
+    });
+    Ok(resolved.collect())
+}
+
+/// Keeps the incoming base of `plan` in a shared Store, read-only leaves too,
+/// before the checkout takes the resolved files: the two are different versions.
+fn retain_incoming_base(
     store: &ProjectionStore,
-    before: &layrs_store_local::projection::VersionedProjection,
-    entry: Option<&ProjectionEntry>,
-    spools: &mut BTreeMap<FileId, File>,
-    total: &mut u64,
-) -> RemoteResult<Option<CapturedFile>> {
-    let Some(entry) = entry else {
-        return Ok(None);
-    };
-    if entry.state == EntryState::Absent && entry.target.is_none() {
-        return Ok(None);
-    }
-    let Some(TreeEntryTarget::File { file_id }) = &entry.target else {
-        return Err(NativeRemoteError::Invalid(
-            "partial merge requires regular base files",
-        ));
-    };
-    if entry.state != EntryState::Materialized || !entry.writable {
-        return Err(NativeRemoteError::Invalid(
-            "partial merge changes protected base path",
-        ));
-    }
-    let version = ProjectionVersion::Generation {
-        worktree_id: store.identity().worktree_id.clone(),
-        generation: before.generation,
-        digest: before.digest.clone(),
-    };
-    let mut spool = layrs_store_local::private_spool_file()?;
-    // A missing or corrupt retained base is fatal; do not repair it from HTTP.
-    store
-        .read_version_file(&version, &entry.path, &mut spool)
+    plan: &RebasePreview,
+    graph: &GraphObjects,
+) -> RemoteResult<()> {
+    let generation = plan.projection_generation;
+    let (_, selection) = store.state_with_selection().map_err(local)?;
+    let version = store
+        .record_version_observation_at_generation(generation, &plan.target, &selection)
         .map_err(local)?;
-    let bytes = spool.seek(SeekFrom::End(0))?;
-    *total = total
-        .checked_add(bytes)
-        .filter(|n| *n <= MAX_STREAM_BYTES)
-        .ok_or(NativeRemoteError::Invalid(
-            "partial merge inputs exceed4GiB",
-        ))?;
-    spools.insert(file_id.clone(), spool);
-    Ok(Some(CapturedFile {
-        file_id: file_id.clone(),
-        executable: entry.executable,
-        bytes,
-    }))
+    let paths: Vec<_> = plan
+        .target
+        .entries
+        .iter()
+        .filter(|e| {
+            e.state == EntryState::Materialized
+                && matches!(e.target, Some(TreeEntryTarget::File { .. }))
+        })
+        .map(|e| e.path.clone())
+        .collect();
+    for paths in paths.chunks(1024) {
+        let request = AvailabilityRequest {
+            version: version.clone(),
+            other: None,
+            paths: paths.to_vec(),
+            operation: OfflineOperation::Read,
+        };
+        let mut write = |actual: &ProjectionVersion, path: &RepoPath, out: &mut dyn Write| {
+            let entry = entry_at(&plan.target, path).filter(|_| actual == &version);
+            let Some(TreeEntryTarget::File { file_id }) = entry.and_then(|e| e.target.as_ref())
+            else {
+                return Err(std::io::Error::other("incoming base file changed"));
+            };
+            let written = graph.write_file(file_id, out);
+            written.map(|_| ()).map_err(std::io::Error::other)
+        };
+        store
+            .prepare_offline_at_generation(generation, &request, &mut write)
+            .map_err(local)?;
+    }
+    Ok(())
 }

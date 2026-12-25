@@ -1,4 +1,5 @@
 //! Bounded directory moves keep each leaf tied to a fresh path classification.
+use super::projection::*;
 use super::*;
 use layrs_core::projection::{EntryState, PathSemantics};
 use layrs_store_local::projection::{
@@ -26,9 +27,6 @@ struct MovePaths {
 
 fn invalid(message: &'static str) -> NativeRemoteError {
     NativeRemoteError::Invalid(message)
-}
-fn local(error: impl std::fmt::Display) -> NativeRemoteError {
-    NativeRemoteError::Io(std::io::Error::other(error.to_string()))
 }
 
 /// Find candidates only among observed writable leaves. Store3 subsequently
@@ -209,29 +207,13 @@ impl NativeRemote {
         paths: &MovePaths,
     ) -> RemoteResult<Vec<ProjectionAccess>> {
         let mut authorizations = Vec::new();
-        for chunk in paths.all.chunks(200) {
-            let request = ProjectionAccessRequest {
-                step_id: state.snapshot.base_step_id.clone(),
-                expected_policy_set_id: state.snapshot.observed_policy_set_id.clone(),
-                expected_authorization_epoch: state.snapshot.observed_authorization_epoch,
-                paths: chunk.to_vec(),
-            };
+        for batch in paths.all.chunks(ACCESS_PATHS) {
+            let request = access_request(&state.snapshot, batch);
             authorizations.push(self.projection_access(&store.identity().space_id, &request)?);
         }
         check_authorizations(store.identity(), state, paths, &authorizations)?;
-        let current = self.bootstrap(&store.identity().space_id)?;
-        if current.principal_id.as_str() != store.identity().principal_id
-            || current.current_policy_set_id != state.snapshot.observed_policy_set_id
-            || current.authorization_epoch != state.snapshot.observed_authorization_epoch
-        {
-            return Err(invalid(
-                "directory authorization changed during preparation",
-            ));
-        }
-        let after = store.state().map_err(local)?;
-        if after.generation != state.generation || after.digest != state.digest {
-            return Err(invalid("directory projection changed during preparation"));
-        }
+        require_observed(&self.projection_base(store)?, &state.snapshot)?;
+        state_at(store, state.generation, &state.digest)?;
         Ok(authorizations)
     }
 
@@ -242,9 +224,7 @@ impl NativeRemote {
         source: &RepoPath,
         destination: &RepoPath,
     ) -> RemoteResult<NativeProjectionDirectoryPreview> {
-        if self.origin().trim_end_matches('/') != store.identity().origin.trim_end_matches('/') {
-            return Err(invalid("directory origin mismatch"));
-        }
+        self.require_origin(store)?;
         let before = store.state().map_err(local)?;
         if before.generation != expected_generation {
             return Err(invalid("directory projection generation changed"));
@@ -284,15 +264,12 @@ impl NativeRemote {
         if preview.schema_version != SCHEMA || &preview.identity != store.identity() {
             return Err(invalid("directory preview identity mismatch"));
         }
-        if self.origin().trim_end_matches('/') != store.identity().origin.trim_end_matches('/') {
-            return Err(invalid("directory origin mismatch"));
-        }
-        let state = store.state().map_err(local)?;
-        if state.generation != preview.local.projection_generation
-            || state.digest != preview.local.projection_digest
-        {
-            return Err(invalid("directory projection generation changed"));
-        }
+        self.require_origin(store)?;
+        let state = state_at(
+            store,
+            preview.local.projection_generation,
+            &preview.local.projection_digest,
+        )?;
         let paths = move_paths_observed(
             store,
             &state,

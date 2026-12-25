@@ -571,13 +571,7 @@ impl<S: SecretStore> Session<'_, S> {
             ),
             ScopedReview { command } => {
                 let store = self.projection()?;
-                if remote.origin().trim_end_matches('/') != store.identity().origin {
-                    return Err("projection origin mismatch".into());
-                }
-                let principal = remote.whoami()?;
-                if !principal_matches(store.identity().principal_id.as_str(), &principal) {
-                    return Err("projection review principal changed".into());
-                }
+                remote.require_owner(&store)?;
                 Ok(remote.scoped_review(&store.identity().space_id, &command)?)
             }
             PreviewProjectionHistoricalRestore {

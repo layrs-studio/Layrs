@@ -33,6 +33,22 @@ fn validate_access(
     }
     Ok(())
 }
+
+/// The paths that one request classifies.
+pub(in crate::native_scm::remote) const ACCESS_PATHS: usize = 200;
+
+pub(in crate::native_scm::remote) fn access_request(
+    snapshot: &ProjectionSnapshot,
+    paths: &[RepoPath],
+) -> ProjectionAccessRequest {
+    ProjectionAccessRequest {
+        step_id: snapshot.base_step_id.clone(),
+        expected_policy_set_id: snapshot.observed_policy_set_id.clone(),
+        expected_authorization_epoch: snapshot.observed_authorization_epoch,
+        paths: paths.to_vec(),
+    }
+}
+
 impl NativeRemote {
     /// Classifies 1..200 normalized paths for the authenticated account, including absence.
     /// The caller must compare root_tree_id to its exact Step before using a local observation.
@@ -50,6 +66,30 @@ impl NativeRemote {
             self.post(&format!("v3/spaces/{space}/projection/access"), request)?;
         validate_access(&response, request, &principal, space)?;
         Ok(response)
+    }
+
+    /// Classifies `paths` in the Step of `snapshot`, under the rights that it
+    /// was observed with for `principal`.
+    pub(in crate::native_scm::remote) fn observed_access(
+        &self,
+        space: &SpaceId,
+        principal: &str,
+        snapshot: &ProjectionSnapshot,
+        paths: &[RepoPath],
+    ) -> RemoteResult<Vec<ProjectionAccessEntry>> {
+        let mut entries = Vec::new();
+        for paths in paths.chunks(ACCESS_PATHS) {
+            let access = self.projection_access(space, &access_request(snapshot, paths))?;
+            if access.principal_id.as_str() != principal
+                || access.root_tree_id != snapshot.base_root_tree_id
+            {
+                return Err(NativeRemoteError::Invalid(
+                    "partial path authority or root mismatch",
+                ));
+            }
+            entries.extend(access.entries);
+        }
+        Ok(entries)
     }
 }
 
