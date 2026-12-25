@@ -283,19 +283,7 @@ impl ScmReader for NativeScmReader<'_> {
             }
             None => return Ok(false),
         };
-        let mut pending: Vec<_> = descendant.parent_step_ids().to_vec();
-        let mut visited = BTreeSet::new();
-        while let Some(candidate) = pending.pop() {
-            if !visited.insert(candidate.clone()) {
-                continue;
-            }
-            let step = self.require_step(&candidate, "Step DAG")?;
-            if &candidate == ancestor {
-                return Ok(true);
-            }
-            pending.extend(step.parent_step_ids().iter().cloned());
-        }
-        Ok(false)
+        self.steps_reach(descendant.parent_step_ids().iter().cloned(), ancestor)
     }
 
     fn operation_reaches_step(&self, operation_id: &OperationId, step_id: &StepId) -> Result<bool> {
@@ -310,12 +298,8 @@ impl ScmReader for NativeScmReader<'_> {
                     operation.resulting_view_id()
                 ))
             })?;
-        for head in view.layer_heads().iter().flat_map(|heads| heads.step_ids()) {
-            if self.step_reaches(head, step_id)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let heads = view.layer_heads().iter().flat_map(|heads| heads.step_ids());
+        self.steps_reach(heads.cloned(), step_id)
     }
 
     fn store_exists(&self, id: &StoreId) -> Result<bool> {

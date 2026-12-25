@@ -29,10 +29,16 @@ impl NativeScmReader<'_> {
         })
     }
 
-    pub(super) fn step_reaches(&self, head: &StepId, target: &StepId) -> Result<bool> {
-        let mut pending = vec![head.clone()];
+    /// Whether `target` is one of `steps` or an ancestor of one, the nearest
+    /// looked at first.
+    pub(super) fn steps_reach(
+        &self,
+        steps: impl IntoIterator<Item = StepId>,
+        target: &StepId,
+    ) -> Result<bool> {
+        let mut pending: VecDeque<_> = steps.into_iter().collect();
         let mut visited = BTreeSet::new();
-        while let Some(candidate) = pending.pop() {
+        while let Some(candidate) = pending.pop_front() {
             if !visited.insert(candidate.clone()) {
                 continue;
             }

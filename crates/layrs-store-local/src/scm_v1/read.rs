@@ -1,6 +1,6 @@
 //! Typed, format-gated native SCM reads.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Deref;
 use std::sync::{Mutex, MutexGuard};
 
