@@ -57,8 +57,8 @@ test("Remote Restore requires a current destination binding even with identical 
     assert.throws(() => restore.localRestorePreview({ preview: foreign }, target, restoreStatus));
   }
   assert.throws(() => restore.localRestorePreview({ preview }, target, { ...restoreStatus, identity: { ...status.identity, worktreeId: "worktree:second" } }));
-  const legacy = { ...preview }; delete legacy.destination;
-  for (const invalid of [legacy, { ...preview, destination: null }, ...["", " ", "bad\0identity", "a".repeat(4097)].map(checkoutIdentity => ({ ...preview, destination: { ...preview.destination, checkoutIdentity } }))]) assert.throws(() => restore.localRestorePreview({ preview: invalid }, target, restoreStatus));
+  const unbound = { ...preview }; delete unbound.destination;
+  for (const invalid of [unbound, { ...preview, destination: null }, ...["", " ", "bad\0identity", "a".repeat(4097)].map(checkoutIdentity => ({ ...preview, destination: { ...preview.destination, checkoutIdentity } }))]) assert.throws(() => restore.localRestorePreview({ preview: invalid }, target, restoreStatus));
 });
 
 test("digest kinds are exact and never inferred or prefix-converted", () => {

@@ -126,11 +126,14 @@ mod tests {
     #[test]
     fn remote_contract_is_additive_and_rejects_unrecognized_or_incomplete_requests() {
         let step = format!("blake3:{}", "1".repeat(64));
-        let legacy: NativeRemoteAction = serde_json::from_value(
+        let complete: NativeRemoteAction = serde_json::from_value(
             json!({"action":"cloneProjection","space":"space:test","step":step}),
         )
         .unwrap();
-        assert!(matches!(legacy, NativeRemoteAction::CloneProjection { .. }));
+        assert!(matches!(
+            complete,
+            NativeRemoteAction::CloneProjection { .. }
+        ));
         let selected: NativeRemoteAction = serde_json::from_value(json!({"action":"cloneProjectionSelected","space":"space:test","step":step,"selection":{"kind":"selected","paths":["src/main.rs"],"subtrees":[]}})).unwrap();
         assert!(matches!(
             selected,

@@ -7,7 +7,6 @@
  */
 
 const STORAGE_KEY = "layrs.desktop.servers.v1";
-const LEGACY_ORIGIN_KEY = "layrs.native.origin";
 const ACTIVITY_LIMIT = 20;
 const PEM_LIMIT = 64 * 1024;
 
@@ -84,13 +83,7 @@ export function hostOf(origin: string) {
 }
 
 export function lastOrigin(): string {
-  const memory = read();
-  if (memory.last) return memory.last;
-  try {
-    return normalizeOrigin(localStorage.getItem(LEGACY_ORIGIN_KEY) ?? "");
-  } catch {
-    return "";
-  }
+  return read().last ?? "";
 }
 
 export function rememberedOrigin(root: string): string {
