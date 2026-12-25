@@ -1,5 +1,5 @@
 //! Trees stored as deltas: the binary body of one version of a folder
-//! (`codec::encode_tree_binary`) as its differences from another Tree of the
+//! (`tree_codec::encode_tree_binary`) as its differences from another Tree of the
 //! same pack, its base.
 //!
 //! A delta is a run of edits, `varint keep, varint drop, varint add, bytes
@@ -7,7 +7,7 @@
 //! its own. Together they go through the whole base once, so a rebuilt body is
 //! never longer than the base and the delta together. A base is always stored
 //! in full: rebuilding a Tree reads two records.
-use super::super::codec::TreeEntries;
+use super::super::tree_codec::TreeEntries;
 use super::metadata::{Checked, MetadataReader};
 use super::*;
 

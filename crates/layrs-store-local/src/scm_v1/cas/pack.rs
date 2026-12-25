@@ -88,7 +88,7 @@ pub(super) fn max_record_body(code: u8) -> usize {
 }
 
 /// Whether a record of kind `code` stored in full is in binary form
-/// (`codec::encode_tree_binary` for Trees, `value_codec` for Steps, Views and
+/// (`tree_codec::encode_tree_binary` for Trees, `value_codec` for Steps, Views and
 /// history records); every other is canonical JCS, or a chunk's raw bytes.
 pub(super) fn is_binary(code: u8) -> bool {
     code == kind_code(StoreObjectKind::Tree)

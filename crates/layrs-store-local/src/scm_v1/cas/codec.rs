@@ -1,10 +1,7 @@
 //! Canonical CAS envelope and streaming content validation.
-use super::super::varint::{Reader, put_varint};
 use super::*;
-use layrs_core::scm::{
-    ConflictId, FileId, RepoPathComponent, SymlinkId, TombstoneId, TreeEntry, TreeEntryTarget,
-    TreeId,
-};
+use serde::de::{DeserializeOwned, IgnoredAny};
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EnvelopeRef<'a, T: Serialize> {
@@ -16,11 +13,11 @@ struct EnvelopeRef<'a, T: Serialize> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct EnvelopeWire {
+struct EnvelopeWire<V> {
     schema_version: String,
     kind: String,
     object_id: String,
-    value: serde_json::Value,
+    value: V,
 }
 
 /// The canonical envelope of a Tree or a FileManifest from the canonical
@@ -46,273 +43,6 @@ fn envelope_head(kind: StoreObjectKind, id: &str) -> String {
         "{{\"kind\":\"{}\",\"objectId\":\"{id}\",\"schemaVersion\":\"{ENVELOPE_VERSION}\",\"value\":",
         kind_name(kind)
     )
-}
-
-fn tree_envelope(tree: &Tree) -> CasResult<Vec<u8>> {
-    direct_envelope(
-        StoreObjectKind::Tree,
-        tree.id().as_str(),
-        tree.canonical_json(),
-    )
-}
-
-/// Target kinds of a binary Tree entry (the low three bits of its tag; bit
-/// 3 is the executable flag, the others are zero).
-const TREE_FILE: u8 = 0;
-const TREE_TREE: u8 = 1;
-const TREE_CONFLICT: u8 = 2;
-const TREE_SYMLINK: u8 = 3;
-const TREE_TOMBSTONE: u8 = 4;
-const TREE_EXECUTABLE: u8 = 8;
-/// The end of an encoded entry: the tag and the target's digest.
-const TREE_TARGET_BYTES: usize = 1 + 32;
-/// The smallest encoded entry: shared length, suffix length, one name byte
-/// and the target.
-const TREE_ENTRY_MIN: usize = 1 + 1 + 1 + TREE_TARGET_BYTES;
-/// The longest valid entry name: 255 Unicode scalars of up to 4 bytes.
-const TREE_NAME_MAX: usize = 255 * 4;
-/// A Tree envelope's bytes beside its entries; an entry's beside its name and
-/// target (40 with `"executable":false`, 39 with `true`); each target
-/// spelling's bytes. Exact: the randomized test checks them against the
-/// encoder.
-const TREE_ENVELOPE_BYTES: u64 = 278;
-const TREE_ENTRY_BYTES: u64 = 40;
-fn tree_target_bytes(kind: u8) -> Option<u64> {
-    Some(match kind {
-        TREE_FILE | TREE_TREE => 98,
-        TREE_CONFLICT => 106,
-        TREE_SYMLINK => 104,
-        TREE_TOMBSTONE => 108,
-        _ => return None,
-    })
-}
-
-/// A name's bytes once escaped as serde_json (and so JCS) writes it: `"`
-/// and `\`, and `\b \t \n \f \r`, as two bytes; other control bytes as
-/// `\u00XX`; everything else as is.
-fn escaped_len(name: &[u8]) -> u64 {
-    name.iter()
-        .map(|byte| match byte {
-            b'"' | b'\\' | 0x08 | 0x09 | 0x0a | 0x0c | 0x0d => 2,
-            0..=0x1f => 6,
-            _ => 1,
-        })
-        .sum()
-}
-
-/// The entries of a binary Tree body, read one at a time with one bounded
-/// name buffer.
-pub(super) struct TreeEntries<'a> {
-    body: &'a [u8],
-    reader: Reader<'a>,
-    count: u64,
-    name: Vec<u8>,
-}
-
-impl<'a> TreeEntries<'a> {
-    /// `None` when the entry count does not read or is more than the body can
-    /// hold.
-    pub(super) fn new(body: &'a [u8]) -> Option<Self> {
-        let mut reader = Reader::new(body);
-        let count = reader.varint()?;
-        (count <= (body.len() / TREE_ENTRY_MIN) as u64).then(|| Self {
-            body,
-            reader,
-            count,
-            name: Vec::with_capacity(64),
-        })
-    }
-
-    /// The next entry as encoded, its name then in `name`. `None` when the
-    /// bytes are not an entry: a shared prefix longer than the previous name,
-    /// an empty suffix, a name past `TREE_NAME_MAX` bytes.
-    pub(super) fn next(&mut self) -> Option<&'a [u8]> {
-        let start = self.reader.position();
-        let shared = usize::try_from(self.reader.varint()?).ok()?;
-        let suffix = self.reader.bytes()?;
-        // `shared` is within the previous name, so `TREE_NAME_MAX - shared`
-        // cannot underflow, and nothing is added before it is bounded.
-        if shared > self.name.len() || suffix.is_empty() || suffix.len() > TREE_NAME_MAX - shared {
-            return None;
-        }
-        self.name.truncate(shared);
-        self.name.extend_from_slice(suffix);
-        self.reader.take(TREE_TARGET_BYTES)?;
-        self.body.get(start..self.reader.position())
-    }
-
-    /// The name of the last entry read.
-    pub(super) fn name(&self) -> &[u8] {
-        &self.name
-    }
-
-    /// Where the next entry starts in the body.
-    pub(super) fn position(&self) -> usize {
-        self.reader.position()
-    }
-}
-
-/// Walks a binary Tree record's entries: each one's name, tag and digest.
-/// `None` when the body is not entries of that shape.
-fn walk_tree_binary(
-    body: &[u8],
-    mut entry: impl FnMut(&[u8], u8, &[u8; 32]) -> Option<()>,
-) -> Option<u64> {
-    let mut entries = TreeEntries::new(body)?;
-    for _ in 0..entries.count {
-        let (_, [tag, digest @ ..]) = entries.next()?.split_last_chunk::<TREE_TARGET_BYTES>()?;
-        entry(entries.name(), *tag, digest)?;
-    }
-    (entries.position() == body.len()).then_some(entries.count)
-}
-
-/// The canonical (JCS) envelope a binary Tree record decodes to, its exact
-/// length: what budgets charge for it, and what decides whether it fits a
-/// pack. `None` for a malformed body (an unknown tag among them).
-pub(super) fn tree_binary_expanded_len(body: &[u8]) -> Option<u64> {
-    let mut expanded = TREE_ENVELOPE_BYTES;
-    let count = walk_tree_binary(body, |name, tag, _| {
-        let entry = TREE_ENTRY_BYTES - u64::from(tag & TREE_EXECUTABLE != 0)
-            + tree_target_bytes(tag & !TREE_EXECUTABLE)?
-            + escaped_len(name);
-        expanded = expanded.saturating_add(entry);
-        Some(())
-    })?;
-    // The commas between entries.
-    Some(expanded.saturating_add(count.saturating_sub(1)))
-}
-
-/// A Tree record's body. The record's id is its key; the body is the
-/// entry count, then per entry the length its name shares with the previous
-/// one, the rest of the name, a tag (target kind, executable bit) and the
-/// target's 32-byte digest. Names are in the Tree's order (strictly increasing
-/// bytes), so the encoding is one per Tree.
-pub(super) fn encode_tree_binary(tree: &Tree) -> Vec<u8> {
-    let entries = tree.entries();
-    let mut out = Vec::with_capacity(4 + entries.len() * 40);
-    put_varint(&mut out, entries.len() as u64);
-    let mut previous: &[u8] = &[];
-    for entry in entries {
-        let name = entry.name().as_str().as_bytes();
-        let shared = previous
-            .iter()
-            .zip(name)
-            .take_while(|(left, right)| left == right)
-            .count();
-        put_varint(&mut out, shared as u64);
-        put_varint(&mut out, (name.len() - shared) as u64);
-        out.extend_from_slice(&name[shared..]);
-        let (kind, digest) = match entry.target() {
-            TreeEntryTarget::File { file_id } => (TREE_FILE, file_id.digest_bytes()),
-            TreeEntryTarget::Tree { tree_id } => (TREE_TREE, tree_id.digest_bytes()),
-            TreeEntryTarget::Conflict { conflict_id } => {
-                (TREE_CONFLICT, conflict_id.digest_bytes())
-            }
-            TreeEntryTarget::Symlink { symlink_id } => (TREE_SYMLINK, symlink_id.digest_bytes()),
-            TreeEntryTarget::Tombstone { tombstone_id } => {
-                (TREE_TOMBSTONE, tombstone_id.digest_bytes())
-            }
-        };
-        out.push(
-            kind | if entry.executable() {
-                TREE_EXECUTABLE
-            } else {
-                0
-            },
-        );
-        out.extend_from_slice(&digest);
-        previous = name;
-    }
-    out
-}
-
-/// Decodes a binary Tree record as `expected`: every entry valid, names
-/// strictly increasing, the id the key names, and the body the one
-/// encoding of that Tree (no padded varint, no shorter shared prefix, no
-/// trailing byte).
-pub(super) fn decode_tree_binary(
-    expected: &StoreObjectId,
-    body: &[u8],
-) -> CasResult<CanonicalObject> {
-    let bad = |reason: &str| corruption(expected, format!("binary Tree record: {reason}"));
-    // Shape and size first, with one bounded buffer: no entry is built for a
-    // body whose canonical form would not fit a pack (it belongs loose).
-    let expanded = tree_binary_expanded_len(body).ok_or_else(|| bad("malformed entries"))?;
-    if expanded > pack::MAX_TREE_RECORD_BYTES as u64 {
-        return Err(bad("its canonical form exceeds the pack Tree limit"));
-    }
-    let mut entries: Vec<TreeEntry> = Vec::new();
-    let mut previous: Vec<u8> = Vec::new();
-    let mut failure: Option<CasError> = None;
-    walk_tree_binary(body, |name, tag, digest| {
-        let built = (|| {
-            if !entries.is_empty() && name <= previous.as_slice() {
-                return Err(bad("names are not strictly increasing"));
-            }
-            let target = match tag & !TREE_EXECUTABLE {
-                TREE_FILE => TreeEntryTarget::file(FileId::from_digest_bytes(digest)),
-                TREE_TREE => TreeEntryTarget::tree(TreeId::from_digest_bytes(digest)),
-                TREE_CONFLICT => TreeEntryTarget::conflict(ConflictId::from_digest_bytes(digest)),
-                TREE_SYMLINK => TreeEntryTarget::symlink(SymlinkId::from_digest_bytes(digest)),
-                TREE_TOMBSTONE => {
-                    TreeEntryTarget::tombstone(TombstoneId::from_digest_bytes(digest))
-                }
-                _ => return Err(bad("unknown entry tag")),
-            };
-            let text = String::from_utf8(name.to_vec()).map_err(|_| bad("name is not UTF-8"))?;
-            let component = RepoPathComponent::parse(text)
-                .map_err(|error| bad(&format!("invalid name: {error}")))?;
-            entries.push(TreeEntry::new(
-                component,
-                target,
-                tag & TREE_EXECUTABLE != 0,
-            ));
-            previous.clear();
-            previous.extend_from_slice(name);
-            Ok(())
-        })();
-        match built {
-            Ok(()) => Some(()),
-            Err(error) => {
-                failure = Some(error);
-                None
-            }
-        }
-    })
-    .ok_or_else(|| failure.take().unwrap_or_else(|| bad("malformed entries")))?;
-    let tree = Tree::new(entries).map_err(|error| bad(&error.to_string()))?;
-    let object = CanonicalObject::Tree(tree);
-    let actual = object.object_id();
-    if actual != *expected {
-        return Err(CasError::IdMismatch {
-            expected: expected.clone(),
-            actual: actual.to_string(),
-        });
-    }
-    let CanonicalObject::Tree(tree) = &object else {
-        unreachable!("built as a Tree");
-    };
-    if encode_tree_binary(tree) != body {
-        return Err(bad("not its canonical encoding"));
-    }
-    Ok(object)
-}
-
-/// The first and last entry names of a binary Tree record, as stored (an
-/// ordering key only: `None` for a malformed body). Bounded like the
-/// decoder: one name buffer, names of at most `TREE_NAME_MAX` bytes.
-pub(super) fn tree_binary_bounds(body: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let mut first: Option<Vec<u8>> = None;
-    let mut last: Vec<u8> = Vec::new();
-    walk_tree_binary(body, |name, _, _| {
-        if first.is_none() {
-            first = Some(name.to_vec());
-        }
-        last.clear();
-        last.extend_from_slice(name);
-        Some(())
-    })?;
-    Some((first.unwrap_or_default(), last))
 }
 
 /// The exact canonical length a binary record of kind `code` decodes to
@@ -358,7 +88,11 @@ pub(super) fn encode_object(object: &CanonicalObject) -> CasResult<Vec<u8>> {
             value.id().as_str(),
             value.canonical_json(),
         ),
-        CanonicalObject::Tree(value) => tree_envelope(value),
+        CanonicalObject::Tree(value) => direct_envelope(
+            StoreObjectKind::Tree,
+            value.id().as_str(),
+            value.canonical_json(),
+        ),
         CanonicalObject::Symlink(value) => {
             encode_envelope(StoreObjectKind::Symlink, value.id().as_str(), value)
         }
@@ -419,7 +153,13 @@ pub(super) fn validate_stored_bytes(
     if let StoreObjectId::Tree(_) = expected {
         return validate_tree_bytes(expected, bytes);
     }
-    let wire: EnvelopeWire = serde_json::from_slice(bytes)
+    let value = envelope_value::<serde_json::Value>(expected, bytes)?;
+    require_canonical(expected, decode_value(expected, value)?, bytes)
+}
+
+/// The value of an envelope whose version, kind and id are those of `expected`.
+fn envelope_value<V: DeserializeOwned>(expected: &StoreObjectId, bytes: &[u8]) -> CasResult<V> {
+    let wire: EnvelopeWire<V> = serde_json::from_slice(bytes)
         .map_err(|error| corruption(expected, format!("invalid JSON envelope: {error}")))?;
     if wire.schema_version != ENVELOPE_VERSION {
         return Err(corruption(
@@ -427,11 +167,7 @@ pub(super) fn validate_stored_bytes(
             format!("unsupported envelope version {}", wire.schema_version),
         ));
     }
-    let actual_kind = parse_kind(&wire.kind).ok_or_else(|| CasError::KindMismatch {
-        expected: expected.kind(),
-        actual: wire.kind.clone(),
-    })?;
-    if actual_kind != expected.kind() {
+    if parse_kind(&wire.kind) != Some(expected.kind()) {
         return Err(CasError::KindMismatch {
             expected: expected.kind(),
             actual: wire.kind,
@@ -443,42 +179,31 @@ pub(super) fn validate_stored_bytes(
             actual: wire.object_id,
         });
     }
+    Ok(wire.value)
+}
 
-    let object = decode_value(expected, wire.value)?;
-    let actual_id = object.object_id();
-    if actual_id != *expected {
-        return Err(CasError::IdMismatch {
-            expected: expected.clone(),
-            actual: actual_id.to_string(),
-        });
-    }
-    let canonical = encode_object(&object)?;
-    if canonical != bytes {
+/// `object`, once its id is `expected` and `bytes` are its canonical envelope.
+fn require_canonical(
+    expected: &StoreObjectId,
+    object: CanonicalObject,
+    bytes: &[u8],
+) -> CasResult<CanonicalObject> {
+    require_id(expected, &object)?;
+    if encode_object(&object)? != bytes {
         return Err(corruption(expected, "JSON envelope is not canonical JCS"));
     }
     Ok(object)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct EnvelopeHeader {
-    schema_version: String,
-    kind: String,
-    object_id: String,
-    #[allow(dead_code)]
-    value: serde::de::IgnoredAny,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct TreeEnvelopeWire {
-    #[allow(dead_code)]
-    schema_version: String,
-    #[allow(dead_code)]
-    kind: String,
-    #[allow(dead_code)]
-    object_id: String,
-    value: Tree,
+pub(super) fn require_id(expected: &StoreObjectId, object: &CanonicalObject) -> CasResult<()> {
+    let actual = object.object_id();
+    if actual != *expected {
+        return Err(CasError::IdMismatch {
+            expected: expected.clone(),
+            actual: actual.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// `validate_stored_bytes` for a Tree. The canonical envelope of `expected`
@@ -495,45 +220,10 @@ fn validate_tree_bytes(expected: &StoreObjectId, bytes: &[u8]) -> CasResult<Cano
     if let Some(tree) = canonical {
         return Ok(CanonicalObject::Tree(tree));
     }
-    let header: EnvelopeHeader = serde_json::from_slice(bytes)
-        .map_err(|error| corruption(expected, format!("invalid JSON envelope: {error}")))?;
-    if header.schema_version != ENVELOPE_VERSION {
-        return Err(corruption(
-            expected,
-            format!("unsupported envelope version {}", header.schema_version),
-        ));
-    }
-    let actual_kind = parse_kind(&header.kind).ok_or_else(|| CasError::KindMismatch {
-        expected: expected.kind(),
-        actual: header.kind.clone(),
-    })?;
-    if actual_kind != expected.kind() {
-        return Err(CasError::KindMismatch {
-            expected: expected.kind(),
-            actual: header.kind,
-        });
-    }
-    if header.object_id != expected.as_str() {
-        return Err(CasError::IdMismatch {
-            expected: expected.clone(),
-            actual: header.object_id,
-        });
-    }
-    let wire: TreeEnvelopeWire = serde_json::from_slice(bytes)
+    envelope_value::<IgnoredAny>(expected, bytes)?;
+    let wire: EnvelopeWire<Tree> = serde_json::from_slice(bytes)
         .map_err(|error| corruption(expected, format!("invalid object value: {error}")))?;
-    let object = CanonicalObject::Tree(wire.value);
-    let actual_id = object.object_id();
-    if actual_id != *expected {
-        return Err(CasError::IdMismatch {
-            expected: expected.clone(),
-            actual: actual_id.to_string(),
-        });
-    }
-    let canonical = encode_object(&object)?;
-    if canonical != bytes {
-        return Err(corruption(expected, "JSON envelope is not canonical JCS"));
-    }
-    Ok(object)
+    require_canonical(expected, CanonicalObject::Tree(wire.value), bytes)
 }
 
 pub(super) fn decode_value(
@@ -612,449 +302,4 @@ pub(super) fn stream_and_verify_chunk(
 }
 
 #[cfg(test)]
-mod tree_envelope_tests {
-    use super::*;
-    use layrs_core::scm::{FileId, RepoPathComponent, TreeEntry, TreeEntryTarget, TreeId};
-
-    #[test]
-    fn direct_envelopes_match_the_general_encoder() {
-        let names = [
-            "a",
-            "B",
-            "f1.txt",
-            "caf\u{e9}",
-            "\u{1f600}x",
-            "quo\"te",
-            "back\\slash",
-            "tab\tname",
-            "ctl\u{1}x",
-            "z\u{7f}",
-            "\u{2028}sep",
-            "slash/no",
-            "\u{fffd}",
-            "space name",
-        ];
-        let mut entries = Vec::new();
-        for (index, name) in names.iter().enumerate() {
-            let Ok(component) = RepoPathComponent::parse(*name) else {
-                continue;
-            };
-            let id = format!("blake3:{}", blake3::hash(name.as_bytes()).to_hex());
-            let target = if index % 2 == 0 {
-                TreeEntryTarget::file(FileId::parse(id).unwrap())
-            } else {
-                TreeEntryTarget::tree(TreeId::parse(id).unwrap())
-            };
-            entries.push(TreeEntry::new(component, target, index % 3 == 0));
-        }
-        assert!(entries.len() >= 10);
-        for count in [0, 1, entries.len()] {
-            let tree = Tree::new(entries[..count].to_vec()).unwrap();
-            let general =
-                encode_envelope(StoreObjectKind::Tree, tree.id().as_str(), &tree).unwrap();
-            assert_eq!(tree_envelope(&tree).unwrap(), general);
-            let id = StoreObjectId::Tree(tree.id().clone());
-            assert_eq!(
-                validate_stored_bytes(&id, &general).unwrap(),
-                CanonicalObject::Tree(tree.clone())
-            );
-            // One altered byte (a space) is not canonical.
-            let mut spaced = general.clone();
-            spaced.insert(1, b' ');
-            assert!(validate_stored_bytes(&id, &spaced).is_err());
-        }
-        let chunks = [b"ab".as_slice(), b"c"].map(|bytes| Chunk::new(bytes.to_vec()).unwrap());
-        for count in 0..=2 {
-            let manifest = layrs_core::scm::FileManifest::from_chunks(
-                layrs_core::scm::ChunkingDescriptor::deterministic_fixed(1024 * 1024).unwrap(),
-                &chunks[..count],
-            )
-            .unwrap();
-            let general = encode_envelope(
-                StoreObjectKind::FileManifest,
-                manifest.id().as_str(),
-                &manifest,
-            )
-            .unwrap();
-            assert_eq!(
-                encode_object(&CanonicalObject::FileManifest(manifest)).unwrap(),
-                general
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod envelope_tests {
-    use super::*;
-    use layrs_core::scm::Tombstone;
-
-    /// Bytes stored under an id are that object only in their canonical
-    /// envelope, with its kind, its id and its value.
-    #[test]
-    fn an_envelope_of_another_object_is_refused() {
-        let symlink = CanonicalObject::Symlink(Symlink::new("target").unwrap());
-        let tombstone = CanonicalObject::Tombstone(Tombstone::new(None).unwrap());
-        let tree = CanonicalObject::Tree(Tree::new(vec![]).unwrap());
-        for object in [&symlink, &tombstone, &tree] {
-            let id = object.object_id();
-            let bytes = encode_object(object).unwrap();
-            assert_eq!(validate_stored_bytes(&id, &bytes).unwrap(), *object);
-            let edited = |edit: &dyn Fn(&mut serde_json::Value)| {
-                let mut envelope = serde_json::from_slice(&bytes).unwrap();
-                edit(&mut envelope);
-                let bytes = serde_jcs::to_vec(&envelope).unwrap();
-                validate_stored_bytes(&id, &bytes).unwrap_err().code()
-            };
-            assert_eq!(edited(&|e| e["kind"] = "step".into()), "cas_kind_mismatch");
-            let other = format!("blake3:{}", "b".repeat(64));
-            assert_eq!(
-                edited(&|e| e["objectId"] = other.clone().into()),
-                "cas_id_mismatch"
-            );
-            assert_eq!(edited(&|e| e["value"] = 1.into()), "cas_corruption");
-            assert_eq!(
-                validate_stored_bytes(&id, b"{").unwrap_err().code(),
-                "cas_corruption"
-            );
-        }
-        let bytes = encode_object(&symlink).unwrap();
-        assert_eq!(
-            validate_stored_bytes(&tombstone.object_id(), &bytes)
-                .unwrap_err()
-                .code(),
-            "cas_kind_mismatch"
-        );
-    }
-}
-
-#[cfg(test)]
-mod tree_binary_tests {
-    use super::*;
-
-    fn digest(seed: &str) -> String {
-        format!("blake3:{}", blake3::hash(seed.as_bytes()).to_hex())
-    }
-
-    fn tree(names: &[&str]) -> Tree {
-        let entries = names
-            .iter()
-            .enumerate()
-            .map(|(index, name)| {
-                let id = digest(name);
-                let target = match index % 5 {
-                    0 => TreeEntryTarget::file(FileId::parse(id).unwrap()),
-                    1 => TreeEntryTarget::tree(TreeId::parse(id).unwrap()),
-                    2 => TreeEntryTarget::conflict(ConflictId::parse(id).unwrap()),
-                    3 => TreeEntryTarget::symlink(SymlinkId::parse(id).unwrap()),
-                    _ => TreeEntryTarget::tombstone(TombstoneId::parse(id).unwrap()),
-                };
-                TreeEntry::new(
-                    RepoPathComponent::parse(*name).unwrap(),
-                    target,
-                    index % 2 == 0,
-                )
-            })
-            .collect();
-        Tree::new(entries).unwrap()
-    }
-
-    fn id(tree: &Tree) -> StoreObjectId {
-        StoreObjectId::Tree(tree.id().clone())
-    }
-
-    /// A binary Tree record decodes to the same Tree (every target kind,
-    /// executable bits, shared prefixes, non-ASCII names), its bounds are its
-    /// first and last names, and the empty Tree encodes too.
-    #[test]
-    fn binary_trees_round_trip() {
-        for names in [
-            vec![],
-            vec!["a"],
-            vec!["f0.txt", "f1.txt", "f10.txt", "f2.txt", "g"],
-            vec!["caf\u{e9}", "caf\u{e9}s", "\u{1f600}x", "z"],
-            vec!["src", "src.rs", "srcs", "t"],
-        ] {
-            let tree = tree(&names);
-            let body = encode_tree_binary(&tree);
-            assert_eq!(
-                decode_tree_binary(&id(&tree), &body).unwrap(),
-                CanonicalObject::Tree(tree.clone()),
-                "{names:?}"
-            );
-            let (first, last) = tree_binary_bounds(&body).unwrap();
-            let sorted: Vec<&str> = tree.entries().iter().map(|e| e.name().as_str()).collect();
-            assert_eq!(first, sorted.first().copied().unwrap_or("").as_bytes());
-            assert_eq!(last, sorted.last().copied().unwrap_or("").as_bytes());
-        }
-        // Shared prefixes are stored once: "f10.txt" shares "f1" with
-        // "f1.txt" and stores "0.txt".
-        let body = encode_tree_binary(&tree(&["f1.txt", "f10.txt"]));
-        assert_eq!(body.len(), 1 + (2 + 6 + 1 + 32) + (2 + 5 + 1 + 32));
-    }
-
-    /// Only the one encoding of a Tree decodes, and only as its own id.
-    #[test]
-    fn binary_trees_refuse_other_encodings() {
-        let tree = tree(&["ab", "abc", "b"]);
-        let body = encode_tree_binary(&tree);
-        let expected = id(&tree);
-        let entry = |shared: u8, suffix: &[u8], tag: u8, seed: &str| {
-            let mut out = vec![shared, suffix.len() as u8];
-            out.extend_from_slice(suffix);
-            out.push(tag);
-            out.extend_from_slice(blake3::hash(seed.as_bytes()).as_bytes());
-            out
-        };
-        // The same entries, re-encoded by hand: decodes.
-        let manual = [
-            vec![3],
-            entry(0, b"ab", 8, "ab"),
-            entry(2, b"c", 1, "abc"),
-            entry(0, b"b", 8 | 2, "b"),
-        ]
-        .concat();
-        assert_eq!(manual, body);
-        let damaged = [
-            // A shorter shared prefix than the names share.
-            [
-                vec![3],
-                entry(0, b"ab", 8, "ab"),
-                entry(1, b"bc", 1, "abc"),
-                entry(0, b"b", 10, "b"),
-            ]
-            .concat(),
-            // Names out of order, and a repeated name.
-            [
-                vec![3],
-                entry(0, b"abc", 1, "abc"),
-                entry(0, b"ab", 8, "ab"),
-                entry(0, b"b", 10, "b"),
-            ]
-            .concat(),
-            [
-                vec![3],
-                entry(0, b"ab", 8, "ab"),
-                entry(0, b"ab", 1, "abc"),
-                entry(0, b"b", 10, "b"),
-            ]
-            .concat(),
-            // An empty suffix, a reserved tag bit, an unknown kind.
-            [
-                vec![3],
-                entry(0, b"ab", 8, "ab"),
-                entry(2, b"", 1, "abc"),
-                entry(0, b"b", 10, "b"),
-            ]
-            .concat(),
-            [
-                vec![3],
-                entry(0, b"ab", 8 | 16, "ab"),
-                entry(2, b"c", 1, "abc"),
-                entry(0, b"b", 10, "b"),
-            ]
-            .concat(),
-            [
-                vec![3],
-                entry(0, b"ab", 5, "ab"),
-                entry(2, b"c", 1, "abc"),
-                entry(0, b"b", 10, "b"),
-            ]
-            .concat(),
-            // A padded count, a trailing byte, a truncated digest.
-            [vec![0x83, 0], body[1..].to_vec()].concat(),
-            [body.clone(), vec![0]].concat(),
-            body[..body.len() - 1].to_vec(),
-            // A count past what the bytes could hold.
-            [vec![0xff, 0xff, 0xff, 0xff, 0x0f], body[1..].to_vec()].concat(),
-            // An invalid name.
-            [vec![1], entry(0, b"a/b", 0, "x")].concat(),
-        ];
-        for bytes in damaged {
-            assert!(decode_tree_binary(&expected, &bytes).is_err(), "{bytes:?}");
-        }
-        // Another Tree's bytes under this id: an id mismatch.
-        let other = encode_tree_binary(&super::tree_binary_tests::tree(&["ab"]));
-        assert!(matches!(
-            decode_tree_binary(&expected, &other),
-            Err(CasError::IdMismatch { .. })
-        ));
-    }
-}
-
-#[cfg(test)]
-mod tree_binary_fuzz {
-    use super::*;
-
-    /// A small deterministic generator (xorshift64*): no crate needed, the
-    /// same cases on every run.
-    struct Rng(u64);
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 >> 12;
-            self.0 ^= self.0 << 25;
-            self.0 ^= self.0 >> 27;
-            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
-        }
-        fn below(&mut self, bound: u64) -> u64 {
-            self.next() % bound.max(1)
-        }
-    }
-
-    const ALPHABET: &[&str] = &[
-        "a",
-        "b",
-        "z",
-        "0",
-        "9",
-        ".",
-        "-",
-        "_",
-        " ",
-        "~",
-        "\u{e9}",
-        "\u{fc}",
-        "\u{3b1}",
-        "\u{4e2d}",
-        "\u{1f600}",
-        "\"",
-        "\u{1}",
-        "\t",
-        "\n",
-        "\r",
-        "\u{8}",
-        "\u{c}",
-        "\\",
-        "\u{1f}",
-        "\u{7f}",
-    ];
-
-    fn name(rng: &mut Rng) -> String {
-        let length = if rng.below(50) == 0 {
-            200 + rng.below(56)
-        } else {
-            1 + rng.below(12)
-        };
-        (0..length)
-            .map(|_| ALPHABET[rng.below(ALPHABET.len() as u64) as usize])
-            .collect()
-    }
-
-    fn random_tree(rng: &mut Rng) -> Tree {
-        let mut entries = Vec::new();
-        let mut names = std::collections::BTreeSet::new();
-        for _ in 0..rng.below(40) {
-            let candidate = name(rng);
-            let Ok(component) = RepoPathComponent::parse(candidate.clone()) else {
-                continue;
-            };
-            if !names.insert(candidate) {
-                continue;
-            }
-            let mut digest = [0_u8; 32];
-            for byte in &mut digest {
-                *byte = rng.next() as u8;
-            }
-            let target = match rng.below(5) {
-                0 => TreeEntryTarget::file(FileId::from_digest_bytes(&digest)),
-                1 => TreeEntryTarget::tree(TreeId::from_digest_bytes(&digest)),
-                2 => TreeEntryTarget::conflict(ConflictId::from_digest_bytes(&digest)),
-                3 => TreeEntryTarget::symlink(SymlinkId::from_digest_bytes(&digest)),
-                _ => TreeEntryTarget::tombstone(TombstoneId::from_digest_bytes(&digest)),
-            };
-            entries.push(TreeEntry::new(component, target, rng.below(2) == 0));
-        }
-        Tree::new(entries).unwrap()
-    }
-
-    /// Random valid Trees round-trip and bound their expansion; random damage
-    /// to their bodies (and random bodies) never panics, and anything that
-    /// decodes is exactly the Tree its id names, in its one encoding.
-    #[test]
-    fn binary_tree_decoding_holds_under_random_input() {
-        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        for _ in 0..2000 {
-            let tree = random_tree(&mut rng);
-            let id = StoreObjectId::Tree(tree.id().clone());
-            let body = encode_tree_binary(&tree);
-            assert_eq!(
-                decode_tree_binary(&id, &body).unwrap(),
-                CanonicalObject::Tree(tree.clone())
-            );
-            let expanded = tree_binary_expanded_len(&body).unwrap();
-            let actual = tree_envelope(&tree).unwrap().len() as u64;
-            assert_eq!(expanded, actual);
-            for _ in 0..8 {
-                let mut damaged = body.clone();
-                match rng.below(4) {
-                    0 if !damaged.is_empty() => {
-                        let at = rng.below(damaged.len() as u64) as usize;
-                        damaged[at] ^= 1 << rng.below(8);
-                    }
-                    1 => {
-                        let at = rng.below(damaged.len() as u64 + 1) as usize;
-                        damaged.insert(at, rng.next() as u8);
-                    }
-                    2 if !damaged.is_empty() => {
-                        let at = rng.below(damaged.len() as u64) as usize;
-                        damaged.remove(at);
-                    }
-                    _ => {
-                        let at = rng.below(damaged.len() as u64 + 1) as usize;
-                        damaged.truncate(at);
-                    }
-                }
-                if let Ok(decoded) = decode_tree_binary(&id, &damaged) {
-                    let CanonicalObject::Tree(decoded) = decoded else {
-                        panic!("not a Tree");
-                    };
-                    assert_eq!(decoded.id(), tree.id());
-                    assert_eq!(encode_tree_binary(&decoded), damaged);
-                }
-                let _ = tree_binary_bounds(&damaged);
-                let _ = tree_binary_expanded_len(&damaged);
-            }
-            let garbage: Vec<u8> = (0..rng.below(200)).map(|_| rng.next() as u8).collect();
-            assert!(decode_tree_binary(&id, &garbage).is_err() || garbage == body);
-        }
-    }
-
-    /// A name longer than any valid name, rebuilt from shared prefixes, is
-    /// refused before it grows (the walk never holds more than one bounded
-    /// name).
-    #[test]
-    fn binary_tree_names_are_bounded_while_walking() {
-        let mut body = Vec::new();
-        put_varint(&mut body, 3);
-        for (shared, suffix) in [
-            (0_usize, vec![b'a'; 1000]),
-            (1000, vec![b'b'; 21]),
-            (0, vec![b'c']),
-        ] {
-            put_varint(&mut body, shared as u64);
-            put_varint(&mut body, suffix.len() as u64);
-            body.extend_from_slice(&suffix);
-            body.push(TREE_FILE);
-            body.extend_from_slice(&[7; 32]);
-        }
-        assert!(tree_binary_bounds(&body).is_none());
-        assert!(tree_binary_expanded_len(&body).is_none());
-        let id = StoreObjectId::Tree(Tree::new(vec![]).unwrap().id().clone());
-        assert!(decode_tree_binary(&id, &body).is_err());
-        // A suffix length of u64::MAX after a valid first name: refused, no
-        // overflow.
-        let mut body = Vec::new();
-        put_varint(&mut body, 2);
-        put_varint(&mut body, 0);
-        put_varint(&mut body, 1);
-        body.push(b'a');
-        body.push(TREE_FILE);
-        body.extend_from_slice(&[7; 32]);
-        put_varint(&mut body, 1);
-        put_varint(&mut body, u64::MAX);
-        body.extend_from_slice(&[0; 64]);
-        assert!(tree_binary_bounds(&body).is_none());
-        assert!(tree_binary_expanded_len(&body).is_none());
-        assert!(decode_tree_binary(&id, &body).is_err());
-    }
-}
+mod tests;

@@ -39,6 +39,7 @@ mod pack_writer;
 mod paths;
 mod put_ordered;
 mod staging;
+mod tree_codec;
 mod value_codec;
 mod writer;
 
@@ -53,6 +54,7 @@ use loaded_pack::*;
 use pack_writer::*;
 use paths::*;
 use staging::*;
+use tree_codec::*;
 use value_codec::*;
 
 pub(crate) use audit::Audited;
