@@ -23,7 +23,9 @@ use super::checkout::{
     list_with_metadata,
 };
 use super::varint::{Reader, put_signed, put_varint};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -122,23 +124,30 @@ pub(crate) fn encode_sections(
     }
     let mut out = Vec::with_capacity(projection.len() * 24 + 64);
     put_varint(&mut out, folders.len() as u64);
-    let folders: Vec<(&str, Vec<Child<'_>>)> = folders.into_iter().collect();
-    const PER_THREAD: usize = 8_192;
-    let threads = crate::parallelism()
-        .clamp(1, 8)
-        .min(projection.len().div_ceil(PER_THREAD));
-    if threads <= 1 {
-        for (folder, entries) in folders {
-            encode_folder(&mut out, folder, entries, margin_nanos, proof);
+    let groups = folder_groups(folders);
+    let Ok(parts) = crate::in_parallel(&groups, 1, |group| -> Result<_, Infallible> {
+        let mut part = Vec::new();
+        for (folder, entries) in group {
+            encode_folder(&mut part, folder, entries, margin_nanos, proof);
         }
-        return out;
+        Ok(part)
+    });
+    for part in parts {
+        out.extend_from_slice(&part);
     }
-    // Consecutive folders in groups of about the same entry count.
-    let target = projection.len().div_ceil(threads).max(1);
-    let mut groups: Vec<Vec<(&str, Vec<Child<'_>>)>> = vec![Vec::new()];
+    out
+}
+
+/// Consecutive folders in groups of about as many entries, one for each thread
+/// a view of this size is worth.
+fn folder_groups<'a>(folders: BTreeMap<&'a str, Vec<Child<'a>>>) -> Vec<Vec<FolderChildren<'a>>> {
+    const LEAST: usize = 8_192;
+    let entries: usize = folders.values().map(Vec::len).sum();
+    let size = entries.div_ceil(crate::parallelism().min(8)).max(LEAST);
+    let mut groups = vec![Vec::new()];
     let mut filled = 0;
     for folder in folders {
-        if filled >= target {
+        if filled >= size {
             groups.push(Vec::new());
             filled = 0;
         }
@@ -147,55 +156,35 @@ pub(crate) fn encode_sections(
             group.push(folder);
         }
     }
-    let parts: Vec<Vec<u8>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = groups
-            .into_iter()
-            .map(|group| {
-                scope.spawn(move || {
-                    let mut part = Vec::new();
-                    for (folder, entries) in group {
-                        encode_folder(&mut part, folder, entries, margin_nanos, proof);
-                    }
-                    part
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| match handle.join() {
-                Ok(part) => part,
-                Err(panic) => std::panic::resume_unwind(panic),
-            })
-            .collect()
-    });
-    for part in parts {
-        out.extend_from_slice(&part);
-    }
-    out
+    groups
 }
 
 /// A folder's child: its name, and its entry (with its position in the
 /// projection), or `None` for a subfolder.
 type Child<'a> = (&'a str, Option<(usize, &'a CheckoutProjectionEntry)>);
 
+/// A folder's path and children.
+type FolderChildren<'a> = (&'a str, Vec<Child<'a>>);
+
 /// One folder's section of a view.
 fn encode_folder(
     out: &mut Vec<u8>,
     folder: &str,
-    mut entries: Vec<Child<'_>>,
+    entries: &[Child<'_>],
     margin_nanos: i64,
     proof: &(dyn Fn(usize, u64) -> Proof + Sync),
 ) {
     // Already in name order unless a subfolder sorts after a file whose
     // name extends it (`a/b-c` before `a/b/...`).
-    if !entries.is_sorted_by(|a, b| a.0.as_bytes() <= b.0.as_bytes()) {
-        entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut entries = Cow::from(entries);
+    if !entries.is_sorted_by_key(|(name, _)| *name) {
+        entries.to_mut().sort_by_key(|(name, _)| *name);
     }
     put_bytes(out, folder.as_bytes());
     put_varint(out, entries.len() as u64);
     let mut previous: &str = "";
     let (mut last_modified, mut last_verified) = (0_i64, 0_i64);
-    for (name, entry) in entries {
+    for &(name, entry) in entries.iter() {
         let shared = previous
             .bytes()
             .zip(name.bytes())
@@ -1020,6 +1009,22 @@ mod tests {
             changed: None,
             mode: Some(0),
         }
+    }
+
+    /// Folders are entries too: a deep tree of few files holds many times more
+    /// entries than files, and still takes no more threads.
+    #[test]
+    fn a_deep_tree_is_encoded_on_as_few_threads_as_a_flat_one() {
+        let projection: Vec<_> = (0..10_000)
+            .map(|n| file(&format!("d{n:05}/a/b/c/d/e/f/g/h/i/j/k/file"), 1))
+            .collect();
+        let threads = Mutex::new(std::collections::HashSet::new());
+        encode_sections(&projection, 100, &|_, _| {
+            let thread = std::thread::current().id();
+            threads.lock().unwrap().insert(thread);
+            Proof::None
+        });
+        assert!(threads.into_inner().unwrap().len() <= 8);
     }
 
     #[test]
