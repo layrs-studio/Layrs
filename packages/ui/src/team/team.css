@@ -1,4 +1,4 @@
-/* Team, access, settings, inbox and instance pages (lot L5). */
+/* Team, access, settings, inbox and instance pages. */
 
 .team-panel {
   display: flex;
@@ -501,7 +501,7 @@
   font-weight: 500;
 }
 
-/* ---------- Access (P16) ---------- */
+/* ---------- Access ---------- */
 .access-layout {
   display: grid;
   grid-template-columns: minmax(200px, 240px) minmax(0, 1fr) minmax(280px, 340px);

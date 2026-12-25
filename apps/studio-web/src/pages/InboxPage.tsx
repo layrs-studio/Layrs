@@ -25,7 +25,7 @@ import { useSession } from "../app/session";
 type Tab = "invitations" | "activity";
 
 /**
- * P18 · Boîte de réception: invitations received by this account, and the
+ * Boîte de réception: invitations received by this account, and the
  * activity of one selected project of the organisation selected in Studio.
  * No cross-project badge: an aggregate would need a dedicated server contract.
  */

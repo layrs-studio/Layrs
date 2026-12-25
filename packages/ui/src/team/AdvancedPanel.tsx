@@ -10,7 +10,7 @@ import { useTask } from "./useTask";
 const HASH = /^blake3:[0-9a-f]{64}$/;
 
 /**
- * P17 · Avancé: technical references and rare policy operations (return to
+ * Avancé: technical references and rare policy operations (return to
  * team-managed rights, JSON rules, stored policy by reference). Every change
  * is a server-bound preview followed by an explicit confirmation.
  */

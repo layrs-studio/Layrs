@@ -153,7 +153,7 @@ export function ProjectionProvider({ children, mode = "ordinary" }: { children: 
 
   // Inside `perform` the queue is already held: read directly there.
   const status = useCallback(() => {
-    // Ordinary open can migrate a legacy source. Conversion and Diagnostic
+    // An ordinary open can migrate the schema of a partial Store. Conversion and Diagnostic
     // must use read-only inspection, including refreshes after explicit recovery.
     if (modeRef.current === "inspection") return Promise.reject(new Error("Utilisez l’inspection en lecture seule de la source sur cette page."));
     return nativeProjection<NativeProjectionStatus>(root, { action: "status" });

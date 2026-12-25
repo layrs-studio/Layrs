@@ -1,7 +1,4 @@
 //! Native Layrs SCM V1 domain model.
-//!
-//! This module is intentionally independent from the legacy automation model
-//! still exported at the crate root during the development transition.
 
 mod admission;
 mod canonical;

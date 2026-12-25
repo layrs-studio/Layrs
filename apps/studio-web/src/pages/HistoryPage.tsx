@@ -12,7 +12,7 @@ function filterQuery(filters: HistoryFilters) {
 }
 
 /**
- * P07 — published history, and P08 read-only capture detail. Filters live in
+ * Published history, and read-only capture detail. Filters live in
  * the address so they survive a detail visit, a reload or the back button.
  */
 export function HistoryPage({ capture }: { capture?: string }) {

@@ -639,8 +639,7 @@ impl NativeRemote {
             }
         }
         // As for a capture, what this Space already admits is not stored again,
-        // nor are Files this Store already holds in another form (kept whole,
-        // the v1 form received or rebuilt from them: council s16 r1).
+        // nor are Files this Store already holds in another form.
         let held = |id: &StoreObjectId| reader.object_admitted_metadata(id, source.space.id());
         let mut received = Vec::new();
         for (id, object) in &graph.objects {

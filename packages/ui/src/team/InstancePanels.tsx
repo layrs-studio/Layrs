@@ -76,7 +76,7 @@ function useRead<T>(scope: string, read: () => Promise<T>, context: string) {
   return { task, value, load };
 }
 
-/** P21 · Stockage: logical budgets, reservations, disk and database, kept apart. */
+/** Stockage: logical budgets, reservations, disk and database, kept apart. */
 export function StoragePanel({ scope, administration }: { scope: string; administration: TeamTransport }) {
   const read = useCallback(async () => checkedStorage(await administration<unknown>({ action: "storageBudget", space: null })), [administration]);
   const { task, value, load } = useRead(scope, read, "Le stockage n’a pas pu être lu.");
@@ -156,7 +156,7 @@ export function StoragePanel({ scope, administration }: { scope: string; adminis
   );
 }
 
-/** P21 · État du serveur: counters of the current process, not a history. */
+/** État du serveur: counters of the current process, not a history. */
 export function ServerStatusPanel({ scope, administration }: { scope: string; administration: TeamTransport }) {
   const read = useCallback(async () => nativeMetrics(await administration<unknown>({ action: "metrics" })), [administration]);
   const { task, value, load } = useRead<NativeMetrics>(scope, read, "Les métriques n’ont pas pu être lues.");

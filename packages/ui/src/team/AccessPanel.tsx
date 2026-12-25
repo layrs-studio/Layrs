@@ -36,7 +36,7 @@ const PAGE = 200;
 type Change = { kind: "exact" | "subtree"; access: AccessLevel; others: Effect };
 
 /**
- * P16 · Accès aux fichiers: one person, the project's paths and their
+ * Accès aux fichiers: one person, the project's paths and their
  * effective rights. Your own rights come from the server's projection; other
  * people's are explained from the rules the server returned. Changes go
  * through a server-bound preview, then an explicit confirmation.

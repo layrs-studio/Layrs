@@ -17,7 +17,7 @@ function timeOf(timestamp: number) {
 }
 
 /**
- * P02: connect Desktop to a server with the device flow. The browser
+ * Connect Desktop to a server with the device flow. The browser
  * authorizes the device; Desktop follows the same operation. The enterprise
  * certificate lives in an advanced step, never on the daily screens.
  */

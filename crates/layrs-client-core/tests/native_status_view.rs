@@ -1,6 +1,6 @@
-//! The status view (council s20): `status` decides from it alone, in clear
-//! cases, and its answer never differs from the full comparison. Nor does a
-//! step's, which asks it before scanning.
+//! The status view: `status` decides from it alone, in clear cases, and its
+//! answer never differs from the full comparison. Nor does a step's, which
+//! asks it before scanning.
 use layrs_client_core::native_scm::{CapturePlan, NativeWorkspace};
 use layrs_core::scm::CaptureReason;
 use layrs_store_local::scm_v1::checkout::CheckoutReader;
@@ -60,7 +60,7 @@ fn verdict(root: &Path, workspace: &NativeWorkspace) -> (Verdict, bool) {
 fn the_view_decides_clear_cases_and_defers_the_others() {
     let (root, workspace) = workspace("cases");
     assert_eq!(verdict(&root, &workspace), (Verdict::Clean, false));
-    // A new folder is walked (council s21 r3): empty, it changes nothing.
+    // A new folder is walked: empty, it changes nothing.
     fs::create_dir_all(root.join("empty/deeper")).unwrap();
     assert_eq!(verdict(&root, &workspace), (Verdict::Clean, false));
     fs::remove_dir_all(root.join("empty")).unwrap();
@@ -99,8 +99,7 @@ fn the_view_decides_clear_cases_and_defers_the_others() {
 }
 
 /// `.git` (a submodule's or a git worktree's file) and `.layrs` are never
-/// part of a checkout, at any depth, for the view as for the scan (council
-/// s21 r1).
+/// part of a checkout, at any depth, for the view as for the scan.
 #[test]
 fn a_nested_git_entry_is_never_a_change() {
     let (root, workspace) = workspace("nested-git");
@@ -116,8 +115,8 @@ fn a_nested_git_entry_is_never_a_change() {
 }
 
 /// A name the scan refuses (not canonical NFC) is never outweighed by a
-/// change found elsewhere (council s21 r3): the view leaves it to the full
-/// path, which reports it, in either order of discovery.
+/// change found elsewhere: the view leaves it to the full path, which reports
+/// it, in either order of discovery.
 #[test]
 fn a_refused_name_outweighs_a_change() {
     let (root, workspace) = workspace("refused-name");

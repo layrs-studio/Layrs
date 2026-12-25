@@ -7,7 +7,7 @@ import type { Directory } from "./useDirectory";
 import { useTask } from "./useTask";
 
 /**
- * P17 · Automatisations: which Layers require an automatic validation, with
+ * Automatisations: which Layers require an automatic validation, with
  * which recipe and trusted runners. Editing happens in Protections, because
  * the server stores recipe and approvals as one protection.
  */

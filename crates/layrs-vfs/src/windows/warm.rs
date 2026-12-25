@@ -199,8 +199,7 @@ pub(super) fn convert(api: &Api, catalog: &Catalog, written: Written) -> Result<
     // Each worker owns the handles it converts and closes each one right
     // after its conversion: closing a new file is where the antivirus scans
     // it, so the closes run in parallel with the conversions instead of all
-    // after them (council s3, D4). Every handle is still held until its own
-    // file is converted.
+    // after them.
     let files: Mutex<Vec<(usize, File)>> = Mutex::new(written.0);
     let count = files.lock().expect("warm files").len();
     let stop = std::sync::atomic::AtomicBool::new(false);

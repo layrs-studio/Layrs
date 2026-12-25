@@ -520,8 +520,8 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
                 .receive_with_faults(&b, &FailAt(MaterializationPoint::AfterMetadata))
                 .is_err()
         );
-        // The metadata and the completed journal commit together (council
-        // s2 r1, B2): stopping after that commit leaves nothing to repair.
+        // The metadata and the completed journal commit together: stopping
+        // after that commit leaves nothing to repair.
         assert!(!b.needs_repair().unwrap());
         let committed = b.state().unwrap().operation.id().clone();
         assert_eq!(b.recover().unwrap(), 0);

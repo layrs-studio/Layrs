@@ -1,4 +1,4 @@
-//! A distinct format3 checkout. A complete native Workspace is never fabricated.
+//! Clones a partial checkout. A complete native Workspace is never fabricated.
 use super::*;
 use layrs_core::projection::{
     EntryState, PathSemantics, ProjectionEntry as LocalEntry, ProjectionSelection,

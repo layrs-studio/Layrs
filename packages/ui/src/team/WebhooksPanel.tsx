@@ -26,7 +26,7 @@ const deliveryErrors: Record<string, string> = {
   attempts_exhausted: "Huit tentatives sans succès.",
 };
 
-/** P17 · Webhooks: destination, events, one-time secrets, deliveries and replay. */
+/** Webhooks: destination, events, one-time secrets, deliveries and replay. */
 export function WebhooksPanel({
   scope,
   administration,

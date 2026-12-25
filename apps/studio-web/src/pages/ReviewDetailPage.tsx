@@ -4,7 +4,7 @@ import { useCollabContext } from "../app/collab";
 const tabs: ReviewTab[] = ["discussion", "files", "validations"];
 
 /**
- * P13 — one review. `?version=` pins an exact proposal version (e.g. from a
+ * One review. `?version=` pins an exact proposal version (e.g. from a
  * notification); without it the current version opens. The tab is kept in
  * the address so the back button and reloads restore it.
  */

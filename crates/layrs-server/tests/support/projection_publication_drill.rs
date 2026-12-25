@@ -174,7 +174,7 @@ pub(super) fn run(
             .is_empty()
     );
     eprintln!(
-        "HTTPS format3 capture/publication: protected collision, immutable capture, lost response, reopen/replay, exact base acceptance and preserved later edits PASS"
+        "HTTPS partial capture/publication: protected collision, immutable capture, lost response, reopen/replay, exact base acceptance and preserved later edits PASS"
     );
     streaming::run(reader, read, layer, lose_response, &reopened);
     rebase::run(reader, read, layer, &reopened);

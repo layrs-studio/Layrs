@@ -2,7 +2,7 @@ import { Badge, PageHeader, ProjectFiles, navigate } from "@layrs/ui";
 import { useCollabContext } from "../app/collab";
 import { useSession } from "../app/session";
 
-/** P06 — published files of the project, as the server authorizes them. */
+/** Published files of the project, as the server authorizes them. */
 export function FilesPage() {
   const { project, scope, base, references, capabilities } = useCollabContext();
   const { api } = useSession();

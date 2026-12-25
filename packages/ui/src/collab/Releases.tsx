@@ -22,7 +22,7 @@ function publicationState(history: PublicationHistory | null) {
 }
 
 /**
- * P14 — named states of the project. A marker names a capture; a release can
+ * Named states of the project. A marker names a capture; a release can
  * be published to the team, and a publication can be revoked. Publication
  * designates one exact version; revocation keeps its manifest and history.
  */

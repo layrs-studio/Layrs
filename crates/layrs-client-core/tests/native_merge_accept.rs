@@ -325,7 +325,7 @@ fn clean_acceptance_materializes_and_persists_canonical_receipt_with_replay() {
 
 /// A conflicting merge into a folder with an unrelated working change is
 /// refused before anything is written: resolving or undoing a Conflicted
-/// Worktree needs the folder equal to its base (council s11 r2).
+/// Worktree needs the folder equal to its base.
 #[test]
 fn conflicting_merge_refuses_a_folder_with_working_changes() {
     let f = Fixture::new();
@@ -435,7 +435,7 @@ fn actual_lens_execution_and_dirty_checkout_are_not_accepted() {
 }
 
 /// A graph-only join writes no file: a working change is carried as git's
-/// merge carries it, neither refused nor recorded (council s10, Q2).
+/// merge carries it, neither refused nor recorded.
 #[test]
 fn graph_only_join_carries_dirty_files_unrecorded() {
     let f = Fixture::new();
@@ -833,10 +833,9 @@ fn manual_binary_then_empty_replacements_are_atomic_partial_stale_safe_and_repla
     );
 }
 
-/// Format 8 keeps none of the foreign keys through which formats 5 to 7
-/// refuse a Product dependency the Store does not hold (council s26 r1): a
-/// Weave Product only carried, never admitted, naming a missing Conflict is
-/// refused in every format.
+/// No foreign key covers the dependencies of a Product: the writer checks them
+/// itself, even for a Weave Product only carried, never admitted, that names a
+/// missing Conflict.
 #[test]
 fn a_carried_product_naming_a_missing_conflict_is_refused() {
     let f = Fixture::new();

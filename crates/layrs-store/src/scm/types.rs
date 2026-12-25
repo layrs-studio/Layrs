@@ -66,10 +66,7 @@ impl fmt::Display for RequestDigest {
     }
 }
 
-/// Canonical object families persisted during Phase 2.
-///
-/// Conflict storage is opaque; structured conflict semantics remain reserved
-/// for Phase 5.
+/// Canonical object families a Store persists. A Conflict is opaque to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StoreObjectKind {
@@ -194,7 +191,7 @@ impl CanonicalObject {
     }
 }
 
-/// Opaque, identity-verified Conflict storage envelope reserved for Phase 5.
+/// Opaque, identity-verified storage envelope of a Conflict.
 ///
 /// The store deliberately exposes no structured conflict semantics. It only
 /// accepts the complete exact-JCS document and verifies its content identity.

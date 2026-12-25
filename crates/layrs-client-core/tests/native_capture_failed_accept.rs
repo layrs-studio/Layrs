@@ -1,7 +1,7 @@
-//! A capture records its next change index while it is accepted (council
-//! s22): when the acceptance then fails, the index names content the Store
-//! never received, bound to a Tree whose projection may be cached. The next
-//! capture must not trust it (council s23 review r3).
+//! A capture records its next change index while it is accepted: when the
+//! acceptance then fails, the index names content the Store never received,
+//! bound to a Tree whose projection may be cached. The next capture must not
+//! trust it.
 use layrs_client_core::native_scm::{CapturePlan, NativeWorkspace};
 use layrs_store_local::scm_v1::{self, fsck::FsckOptions};
 use std::{

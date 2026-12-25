@@ -118,7 +118,7 @@ pub(super) fn run(
     );
     assert!(
         NativeWorkspace::open(&clone_root).is_err(),
-        "full reader must refuse format3"
+        "a complete Workspace must refuse a partial checkout"
     );
     let old = read.file_id(step, "public/allowed.txt");
     scoped::run(reader, read, &base, step, &old);

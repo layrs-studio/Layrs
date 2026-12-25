@@ -57,7 +57,7 @@ pub struct VerifiedVfsSnapshot {
     read_lock: scm_v1::SharedReadLocks,
     /// Bulk reads in progress (`bulk_reads`), and their holds on the pack
     /// files of the views they read through, dropped when the last ends:
-    /// outside a bulk read no pack file stays open (ADR 0026).
+    /// Windows cannot remove an open pack that a consolidation retired.
     bulk: std::sync::Arc<std::sync::Mutex<BulkHolds>>,
     /// The last few chunks read (and verified) by hydration. Ranges are
     /// smaller than chunks, so a sequential read reuses each chunk instead of
@@ -281,8 +281,7 @@ impl VerifiedVfsSnapshot {
     /// `id` through the cached CAS view; if that fails, through a view
     /// reloaded now (once). A consolidation in another process may have
     /// retired a pack the cached view's catalog still names; a reloaded
-    /// catalog no longer does, while real damage fails again (council s6 r1,
-    /// as git rescans its packs).
+    /// catalog does not, while real damage fails again.
     fn read_object(
         &self,
         id: &StoreObjectId,
@@ -341,11 +340,10 @@ impl VerifiedVfsSnapshot {
         *cached = Some((cas.clone(), Instant::now()));
         drop(cached);
         // A view bound during a bulk read is held instead of the one it
-        // replaces (council s9 r2): reads still running on the old view
-        // finish through it, opening its packs per read. The view held is
-        // the one cached now, taken in the order `bulk_reads` takes the two
-        // locks, so a concurrent rebind never leaves an older view held
-        // (council s9 r3).
+        // replaces: reads still running on the old view finish through it,
+        // opening its packs per read. The view held is the one cached now,
+        // taken in the order `bulk_reads` takes the two locks, so a
+        // concurrent rebind never leaves an older view held.
         if let Ok(mut bulk) = self.bulk.lock() {
             if bulk.readers > 0 {
                 let current = self

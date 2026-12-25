@@ -95,7 +95,7 @@ pub struct GraphMergeLimits {
     /// canonical size (~150 bytes an entry): 64 MiB holds about 400,000
     /// entries of distinct input Trees (a Tree shared by the base and a head
     /// counts once), so this, not `max_input_paths`, bounds a merge of very
-    /// large checkouts (council s21 r1).
+    /// large checkouts.
     pub max_input_bytes: usize,
     pub max_output_bytes: usize,
 }

@@ -120,11 +120,11 @@ impl NativeWorkspace {
                 "merge requires a ready active Worktree",
             ));
         }
-        // The folder is not rescanned (council s10, Q2: git's merge): only the
-        // paths the result writes must still hold their base content, which
-        // the materializer proves right before replacing each one; other
-        // working changes stay as they are, unrecorded. A pending recovery
-        // refuses, as a capture would have.
+        // Like git's merge, the folder is not rescanned: only the paths the
+        // result writes must still hold their base content, which the
+        // materializer proves right before replacing each one; other working
+        // changes stay as they are, unrecorded. A pending recovery refuses,
+        // as a capture would.
         if active
             && layrs_store_local::scm_v1::materialize::recovery_pending(&store, self.worktree_id())?
         {
@@ -133,7 +133,7 @@ impl NativeWorkspace {
         // A conflicted result leaves the Worktree Conflicted, and resolving
         // it (or undoing the merge) needs the folder equal to its base: a
         // conflicting merge into a folder with working changes refuses
-        // before writing anything (council s11 r2).
+        // before writing anything.
         if active && !clean && self.is_dirty()? {
             return Err(NativeClientError::InvalidState(
                 "this merge has conflicts: capture or discard working changes first",
@@ -213,7 +213,7 @@ impl NativeWorkspace {
         canonical.push(CanonicalObject::Product(product));
         canonical.push(CanonicalObject::RepositoryView(view.clone()));
         // Only new objects, and no second form of a File the Space already
-        // holds: a merge whose result is an existing File (council s16 r3).
+        // holds: a merge can result in an existing File.
         let canonical = prepare::new_objects(&reader, source.space.id(), canonical)?.in_one_form();
         let admissions = prepare::admissions(source.space.id(), &canonical);
         let batch = WriteBatch::new(
@@ -268,8 +268,8 @@ impl NativeWorkspace {
             } else {
                 drop(store);
                 // No files change: the folder keeps its bytes and its working
-                // changes (council s10, Q2), and the View retains the old
-                // projection with the Worktree marked Conflicted.
+                // changes, and the View retains the old projection with the
+                // Worktree marked Conflicted.
                 self.client.repository().apply_batch(&batch)?;
             }
         } else {

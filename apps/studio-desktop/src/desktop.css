@@ -56,7 +56,7 @@ body,
   overflow-wrap: anywhere;
 }
 
-/* ---------- Changes (P05) ---------- */
+/* ---------- Changes ---------- */
 .changes {
   display: flex;
   flex-direction: column;

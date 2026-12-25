@@ -2,7 +2,7 @@ import { useCallback } from "react";
 import { AccessPanel, Loading, PageHeader, segment, useDirectory, type NativeProjectionPageRequest } from "@layrs/ui";
 import { useTeamContext } from "./team-context";
 
-/** P16 · Équipe et accès : fichiers. */
+/** Équipe et accès : fichiers. */
 export function AccessPage() {
   const context = useTeamContext();
   return (

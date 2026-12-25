@@ -132,10 +132,10 @@ impl NativeWorkspace {
     pub fn prepare_named_weave(&self, source: &str, target: &str) -> Result<NativeMergePreview> {
         self.named_weave(source, target, Some(true))
     }
-    /// As `prepare_named_weave` without capturing this folder (a Room merge,
-    /// council s10, Q2: git's merge). Its working changes are neither
-    /// recorded nor required clean; `accept_merge` writes only the paths the
-    /// result changes, each proven to hold its base content first.
+    /// As `prepare_named_weave` without capturing this folder, for a Room
+    /// merge. As in git, its working changes are neither recorded nor required
+    /// clean; `accept_merge` writes only the paths the result changes, each
+    /// proven to hold its base content first.
     pub fn prepare_named_weave_without_capture(
         &self,
         source: &str,
@@ -239,9 +239,9 @@ impl NativeWorkspace {
             }
             _ => {}
         }
-        // The structural preview only reads the Store: one held session
-        // (council s4, Q2). A Lens host may run for long: it reads in
-        // sessions of its own, as before, so writers never wait on it.
+        // The structural preview only reads the Store: one held session. A
+        // Lens host may run for long: it reads in sessions of its own, so
+        // writers never wait on it.
         let _session = if host.is_none() {
             Some(super::restore::HeldSessionGuard::hold(self)?)
         } else {

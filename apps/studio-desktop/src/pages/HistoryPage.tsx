@@ -43,7 +43,7 @@ export function HistoryPage() {
   return kind === "projection" ? <LimitedHistory /> : <CompleteHistory />;
 }
 
-/** P07/P08 on Desktop: captures and local operations, restore through a preview. */
+/** On Desktop: captures and local operations, restore through a preview. */
 function CompleteHistory() {
   const workspace = useWorkspace();
   const { data, busy } = workspace;

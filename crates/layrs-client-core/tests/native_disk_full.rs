@@ -200,8 +200,7 @@ fn actual_disk_full_cas_capture_and_checkout_recover_without_lost_heads() {
         clean(&workspace);
     }
     // Fill before staging: staging fails with no journal written and no
-    // checkout path touched (council s4, Q1: files are staged before the
-    // journal); the identical restore can be retried.
+    // checkout path touched; the identical restore can be retried.
     {
         let fixture = Fixture::new();
         let workspace = fixture.workspace();

@@ -3,7 +3,7 @@ import { Badge, Banner, Button, EmptyState, Link, PageHeader, StatusDot, formatB
 import { useProjection } from "../../app/projection";
 import { useWorkspace } from "../../app/workspace";
 
-/** P05 for a limited-access folder: same page and landmarks, actions per real capabilities. */
+/** For a limited-access folder: same page and landmarks, actions per real capabilities. */
 export function LimitedChanges() {
   const workspace = useWorkspace();
   const projection = useProjection();

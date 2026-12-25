@@ -37,7 +37,7 @@ function fromProtection(value: Protection | null): Form {
 }
 
 /**
- * P17 · Protections: integration policy of one Layer (approvals, conflicts)
+ * Protections: integration policy of one Layer (approvals, conflicts)
  * and its automatic validation requirement. The server stores the recipe by
  * reference only, so keeping CI while changing anything requires the exact
  * recipe again; the form says so rather than silently dropping it.

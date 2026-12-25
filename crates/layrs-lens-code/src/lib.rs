@@ -10,14 +10,14 @@ pub const CODE_LENS_DIGEST: &str =
 
 /// Explicit three-way code reconciliation using exact UTF-8 lines (no AST or
 /// lossy decoding). Hosts must enforce resource limits before calling it.
-/// The legacy analysis manifest remains unchanged until all hosts migrate.
+/// `manifest` does not offer it, so the pins already recorded stay valid.
 pub fn reconcile_code(
     input: layrs_lens_sdk::LensReconcileInput<'_>,
 ) -> layrs_lens_sdk::LensReconcileResult {
     layrs_lens_text::reconcile_text(input)
 }
 
-/// Opt-in manifest for the new reconciliation host. The host replaces the digest
+/// The manifest that also offers `reconcile_code`. The host replaces the digest
 /// with its verified implementation identity before publishing or executing it.
 pub fn reconciliation_manifest() -> LensManifest {
     let mut result = manifest();

@@ -1,5 +1,6 @@
-//! Black-box format3 CLI routing and recovery. Remote parsing deliberately uses
-//! an invalid HTTP origin: these cases make no network or credential-store calls.
+//! Black-box CLI routing and recovery in a partial checkout. Remote parsing
+//! deliberately uses an invalid HTTP origin: these cases make no network or
+//! credential-store calls.
 mod command;
 
 use command::*;
@@ -241,7 +242,7 @@ fn partial_cli_status_capture_history_and_fsck_preserve_remote_base() {
     f.run(&["partial", "capture", "0"], false);
     f.run(&["partial", "capture", "invalid"], false);
     f.run(&["partial", "history", "invalid"], false);
-    f.run(&["status"], false); // Format3 never enters the complete Workspace.
+    f.run(&["status"], false); // Never opened as a complete Workspace.
     assert!(!f.root.join("private.txt").exists());
 }
 

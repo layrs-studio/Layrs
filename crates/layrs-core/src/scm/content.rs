@@ -250,7 +250,7 @@ const WHOLE_CHUNK_SCHEMA: &str = "layrs.chunk.whole.v1";
 enum ChunkingWire {
     #[serde(rename = "single")]
     Single { version: u8 },
-    /// One chunk named by the file's own digest (council s13 Q5).
+    /// One chunk named by the file's own digest.
     #[serde(rename = "whole")]
     Whole { version: u8 },
     #[serde(rename = "deterministic_fixed", rename_all = "camelCase")]
@@ -270,7 +270,8 @@ impl ChunkingDescriptor {
     }
 
     /// One chunk covering the whole file, named in the file domain: its
-    /// ChunkId digest is the FileId digest (council s13 Q5).
+    /// ChunkId digest is the FileId digest, so one digest is computed and
+    /// stored instead of two.
     pub fn whole() -> Self {
         Self(ChunkingWire::Whole { version: 1 })
     }

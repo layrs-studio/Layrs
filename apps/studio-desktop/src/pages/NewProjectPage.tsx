@@ -24,7 +24,7 @@ type LensPin = { lensId: string; version: string; digest: string };
 type LensCatalogItem = { manifest: { id: string; name: string; analyzer: { fileExtensions: string[] } }; pin: LensPin; source: string; state: string; available: boolean };
 type LensCatalog = { items: LensCatalogItem[] } | LensCatalogItem[];
 
-/** P04: start working, adapted to the chosen intention. */
+/** Start working, adapted to the chosen intention. */
 export function NewProjectPage() {
   const { query } = useLocation();
   const [mode, setMode] = useState<Mode>(query.get("mode") === "clone" ? "clone" : query.get("mode") === "server" ? "server" : "initialize");

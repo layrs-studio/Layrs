@@ -22,7 +22,7 @@ import { useScopedTasks } from "./useScopedTasks";
 export type ReviewTab = "discussion" | "files" | "validations";
 
 /**
- * P13 — one review at an exact proposal version. A version requested by a
+ * One review at an exact proposal version. A version requested by a
  * link (e.g. a notification) must exist exactly; it is shown read-only with a
  * warning instead of silently jumping to the latest one.
  */

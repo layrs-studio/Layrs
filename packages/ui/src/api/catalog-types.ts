@@ -1,4 +1,4 @@
-// Wire types for the UI navigation contracts (lot L0).
+// Wire types for the UI navigation contracts.
 // Contract: docs/contracts/ui-catalog-and-capabilities.md
 // Server: crates/layrs-store-server/src/v3/collaboration/space_{catalog,capabilities}.rs
 // Capabilities are presentation hints only: the server rechecks every action.

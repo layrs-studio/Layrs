@@ -7,7 +7,7 @@ import { ConflictView } from "./ConflictView";
 import { LimitedMerge } from "./LimitedMerge";
 import { conflictPaths, remainingLabel, type Conflict, type MergePreview, type PendingMerge, type Request } from "./model";
 
-/** P10: dedicated merge workspace. Limited-access folders use their own supported rebase. */
+/** Dedicated merge workspace. Limited-access folders use their own supported rebase. */
 export function MergePage({ conflictId }: { conflictId?: string }) {
   const { kind } = useWorkspace();
   return kind === "projection" ? <LimitedMerge /> : <CompleteMerge conflictId={conflictId} />;

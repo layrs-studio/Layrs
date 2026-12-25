@@ -1,4 +1,5 @@
-//! Exact, durable publications from a format3 capture. No complete local Step.
+//! Exact, durable publications of a partial checkout's captures, which have no
+//! complete local Step.
 use super::*;
 use layrs_core::projection::{EntryState, ProjectionSnapshot};
 use layrs_store_local::projection::{

@@ -11,7 +11,7 @@ import { eventLabels, memberRoles, type Invitation, type InvitationPage, type No
 import { useTask } from "./useTask";
 import { validReviewContext } from "../native-review-context";
 
-/** P18 · Invitations received by this account, across projects. */
+/** Invitations received by this account, across projects. */
 export function InvitationInbox({
   scope,
   administration,
@@ -169,7 +169,7 @@ export function InvitationInbox({
   );
 }
 
-/** P18 · Activity of the selected project, marked read after server confirmation. */
+/** Activity of the selected project, marked read after server confirmation. */
 export function ProjectActivity({
   scope,
   administration,

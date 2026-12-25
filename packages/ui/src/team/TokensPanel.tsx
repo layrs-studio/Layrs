@@ -11,7 +11,7 @@ import { useTask } from "./useTask";
 const kinds: Record<string, string> = { session: "Session de connexion", device: "Appareil connecté", service: "Jeton de service" };
 const title = (token: Token) => (token.kind === "session" && token.label === "login" ? "Connexion par identifiant" : token.label || kinds[token.kind] || token.kind);
 
-/** P20 · Sessions and tokens of this account; the current session is named when known. */
+/** Sessions and tokens of this account; the current session is named when known. */
 export function TokensPanel({
   scope,
   administration,

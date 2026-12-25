@@ -96,8 +96,7 @@ impl Session {
         }
         // The live probes of in-sync placeholders (attribute-only opens, no
         // data access, nothing hydrated) are independent: run them on a few
-        // threads (council r5, D1). Each verdict is used exactly as before;
-        // a refused probe still sends the file to the guarded path.
+        // threads. A refused probe sends the file to the guarded path.
         let mut probed: BTreeMap<String, Option<Inspection>> = BTreeMap::new();
         if live_placeholders && purpose == InspectionPurpose::Capture && trust.is_none() {
             let candidates: Vec<(&RepoPath, &ListedFile)> = paths

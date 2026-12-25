@@ -6,7 +6,7 @@ import { useWorkspace } from "../app/workspace";
 import { ActivityList, NoticeView, PendingState, ServerSummary, SyncActions, TransferView, sessionSummary } from "./parts";
 
 /**
- * P11: permanent top-bar access to server state, Publish/Receive and the
+ * Permanent top-bar access to server state, Publish/Receive and the
  * running transfer. Closing the panel never interrupts the transfer.
  */
 export function SyncButton() {

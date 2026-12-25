@@ -22,7 +22,7 @@ type Report = {
   findings: { code: string; severity: string; path: string | null; message: string }[];
 };
 
-/** P23: readable local state, recovery deduced from the journal, technical details folded. */
+/** Readable local state, recovery deduced from the journal, technical details folded. */
 export function HealthPage() {
   const { kind, data } = useWorkspace();
   return (

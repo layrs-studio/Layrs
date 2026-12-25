@@ -1,7 +1,7 @@
 import { PageHeader, Releases, navigate, useLocation, type ReleasesTab } from "@layrs/ui";
 import { useCollabContext } from "../app/collab";
 
-/** P14 — publishable versions and markers; the tab is kept in the address. */
+/** Publishable versions and markers; the tab is kept in the address. */
 export function VersionsPage() {
   const { project, scope, base, references, people, capabilities } = useCollabContext();
   const { query } = useLocation();

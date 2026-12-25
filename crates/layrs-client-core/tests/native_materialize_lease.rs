@@ -67,8 +67,8 @@ impl Clock {
     }
 }
 impl MaterializationFaults for Clock {
-    // Leases renewed over virtual time, or taken by another owner between
-    // phases: the lease path, never a held session (council s10, Q1).
+    // Leases renewed over virtual time, or taken by another owner: the lease
+    // path, never a held session.
     fn held_session(&self) -> bool {
         false
     }
@@ -111,8 +111,8 @@ fn checkout_and_both_recovery_directions_renew_over_multiple_lease_periods() {
         let result = w.restore_step_with_faults(&target, None, &clock);
         if let Some(point) = stop {
             assert!(result.is_err());
-            // The metadata and the completed journal commit together (council
-            // s2 r1, B2): stopping after that commit leaves nothing to recover.
+            // The metadata and the completed journal commit together: stopping
+            // after that commit leaves nothing to recover.
             let committed = point == MaterializationPoint::AfterMetadata;
             assert_eq!(w.needs_repair().unwrap(), !committed);
             assert_eq!(
@@ -140,8 +140,8 @@ struct LoseLease {
     hit: AtomicBool,
 }
 impl MaterializationFaults for LoseLease {
-    // Leases renewed over virtual time, or taken by another owner between
-    // phases: the lease path, never a held session (council s10, Q1).
+    // Leases renewed over virtual time, or taken by another owner: the lease
+    // path, never a held session.
     fn held_session(&self) -> bool {
         false
     }
@@ -213,8 +213,8 @@ struct JumpAtCompletion {
     reads_after_metadata: std::sync::atomic::AtomicI64,
 }
 impl MaterializationFaults for JumpAtCompletion {
-    // Leases renewed over virtual time, or taken by another owner between
-    // phases: the lease path, never a held session (council s10, Q1).
+    // Leases renewed over virtual time, or taken by another owner: the lease
+    // path, never a held session.
     fn held_session(&self) -> bool {
         false
     }

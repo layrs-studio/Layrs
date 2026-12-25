@@ -31,7 +31,7 @@ function defaultAnchor(references: ProjectReferences) {
 }
 
 /**
- * P07 — published captures and their observations. Receipt by the server and
+ * Published captures and their observations. Receipt by the server and
  * dates declared by a client stay distinct; unknown authors stay unknown.
  * Filters live with the caller (e.g. in the URL) so they survive a detail visit.
  */
@@ -327,7 +327,7 @@ const HistoryRow = memo(function HistoryRow({
 });
 
 /**
- * P08 on the Web — read-only summary and comparison of one capture. Restoring
+ * On the Web: read-only summary and comparison of one capture. Restoring
  * or rewriting a local folder is a Desktop action and is not simulated here.
  */
 export function CaptureDetail({

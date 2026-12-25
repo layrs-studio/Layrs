@@ -21,7 +21,7 @@ export function invitationStatus(item: Invitation): { label: string; tone: "info
   return { label: invitationStates[item.state] ?? item.state, tone: item.state === "revoked" ? "danger" : "info" };
 }
 
-/** P15 · Invitations sent for this project, and inviting by name. */
+/** Invitations sent for this project, and inviting by name. */
 export function InvitationsPanel({
   scope,
   directory,

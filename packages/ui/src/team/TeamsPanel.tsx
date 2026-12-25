@@ -14,7 +14,7 @@ import { OrganisationTeamsPanel } from "./OrganisationTeamsPanel";
 
 type Editor = { original: Team | null; archive: boolean };
 
-/** P15 · Équipes: composition, role and history of each team. */
+/** Équipes: composition, role and history of each team. */
 export function TeamsPanel({
   scope,
   directory,

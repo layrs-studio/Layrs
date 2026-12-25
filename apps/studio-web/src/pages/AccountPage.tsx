@@ -10,7 +10,7 @@ const kindLabels: Record<string, string> = {
   service: "Compte de service",
 };
 
-/** P20: who am I, where, and how to leave or change my password. */
+/** Who am I, where, and how to leave or change my password. */
 export function AccountPage() {
   const { principal, api, signOut, forget, sessionTokenId } = useSession();
   const identity = useMemo(() => administrationTransport(api, ""), [api]);

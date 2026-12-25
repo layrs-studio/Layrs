@@ -11,7 +11,7 @@ import { selectFolder } from "../tauri";
 import { ChooseHeads } from "./ChooseHeads";
 import { ActivityList, NoticeView, PendingState, ServerSummary, SyncActions, TransferView, connectPath } from "./parts";
 
-/** P11 detail route: server, transfers, activity after restart and rare server operations. */
+/** Detail route: server, transfers, activity after restart and rare server operations. */
 export function SyncPage() {
   const workspace = useWorkspace();
   const remote = useRemote();

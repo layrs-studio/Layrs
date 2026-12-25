@@ -1,7 +1,7 @@
 //! A small materialization holds the exclusive Store from its journal to its
-//! metadata commit (council s10, Q1). A process killed in between leaves the
-//! applying journal only in the WAL: the next process folds it, sees the
-//! pending journal and restores the originals (council s11 r1).
+//! metadata commit. A process killed in between leaves the applying journal
+//! only in the WAL: the next process folds it, sees the pending journal and
+//! restores the originals.
 use layrs_client_core::native_scm::NativeWorkspace;
 use layrs_core::scm::StepId;
 use layrs_store_local::scm_v1::materialize::{MaterializationFaults, MaterializationPoint};

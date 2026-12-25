@@ -67,10 +67,10 @@ fn read_held(
 ) -> RemoteResult<Option<CanonicalObject>> {
     let descriptor = &cap.descriptor;
     if !reader.object_admitted_to_space(&key, &cap.space_id)? {
-        // A file this Store keeps `whole` is held by servers as the v1 file
-        // of the same FileId (council s13 Q5): its chunk and manifest are
-        // rebuilt from the admitted local bytes, and served only if they are
-        // exactly the object described.
+        // A file this Store keeps `whole` is held by servers in the wire form
+        // of the same FileId: its chunk and manifest are rebuilt from the
+        // admitted local bytes, and served only if they are exactly the
+        // object described.
         let FetchClaim::File { file_id, .. } = &cap.claim else {
             return Ok(None);
         };

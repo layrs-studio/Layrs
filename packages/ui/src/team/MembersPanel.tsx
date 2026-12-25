@@ -15,7 +15,7 @@ function rolesFor(kind: string): MemberRole[] {
   return kind === "service" ? ["automation", "auditor", "release_manager", "revoked"] : ["member", "auditor", "release_manager", "revoked"];
 }
 
-/** P15 · Membres: who works here, with which role, and role changes. */
+/** Membres: who works here, with which role, and role changes. */
 export function MembersPanel({
   directory,
   administration,

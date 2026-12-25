@@ -69,11 +69,11 @@ impl NativeWorkspace {
         })
     }
 
-    /// Supplies a change index's bound projection (council s3, D1): the
-    /// caller's `base` projection when it is the bound one, else the bound
-    /// Tree's from the projection cache, else rebuilt from the Store's Trees.
-    /// A cache file is replaced only when the rebuilt projection differs from
-    /// it: a digest mismatch alone may be the index's (council s5 r1). Never
+    /// Supplies a change index's bound projection: the caller's `base`
+    /// projection when it is the bound one, else the bound Tree's from the
+    /// projection cache, else rebuilt from the Store's Trees. A cached value is
+    /// replaced only when the rebuilt projection differs from it: on a digest
+    /// mismatch, the index may be the one that is wrong. Never
     /// re-hashes a file; entries it cannot resolve stay untrusted, so their
     /// files are read. Returns whether the index is bound to `base`.
     pub(super) fn resolve_change_index(
@@ -109,11 +109,10 @@ impl NativeWorkspace {
             return false;
         };
         // Only a Tree admitted to this Worktree's Space vouches for its
-        // files' content: an index bound to a capture whose acceptance then
-        // failed (recorded while it was accepted) names content the Store
-        // never received, and its projection may be cached all the same
-        // (council s23 review r3). Its entries stay untrusted: those files
-        // are read again.
+        // files' content: an index recorded while its capture was accepted
+        // names content the Store never received if the acceptance failed,
+        // and its projection may be cached all the same. Its entries stay
+        // untrusted: those files are read again.
         let admitted = reader
             .get_worktree(self.worktree_id())
             .ok()
@@ -154,7 +153,7 @@ impl NativeWorkspace {
         index.resolve(&projection);
         if cached.as_ref() != Some(&projection) {
             match projection_tree_id(&projection) {
-                // A wrong value is replaced in one write (council s12 r1).
+                // In one write: a busy database cannot leave the wrong value.
                 Ok(projection_tree) if cached.is_some() => projection_cache::replace(
                     self.store_root(),
                     &tree,
@@ -446,14 +445,14 @@ fn projection_cache(
     CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-/// Maintenance (council s36, A): reads the projection of each Step a
-/// Worktree or Room stands on (`bases`, by Space) through the persistent
-/// cache, so that a value the maintenance made unreadable (a consolidation
-/// retires the packs it names files in) is rebuilt there, not by the next
-/// command. Best effort: a failure leaves the next command to rebuild it.
-/// The first `KEPT_COMPLETE` bases only, each in a Store session of its own
-/// (council s37): the cache keeps no more complete projections, and a later
-/// one would evict one warmed before; other commands wait for no warm-up.
+/// After a maintenance, reads the projection of each Step a Worktree or Room
+/// stands on (`bases`, by Space) through the persistent cache, so that a value
+/// the maintenance made unreadable (a consolidation retires the packs it names
+/// files in) is rebuilt here, not by the next command. Best effort: a failure
+/// leaves the next command to rebuild it.
+/// The first `KEPT_COMPLETE` bases only: the cache keeps no more complete
+/// projections, and a later one would evict one warmed before. Each has a
+/// Store session of its own: other commands wait for no warm-up.
 pub fn warm_step_projections(store_root: &std::path::Path, bases: &[(SpaceId, StepId)]) {
     let _span = layrs_store_local::perf::span("projection.warm");
     for (space, step) in bases
@@ -503,9 +502,9 @@ pub(super) fn read_admitted_step_projection(
             }
             let computed = match project_tree(reader, root_tree) {
                 Ok(computed) => computed,
-                // A registered pack is unreadable (council s17, B1a): the
-                // check cannot be made; the cached projection, validated
-                // when it was written, answers.
+                // A registered pack is unreadable: the check cannot be made,
+                // and the cached projection, validated when it was written,
+                // answers.
                 Err(NativeClientError::Store(layrs_store::scm::StoreError::Corruption {
                     ..
                 })) if reader.catalog_damaged().unwrap_or(false) => {
@@ -518,8 +517,7 @@ pub(super) fn read_admitted_step_projection(
                 layrs_store_local::perf::count("projection_cache.sampled_ok", 1);
             } else {
                 layrs_store_local::perf::count("projection_cache.mismatch", 1);
-                // Replaced in one write (council s12 r1): a busy database
-                // cannot leave the wrong value answering.
+                // In one write: a busy database cannot leave the wrong value.
                 match projection_tree_id(&computed) {
                     Ok(projection) => {
                         projection_cache::replace(root, root_tree, &projection, &computed, refs)

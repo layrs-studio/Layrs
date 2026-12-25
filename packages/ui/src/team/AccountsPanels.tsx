@@ -37,7 +37,7 @@ function useAccounts(scope: string, administration: TeamTransport) {
 
 const statusLabel = (status: string) => (status === "active" ? "Actif" : status === "revoked" ? "Révoqué" : status);
 
-/** P21 · Comptes: human accounts of the instance. */
+/** Comptes: human accounts of the instance. */
 export function AccountsPanel({ scope, administration, selfId }: { scope: string; administration: TeamTransport; selfId: string }) {
   const { task, accounts, more, load } = useAccounts(scope, administration);
   const [creating, setCreating] = useState(false);
@@ -186,7 +186,7 @@ function CreateAccount({ open, onClose, administration, onCreated }: { open: boo
   );
 }
 
-/** P21 · Comptes de service: technical identities and their tokens. */
+/** Comptes de service: technical identities and their tokens. */
 export function ServiceAccountsPanel({ scope, administration }: { scope: string; administration: TeamTransport }) {
   const { task, accounts, load } = useAccounts(scope, administration);
   const [form, setForm] = useState<{ service: Account | null } | null>(null);

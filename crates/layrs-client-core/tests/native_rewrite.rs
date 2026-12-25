@@ -118,10 +118,8 @@ fn replay_changes_only_selected_delta_records_map_and_keeps_honest_parent() {
     assert_eq!(head(&workspace), rewritten);
 }
 
-/// A revert back to content the Space holds stores no second form of it
-/// (council s16 r2): one manifest per File in a compact Store (formats 6
-/// and 7). Format 5 proves no closure by admission bits and may keep the
-/// rebuilt manifest as before.
+/// A revert back to content the Space holds stores no second form of it: one
+/// manifest per File.
 #[test]
 fn a_revert_to_existing_content_stores_no_second_form() {
     let fixture = Fixture::new();

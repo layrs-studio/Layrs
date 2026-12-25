@@ -517,9 +517,8 @@ impl GraphObjects {
                     let m = reader
                         .get_file_manifest(&id)?
                         .ok_or(NativeRemoteError::Invalid("missing local manifest"))?;
-                    // A `whole` file travels as the v1 file of the same
-                    // FileId (council s13 Q5): servers name chunks in the
-                    // chunk domain.
+                    // A `whole` file travels in the wire form of the same
+                    // FileId.
                     if m.chunks_are_whole() {
                         let [part] = m.chunks() else {
                             return Err(NativeRemoteError::Invalid("invalid whole manifest"));
@@ -621,9 +620,9 @@ impl GraphObjects {
     }
 }
 
-/// The v1 file of the same FileId as the `whole` chunk `whole`: its chunk
+/// The wire form of the `whole` chunk `whole`, of the same FileId: its chunk
 /// named in the chunk domain and its `deterministic_fixed` manifest, what a
-/// server holds (council s13 Q5).
+/// server holds.
 pub(super) fn v1_file(
     whole: &layrs_core::scm::Chunk,
     file_id: &FileId,
@@ -661,7 +660,7 @@ pub(super) fn v1_equivalent(
         return Ok(None);
     }
     // Every call reads and verifies this Store's whole chunk: a corrupt one
-    // fails here, as on the admitted path (council s16 r3).
+    // fails here, as on the admitted path.
     let whole = match reader.get_chunk(&chunk_id)? {
         Some(whole) if whole.is_whole() => whole,
         _ => return Ok(None),

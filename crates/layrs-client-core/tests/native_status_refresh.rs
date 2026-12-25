@@ -14,8 +14,8 @@ fn workspace() -> (std::path::PathBuf, NativeWorkspace) {
     (root, workspace)
 }
 
-/// The index with its entries resolved by the base projection (an index is
-/// written against it, council s3 D1).
+/// The index with its entries resolved by the base projection, against which
+/// it is written.
 fn resolved_index(workspace: &NativeWorkspace) -> ChangeIndex {
     let mut index = ChangeIndex::load(workspace.store_root(), workspace.worktree_id()).unwrap();
     let state = workspace.state().unwrap();
@@ -50,8 +50,8 @@ fn status_refreshes_only_racy_entries_of_unchanged_files() {
     let before = index.entry("b.txt").unwrap().clone();
     // Wait past the margin, so a refreshed proof makes the entry trusted.
     std::thread::sleep(std::time::Duration::from_millis(2_100));
-    // The full comparison refreshes; the status view (council s20) hashes
-    // such a file instead, read-only.
+    // The full comparison refreshes; the status view hashes such a file
+    // instead, read-only.
     layrs_store_local::scm_v1::status_view::StatusView::discard(
         workspace.store_root(),
         workspace.worktree_id().as_str(),

@@ -7,7 +7,7 @@ import { useWorkspace } from "../app/workspace";
 import { nativeWorkspace } from "../tauri";
 import { SharedStorageSettings } from "./limited/SharedStorageSettings";
 
-/** P17 on Desktop: this folder, local capture, identity of future captures, server and advanced tools. */
+/** On Desktop: this folder, local capture, identity of future captures, server and advanced tools. */
 export function ProjectSettingsPage() {
   const workspace = useWorkspace();
   const projection = workspace.kind === "projection";

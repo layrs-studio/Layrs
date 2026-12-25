@@ -30,7 +30,7 @@ const sections: { id: Section; label: string; icon: ReactNode }[] = [
   { id: "advanced", label: "Avancé", icon: <SlidersHorizontal aria-hidden size={16} /> },
 ];
 
-/** P17 · Réglages du projet (Web parts). Sub-pages are routes: /settings/<section>. */
+/** Réglages du projet (Web parts). Sub-pages are routes: /settings/<section>. */
 export function ProjectSettingsPage({ section, layer }: { section?: string; layer?: string }) {
   const context = useTeamContext();
   const current: Section = sections.some((item) => item.id === section) ? (section as Section) : "general";

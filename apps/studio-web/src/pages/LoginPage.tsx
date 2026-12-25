@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Banner, Brand, Button, PasswordField, TextField } from "@layrs/ui";
 import { ApiError, useSession } from "../app/session";
 
-/** P01: join this instance. The requested page opens after sign-in. */
+/** Join this instance. The requested page opens after sign-in. */
 export function LoginPage() {
   const { signIn } = useSession();
   const [login, setLogin] = useState("");

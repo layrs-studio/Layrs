@@ -247,9 +247,8 @@ impl NativeClient {
 
     /// The base Step of `worktree_id` as its own active Operation records it:
     /// its last captured (or materialized) Step. `room merge` merges it
-    /// without capturing the Room, as git merges a branch's last commit
-    /// (council s13 Q4). A pending recovery, or a Worktree that is not
-    /// ready, refuses.
+    /// without capturing the Room, as git merges a branch's last commit. A
+    /// pending recovery, or a Worktree that is not ready, refuses.
     pub fn worktree_base_step_with(
         &self,
         store: &layrs_store_local::scm_v1::NativeStoreOpen,
@@ -268,8 +267,6 @@ impl NativeClient {
         let view = reader
             .get_repository_view(operation.resulting_view_id())?
             .ok_or(NativeClientError::Missing("RepositoryView"))?;
-        // As the VFS locator: the active Operation and its View belong to
-        // the Worktree's Space (council s14 r2).
         if operation.space_id() != worktree.space_id() || view.space_id() != worktree.space_id() {
             return Err(NativeClientError::InvalidState(
                 "the Room's Operation or View belongs to another Space",
@@ -339,10 +336,10 @@ impl NativeClient {
         self.prepare_capture_recovering(None, expected, snapshot, stamp, reason, false)
     }
 
-    /// `prepare_capture_with_reason`; with `recovery_required` (a capture
-    /// that read every file, as before a deletion), the recovery batch of a
-    /// Store with an unreadable pack must succeed: its failure fails the
-    /// capture (council s18 r2). `session`, opened after the snapshot's scan,
+    /// `prepare_capture_with_reason`; with `recovery_required` (the folder is
+    /// about to be rewritten or deleted, and may hold the last copy), the
+    /// recovery batch of a Store with an unreadable pack must succeed: its
+    /// failure fails the capture. `session`, opened after the snapshot's scan,
     /// serves its reads; else it opens one.
     pub(super) fn prepare_capture_recovering(
         &self,
@@ -404,21 +401,19 @@ impl NativeClient {
             .get_step(base_id)?
             .ok_or(NativeClientError::Missing("base Step"))?;
         if snapshot.root_tree_id() == base.root_tree_id() {
-            // A Store with an unreadable registered pack (council s17, B1a):
-            // what this capture read and the Store can no longer prove goes
-            // back in, so a full capture (`step --full`) restores lost
-            // content from the folder.
-            // Only a snapshot that carries objects can recover anything: an
-            // unchanged one that does not never loads the whole catalog.
+            // Beside an unreadable pack, what this capture read and the Store
+            // cannot prove goes back in, so a full capture (`step --full`)
+            // restores lost content from the folder. A snapshot that carries
+            // no object recovers nothing: it does not load the catalog.
             if !snapshot.objects().is_empty() && reader.catalog_damaged()? {
                 let space = worktree.space_id().clone();
                 let recovery = recovery_batch(&reader, &space, snapshot, &stamp)?;
                 drop(reader);
                 drop(store);
-                // Best effort (council s18 r1): a capture that trusted its
-                // index did not read the files an unproven Tree names, so
-                // its recovery can be refused; the folder is still unchanged.
-                // `step --full` reads every file and carries them.
+                // Best effort: a capture that trusted its index did not read
+                // the files an unproven Tree names, so its recovery can be
+                // refused; the folder is still unchanged. `step --full` reads
+                // every file and carries them.
                 if let Some(recovery) = recovery {
                     let accepted = self.accept(&PreparedMutation {
                         batch: recovery.0,
@@ -502,8 +497,7 @@ impl NativeClient {
             layrs_store_local::perf::count("capture.forget_admitted_skipped_shared", 1);
         }
         // Only new objects, and no second form of a File the Space already
-        // holds (received v1, kept whole; council s16 r1): only when its
-        // chunks can leave the spool with it.
+        // holds, if its chunks can leave the spool with it.
         let mut chunks = snapshot.chunks.take();
         let new_objects_span = layrs_store_local::perf::span("prepare.new_objects");
         let NewObjects {
@@ -637,11 +631,10 @@ fn observation_with_identity(
         Metadata::empty(),
     )
 }
-/// What an unchanged capture read that the Store can no longer prove (a
-/// registered pack unreadable: council s17, B1a), as a batch of content and
-/// admissions without a Step or a View: its objects without a readable
-/// admitted copy, and the spooled chunks likewise. `None` when the Store
-/// proves everything.
+/// What an unchanged capture read that a Store with an unreadable pack cannot
+/// prove, as a batch of content and admissions without a Step or a View: its
+/// objects without a readable admitted copy, and the spooled chunks likewise.
+/// `None` when the Store proves everything.
 #[allow(clippy::type_complexity)]
 fn recovery_batch(
     reader: &NativeScmReader<'_>,
@@ -699,19 +692,13 @@ fn admissions_with_chunks(
     result
 }
 
-/// Objects already admitted to the Space are durable, content-verified on
-/// installation and closed (admissions are only written after closure
-/// validation and never deleted). A capture batch carries only new objects, so
-/// install, validation and admission scale with the change, not the checkout.
 /// What a batch installing prepared content carries, from one admission
 /// lookup per object: the `objects` not yet admitted to `space` (a Step and
 /// a RepositoryView always), and which of them are redundant: the manifests of
 /// a File durably closed in `space` (an admitted manifest whose closure is
 /// admitted), and the chunks only those manifests name. A Store keeps one form
-/// of such a File (council s16 r1): a received v1 file it keeps whole, a whole
-/// capture of a file received v1, a VFS capture, a rewrite or a resolution
-/// rebuilding an existing File. Trees name FileIds, which the admitted
-/// manifest already closes.
+/// of such a File, since two would store its bytes twice. Trees name FileIds,
+/// which the admitted manifest already closes.
 pub(super) struct NewObjects {
     pub(super) objects: Vec<CanonicalObject>,
     pub(super) redundant: std::collections::BTreeSet<layrs_store::scm::StoreObjectId>,
@@ -733,11 +720,11 @@ impl NewObjects {
     }
 }
 
-/// `objects` reduced to what a batch carries (council s13 Q3; s16 r1-r3):
-/// a capture, a receive, a rewrite (revert, replay, squash), a merge or a
-/// resolution (one taking a side rebuilds that side's File). An admitted object
-/// is durable, verified and closed already; a new manifest of a File the Space
-/// durably closes is redundant.
+/// `objects` reduced to what a batch carries, so its installation, validation
+/// and admission follow the change, not the checkout. An object admitted to the
+/// Space is durable, verified and closed already: admissions are only written
+/// after closure validation, and never deleted. A new manifest of a File the
+/// Space durably closes is redundant.
 pub(super) fn new_objects(
     reader: &NativeScmReader<'_>,
     space: &layrs_core::scm::SpaceId,

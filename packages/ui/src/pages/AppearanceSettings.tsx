@@ -4,7 +4,7 @@ import { useAppearance } from "../foundation/appearance";
 import { PageHeader } from "../shell/AppShell";
 import { ThemeSwitcher } from "../shell/ThemeSwitcher";
 
-/** P19: personal, local preferences. Changes apply immediately, without a save button. */
+/** Personal, local preferences. Changes apply immediately, without a save button. */
 export function AppearanceSettings({ surface }: { surface: "web" | "desktop" }) {
   const { appearance, persisted, setAppearance } = useAppearance();
   const osReduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;

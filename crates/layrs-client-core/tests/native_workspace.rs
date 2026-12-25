@@ -321,8 +321,8 @@ fn recovery_distinguishes_precommit_and_committed_interruptions() {
             .restore_step_with_faults(marker.target_step_id(), None, &Stop(point))
             .is_err());
         let reopened = NativeWorkspace::open(&checkout.0).unwrap();
-        // The metadata and the completed journal commit together (council
-        // s2 r1, B2): stopping after that commit leaves nothing to recover.
+        // The metadata and the completed journal commit together: stopping
+        // after that commit leaves nothing to recover.
         assert_eq!(
             reopened.recover().unwrap(),
             usize::from(point != MaterializationPoint::AfterMetadata),
@@ -340,8 +340,8 @@ fn recovery_distinguishes_precommit_and_committed_interruptions() {
     }
 }
 
-/// Files are staged before the journal (council s4, Q1). Stopping between
-/// staging and the journal leaves no journal and an untouched checkout; the
+/// Files are staged before the journal. Stopping between staging and the
+/// journal leaves no journal and an untouched checkout; the
 /// next materialization of the Worktree sweeps the folder no journal names.
 #[test]
 fn a_stop_after_staging_leaves_no_journal_and_its_folder_is_swept() {

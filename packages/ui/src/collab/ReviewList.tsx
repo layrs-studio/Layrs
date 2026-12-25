@@ -18,7 +18,7 @@ export type ReviewFilter = "open" | "integrated" | "closed" | "all";
 const PAGE_SIZE = 50;
 
 /**
- * P12 — the queue of collective decisions. Counts describe the reviews loaded
+ * The queue of collective decisions. Counts describe the reviews loaded
  * so far and say so; nothing implies an assignment that does not exist.
  */
 export function ReviewList({

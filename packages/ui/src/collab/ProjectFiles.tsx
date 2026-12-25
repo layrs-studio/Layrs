@@ -24,7 +24,7 @@ const PAGE_SIZE = 100;
 const MAX_ENTRIES = 100_000;
 
 /**
- * P06 — published files of a project, as the server authorizes them for this
+ * Published files of a project, as the server authorizes them for this
  * account. Pages are observations at one authorization epoch: they are
  * validated, appended in order and never reused after a refresh.
  */
