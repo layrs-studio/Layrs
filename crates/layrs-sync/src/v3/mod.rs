@@ -20,7 +20,6 @@ mod scoped_path_patch;
 mod scoped_review;
 mod step_closure;
 mod transaction;
-mod transaction_error;
 mod validation;
 
 pub use authorization::*;
@@ -38,7 +37,6 @@ pub use scoped_path_patch::*;
 pub use scoped_review::*;
 pub use step_closure::*;
 pub use transaction::*;
-pub use transaction_error::*;
 pub use validation::{V3Result, V3ValidationError, ValidateV3};
 
 pub const PROTOCOL: &str = "layrs.sync.v3";

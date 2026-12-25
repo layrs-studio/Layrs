@@ -184,7 +184,6 @@ const cases = [
   ["rejected-receipt.json", "receipt.schema.json"],
   ["step-closure-request.json", "step-closure.schema.json"],
   ["transaction.json", "transaction.schema.json"],
-  ["transaction-error.json", "transaction-error.schema.json"],
 ];
 
 for (const [exampleName, schemaName] of cases) {

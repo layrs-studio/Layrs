@@ -417,24 +417,10 @@ fn semantic_rejection_is_a_storable_receipt_without_partial_space_state() {
 }
 
 #[test]
-fn digest_mismatches_are_closed_presemantic_errors_not_receipts() {
-    let error: SyncTransactionError = parses("transaction-error.json");
-    error.validate_v3().unwrap();
-    assert_eq!(error.http_status, 409);
-    assert!(!error.receipt_created);
-
+fn a_digest_mismatch_is_never_a_receipt() {
     let mut receipt: Value = serde_json::from_str(&fixture("rejected-receipt.json")).unwrap();
     receipt["rejections"][0]["code"] = json!("idempotency_digest_mismatch");
     assert!(serde_json::from_value::<SyncTransactionReceipt>(receipt).is_err());
-
-    let mut invalid = error;
-    invalid.code = TransactionErrorCode::RequestDigestMismatch;
-    assert_eq!(
-        invalid.validate_v3().unwrap_err().code,
-        "invalid_transaction_error"
-    );
-    invalid.existing_receipt_unchanged = None;
-    invalid.validate_v3().unwrap();
 }
 
 #[test]

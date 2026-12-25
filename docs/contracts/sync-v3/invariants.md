@@ -94,12 +94,12 @@ authorization, compare-and-swap behavior and replay.
     other transaction field is excluded.
 14. The idempotency scope is `(spaceId, clientId, idempotencyKey)`. Same key and
     digest returns the exact stored receipt bytes after replay authorization.
-    Another digest returns closed `syncTransactionError` code
-    `idempotency_digest_mismatch` with HTTP 409, creates no receipt/snapshot/event
+    Another digest gets the HTTP error `idempotency_digest_mismatch` (409),
+    creates no receipt/snapshot/event
     or success row, and leaves the original idempotency row and receipt unchanged.
-14a. A claimed `requestDigest` unequal to the canonical request digest is the
-    closed pre-semantic `syncTransactionError` code `request_digest_mismatch`
-    with HTTP 409. It is never a semantic rejection and creates no receipt.
+14a. A claimed `requestDigest` unequal to the canonical request digest gets the
+    HTTP error `request_digest_mismatch` (400). It is never a semantic rejection
+    and creates no receipt.
 14b. `knownEventCursor`, when non-null, is a signed opaque cursor bound to the
     authenticated principal, request Space and authorization epoch. It is an
     event-consistency hint only: it never participates in RepositoryView or

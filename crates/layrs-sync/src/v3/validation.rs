@@ -308,39 +308,6 @@ impl SyncTransactionRequest {
     }
 }
 
-impl ValidateV3 for SyncTransactionError {
-    fn validate_v3(&self) -> V3Result<()> {
-        if self.http_status != 409 || self.receipt_created {
-            return Err(V3ValidationError::new(
-                "invalid_transaction_error",
-                "httpStatus",
-                "pre-semantic transaction errors are HTTP 409 and never create receipts",
-            ));
-        }
-        if self.request_digest == self.expected_request_digest {
-            return Err(V3ValidationError::new(
-                "invalid_transaction_error",
-                "expectedRequestDigest",
-                "a digest mismatch requires two different digests",
-            ));
-        }
-        match (self.code, self.existing_receipt_unchanged) {
-            (TransactionErrorCode::IdempotencyDigestMismatch, Some(true))
-            | (TransactionErrorCode::RequestDigestMismatch, None) => Ok(()),
-            (TransactionErrorCode::IdempotencyDigestMismatch, _) => Err(V3ValidationError::new(
-                "invalid_transaction_error",
-                "existingReceiptUnchanged",
-                "idempotency mismatch must affirm that the stored receipt remains unchanged",
-            )),
-            (TransactionErrorCode::RequestDigestMismatch, Some(_)) => Err(V3ValidationError::new(
-                "invalid_transaction_error",
-                "existingReceiptUnchanged",
-                "request digest mismatch occurs before any receipt lookup or creation",
-            )),
-        }
-    }
-}
-
 mod weave;
 use weave::validate_weave;
 
