@@ -895,8 +895,8 @@ fn drop_room(
     // physical Room trusts its change index as git trusts its index, unless
     // `--full` rereads every local byte. A virtual Room rechecks its
     // placeholders live.
-    let span = layrs_store_local::perf::span("room.drop.verify_all");
-    let (head, identity, outside) = verify_all(cli, project, &mut room, full)?;
+    let span = layrs_store_local::perf::span("room.drop.capture");
+    let (head, identity, outside) = capture_before_drop(cli, project, &mut room, full)?;
     drop(span);
     let settled = head == room.base_step_id || room.merged_step_id.as_deref() == Some(&head);
     if !settled && !force {
@@ -1381,11 +1381,12 @@ fn pin_folder(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-/// Captures the Room again reading every local byte (no change-index trust)
-/// and returns its resulting Step: the verification required before deleting.
-/// A physical Room's folder identity comes with it: only that very folder
-/// is deleted afterwards.
-fn verify_all(
+/// Captures what the Room's folder holds before it is deleted, and returns the
+/// resulting Step: a physical Room trusts its change index unless `full`, which
+/// reads every local byte. Its folder's identity comes with it: only that very
+/// folder is deleted afterwards. Then, for a virtual Room, what `.layrsignore`
+/// kept out.
+fn capture_before_drop(
     cli: &Cli,
     project: &NativeWorkspace,
     room: &mut RoomRecord,

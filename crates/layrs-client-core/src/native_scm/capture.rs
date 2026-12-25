@@ -69,9 +69,8 @@ impl NativeWorkspace {
         .run(opened)
     }
 
-    /// Reads every file even when this Worktree has a change index (ADR 0025):
-    /// the full content verification required before deleting a Room. The
-    /// index is rebuilt from what this capture proves.
+    /// Reads every file even when this Worktree has a change index (ADR 0025),
+    /// which is rebuilt from what this capture proves: `--full`.
     pub fn capture_verifying_all(&self, reason: CaptureReason) -> Result<CapturePlan> {
         let index = match ChangeIndex::load(self.store_root(), &self.worktree_id) {
             Some(mut index) => {
