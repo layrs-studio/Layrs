@@ -166,11 +166,8 @@ pub async fn create_backup(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .execute(&mut *tx)
         .await?;
-    // Freeze mutable roots and catalog removals for the snapshot/CAS copy. The current
-    // server performs no CAS GC; future GC must acquire these fences before unlinking.
-    sqlx::query("LOCK TABLE spaces,canonical_objects,object_leases IN SHARE MODE")
-        .execute(&mut *tx)
-        .await?;
+    // Publications go on: the snapshot names only objects that are durable, and
+    // only offline maintenance, which `source` keeps out, removes one.
     check_complete(&mut tx).await?;
     let snapshot: String = sqlx::query_scalar("SELECT pg_export_snapshot()")
         .fetch_one(&mut *tx)
@@ -314,7 +311,20 @@ async fn verify_inventory(directory: &Path, manifest: &BackupManifest) -> Backup
     let mut files = BTreeSet::new();
     let mut products = BTreeSet::new();
     let mut product_dependencies = BTreeSet::new();
-    let mut references = References::new();
+    // A File has no object of its own: its FileManifest may come later.
+    let mut named_files = BTreeSet::new();
+    let mut check = |named: References| -> BackupResult<()> {
+        for (id, kind) in named {
+            match objects.get(id.as_str()) {
+                Some(value) if kind.is_none_or(|expected| expected == value.kind) => {}
+                None if kind.is_none() => {
+                    named_files.insert(id);
+                }
+                _ => return Err("backup canonical object closure is incomplete".into()),
+            }
+        }
+        Ok(())
+    };
     for object in &manifest.objects {
         let bytes = read_canonical_object(&cas, object, MAX_OBJECT_BYTES).await?;
         match object.kind {
@@ -326,20 +336,16 @@ async fn verify_inventory(directory: &Path, manifest: &BackupManifest) -> Backup
                 products.insert(product.logical_id().to_owned());
                 let named = product.dependencies().1.iter();
                 product_dependencies.extend(named.map(|id| id.as_str().to_owned()));
-                references.extend(product_references(&product));
+                check(product_references(&product))?;
             }
-            kind => references.extend(object_references(kind, &bytes)?),
+            kind => check(object_references(kind, &bytes)?)?,
         }
     }
     if !product_dependencies.is_subset(&products) {
         return Err("backup Product logical dependency closure is incomplete".into());
     }
-    for (id, kind) in references {
-        match objects.get(id.as_str()) {
-            Some(value) if kind.is_none_or(|expected| expected == value.kind) => {}
-            None if kind.is_none() && files.contains(&id) => {}
-            _ => return Err("backup canonical object closure is incomplete".into()),
-        }
+    if !named_files.is_subset(&files) {
+        return Err("backup canonical object closure is incomplete".into());
     }
     Ok(())
 }

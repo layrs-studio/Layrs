@@ -31,9 +31,18 @@ pub async fn run(server: &Installation) {
     let archive =
         std::env::temp_dir().join(format!("layrs_backup_{}", uuid::Uuid::new_v4().simple()));
     let backup_started = std::time::Instant::now();
-    let manifest = backup::create_backup(source, &source_config, &archive)
+    // A publication on its way does not stop the backup.
+    let mut publication = source.begin().await.unwrap();
+    sqlx::query("UPDATE spaces SET next_event_sequence=next_event_sequence")
+        .execute(&mut *publication)
         .await
         .unwrap();
+    let manifest = backup::create_backup(source, &source_config, &archive);
+    let manifest = tokio::time::timeout(std::time::Duration::from_secs(60), manifest)
+        .await
+        .expect("the backup waits for a publication")
+        .unwrap();
+    publication.rollback().await.unwrap();
     let backup_ms = backup_started.elapsed().as_millis();
     assert!(
         manifest.objects.len() > 10,
