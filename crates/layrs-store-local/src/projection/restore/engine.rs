@@ -412,7 +412,7 @@ pub(super) fn history_with_scope(
     c: &Connection,
     store: &ProjectionStore,
     id: &str,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<Option<(Journal, CapturedPatch)>> {
     let length: Option<u64> = c
         .query_row(

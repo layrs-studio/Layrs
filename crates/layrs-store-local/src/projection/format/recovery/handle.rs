@@ -12,7 +12,7 @@ pub struct RecoveryBinding {
     pub family_marker_digest: Option<String>,
 }
 impl RecoveryBinding {
-    pub(super) fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         let digest = |s: &str| {
             s.strip_prefix("blake3:").is_some_and(|hex| {
                 hex.len() == 64
@@ -34,23 +34,29 @@ impl RecoveryBinding {
         }
         validate_identity(&self.identity)
     }
-    pub(super) fn from_parts(
-        marker: &Marker,
-        pin: &super::super::super::file::DatabasePin,
-        family: Option<&shared::Lease>,
-    ) -> Result<Self> {
+    pub(super) fn of(held: &Held) -> Result<Self> {
+        let marker = &held.store.marker;
         let mut digest = blake3::Hasher::new();
         digest.update(b"layrs-projection-recovery-marker-v1\0");
         digest.update(&marker.bytes()?);
+        let family = held.family.as_ref();
         Ok(Self {
             identity: marker.identity.clone(),
             checkout_identity: marker.checkout_identity.clone(),
             marker_digest: format!("blake3:{}", digest.finalize()),
-            database_identity: pin.identity().to_owned(),
+            database_identity: held.database.identity().to_owned(),
             family_marker_digest: family
                 .map(shared::Lease::recovery_marker_digest)
                 .transpose()?,
         })
+    }
+    /// Checks that `held` is the checkout that was reviewed.
+    pub(super) fn require(&self, held: &Held) -> Result<&Self> {
+        self.validate()?;
+        if Self::of(held)? != *self {
+            return Err(invalid("recovery binding changed"));
+        }
+        Ok(self)
     }
 }
 
@@ -64,12 +70,7 @@ pub struct ProjectionRecovery {
 impl ProjectionRecovery {
     pub(super) fn open(root: &Path, expected: &RecoveryBinding) -> Result<Self> {
         inspect(root, false, Some(expected))?;
-        let caller = PinnedDirectory::open(root)?;
-        let marker = read_marker(root)?;
-        let store = ProjectionStore {
-            root: PathBuf::from(&marker.checkout_root),
-            marker,
-        };
+        let (caller, store) = located(root)?;
         // No SQL/effects in construction after the readonly inspection. The
         // complete binding is checked again under the operation's owner lock.
         if caller.identity_token() != expected.checkout_identity
@@ -119,96 +120,19 @@ impl ProjectionRecovery {
     }
 }
 
-pub(in crate::projection::format) fn verify_binding(
-    root: &Path,
-    marker: &Marker,
-    pin: &super::super::super::file::DatabasePin,
-    family: Option<&shared::Lease>,
-    expected: &RecoveryBinding,
-) -> Result<()> {
-    if read_marker(root)? != *marker
-        || RecoveryBinding::from_parts(marker, pin, family)? != *expected
-    {
-        return Err(invalid("recovery binding changed"));
-    }
-    Ok(())
-}
-
-/// No implicit SQLite rollback or claim settlement. Validate SQL
-/// readonly under the SAME exclusive owner lock before obtaining a writer.
+/// No implicit SQLite rollback or claim settlement.
 fn access(
     store: &ProjectionStore,
     expected: &RecoveryBinding,
     initializing: bool,
 ) -> Result<Access> {
-    expected.validate()?;
-    let family = shared::for_store_discovery(store)?;
-    let path = store.marker.metadata_path(&store.root);
-    let lock = StoreLock::acquire_existing(&path.join("layrs.lock"), SessionMode::Exclusive)
-        .map_err(invalid)?;
-    let metadata = PinnedDirectory::open(&path)?;
-    let pin = super::super::super::file::DatabasePin::open(&path.join(DATABASE))?;
-    let boundaries = preliminary_pins(&store.root, &store.marker, &metadata, &pin)?;
-    if store
-        .marker
-        .shared
-        .as_ref()
-        .is_some_and(|b| b.database_identity != pin.identity())
-    {
-        return Err(invalid("shared Worktree database replaced"));
+    let held = Held::open(store, SessionMode::Exclusive)?;
+    expected.require(&held)?;
+    if initializing && store.marker.import_digest.is_some() {
+        return Err(invalid("conversion requires source-preserving recovery"));
     }
-    verify_binding(&store.root, &store.marker, &pin, family.as_ref(), expected)?;
-    if let Some(lease) = &family {
-        let catalog = lease.catalog(false)?;
-        let (bytes, state, registered_path, identity): (Vec<u8>, String, String, String) = catalog.connection.query_row(
-            "SELECT marker,state,metadata_path,database_identity FROM worktrees WHERE id=?1 AND length(marker)<=65536",
-            [store.identity().worktree_id.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
-        if bytes != store.marker.bytes()?
-            || Path::new(&registered_path) != path
-            || identity != pin.identity()
-            || !(state == "ready" || (initializing && state == "initializing"))
-        {
-            return Err(invalid(
-                "Worktree recovery registration differs or is not ready",
-            ));
-        }
+    if !held.is_ready()? && !initializing {
+        return Err(invalid("Worktree registration is not ready"));
     }
-    let validate = |c: &rusqlite::Connection| -> Result<()> {
-        database::validate(c, &store.marker)?;
-        if store.marker.import_digest.is_some() {
-            if initializing {
-                return Err(invalid("conversion requires source-preserving recovery"));
-            }
-            if !c.query_row(
-                "SELECT ready FROM projection_conversion WHERE singleton=1",
-                [],
-                |r| r.get::<_, bool>(0),
-            )? {
-                return Err(invalid("conversion pending; source is retained"));
-            }
-            conversion::provenance(c, store)?;
-        }
-        Ok(())
-    };
-    let read = database::connect(&path.join(DATABASE), false)?;
-    validate(&read)?;
-    drop(read);
-    verify_boundaries(&store.root, &store.marker, &metadata, &pin)?;
-    verify_binding(&store.root, &store.marker, &pin, family.as_ref(), expected)?;
-    let connection = database::connect(&path.join(DATABASE), true)?;
-    validate(&connection)?;
-    let access = Access {
-        connection,
-        metadata,
-        database: pin,
-        root: store.root.clone(),
-        marker: store.marker.clone(),
-        recovery_binding: Some(expected.clone()),
-        _boundaries: boundaries,
-        _lock: lock,
-        family,
-    };
-    access.verify()?;
-    Ok(access)
+    held.access(SessionMode::Exclusive)
 }

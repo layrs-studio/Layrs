@@ -4,6 +4,7 @@ use crate::{lock::StoreLock, secure_fs::PinnedDirectory};
 use layrs_core::scm::{FileId, canonical_json};
 use rusqlite::{Connection, params};
 use std::{
+    collections::BTreeMap,
     io::{Read, Seek, SeekFrom},
     time::Duration,
 };
@@ -99,7 +100,7 @@ fn receipt(
         source_checkout: source.root.clone(),
         source_identity: source.identity().clone(),
         source_marker: source.marker.bytes()?,
-        source_database_digest: database_digest(&access.database.file)?,
+        source_database_digest: database_digest(&access.held.database.file)?,
         source_generation: state.generation,
         source_projection_digest: state.digest,
         imported_capture_count: count,
@@ -175,6 +176,22 @@ pub(super) fn provenance(
         ));
     }
     Ok(Some(value))
+}
+
+/// A checkout that a conversion makes opens once its source is copied whole.
+pub(super) fn require_accepted(c: &Connection, store: &ProjectionStore) -> Result<()> {
+    if store.marker.import_digest.is_none() {
+        return Ok(());
+    }
+    let ready: bool = c.query_row(
+        "SELECT ready FROM projection_conversion WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    if !ready {
+        return Err(invalid("conversion pending; source is retained"));
+    }
+    provenance(c, store).map(drop)
 }
 
 fn require_unshared(store: &ProjectionStore) -> Result<()> {
@@ -356,18 +373,58 @@ fn convert(
     proof: ConversionReceipt,
     faults: &dyn ConversionFaults,
 ) -> Result<(ProjectionStore, ConversionReceipt)> {
-    let lease = shared::for_store_discovery(&target)?
-        .ok_or_else(|| invalid("missing conversion family"))?;
-    drop(lease.catalog(false)?);
-    lease.registered_state(&target.marker)?;
-    let metadata_path = target.marker.metadata_path(&target.root);
-    let _lock =
-        StoreLock::acquire_existing(&metadata_path.join("layrs.lock"), SessionMode::Exclusive)
-            .map_err(invalid)?;
-    let metadata = PinnedDirectory::open(&metadata_path)?;
-    let pin = super::file::DatabasePin::open(&metadata_path.join("projection.sqlite3"))?;
-    let boundaries = format::preliminary_pins(&target.root, &target.marker, &metadata, &pin)?;
-    let read = database::connect(&metadata_path.join("projection.sqlite3"), false)?;
+    let held = format::Held::open(&target, SessionMode::Exclusive)?;
+    held.lease()?.registered_state(&target.marker)?;
+    let mut conversion = Conversion {
+        connection: copy_database(source, source_access, &held, &proof)?,
+        held,
+        source,
+        source_access,
+        target,
+        proof,
+    };
+    if conversion.is_accepted()? {
+        // Private acceptance may have committed just before registry publication
+        // or the caller's response failed. Never allocate or copy again here.
+        retention::fsck(&conversion.connection, &conversion.target)?;
+        return conversion.publish(&NoConversionFaults);
+    }
+    faults.check(ConversionPoint::DatabaseCopied)?;
+    let state = database::current(&source_access.connection)?;
+    let files =
+        capture::scan::scan(source, &source_access.connection, &state.snapshot, false)?.files;
+    let captured = conversion.captured()?;
+    let reservation = conversion.reserve(&captured, &files)?;
+    for file in &captured {
+        conversion.install_captured(file, &reservation)?;
+    }
+    faults.check(ConversionPoint::ContentInstalled)?;
+    let from = PinnedDirectory::open(&source.root)?;
+    let to = PinnedDirectory::open(&conversion.target.root)?;
+    for (path, file) in &files {
+        if let Some(file) = file {
+            let input = from.open_relative_file(Path::new(path))?;
+            copy_checkout_file(input.file(), &to, path, file)?;
+            conversion.install_checkout(input.file(), file, &reservation)?;
+        }
+    }
+    faults.check(ConversionPoint::CheckoutCopied)?;
+    conversion.verify_copy(&state.snapshot)?;
+    faults.check(ConversionPoint::BeforeReady)?;
+    conversion.accept()?;
+    conversion.publish(faults)
+}
+
+/// Makes the private database of the member `held`: the one of the source, with
+/// the member's identity and the `proof` of where it comes from.
+fn copy_database(
+    source: &ProjectionStore,
+    source_access: &format::Access,
+    held: &format::Held,
+    proof: &ConversionReceipt,
+) -> Result<Connection> {
+    let target = &held.store;
+    let read = held.connect(false)?;
     // An interruption between the SQLite backup and the transaction that gives
     // the copy its own identity leaves an exact copy of the source: resumable.
     let source_copy: bool = read.query_row(
@@ -375,17 +432,11 @@ fn convert(
         [source.marker.bytes()?],
         |r| r.get(0),
     )?;
-    database::validate(
-        &read,
-        if source_copy {
-            &source.marker
-        } else {
-            &target.marker
-        },
-    )?;
+    let owner = if source_copy { source } else { target };
+    database::validate(&read, &owner.marker)?;
     drop(read);
-    boundaries.verify(&target.root, &target.marker)?;
-    let mut c = database::connect(&metadata_path.join("projection.sqlite3"), true)?;
+    held.verify()?;
+    let mut c = held.connect(true)?;
     let imported = !source_copy
         && c.query_row("SELECT EXISTS(SELECT 1 FROM projection_imports)", [], |r| {
             r.get::<_, bool>(0)
@@ -402,169 +453,204 @@ fn convert(
             "UPDATE projection_meta SET identity=?1 WHERE singleton=1",
             [target.marker.bytes()?],
         )?;
-        let bytes = canonical_json(&proof).map_err(invalid)?;
+        let bytes = canonical_json(proof).map_err(invalid)?;
         tx.execute(
             "INSERT INTO projection_imports VALUES(1,?1,?2)",
-            params![shared::digest(&proof)?, bytes],
+            params![shared::digest(proof)?, bytes],
         )?;
         tx.execute("INSERT INTO projection_conversion VALUES(1,?1,0)", [bytes])?;
         tx.commit()?;
     }
     database::validate(&c, &target.marker)?;
-    if provenance(&c, &target)?.as_ref() != Some(&proof) {
+    if provenance(&c, target)?.as_ref() != Some(proof) {
         return Err(invalid("conversion provenance differs"));
     }
-    let ready: bool = c.query_row(
-        "SELECT ready FROM projection_conversion WHERE singleton=1",
-        [],
-        |r| r.get(0),
-    )?;
-    if ready {
-        // Private acceptance may have committed just before registry publication
-        // or the caller's response failed. Never allocate or copy again here.
-        retention::fsck(&c, &target)?;
-        lease.register(&target.marker, true)?;
-        retention::settle(&c, &target)?;
-        source_access.verify()?;
-        drop(c);
-        drop(_lock);
-        drop(lease);
-        return Ok((ProjectionStore::open(&target.root)?, proof));
-    }
-    faults.check(ConversionPoint::DatabaseCopied)?;
-    let mut q=source_access.connection.prepare("SELECT file_id,SUM(length(bytes)) FROM projection_capture_chunks GROUP BY file_id ORDER BY file_id")?;
-    let stored = q
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(q);
-    let state = database::current(&source_access.connection)?;
-    let scan = capture::scan::scan(source, &source_access.connection, &state.snapshot, false)?;
-    let mut files = stored
-        .iter()
-        .map(|(id, bytes)| {
-            Ok(CapturedFile {
-                file_id: FileId::parse(id).map_err(invalid)?,
-                bytes: *bytes,
-                executable: false,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    files.extend(scan.files.values().filter_map(Clone::clone));
-    let checkout_bytes =
-        scan.files
-            .values()
-            .filter_map(Option::as_ref)
-            .try_fold(0u64, |n, f| {
-                n.checked_add(f.bytes)
-                    .ok_or_else(|| invalid("conversion size overflow"))
-            })?;
-    retention::reserve(
-        &c,
-        &target,
-        &format!("conversion:{}", shared::digest(&proof)?),
-        &proof.checkout_digest,
-        &files,
-        checkout_bytes,
-    )?;
-    let reservation = retention::active_budget(&c)?;
-    for (id, bytes) in stored {
-        let file = CapturedFile {
-            file_id: FileId::parse(id).map_err(invalid)?,
-            bytes,
-            executable: false,
-        };
-        let mut spool = crate::private_spool_file()?;
-        capture::storage::stream_file(&source_access.connection, source, &file, &mut spool)?;
-        spool.seek(SeekFrom::Start(0))?;
-        let manifest = lease.install_file(&mut spool, &file, &reservation)?;
-        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        retention::accept_claim(
-            &tx,
-            &target,
-            &lease,
-            "import",
-            &proof.source_database_digest,
-            &[manifest],
-        )?;
-        tx.commit()?;
-    }
-    faults.check(ConversionPoint::ContentInstalled)?;
-    let src = PinnedDirectory::open(&source.root)?;
-    let dst = PinnedDirectory::open(&target.root)?;
-    for (path, actual) in &scan.files {
-        let Some(actual) = actual else {
-            continue;
-        };
-        let input = src.open_relative_file(Path::new(path))?;
-        let (parent, name) = dst.components_to_parent(Path::new(path))?;
-        let destination_path = target.root.join(path);
-        if destination_path.exists() {
-            let pin = parent.open_file(&name)?;
-            if file::hash(pin.file(), actual.bytes)? != actual.file_id {
+    Ok(c)
+}
+
+/// Writes a file of the source at `path` below `to`, or checks the one an
+/// interrupted conversion left there.
+fn copy_checkout_file(
+    mut input: &std::fs::File,
+    to: &PinnedDirectory,
+    path: &str,
+    expected: &CapturedFile,
+) -> Result<()> {
+    let (parent, name) = to.components_to_parent(Path::new(path))?;
+    match parent.open_file(&name) {
+        Ok(existing) => {
+            if file::hash(existing.file(), expected.bytes)? != expected.file_id {
                 return Err(invalid(
                     "conversion destination differs; no overwrite performed",
                 ));
             }
-        } else {
-            let mut out = parent.create_file(&name)?;
-            let mut reader = input.file();
-            let mut writer = install::files::FileWriter::new(out.file_mut(), actual.bytes);
-            io::copy(&mut reader, &mut writer)?;
-            if writer.finish(&actual.file_id)? != actual.bytes {
-                return Err(invalid("conversion checkout changed"));
-            }
-            install::files::set_mode(out.file(), actual.executable)?;
-            out.file().sync_all()?;
-            parent.sync()?;
+            return Ok(());
         }
-        let mut reader = input.file();
-        reader.seek(SeekFrom::Start(0))?;
-        let manifest = lease.install_file(&mut reader, actual, &reservation)?;
-        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        retention::accept_claim(
-            &tx,
-            &target,
-            &lease,
-            "conversion-checkout",
-            &proof.checkout_digest,
-            &[manifest],
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut out = parent.create_file(&name)?;
+    let mut writer = install::files::FileWriter::new(out.file_mut(), expected.bytes);
+    io::copy(&mut input, &mut writer)?;
+    if writer.finish(&expected.file_id)? != expected.bytes {
+        return Err(invalid("conversion checkout changed"));
+    }
+    install::files::set_mode(out.file(), expected.executable)?;
+    out.file().sync_all()?;
+    Ok(parent.sync()?)
+}
+
+/// A conversion whose member has its database. What it copies next is in the
+/// family's content before a claim names it, so each step may run again.
+struct Conversion<'a> {
+    // Closed before the locks are released.
+    connection: Connection,
+    held: format::Held,
+    source: &'a ProjectionStore,
+    source_access: &'a format::Access,
+    target: ProjectionStore,
+    proof: ConversionReceipt,
+}
+impl Conversion<'_> {
+    fn is_accepted(&self) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT ready FROM projection_conversion WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The contents the captures of the source keep.
+    fn captured(&self) -> Result<Vec<CapturedFile>> {
+        let mut q = self.source_access.connection.prepare("SELECT file_id,SUM(length(bytes)) FROM projection_capture_chunks GROUP BY file_id ORDER BY file_id")?;
+        q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?
+            .map(|row| {
+                let (id, bytes) = row?;
+                Ok(CapturedFile {
+                    file_id: FileId::parse(id).map_err(invalid)?,
+                    bytes,
+                    executable: false,
+                })
+            })
+            .collect()
+    }
+
+    /// Reserves the room of the `captured` contents and of the checkout.
+    fn reserve(
+        &self,
+        captured: &[CapturedFile],
+        checkout: &BTreeMap<String, Option<CapturedFile>>,
+    ) -> Result<String> {
+        let checkout = checkout.values().flatten();
+        let bytes = checkout.clone().try_fold(0u64, |total, file| {
+            total
+                .checked_add(file.bytes)
+                .ok_or_else(|| invalid("conversion size overflow"))
+        })?;
+        let files: Vec<_> = captured.iter().chain(checkout).cloned().collect();
+        retention::reserve(
+            &self.connection,
+            &self.target,
+            &format!("conversion:{}", shared::digest(&self.proof)?),
+            &self.proof.checkout_digest,
+            &files,
+            bytes,
         )?;
-        tx.commit()?;
+        retention::active_budget(&self.connection)
     }
-    faults.check(ConversionPoint::CheckoutCopied)?;
-    if receipt(source, source_access, proof.destination_identity.clone())? != proof {
-        return Err(invalid(
-            "conversion source changed; destination remains unready",
-        ));
+
+    fn install_captured(&mut self, file: &CapturedFile, reservation: &str) -> Result<()> {
+        let mut spool = crate::private_spool_file()?;
+        let c = &self.source_access.connection;
+        capture::storage::stream_file(c, self.source, file, &mut spool)?;
+        let digest = self.proof.source_database_digest.clone();
+        self.install(spool, file, reservation, "import", &digest)
     }
-    if shared::digest(&capture::scan::scan(&target, &c, &state.snapshot, false)?.files)?
-        != proof.checkout_digest
-    {
-        return Err(invalid("converted checkout differs from source witness"));
+
+    fn install_checkout(
+        &mut self,
+        input: &std::fs::File,
+        file: &CapturedFile,
+        reservation: &str,
+    ) -> Result<()> {
+        let digest = self.proof.checkout_digest.clone();
+        self.install(input, file, reservation, "conversion-checkout", &digest)
     }
-    retention::fsck(&c, &target)?;
-    for sequence in 1..=proof.imported_capture_count {
-        capture::storage::load(&c, &target, sequence)?;
-        publication::storage::completed_record(&c, &target, sequence)?;
+
+    /// Puts a content in the family, and the claim that keeps it there.
+    fn install(
+        &mut self,
+        mut input: impl Read + Seek,
+        file: &CapturedFile,
+        reservation: &str,
+        kind: &str,
+        owner: &str,
+    ) -> Result<()> {
+        let lease = self.held.lease()?;
+        input.seek(SeekFrom::Start(0))?;
+        let manifest = lease.install_file(&mut input, file, reservation)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        retention::accept_claim(&tx, &self.target, lease, kind, owner, &[manifest])?;
+        Ok(tx.commit()?)
     }
-    faults.check(ConversionPoint::BeforeReady)?;
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    // Destination-only temporary duplicate bytes; original source is untouched.
-    tx.execute("DELETE FROM projection_capture_chunks", [])?;
-    tx.execute(
-        "UPDATE projection_conversion SET ready=1 WHERE singleton=1",
-        [],
-    )?;
-    retention::finish_budget(&tx, &target)?;
-    tx.commit()?;
-    lease.register(&target.marker, true)?;
-    faults.check(ConversionPoint::ReadyRegistered)?;
-    retention::settle(&c, &target)?;
-    source_access.verify()?;
-    drop(c);
-    drop(_lock);
-    drop(lease);
-    Ok((ProjectionStore::open(&target.root)?, proof))
+
+    /// The source did not change, and the copy is whole.
+    fn verify_copy(&self, snapshot: &ProjectionSnapshot) -> Result<()> {
+        let (c, target, proof) = (&self.connection, &self.target, &self.proof);
+        let identity = proof.destination_identity.clone();
+        if receipt(self.source, self.source_access, identity)? != *proof {
+            return Err(invalid(
+                "conversion source changed; destination remains unready",
+            ));
+        }
+        let copied = capture::scan::scan(target, c, snapshot, false)?.files;
+        if shared::digest(&copied)? != proof.checkout_digest {
+            return Err(invalid("converted checkout differs from source witness"));
+        }
+        retention::fsck(c, target)?;
+        for sequence in 1..=proof.imported_capture_count {
+            capture::storage::load(c, target, sequence)?;
+            publication::storage::completed_record(c, target, sequence)?;
+        }
+        Ok(())
+    }
+
+    fn accept(&mut self) -> Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Destination-only temporary duplicate bytes; original source is untouched.
+        tx.execute("DELETE FROM projection_capture_chunks", [])?;
+        tx.execute(
+            "UPDATE projection_conversion SET ready=1 WHERE singleton=1",
+            [],
+        )?;
+        retention::finish_budget(&tx, &self.target)?;
+        Ok(tx.commit()?)
+    }
+
+    /// Makes an accepted conversion a member as any other.
+    fn publish(
+        self,
+        faults: &dyn ConversionFaults,
+    ) -> Result<(ProjectionStore, ConversionReceipt)> {
+        self.held.lease()?.register(&self.target.marker, true)?;
+        faults.check(ConversionPoint::ReadyRegistered)?;
+        retention::settle(&self.connection, &self.target)?;
+        self.source_access.verify()?;
+        let Self {
+            connection,
+            held,
+            target,
+            proof,
+            ..
+        } = self;
+        drop(connection);
+        drop(held);
+        Ok((ProjectionStore::open(&target.root)?, proof))
+    }
 }
 
 impl PartialStoreFamily {

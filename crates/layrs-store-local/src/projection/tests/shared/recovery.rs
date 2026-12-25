@@ -31,7 +31,7 @@ fn installation_intent_replays_each_boundary_without_duplicate_staging_charge() 
         )
         .unwrap();
         let reservation = retention::active_budget(&access.connection).unwrap();
-        let lease = access.family.as_ref().unwrap();
+        let lease = access.held.family.as_ref().unwrap();
         let before = lease.usage().unwrap();
         assert!(
             lease
@@ -62,6 +62,7 @@ fn installation_intent_replays_each_boundary_without_duplicate_staging_charge() 
         drop(access);
         let access = format::access(&store, SessionMode::Exclusive).unwrap();
         access
+            .held
             .family
             .as_ref()
             .unwrap()
@@ -103,6 +104,7 @@ fn acquiring_cancel_finishes_verified_owned_staging_without_network_or_checkout_
     };
     assert!(
         access
+            .held
             .family
             .as_ref()
             .unwrap()
@@ -368,6 +370,7 @@ fn interrupted_installation_protects_reused_cas_chunks_from_eviction() {
         .unwrap();
         let reservation = retention::active_budget(&access.connection).unwrap();
         access
+            .held
             .family
             .as_ref()
             .unwrap()
@@ -399,6 +402,7 @@ fn interrupted_installation_protects_reused_cas_chunks_from_eviction() {
         reservation = retention::active_budget(&access.connection).unwrap();
         assert!(
             access
+                .held
                 .family
                 .as_ref()
                 .unwrap()
@@ -420,12 +424,14 @@ fn interrupted_installation_protects_reused_cas_chunks_from_eviction() {
     {
         let access = format::access(&store, SessionMode::Exclusive).unwrap();
         let manifest = access
+            .held
             .family
             .as_ref()
             .unwrap()
             .install_file(&mut bytes.as_slice(), &next, &reservation)
             .unwrap();
         access
+            .held
             .family
             .as_ref()
             .unwrap()
@@ -460,7 +466,7 @@ fn unknown_stage_entry_refuses_cancellation_and_keeps_its_reservation() {
         )
         .unwrap();
         let reservation = retention::active_budget(&access.connection).unwrap();
-        let lease = access.family.as_ref().unwrap();
+        let lease = access.held.family.as_ref().unwrap();
         assert!(
             lease
                 .install_file_with_faults(

@@ -1,8 +1,7 @@
 use super::*;
 mod connection;
-mod content_scope;
-pub(in crate::projection) use content_scope::{ContentScope, content_family};
 mod family;
+mod held;
 mod recovery;
 use crate::{
     layout::{open_read_no_follow, sync_directory},
@@ -10,6 +9,8 @@ use crate::{
     secure_fs::PinnedDirectory,
 };
 pub(super) use family::create as create_shared;
+use file::DatabasePin;
+pub(in crate::projection) use held::{Access, Held, content_family};
 pub use recovery::{
     ProjectionInspection, ProjectionRecovery, ProjectionRecoveryReason, RecoveryBinding,
 };
@@ -50,11 +51,7 @@ impl Marker {
             .unwrap_or_else(|| root.join(".layrs/metadata"))
     }
     /// Whether these are the private metadata and database the marker was made for.
-    pub(super) fn binds(
-        &self,
-        metadata: &PinnedDirectory,
-        database: &super::file::DatabasePin,
-    ) -> bool {
+    pub(super) fn binds(&self, metadata: &PinnedDirectory, database: &DatabasePin) -> bool {
         metadata.identity_token() == self.metadata_identity
             && self
                 .shared
@@ -284,194 +281,28 @@ pub(super) fn open(root: &Path) -> Result<ProjectionStore> {
     validate_platform(&current.snapshot)?;
     Ok(result)
 }
+/// Opens a checkout whatever it has pending, and settles nothing.
 pub(super) fn open_for_recovery(root: &Path) -> Result<ProjectionStore> {
     let root = std::path::absolute(root)?;
     let marker = read_marker(&root)?;
     let result = ProjectionStore { root, marker };
-    // Discovery must not settle claims or replay a SQLite/filesystem journal. In particular a hot rollback journal remains an explicit error.
-    let family = shared::for_store_discovery(&result)?;
-    let path = result.marker.metadata_path(&result.root);
-    let _lock = StoreLock::acquire_existing(&path.join("layrs.lock"), SessionMode::Shared)
-        .map_err(invalid)?;
-    let metadata = PinnedDirectory::open(&path)?;
-    let pin = super::file::DatabasePin::open(&path.join(DATABASE))?;
-    let boundaries = preliminary_pins(&result.root, &result.marker, &metadata, &pin)?;
-    if read_marker(&result.root)? != result.marker {
-        return Err(invalid("projection identity changed during inspection"));
-    }
-    if let Some(binding) = &result.marker.shared {
-        if pin.identity() != binding.database_identity {
-            return Err(invalid("shared Worktree database replaced"));
-        }
-        let catalog = family
-            .as_ref()
-            .ok_or_else(|| invalid("missing family lease"))?
-            .catalog(false)?;
-        let (payload, state): (Vec<u8>, String) = catalog.connection.query_row(
-            "SELECT marker,state FROM worktrees WHERE id=?1 AND length(marker)<=65536",
-            [result.identity().worktree_id.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if payload != result.marker.bytes()? || state != "ready" {
-            return Err(invalid("Worktree registration differs or is not ready"));
-        }
-    }
-    let c = database::connect(&path.join(DATABASE), false)?;
-    database::validate(&c, &result.marker)?;
-    boundaries.verify(&result.root, &result.marker)?;
-    verify_boundaries(&result.root, &result.marker, &metadata, &pin)?;
-    if result.marker.import_digest.is_some() {
-        if !c.query_row(
-            "SELECT ready FROM projection_conversion WHERE singleton=1",
-            [],
-            |r| r.get::<_, bool>(0),
-        )? {
-            return Err(invalid("conversion pending; source is retained"));
-        }
-        conversion::provenance(&c, &result)?;
-    }
-    validate_platform(&database::current(&c)?.snapshot)?;
-    verify_boundaries(&result.root, &result.marker, &metadata, &pin)?;
-    if let Some(family) = &family {
-        family.verify()?;
-    }
+    access(&result, SessionMode::Shared)?.run(|access| {
+        let current = database::current(&access.connection)?;
+        validate_platform(&current.snapshot)
+    })?;
     Ok(result)
-}
-pub(super) struct Access {
-    pub connection: rusqlite::Connection,
-    pub metadata: PinnedDirectory,
-    pub database: super::file::DatabasePin,
-    root: PathBuf,
-    marker: Marker,
-    recovery_binding: Option<RecoveryBinding>,
-    _boundaries: PreliminaryPins,
-    _lock: StoreLock,
-    // Fields drop in declaration order: private connection and lock must be
-    // released before an exclusive family reconciler can acquire the lifecycle.
-    pub family: Option<shared::Lease>,
-}
-impl Access {
-    /// Borrow the already-held owner and family together with the connection.
-    /// No authority is inferred from an arbitrary caller transaction.
-    pub(in crate::projection) fn with_content<T>(
-        &mut self,
-        operation: impl FnOnce(&mut rusqlite::Connection, &ContentScope<'_>) -> Result<T>,
-    ) -> Result<T> {
-        self.verify()?;
-        let scope = ContentScope::new(
-            &self.marker,
-            &self.root,
-            &self._lock,
-            self.family.as_ref(),
-            &self.metadata,
-            &self.database,
-            &self._boundaries,
-            self.recovery_binding.as_ref(),
-        );
-        operation(&mut self.connection, &scope)
-    }
-
-    /// All operation paths, including early errors after COMMIT, end here.
-    /// The connection is positively closed before the owner/family scopes drop.
-    pub fn run<T>(mut self, operation: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let result = operation(&mut self);
-        let result = result.and_then(|value| self.verify().map(|_| value));
-        connection::finish(self.connection, result)
-    }
-
-    pub fn verify(&self) -> Result<()> {
-        self._boundaries.verify(&self.root, &self.marker)?;
-        database::require_known_schema(&self.connection)?;
-        if let Some(family) = &self.family {
-            family.verify()?;
-        }
-        verify_boundaries(&self.root, &self.marker, &self.metadata, &self.database)?;
-        if let Some(expected) = &self.recovery_binding {
-            recovery::verify_binding(
-                &self.root,
-                &self.marker,
-                &self.database,
-                self.family.as_ref(),
-                expected,
-            )?;
-        }
-        Ok(())
-    }
 }
 pub(super) fn access(store: &ProjectionStore, mode: SessionMode) -> Result<Access> {
-    let family = shared::for_store_discovery(store)?;
-    let metadata_path = store.marker.metadata_path(&store.root);
-    let _lock =
-        StoreLock::acquire_existing(&metadata_path.join("layrs.lock"), mode).map_err(invalid)?;
-    let marker = read_marker(&store.root)?;
-    if marker != store.marker {
-        return Err(invalid("projection identity changed after open"));
+    let held = Held::open(store, mode)?;
+    if !held.is_ready()? {
+        return Err(invalid("Worktree registration is not ready"));
     }
-    let metadata = PinnedDirectory::open(&metadata_path)?;
-    let database = super::file::DatabasePin::open(&metadata_path.join(DATABASE))?;
-    let boundaries = preliminary_pins(&store.root, &marker, &metadata, &database)?;
-    if let Some(binding) = &marker.shared {
-        if database.identity() != binding.database_identity {
-            return Err(invalid("shared Worktree database replaced"));
-        }
-        // Discovery must never open a writer merely to discover ownership.
-        let catalog = family
-            .as_ref()
-            .ok_or_else(|| invalid("missing family lease"))?
-            .catalog(false)?;
-        let (payload, state): (Vec<u8>, String) = catalog.connection.query_row(
-            "SELECT marker,state FROM worktrees WHERE id=?1 AND length(marker)<=65536",
-            [marker.identity.worktree_id.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if payload != marker.bytes()? || state != "ready" {
-            return Err(invalid("Worktree registration differs or is not ready"));
-        }
+    let access = held.access(mode)?;
+    if mode == SessionMode::Exclusive {
+        let family = access.held.family.as_ref();
+        retention::settle_with_lease(&access.connection, store, family)?;
     }
-    let read = database::connect(&metadata_path.join(DATABASE), false)?;
-    database::validate(&read, &marker)?;
-    drop(read);
-    boundaries.verify(&store.root, &marker)?;
-    verify_boundaries(&store.root, &marker, &metadata, &database)?;
-    let connection = database::connect(
-        &metadata_path.join(DATABASE),
-        mode == SessionMode::Exclusive,
-    )?;
-    database::validate(&connection, &marker)?;
-    if marker.import_digest.is_some() {
-        let ready: bool = connection.query_row(
-            "SELECT ready FROM projection_conversion WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )?;
-        if !ready {
-            return Err(invalid("conversion pending; source is retained"));
-        }
-        conversion::provenance(&connection, store)?;
-    }
-    if mode == SessionMode::Exclusive && marker.shared.is_some() {
-        retention::settle(&connection, store)?;
-    }
-    let result = Access {
-        connection,
-        metadata,
-        database,
-        family,
-        root: store.root.clone(),
-        marker,
-        recovery_binding: None,
-        _boundaries: boundaries,
-        _lock,
-    };
-    result.verify()?;
-    Ok(result)
-}
-/// Filesystem identity only: deliberately contains no CheckoutReader or SQL.
-/// Generic directory pins refuse CFAPI roots.
-pub(super) struct PreliminaryPins {
-    root: PinnedDirectory,
-    control: PinnedDirectory,
-    format: super::file::DatabasePin,
+    Ok(access)
 }
 fn require_fresh_control(root: &Path) -> Result<()> {
     match fs::symlink_metadata(root.join(".layrs")) {
@@ -479,71 +310,4 @@ fn require_fresh_control(root: &Path) -> Result<()> {
         Err(e) => Err(e.into()),
         Ok(_) => Err(invalid("creation requires a fresh control directory")),
     }
-}
-impl PreliminaryPins {
-    pub(super) fn verify(&self, root: &Path, marker: &Marker) -> Result<()> {
-        self.root.verify_path_identity()?;
-        self.control.verify_path_identity()?;
-        self.format.verify(&root.join(".layrs/FORMAT"))?;
-        if read_marker(root)? != *marker {
-            return Err(invalid("projection FORMAT changed"));
-        }
-        Ok(())
-    }
-}
-pub(super) fn preliminary_pins(
-    root: &Path,
-    marker: &Marker,
-    metadata: &PinnedDirectory,
-    database: &super::file::DatabasePin,
-) -> Result<PreliminaryPins> {
-    if root.to_str() != Some(marker.checkout_root.as_str()) {
-        return Err(invalid("projection checkout root moved"));
-    }
-    let pins = PreliminaryPins {
-        root: PinnedDirectory::open(root)?,
-        control: PinnedDirectory::open(&root.join(".layrs"))?,
-        format: super::file::DatabasePin::open(&root.join(".layrs/FORMAT"))?,
-    };
-    if pins.root.identity_token() != marker.checkout_identity
-        || pins.control.identity_token() != marker.store_identity
-        || metadata.identity_token() != marker.metadata_identity
-    {
-        return Err(invalid("projection metadata directory identity changed"));
-    }
-    metadata.verify_path_identity()?;
-    database.verify(&marker.metadata_path(root).join(DATABASE))?;
-    if marker
-        .shared
-        .as_ref()
-        .is_some_and(|b| b.database_identity != database.identity())
-    {
-        return Err(invalid("shared Worktree database replaced"));
-    }
-    pins.verify(root, marker)?;
-    Ok(pins)
-}
-fn verify_directories(root: &Path, marker: &Marker, metadata: &PinnedDirectory) -> Result<()> {
-    if root.to_str() != Some(marker.checkout_root.as_str()) {
-        return Err(invalid("projection checkout root moved"));
-    }
-    crate::scm_v1::checkout::CheckoutReader::open(root, Some(&marker.checkout_identity))?;
-    let store = PinnedDirectory::open(&root.join(".layrs"))?;
-    if store.identity_token() != marker.store_identity
-        || metadata.identity_token() != marker.metadata_identity
-    {
-        return Err(invalid("projection metadata directory identity changed"));
-    }
-    metadata.verify_path_identity()?;
-    Ok(())
-}
-pub(super) fn verify_boundaries(
-    root: &Path,
-    marker: &Marker,
-    metadata: &PinnedDirectory,
-    database: &super::file::DatabasePin,
-) -> Result<()> {
-    verify_directories(root, marker, metadata)?;
-    database.verify(&marker.metadata_path(root).join(DATABASE))?;
-    Ok(())
 }

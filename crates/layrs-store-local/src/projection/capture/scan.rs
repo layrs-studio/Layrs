@@ -31,7 +31,7 @@ pub(in crate::projection) fn scan_with_scope(
     c: &rusqlite::Connection,
     snapshot: &ProjectionSnapshot,
     _retain: bool,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<Scan> {
     if let Some(scope) = scope {
         scope.validate(c, store)?;

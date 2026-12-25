@@ -66,7 +66,7 @@ pub(in crate::projection) fn create(
     };
     let binding = family.binding(
         &identity.worktree_id,
-        super::super::file::DatabasePin::open(&member_path.join(DATABASE))?
+        DatabasePin::open(&member_path.join(DATABASE))?
             .identity()
             .to_owned(),
     );
@@ -132,17 +132,8 @@ pub(in crate::projection) fn finish_initialization(
             "ordinary initialization requires a non-import shared member",
         ));
     }
-    let lease = access
-        .family
-        .as_ref()
-        .ok_or_else(|| invalid("missing initialization family"))?;
-    access.verify()?;
-    let state = lease.registered_state(&store.marker)?;
-    if state == "ready" {
+    if access.held.is_ready()? {
         return Ok(());
-    }
-    if state != "initializing" {
-        return Err(invalid("unknown bootstrap registration"));
     }
     database::require_mutable(&access.connection)?;
     let current = database::current(&access.connection)?;
@@ -158,6 +149,6 @@ pub(in crate::projection) fn finish_initialization(
         return Err(invalid("bootstrap already contains accepted work"));
     }
     access.verify()?;
-    lease.register(&store.marker, true)?;
+    access.held.lease()?.register(&store.marker, true)?;
     access.verify()
 }

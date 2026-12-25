@@ -282,7 +282,7 @@ pub(super) fn current(c: &Connection) -> Result<VersionedProjection> {
 pub(super) fn require_idle_with_scope(
     c: &Connection,
     store: &ProjectionStore,
-    scope: &format::ContentScope<'_>,
+    scope: &format::Held,
 ) -> Result<()> {
     scope.validate(c, store)?;
     require_idle(c)
@@ -308,7 +308,7 @@ pub(super) fn require_mutable(c: &Connection) -> Result<()> {
 pub(super) fn require_mutable_with_scope(
     c: &Connection,
     store: &ProjectionStore,
-    scope: &format::ContentScope<'_>,
+    scope: &format::Held,
 ) -> Result<()> {
     require_idle_with_scope(c, store, scope)?;
     require_no_publication_pending(c)

@@ -63,7 +63,7 @@ pub(super) fn reserve_with_scope(
     witness: &str,
     files: &[CapturedFile],
     extra: u64,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<()> {
     let family = format::content_family(c, store, scope)?;
     let Some(lease) = family.as_ref() else {
@@ -218,7 +218,7 @@ pub(super) fn retain_pinned_with_scope(
     file: &CapturedFile,
     kind: &str,
     owner: &str,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<()> {
     let family = format::content_family(c, store, scope)?;
     let lease = family
@@ -245,7 +245,7 @@ pub(super) fn manifest_with_scope(
     c: &Connection,
     store: &ProjectionStore,
     file: &CapturedFile,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<FileManifest> {
     let family = format::content_family(c, store, scope)?;
     let lease = family
@@ -368,7 +368,7 @@ pub(super) fn fsck(c: &Connection, store: &ProjectionStore) -> Result<()> {
 pub(super) fn fsck_with_scope(
     c: &Connection,
     store: &ProjectionStore,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<()> {
     let family = format::content_family(c, store, scope)?;
     let Some(lease) = family.as_ref() else {
@@ -401,7 +401,7 @@ pub(super) fn reserve_checkout_with_scope(
     operation: &str,
     snapshot: &ProjectionSnapshot,
     changes: &BTreeMap<String, Option<CapturedFile>>,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<()> {
     reserve_checkout_against_with_scope(c, store, operation, snapshot, snapshot, changes, scope)
 }
@@ -430,7 +430,7 @@ pub(super) fn reserve_checkout_against_with_scope(
     snapshot: &ProjectionSnapshot,
     resulting_base: &ProjectionSnapshot,
     changes: &BTreeMap<String, Option<CapturedFile>>,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<()> {
     if store.marker.shared.is_none() {
         format::content_family(c, store, scope)?;
@@ -540,10 +540,7 @@ impl ProjectionStore {
                     "generation is the active base; retain it or advance the Worktree first",
                 ));
             }
-            let lease = access
-                .family
-                .as_ref()
-                .ok_or_else(|| invalid("missing release lease"))?;
+            let lease = access.held.lease()?;
             let mut q = c.prepare(
                 "SELECT root_id,digest FROM projection_claims WHERE kind='generation' AND owner=?1",
             )?;
@@ -650,10 +647,7 @@ pub(super) fn cancel_with_access(store: &ProjectionStore, access: format::Access
             .optional()?;
         if let Some((operation, reservation)) = active {
             let _ = operation;
-            let lease = access
-                .family
-                .as_ref()
-                .ok_or_else(|| invalid("missing cancellation lease"))?;
+            let lease = access.held.lease()?;
             lease.cancel_installations(&reservation, &store.identity().worktree_id)?;
             access.connection.execute(
                 "DELETE FROM projection_budgets WHERE singleton=1 AND reservation=?1",

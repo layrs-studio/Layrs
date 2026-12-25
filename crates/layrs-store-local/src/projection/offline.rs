@@ -171,7 +171,7 @@ pub(super) fn resolve_with_scope(
     c: &Connection,
     store: &ProjectionStore,
     version: &ProjectionVersion,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<VersionState> {
     if let Some(scope) = scope {
         scope.validate(c, store)?;
@@ -321,7 +321,7 @@ fn preparation_dependencies(
     store: &ProjectionStore,
     lease: &shared::Lease,
     request: &AvailabilityRequest,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<Vec<(ProjectionVersion, RepoPath, FileId, bool)>> {
     if matches!(request.operation, Op::Capture | Op::Restore) {
         return Err(invalid(
@@ -378,7 +378,7 @@ pub(super) fn availability_with_scope(
     store: &ProjectionStore,
     lease: &shared::Lease,
     request: &AvailabilityRequest,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<ProjectionAvailability> {
     if let Some(scope) = scope {
         scope.validate(c, store)?;
@@ -991,10 +991,7 @@ impl ProjectionStore {
             database::require_mutable(&access.connection)?;
             let (mut p, reservation) = preparation_record(&access.connection, id)?
                 .ok_or_else(|| invalid("preparation unknown or released history expired"))?;
-            let lease = access
-                .family
-                .as_ref()
-                .ok_or_else(|| invalid("missing cancellation lease"))?;
+            let lease = access.held.lease()?;
             lease.cancel_installations(&reservation, &self.identity().worktree_id)?;
             p.status = "released".into();
             let tx = access
@@ -1010,9 +1007,8 @@ impl ProjectionStore {
             )?;
             tx.commit()?;
             access
-                .family
-                .as_ref()
-                .ok_or_else(|| invalid("missing release lease"))?
+                .held
+                .lease()?
                 .release_reservation(&reservation, &self.identity().worktree_id)?;
             prune_released(&access.connection, self, lease)?;
             // Shared root removal requires exclusive reconciliation of every owner.
@@ -1026,7 +1022,7 @@ pub(super) fn restore_targets_with_scope(
     store: &ProjectionStore,
     version: &ProjectionVersion,
     paths: &[RepoPath],
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<BTreeMap<RepoPath, Option<CapturedFile>>> {
     require_shared(store)?;
     if paths.is_empty() || paths.len() > 1024 || paths.windows(2).any(|p| p[0] >= p[1]) {

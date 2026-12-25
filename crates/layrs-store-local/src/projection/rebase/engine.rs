@@ -64,7 +64,7 @@ pub(super) fn apply(
         &changes,
     )?;
     let mut base_manifests = Vec::new();
-    if let Some(lease) = &access.family {
+    if let Some(lease) = &access.held.family {
         for entry in &expected.target.entries {
             if entry.state != EntryState::Materialized {
                 continue;
@@ -169,7 +169,7 @@ pub(super) fn apply(
     let tx = access
         .connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if let Some(lease) = &access.family {
+    if let Some(lease) = &access.held.family {
         retention::accept_claim(
             &tx,
             store,
@@ -421,12 +421,7 @@ fn finish(
         return Err(invalid("rebase checkout changed at commit boundary"));
     }
     root.verify_path_identity()?;
-    format::verify_boundaries(
-        &store.root,
-        &store.marker,
-        &access.metadata,
-        &access.database,
-    )?;
+    access.held.verify()?;
     tx.commit()?;
     faults.check(RebasePoint::AfterCommit)?;
     access.verify()?;

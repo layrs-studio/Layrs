@@ -121,6 +121,7 @@ pub struct VersionedProjection {
     pub snapshot: ProjectionSnapshot,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProjectionStore {
     root: PathBuf,
     marker: format::Marker,

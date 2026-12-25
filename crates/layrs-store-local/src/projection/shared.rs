@@ -113,7 +113,11 @@ impl ProjectionStore {
     pub fn shared_family(&self) -> Result<Option<PartialStoreFamily>> {
         let access = format::access(self, SessionMode::Shared)?;
         access.run(|access| {
-            let family = access.family.as_ref().map(|lease| lease.family.clone());
+            let family = access
+                .held
+                .family
+                .as_ref()
+                .map(|lease| lease.family.clone());
             access.verify()?;
             Ok(family)
         })
@@ -458,14 +462,19 @@ impl Lease {
         }
         Ok(())
     }
+    /// `ready` or `initializing`, once the registration is proven to be the one
+    /// of `marker`.
     pub(super) fn registered_state(&self, marker: &format::Marker) -> Result<String> {
         self.with_content_catalog(false, |c| {
-            let (payload, state): (Vec<u8>, String) = c.query_row(
-                "SELECT marker,state FROM worktrees WHERE id=?1 AND length(marker)<=65536",
+            let (payload, path, identity, state): (Vec<u8>, String, String, String) = c.query_row(
+                "SELECT marker,metadata_path,database_identity,state FROM worktrees WHERE id=?1 AND length(marker)<=65536",
                 [marker.identity.worktree_id.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
-            if payload != marker.bytes()? {
+            let bound = marker.shared.as_ref().is_some_and(|binding| {
+                Path::new(&path) == binding.metadata_path && identity == binding.database_identity
+            });
+            if !bound || payload != marker.bytes()? {
                 return Err(invalid("Worktree registration differs from locator"));
             }
             Ok(state)

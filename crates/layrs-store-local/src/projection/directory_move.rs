@@ -541,12 +541,7 @@ fn finish(
     destination_dir.verify_path_identity()?;
     absent(&store.root.join(expected.source.as_str()))?;
     root.verify_path_identity()?;
-    format::verify_boundaries(
-        &store.root,
-        &store.marker,
-        &access.metadata,
-        &access.database,
-    )?;
+    access.held.verify()?;
     tx.commit()?;
     faults.check(NamespacePoint::AfterCommit)?;
     access.verify()?;

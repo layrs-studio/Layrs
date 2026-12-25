@@ -195,7 +195,7 @@ fn targets(
     c: &Connection,
     store: &ProjectionStore,
     source: &RestoreSource,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<BTreeMap<RepoPath, Option<CapturedFile>>> {
     match source {
         RestoreSource::Version { version, paths } => {
@@ -234,7 +234,7 @@ fn preview(
     c: &Connection,
     state: &VersionedProjection,
     source: &RestoreSource,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<RestorePreview> {
     let after = targets(c, store, source, scope)?;
     validate_paths(&state.snapshot, &after)?;

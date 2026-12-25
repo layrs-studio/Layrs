@@ -19,7 +19,7 @@ pub(super) fn persist_with_scope(
     state: &VersionedProjection,
     scan: scan::Scan,
     faults: &dyn CaptureFaults,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<CapturedPatch> {
     validate_content_scope(c, store, scope)?;
     let files = scan
@@ -57,7 +57,7 @@ pub(in crate::projection) fn persist_in_transaction_with_scope(
     store: &ProjectionStore,
     state: &VersionedProjection,
     scan: scan::Scan,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<CapturedPatch> {
     persist_transaction(c, store, state, scan, scope, true)
 }
@@ -71,7 +71,7 @@ pub(in crate::projection) fn persist_restore_in_transaction_with_scope(
     store: &ProjectionStore,
     state: &VersionedProjection,
     scan: scan::Scan,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<CapturedPatch> {
     persist_transaction(c, store, state, scan, scope, false)
 }
@@ -81,7 +81,7 @@ fn persist_transaction(
     store: &ProjectionStore,
     state: &VersionedProjection,
     scan: scan::Scan,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
     reuse_previous: bool,
 ) -> Result<CapturedPatch> {
     validate_content_scope(c, store, scope)?;
@@ -150,7 +150,7 @@ pub(in crate::projection) fn load_with_scope(
     c: &Connection,
     store: &ProjectionStore,
     sequence: u64,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<CapturedPatch> {
     load_inner(c, store, sequence, true, scope)
 }
@@ -166,7 +166,7 @@ fn load_inner(
     store: &ProjectionStore,
     sequence: u64,
     verify_bytes: bool,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<CapturedPatch> {
     let patch = load_record(c, sequence)?;
     validate_with_bytes(c, store, &patch, verify_bytes, scope)?;
@@ -202,7 +202,7 @@ fn validate_with_bytes(
     store: &ProjectionStore,
     patch: &CapturedPatch,
     verify_bytes: bool,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<()> {
     if verify_bytes {
         validate_content_scope(c, store, scope)?;
@@ -236,7 +236,7 @@ fn validate_with_bytes(
 fn validate_content_scope(
     c: &Connection,
     store: &ProjectionStore,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<()> {
     if let Some(scope) = scope {
         scope.validate(c, store)
@@ -339,7 +339,7 @@ fn persist_file(
     store: &ProjectionStore,
     path: &RepoPath,
     file: &CapturedFile,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<()> {
     let root = PinnedDirectory::open(&store.root)?;
     let (parent, name) = root.existing_parent(Path::new(path.as_str()))?;
@@ -366,7 +366,7 @@ pub(in crate::projection) fn persist_pinned_file_with_scope(
     store: &ProjectionStore,
     pinned: &PinnedFile,
     file: &CapturedFile,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<()> {
     validate_content_scope(c, store, scope)?;
     if store.marker.shared.is_some() {
@@ -488,7 +488,7 @@ pub(in crate::projection) fn file_manifest_with_scope(
     c: &Connection,
     store: &ProjectionStore,
     file: &CapturedFile,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<layrs_core::scm::FileManifest> {
     validate_content_scope(c, store, scope)?;
     if store.marker.shared.is_some() {
@@ -531,7 +531,7 @@ pub(in crate::projection) fn stream_file_with_scope(
     store: &ProjectionStore,
     file: &CapturedFile,
     out: &mut dyn Write,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<()> {
     let manifest = file_manifest_with_scope(c, store, file, scope)?;
     let family = format::content_family(c, store, scope)?;
@@ -554,7 +554,7 @@ pub(in crate::projection) fn read_chunk_with_scope(
     ordinal: usize,
     expected_chunk: &FileChunk,
     out: &mut dyn Write,
-    scope: Option<&format::ContentScope<'_>>,
+    scope: Option<&format::Held>,
 ) -> Result<()> {
     let family = format::content_family(c, store, scope)?;
     if let Some(lease) = family.as_ref() {
