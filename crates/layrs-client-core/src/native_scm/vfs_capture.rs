@@ -279,8 +279,8 @@ impl Write for ChunkingWriter<'_> {
 }
 
 /// Recovery export keeps only descriptors and incremental hashes in memory.
-/// All logical bounds are checked before reading or creating an output tree:
-/// 100,000 entries and the streaming depth bound; sizes are unbounded.
+/// The streaming entry and depth bounds are checked before reading or creating
+/// an output tree; sizes are unbounded.
 /// `read_file` must consume the retained ExportCheckpoint reader to real EOF;
 /// the provider verifies its exact count/identity before returning success.
 pub(super) fn assemble_export_snapshot<'a>(

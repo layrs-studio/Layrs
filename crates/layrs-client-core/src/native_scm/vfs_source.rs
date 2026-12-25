@@ -201,9 +201,6 @@ impl VerifiedVfsSnapshot {
         })
     }
 
-    /// The admitted manifest of `id`, read from the CAS (proven against its
-    /// object id) on first use and checked against this file's identity and
-    /// catalog length.
     /// Chunk ids of a source File's admitted manifest: content the Space
     /// already has, which a capture of an edited copy need not spool again.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -219,6 +216,9 @@ impl VerifiedVfsSnapshot {
             .collect())
     }
 
+    /// The admitted manifest of `id`, read from the CAS (proven against its
+    /// object id) on first use and checked against this file's identity and
+    /// catalog length.
     fn manifest(&self, id: &FileId, cancel: &Cancellation) -> Result<std::sync::Arc<FileManifest>> {
         if let Some(manifest) = self.cached_manifest(id)? {
             return Ok(manifest);
