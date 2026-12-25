@@ -20,7 +20,8 @@ fn small_files_kept_whole_make_smaller_packs() {
         let (lane, batch) = Lane::begin("alpha", &files);
         apply(&root.0, &batch);
         let [pack] = packs(&root.0).try_into().unwrap();
-        sizes.push(fs::metadata(&pack).unwrap().len());
+        // Not the size of the pack: how its random ids compress varies.
+        sizes.push(image::metadata(&fs::read(&pack).unwrap()).len());
         let store = open(&root.0).unwrap();
         let reader = NativeScmReader::new(&store).unwrap();
         for file in &files {
@@ -52,7 +53,7 @@ fn small_files_kept_whole_make_smaller_packs() {
         let store = open(&root.0).unwrap();
         assert!(NativeCas::open(&store).unwrap().scrub().unwrap().is_clean());
     }
-    // 200 whole records: at least 32 bytes each saved.
+    // 200 whole records, each without the 32 bytes of a second digest.
     assert!(sizes[1] + 200 * 32 <= sizes[0], "{sizes:?}");
 }
 

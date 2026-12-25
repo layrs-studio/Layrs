@@ -44,14 +44,19 @@ pub fn varint(bytes: &[u8], cursor: &mut usize) -> usize {
     }
 }
 
-/// The blocks and the records (file records as kind 10) of a pack image.
-pub fn read_pack(image: &[u8]) -> (Vec<PackBlock>, Vec<PackRecord>) {
+/// The metadata of a pack image, which its footer locates.
+pub fn metadata(image: &[u8]) -> &[u8] {
     let footer = image.len() - 72;
     let at = |range: std::ops::Range<usize>| {
         u64::from_le_bytes(image[range].try_into().unwrap()) as usize
     };
-    let (meta, meta_len) = (at(footer..footer + 8), at(footer + 8..footer + 16));
-    let metadata = &image[meta..meta + meta_len];
+    let (start, length) = (at(footer..footer + 8), at(footer + 8..footer + 16));
+    &image[start..start + length]
+}
+
+/// The blocks and the records (file records as kind 10) of a pack image.
+pub fn read_pack(image: &[u8]) -> (Vec<PackBlock>, Vec<PackRecord>) {
+    let metadata = metadata(image);
     let mut cursor = 0;
     let mut blocks = Vec::new();
     let mut start = 12 + 5;
