@@ -223,10 +223,7 @@ pub(super) fn whole_graph(workspace: &NativeWorkspace) -> GraphObjects {
     let mut empty = example_bootstrap();
     empty["currentRepositoryView"] = json!({"repositoryViewId": view.id(), "record": view});
     let empty = serde_json::from_value(empty).unwrap();
-    let (steps, mut graph) = GraphObjects::unpublished(workspace, &state, &[], &empty).unwrap();
-    for step in steps {
-        graph.insert(CanonicalObject::Step(step)).unwrap();
-    }
+    let (_, graph) = GraphObjects::unpublished(workspace, &state, &[], &empty).unwrap();
     graph
 }
 /// Moves the only Layer of `base` to `step`.

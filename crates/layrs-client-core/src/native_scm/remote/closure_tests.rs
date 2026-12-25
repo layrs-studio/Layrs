@@ -195,3 +195,18 @@ fn an_answer_is_checked_against_what_the_steps_name() {
         assert!(!reader.object_admitted_metadata(&id, &space).unwrap());
     }
 }
+
+#[test]
+fn a_publication_counts_what_a_clone_of_it_counts() {
+    let fixture = ahead(3);
+    let published = whole_graph(&fixture.workspace);
+    let state = fixture.workspace.state().unwrap();
+    let head = &state.view.layer_heads()[0].step_ids()[0];
+    move_head(&mut fixture.state.lock().unwrap().bootstrap, head);
+    let cloned = fixture.graph(false).unwrap();
+    let count = |graph: &GraphObjects| {
+        let chunks = graph.chunk_descriptors().len();
+        (graph.objects.len(), chunks, graph.metadata_bytes)
+    };
+    assert_eq!(count(&published), count(&cloned));
+}

@@ -200,9 +200,9 @@ fn new_steps(
 
 impl GraphObjects {
     /// The Steps that the heads of `state` and `products` name and `remote`
-    /// does not have, each after its parents, and a graph of the other objects
-    /// it lacks. A File is read and verified in the Store; its chunks are only
-    /// named, and `hold` reads those whose bytes are needed.
+    /// does not have, each after its parents, and a graph of all that it lacks:
+    /// what a clone of it would count. A File is read and verified in the Store;
+    /// its chunks are only named, and `hold` reads those whose bytes are needed.
     pub(in crate::native_scm::remote) fn unpublished(
         workspace: &NativeWorkspace,
         state: &WorkspaceState,
@@ -221,16 +221,20 @@ impl GraphObjects {
         let heads = state.view.layer_heads().iter();
         let mut wanted: BTreeSet<_> = heads.flat_map(|h| h.step_ids()).cloned().collect();
         let mut content = Vec::new();
+        let mut graph = Self::default();
         for product in products {
-            for id in CanonicalProduct::from_envelope(product.clone())?.direct_dependencies() {
+            let product = CanonicalProduct::from_envelope(product.clone())?;
+            for id in product.direct_dependencies() {
                 match id {
                     StoreObjectId::Step(id) => drop(wanted.insert(id)),
                     id => content.push(id),
                 }
             }
+            if matches!(product.envelope(), ProductEnvelope::Weave { .. }) {
+                graph.insert(CanonicalObject::Product(product))?;
+            }
         }
         let mut steps = Vec::new();
-        let mut graph = Self::default();
         while !(wanted.is_empty() && content.is_empty()) {
             let new = new_steps(&reader, wanted, &had)?;
             // What the new Steps stand on is there with all that it names.
@@ -241,7 +245,10 @@ impl GraphObjects {
                 .collect::<RemoteResult<Vec<_>>>()?;
             let known = content_of(&reader, &below)?;
             content.extend(new.iter().map(root_tree));
-            had.extend(new.iter().map(|step| step.id().clone()));
+            for step in &new {
+                had.insert(step.id().clone());
+                graph.insert(CanonicalObject::Step(step.clone()))?;
+            }
             steps.extend(new);
             // A Conflict may come from Steps that no head stands on.
             wanted = graph.add_content(&reader, std::mem::take(&mut content), &known)?;
