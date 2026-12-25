@@ -119,9 +119,8 @@ fn moves_a_value(
 ) -> MergeResult<bool> {
     for side in sides {
         let [base, side] = [base, side].map(|id| objects.steps[id].root_tree_id());
-        let (mut removed, mut added) = (BTreeSet::new(), BTreeSet::new());
-        values_only_in(objects, base, Some(side), 0, &mut removed, limits)?;
-        values_only_in(objects, side, Some(base), 0, &mut added, limits)?;
+        let removed = values_only_in(objects, base, side, limits)?;
+        let added = values_only_in(objects, side, base, limits)?;
         if !removed.is_disjoint(&added) {
             return Ok(true);
         }
@@ -248,45 +247,52 @@ fn diverge(paths: &BTreeSet<&RepoPath>, base: &Snapshot, sides: &[Snapshot]) -> 
     matches!(changed[..], [one, other, ..] if !same(one, other))
 }
 
-/// Values of the leaves of `tree` whose paths `other` does not hold. Equal
-/// subtrees are not entered.
+/// Values of the leaves of `tree` whose paths `other` does not hold. A pair of
+/// Trees is compared once, wherever its paths are, and an equal one never.
 fn values_only_in(
     objects: &MergeObjects,
     tree: &TreeId,
-    other: Option<&TreeId>,
-    depth: usize,
-    values: &mut BTreeSet<Identity>,
+    other: &TreeId,
     limits: GraphMergeLimits,
-) -> MergeResult<()> {
-    if Some(tree) == other {
-        return Ok(());
-    }
-    if depth > limits.max_depth {
-        return Err(GraphMergeError::Limit("rename depth"));
-    }
+) -> MergeResult<BTreeSet<Identity>> {
     let load = |id: &TreeId| {
         let tree = objects.trees.get(id);
         tree.ok_or_else(|| GraphMergeError::Missing(id.to_string()))
     };
-    let other = other.map(load).transpose()?;
-    let mut others = other.map_or(&[][..], Tree::entries).iter().peekable();
-    for entry in load(tree)?.entries() {
-        // Both lists are sorted by name.
-        while others
-            .next_if(|other| other.name() < entry.name())
-            .is_some()
-        {}
-        let same_path = others
-            .next_if(|other| other.name() == entry.name())
-            .filter(|entry| !matches!(entry.target(), TreeEntryTarget::Tombstone { .. }));
-        if let Some(tree) = entry.target().tree_id() {
-            let other = same_path.and_then(|entry| entry.target().tree_id());
-            values_only_in(objects, tree, other, depth + 1, values, limits)?;
-        } else if same_path.is_none() {
-            values.extend(identity(entry));
+    let mut values = BTreeSet::new();
+    let mut compared = BTreeSet::new();
+    let mut level = BTreeSet::from([(tree, Some(other))]);
+    let mut depth = 0;
+    while !level.is_empty() {
+        if depth > limits.max_depth {
+            return Err(GraphMergeError::Limit("rename depth"));
+        }
+        depth += 1;
+        for (tree, other) in std::mem::take(&mut level) {
+            if Some(tree) == other || !compared.insert((tree, other)) {
+                continue;
+            }
+            let other = other.map(load).transpose()?;
+            let mut others = other.map_or(&[][..], Tree::entries).iter().peekable();
+            for entry in load(tree)?.entries() {
+                // Both lists are sorted by name.
+                while others
+                    .next_if(|other| other.name() < entry.name())
+                    .is_some()
+                {}
+                let same_path = others
+                    .next_if(|other| other.name() == entry.name())
+                    .filter(|entry| !matches!(entry.target(), TreeEntryTarget::Tombstone { .. }));
+                if let Some(tree) = entry.target().tree_id() {
+                    let other = same_path.and_then(|entry| entry.target().tree_id());
+                    level.insert((tree, other));
+                } else if same_path.is_none() {
+                    values.extend(identity(entry));
+                }
+            }
         }
     }
-    Ok(())
+    Ok(values)
 }
 
 fn inventory_tree(

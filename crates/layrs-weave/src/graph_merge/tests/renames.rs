@@ -493,3 +493,23 @@ fn a_moved_folder_counts_in_the_output_only_for_the_trees_it_makes() {
     let merged = one_sided(&mut objects, [base, moved], limits).unwrap();
     assert!(merged.conflicts.is_empty());
 }
+
+#[test]
+fn a_folder_repeated_at_every_level_is_read_once() {
+    let mut objects = MergeObjects::default();
+    let mut folder = vec![file(&mut objects, "added", b"added")];
+    for _ in 0..40 {
+        let tree = Tree::new(folder).unwrap();
+        let target = TreeEntryTarget::tree(tree.id().clone());
+        objects.trees.insert(tree.id().clone(), tree);
+        folder = Vec::from(["one", "two"].map(|name| {
+            let name = RepoPathComponent::parse(name).unwrap();
+            TreeEntry::new(name, target.clone(), false)
+        }));
+    }
+    let base = step(&mut objects, vec![], &[]);
+    let added = step(&mut objects, folder, std::slice::from_ref(&base));
+    let sides = [base.clone(), added];
+    let found = rename_conflicts(&objects, &base, &sides, Default::default());
+    assert_eq!(found, Ok(vec![]));
+}
