@@ -5,8 +5,8 @@ use super::*;
 pub(in crate::graph_merge) fn parse(value: &Value) -> MergeResult<PlannedRenameConflict> {
     let input = value["placements"]
         .as_array()
-        .filter(|p| (2..=4096).contains(&p.len()))
-        .ok_or_else(|| invalid("rename placements require 2..4096 paths"))?;
+        .filter(|p| (2..=MAX_PLACEMENTS).contains(&p.len()))
+        .ok_or_else(|| invalid("rename placements require 2 to 4096 paths"))?;
     let mut placements = vec![];
     let mut paths = BTreeSet::new();
     for placement in input {

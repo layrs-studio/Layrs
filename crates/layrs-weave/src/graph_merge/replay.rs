@@ -69,9 +69,7 @@ pub fn plan_replay(
     // budget, so the exact-value analysis runs on the validated input.
     if bases.len() == 1
         && sides.len() == 2
-        && !renames::analyze_validated(objects, &bases[0], &sides, limits)?
-            .conflicts
-            .is_empty()
+        && !renames::conflicts(objects, &bases[0], &sides, limits)?.is_empty()
     {
         return Err(GraphMergeError::Unsupported(
             "resolve coupled movements in a Weave before replay".into(),

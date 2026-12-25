@@ -3,8 +3,7 @@ use super::*;
 /// A normative multi-placement proposal derived from exact original Trees.
 /// PlannedConflict accepts its canonical shape; readers must additionally
 /// validate the original Tree closure before planning or resolving it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedRenameConflict(Value);
 
 impl PlannedRenameConflict {
@@ -36,8 +35,7 @@ impl PlannedRenameConflict {
         if bases != [base.clone()] {
             return Err(invalid("rename base does not match original side ancestry"));
         }
-        let expected = analyze_validated(objects, &base, &sides, limits)?;
-        if !expected.conflicts.iter().any(|c| c == self) {
+        if !conflicts(objects, &base, &sides, limits)?.contains(self) {
             return Err(invalid("rename proposal differs from actual source Trees"));
         }
         Ok(())
@@ -54,16 +52,15 @@ impl PlannedRenameConflict {
 }
 
 pub(super) fn conflict(
-    base: &StepId,
-    sides: &[StepId],
-    paths: &BTreeSet<RepoPath>,
-    sources: &BTreeSet<RepoPath>,
-    destinations: &BTreeSet<RepoPath>,
-    inventories: &BTreeMap<StepId, Inventory>,
+    base: &Snapshot,
+    sides: &[Snapshot],
+    paths: &BTreeSet<&RepoPath>,
+    movements: &Movements,
 ) -> MergeResult<PlannedRenameConflict> {
     let mut placements = vec![];
-    for path in paths {
-        let role = match (sources.contains(path), destinations.contains(path)) {
+    for &path in paths {
+        let source = movements.sources.contains(path);
+        let role = match (source, movements.destinations.contains(path)) {
             (true, false) => "source",
             (false, true) => "destination",
             _ => "affected",
@@ -73,11 +70,11 @@ pub(super) fn conflict(
         placements.push(value);
     }
     placements.sort_by(|a, b| a["placementId"].as_str().cmp(&b["placementId"].as_str()));
-    let make_term = |kind: &str, step: &StepId| -> MergeResult<Value> {
+    let make_term = |kind: &str, Snapshot { step, entries }: &Snapshot| -> MergeResult<Value> {
         let mut values = vec![];
         for placement in &placements {
             let path = RepoPath::parse(placement["path"].as_str().unwrap()).map_err(invalid)?;
-            let entry = inventories[step].get(&path).cloned();
+            let entry = entries.get(&path).cloned();
             // The common term encoder supplies the sole normative value shape.
             let single = term(kind, step, &entry, placement)?;
             values.push(single["values"][0].clone());
@@ -90,10 +87,13 @@ pub(super) fn conflict(
     let bases = vec![make_term("base", base)?];
     let mut side_terms = sides
         .iter()
-        .map(|id| make_term("side", id))
+        .map(|side| make_term("side", side))
         .collect::<MergeResult<Vec<_>>>()?;
     side_terms.sort_by(|a, b| a["termId"].as_str().cmp(&b["termId"].as_str()));
-    let origins: BTreeSet<_> = std::iter::once(base).chain(sides).collect();
+    let origins: BTreeSet<_> = std::iter::once(base)
+        .chain(sides)
+        .map(|snapshot| &snapshot.step)
+        .collect();
     let mut value = json!({"schemaVersion":"layrs.scm.conflict.v1","kind":"rename","placements":placements,
         "bases":bases,"sides":side_terms,"lensPin":null,"lensImplementationDigest":null,"renderedObjectId":null,
         "resolutionState":"unresolved","placementResolutions":[],"blocks":[],"segments":[],"originStepIds":origins});
