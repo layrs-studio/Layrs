@@ -1,5 +1,6 @@
 //! Bounds on what one batch may carry, and on what validating it may walk.
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // One initial capture of an N-file tree carries ~2N objects (manifest + chunk
 // per file) plus Trees; 262,144 admits the 100k-entry checkout bound.
@@ -91,5 +92,27 @@ pub(super) fn require_budget(resource: &'static str, actual: usize, limit: usize
         Err(StoreError::AdmissionBudgetExceeded { resource, limit })
     } else {
         Ok(())
+    }
+}
+
+/// A bound on what validation walks, charged as it goes.
+pub(super) struct Budget {
+    resource: &'static str,
+    limit: usize,
+    spent: AtomicUsize,
+}
+
+impl Budget {
+    pub(super) fn new(resource: &'static str, limit: usize) -> Self {
+        Self {
+            resource,
+            limit,
+            spent: AtomicUsize::new(0),
+        }
+    }
+
+    pub(super) fn charge(&self, amount: usize) -> Result<()> {
+        let spent = self.spent.fetch_add(amount, Ordering::Relaxed);
+        require_budget(self.resource, spent.saturating_add(amount), self.limit)
     }
 }

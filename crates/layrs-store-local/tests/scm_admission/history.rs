@@ -97,14 +97,11 @@ fn passive_operation_imports_are_separate_from_exact_durable_frontier_publicatio
     .unwrap();
     let passive_resolver = CompositeAdmissionResolver::new(&reader, &passive_only).unwrap();
     passive_resolver.validate_batch().unwrap();
-    assert!(
-        !passive_resolver
-            .operation_dag()
-            .contains(durable_outside_frontier.id())
-    );
-    assert!(!passive_resolver.operation_dag().contains(passive.id()));
+    let published = |id| passive_resolver.is_published(id).unwrap();
+    assert!(!published(durable_outside_frontier.id()));
+    assert!(!published(passive.id()));
     for durable_head in &durable_heads {
-        assert!(passive_resolver.operation_dag().contains(durable_head.id()));
+        assert!(published(durable_head.id()));
     }
     assert_eq!(
         reader.operation_heads(fixture.space.id()).unwrap(),

@@ -73,7 +73,7 @@ impl AdmissionResolver for CompositeAdmissionResolver<'_> {
     }
 
     fn step_exists(&self, id: &StepId) -> bool {
-        if self.step_dag.contains(id) {
+        if matches!(&self.history, History::Complete(history) if history.steps.contains(id)) {
             return true;
         }
         let result = self.object(&StoreObjectId::Step(id.clone()));
@@ -142,7 +142,7 @@ impl AdmissionResolver for CompositeAdmissionResolver<'_> {
 
     fn operation_exists(&self, id: &OperationId) -> bool {
         self.overlay_entity("Operation", id.as_str()).is_some()
-            || self.operation_dag.contains(id)
+            || matches!(&self.history, History::Complete(history) if history.published.contains(id))
             || self.resolve(self.reader.get_operation(id), None).is_some()
     }
 

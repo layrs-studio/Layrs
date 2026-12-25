@@ -5,7 +5,7 @@ use super::*;
 impl CompositeAdmissionResolver<'_> {
     /// Validates only explicitly published Operations against the complete
     /// durable Space frontier. New Operations without a heads CAS are passive
-    /// historical imports: they are in `operation_dag`, but never in this
+    /// historical imports: their structure is checked, but they are never in this
     /// frontier candidate.
     pub(super) fn validate_operation_frontiers(&self) -> Result<()> {
         for (space_id, operation_id) in &self.published_by_space {
@@ -41,25 +41,15 @@ impl CompositeAdmissionResolver<'_> {
 
             self.validate_worktree_parent(operation, cas)?;
 
-            let heads = match &self.lazy_frontier {
-                Some(frontier) => frontier
-                    .publish(self.reader, operation, durable_heads)?
-                    .map_err(|reason| invalid_operation_frontier(operation, reason))?,
-                None => {
-                    let mut candidate = self.durable_operation_dag.clone();
-                    let insertion = if operation.kind()
-                        == layrs_core::scm::OperationKind::IntegrateOperations
-                    {
-                        candidate.insert_integration(operation, durable_heads)
-                    } else {
-                        candidate.insert_batch([operation])
-                    };
-                    insertion.map_err(|error| {
-                        invalid_operation_frontier(operation, error.to_string())
-                    })?;
-                    candidate.heads_in_space(space_id)
+            let heads = match &self.history {
+                History::Bounded(history) => {
+                    history
+                        .frontier
+                        .publish(self.reader, operation, durable_heads)?
                 }
-            };
+                History::Complete(history) => history.publish(operation, durable_heads),
+            }
+            .map_err(|reason| invalid_operation_frontier(operation, reason))?;
             if heads != cas.new_head_ids() {
                 return Err(invalid_operation_frontier(
                     operation,
@@ -136,10 +126,10 @@ impl CompositeAdmissionResolver<'_> {
     /// Whether the durable Operation `id` is in its Space's durable
     /// publication frontier (a head or an ancestor of one).
     pub(super) fn frontier_retains(&self, id: &OperationId) -> Result<bool> {
-        match &self.lazy_frontier {
-            None => Ok(self.durable_operation_dag.contains(id)),
-            Some(frontier) => match self.reader.get_operation(id)? {
-                Some(operation) => frontier.retains(self.reader, &operation),
+        match &self.history {
+            History::Complete(history) => Ok(history.published.contains(id)),
+            History::Bounded(history) => match self.reader.get_operation(id)? {
+                Some(operation) => history.frontier.retains(self.reader, &operation),
                 None => Ok(false),
             },
         }
@@ -151,12 +141,12 @@ impl CompositeAdmissionResolver<'_> {
         ancestor: &OperationId,
         descendant: &OperationId,
     ) -> Result<std::result::Result<bool, String>> {
-        match &self.lazy_frontier {
-            None => Ok(self
-                .durable_operation_dag
+        match &self.history {
+            History::Complete(history) => Ok(history
+                .published
                 .is_ancestor_or_equal(ancestor, descendant)
                 .map_err(|error| error.to_string())),
-            Some(frontier) => {
+            History::Bounded(history) => {
                 // Reader failures stay the Store's errors; only the rule's
                 // answer becomes a frontier refusal.
                 if !self.frontier_retains(ancestor)? || !self.frontier_retains(descendant)? {
@@ -164,7 +154,7 @@ impl CompositeAdmissionResolver<'_> {
                         "{ancestor} or {descendant} is outside the durable frontier"
                     )));
                 }
-                Ok(Ok(frontier.is_ancestor_or_equal(
+                Ok(Ok(history.frontier.is_ancestor_or_equal(
                     self.reader,
                     ancestor,
                     descendant,

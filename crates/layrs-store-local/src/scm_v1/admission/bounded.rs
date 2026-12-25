@@ -13,12 +13,63 @@
 //! resolver stays for a Store with an unreadable pack.
 use super::*;
 use std::collections::VecDeque;
+use std::sync::Arc;
+
+/// What a batch adds to history; the rest is read where a rule asks for it.
+pub(super) struct BoundedHistory {
+    /// The batch's Steps that are not durable yet.
+    pub(super) steps: BTreeMap<StepId, Step>,
+    /// Their positions in a topological order, parents first.
+    pub(super) step_ranks: HashMap<StepId, usize>,
+    pub(super) frontier: LazyFrontier,
+    /// Per new Step asked about, what it rests on.
+    pub(super) below: Mutex<HashMap<StepId, Arc<Below>>>,
+    /// Per resulting View, the new Steps its heads reach.
+    pub(super) new_results: Mutex<HashMap<RepositoryViewId, Arc<HashSet<StepId>>>>,
+    /// Per resulting View, the walk down from its heads.
+    pub(super) results: Mutex<HashMap<RepositoryViewId, ResultWalk>>,
+}
+
+/// What a new Step rests on.
+pub(super) struct Below {
+    /// The new Steps below it.
+    pub(super) new: HashSet<StepId>,
+    /// The durable parents of these and of the Step itself.
+    pub(super) durable: Vec<StepId>,
+}
+
+/// A walk down from the heads of a View, resumed where the last question left
+/// it.
+pub(super) struct ResultWalk {
+    pub(super) reached: HashSet<StepId>,
+    pub(super) pending: Vec<StepId>,
+}
+
+impl BoundedHistory {
+    pub(super) fn read(
+        reader: &dyn ScmReader,
+        batch: &WriteBatch,
+        new_operations: &BTreeMap<OperationId, Operation>,
+        durable_heads: &BTreeMap<SpaceId, Vec<OperationId>>,
+    ) -> Result<Self> {
+        let (steps, step_ranks) = new_batch_steps(reader, batch)?;
+        validate_new_operations(reader, new_operations)?;
+        Ok(Self {
+            steps,
+            step_ranks,
+            frontier: LazyFrontier::new(durable_heads.clone()),
+            below: Mutex::default(),
+            new_results: Mutex::default(),
+            results: Mutex::default(),
+        })
+    }
+}
 
 /// The batch's Steps that are not durable yet, after the checks the Step
 /// DAG made on them: no duplicate or self parent, every parent in the batch
 /// or durable, no cycle among them (Kahn's order, whose positions are
 /// returned: parents first).
-pub(super) fn new_batch_steps(
+fn new_batch_steps(
     reader: &dyn ScmReader,
     batch: &WriteBatch,
 ) -> Result<(BTreeMap<StepId, Step>, HashMap<StepId, usize>)> {
@@ -104,7 +155,7 @@ pub(super) fn new_batch_steps(
 /// Operations only: parent counts and duplicates, parents in the same Space
 /// (in the batch or durable), one Initialize per Space, and no cycle among
 /// them (a cycle cannot reach durable history, which never names them).
-pub(super) fn validate_new_operations(
+fn validate_new_operations(
     reader: &dyn ScmReader,
     new_operations: &BTreeMap<OperationId, Operation>,
 ) -> Result<()> {
@@ -231,7 +282,7 @@ impl LazyFrontier {
     }
 
     /// Whether the durable `operation` is a head of its Space or one of
-    /// their ancestors (the complete resolver's `durable_operation_dag`).
+    /// their ancestors.
     /// Breadth first from the heads: recent Operations are found first.
     pub(super) fn retains(&self, reader: &dyn ScmReader, operation: &Operation) -> Result<bool> {
         let space = operation.space_id();

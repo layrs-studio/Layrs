@@ -1,5 +1,6 @@
 //! The closure of an admission: a Space holds an object with all it names.
 use super::*;
+use layrs_core::scm::Tree;
 
 impl CompositeAdmissionResolver<'_> {
     pub(super) fn validate_admission(&self, space: &SpaceId, root: &StoreObjectId) -> Result<()> {
@@ -29,8 +30,7 @@ impl CompositeAdmissionResolver<'_> {
             if !visited.insert(object_id.clone()) {
                 continue;
             }
-            let visits = self.admission_visits.fetch_add(1, Ordering::Relaxed) + 1;
-            require_budget("admission object visits", visits, MAX_ADMISSION_VISITS)?;
+            self.admission_visits.charge(1)?;
             // A durable admission row is only written by `insert_admissions`
             // after this same closure validation (including product context)
             // succeeded in its batch, and nothing deletes admissions or CAS
@@ -74,60 +74,10 @@ impl CompositeAdmissionResolver<'_> {
                 return Err(admission_rejected(&object_id));
             }
             let dependencies = admission_dependencies(&object);
-            let edge_visits = self
-                .admission_edge_visits
-                .fetch_add(dependencies.len(), Ordering::Relaxed)
-                .saturating_add(dependencies.len());
-            require_budget(
-                "admission edge visits",
-                edge_visits,
-                MAX_ADMISSION_EDGE_VISITS,
-            )?;
+            self.admission_edge_visits.charge(dependencies.len())?;
             pending.extend(dependencies);
             if let CanonicalObject::Tree(tree) = &*object {
-                let file_ids: Vec<_> = tree
-                    .entries()
-                    .iter()
-                    .filter_map(|entry| entry.target().file_id())
-                    .collect();
-                let edge_visits = self
-                    .admission_edge_visits
-                    .fetch_add(file_ids.len(), Ordering::Relaxed)
-                    .saturating_add(file_ids.len());
-                require_budget(
-                    "admission edge visits",
-                    edge_visits,
-                    MAX_ADMISSION_EDGE_VISITS,
-                )?;
-                // Each lock once per Tree, not once per File.
-                let mut open = Vec::new();
-                {
-                    let closed_files = self.durably_closed_files.lock().ok();
-                    let closed_here = closed_files.as_ref().and_then(|closed| closed.get(space));
-                    let charged_files = self.charged_files.lock().ok();
-                    let charged_here = charged_files
-                        .as_ref()
-                        .and_then(|charged| charged.get(space));
-                    for file_id in file_ids {
-                        let closed = !self.manifests_by_file.contains_key(file_id)
-                            && closed_here.is_some_and(|closed| closed.contains(file_id));
-                        if !closed {
-                            open.push(file_id);
-                            continue;
-                        }
-                        let charged = charged_here.is_some_and(|charged| charged.contains(file_id));
-                        if !charged && visited_files.insert(file_id.clone()) {
-                            let visits = self.admission_visits.fetch_add(1, Ordering::Relaxed) + 1;
-                            require_budget(
-                                "admission object visits",
-                                visits,
-                                MAX_ADMISSION_VISITS,
-                            )?;
-                            crate::perf::count("admission.durable_closed", 1);
-                        }
-                    }
-                }
-                for file_id in open {
+                for file_id in self.files_to_close(space, tree, &mut visited_files)? {
                     let manifest = self
                         .admissible_manifest_for_file(file_id, space)?
                         .ok_or_else(|| admission_rejected(&object_id))?;
@@ -145,6 +95,39 @@ impl CompositeAdmissionResolver<'_> {
                 .extend(visited_files);
         }
         Ok(())
+    }
+
+    /// The Files of `tree` no durable admission closes in `space`. The others
+    /// are charged once each, as a visit.
+    fn files_to_close<'t>(
+        &self,
+        space: &SpaceId,
+        tree: &'t Tree,
+        visited: &mut HashSet<FileId>,
+    ) -> Result<Vec<&'t FileId>> {
+        let mut files: Vec<_> = tree
+            .entries()
+            .iter()
+            .filter_map(|entry| entry.target().file_id())
+            .collect();
+        self.admission_edge_visits.charge(files.len())?;
+        // Each lock once per Tree, not once per File.
+        let closed = self.durably_closed_files.lock().ok();
+        let closed = closed.as_ref().and_then(|closed| closed.get(space));
+        let charged = self.charged_files.lock().ok();
+        let charged = charged.as_ref().and_then(|charged| charged.get(space));
+        let mut visits = 0;
+        files.retain(|file| {
+            let open = self.manifests_by_file.contains_key(*file)
+                || !closed.is_some_and(|closed| closed.contains(*file));
+            if !open && !charged.is_some_and(|charged| charged.contains(*file)) {
+                visits += usize::from(visited.insert((*file).clone()));
+            }
+            open
+        });
+        crate::perf::count("admission.durable_closed", visits as u64);
+        self.admission_visits.charge(visits)?;
+        Ok(files)
     }
 }
 

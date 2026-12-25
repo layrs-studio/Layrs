@@ -1,6 +1,63 @@
 //! The whole history a batch rests on, loaded and checked again.
 use super::*;
 
+/// The Steps and Operations behind a batch, all of them.
+pub(super) struct CompleteHistory {
+    pub(super) steps: StepDag,
+    /// Their positions in a topological order, parents first.
+    pub(super) step_ranks: BTreeMap<StepId, usize>,
+    /// The durable Operations below the current heads of their Spaces.
+    pub(super) published: OperationDag,
+    /// The Steps below each Step asked about.
+    pub(super) ancestors: Mutex<BTreeMap<StepId, BTreeSet<StepId>>>,
+    /// The Steps each observed Operation results in.
+    pub(super) results: Mutex<BTreeMap<OperationId, BTreeSet<StepId>>>,
+}
+
+impl CompleteHistory {
+    pub(super) fn load(
+        reader: &dyn ScmReader,
+        batch: &WriteBatch,
+        durable_heads: &BTreeMap<SpaceId, Vec<OperationId>>,
+    ) -> Result<Self> {
+        let steps = load_step_closure(reader, batch)?;
+        // Its structure is checked on every durable ancestor and new Operation,
+        // published or passive. What may be published is another question,
+        // asked of the Operations below the current heads only: an imported
+        // branch is not a head, and a passive Operation may follow the one this
+        // batch publishes.
+        let operations = load_operation_closure(reader, batch, durable_heads)?;
+        let published = load_durable_frontier_closure(reader, durable_heads)?;
+        let steps = StepDag::from_steps(steps.values()).map_err(graph_corruption)?;
+        let order = steps.topological().map_err(graph_corruption)?;
+        let published = OperationDag::from_history(published.values()).map_err(graph_corruption)?;
+        validate_global_operation_history(&operations)?;
+        Ok(Self {
+            steps,
+            step_ranks: (0..).zip(order).map(|(rank, id)| (id, rank)).collect(),
+            published,
+            ancestors: Mutex::default(),
+            results: Mutex::default(),
+        })
+    }
+
+    /// The heads of its Space once `operation` is published over the durable
+    /// `heads`, or why it cannot be.
+    pub(super) fn publish(
+        &self,
+        operation: &Operation,
+        heads: &[OperationId],
+    ) -> std::result::Result<Vec<OperationId>, String> {
+        let mut candidate = self.published.clone();
+        let inserted = match operation.kind() {
+            OperationKind::IntegrateOperations => candidate.insert_integration(operation, heads),
+            _ => candidate.insert_batch([operation]),
+        };
+        inserted.map_err(|error| error.to_string())?;
+        Ok(candidate.heads_in_space(operation.space_id()))
+    }
+}
+
 /// The complete resolver's bounds on the history it loads. Debug builds lower
 /// them with `LAYRS_TEST_HISTORY_LIMIT`, so tests reach histories beyond them
 /// (where only the bounded resolver can admit) in a few dozen Steps.
@@ -28,10 +85,7 @@ fn history_edges() -> usize {
     history_limit(MAX_GRAPH_EDGES)
 }
 
-pub(super) fn load_step_closure(
-    reader: &dyn ScmReader,
-    batch: &WriteBatch,
-) -> Result<BTreeMap<StepId, Step>> {
+fn load_step_closure(reader: &dyn ScmReader, batch: &WriteBatch) -> Result<BTreeMap<StepId, Step>> {
     let mut steps: BTreeMap<_, _> = batch
         .canonical_objects()
         .iter()
@@ -110,7 +164,7 @@ pub(super) fn load_step_closure(
     Ok(steps)
 }
 
-pub(super) fn load_operation_closure(
+fn load_operation_closure(
     reader: &dyn ScmReader,
     batch: &WriteBatch,
     durable_heads: &BTreeMap<SpaceId, Vec<OperationId>>,
@@ -175,7 +229,7 @@ pub(super) fn load_operation_closure(
 /// Batch entities are intentionally invisible here: a durable Operation that
 /// is referenced only by an imported historical branch is not a current head
 /// and must never enter publication-frontier calculation.
-pub(super) fn load_durable_frontier_closure(
+fn load_durable_frontier_closure(
     reader: &dyn ScmReader,
     durable_heads: &BTreeMap<SpaceId, Vec<OperationId>>,
 ) -> Result<BTreeMap<OperationId, Operation>> {
@@ -260,9 +314,7 @@ pub(super) fn load_durable_frontier_closure(
 /// Validates the combined immutable history without assigning current-head
 /// meaning to its graph tips. Integrations are structural multi-parent nodes
 /// here; their exact frontier semantics belong exclusively to publication.
-pub(super) fn validate_global_operation_history(
-    operations: &BTreeMap<OperationId, Operation>,
-) -> Result<()> {
+fn validate_global_operation_history(operations: &BTreeMap<OperationId, Operation>) -> Result<()> {
     let mut initializers = BTreeMap::<SpaceId, OperationId>::new();
     let mut indegrees = BTreeMap::<OperationId, usize>::new();
     let mut children = BTreeMap::<OperationId, BTreeSet<OperationId>>::new();
@@ -355,14 +407,4 @@ pub(super) fn validate_global_operation_history(
         )));
     }
     Ok(())
-}
-
-pub(super) fn build_operation_dag(
-    operations: &BTreeMap<OperationId, Operation>,
-) -> Result<OperationDag> {
-    OperationDag::from_history(operations.values()).map_err(graph_corruption)
-}
-
-pub(super) fn is_strictly_sorted<T: Ord>(values: &[T]) -> bool {
-    values.windows(2).all(|pair| pair[0] < pair[1])
 }

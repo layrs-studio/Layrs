@@ -104,7 +104,7 @@ impl CompositeAdmissionResolver<'_> {
     /// again (`validate_repository_view_admission_beside`). The complete
     /// resolver checks every part.
     pub(super) fn replaced_view(&self, view: &RepositoryView) -> Result<Option<RepositoryView>> {
-        if !self.bounded {
+        if matches!(self.history, History::Complete(_)) {
             return Ok(None);
         }
         let Some(previous) = self

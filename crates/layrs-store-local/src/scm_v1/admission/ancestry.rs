@@ -1,97 +1,39 @@
 //! Which Steps lie below which, and below the heads an Operation results in.
+//!
+//! Over a bounded history, a Step the batch introduces is never below a durable
+//! one: only the new Steps are walked to find it. Every walk is charged.
 use super::*;
+use bounded::{Below, BoundedHistory, ResultWalk};
+use complete::CompleteHistory;
+use std::sync::Arc;
 
-/// The new Steps below a new Step, and the durable Steps they rest on.
-pub(super) type NewBelow = (HashSet<StepId>, Vec<StepId>);
-
-/// The Steps one Operation's observations reached from its resulting
-/// heads, and those still to walk.
-pub(super) type ObservationWalk = (HashSet<StepId>, Vec<StepId>);
+fn poisoned() -> StoreError {
+    StoreError::Backend {
+        message: "Step ancestry poisoned".into(),
+    }
+}
 
 impl CompositeAdmissionResolver<'_> {
+    /// Whether `step` is a head of the View `operation` results in, or below
+    /// one.
     pub(super) fn operation_reaches_step_result(
         &self,
         operation: &OperationId,
         step: &StepId,
     ) -> Result<bool> {
-        if let Some(result) = self
-            .operation_step_closures
-            .lock()
-            .ok()
-            .and_then(|cache| cache.get(operation).map(|closure| closure.contains(step)))
-        {
-            return Ok(result);
-        }
-        let overlay = match self.overlay_entity("Operation", operation.as_str()) {
-            Some(EntityRecord::Operation(value)) => Some(value.clone()),
-            _ => None,
-        };
-        let operation_value = match overlay {
-            Some(value) => Some(value),
-            None => self.reader.get_operation(operation)?,
-        };
-        let Some(operation_value) = operation_value else {
+        let Some(value) = self.operation(operation)? else {
             return Ok(false);
         };
-        let Some(view) = self.view(operation_value.resulting_view_id())? else {
+        let Some(view) = self.view(value.resulting_view_id())? else {
             return Ok(false);
         };
         let heads = view.layer_heads().iter().flat_map(|heads| heads.step_ids());
-        if self.bounded {
-            return self.bounded_operation_reaches(
-                operation_value.resulting_view_id(),
-                heads,
-                step,
-            );
-        }
-        if heads.clone().all(|head| self.step_dag.contains(head)) {
-            // Observations share the Operation's immutable resulting View. Walk
-            // its union closure once, rather than charging every observation x
-            // head pair. Both cached relations and graph work stay bounded.
-            let query = self.ancestor_queries.fetch_add(1, Ordering::Relaxed) + 1;
-            require_budget("ancestor queries", query, MAX_ANCESTOR_QUERIES)?;
-            let mut closure = BTreeSet::new();
-            let mut pending: Vec<_> = heads.cloned().collect();
-            while let Some(id) = pending.pop() {
-                if !closure.insert(id.clone()) {
-                    continue;
-                }
-                let relations = self.ancestor_relations.fetch_add(1, Ordering::Relaxed) + 1;
-                require_budget("ancestor relations", relations, MAX_ANCESTOR_RELATIONS)?;
-                pending.extend(self.step_dag.parents(&id).map_err(graph_corruption)?);
-            }
-            let result = closure.contains(step);
-            if let Ok(mut cache) = self.operation_step_closures.lock() {
-                cache.insert(operation.clone(), closure);
-            }
-            return Ok(result);
-        }
-        // A capture observes its own new head: equality first, ancestry only
-        // when no head is the Step.
-        if view
-            .layer_heads()
-            .iter()
-            .flat_map(|heads| heads.step_ids())
-            .any(|head| head == step)
-        {
-            return Ok(true);
-        }
-        for head in view.layer_heads().iter().flat_map(|heads| heads.step_ids()) {
-            if self.is_step_ancestor_result(step, head)? {
-                return Ok(true);
+        match &self.history {
+            History::Bounded(history) => self.view_reaches(history, view.id(), heads, step),
+            History::Complete(history) => {
+                self.operation_reaches_loaded(history, operation, heads, step)
             }
         }
-        Ok(false)
-    }
-
-    /// Whether the topological order of the Steps held here already rules out
-    /// `ancestor`, without a walk.
-    pub(super) fn ranked_apart(&self, ancestor: &StepId, descendant: &StepId) -> bool {
-        let rank = |id| match self.bounded {
-            true => self.new_step_ranks.get(id),
-            false => self.step_ranks.get(id),
-        };
-        matches!((rank(ancestor), rank(descendant)), (Some(a), Some(d)) if a >= d)
     }
 
     pub(super) fn is_step_ancestor_result(
@@ -113,39 +55,10 @@ impl CompositeAdmissionResolver<'_> {
         {
             return Ok(value);
         }
-        let query = self.ancestor_queries.fetch_add(1, Ordering::Relaxed) + 1;
-        require_budget("ancestor queries", query, MAX_ANCESTOR_QUERIES)?;
-        let value = if self.bounded {
-            self.bounded_is_step_ancestor(ancestor, descendant)?
-        } else if self.step_ranks.contains_key(ancestor) && self.step_ranks.contains_key(descendant)
-        {
-            if let Some(value) = self
-                .ancestor_sets
-                .lock()
-                .ok()
-                .and_then(|cache| cache.get(descendant).map(|set| set.contains(ancestor)))
-            {
-                value
-            } else {
-                let ancestors: BTreeSet<_> = self
-                    .step_dag
-                    .ancestors(descendant)
-                    .map_err(graph_corruption)?
-                    .into_iter()
-                    .collect();
-                let relations = self
-                    .ancestor_relations
-                    .fetch_add(ancestors.len(), Ordering::Relaxed)
-                    .saturating_add(ancestors.len());
-                require_budget("ancestor relations", relations, MAX_ANCESTOR_RELATIONS)?;
-                let value = ancestors.contains(ancestor);
-                if let Ok(mut cache) = self.ancestor_sets.lock() {
-                    cache.insert(descendant.clone(), ancestors);
-                }
-                value
-            }
-        } else {
-            self.reader.is_step_ancestor(ancestor, descendant)?
+        self.ancestor_queries.charge(1)?;
+        let value = match &self.history {
+            History::Bounded(history) => self.is_below(history, ancestor, descendant)?,
+            History::Complete(history) => self.is_loaded_below(history, ancestor, descendant)?,
         };
         if let Ok(mut cache) = self.ancestor_cache.lock() {
             cache.insert(key, value);
@@ -153,87 +66,150 @@ impl CompositeAdmissionResolver<'_> {
         Ok(value)
     }
 
-    /// Ancestry without the Step DAG: a Step this batch introduces is never an
-    /// ancestor of a durable one; otherwise the new Steps below the descendant
-    /// (found once per descendant) and the durable history they rest on are
-    /// walked, every Step visited charged to the ancestor relations budget.
-    pub(super) fn bounded_is_step_ancestor(
+    /// Whether the topological order of the Steps held here already rules out
+    /// `ancestor`, without a walk.
+    fn ranked_apart(&self, ancestor: &StepId, descendant: &StepId) -> bool {
+        let rank = |id| match &self.history {
+            History::Bounded(history) => history.step_ranks.get(id),
+            History::Complete(history) => history.step_ranks.get(id),
+        };
+        matches!((rank(ancestor), rank(descendant)), (Some(a), Some(d)) if a >= d)
+    }
+
+    /// The observations of an Operation share its resulting View: the Steps
+    /// below its heads are found once, not once per observation and head.
+    fn operation_reaches_loaded<'h>(
         &self,
+        history: &CompleteHistory,
+        operation: &OperationId,
+        mut heads: impl Iterator<Item = &'h StepId> + Clone,
+        step: &StepId,
+    ) -> Result<bool> {
+        if !heads.clone().all(|head| history.steps.contains(head)) {
+            // A capture observes its own new head: equality first, ancestry
+            // only when no head is the Step.
+            if heads.clone().any(|head| head == step) {
+                return Ok(true);
+            }
+            return heads.try_fold(false, |found, head| {
+                Ok(found || self.is_step_ancestor_result(step, head)?)
+            });
+        }
+        let mut results = history.results.lock().map_err(|_| poisoned())?;
+        if let Some(reached) = results.get(operation) {
+            return Ok(reached.contains(step));
+        }
+        self.ancestor_queries.charge(1)?;
+        let mut reached = BTreeSet::new();
+        let mut pending: Vec<_> = heads.cloned().collect();
+        while let Some(id) = pending.pop() {
+            if !reached.insert(id.clone()) {
+                continue;
+            }
+            self.ancestor_relations.charge(1)?;
+            pending.extend(history.steps.parents(&id).map_err(graph_corruption)?);
+        }
+        let found = reached.contains(step);
+        results.insert(operation.clone(), reached);
+        Ok(found)
+    }
+
+    fn is_loaded_below(
+        &self,
+        history: &CompleteHistory,
+        ancestor: &StepId,
+        descendant: &StepId,
+    ) -> Result<bool> {
+        if !history.steps.contains(ancestor) || !history.steps.contains(descendant) {
+            return self.reader.is_step_ancestor(ancestor, descendant);
+        }
+        let mut known = history.ancestors.lock().map_err(|_| poisoned())?;
+        if let Some(ancestors) = known.get(descendant) {
+            return Ok(ancestors.contains(ancestor));
+        }
+        let ancestors = history
+            .steps
+            .ancestors(descendant)
+            .map_err(graph_corruption)?;
+        self.ancestor_relations.charge(ancestors.len())?;
+        let ancestors: BTreeSet<_> = ancestors.into_iter().collect();
+        let found = ancestors.contains(ancestor);
+        known.insert(descendant.clone(), ancestors);
+        Ok(found)
+    }
+
+    fn is_below(
+        &self,
+        history: &BoundedHistory,
         ancestor: &StepId,
         descendant: &StepId,
     ) -> Result<bool> {
         if ancestor == descendant {
             return Ok(false);
         }
-        let new_ancestor = self.new_steps.contains_key(ancestor);
-        if !self.new_steps.contains_key(descendant) {
+        let new_ancestor = history.steps.contains_key(ancestor);
+        if !history.steps.contains_key(descendant) {
             return if new_ancestor {
                 Ok(false)
             } else {
                 self.durable_reaches(ancestor, [descendant.clone()])
             };
         }
-        let below = self.new_below(descendant)?;
+        let below = self.below(history, descendant)?;
         if new_ancestor {
-            return Ok(below.0.contains(ancestor));
+            return Ok(below.new.contains(ancestor));
         }
-        // A durable ancestor: one of the durable Steps the new ones rest on,
-        // or below them.
-        if below.1.contains(ancestor) {
+        if below.durable.contains(ancestor) {
             return Ok(true);
         }
-        self.durable_reaches(ancestor, below.1.iter().cloned())
+        self.durable_reaches(ancestor, below.durable.iter().cloned())
     }
 
-    /// The new Steps below the new Step `descendant`, and the durable Steps
-    /// they rest on: walked once per descendant, each new Step charged.
-    pub(super) fn new_below(&self, descendant: &StepId) -> Result<std::sync::Arc<NewBelow>> {
-        let poisoned = || StoreError::Backend {
-            message: "new Step ancestry poisoned".into(),
-        };
-        if let Some(found) = self
-            .new_below
+    /// What the new Step `descendant` rests on, found once.
+    fn below(&self, history: &BoundedHistory, descendant: &StepId) -> Result<Arc<Below>> {
+        if let Some(found) = history
+            .below
             .lock()
             .map_err(|_| poisoned())?
             .get(descendant)
         {
-            return Ok(std::sync::Arc::clone(found));
+            return Ok(Arc::clone(found));
         }
-        let mut new = HashSet::new();
-        let mut durable = Vec::new();
+        let mut below = Below {
+            new: HashSet::new(),
+            durable: Vec::new(),
+        };
         let mut seen = HashSet::new();
         let mut pending = vec![descendant];
         while let Some(id) = pending.pop() {
-            let relations = self.ancestor_relations.fetch_add(1, Ordering::Relaxed) + 1;
-            require_budget("ancestor relations", relations, MAX_ANCESTOR_RELATIONS)?;
-            let Some(step) = self.new_steps.get(id) else {
+            self.ancestor_relations.charge(1)?;
+            let Some(step) = history.steps.get(id) else {
                 continue;
             };
             for parent in step.parent_step_ids() {
                 if !seen.insert(parent) {
                     continue;
                 }
-                if self.new_steps.contains_key(parent) {
-                    new.insert(parent.clone());
+                if history.steps.contains_key(parent) {
+                    below.new.insert(parent.clone());
                     pending.push(parent);
                 } else {
-                    durable.push(parent.clone());
+                    below.durable.push(parent.clone());
                 }
             }
         }
-        let found = std::sync::Arc::new((new, durable));
-        self.new_below
+        let below = Arc::new(below);
+        history
+            .below
             .lock()
             .map_err(|_| poisoned())?
-            .insert(descendant.clone(), std::sync::Arc::clone(&found));
-        Ok(found)
+            .insert(descendant.clone(), Arc::clone(&below));
+        Ok(below)
     }
 
     /// Whether the durable `ancestor` is strictly below one of the durable
-    /// Steps `from`: one walk of durable history shared by all of them, each
-    /// Step visited charged to the ancestor relations budget. A Step it cannot
-    /// read is corruption.
-    pub(super) fn durable_reaches(
+    /// Steps `from`: one walk shared by all of them.
+    fn durable_reaches(
         &self,
         ancestor: &StepId,
         from: impl IntoIterator<Item = StepId>,
@@ -256,11 +232,10 @@ impl CompositeAdmissionResolver<'_> {
         Ok(false)
     }
 
-    /// The parents of a Step of the batch or the Store, a visit charged to the
-    /// ancestor relations budget. A Step it cannot read is corruption.
+    /// The parents of a Step of the batch or the Store, a visit charged. A Step
+    /// it cannot read is corruption.
     pub(super) fn step_parents(&self, id: &StepId) -> Result<Vec<StepId>> {
-        let relations = self.ancestor_relations.fetch_add(1, Ordering::Relaxed) + 1;
-        require_budget("ancestor relations", relations, MAX_ANCESTOR_RELATIONS)?;
+        self.ancestor_relations.charge(1)?;
         if let Some(CanonicalObject::Step(step)) =
             self.overlay_object(&StoreObjectId::Step(id.clone()))
         {
@@ -275,12 +250,12 @@ impl CompositeAdmissionResolver<'_> {
         Ok(step.parent_step_ids().to_vec())
     }
 
-    /// `operation_reaches_step` without the Step DAG: equality with a head
-    /// first, then one walk per resulting View down from its heads, shared by
-    /// all its observations and charged as the complete resolver's union
-    /// closure is.
-    pub(super) fn bounded_operation_reaches<'h>(
+    /// Whether `step` is one of the `heads` of `view` or below one. One walk
+    /// per View, shared by every Operation that results in it and every
+    /// observation of these.
+    fn view_reaches<'h>(
         &self,
+        history: &BoundedHistory,
         view: &RepositoryViewId,
         heads: impl Iterator<Item = &'h StepId> + Clone,
         step: &StepId,
@@ -288,85 +263,63 @@ impl CompositeAdmissionResolver<'_> {
         if heads.clone().any(|head| head == step) {
             return Ok(true);
         }
-        // A durable Step never leads to a new one: for a new Step, only the new
-        // Steps are walked, once per resulting View and charged.
-        if self.new_steps.contains_key(step) {
-            return Ok(self.new_reached_from(view, heads)?.contains(step));
+        if history.steps.contains_key(step) {
+            return Ok(self.new_steps_of(history, view, heads)?.contains(step));
         }
-        let mut walks = self
-            .observation_walks
-            .lock()
-            .map_err(|_| StoreError::Backend {
-                message: "observation walk poisoned".into(),
-            })?;
-        // One walk per resulting View, shared by every Operation that has it.
+        let mut walks = history.results.lock().map_err(|_| poisoned())?;
         let walk = match walks.entry(view.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let query = self.ancestor_queries.fetch_add(1, Ordering::Relaxed) + 1;
-                require_budget("ancestor queries", query, MAX_ANCESTOR_QUERIES)?;
-                entry.insert((HashSet::new(), heads.cloned().collect::<Vec<_>>()))
+                self.ancestor_queries.charge(1)?;
+                entry.insert(ResultWalk {
+                    reached: HashSet::new(),
+                    pending: heads.cloned().collect(),
+                })
             }
         };
-        let (reached, pending) = walk;
         loop {
-            if reached.contains(step) {
+            if walk.reached.contains(step) {
                 return Ok(true);
             }
-            let Some(next) = pending.pop() else {
+            let Some(next) = walk.pending.pop() else {
                 return Ok(false);
             };
-            if !reached.insert(next.clone()) {
+            if !walk.reached.insert(next.clone()) {
                 continue;
             }
-            let parents = self.step_parents(&next)?.into_iter();
-            pending.extend(parents.filter(|parent| !reached.contains(parent)));
+            for parent in self.step_parents(&next)? {
+                if !walk.reached.contains(&parent) {
+                    walk.pending.push(parent);
+                }
+            }
         }
     }
 
-    /// The new Steps a resulting View's new heads reach (themselves
-    /// included), walked once per View: one query and a relation per Step.
-    pub(super) fn new_reached_from<'h>(
+    /// The new Steps among the `heads` of `view` and below them, found once.
+    fn new_steps_of<'h>(
         &self,
+        history: &BoundedHistory,
         view: &RepositoryViewId,
         heads: impl Iterator<Item = &'h StepId>,
-    ) -> Result<std::sync::Arc<HashSet<StepId>>> {
-        let poisoned = || StoreError::Backend {
-            message: "observation walk poisoned".into(),
-        };
-        if let Some(found) = self
-            .new_observation_walks
-            .lock()
-            .map_err(|_| poisoned())?
-            .get(view)
-        {
-            return Ok(std::sync::Arc::clone(found));
+    ) -> Result<Arc<HashSet<StepId>>> {
+        let known = || history.new_results.lock().map_err(|_| poisoned());
+        if let Some(found) = known()?.get(view) {
+            return Ok(Arc::clone(found));
         }
-        let query = self.ancestor_queries.fetch_add(1, Ordering::Relaxed) + 1;
-        require_budget("ancestor queries", query, MAX_ANCESTOR_QUERIES)?;
+        self.ancestor_queries.charge(1)?;
         let mut reached = HashSet::new();
-        let mut pending: Vec<&StepId> = heads
-            .filter(|head| self.new_steps.contains_key(*head))
-            .collect();
+        let mut pending: Vec<&StepId> = heads.collect();
         while let Some(id) = pending.pop() {
-            if !reached.insert(id.clone()) {
+            let Some(step) = history.steps.get(id) else {
                 continue;
-            }
-            let relations = self.ancestor_relations.fetch_add(1, Ordering::Relaxed) + 1;
-            require_budget("ancestor relations", relations, MAX_ANCESTOR_RELATIONS)?;
-            if let Some(step) = self.new_steps.get(id) {
-                pending.extend(
-                    step.parent_step_ids()
-                        .iter()
-                        .filter(|parent| self.new_steps.contains_key(*parent)),
-                );
+            };
+            if reached.insert(id.clone()) {
+                self.ancestor_relations.charge(1)?;
+                pending.extend(step.parent_step_ids());
             }
         }
-        let found = std::sync::Arc::new(reached);
-        self.new_observation_walks
-            .lock()
-            .map_err(|_| poisoned())?
-            .insert(view.clone(), std::sync::Arc::clone(&found));
-        Ok(found)
+        let reached = Arc::new(reached);
+        known()?.insert(view.clone(), Arc::clone(&reached));
+        Ok(reached)
     }
 }
