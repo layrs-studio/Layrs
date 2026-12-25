@@ -51,16 +51,12 @@ pub(super) fn take(args: &mut Vec<String>) -> Result<Option<ProjectionSelection>
     if paths.is_empty() && subtrees.is_empty() {
         return Ok(None);
     }
-    if args.first().is_none_or(|action| {
-        !matches!(
-            action.as_str(),
-            "clone-partial" | "partial-select" | "partial-hydrate"
-        )
-    }) {
-        return Err(CliError::usage(
-            "--include/--include-tree require remote clone-partial, partial-select or partial-hydrate",
-        ));
-    }
+    super::only_for(
+        args,
+        true,
+        &["clone-partial", "partial-select", "partial-hydrate"],
+        "--include/--include-tree require remote clone-partial, partial-select or partial-hydrate",
+    )?;
     let semantics = if cfg!(windows) {
         PathSemantics::PortableWindows
     } else {

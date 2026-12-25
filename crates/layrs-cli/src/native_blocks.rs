@@ -1,5 +1,5 @@
 use super::*;
-use crate::args::BlockChoice;
+use crate::{args::BlockChoice, input::read_bounded};
 use layrs_client_core::native_scm::BlockResolutionChoice;
 use layrs_core::scm::{ConflictId, ObjectId};
 

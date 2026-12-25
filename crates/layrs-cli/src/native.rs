@@ -1,14 +1,25 @@
 use crate::{
     args::{Cli, CliCommand},
     error::{CliError, error},
-    input::{optional, read_bounded},
+    input::optional,
     render::Rendered,
 };
-use layrs_client_core::native_scm::{CapturePlan, NativeWorkspace};
-use layrs_core::scm::{MarkerId, OperationId, OperationKind, StepId};
-use serde_json::json;
+use layrs_client_core::native_scm::{
+    CapturePlan, LocalIdentity, NativeClientError, NativeFileChange, NativeWorkspace,
+    OperationHistoryFilter, WorkspaceAction, WorkspaceState, diagnose_checkout, execute_workspace,
+};
+use layrs_core::scm::{
+    ActorId, CaptureReason, DeviceId, MarkerId, OperationId, OperationKind, StepId, Timestamp,
+};
+use layrs_store_local::scm_v1::NativeStoreOpen;
+use serde_json::{Value, json};
+use std::path::Path;
 #[path = "native_blocks.rs"]
 mod blocks;
+#[path = "native_conflicts.rs"]
+mod conflicts;
+#[path = "native_git.rs"]
+mod git;
 #[path = "native_maintenance.rs"]
 mod maintenance;
 #[path = "native_preview.rs"]
@@ -16,695 +27,536 @@ mod preview_output;
 #[path = "native_worktree.rs"]
 mod worktree;
 
-// Progress goes to stderr, preserving the machine-readable stdout envelope.
-fn bridge_progress() -> impl FnMut(&layrs_git_bridge::BridgeProgress) -> bool {
-    let mut last = None;
-    let mut phase = None;
-    move |progress| {
-        let now = std::time::Instant::now();
-        if phase != Some(progress.phase)
-            || last.is_none_or(|at: std::time::Instant| now.duration_since(at).as_millis() >= 500)
-        {
-            eprintln!(
-                "Git {:?}: {}/{}; {} objects; {} bytes",
-                progress.phase,
-                progress.completed,
-                progress.total.map_or_else(|| "?".into(), |v| v.to_string()),
-                progress.objects,
-                progress.bytes
-            );
-            last = Some(now);
-            phase = Some(progress.phase);
-        }
-        true
-    }
-}
-fn bridge_limits(seconds: u32) -> layrs_git_bridge::GitBridgeLimits {
-    layrs_git_bridge::GitBridgeLimits {
-        max_duration_ms: u64::from(seconds) * 1000,
-        ..Default::default()
-    }
-}
-fn bridge_selection(references: &[String]) -> layrs_git_bridge::ImportSelection {
-    if references.is_empty() {
-        layrs_git_bridge::ImportSelection::AllLocalReferences
-    } else {
-        layrs_git_bridge::ImportSelection::References(references.to_vec())
-    }
+/// The session a Workspace was discovered in, with the state it read.
+type Opening = Option<(NativeStoreOpen, WorkspaceState)>;
+
+/// `None` if the command needs a project and the folder has none.
+pub fn try_run(cli: &Cli) -> Option<Result<Rendered, CliError>> {
+    Some(match &cli.command {
+        CliCommand::Help => return None,
+        CliCommand::Offline(command) => crate::native_offline::run(cli, command),
+        CliCommand::Vfs(command) => crate::native_vfs::run(cli, command),
+        CliCommand::Room(command) => crate::native_room::run(cli, command),
+        CliCommand::Partial { args } => partial_command(cli, args),
+        CliCommand::Remote { args } => crate::native_remote::run(cli, args),
+        CliCommand::GitScanCache {
+            source,
+            output,
+            timeout_seconds,
+            references,
+        } => git::cache_scan(source, output, references, *timeout_seconds),
+        CliCommand::GitImport {
+            source,
+            dry_run: true,
+            timeout_seconds,
+            references,
+        } => git::scan(source, references, *timeout_seconds)
+            .map(|plan| git::dry_run(&plan, "commits")),
+        CliCommand::GitImportCache {
+            checkpoint,
+            digest,
+            dry_run: true,
+            timeout_seconds,
+        } => git::resume(checkpoint, digest, *timeout_seconds)
+            .map(|plan| git::dry_run(&plan, "cached commits")),
+        command => return run_in_folder(cli, command),
+    })
 }
 
-pub fn try_run(cli: &Cli) -> Option<Result<Rendered, CliError>> {
-    if let CliCommand::Offline(command) = &cli.command {
-        return Some(crate::native_offline::run(cli, command));
-    }
-    if let CliCommand::Vfs(command) = &cli.command {
-        return Some(crate::native_vfs::run(cli, command));
-    }
-    if let CliCommand::Room(command) = &cli.command {
-        return Some(crate::native_room::run(cli, command));
-    }
-    if let CliCommand::Partial { args } = &cli.command {
-        return Some(partial_command(cli, args));
-    }
-    if let CliCommand::Remote { args } = &cli.command {
-        return Some(crate::native_remote::run(cli, args));
-    }
-    if let CliCommand::GitScanCache {
-        source,
-        output,
-        timeout_seconds,
-        references,
-    } = &cli.command
-    {
-        return Some((|| {
-            let checkpoint = layrs_git_bridge::prepare_git_scan_checkpoint(
-                source,
-                output,
-                &bridge_selection(references),
-                bridge_limits(*timeout_seconds),
-                &mut bridge_progress(),
-            )
-            .map_err(error)?;
-            Ok(Rendered {
-                human: format!(
-                    "Cached {} commits at {}\nPin: {}\nThe cache contains the selected history; protect it like the source repository.",
-                    checkpoint.commits,
-                    checkpoint.path.display(),
-                    checkpoint.digest
-                ),
-                data: json!({"checkpoint":checkpoint}),
-            })
-        })());
-    }
-    if let CliCommand::GitImportCache {
-        checkpoint,
-        digest,
-        dry_run: true,
-        timeout_seconds,
-    } = &cli.command
-    {
-        return Some((|| {
-            let plan = layrs_git_bridge::resume_git_scan_checkpoint(
-                checkpoint,
-                digest,
-                bridge_limits(*timeout_seconds),
-                &mut bridge_progress(),
-            )
-            .map_err(error)?;
-            Ok(Rendered {
-                human: format!(
-                    "{} cached commits, {} references\n{}",
-                    plan.report().commits.len(),
-                    plan.report().references.len(),
-                    plan.report().warnings.join("\n")
-                ),
-                data: json!({"dryRun":true,"report":plan.report()}),
-            })
-        })());
-    }
-    if let CliCommand::GitImport {
-        source,
-        dry_run: true,
-        timeout_seconds,
-        references,
-    } = &cli.command
-    {
-        return Some((|| {
-            let plan = layrs_git_bridge::scan_git_selected_with_progress(
-                source,
-                &bridge_selection(references),
-                bridge_limits(*timeout_seconds),
-                &mut bridge_progress(),
-            )
-            .map_err(error)?;
-            Ok(Rendered {
-                human: format!(
-                    "{} commits, {} references\n{}",
-                    plan.report().commits.len(),
-                    plan.report().references.len(),
-                    plan.report().warnings.join("\n")
-                ),
-                data: json!({"dryRun":true,"report":plan.report()}),
-            })
-        })());
-    }
-    if matches!(cli.command, CliCommand::Help) {
-        return None;
-    }
+fn run_in_folder(cli: &Cli, command: &CliCommand) -> Option<Result<Rendered, CliError>> {
     let root = match cli.root() {
         Ok(root) => root,
         Err(e) => return Some(Err(e)),
     };
-    if let CliCommand::Init { name, path } = &cli.command {
-        return Some((|| {
-            crate::native_vfs::refuse_ordinary_workspace(path.as_ref().unwrap_or(&root))?;
-            let workspace =
-                NativeWorkspace::initialize(path.as_ref().unwrap_or(&root), name).map_err(error)?;
-            let state = workspace.state().map_err(error)?;
-            Ok(Rendered {
-                human: format!(
-                    "Initialized {} at {}",
-                    state.space.name(),
-                    state.worktree.checkout_root()
-                ),
-                data: json!({"spaceId":state.space.id(),"worktreeId":state.worktree.id(),"path":state.worktree.checkout_root(),"state":state}),
-            })
-        })());
+    if let CliCommand::Init { name, path } = command {
+        return Some(init(path.as_ref().unwrap_or(&root), name));
     }
     if let Err(error) = crate::native_vfs::refuse_ordinary_workspace(&root) {
         return Some(Err(error));
     }
-    if matches!(cli.command, CliCommand::Doctor) {
-        return Some((|| {
-            let data = layrs_client_core::native_scm::diagnose_checkout(&root).map_err(error)?;
-            let human = format!(
-                "Integrity: {}. {} objects, {} rows checked.\n{}",
-                if data["clean"] == true && data["complete"] == true {
-                    "clean"
-                } else {
-                    "needs attention"
-                },
-                data["checkedObjects"],
-                data["checkedRows"],
-                serde_json::to_string_pretty(&data["findings"]).map_err(error)?
-            );
-            Ok(Rendered { human, data })
-        })());
+    match command {
+        CliCommand::Doctor => return Some(doctor(&root)),
+        CliCommand::Worktree(command) => return Some(worktree::run(&root, command)),
+        // Maintenance must run before opening a Store fenced by an interrupted
+        // compaction.
+        CliCommand::Compact { resume } => return Some(maintenance::compact(&root, *resume)),
+        _ => {}
     }
-    if let CliCommand::Worktree(command) = &cli.command {
-        return Some(worktree::run(&root, command));
+    match discover(&root, command) {
+        Ok((workspace, opening)) => Some(run_in_workspace(&workspace, opening, command)),
+        Err(NativeClientError::Missing("checkout .layrs directory")) => None,
+        Err(e) => Some(Err(error(e))),
     }
-    // Maintenance must run before opening a Store fenced by an interrupted
-    // compaction.
-    if let CliCommand::Compact { resume } = &cli.command {
-        return Some(maintenance::compact(&root, *resume));
-    }
-    // Shared discovery validates both a primary Store and a secondary file
-    // locator, including its registered root and filesystem identity.
+}
+
+fn init(root: &Path, name: &str) -> Result<Rendered, CliError> {
+    crate::native_vfs::refuse_ordinary_workspace(root)?;
+    let workspace = NativeWorkspace::initialize(root, name).map_err(error)?;
+    let state = workspace.state().map_err(error)?;
+    Ok(Rendered {
+        human: format!(
+            "Initialized {} at {}",
+            state.space.name(),
+            state.worktree.checkout_root()
+        ),
+        data: json!({"spaceId":state.space.id(),"worktreeId":state.worktree.id(),"path":state.worktree.checkout_root(),"state":state}),
+    })
+}
+
+fn doctor(root: &Path) -> Result<Rendered, CliError> {
+    let data = diagnose_checkout(root).map_err(error)?;
+    let human = format!(
+        "Integrity: {}. {} objects, {} rows checked.\n{}",
+        if data["clean"] == true && data["complete"] == true {
+            "clean"
+        } else {
+            "needs attention"
+        },
+        data["checkedObjects"],
+        data["checkedRows"],
+        serde_json::to_string_pretty(&data["findings"]).map_err(error)?
+    );
+    Ok(Rendered { human, data })
+}
+
+/// Shared discovery validates both a primary Store and a secondary file
+/// locator, including its registered root and filesystem identity.
+///
+/// `status` is read-only: it continues in the session discovery opened, and so
+/// do the reads a `step` makes before reading the folder (it releases the
+/// session before its scan and its write), and every query, whose Workspace
+/// holds that session. Any other command releases it at once (it may write).
+fn discover(
+    root: &Path,
+    command: &CliCommand,
+) -> Result<(NativeWorkspace, Opening), NativeClientError> {
     // A `step` reads its base projection first: its Store's catalog loads
     // while the Workspace is discovered.
-    if matches!(cli.command, CliCommand::Step { .. }) {
+    if matches!(command, CliCommand::Step { .. }) {
         layrs_store_local::scm_v1::request_catalog_warmup();
     }
-    let discover_span = layrs_store_local::perf::span("cli.discover");
-    // `status` is read-only: it continues in the session discovery opened,
-    // and so do the reads a `step` makes before reading the folder (it
-    // releases the session before its scan and its write), and every query
-    // below, whose Workspace holds that session. Any other command releases
-    // it at once (it may write).
-    let discovered = NativeWorkspace::discover_session(&root).map(|(workspace, store, state)| {
-        let opening = match &cli.command {
-            CliCommand::Status { .. } | CliCommand::Step { full: false } => Some((store, state)),
-            CliCommand::Timeline { .. }
-            | CliCommand::Layers
-            | CliCommand::Markers
-            | CliCommand::Releases
-            | CliCommand::History { .. }
-            | CliCommand::OperationHistory { .. }
-            | CliCommand::LocalIdentity { actor: None, .. }
-            | CliCommand::Diff { .. }
-            | CliCommand::Rewrite { preview: true, .. } => {
-                workspace.adopt_session(store);
-                None
-            }
-            _ => None,
-        };
-        (workspace, opening)
-    });
-    drop(discover_span);
-    let (workspace, mut opening) = match discovered {
-        Ok(discovered) => discovered,
-        Err(layrs_client_core::native_scm::NativeClientError::Missing(
-            "checkout .layrs directory",
-        )) => return None,
-        Err(e) => return Some(Err(error(e))),
-    };
-    Some((|| {
-        if matches!(cli.command, CliCommand::Maintenance) {
-            return maintenance::maintain(workspace.store_root());
+    let _span = layrs_store_local::perf::span("cli.discover");
+    let (workspace, store, state) = NativeWorkspace::discover_session(root)?;
+    let opening = match command {
+        CliCommand::Status { .. } | CliCommand::Step { full: false } => Some((store, state)),
+        CliCommand::Timeline { .. }
+        | CliCommand::Layers
+        | CliCommand::Markers
+        | CliCommand::Releases
+        | CliCommand::History { .. }
+        | CliCommand::OperationHistory { .. }
+        | CliCommand::LocalIdentity { actor: None, .. }
+        | CliCommand::Diff { .. }
+        | CliCommand::Rewrite { preview: true, .. } => {
+            workspace.adopt_session(store);
+            None
         }
-        if let CliCommand::Diff {
+        _ => None,
+    };
+    Ok((workspace, opening))
+}
+
+fn run_in_workspace(
+    workspace: &NativeWorkspace,
+    opening: Opening,
+    command: &CliCommand,
+) -> Result<Rendered, CliError> {
+    match command {
+        CliCommand::Maintenance => return maintenance::maintain(workspace.store_root()),
+        CliCommand::Diff {
             step_id,
             stat,
             name_only,
             window,
             ..
-        } = &cli.command
-        {
-            let mut changes = match step_id {
-                Some(id) => workspace.step_diff(
-                    &workspace.resolve_step_name(id).map_err(error)?.step_id,
-                    None,
-                ),
+        } => {
+            let changes = match step_id {
+                Some(id) => {
+                    let step = workspace.resolve_step_name(id).map_err(error)?.step_id;
+                    workspace.step_diff(&step, None)
+                }
                 None => workspace.working_diff(),
             }
             .map_err(error)?;
-            let mut human = String::new();
-            for change in &mut changes {
-                if *name_only {
-                    human.push_str(&format!("{}\n", change.path));
-                    continue;
-                }
-                human.push_str(&format!(
-                    "{} {} ({} → {} bytes)\n",
-                    change.status,
-                    change.path,
-                    change
-                        .before_bytes
-                        .map_or("absent".into(), |n| n.to_string()),
-                    change
-                        .after_bytes
-                        .map_or("absent".into(), |n| n.to_string())
-                ));
-                if !stat {
-                    if let Some(lines) = &change.text_diff {
-                        for line in lines
-                            .iter()
-                            .skip(window.as_ref().map_or(0, |w| w.start as usize))
-                            .take(window.as_ref().map_or(usize::MAX, |w| w.limit as usize))
-                        {
-                            human.push_str(match line.op {
-                                "insert" => "+",
-                                "delete" => "-",
-                                _ => " ",
-                            });
-                            human.push_str(&line.text);
-                            if !line.text.ends_with('\n') {
-                                human.push_str("\n\\ No newline at end of file\n");
-                            }
-                        }
-                    } else if change.binary {
-                        human.push_str("Binary content changed\n");
-                    } else if change.text_omitted {
-                        human.push_str("Text preview exceeds display limits\n");
-                    }
-                }
-            }
-            if human.is_empty() {
-                human = "No changes.".into();
-            }
+            let lines = window.as_ref().map_or((0, usize::MAX), |window| {
+                (window.start as usize, window.limit as usize)
+            });
             return Ok(Rendered {
-                human,
+                human: diff_text(&changes, *name_only, (!stat).then_some(lines)),
                 data: json!({"changes":changes}),
             });
         }
-        let data = match &cli.command {
-            CliCommand::ResolveBlock { .. } => blocks::execute(&workspace, &cli.command)?,
-            CliCommand::ResolveTerm {
-                layer,
-                conflict,
-                term,
-                preview,
-            } => {
-                let choices = std::collections::BTreeMap::from([(
-                    layrs_core::scm::ConflictId::parse(conflict).map_err(error)?,
-                    layrs_core::scm::ObjectId::parse(term).map_err(error)?,
-                )]);
-                let plan = workspace
-                    .preview_conflict_resolution(
-                        &workspace.layer_named(layer).map_err(error)?,
-                        &choices,
-                        Default::default(),
-                    )
-                    .map_err(error)?;
-                if *preview {
-                    json!({"resultStep":plan.bundle().step,"conflicts":plan.bundle().conflicts})
-                } else {
-                    json!({"resolution":workspace.accept_conflict_resolution(&plan).map_err(error)?})
+        _ => {}
+    }
+    let data = execute(workspace, opening, command)?;
+    Ok(Rendered {
+        human: human_output(command, &data),
+        data,
+    })
+}
+
+/// The changed files, with the `lines` (the first, how many) of each text diff
+/// asked for.
+fn diff_text(
+    changes: &[NativeFileChange],
+    name_only: bool,
+    lines: Option<(usize, usize)>,
+) -> String {
+    let bytes = |length: Option<usize>| length.map_or("absent".into(), |n| n.to_string());
+    let mut human = String::new();
+    for change in changes {
+        if name_only {
+            human.push_str(&format!("{}\n", change.path));
+            continue;
+        }
+        human.push_str(&format!(
+            "{} {} ({} → {} bytes)\n",
+            change.status,
+            change.path,
+            bytes(change.before_bytes),
+            bytes(change.after_bytes)
+        ));
+        let Some((start, limit)) = lines else {
+            continue;
+        };
+        if let Some(diff) = &change.text_diff {
+            for line in diff.iter().skip(start).take(limit) {
+                human.push_str(match line.op {
+                    "insert" => "+",
+                    "delete" => "-",
+                    _ => " ",
+                });
+                human.push_str(&line.text);
+                if !line.text.ends_with('\n') {
+                    human.push_str("\n\\ No newline at end of file\n");
                 }
             }
-            CliCommand::Weave {
-                source,
-                target,
-                preview,
-            } => {
-                let plan = if *preview {
-                    workspace.preview_named_weave(source, target)
-                } else {
-                    workspace.prepare_named_weave(source, target)
-                }
-                .map_err(error)?;
-                if *preview {
-                    json!({"resultStep":plan.plan().step(),"sourceHeads":plan.plan().source_heads(),"targetHeads":plan.plan().target_heads(),"conflicts":plan.plan().conflicts().values().collect::<Vec<_>>()})
-                } else {
-                    json!({"weave":workspace.accept_merge(&plan).map_err(error)?})
-                }
-            }
-            CliCommand::ConflictVariant {
-                layer,
-                conflict,
-                term,
-                against,
-            } => {
-                let layer = workspace.layer_named(layer).map_err(error)?;
-                let conflict = layrs_core::scm::ConflictId::parse(conflict).map_err(error)?;
-                let term = layrs_core::scm::ObjectId::parse(term).map_err(error)?;
-                match against {
-                    Some(before) => workspace
-                        .compare_conflict_variants(
-                            &layer,
-                            &conflict,
-                            &layrs_core::scm::ObjectId::parse(before).map_err(error)?,
-                            &term,
-                        )
-                        .map_err(error)?,
-                    None => workspace
-                        .conflict_variant(&layer, &conflict, &term)
-                        .map_err(error)?,
-                }
-            }
-            CliCommand::WeaveContinue | CliCommand::ConflictContinue => {
-                return Err(CliError::usage(
-                    "Native conflicts are immutable Steps, not an active session. Use weave conflicts, then resolve-term or resolve-file. The last resolution installs the result automatically; no continue is required.",
-                ));
-            }
-            CliCommand::WeaveAbort | CliCommand::ConflictAbort => {
-                return Err(CliError::usage(
-                    "Native conflicts have no session to abort. Use operation-history then restore-view OPERATION --preview to inspect a historical View, or undo to return to the preceding Operation. These append history; they do not erase the conflict Step.",
-                ));
-            }
-            CliCommand::WeaveConflicts
-            | CliCommand::ConflictList
-            | CliCommand::ConflictStatus
-            | CliCommand::WeaveStatus => {
-                let state = workspace.state().map_err(error)?;
-                let layer = state
-                    .view
-                    .worktrees()
-                    .iter()
-                    .find(|w| w.worktree_id() == workspace.worktree_id())
-                    .and_then(|w| w.active_layer_id())
-                    .ok_or_else(|| CliError::runtime("No active Layer"))?;
-                json!({"layerId":layer,"conflicts":workspace.layer_conflicts(layer).map_err(error)?})
-            }
-            CliCommand::ResolveFile {
-                layer,
-                conflict,
-                file,
-                executable,
-                preview,
-            } => {
-                let bytes = read_bounded(file, 64 * 1024 * 1024, "replacement exceeds 64 MiB")?;
-                let choices = std::collections::BTreeMap::from([(
-                    layrs_core::scm::ConflictId::parse(conflict).map_err(error)?,
-                    layrs_client_core::native_scm::ConflictReplacement {
-                        bytes,
-                        executable: *executable,
-                    },
-                )]);
-                let plan = workspace
-                    .preview_conflict_replacements(
-                        &workspace.layer_named(layer).map_err(error)?,
-                        &choices,
-                        Default::default(),
-                    )
-                    .map_err(error)?;
-                if *preview {
-                    json!({"resultStep":plan.bundle().step,"conflicts":plan.bundle().conflicts})
-                } else {
-                    json!({"resolution":workspace.accept_conflict_resolution(&plan).map_err(error)?})
-                }
-            }
-            CliCommand::OperationHistory {
-                search,
-                actor,
-                since,
-                until,
-                cursor,
-                limit,
-            } => {
-                let filter = layrs_client_core::native_scm::OperationHistoryFilter {
-                    actor: optional(actor, layrs_core::scm::ActorId::parse)?,
-                    since: optional(since, layrs_core::scm::Timestamp::parse)?,
-                    until: optional(until, layrs_core::scm::Timestamp::parse)?,
-                };
-                let cursor = cursor
-                    .as_ref()
-                    .map(|v| serde_json::from_str(v))
-                    .transpose()
-                    .map_err(error)?;
-                json!(
-                    workspace
-                        .operation_history(cursor.as_ref(), *limit as usize, search, &filter)
-                        .map_err(error)?
-                )
-            }
-            CliCommand::LocalIdentity {
-                actor,
-                device,
-                name,
-            } => {
-                let identity = match actor {
-                    Some(actor) => Some(
-                        workspace
-                            .configure_identity(layrs_client_core::native_scm::LocalIdentity {
-                                actor_id: layrs_core::scm::ActorId::parse(actor).map_err(error)?,
-                                device_id: optional(device, layrs_core::scm::DeviceId::parse)?,
-                                display_name: name.clone(),
-                            })
-                            .map_err(error)?,
-                    ),
-                    None => workspace.local_identity().map_err(error)?,
-                };
-                json!({"identity": identity})
-            }
-            CliCommand::History {
+        } else if change.binary {
+            human.push_str("Binary content changed\n");
+        } else if change.text_omitted {
+            human.push_str("Text preview exceeds display limits\n");
+        }
+    }
+    if human.is_empty() {
+        human = "No changes.".into();
+    }
+    human
+}
+
+/// What the command did or read, as `--json` shows it.
+fn execute(
+    workspace: &NativeWorkspace,
+    opening: Opening,
+    command: &CliCommand,
+) -> Result<Value, CliError> {
+    Ok(match command {
+        CliCommand::ResolveBlock { .. } => blocks::execute(workspace, command)?,
+        CliCommand::ResolveTerm {
+            layer,
+            conflict,
+            term,
+            preview,
+        } => conflicts::resolve_term(workspace, layer, conflict, term, *preview)?,
+        CliCommand::ResolveFile {
+            layer,
+            conflict,
+            file,
+            executable,
+            preview,
+        } => conflicts::resolve_file(workspace, layer, conflict, file, *executable, *preview)?,
+        CliCommand::Weave {
+            source,
+            target,
+            preview,
+        } => weave(workspace, source, target, *preview)?,
+        CliCommand::ConflictVariant {
+            layer,
+            conflict,
+            term,
+            against,
+        } => conflicts::variant(workspace, layer, conflict, term, against.as_deref())?,
+        CliCommand::WeaveContinue | CliCommand::ConflictContinue => {
+            return Err(CliError::usage(
+                "Native conflicts are immutable Steps, not an active session. Use weave conflicts, then resolve-term or resolve-file. The last resolution installs the result automatically; no continue is required.",
+            ));
+        }
+        CliCommand::WeaveAbort | CliCommand::ConflictAbort => {
+            return Err(CliError::usage(
+                "Native conflicts have no session to abort. Use operation-history then restore-view OPERATION --preview to inspect a historical View, or undo to return to the preceding Operation. These append history; they do not erase the conflict Step.",
+            ));
+        }
+        CliCommand::WeaveConflicts
+        | CliCommand::ConflictList
+        | CliCommand::ConflictStatus
+        | CliCommand::WeaveStatus => conflicts::list(workspace)?,
+        CliCommand::OperationHistory {
+            search,
+            actor,
+            since,
+            until,
+            cursor,
+            limit,
+        } => {
+            let filter = history_filter(actor, since, until)?;
+            let cursor = optional(cursor, serde_json::from_str)?;
+            let page =
+                workspace.operation_history(cursor.as_ref(), *limit as usize, search, &filter);
+            json!(page.map_err(error)?)
+        }
+        CliCommand::LocalIdentity {
+            actor,
+            device,
+            name,
+        } => {
+            let identity = match actor {
+                Some(actor) => Some(workspace.configure_identity(LocalIdentity {
+                    actor_id: ActorId::parse(actor).map_err(error)?,
+                    device_id: optional(device, DeviceId::parse)?,
+                    display_name: name.clone(),
+                }))
+                .transpose(),
+                None => workspace.local_identity(),
+            };
+            json!({"identity": identity.map_err(error)?})
+        }
+        CliCommand::History {
+            selector,
+            path,
+            actor,
+            since,
+            until,
+            cursor,
+            limit,
+        } => {
+            let filter = history_filter(actor, since, until)?;
+            let cursor = optional(cursor, serde_json::from_str)?;
+            let page = workspace.step_history(
                 selector,
-                path,
-                actor,
-                since,
-                until,
-                cursor,
-                limit,
-            } => {
-                let cursor = cursor
-                    .as_ref()
-                    .map(|value| {
-                        serde_json::from_str::<layrs_client_core::native_scm::StepHistoryCursor>(
-                            value,
-                        )
-                    })
-                    .transpose()
-                    .map_err(error)?;
-                json!(
-                    workspace
-                        .step_history(
-                            selector,
-                            cursor.as_ref(),
-                            *limit as usize,
-                            path.as_deref(),
-                            &layrs_client_core::native_scm::StepHistoryFilter {
-                                actor: optional(actor, layrs_core::scm::ActorId::parse)?,
-                                since: optional(since, layrs_core::scm::Timestamp::parse)?,
-                                until: optional(until, layrs_core::scm::Timestamp::parse)?,
-                            }
-                        )
-                        .map_err(error)?
-                )
+                cursor.as_ref(),
+                *limit as usize,
+                path.as_deref(),
+                &filter,
+            );
+            json!(page.map_err(error)?)
+        }
+        CliCommand::Rewrite {
+            kind,
+            source,
+            mainline,
+            preview,
+        } => rewrite(workspace, kind, source, mainline.as_deref(), *preview)?,
+        CliCommand::GitImport {
+            source,
+            timeout_seconds,
+            references,
+            ..
+        } => git::install(workspace, &git::scan(source, references, *timeout_seconds)?)?,
+        CliCommand::GitImportCache {
+            checkpoint,
+            digest,
+            timeout_seconds,
+            ..
+        } => git::install(
+            workspace,
+            &git::resume(checkpoint, digest, *timeout_seconds)?,
+        )?,
+        CliCommand::GitExport {
+            destination,
+            snapshot,
+            resume,
+            timeout_seconds,
+            references,
+        } => {
+            let mode = git::export_mode(snapshot.as_deref(), references)?;
+            git::export(workspace, destination, mode, *resume, *timeout_seconds)?
+        }
+        CliCommand::Status { full } => {
+            let _span = layrs_store_local::perf::span("cli.status");
+            let report = match opening {
+                Some((store, state)) => workspace.status_report_in(store, state, !*full),
+                None => workspace.status_report(!*full),
             }
-            CliCommand::Rewrite {
-                kind,
-                source,
-                mainline,
-                preview,
-            } => {
-                let source = workspace.resolve_step_name(source).map_err(error)?.step_id;
-                let mainline = mainline
-                    .as_ref()
-                    .map(|id| workspace.resolve_step_name(id).map(|r| r.step_id))
-                    .transpose()
-                    .map_err(error)?;
-                let plan = match kind.as_str() {
-                    "replay" if *preview => workspace.preview_replay(&source, mainline.as_ref()),
-                    "revert" if *preview => workspace.preview_revert(&source, mainline.as_ref()),
-                    "squash" if *preview => workspace.preview_squash(&source),
-                    "replay" => workspace.prepare_replay(&source, mainline.as_ref()),
-                    "revert" => workspace.prepare_revert(&source, mainline.as_ref()),
-                    "squash" => workspace.prepare_squash(&source),
-                    _ => unreachable!(),
-                }
-                .map_err(error)?;
-                if *preview {
-                    json!({"preview":plan.summary(),"conflicts":plan.conflicts()})
-                } else {
-                    json!({"stepId":workspace.apply_rewrite(&plan).map_err(error)?,"rewrite":plan.summary()})
-                }
-            }
-            CliCommand::GitImport {
-                source,
-                timeout_seconds,
-                references,
-                ..
-            } => {
-                let plan = layrs_git_bridge::scan_git_selected_with_progress(
-                    source,
-                    &bridge_selection(references),
-                    bridge_limits(*timeout_seconds),
-                    &mut bridge_progress(),
-                )
-                .map_err(error)?;
-                let outcome = plan.install(&workspace).map_err(error)?;
-                json!({"import":outcome,"report":plan.report()})
-            }
-            CliCommand::GitImportCache {
-                checkpoint,
-                digest,
-                timeout_seconds,
-                ..
-            } => {
-                let plan = layrs_git_bridge::resume_git_scan_checkpoint(
-                    checkpoint,
-                    digest,
-                    bridge_limits(*timeout_seconds),
-                    &mut bridge_progress(),
-                )
-                .map_err(error)?;
-                let outcome = plan.install(&workspace).map_err(error)?;
-                json!({"import":outcome,"report":plan.report()})
-            }
-            CliCommand::GitExport {
-                destination,
-                snapshot,
-                resume,
-                timeout_seconds,
-                references,
-            } => {
-                let mode = match snapshot {
-                    Some(id) => layrs_git_bridge::ExportMode::Snapshot {
-                        step_id: StepId::parse(id).map_err(error)?,
-                        reference: "refs/heads/main".into(),
-                    },
-                    None if references.is_empty() => layrs_git_bridge::ExportMode::History,
-                    None => layrs_git_bridge::ExportMode::SelectedHistory {
-                        references: references.clone(),
-                    },
-                };
-                let report = layrs_git_bridge::export_workspace(
-                    &workspace,
-                    destination,
-                    mode,
-                    bridge_limits(*timeout_seconds),
-                    *resume,
-                    &mut bridge_progress(),
-                )
-                .map_err(error)?;
-                json!({"export":report})
-            }
-            CliCommand::Status { full } => {
-                let _span = layrs_store_local::perf::span("cli.status");
-                let report = match opening.take() {
-                    Some((store, state)) => workspace.status_report_in(store, state, !*full),
-                    None => workspace.status_report(!*full),
-                }
-                .map_err(error)?;
-                json!({"dirty":report.dirty,"needsRepair":report.needs_repair,"state":report.state})
-            }
-            CliCommand::Step { full } => match (if *full {
-                workspace.capture_verifying_all(layrs_core::scm::CaptureReason::ManualSnapshot)
-            } else {
-                match opening.take() {
-                    Some((store, state)) => workspace.capture_in(store, state),
-                    None => workspace.capture(),
-                }
-            })
-            .map_err(error)?
-            {
+            .map_err(error)?;
+            json!({"dirty":report.dirty,"needsRepair":report.needs_repair,"state":report.state})
+        }
+        CliCommand::Step { full } => {
+            let plan = match opening {
+                _ if *full => workspace.capture_verifying_all(CaptureReason::ManualSnapshot),
+                Some((store, state)) => workspace.capture_in(store, state),
+                None => workspace.capture(),
+            };
+            match plan.map_err(error)? {
                 CapturePlan::Unchanged { step_id } => {
                     json!({"status":"unchanged","stepId":step_id})
                 }
                 CapturePlan::Change(change) => {
                     json!({"status":"captured","stepId":change.step_id()})
                 }
-            },
-            CliCommand::Timeline { limit } => {
-                json!({"operations":workspace.operations(limit.unwrap_or(100) as usize).map_err(error)?})
             }
-            CliCommand::Layers => json!({"layers":workspace.state().map_err(error)?.layers}),
-            CliCommand::LayerCreate { name } => {
-                json!({"layer":workspace.create_layer(name).map_err(error)?})
-            }
-            CliCommand::LayerUse { name_or_id } => {
-                json!({"stepId":workspace.switch_layer(name_or_id).map_err(error)?})
-            }
-            CliCommand::Restore {
-                step,
-                path,
-                preview,
-                expected,
-            } => {
-                let target = workspace.resolve_step_name(step).map_err(error)?.step_id;
-                if *preview {
-                    json!({"preview":workspace.preview_restore_step(&target,path.as_deref()).map_err(error)?})
-                } else if let Some(expected) = expected {
-                    if expected.len() > 4096 {
-                        return Err(CliError::usage("restore expectation exceeds 4096 bytes"));
+        }
+        CliCommand::Timeline { limit } => {
+            let limit = limit.unwrap_or(100) as usize;
+            json!({"operations":workspace.operations(limit).map_err(error)?})
+        }
+        CliCommand::Layers => json!({"layers":workspace.state().map_err(error)?.layers}),
+        CliCommand::LayerCreate { name } => {
+            json!({"layer":workspace.create_layer(name).map_err(error)?})
+        }
+        CliCommand::LayerUse { name_or_id } => {
+            json!({"stepId":workspace.switch_layer(name_or_id).map_err(error)?})
+        }
+        CliCommand::Restore {
+            step,
+            path,
+            preview,
+            expected,
+        } => {
+            let target = workspace.resolve_step_name(step).map_err(error)?.step_id;
+            let path = path.as_deref();
+            if *preview {
+                json!({"preview":workspace.preview_restore_step(&target,path).map_err(error)?})
+            } else {
+                let step = match expected {
+                    Some(expected) => {
+                        let guard = serde_json::from_str(expectation(expected)?).map_err(error)?;
+                        workspace.restore_step_guarded(&target, path, &guard)
                     }
-                    let guard = serde_json::from_str(expected).map_err(error)?;
-                    json!({"stepId":workspace.restore_step_guarded(&target,path.as_deref(),&guard).map_err(error)?})
-                } else {
-                    json!({"stepId":workspace.restore_step(&target,path.as_deref()).map_err(error)?})
-                }
+                    None => workspace.restore_step(&target, path),
+                };
+                json!({"stepId":step.map_err(error)?})
             }
-            CliCommand::RestoreView {
-                operation,
-                preview,
-                expected,
-            } => {
-                let target = OperationId::parse(operation).map_err(error)?;
-                if *preview {
-                    let checkout = workspace
-                        .state()
-                        .map_err(error)?
-                        .worktree
-                        .checkout_root()
-                        .to_owned();
-                    json!({"preview":layrs_client_core::native_scm::execute_workspace(checkout, layrs_client_core::native_scm::WorkspaceAction::PreviewView { operation: target }).map_err(error)?})
-                } else if let Some(expected) = expected {
-                    if expected.len() > 4096 {
-                        return Err(CliError::usage("restore expectation exceeds 4096 bytes"));
-                    }
-                    let guard = serde_json::from_str(expected).map_err(error)?;
-                    json!({"operationId":workspace.restore_operation_guarded(&target,&guard).map_err(error)?})
-                } else {
-                    json!({"operationId":workspace.restore_operation(&target,OperationKind::Restore).map_err(error)?})
-                }
-            }
-            CliCommand::Undo => json!({"operationId":workspace.undo().map_err(error)?}),
-            CliCommand::Redo { operation } => {
-                let id = operation
-                    .as_ref()
-                    .map(OperationId::parse)
-                    .transpose()
-                    .map_err(error)?;
-                json!({"operationId":workspace.redo(id.as_ref()).map_err(error)?})
-            }
-            CliCommand::Recover => json!({"recovered":workspace.recover().map_err(error)?}),
-            CliCommand::Markers => json!({"markers":workspace.markers().map_err(error)?}),
-            CliCommand::MarkerShow { id } => {
-                json!({"marker":workspace.show_marker(&MarkerId::parse(id).map_err(error)?).map_err(error)?})
-            }
-            CliCommand::MarkerCreate { name } => {
-                json!({"marker":workspace.create_marker(name,"").map_err(error)?})
-            }
-            CliCommand::MarkerHide { id } => {
-                workspace
-                    .hide_marker(&MarkerId::parse(id).map_err(error)?)
-                    .map_err(error)?;
-                json!({"hidden":id})
-            }
-            CliCommand::Releases => json!({"releases":workspace.releases().map_err(error)?}),
-            CliCommand::ReleaseCreate { version } => {
-                json!({"release":workspace.create_release(version,"").map_err(error)?})
-            }
-            _ => {
-                return Err(CliError::runtime(
-                    "This command is not yet connected to the native SCM engine.",
-                ));
-            }
-        };
-        let human = human_output(&cli.command, &data);
-        Ok(Rendered { human, data })
-    })())
+        }
+        CliCommand::RestoreView {
+            operation,
+            preview,
+            expected,
+        } => restore_view(workspace, operation, *preview, expected.as_deref())?,
+        CliCommand::Undo => json!({"operationId":workspace.undo().map_err(error)?}),
+        CliCommand::Redo { operation } => {
+            let id = optional(operation, OperationId::parse)?;
+            json!({"operationId":workspace.redo(id.as_ref()).map_err(error)?})
+        }
+        CliCommand::Recover => json!({"recovered":workspace.recover().map_err(error)?}),
+        CliCommand::Markers => json!({"markers":workspace.markers().map_err(error)?}),
+        CliCommand::MarkerShow { id } => {
+            let id = MarkerId::parse(id).map_err(error)?;
+            json!({"marker":workspace.show_marker(&id).map_err(error)?})
+        }
+        CliCommand::MarkerCreate { name } => {
+            json!({"marker":workspace.create_marker(name,"").map_err(error)?})
+        }
+        CliCommand::MarkerHide { id } => {
+            workspace
+                .hide_marker(&MarkerId::parse(id).map_err(error)?)
+                .map_err(error)?;
+            json!({"hidden":id})
+        }
+        CliCommand::Releases => json!({"releases":workspace.releases().map_err(error)?}),
+        CliCommand::ReleaseCreate { version } => {
+            json!({"release":workspace.create_release(version,"").map_err(error)?})
+        }
+        _ => {
+            return Err(CliError::runtime(
+                "This command is not yet connected to the native SCM engine.",
+            ));
+        }
+    })
+}
+
+fn weave(
+    workspace: &NativeWorkspace,
+    source: &str,
+    target: &str,
+    preview: bool,
+) -> Result<Value, CliError> {
+    if !preview {
+        let merge = workspace
+            .prepare_named_weave(source, target)
+            .map_err(error)?;
+        return Ok(json!({"weave":workspace.accept_merge(&merge).map_err(error)?}));
+    }
+    let merge = workspace
+        .preview_named_weave(source, target)
+        .map_err(error)?;
+    let plan = merge.plan();
+    Ok(
+        json!({"resultStep":plan.step(),"sourceHeads":plan.source_heads(),"targetHeads":plan.target_heads(),"conflicts":plan.conflicts().values().collect::<Vec<_>>()}),
+    )
+}
+
+fn rewrite(
+    workspace: &NativeWorkspace,
+    kind: &str,
+    source: &str,
+    mainline: Option<&str>,
+    preview: bool,
+) -> Result<Value, CliError> {
+    let step = |name| {
+        workspace
+            .resolve_step_name(name)
+            .map(|found| found.step_id)
+            .map_err(error)
+    };
+    let source = step(source)?;
+    let mainline = mainline.map(step).transpose()?;
+    let plan = match kind {
+        "replay" if preview => workspace.preview_replay(&source, mainline.as_ref()),
+        "revert" if preview => workspace.preview_revert(&source, mainline.as_ref()),
+        "squash" if preview => workspace.preview_squash(&source),
+        "replay" => workspace.prepare_replay(&source, mainline.as_ref()),
+        "revert" => workspace.prepare_revert(&source, mainline.as_ref()),
+        "squash" => workspace.prepare_squash(&source),
+        _ => unreachable!(),
+    }
+    .map_err(error)?;
+    Ok(if preview {
+        json!({"preview":plan.summary(),"conflicts":plan.conflicts()})
+    } else {
+        json!({"stepId":workspace.apply_rewrite(&plan).map_err(error)?,"rewrite":plan.summary()})
+    })
+}
+
+fn restore_view(
+    workspace: &NativeWorkspace,
+    operation: &str,
+    preview: bool,
+    expected: Option<&str>,
+) -> Result<Value, CliError> {
+    let target = OperationId::parse(operation).map_err(error)?;
+    if preview {
+        let state = workspace.state().map_err(error)?;
+        let action = WorkspaceAction::PreviewView { operation: target };
+        let view = execute_workspace(state.worktree.checkout_root(), action).map_err(error)?;
+        return Ok(json!({ "preview": view }));
+    }
+    let restored = match expected {
+        Some(expected) => {
+            let guard = serde_json::from_str(expectation(expected)?).map_err(error)?;
+            workspace.restore_operation_guarded(&target, &guard)
+        }
+        None => workspace.restore_operation(&target, OperationKind::Restore),
+    };
+    Ok(json!({"operationId":restored.map_err(error)?}))
+}
+
+/// The state a restore must still find, as its preview printed it.
+fn expectation(text: &str) -> Result<&str, CliError> {
+    if text.len() > 4096 {
+        return Err(CliError::usage("restore expectation exceeds 4096 bytes"));
+    }
+    Ok(text)
+}
+
+fn history_filter(
+    actor: &Option<String>,
+    since: &Option<String>,
+    until: &Option<String>,
+) -> Result<OperationHistoryFilter, CliError> {
+    Ok(OperationHistoryFilter {
+        actor: optional(actor, ActorId::parse)?,
+        since: optional(since, Timestamp::parse)?,
+        until: optional(until, Timestamp::parse)?,
+    })
 }
 
 fn partial_command(cli: &Cli, args: &[String]) -> Result<Rendered, CliError> {
