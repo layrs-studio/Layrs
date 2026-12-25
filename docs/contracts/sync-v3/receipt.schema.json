@@ -163,7 +163,7 @@
       "properties": {
         "code": {
           "type": "string",
-          "enum": ["invalid_request", "missing_object", "missing_parent", "missing_file_manifest", "file_reconstruction_mismatch", "non_topological_steps", "non_topological_products", "duplicate_identity", "immutable_object_mismatch", "permission_denied", "policy_rejected", "gate_rejected", "invalid_view_mutation", "view_generation_conflict", "authorization_epoch_changed", "incompatible_version"]
+          "enum": ["invalid_request", "missing_object", "missing_parent", "missing_file_manifest", "file_reconstruction_mismatch", "non_topological_steps", "non_topological_products", "duplicate_identity", "immutable_object_mismatch", "permission_denied", "policy_rejected", "gate_rejected", "invalid_view_mutation", "view_generation_conflict", "authorization_epoch_changed", "incompatible_version", "limit_exceeded"]
         },
         "message": { "type": "string", "minLength": 1, "maxLength": 2048 },
         "targetId": { "type": "string", "minLength": 1, "maxLength": 256 }

@@ -109,6 +109,7 @@ pub enum RejectionCode {
     ViewGenerationConflict,
     AuthorizationEpochChanged,
     IncompatibleVersion,
+    LimitExceeded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -358,7 +358,9 @@ authorization, compare-and-swap behavior and replay.
     prior unreachable uploads remain leased orphans.
 60a. A well-formed request that reaches semantic evaluation always finalizes a
     stored receipt and server-created AuthorizationSnapshot, including policy,
-    permission, gate, stale-CAS and other semantic rejections. The rejected
+    permission, gate, stale-CAS and other semantic rejections. A limit that the
+    content of the request passes is one of them: `limit_exceeded`, whose message
+    names the resource and the limit. The rejected
     receipt, snapshot and idempotency `(Space, client, key, requestDigest)` row
     commit atomically and byte-identical replay returns that stored receipt.
     Rejection admits no Step, observation, Product, View or PolicySet, changes no

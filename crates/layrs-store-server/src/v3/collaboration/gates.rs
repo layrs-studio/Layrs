@@ -7,19 +7,13 @@ pub(super) fn closed(message: &str) -> Stop {
     refuse(RejectionCode::GateRejected, message)
 }
 
-/// Lock all bounded workspace identities/memberships before the Space lock. A
+/// Lock all workspace identities/memberships before the Space lock. A
 /// new member not in this captured set cannot contribute a counted decision.
 pub(crate) async fn lock_reviewers(
     tx: &mut Transaction<'_, Postgres>,
     space: &SpaceId,
 ) -> V3StoreResult<BTreeSet<String>> {
-    let rows=sqlx::query("SELECT p.principal_id FROM spaces s JOIN workspace_memberships m USING(workspace_id) JOIN principals p USING(principal_id) WHERE s.space_id=$1 ORDER BY p.principal_id LIMIT 257 FOR SHARE OF p,m").bind(space.as_str()).fetch_all(&mut **tx).await?;
-    if rows.len() > 256 {
-        return Err(V3StoreError::LimitExceeded {
-            resource: "workspace_gate_principals",
-            limit: 256,
-        });
-    }
+    let rows=sqlx::query("SELECT p.principal_id FROM spaces s JOIN workspace_memberships m USING(workspace_id) JOIN principals p USING(principal_id) WHERE s.space_id=$1 ORDER BY p.principal_id FOR SHARE OF p,m").bind(space.as_str()).fetch_all(&mut **tx).await?;
     Ok(rows.into_iter().map(|r| r.get("principal_id")).collect())
 }
 

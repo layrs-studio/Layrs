@@ -94,7 +94,7 @@ async fn denied(
     facade: &ProductionV3Facade,
     principal: &AuthenticatedPrincipal,
     value: SyncTransactionRequest,
-) {
+) -> RejectionCode {
     let before = facade.bootstrap(principal, &value.space_id).await.unwrap();
     let receipt = facade.transact(principal, value.clone()).await.unwrap();
     assert_eq!(
@@ -114,6 +114,7 @@ async fn denied(
         before.current_repository_view,
         after.current_repository_view
     );
+    receipt.receipt().rejections[0].code
 }
 fn fetch(base: &SpaceBootstrap, seed: &Step, label: &str) -> FetchPlanRequest {
     FetchPlanRequest {
@@ -227,6 +228,13 @@ pub async fn run(
     .await
     .unwrap();
     assert!(absent, "rejected root cannot admit its sibling Step");
+    let long = json!({"schemaVersion":"layrs.space-policy-rules.v1","rules":[],"padding":" ".repeat(1024 * 1024)});
+    let (long, long_set) = policy(facade, principal, &base, long, "policy-too-long").await;
+    let mut too_long = mutation(&base, &seed, &long_set, "policy-too-long");
+    too_long.products = vec![long];
+    bind(&mut too_long, "policy-too-long");
+    let refused = denied(facade, principal, too_long).await;
+    assert_eq!(refused, RejectionCode::LimitExceeded);
     // Admission alone is inert.
     let mut inert = active.clone();
     inert.policy_root_mutation = None;

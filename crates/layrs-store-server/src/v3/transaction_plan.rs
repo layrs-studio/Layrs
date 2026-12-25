@@ -22,8 +22,15 @@ impl From<Rejection> for Stop {
     }
 }
 impl<E: Into<V3StoreError>> From<E> for Stop {
+    /// Content that passes a limit passes it at every attempt: a request that
+    /// failed for it would be sent again for ever.
     fn from(error: E) -> Self {
-        Self::Failed(error.into())
+        match error.into() {
+            error @ V3StoreError::LimitExceeded { .. } => {
+                reject(RejectionCode::LimitExceeded, error.to_string()).into()
+            }
+            error => Self::Failed(error),
+        }
     }
 }
 

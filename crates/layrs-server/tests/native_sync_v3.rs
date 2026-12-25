@@ -235,6 +235,28 @@ async fn real_service_provision_upload_advance_replay_concurrency_fetch_and_revo
         facade.transact(&principal, different).await,
         Err(V3ServiceError::IdempotencyDigestMismatch)
     ));
+    // A cursor of another server is refused for good: only a receipt lets the
+    // client leave its request.
+    let mut foreign = request(&initial, &first, "foreign", LayerMutationMode::Advance);
+    foreign.known_event_cursor = Some(Cursor::parse("foreign.cursor").unwrap());
+    foreign.request_digest = foreign.computed_request_digest().unwrap();
+    // However many members the organisation has.
+    for statement in [
+        "INSERT INTO principals(principal_id,actor_id,deployment_id,principal_kind,subject_digest,display_name) SELECT 'principal:crowd-'||n,'actor:crowd-'||n,deployment_id,'account','crowd-'||n,'Crowd' FROM deployments,generate_series(1,300) n",
+        "INSERT INTO workspace_memberships(workspace_id,principal_id,role) SELECT workspace_id,principal_id,'member' FROM spaces,principals WHERE principal_id LIKE 'principal:crowd-%'",
+    ] {
+        sqlx::query(statement).execute(maintenance).await.unwrap();
+    }
+    let refused = facade.transact(&principal, foreign).await.unwrap();
+    for table in ["workspace_memberships", "principals"] {
+        let crowd = format!("DELETE FROM {table} WHERE principal_id LIKE 'principal:crowd-%'");
+        sqlx::query(&crowd).execute(maintenance).await.unwrap();
+    }
+    assert_eq!(refused.receipt().status, ReceiptStatus::Rejected);
+    assert_eq!(
+        refused.receipt().rejections[0].code,
+        RejectionCode::AuthorizationEpochChanged
+    );
     let base = facade
         .bootstrap(&principal, &initial.space_id)
         .await

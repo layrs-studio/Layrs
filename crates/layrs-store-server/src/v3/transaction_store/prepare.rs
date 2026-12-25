@@ -50,7 +50,7 @@ impl PgTransactionStore {
             scope,
         } = submission;
         let authority = load_authority(self.repository.pool(), &request.space_id).await?;
-        let cursor_is_current = self.check_cursor(principal, request, &authority)?;
+        let cursor_is_current = self.cursor_is_current(principal, request, &authority);
         let policy: PolicySet = read_json(
             self.repository.pool(),
             "SELECT canonical_record_jcs FROM policy_sets WHERE space_id=$1 AND policy_set_id=$2",
@@ -86,29 +86,21 @@ impl PgTransactionStore {
         })
     }
 
-    /// False for a cursor of an earlier authorization epoch.
-    fn check_cursor(
+    /// Whether the cursor was given to this principal in this epoch, by a Space
+    /// that has not gone back since, as one restored from a backup has.
+    fn cursor_is_current(
         &self,
         principal: &PrincipalContext,
         request: &SyncTransactionRequest,
         authority: &SpaceAuthority,
-    ) -> V3StoreResult<bool> {
+    ) -> bool {
         let Some(cursor) = &request.known_event_cursor else {
-            return Ok(true);
+            return true;
         };
-        match self.cursors.verify(
-            cursor,
-            &request.space_id,
-            &principal.principal_id,
-            authority.authorization_epoch,
-        ) {
-            Ok(sequence) if sequence > authority.watermark_sequence => {
-                Err(V3StoreError::InvalidCursor)
-            }
-            Ok(_) => Ok(true),
-            Err(V3StoreError::AuthorizationEpochChanged) => Ok(false),
-            Err(error) => Err(error),
-        }
+        let space = &request.space_id;
+        let epoch = authority.authorization_epoch;
+        let sequence = (self.cursors).verify(cursor, space, &principal.principal_id, epoch);
+        sequence.is_ok_and(|sequence| sequence <= authority.watermark_sequence)
     }
 
     async fn content(
@@ -237,10 +229,12 @@ impl PgTransactionStore {
                     RejectionCode::MissingObject,
                     "Step content closure is incomplete",
                 ),
-                IdentityMismatch | CorruptObject(_) | InvalidDescriptor(_) => refuse(
-                    RejectionCode::ImmutableObjectMismatch,
-                    "Step content closure failed verification",
-                ),
+                IdentityMismatch | CorruptObject(_) | InvalidDescriptor(_) | InvalidCapability => {
+                    refuse(
+                        RejectionCode::ImmutableObjectMismatch,
+                        "Step content closure failed verification",
+                    )
+                }
                 error => error.into(),
             })
     }
@@ -466,7 +460,7 @@ fn check_session(
         // request. A concurrent attempt that succeeded still wins.
         return Err(reject(
             RejectionCode::AuthorizationEpochChanged,
-            "event cursor belongs to a previous authorization epoch; refresh before a new transaction",
+            "event cursor is no longer valid; receive before a new transaction",
         ));
     }
     let valid = submission.request.validate_v3();
