@@ -4,6 +4,11 @@ fn object_id(hex: char) -> String {
     format!("blake3:{}", hex.to_string().repeat(64))
 }
 
+/// The id of an object whose identity bytes are `bytes`.
+fn named(bytes: &[u8]) -> String {
+    format!("blake3:{}", blake3::hash(bytes).to_hex())
+}
+
 #[test]
 fn domain_separated_chunk_and_file_match_goldens() {
     let chunk = Chunk::new(b"hello".to_vec()).unwrap();
@@ -11,7 +16,7 @@ fn domain_separated_chunk_and_file_match_goldens() {
         chunk.id().as_str(),
         "blake3:4eb1f72d41aa4b778090debd8e33feded93a1a98fc76bfad36fea32d94a5ce80"
     );
-    assert_eq!(chunk.identity_bytes(), b"layrs-chunk-v1\0hello");
+    assert_eq!(chunk.id().as_str(), named(b"layrs-chunk-v1\0hello"));
     assert_eq!(
         FileId::from_bytes(b"hello").as_str(),
         "blake3:cf2b3005225d995b905536bff0fb60d3486f4043ca86bf44da845052c6a4cb7d"
@@ -90,8 +95,8 @@ fn repository_view_symlink_and_tombstone_match_goldens() {
         "blake3:2208e8e832cba3c0985e1102dc5bf68c09b7df432d888f0467e3f6fb988a717f"
     );
     assert_eq!(
-        String::from_utf8(view.identity_bytes().unwrap()).unwrap(),
-        "layrs-repository-view-v1\0{\"layerHeads\":[],\"markerIds\":[],\"releaseIds\":[],\"schemaVersion\":\"layrs.repository-view.v1\",\"spaceId\":\"space:golden\",\"worktrees\":[]}"
+        view.id().as_str(),
+        named(b"layrs-repository-view-v1\0{\"layerHeads\":[],\"markerIds\":[],\"releaseIds\":[],\"schemaVersion\":\"layrs.repository-view.v1\",\"spaceId\":\"space:golden\",\"worktrees\":[]}")
     );
 
     let symlink = Symlink::new("../shared/config.toml").unwrap();
@@ -150,7 +155,6 @@ fn ids_paths_nfc_and_chunking_are_strict() {
     assert!(RepoPath::parse("assets/e\u{301}.txt").is_err());
     assert!(RepoPath::parse("a/../b").is_err());
     assert!(RepoPathComponent::parse("a".repeat(256)).is_err());
-    assert!(ChunkingDescriptor::fast_cdc(1024, 512, 4096).is_err());
 }
 
 #[test]
@@ -361,8 +365,13 @@ fn contract_error_codes_are_stable() {
     .unwrap_err();
     assert_eq!(gap.code(), "file_manifest_chunks_not_contiguous");
 
-    let fast_cdc = ChunkingDescriptor::fast_cdc(1024, 512, 4096).unwrap_err();
-    assert_eq!(fast_cdc.code(), "fastcdc_parameter_order");
+    let order = ScmError::FastCdcParameterOrder;
+    assert_eq!(order.code(), "fastcdc_parameter_order");
+    let fast_cdc = serde_json::json!({
+        "strategy": "fastcdc", "version": 1, "minBytes": 1024, "targetBytes": 512, "maxBytes": 4096
+    });
+    let refused = serde_json::from_value::<ChunkingDescriptor>(fast_cdc).unwrap_err();
+    assert_eq!(refused.to_string(), order.to_string());
     assert_eq!(
         RepoPath::parse("..").unwrap_err().code(),
         "invalid_repo_path"

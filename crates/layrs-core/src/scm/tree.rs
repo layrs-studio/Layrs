@@ -307,10 +307,6 @@ impl Tree {
             .map(|position| &self.entries[position])
     }
 
-    pub fn canonical_payload(&self) -> Result<Vec<u8>> {
-        tree_payload(&self.entries)
-    }
-
     /// The canonical (JCS) JSON of this Tree as it serializes (entries,
     /// schemaVersion, treeId), written directly: byte for byte
     /// `canonical_json(self)` without a JSON value per entry (pinned in
@@ -385,14 +381,7 @@ impl Tree {
         (claimed == id.as_str().as_bytes()).then_some(Self { id, entries })
     }
 
-    pub fn identity_bytes(&self) -> Result<Vec<u8>> {
-        Ok(domain_separated_bytes(
-            TREE_DOMAIN,
-            &self.canonical_payload()?,
-        ))
-    }
-
-    /// The length of `canonical_payload`, without writing it.
+    /// The length of the canonical payload its id is of, without writing it.
     pub fn payload_len(&self) -> Result<usize> {
         let mut length = 0_usize;
         write_payload(&self.entries, &mut length)?;
@@ -670,18 +659,13 @@ mod payload_tests {
             .unwrap();
             assert_eq!(tree_payload(&slice).unwrap(), general);
             let tree = Tree::new(slice.clone()).unwrap();
-            assert_eq!(
-                tree.identity_len().unwrap(),
-                tree.identity_bytes().unwrap().len()
-            );
+            let identity = domain_separated_bytes(TREE_DOMAIN, &general);
+            assert_eq!(tree.identity_len().unwrap(), identity.len());
             assert_eq!(
                 tree.canonical_json().unwrap(),
                 canonical_json(&tree).unwrap()
             );
-            assert_eq!(
-                tree.id(),
-                &TreeId::from_digest(blake3::hash(&domain_separated_bytes(TREE_DOMAIN, &general)))
-            );
+            assert_eq!(tree.id(), &TreeId::from_digest(blake3::hash(&identity)));
         }
     }
 

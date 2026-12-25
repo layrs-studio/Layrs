@@ -1,4 +1,4 @@
-use super::canonical::{canonical_json, domain_hash, domain_separated_bytes};
+use super::canonical::{canonical_json, domain_hash};
 use super::error::{Result, ScmError};
 use super::ids::*;
 use super::serde_support::deserialize_present_nullable;
@@ -181,9 +181,6 @@ impl Space {
     pub fn name(&self) -> &str {
         &self.name
     }
-    pub fn created_at(&self) -> &Timestamp {
-        &self.created_at
-    }
 }
 
 #[derive(Deserialize)]
@@ -331,9 +328,6 @@ impl Layer {
     }
     pub fn parent_layer_ids(&self) -> &[LayerId] {
         &self.parent_layer_ids
-    }
-    pub fn created_at(&self) -> &Timestamp {
-        &self.created_at
     }
     pub fn metadata(&self) -> &Metadata {
         &self.metadata
@@ -561,22 +555,6 @@ impl RepositoryView {
     }
     pub fn worktrees(&self) -> &[WorktreeViewState] {
         &self.worktrees
-    }
-    pub fn canonical_payload(&self) -> Result<Vec<u8>> {
-        canonical_json(&RepositoryViewPayload {
-            schema_version: "layrs.repository-view.v1",
-            space_id: &self.space_id,
-            layer_heads: &self.layer_heads,
-            marker_ids: &self.marker_ids,
-            release_ids: &self.release_ids,
-            worktrees: &self.worktrees,
-        })
-    }
-    pub fn identity_bytes(&self) -> Result<Vec<u8>> {
-        Ok(domain_separated_bytes(
-            "layrs-repository-view-v1",
-            &self.canonical_payload()?,
-        ))
     }
 }
 

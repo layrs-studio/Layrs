@@ -1,4 +1,4 @@
-use super::canonical::{canonical_json, domain_hash, domain_separated_bytes};
+use super::canonical::{canonical_json, domain_hash};
 use super::error::{Result, ScmError};
 use super::ids::{ChunkId, FileId, FileManifestId};
 use base64::Engine;
@@ -129,17 +129,6 @@ impl Chunk {
     /// domain).
     pub fn is_whole(&self) -> bool {
         self.whole
-    }
-
-    pub fn identity_bytes(&self) -> Vec<u8> {
-        domain_separated_bytes(
-            if self.whole {
-                FILE_DOMAIN
-            } else {
-                CHUNK_DOMAIN
-            },
-            &self.bytes,
-        )
     }
 }
 
@@ -309,17 +298,6 @@ impl ChunkingDescriptor {
         let value = Self(ChunkingWire::DeterministicFixed {
             version: 1,
             chunk_bytes,
-        });
-        value.validate()?;
-        Ok(value)
-    }
-
-    pub fn fast_cdc(min_bytes: u64, target_bytes: u64, max_bytes: u64) -> Result<Self> {
-        let value = Self(ChunkingWire::FastCdc {
-            version: 1,
-            min_bytes,
-            target_bytes,
-            max_bytes,
         });
         value.validate()?;
         Ok(value)

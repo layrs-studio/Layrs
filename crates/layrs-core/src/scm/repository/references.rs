@@ -73,17 +73,11 @@ impl Marker {
     pub fn target_step_id(&self) -> &StepId {
         &self.target_step_id
     }
-    pub fn kind(&self) -> MarkerKind {
-        self.kind
-    }
     pub fn name(&self) -> &str {
         &self.name
     }
     pub fn created_by(&self) -> Option<&ActorId> {
         self.created_by.as_ref()
-    }
-    pub fn created_at(&self) -> &Timestamp {
-        &self.created_at
     }
     pub fn proof_ids(&self) -> &[ProofId] {
         &self.proof_ids
@@ -197,9 +191,6 @@ impl Release {
     }
     pub fn created_by(&self) -> Option<&ActorId> {
         self.created_by.as_ref()
-    }
-    pub fn created_at(&self) -> &Timestamp {
-        &self.created_at
     }
     pub fn proof_ids(&self) -> &[ProofId] {
         &self.proof_ids

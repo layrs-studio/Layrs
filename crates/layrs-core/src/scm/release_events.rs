@@ -96,9 +96,6 @@ impl ReleaseLifecycleEvent {
     pub fn actor_id(&self) -> &ActorId {
         &self.actor_id
     }
-    pub fn occurred_at(&self) -> &Timestamp {
-        &self.occurred_at
-    }
     pub fn action(&self) -> &ReleaseLifecycleAction {
         &self.action
     }
@@ -234,7 +231,7 @@ mod tests {
             event.step_id().clone(),
             Some(event.object_id().unwrap()),
             event.actor_id().clone(),
-            event.occurred_at().clone(),
+            event.occurred_at.clone(),
             ReleaseLifecycleAction::Revoked {
                 publication_id: event.publication_id().clone(),
                 reason: "withdrawn".into(),

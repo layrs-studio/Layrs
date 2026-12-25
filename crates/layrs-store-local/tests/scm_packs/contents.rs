@@ -191,7 +191,7 @@ fn a_large_tree_stays_in_its_pack() {
         })
         .collect();
     let tree = tree_of(&files);
-    assert!(tree.canonical_payload().unwrap().len() > MIB);
+    assert!(tree.payload_len().unwrap() > MIB);
     let (_lane, batch) = Lane::begin("large-tree", &files);
     apply(&root.0, &batch);
     assert_eq!(count(&root.0, "SELECT count(*) FROM loose_objects"), 0);
