@@ -107,18 +107,9 @@ fn native_code_merges_exact_lines_and_keeps_conflicting_terms() {
     };
     assert_eq!(semantic.status, LensReconcileResultStatus::Conflicted);
     assert!(!semantic.blocks.is_empty());
-    assert_eq!(
-        result.choose_value(FileValueChoice::Base).bytes,
-        conflict.base.bytes
-    );
-    assert_eq!(
-        result.choose_value(FileValueChoice::Existing).bytes,
-        conflict.existing.bytes
-    );
-    assert_eq!(
-        result.choose_value(FileValueChoice::Incoming).bytes,
-        conflict.incoming.bytes
-    );
+    assert_eq!(result.request.base.bytes, conflict.base.bytes);
+    assert_eq!(result.request.existing.bytes, conflict.existing.bytes);
+    assert_eq!(result.request.incoming.bytes, conflict.incoming.bytes);
 }
 fn request_fixture() -> LensReconcileRequest {
     request(
@@ -139,17 +130,8 @@ fn native_code_refuses_to_decode_binary_or_invalid_utf8() {
             result.outcome,
             FileMergeOutcome::Structural(FallbackReason::UnsupportedContent)
         ));
-        assert_eq!(
-            result.choose_value(FileValueChoice::Base).bytes,
-            input.base.bytes
-        );
-        assert_eq!(
-            result.choose_value(FileValueChoice::Existing).bytes,
-            input.existing.bytes
-        );
-        assert_eq!(
-            result.choose_value(FileValueChoice::Incoming).bytes,
-            input.incoming.bytes
-        );
+        assert_eq!(result.request.base.bytes, input.base.bytes);
+        assert_eq!(result.request.existing.bytes, input.existing.bytes);
+        assert_eq!(result.request.incoming.bytes, input.incoming.bytes);
     }
 }

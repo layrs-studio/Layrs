@@ -73,14 +73,8 @@ fn competing_edits_retain_original_variants_and_semantic_blocks() {
     assert_eq!(result.status, LensReconcileResultStatus::Conflicted);
     assert_eq!(result.blocks.len(), 1);
     assert_eq!(plan.request, input);
-    assert_eq!(
-        plan.choose_value(FileValueChoice::Existing).bytes,
-        b"left\n"
-    );
-    assert_eq!(
-        plan.choose_value(FileValueChoice::Incoming).bytes,
-        b"right\n"
-    );
+    assert_eq!(plan.request.existing.bytes, b"left\n");
+    assert_eq!(plan.request.incoming.bytes, b"right\n");
     assert_eq!(plan, reconcile_file(&input, policy()).unwrap());
 }
 
@@ -103,11 +97,8 @@ fn binary_conflicts_preserve_exact_bytes_without_markers() {
         plan.outcome,
         FileMergeOutcome::Structural(FallbackReason::UnsupportedContent)
     );
-    assert_eq!(plan.choose_value(FileValueChoice::Base).bytes, [0xff, 0]);
-    assert_eq!(
-        plan.choose_value(FileValueChoice::Incoming).bytes,
-        [0xfd, 0]
-    );
+    assert_eq!(plan.request.base.bytes, [0xff, 0]);
+    assert_eq!(plan.request.incoming.bytes, [0xfd, 0]);
 }
 
 #[test]
@@ -119,11 +110,10 @@ fn absent_is_not_an_empty_file_in_structural_resolution() {
         plan.outcome,
         FileMergeOutcome::Structural(FallbackReason::UnsupportedContent)
     );
-    assert!(!plan.choose_value(FileValueChoice::Existing).exists);
+    assert!(!plan.request.existing.exists);
     input.existing = Side::present(b"", None);
     let plan = reconcile_file(&input, policy()).unwrap();
-    assert!(plan.choose_value(FileValueChoice::Existing).exists);
-    assert!(!plan.choose_value(FileValueChoice::Delete).exists);
+    assert!(plan.request.existing.exists);
 }
 
 #[test]

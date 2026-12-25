@@ -722,13 +722,6 @@ impl<'de> Deserialize<'de> for FileManifest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", content = "fileId", rename_all = "snake_case")]
-pub enum FileState {
-    Absent,
-    Present(FileId),
-}
-
 #[cfg(test)]
 mod chunking_tests {
     use super::*;

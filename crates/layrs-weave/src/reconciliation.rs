@@ -102,27 +102,6 @@ pub struct FileMergePlan {
     pub outcome: FileMergeOutcome,
 }
 
-/// Whole-value choices use execution-local roles only. The graph layer must map
-/// these to explicit canonical term IDs before offering persistent resolution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum FileValueChoice {
-    Base,
-    Existing,
-    Incoming,
-    Delete,
-}
-
-impl FileMergePlan {
-    pub fn choose_value(&self, choice: FileValueChoice) -> LensReconcileContent {
-        match choice {
-            FileValueChoice::Base => content(&self.request.base),
-            FileValueChoice::Existing => content(&self.request.existing),
-            FileValueChoice::Incoming => content(&self.request.incoming),
-            FileValueChoice::Delete => LensReconcileContent::absent(),
-        }
-    }
-}
-
 /// Pins the opt-in native implementation, including the wrapper and SDK sources.
 /// Source line endings are normalized so Windows and Unix checkouts agree.
 /// This pin is deliberately distinct from legacy registry pins.

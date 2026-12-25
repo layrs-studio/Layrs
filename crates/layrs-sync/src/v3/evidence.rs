@@ -12,19 +12,8 @@ pub struct EvidenceIdentity {
 
 #[derive(Debug)]
 pub enum EvidenceIdentityError {
-    TooLarge {
-        max: u64,
-        actual: u64,
-    },
+    TooLarge { max: u64, actual: u64 },
     Io(std::io::Error),
-    LengthMismatch {
-        claimed: u64,
-        actual: u64,
-    },
-    ClaimMismatch {
-        claimed: ObjectId,
-        computed: ObjectId,
-    },
 }
 impl fmt::Display for EvidenceIdentityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -33,12 +22,6 @@ impl fmt::Display for EvidenceIdentityError {
                 write!(f, "Evidence is {actual} bytes; maximum is {max}")
             }
             Self::Io(error) => write!(f, "cannot read Evidence bytes: {error}"),
-            Self::LengthMismatch { claimed, actual } => {
-                write!(f, "Evidence length claim {claimed} differs from {actual}")
-            }
-            Self::ClaimMismatch { claimed, computed } => {
-                write!(f, "Evidence claim {claimed} differs from {computed}")
-            }
         }
     }
 }
@@ -112,31 +95,4 @@ pub fn hash_evidence_reader<R: Read>(
         verifier.update(&buffer[..read])?;
     }
     Ok(verifier.finalize())
-}
-
-pub fn verify_evidence_reader<R: Read>(
-    reader: R,
-    claimed_object_id: &ObjectId,
-    claimed_byte_len: u64,
-) -> Result<EvidenceIdentity, EvidenceIdentityError> {
-    if claimed_byte_len > MAX_EVIDENCE_BYTE_LEN {
-        return Err(EvidenceIdentityError::TooLarge {
-            max: MAX_EVIDENCE_BYTE_LEN,
-            actual: claimed_byte_len,
-        });
-    }
-    let identity = hash_evidence_reader(reader)?;
-    if identity.byte_len != claimed_byte_len {
-        return Err(EvidenceIdentityError::LengthMismatch {
-            claimed: claimed_byte_len,
-            actual: identity.byte_len,
-        });
-    }
-    if &identity.object_id != claimed_object_id {
-        return Err(EvidenceIdentityError::ClaimMismatch {
-            claimed: claimed_object_id.clone(),
-            computed: identity.object_id,
-        });
-    }
-    Ok(identity)
 }

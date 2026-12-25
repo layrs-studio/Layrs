@@ -163,26 +163,13 @@ pub fn reconcile_in_worker(
     if payload.len() > limits.input_bytes {
         return Err(WorkerError::InputLimit);
     }
-    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
-    let uncancelled = AtomicBool::new(false);
-    #[cfg(windows)]
-    let bytes = windows::run(
+    let bytes = run_process(
         executable,
         &["--protocol-v1"],
         &payload,
         limits,
-        &uncancelled,
+        &AtomicBool::new(false),
     )?;
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let bytes = linux::run(
-        executable,
-        &["--protocol-v1"],
-        &payload,
-        limits,
-        &uncancelled,
-    )?;
-    #[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
-    let bytes = unsupported_platform(executable, &payload, limits)?;
     let reply: Reply =
         serde_json::from_slice(&bytes).map_err(|e| WorkerError::Protocol(e.to_string()))?;
     if canonical(&reply)? != bytes || reply.protocol != PROTOCOL {
@@ -206,17 +193,12 @@ pub fn reconcile_in_worker(
         enforced_limits: limits,
     })
 }
-#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
-fn unsupported_platform(_: &Path, _: &[u8], _: WorkerLimits) -> Result<Vec<u8>, WorkerError> {
-    Err(WorkerError::UnsupportedPlatform)
-}
 pub(crate) fn canonical(value: &impl Serialize) -> Result<Vec<u8>, WorkerError> {
     layrs_core::scm::canonical_json(value).map_err(|e| WorkerError::Protocol(e.to_string()))
 }
 
 /// Once `cancelled` is set, the process is killed and reaped, and the call
 /// fails.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn run_process(
     executable: &Path,
     args: &[&str],

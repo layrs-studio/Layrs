@@ -1,6 +1,4 @@
-use layrs_core::scm::{
-    LayerId, MarkerId, ObjectId, ProofId, ReleaseId, RepoPath, RepositoryViewId, StepId,
-};
+use layrs_core::scm::{LayerId, MarkerId, ObjectId, ProofId, ReleaseId, RepositoryViewId, StepId};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{fmt, str::FromStr};
 
@@ -233,20 +231,6 @@ pub struct ObjectDescriptor {
     pub compression: Compression,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ProductKind {
-    Layer,
-    Marker,
-    Release,
-    Proof,
-    GateDefinition,
-    GateEvaluation,
-    Policy,
-    Weave,
-    Decision,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum ProductRoot {
@@ -374,11 +358,4 @@ pub enum AuthorizationRoot {
         #[serde(rename = "policySetId")]
         policy_set_id: ObjectId,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RootPath {
-    pub root: AuthorizationRoot,
-    pub repo_path: RepoPath,
 }

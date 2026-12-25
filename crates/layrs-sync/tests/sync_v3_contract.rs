@@ -202,23 +202,12 @@ fn product_identity_reject_vectors_are_enforced() {
 }
 
 #[test]
-fn evidence_streaming_enforces_length_limit_and_claims() {
+fn evidence_streaming_enforces_length_limit() {
     use std::io::Read as _;
     let too_large = std::io::repeat(0).take(MAX_EVIDENCE_BYTE_LEN + 1);
     assert!(matches!(
         hash_evidence_reader(too_large),
         Err(EvidenceIdentityError::TooLarge { .. })
-    ));
-
-    let wrong = layrs_core::scm::ObjectId::parse(format!("blake3:{}", "f".repeat(64))).unwrap();
-    assert!(matches!(
-        verify_evidence_reader(&b"evidence"[..], &wrong, 8),
-        Err(EvidenceIdentityError::ClaimMismatch { .. })
-    ));
-    let correct = hash_evidence_reader(&b"evidence"[..]).unwrap();
-    assert!(matches!(
-        verify_evidence_reader(&b"evidence"[..], &correct.object_id, 7),
-        Err(EvidenceIdentityError::LengthMismatch { .. })
     ));
 }
 

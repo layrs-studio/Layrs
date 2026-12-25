@@ -134,11 +134,8 @@ fn one_file_id_can_have_two_verified_manifests() {
 }
 
 #[test]
-fn absent_is_not_an_empty_file() {
+fn an_empty_file_has_no_chunk() {
     let empty = FileManifest::empty(ChunkingDescriptor::single()).unwrap();
-    let absent = FileState::Absent;
-    let present = FileState::Present(empty.file_id().clone());
-    assert_ne!(absent, present);
     assert_eq!(empty.byte_length(), 0);
     assert!(empty.chunks().is_empty());
 }
