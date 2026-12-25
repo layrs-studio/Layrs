@@ -63,7 +63,7 @@ fn lost_pack(loss: Loss) {
     fs::write(root.join("d/b.txt"), b"beta\n").unwrap();
     let workspace = NativeWorkspace::initialize(&root, "Lost pack").unwrap();
     let store = workspace.store_root().to_owned();
-    // Each capture now writes a pack file.
+    // From here on, each capture writes a pack file.
     layrs_store_local::scm_v1::set_inline_pack_limit(&store, Some(0));
     let packs = || -> Vec<PathBuf> {
         fs::read_dir(store.join("objects").join("packs"))

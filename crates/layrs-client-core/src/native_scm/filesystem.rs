@@ -170,44 +170,22 @@ impl super::NativeWorkspace {
         self.admitted_chunks(space, selected)
     }
 
-    /// A capture recognising unchanged files from the Worktree's change index
-    /// (ADR 0025) without opening them. `read` was read by the caller before
-    /// the scan: the projection of the base Step, whose root Tree is
-    /// `base_root`. Trusted files keep their entry in the next index, every
-    /// hashed file gets a fresh proven entry, and the other paths are
-    /// forgotten.
-    pub(super) fn capture_projection_indexed(
+    /// Reads the folder, but not the files `index` proves unchanged. Returns
+    /// the content the Store does not hold, and since when it was observed.
+    fn scan_trusting(
         &self,
         state: &super::WorkspaceState,
-        base_root: &TreeId,
-        read: BeforeScan,
-        index: &mut ChangeIndex,
+        base: &[CheckoutProjectionEntry],
+        index: &ChangeIndex,
+        damaged: bool,
+        listings: Option<scm_v1::checkout::Listings>,
         single_pass: bool,
-    ) -> Result<IndexedCapture> {
-        let _span = layrs_store_local::perf::span("capture.indexed");
-        let BeforeScan {
-            projection: base,
-            tree: base_tree,
-            refs,
-            damaged,
-            listings,
-            ..
-        } = read;
-        // Entries written against a projection trust nothing until it is
-        // supplied again.
-        let bound = self.resolve_change_index(
-            None,
-            index,
-            &base,
-            refs.as_ref()
-                .map(|refs| refs as &dyn scm_v1::projection_cache::FileRefs),
-        );
-        let index = &*index;
-        let known = self.chunks_not_to_spool(state.space.id(), &base, index.len())?;
+    ) -> Result<(scm_v1::checkout::TrustedCapture, SnapshotChunkSpool, i64)> {
+        let known = self.chunks_not_to_spool(state.space.id(), base, index.len())?;
         let tracked_span = layrs_store_local::perf::span("capture.tracked");
         // The base's own paths, searched in place when sorted (a projection
         // is); else copied into a set.
-        let sorted = scm_v1::checkout::SortedPaths::new(&base);
+        let sorted = scm_v1::checkout::SortedPaths::new(base);
         let copied: BTreeSet<String>;
         let tracked: &dyn scm_v1::checkout::Tracked = match &sorted {
             Some(sorted) => sorted,
@@ -241,11 +219,49 @@ impl super::NativeWorkspace {
             &checkout,
             SnapshotLimits::streaming().into(),
             tracked,
-            Some(&base),
+            Some(base),
             &|path, listed| trusted_file(index, path, listed),
             &mut |chunk| chunks.insert_unknown(chunk, known.as_ref()),
             &mut || Ok(()),
         )?;
+        Ok((captured, chunks, verified_at))
+    }
+
+    /// A capture recognising unchanged files from the Worktree's change index
+    /// (ADR 0025) without opening them. `read` was read by the caller before
+    /// the scan: the projection of the base Step, whose root Tree is
+    /// `base_root`. Trusted files keep their entry in the next index, every
+    /// hashed file gets a fresh proven entry, and the other paths are
+    /// forgotten.
+    pub(super) fn capture_projection_indexed(
+        &self,
+        state: &super::WorkspaceState,
+        base_root: &TreeId,
+        read: BeforeScan,
+        index: &mut ChangeIndex,
+        single_pass: bool,
+    ) -> Result<IndexedCapture> {
+        let _span = layrs_store_local::perf::span("capture.indexed");
+        let BeforeScan {
+            projection: base,
+            tree: base_tree,
+            refs,
+            damaged,
+            listings,
+            ..
+        } = read;
+        // Entries written against a projection trust nothing until it is
+        // supplied again.
+        let bound = self.resolve_change_index(
+            None,
+            index,
+            &base,
+            refs.as_ref()
+                .map(|refs| refs as &dyn scm_v1::projection_cache::FileRefs),
+        );
+        let index = &*index;
+        let (captured, chunks, verified_at) =
+            self.scan_trusting(state, &base, index, damaged, listings, single_pass)?;
         layrs_store_local::perf::count("capture.index_trusted", captured.trusted as u64);
         layrs_store_local::perf::count("capture.index_hashed", captured.hashed.len() as u64);
         let hashed = captured.hashed;

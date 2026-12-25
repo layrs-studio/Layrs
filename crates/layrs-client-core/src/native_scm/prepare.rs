@@ -345,7 +345,7 @@ impl NativeClient {
         &self,
         session: Option<layrs_store_local::scm_v1::NativeStoreOpen>,
         expected: &CaptureBase,
-        mut snapshot: PreparedSnapshot,
+        snapshot: PreparedSnapshot,
         stamp: MutationStamp,
         reason: CaptureReason,
         recovery_required: bool,
@@ -410,21 +410,15 @@ impl NativeClient {
                 let recovery = recovery_batch(&reader, &space, snapshot, &stamp)?;
                 drop(reader);
                 drop(store);
-                // Best effort: a capture that trusted its index did not read
-                // the files an unproven Tree names, so its recovery can be
-                // refused; the folder is still unchanged. `step --full` reads
-                // every file and carries them.
-                if let Some(recovery) = recovery {
-                    let accepted = self.accept(&PreparedMutation {
-                        batch: recovery.0,
-                        step_id: base.id().clone(),
-                        chunks: recovery.1,
-                    });
-                    match accepted {
-                        Ok(_) => {}
-                        Err(error) if recovery_required => return Err(error),
-                        Err(_) => layrs_store_local::perf::count("capture.recovery_refused", 1),
-                    }
+                if let Some((batch, chunks)) = recovery {
+                    self.accept_recovery(
+                        &PreparedMutation {
+                            batch,
+                            step_id: base.id().clone(),
+                            chunks,
+                        },
+                        recovery_required,
+                    )?;
                 }
             }
             return Ok(CapturePlan::Unchanged {
@@ -486,49 +480,8 @@ impl NativeClient {
         )?;
         let observation =
             observation_with_identity(&stamp, &step, &worktree, reason, identity.as_ref());
-        // Spooled chunks already admitted to the Space (unchanged parts of a
-        // changed file) are durable, verified and closed, like the objects
-        // `retain_new_objects` drops: the batch carries only new content.
-        if snapshot
-            .chunks
-            .as_ref()
-            .is_some_and(|spool| std::sync::Arc::strong_count(spool) > 1)
-        {
-            layrs_store_local::perf::count("capture.forget_admitted_skipped_shared", 1);
-        }
-        // Only new objects, and no second form of a File the Space already
-        // holds, if its chunks can leave the spool with it.
-        let mut chunks = snapshot.chunks.take();
-        let new_objects_span = layrs_store_local::perf::span("prepare.new_objects");
-        let NewObjects {
-            objects,
-            mut redundant,
-            mut redundant_chunks,
-        } = new_objects(
-            &reader,
-            worktree.space_id(),
-            objects(snapshot, &step, &next),
-        )?;
-        if let Some(spool) = chunks.as_mut().and_then(std::sync::Arc::get_mut) {
-            let _span = layrs_store_local::perf::span("capture.forget_admitted_chunks");
-            spool.forget_known(|id| {
-                if redundant_chunks.contains(id) {
-                    return Ok(true);
-                }
-                reader.object_admitted_metadata(
-                    &layrs_store::scm::StoreObjectId::ChunkRaw(id.clone()),
-                    worktree.space_id(),
-                )
-            })?;
-        } else if chunks.is_some() {
-            redundant.clear();
-            redundant_chunks.clear();
-        }
-        let objects: Vec<CanonicalObject> = objects
-            .into_iter()
-            .filter(|object| !redundant_object(object, &redundant, &redundant_chunks))
-            .collect();
-        drop(new_objects_span);
+        let space = worktree.space_id().clone();
+        let (objects, chunks) = new_content(&reader, &space, snapshot, &step, &next)?;
         let _batch_span = layrs_store_local::perf::span("prepare.write_batch");
         let admissions = admissions_with_chunks(worktree.space_id(), &objects, chunks.as_deref());
         let batch = WriteBatch::new(
@@ -565,6 +518,73 @@ impl NativeClient {
             chunks,
         }))
     }
+
+    /// Best effort unless `required`: a capture that trusted its index did not
+    /// read the files an unproven Tree names, so its recovery can be refused;
+    /// the folder is still unchanged. `step --full` reads every file and
+    /// carries them.
+    fn accept_recovery(&self, recovery: &PreparedMutation, required: bool) -> Result<()> {
+        match self.accept(recovery) {
+            Ok(_) => {}
+            Err(error) if required => return Err(error),
+            Err(_) => layrs_store_local::perf::count("capture.recovery_refused", 1),
+        }
+        Ok(())
+    }
+}
+
+/// The objects and the spooled chunks of `snapshot`, `step` and `view` that a
+/// capture has to store.
+#[allow(clippy::type_complexity)]
+fn new_content(
+    reader: &NativeScmReader<'_>,
+    space: &layrs_core::scm::SpaceId,
+    mut snapshot: PreparedSnapshot,
+    step: &Step,
+    view: &RepositoryView,
+) -> Result<(
+    Vec<CanonicalObject>,
+    Option<std::sync::Arc<super::snapshot::SnapshotChunkSpool>>,
+)> {
+    // Spooled chunks already admitted to the Space (unchanged parts of a
+    // changed file) are durable, verified and closed, like the objects
+    // `new_objects` drops: the batch carries only new content.
+    if snapshot
+        .chunks
+        .as_ref()
+        .is_some_and(|spool| std::sync::Arc::strong_count(spool) > 1)
+    {
+        layrs_store_local::perf::count("capture.forget_admitted_skipped_shared", 1);
+    }
+    // Only new objects, and no second form of a File the Space already
+    // holds, if its chunks can leave the spool with it.
+    let mut chunks = snapshot.chunks.take();
+    let _span = layrs_store_local::perf::span("prepare.new_objects");
+    let NewObjects {
+        objects,
+        mut redundant,
+        mut redundant_chunks,
+    } = new_objects(reader, space, objects(snapshot, step, view))?;
+    if let Some(spool) = chunks.as_mut().and_then(std::sync::Arc::get_mut) {
+        let _span = layrs_store_local::perf::span("capture.forget_admitted_chunks");
+        spool.forget_known(|id| {
+            if redundant_chunks.contains(id) {
+                return Ok(true);
+            }
+            reader.object_admitted_metadata(
+                &layrs_store::scm::StoreObjectId::ChunkRaw(id.clone()),
+                space,
+            )
+        })?;
+    } else if chunks.is_some() {
+        redundant.clear();
+        redundant_chunks.clear();
+    }
+    let objects: Vec<CanonicalObject> = objects
+        .into_iter()
+        .filter(|object| !redundant_object(object, &redundant, &redundant_chunks))
+        .collect();
+    Ok((objects, chunks))
 }
 
 pub(super) fn operation(
@@ -601,15 +621,7 @@ fn operation_with_identity(
     )?)
 }
 fn observation(stamp: &MutationStamp, step: &Step, worktree: &Worktree) -> StepObservation {
-    observation_with_reason(stamp, step, worktree, CaptureReason::ManualSnapshot)
-}
-fn observation_with_reason(
-    stamp: &MutationStamp,
-    step: &Step,
-    worktree: &Worktree,
-    reason: CaptureReason,
-) -> StepObservation {
-    observation_with_identity(stamp, step, worktree, reason, None)
+    observation_with_identity(stamp, step, worktree, CaptureReason::ManualSnapshot, None)
 }
 fn observation_with_identity(
     stamp: &MutationStamp,

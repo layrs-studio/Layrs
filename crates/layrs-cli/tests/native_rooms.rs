@@ -323,10 +323,9 @@ fn room_merge_refuses_to_remove_untracked_files_under_a_replaced_folder() {
     assert_eq!(run(&project, &["status"], true)["needsRepair"], false);
 }
 
-/// A fast-forward writes the folder directly, under git's contract (user
-/// decision, 2026-11-17): no recovery journal, no backups, nothing left in
-/// the Store's attempt folders; the folder holds the target and no repair
-/// is pending.
+/// A fast-forward writes the folder directly, under git's contract: no
+/// recovery journal, no backups, nothing left in the Store's attempt folders;
+/// the folder holds the target and no repair is pending.
 #[test]
 fn a_fast_forward_writes_directly_without_a_journal() {
     let fixture = Fixture::new();
