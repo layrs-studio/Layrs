@@ -455,11 +455,19 @@ fn execute(
         CliCommand::ReleaseCreate { version } => {
             json!({"release":workspace.create_release(version,"").map_err(error)?})
         }
-        _ => {
-            return Err(CliError::runtime(
-                "This command is not yet connected to the native SCM engine.",
-            ));
-        }
+        CliCommand::Help
+        | CliCommand::Offline(_)
+        | CliCommand::Vfs(_)
+        | CliCommand::Room(_)
+        | CliCommand::Partial { .. }
+        | CliCommand::Remote { .. }
+        | CliCommand::GitScanCache { .. }
+        | CliCommand::Init { .. }
+        | CliCommand::Doctor
+        | CliCommand::Worktree(_)
+        | CliCommand::Compact { .. }
+        | CliCommand::Maintenance
+        | CliCommand::Diff { .. } => unreachable!("answered before it reaches here"),
     })
 }
 
