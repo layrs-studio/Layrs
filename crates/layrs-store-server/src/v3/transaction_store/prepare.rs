@@ -138,7 +138,7 @@ impl PgTransactionStore {
             .collect();
         let step_objects = self.prepare_steps(&new_steps, space).await?;
         let envelopes = self.envelopes(principal, request).await?;
-        let products = prepare_products(&self.repository, space, &envelopes, &mut steps)
+        let products = prepare_products(&self.repository, space, &envelopes, &mut steps, &closure)
             .await
             .map_err(|stop| match stop {
                 Stop::Failed(NotFound) => refuse(

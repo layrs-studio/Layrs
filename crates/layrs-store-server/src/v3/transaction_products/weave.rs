@@ -2,9 +2,9 @@
 //! attestation. Policy digests are opaque commitments: their preimage includes
 //! the local worker binary and is deliberately not guessed by the server.
 use super::*;
-use crate::v3::closure::{VerifiedClosure, conflicts::entry_at, verify_tree_closure};
+use crate::v3::closure::{conflicts::entry_at, verify_tree_closure};
 use crate::v3::transaction_plan::Stop;
-use layrs_core::scm::{RepoPath, TreeEntry, TreeEntryTarget};
+use layrs_core::scm::{ConflictId, RepoPath, TreeEntry, TreeEntryTarget};
 use layrs_lens_sdk::LensPin;
 use layrs_weave::{reconciliation::NativeLens, wasm_host};
 use serde_json::{Value, json};
@@ -19,22 +19,30 @@ fn mismatch(message: &str) -> Stop {
 }
 
 /// Checks a receipt against its exact result and the Step DAG. Returns the
-/// objects of that result.
+/// objects of that result which are not in `closure`, that of the new Steps.
 pub(super) async fn verify(
     repository: &PgV3Repository,
     product: &ProductEnvelope,
     record: &WeaveReceiptRecord,
     steps: &mut SpaceSteps,
+    closure: &VerifiedClosure,
 ) -> Checked<Vec<ObjectId>> {
     let space = &record.space_id;
     let previously_admitted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM products WHERE space_id=$1 AND logical_id=$2 AND product_object_id=$3)")
         .bind(space.as_str()).bind(product.logical_id()).bind(product.object_id().as_str())
         .fetch_one(repository.pool()).await?;
     let root = steps.get(&record.result_step_id).await?.root_tree_id();
-    let root = ObjectId::parse(root.as_str()).expect("typed Tree ID");
-    let closure = verify_tree_closure(repository, space, vec![root], steps).await?;
-    if !closure.conflicts.iter().eq(&record.conflict_ids)
-        || closure.conflicts.is_empty() != (record.outcome == WeaveOutcome::Clean)
+    let root = root.clone();
+    let admitted = if steps.is_new(&record.result_step_id) {
+        None
+    } else {
+        let root = ObjectId::parse(root.as_str()).expect("typed Tree ID");
+        Some(verify_tree_closure(repository, space, vec![root], steps).await?)
+    };
+    let closure = admitted.as_ref().unwrap_or(closure);
+    let conflicts = closure.conflicts_under(&root);
+    if !conflicts.iter().copied().eq(&record.conflict_ids)
+        || conflicts.is_empty() != (record.outcome == WeaveOutcome::Clean)
     {
         return Err(mismatch(
             "Weave outcome and conflicts differ from exact result closure",
@@ -43,7 +51,8 @@ pub(super) async fn verify(
     let contract = Contract {
         repository,
         record,
-        closure: &closure,
+        closure,
+        conflicts,
         heads: (record.source_heads.iter())
             .chain(&record.target_heads_before)
             .cloned()
@@ -71,7 +80,8 @@ pub(super) async fn verify(
             error => error.into(),
         })?;
     contract.check_graph(product, steps).await?;
-    Ok(closure.objects.into_keys().collect())
+    let objects = admitted.map(|closure| closure.objects.into_keys().collect());
+    Ok(objects.unwrap_or_default())
 }
 
 /// Whether a client ran one of the Lenses that every Layrs carries.
@@ -131,6 +141,8 @@ struct Contract<'a> {
     repository: &'a PgV3Repository,
     record: &'a WeaveReceiptRecord,
     closure: &'a VerifiedClosure,
+    /// Those of the result.
+    conflicts: BTreeSet<&'a ConflictId>,
     heads: Vec<StepId>,
     /// None when one of the merge bases is not a Step.
     bases: Option<Vec<StepId>>,
@@ -142,9 +154,9 @@ impl Contract<'_> {
         let profile = &self.record.determinism_profile;
         let limits = &profile.limits;
         check_profile(profile)?;
-        let pinned: BTreeSet<_> = (self.closure.conflict_documents.iter())
-            .filter(|(_, conflict)| !conflict.document()["lensPin"].is_null())
-            .map(|(id, _)| id)
+        let documents = &self.closure.conflict_documents;
+        let pinned: BTreeSet<_> = (self.conflicts.iter().copied())
+            .filter(|id| !documents[*id].document()["lensPin"].is_null())
             .collect();
         if profile.host_policy.id == "layrs.no-lens-execution" {
             if !executions.is_empty()

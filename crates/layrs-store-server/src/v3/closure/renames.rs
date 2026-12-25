@@ -1,7 +1,6 @@
 //! Reproduce exact rename policy from authorized immutable source Trees.
 //! Shape/hash validation alone never permits a coupled placement reference.
 use super::*;
-use layrs_core::scm::TreeId;
 use layrs_weave::graph_merge::{GraphMergeLimits, MergeObjects, validate_conflict_layout};
 
 pub(super) fn matches_receipt(
@@ -56,11 +55,7 @@ pub(super) async fn validate(
     }
     let limits = GraphMergeLimits::default();
     let mut objects = MergeObjects {
-        trees: closure
-            .trees
-            .iter()
-            .map(|t| (t.id().clone(), t.clone()))
-            .collect(),
+        trees: closure.trees.clone(),
         conflicts: closure.conflict_documents.clone(),
         ..MergeObjects::default()
     };

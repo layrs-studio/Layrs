@@ -37,9 +37,8 @@ impl<'a> ClosureWalk<'a> {
             steps,
             closure: VerifiedClosure {
                 objects: BTreeMap::new(),
-                trees: vec![],
-                conflicts: BTreeSet::new(),
-                conflict_edges: vec![],
+                trees: BTreeMap::new(),
+                conflict_edges: BTreeMap::new(),
                 conflict_documents: BTreeMap::new(),
             },
             pending: roots.into_iter().map(|id| (id, ObjectKind::Tree)).collect(),
@@ -93,8 +92,7 @@ impl<'a> ClosureWalk<'a> {
             let bytes = read.next().await.expect("one read per object")?;
             match descriptor.kind {
                 ObjectKind::Conflict => {
-                    self.enter_conflict(descriptor.object_id.clone(), &bytes)
-                        .await?;
+                    self.enter_conflict(&bytes).await?;
                 }
                 ObjectKind::Tombstone => {
                     let value: Tombstone = serde_json::from_slice(&bytes).map_err(corrupt)?;
@@ -135,7 +133,7 @@ impl<'a> ClosureWalk<'a> {
                 kind,
             ));
         }
-        self.closure.trees.push(tree);
+        self.closure.trees.insert(tree.id().clone(), tree);
         if self.pending.len() > MAX_OBJECTS {
             return Err(V3StoreError::LimitExceeded {
                 resource: "transaction closure queue",
@@ -145,7 +143,7 @@ impl<'a> ClosureWalk<'a> {
         Ok(())
     }
 
-    async fn enter_conflict(&mut self, id: ObjectId, bytes: &[u8]) -> V3StoreResult<()> {
+    async fn enter_conflict(&mut self, bytes: &[u8]) -> V3StoreResult<()> {
         let conflict = PlannedConflict::from_canonical_bytes(bytes).map_err(corrupt)?;
         conflicts::verify_origins(self.repo, self.space, &conflict, self.steps).await?;
         self.payload_ids
@@ -190,11 +188,9 @@ impl<'a> ClosureWalk<'a> {
         }
         edges.sort();
         edges.dedup();
-        self.closure.conflicts.insert(conflict.id());
-        self.closure
-            .conflict_documents
-            .insert(conflict.id(), conflict);
-        self.closure.conflict_edges.push((id, edges));
+        let id = conflict.id();
+        self.closure.conflict_edges.insert(id.clone(), edges);
+        self.closure.conflict_documents.insert(id, conflict);
         Ok(())
     }
 

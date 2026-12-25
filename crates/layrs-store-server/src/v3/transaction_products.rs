@@ -1,6 +1,7 @@
 //! Bounded immutable Layer/Marker/Release admission. Layer revisions, Proofs and
 //! policy changes have separate protocols and cannot be smuggled through here.
 mod weave;
+use super::closure::VerifiedClosure;
 use super::space_steps::SpaceSteps;
 use super::transaction_plan::{Checked, refuse, reject};
 use super::*;
@@ -78,12 +79,13 @@ fn kind_and_space(product: &ProductEnvelope) -> Option<(&'static str, &SpaceId)>
     }
 }
 /// Checks the Products in the given order, in which a dependency comes before
-/// its dependents, and makes them durable.
+/// its dependents, and makes them durable. `closure` is that of the new Steps.
 pub(crate) async fn prepare_products(
     repository: &PgV3Repository,
     space: &SpaceId,
     products: &[ProductEnvelope],
     steps: &mut SpaceSteps,
+    closure: &VerifiedClosure,
 ) -> Checked<Vec<PreparedProduct>> {
     let mut prepared = Vec::new();
     for product in products {
@@ -96,7 +98,7 @@ pub(crate) async fn prepare_products(
         }
         let mut availability = match product {
             ProductEnvelope::Weave { record, .. } => {
-                weave::verify(repository, product, record, steps).await?
+                weave::verify(repository, product, record, steps, closure).await?
             }
             _ => vec![],
         };
@@ -105,7 +107,6 @@ pub(crate) async fn prepare_products(
             let id = product.object_id();
             let descriptor = load_space_descriptor(repository.pool(), space, id).await?;
             repository.cas().verify_existing(&descriptor).await?;
-            availability.push(id.clone());
         }
         for step in product.dependencies().0 {
             if !steps.is_new(step) {
@@ -253,26 +254,21 @@ pub(crate) async fn recheck_products(
             .execute(&mut **tx)
             .await?;
     }
+    let mut needed = BTreeSet::new();
     for product in products {
         product.existing = is_admitted(&mut **tx, space, &product.envelope).await?;
         if product.existing {
-            let id = product.envelope.object_id();
-            if !product.availability.contains(id) {
-                product.availability.push(id.clone());
-            }
+            needed.insert(product.envelope.object_id());
         } else if let ProductEnvelope::Weave { record, .. } = &product.envelope {
             weave::recheck_lenses(repository, tx, record).await?;
         }
-        for id in &product.availability {
-            let exists:Option<String>=sqlx::query_scalar("SELECT a.object_id FROM space_object_availability a JOIN canonical_objects o ON o.object_id=a.object_id WHERE a.space_id=$1 AND a.object_id=$2 AND a.availability_state='available' AND o.verification_state='verified' FOR SHARE OF a,o")
-                .bind(space.as_str()).bind(id.as_str()).fetch_optional(&mut **tx).await?;
-            if exists.is_none() {
-                return Err(refuse(
-                    RejectionCode::MissingObject,
-                    "Product dependency was quarantined before admission",
-                ));
-            }
-        }
+        needed.extend(&product.availability);
+    }
+    if !lock_available(tx, space, needed).await? {
+        return Err(refuse(
+            RejectionCode::MissingObject,
+            "Product dependency was quarantined before admission",
+        ));
     }
     Ok(())
 }

@@ -711,6 +711,7 @@ async fn a_large_merge_is_admitted_as_its_client_accepted_it() {
     let facade = server.facade(&repository);
     let alice = Account::new(&server.router(&repository), server.bootstrap().await);
     let principal = facade.authenticate_bearer(alice.token()).await.unwrap();
+    large_merge_drill::many_merges(&server.pool, &facade, &principal).await;
     large_merge_drill::many_branches(&facade, &principal).await;
     large_merge_drill::rename_conflict(&facade, &principal).await;
     server.close().await;

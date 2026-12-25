@@ -9,6 +9,7 @@ use super::{
 use futures_util::{StreamExt, stream, stream::BoxStream};
 use layrs_core::scm::{
     ConflictId, FileId, FileManifest, ObjectId, SpaceId, StepId, Tombstone, Tree, TreeEntryTarget,
+    TreeId,
 };
 use layrs_sync::v3::{ObjectDescriptor, ObjectKind};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -205,10 +206,40 @@ pub(crate) async fn insert_manifests(
 type ConflictEdgeTargets = Vec<(Option<ObjectId>, Option<FileId>)>;
 pub(crate) struct VerifiedClosure {
     pub objects: BTreeMap<ObjectId, ObjectDescriptor>,
-    pub trees: Vec<Tree>,
-    pub conflicts: BTreeSet<ConflictId>,
-    pub conflict_edges: Vec<(ObjectId, ConflictEdgeTargets)>,
+    pub trees: BTreeMap<TreeId, Tree>,
+    pub conflict_edges: BTreeMap<ConflictId, ConflictEdgeTargets>,
     pub conflict_documents: BTreeMap<ConflictId, layrs_weave::graph_merge::PlannedConflict>,
+}
+
+impl VerifiedClosure {
+    /// The Conflicts below one of its Trees, and below the terms of these.
+    pub fn conflicts_under(&self, root: &TreeId) -> BTreeSet<&ConflictId> {
+        let mut conflicts = BTreeSet::new();
+        if self.conflict_documents.is_empty() {
+            return conflicts;
+        }
+        let mut seen = BTreeSet::new();
+        let mut pending: Vec<_> = self.trees.get(root).into_iter().collect();
+        while let Some(tree) = pending.pop() {
+            if !seen.insert(tree.id()) {
+                continue;
+            }
+            for entry in tree.entries() {
+                let target = entry.target();
+                pending.extend(target.tree_id().and_then(|id| self.trees.get(id)));
+                let Some(conflict) = target.conflict_id() else {
+                    continue;
+                };
+                if conflicts.insert(conflict) {
+                    let terms = self.conflict_edges.get(conflict).into_iter().flatten();
+                    let terms = terms.filter_map(|(object, _)| object.as_ref());
+                    let trees = terms.filter_map(|id| TreeId::parse(id.as_str()).ok());
+                    pending.extend(trees.filter_map(|id| self.trees.get(&id)));
+                }
+            }
+        }
+        conflicts
+    }
 }
 
 pub(crate) async fn verify_tree_closure(
@@ -219,9 +250,7 @@ pub(crate) async fn verify_tree_closure(
 ) -> V3StoreResult<VerifiedClosure> {
     let validation_roots = roots
         .iter()
-        .map(|id| {
-            layrs_core::scm::TreeId::parse(id.as_str()).map_err(|_| V3StoreError::IdentityMismatch)
-        })
+        .map(|id| TreeId::parse(id.as_str()).map_err(|_| V3StoreError::IdentityMismatch))
         .collect::<V3StoreResult<BTreeSet<_>>>()?;
     let mut walk = walk::ClosureWalk::new(repo, space, roots, steps);
     walk.run().await?;
@@ -318,7 +347,7 @@ pub(crate) async fn insert_tree_edges(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     closure: &VerifiedClosure,
 ) -> V3StoreResult<()> {
-    let trees = closure.trees.iter().flat_map(|tree| {
+    let trees = closure.trees.values().flat_map(|tree| {
         tree.entries().iter().enumerate().map(|(ordinal, entry)| {
             let (object, file) = match entry.target() {
                 TreeEntryTarget::Tree { tree_id } => (Some(tree_id.as_str()), None),

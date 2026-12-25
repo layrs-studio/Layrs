@@ -3,7 +3,7 @@ use super::prepare::{Content, Prepared};
 use super::*;
 use crate::v3::collaboration::{PgCollaborationStore, gates};
 use crate::v3::observations::assertions;
-use crate::v3::{space_access, transaction_products};
+use crate::v3::{lock_available, space_access, transaction_products};
 
 impl PgTransactionStore {
     /// Refuses content that another transaction made invalid, and holds every
@@ -104,17 +104,4 @@ async fn check_administrator(
         ));
     }
     Ok(())
-}
-
-/// Holds distinct objects verified and available until the transaction ends;
-/// false if one of them is not.
-async fn lock_available<'a>(
-    tx: &mut Transaction<'_, Postgres>,
-    space: &SpaceId,
-    objects: impl IntoIterator<Item = &'a ObjectId>,
-) -> V3StoreResult<bool> {
-    let objects: Vec<_> = objects.into_iter().map(ObjectId::as_str).collect();
-    let locked = sqlx::query("SELECT a.object_id FROM space_object_availability a JOIN canonical_objects o ON o.object_id=a.object_id WHERE a.space_id=$1 AND a.object_id=ANY($2) AND a.availability_state='available' AND o.verification_state='verified' ORDER BY a.object_id FOR SHARE OF a,o")
-        .bind(space.as_str()).bind(&objects).fetch_all(&mut **tx).await?;
-    Ok(locked.len() == objects.len())
 }

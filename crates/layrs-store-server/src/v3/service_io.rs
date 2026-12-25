@@ -3,7 +3,7 @@ use super::{CatalogedCas, PrincipalContext, V3StoreError, V3StoreResult};
 use futures_util::StreamExt;
 use layrs_core::scm::{ActorId, ObjectId, SpaceId};
 use layrs_sync::v3::{Compression, ObjectDescriptor, PrincipalId};
-use sqlx::{PgPool, Row, postgres::PgRow};
+use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgRow};
 use std::{collections::BTreeMap, io::Read};
 
 pub async fn load_principal_context(
@@ -94,6 +94,19 @@ pub(crate) async fn load_policy_descriptors(
         .fetch_all(db)
         .await?,
     )
+}
+
+/// Holds distinct objects verified and available until the transaction ends;
+/// false if one of them is not.
+pub(crate) async fn lock_available<'a>(
+    tx: &mut Transaction<'_, Postgres>,
+    space: &SpaceId,
+    objects: impl IntoIterator<Item = &'a ObjectId>,
+) -> V3StoreResult<bool> {
+    let objects: Vec<_> = objects.into_iter().map(ObjectId::as_str).collect();
+    let locked = sqlx::query("SELECT a.object_id FROM space_object_availability a JOIN canonical_objects o ON o.object_id=a.object_id WHERE a.space_id=$1 AND a.object_id=ANY($2) AND a.availability_state='available' AND o.verification_state='verified' ORDER BY a.object_id FOR SHARE OF a,o")
+        .bind(space.as_str()).bind(&objects).fetch_all(&mut **tx).await?;
+    Ok(locked.len() == objects.len())
 }
 
 /// Collects only explicitly bounded metadata/content. Large transfers use CAS streams.

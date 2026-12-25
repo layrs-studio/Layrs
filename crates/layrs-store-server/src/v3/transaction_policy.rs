@@ -385,14 +385,11 @@ pub(crate) async fn recheck(
             ));
         }
     }
-    for id in &prepared.availability {
-        let found: Option<String> = sqlx::query_scalar("SELECT a.object_id FROM space_object_availability a JOIN canonical_objects o USING(object_id) WHERE a.space_id=$1 AND a.object_id=$2 AND a.availability_state='available' AND o.verification_state='verified' FOR SHARE OF a,o").bind(space.as_str()).bind(id.as_str()).fetch_optional(&mut **tx).await?;
-        if found.is_none() {
-            return Err(refuse(
-                RejectionCode::MissingObject,
-                "Policy dependency became unavailable",
-            ));
-        }
+    if !lock_available(tx, space, &prepared.availability).await? {
+        return Err(refuse(
+            RejectionCode::MissingObject,
+            "Policy dependency became unavailable",
+        ));
     }
     for id in &prepared.predecessors {
         // Products are immutable to the runtime role. The surrounding CAS budget

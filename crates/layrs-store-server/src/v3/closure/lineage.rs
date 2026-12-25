@@ -1,7 +1,7 @@
 //! A new pinned Conflict comes from a validated Weave or a monotonic resolution
 //! of the exact Conflict at the same path in one of its direct parent Steps.
 use super::*;
-use layrs_core::scm::{Step, TreeEntry, TreeId};
+use layrs_core::scm::{Step, TreeEntry};
 use layrs_sync::v3::{ProductEnvelope, WeaveReceiptRecord};
 use layrs_weave::graph_merge::PlannedConflict;
 use serde_json::Value;
@@ -130,12 +130,12 @@ pub(crate) async fn validate(
 /// leads to none, nearly all of a project, is then met once and not once per
 /// Step.
 fn leading_entries<'t>(
-    trees: &'t [Tree],
+    trees: &'t BTreeMap<TreeId, Tree>,
     checked: &BTreeMap<&ConflictId, &PlannedConflict>,
 ) -> BTreeMap<&'t TreeId, Vec<&'t TreeEntry>> {
     let mut holders = BTreeMap::<_, Vec<_>>::new();
     let mut pending = Vec::new();
-    for tree in trees {
+    for tree in trees.values() {
         for entry in tree.entries() {
             let target = entry.target();
             if let Some(child) = target.tree_id() {
