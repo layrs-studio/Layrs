@@ -8,11 +8,20 @@ use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
 use layrs_sync::v3::{ObjectDescriptor, ObjectKind};
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, LazyLock, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::UNIX_EPOCH,
 };
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+/// In a container every server has the same process id, before and after a
+/// crash: this tells their temporary files apart.
+static STARTED: LazyLock<u128> =
+    LazyLock::new(|| UNIX_EPOCH.elapsed().map_or(0, |time| time.as_nanos()));
 mod maintenance;
 pub use maintenance::FsCasMaintenance;
 
@@ -20,8 +29,10 @@ pub use maintenance::FsCasMaintenance;
 pub struct FsServerCas {
     root: PathBuf,
     limits: CasLimits,
+    /// The object folders whose own names a crash cannot lose.
+    folders: Arc<Mutex<BTreeSet<PathBuf>>>,
     // Every clone keeps the shared process-lifetime maintenance fence alive.
-    _maintenance: std::sync::Arc<std::fs::File>,
+    _maintenance: Arc<std::fs::File>,
 }
 
 impl FsServerCas {
@@ -42,10 +53,12 @@ impl FsServerCas {
         tokio::fs::create_dir_all(root.join("staging")).await?;
         sync_directory(root.join("objects")).await?;
         sync_directory(root.join("staging")).await?;
+        sync_directory(root.clone()).await?;
         Ok(Self {
             root,
             limits,
-            _maintenance: std::sync::Arc::new(maintenance),
+            folders: Arc::default(),
+            _maintenance: Arc::new(maintenance),
         })
     }
 
@@ -67,9 +80,25 @@ impl FsServerCas {
 
     fn temp_path(&self) -> PathBuf {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        self.root
-            .join("staging")
-            .join(format!("{}.{}.upload", std::process::id(), sequence))
+        self.root.join("staging").join(format!(
+            "{}.{}.{sequence}.upload",
+            std::process::id(),
+            *STARTED
+        ))
+    }
+
+    /// Makes `folder`, two levels below `objects`, and its name durable.
+    async fn create_folder(&self, folder: &Path) -> V3StoreResult<()> {
+        let durable = || self.folders.lock().unwrap_or_else(PoisonError::into_inner);
+        if durable().contains(folder) {
+            return Ok(());
+        }
+        tokio::fs::create_dir_all(folder).await?;
+        for parent in folder.ancestors().skip(1).take(2) {
+            sync_directory(parent.to_path_buf()).await?;
+        }
+        durable().insert(folder.to_path_buf());
+        Ok(())
     }
 }
 
@@ -97,21 +126,21 @@ impl ServerCas for FsServerCas {
         let parent = destination
             .parent()
             .ok_or_else(|| V3StoreError::Backend("object path has no parent".into()))?;
-        tokio::fs::create_dir_all(parent).await?;
+        self.create_folder(parent).await?;
 
-        match tokio::fs::hard_link(&temp, &destination).await {
-            Ok(()) => {
-                sync_directory(parent.to_path_buf()).await?;
-                drop(cleanup);
-                Ok(PutOutcome::Installed)
-            }
+        let outcome = match tokio::fs::hard_link(&temp, &destination).await {
+            Ok(()) => PutOutcome::Installed,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                verify_file(destination, descriptor.clone(), self.limits).await?;
-                drop(cleanup);
-                Ok(PutOutcome::AlreadyPresent)
+                verify_file(destination.clone(), descriptor.clone(), self.limits).await?;
+                PutOutcome::AlreadyPresent
             }
-            Err(error) => Err(error.into()),
-        }
+            Err(error) => return Err(error.into()),
+        };
+        // Also for an object already there: who linked it may not have come
+        // this far yet.
+        sync_directory(parent.to_path_buf()).await?;
+        drop(cleanup);
+        Ok(outcome)
     }
 
     async fn holds(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<bool> {

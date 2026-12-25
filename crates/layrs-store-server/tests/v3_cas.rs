@@ -16,6 +16,23 @@ use std::{
 
 static TEMP: AtomicU64 = AtomicU64::new(1);
 
+/// In a container a server has the process id of the one that crashed.
+#[tokio::test]
+async fn an_upload_left_by_a_crash_does_not_refuse_the_next_ones() {
+    let root = TestDir::new();
+    let cas = FsServerCas::open(&root.0, CasLimits::default())
+        .await
+        .unwrap();
+    for sequence in 1..200 {
+        let left = format!("staging/{}.{sequence}.upload", std::process::id());
+        std::fs::write(root.0.join(left), b"partial").unwrap();
+    }
+    let bytes: &[u8] = b"after the crash";
+    let descriptor = descriptor(ObjectKind::Chunk, bytes, bytes, Compression::Identity);
+    let stored = cas.put_if_absent(&descriptor, body(bytes)).await;
+    assert_eq!(stored.unwrap(), PutOutcome::Installed);
+}
+
 #[tokio::test]
 async fn existing_filesystem_object_requires_full_verified_upload_body() {
     let root = TestDir::new();
