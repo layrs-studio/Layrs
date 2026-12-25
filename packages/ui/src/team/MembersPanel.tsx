@@ -5,6 +5,7 @@ import { Avatar, Badge, Banner, EmptyState, Loading } from "../components/Feedba
 import { useToast } from "../components/Toast";
 import { roleSummary } from "./access-model";
 import { FormDialog } from "./FormDialog";
+import { PanelError } from "./PanelError";
 import { PersonPicker } from "./PersonPicker";
 import { memberRoles, type MemberRole, type Person, type TeamTransport } from "./types";
 import type { Directory } from "./useDirectory";
@@ -52,7 +53,7 @@ export function MembersPanel({
   if (!canAdminister)
     return (
       <EmptyState icon={<Users size={22} />} title="Liste des membres réservée aux administrateurs du projet">
-        {error ? <Banner tone="danger">{error}</Banner> : "Votre compte peut consulter les équipes et vos propres accès (Accès aux fichiers), mais pas la liste nominative des membres."}
+        {error ? <PanelError error={error} onRetry={directory.reload} /> : "Votre compte peut consulter les équipes et vos propres accès (Accès aux fichiers), mais pas la liste nominative des membres."}
       </EmptyState>
     );
 

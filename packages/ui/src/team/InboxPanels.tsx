@@ -7,6 +7,7 @@ import { useToast } from "../components/Toast";
 import { normalizeTime, when } from "./time";
 import { ConfirmDialog, type Confirmation } from "./ConfirmDialog";
 import { invitationStatus } from "./InvitationsPanel";
+import { PanelError } from "./PanelError";
 import { eventLabels, memberRoles, type Invitation, type InvitationPage, type NoticePage, type Notice, type TeamTransport } from "./types";
 import { useTask } from "./useTask";
 import { validReviewContext } from "../native-review-context";
@@ -63,7 +64,7 @@ export function InvitationInbox({
   const others = (items ?? []).filter((item) => item.state !== "pending");
   return (
     <div className="team-panel team-panel--narrow">
-      {task.error && <Banner tone="danger">{task.error}</Banner>}
+      <PanelError error={task.error} onRetry={!items && load} />
       {!items ? (
         !task.error && <Loading label="Lecture des invitations…" />
       ) : !items.length ? (
@@ -229,7 +230,7 @@ export function ProjectActivity({
           Marquer comme lus
         </Button>
       </div>
-      {task.error && <Banner tone="danger">{task.error}</Banner>}
+      <PanelError error={task.error} onRetry={!items && load} />
       {!items ? (
         !task.error && <Loading label="Lecture de l’activité…" />
       ) : !items.length ? (

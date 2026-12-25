@@ -5,6 +5,7 @@ import { Badge, Banner, EmptyState, Loading } from "../components/Feedback";
 import { useToast } from "../components/Toast";
 import { timeOf, when } from "./time";
 import { ConfirmDialog, type Confirmation } from "./ConfirmDialog";
+import { PanelError } from "./PanelError";
 import type { TeamTransport, Token } from "./types";
 import { useTask } from "./useTask";
 
@@ -47,7 +48,7 @@ export function TokensPanel({
   const inactive = (tokens ?? []).filter((token) => !active.includes(token));
   return (
     <div className="team-panel">
-      {task.error && <Banner tone="danger">{task.error}</Banner>}
+      <PanelError error={task.error} onRetry={!tokens && load} />
       {!tokens ? (
         !task.error && <Loading label="Lecture des sessions…" />
       ) : !tokens.length ? (

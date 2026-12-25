@@ -7,6 +7,7 @@ import { PasswordField, SelectField, TextField } from "../components/Field";
 import { useToast } from "../components/Toast";
 import { ConfirmDialog, type Confirmation } from "./ConfirmDialog";
 import { FormDialog } from "./FormDialog";
+import { PanelError } from "./PanelError";
 import { SecretReveal, type RevealedSecret } from "./SecretReveal";
 import { accountKinds, type Account, type TeamTransport } from "./types";
 import { useTask } from "./useTask";
@@ -59,7 +60,7 @@ export function AccountsPanel({ scope, administration, selfId }: { scope: string
           Créer un compte
         </Button>
       </div>
-      {task.error && <Banner tone="danger">{task.error}</Banner>}
+      <PanelError error={task.error} onRetry={!accounts && load} />
       {more && <Banner tone="info">Seuls les 256 premiers comptes sont listés.</Banner>}
       {!accounts ? (
         !task.error && <Loading label="Lecture des comptes…" />
@@ -206,7 +207,7 @@ export function ServiceAccountsPanel({ scope, administration }: { scope: string;
           Créer un compte de service
         </Button>
       </div>
-      {task.error && <Banner tone="danger">{task.error}</Banner>}
+      <PanelError error={task.error} onRetry={!accounts && load} />
       {!accounts ? (
         !task.error && <Loading label="Lecture des comptes de service…" />
       ) : !services.length ? (

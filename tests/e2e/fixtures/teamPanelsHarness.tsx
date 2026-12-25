@@ -5,6 +5,7 @@ import {
   AccountsPanel,
   AutomationsPanel,
   InvitationInbox,
+  InvitationsPanel,
   MembersPanel,
   ProjectActivity,
   ProtectionsPanel,
@@ -14,11 +15,11 @@ import {
   ToastProvider,
   TokensPanel,
   WebhooksPanel,
-  type CollabTransport,
-  type Directory,
   type LayerRef,
   type TeamTransport,
 } from "../../../packages/ui/src";
+import type { CollabTransport } from "../../../packages/ui/src/collab/types";
+import type { Directory } from "../../../packages/ui/src/team/useDirectory";
 
 const id = (letter: string) => `blake3:${letter.repeat(64)}`;
 const layers: LayerRef[] = [
@@ -31,14 +32,16 @@ const directory: Directory = {
 };
 const shared = { scope: "team-panels", directory, layers, projectName: "Démo" };
 
-/** Every panel that reads the server by itself, while each read fails. */
+/** Every panel that reads the server, while each read fails. Returns the reads asked so far. */
 export function mountFailingPanels(host: HTMLElement) {
-  const refuse = async () => { throw new Error("backend_error"); };
-  const administration: TeamTransport = refuse;
-  const props = { ...shared, administration };
+  const reads: string[] = [];
+  const refuse = async (read: string) => { reads.push(read); throw new Error("backend_error"); };
+  const administration: TeamTransport = (command: { action: string }) => refuse(command.action);
+  const props = { ...shared, directory: { ...directory, reload: () => refuse("directory").catch(() => {}) }, administration };
   createRoot(host).render(createElement(ToastProvider, null, createElement(Fragment, null,
     createElement(TokensPanel, { ...props, onCurrentRevoked: () => {} }),
     createElement(InvitationInbox, { ...props, projectName: () => undefined, onOpenProject: () => {} }),
+    createElement(InvitationsPanel, { ...props, self: null }),
     createElement(ProjectActivity, { ...props, onOpenReview: () => {} }),
     createElement(WebhooksPanel, { ...props, canManage: true }),
     createElement(AccountsPanel, { ...props, selfId: "principal:alice" }),
@@ -46,8 +49,9 @@ export function mountFailingPanels(host: HTMLElement) {
     createElement(AutomationsPanel, { ...props, onEdit: () => {} }),
     createElement(ProtectionsPanel, { ...props, canConfigure: true }),
     createElement(TeamsPanel, props),
-    createElement(AccessPanel, { ...props, self: null, canChange: true, loadContext: refuse, loadPage: refuse }),
+    createElement(AccessPanel, { ...props, self: null, canChange: true, loadContext: () => refuse("files"), loadPage: () => refuse("files") }),
   )));
+  return reads;
 }
 
 /** Protections and file access, whose reads of a Layer are answered on demand. */

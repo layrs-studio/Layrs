@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Bot, Workflow } from "lucide-react";
 import { Button } from "../components/Button";
 import { Badge, Banner, Card, EmptyState, Loading } from "../components/Feedback";
+import { PanelError } from "./PanelError";
 import { personName, type LayerRef, type Protection, type TeamTransport } from "./types";
 import type { Directory } from "./useDirectory";
 import { useTask } from "./useTask";
@@ -29,11 +30,13 @@ export function AutomationsPanel({
   const task = useTask(scope);
   const [values, setValues] = useState<Map<string, Protection | null> | null>(null);
 
-  useEffect(() => {
-    void task.run("load", async (live) => {
+  const load = () =>
+    task.run("load", async (live) => {
       const entries = await Promise.all(layers.map(async (layer) => [layer.layerId, await administration<Protection | null>({ action: "protection", layer: layer.layerId })] as const));
       if (live()) setValues(new Map(entries));
     }, "Les protections n’ont pas pu être lues.");
+  useEffect(() => {
+    void load();
   }, [scope, layers.map((layer) => layer.layerId).join("|")]);
 
   if (!layers.length)
@@ -48,7 +51,7 @@ export function AutomationsPanel({
         Une validation automatique exécute une recette figée sur la capture exacte proposée. Seuls des comptes de service de confiance, membres du projet avec le rôle
         Automatisation, peuvent déposer la preuve. Les exécutions et leurs journaux se consultent depuis les revues.
       </p>
-      {task.error && <Banner tone="danger">{task.error}</Banner>}
+      <PanelError error={task.error} onRetry={!values && load} />
       {!values ? (
         !task.error && <Loading label="Lecture des validations…" />
       ) : (

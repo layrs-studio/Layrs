@@ -11,6 +11,7 @@ import { FormDialog } from "./FormDialog";
 import { personName, teamRoles, type Person, type Team, type TeamHistoryPage, type TeamRole, type TeamTransport } from "./types";
 import type { Directory } from "./useDirectory";
 import { OrganisationTeamsPanel } from "./OrganisationTeamsPanel";
+import { PanelError } from "./PanelError";
 
 type Editor = { original: Team | null; archive: boolean };
 
@@ -51,7 +52,7 @@ export function TeamsPanel({
       {organisationTeams}
       <h2 className="team-section-title">Équipes historiques du projet</h2>
       <p className="team-muted">Ces équipes restent liées à ce projet. Leur composition et leurs droits existants sont conservés.</p>
-      {error && <Banner tone="danger">{error}</Banner>}
+      <PanelError error={error} onRetry={directory.reload} />
       <div className="team-toolbar">
         <p className="team-muted">
           Une équipe donne le même rôle à tous ses membres dans ce projet. Les accès individuels restent indépendants et un refus explicite reste prioritaire.

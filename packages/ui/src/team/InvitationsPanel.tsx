@@ -8,6 +8,7 @@ import { useToast } from "../components/Toast";
 import { normalizeTime, when } from "./time";
 import { ConfirmDialog, type Confirmation } from "./ConfirmDialog";
 import { FormDialog } from "./FormDialog";
+import { PanelError } from "./PanelError";
 import { PersonPicker } from "./PersonPicker";
 import { invitationStates, personName, type Invitation, type InvitationPage, type Person, type TeamTransport } from "./types";
 import type { Directory } from "./useDirectory";
@@ -41,9 +42,8 @@ export function InvitationsPanel({
   onInviteHandled?: () => void;
 }) {
   const task = useTask(scope);
-  const [items, setItems] = useState<Invitation[]>([]);
+  const [items, setItems] = useState<Invitation[] | null>(null);
   const [next, setNext] = useState<number | null>(null);
-  const [loaded, setLoaded] = useState(false);
   const [inviting, setInviting] = useState(false);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
   const toast = useToast();
@@ -54,9 +54,8 @@ export function InvitationsPanel({
       task.run("load", async (live) => {
         const page = await administration<InvitationPage>({ action: "listInvitations", after: more ? (next ?? 0) : 0 });
         if (!live()) return;
-        setItems((current) => (more ? [...current, ...page.invitations.filter((item) => !current.some((known) => known.invitationId === item.invitationId))] : page.invitations));
+        setItems((current) => (more && current ? [...current, ...page.invitations.filter((item) => !current.some((known) => known.invitationId === item.invitationId))] : page.invitations));
         setNext(page.nextAfter);
-        setLoaded(true);
       }, "Les invitations n’ont pas pu être lues."),
     [administration, next, task],
   );
@@ -81,8 +80,8 @@ export function InvitationsPanel({
       </EmptyState>
     );
 
-  const pending = items.filter((item) => item.state === "pending" && !item.expired && !item.stale);
-  const sorted = [...items].reverse();
+  const pending = (items ?? []).filter((item) => item.state === "pending" && !item.expired && !item.stale);
+  const sorted = [...(items ?? [])].reverse();
   return (
     <div className="team-panel">
       {management?.mode === "custom" && (
@@ -93,16 +92,16 @@ export function InvitationsPanel({
       <div className="team-toolbar">
         <p className="team-muted">
           Aucun courriel n’est envoyé : la personne trouve l’invitation dans sa boîte de réception Layrs après connexion. Elle n’obtient ses droits qu’en l’acceptant.
-          {loaded && ` ${pending.length} invitation${pending.length > 1 ? "s" : ""} en attente.`}
+          {items && ` ${pending.length} invitation${pending.length > 1 ? "s" : ""} en attente.`}
         </p>
         <Button variant="primary" icon={<UserPlus aria-hidden size={16} />} onClick={() => setInviting(true)} disabledReason={!canManage ? "Règles personnalisées actives." : undefined}>
           Inviter une personne
         </Button>
       </div>
-      {task.error && <Banner tone="danger">{task.error}</Banner>}
-      {!loaded && task.pending === "load" ? (
-        <Loading label="Lecture des invitations…" />
-      ) : loaded && !items.length ? (
+      <PanelError error={task.error} onRetry={!items && load} />
+      {!items ? (
+        !task.error && <Loading label="Lecture des invitations…" />
+      ) : !items.length ? (
         <EmptyState compact icon={<Mail size={22} />} title="Aucune invitation pour ce projet">
           Invitez un compte existant de l’instance. La création d’un compte appartient à l’administration de l’instance.
         </EmptyState>

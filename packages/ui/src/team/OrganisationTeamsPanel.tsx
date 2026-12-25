@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { TeamRole, TeamTransport } from "./types";
 import { teamRoles } from "./types";
 import { describeError, isForbidden } from "./errors";
+import { PanelError } from "./PanelError";
 
 type Person = { principalId: string; displayName: string };
 type OrganisationTeam = {
@@ -70,7 +71,7 @@ export function OrganisationTeamsPanel({ scope, administration, onChanged }: { s
   return <section aria-label="Équipes de l’organisation" className="team-panel">
     <h2 className="team-section-title">Équipes de l’organisation</h2>
     <p className="team-muted">Une équipe se compose au niveau de l’organisation. Son rôle est attribué séparément dans chaque projet.</p>
-    {error && <p role="alert" className="native-error">{error}</p>}
+    <PanelError error={error} onRetry={!catalogue && (() => refresh(generation.current))} />
     {notice && <p role="status">{notice}</p>}
     {!catalogue ? !error && <p>Chargement des équipes…</p> : <>
       {catalogue.canManageDirectory && <button type="button" disabled={busy} onClick={() => { retry.current = null; setEditor({ team: null, name: "", members: [] }); }}>Créer une équipe de l’organisation</button>}

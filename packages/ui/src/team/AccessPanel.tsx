@@ -27,6 +27,7 @@ import {
 import { AccessTree, levelIcons, type EntryAccess, type TreeEntry } from "./AccessTree";
 import { PolicyChangeDialog, policyWasUncertain, rememberPolicyUncertain, type PreparedPolicyChange } from "./PolicyChangeDialog";
 import { describeError } from "./errors";
+import { PanelError } from "./PanelError";
 import { personName, type Person, type PolicyPreview, type PolicyTransport } from "./types";
 import type { Directory } from "./useDirectory";
 import { useTask } from "./useTask";
@@ -265,6 +266,7 @@ export function AccessPanel({
   }
 
   const layer = context?.layers.find((item) => item.record.layerId === layerId);
+  const unread = !context || (stepId !== "" && !page);
   return (
     <div className="access-layout">
       <Card className="access-subjects">
@@ -293,7 +295,7 @@ export function AccessPanel({
             Le résultat de cette demande reste à confirmer. <Button onClick={openPendingPolicy}>Reprendre la modification en attente</Button>
           </Banner>
         )}
-        {task.error && <Banner tone="danger">{task.error}</Banner>}
+        <PanelError error={task.error} onRetry={unread && open} />
         {directory.rulesError && <Banner tone="warning">{directory.rulesError}</Banner>}
         {noPathRules && (
           <Banner tone="info" title="Aucune règle de fichier">
@@ -342,7 +344,7 @@ export function AccessPanel({
               <span className="access-level access-level--none">{levelIcons.none} Interdit</span>
             </span>
           </div>
-          {!context || (stepId && !page) ? (
+          {unread ? (
             !task.error && <Loading label="Lecture des chemins…" />
           ) : !tree.length ? (
             <EmptyState compact icon={<FileLock size={22} />} title="Aucun chemin publié à afficher">

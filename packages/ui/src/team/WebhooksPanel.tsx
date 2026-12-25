@@ -9,6 +9,7 @@ import { when } from "./time";
 import { ConfirmDialog, type Confirmation } from "./ConfirmDialog";
 import { describeError } from "./errors";
 import { FormDialog } from "./FormDialog";
+import { PanelError } from "./PanelError";
 import { SecretReveal, type RevealedSecret } from "./SecretReveal";
 import { eventLabels, webhookEvents, type Delivery, type TeamTransport, type Webhook } from "./types";
 import { useTask } from "./useTask";
@@ -96,7 +97,7 @@ export function WebhooksPanel({
           Nouveau webhook
         </Button>
       </div>
-      {task.error && <Banner tone="danger">{task.error}</Banner>}
+      <PanelError error={task.error} onRetry={!hooks && load} />
       {!hooks ? (
         !task.error && <Loading label="Lecture des webhooks…" />
       ) : !hooks.length ? (

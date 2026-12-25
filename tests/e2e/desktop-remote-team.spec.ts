@@ -11,6 +11,7 @@ declare global {
   interface Window {
     __layrsPolicyReplay?: { remount: () => void; state: () => { committed: boolean; applied: string[]; previews: number }; dispose: () => void; targetPolicy: string };
     __layrsTeamPanels?: { answer: (layer: string) => void };
+    __layrsFailedReads?: string[];
     __layrsAccessReplay?: { remount: () => void; state: () => { committed: boolean; acknowledged: boolean; actions: string[]; applied: string[] }; dispose: () => void };
   }
 }
@@ -256,16 +257,24 @@ test("a confirmed scoped review comment is not offered again when rereading the 
   expect((await reviewActs(page)).map((command) => command.request?.body)).toEqual(["Relu"]);
 });
 
-test("a panel whose read failed says so, without loading for ever or claiming to be empty", async ({ page }) => {
+test("a panel whose read failed says so and asks again, without loading for ever or claiming to be empty", async ({ page }) => {
   await page.goto(projectPath("team"));
   await page.evaluate(async (moduleUrl) => {
     const host = document.body.appendChild(document.createElement("div"));
     host.id = "team-panels";
-    (await import(/* @vite-ignore */ moduleUrl)).mountFailingPanels(host);
+    window.__layrsFailedReads = (await import(/* @vite-ignore */ moduleUrl)).mountFailingPanels(host);
   }, teamPanelsHarnessModule);
   const host = page.locator("#team-panels");
-  await expect(host.getByText(/n’ont pas pu être lue?s|n’a pas pu être lue/)).toHaveCount(11);
+  const failures = host.getByRole("alert").filter({ hasText: /n’ont pas pu être lue?s|n’a pas pu être lue/ });
+  await expect(failures).toHaveCount(12);
   await expect(host.getByText(/^(Lecture|Chargement) de|^Aucun chemin|^Aucune (équipe|protection)/)).toHaveCount(0);
+  const reads = () => page.evaluate(() => window.__layrsFailedReads!.splice(0).sort());
+  const first = await reads();
+  const retries = host.getByRole("button", { name: "Réessayer" });
+  await expect(retries).toHaveCount(12);
+  for (let index = 0; index < 12; index++) await retries.nth(index).click();
+  await expect(failures).toHaveCount(12);
+  expect(await reads()).toEqual([...first, "directory"].sort());
 });
 
 test("a Layer chosen while another is read shows its own protection and paths", async ({ page }) => {
