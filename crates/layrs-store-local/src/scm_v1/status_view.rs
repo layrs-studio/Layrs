@@ -6,17 +6,18 @@
 //! bound to a projection (`ChangeIndex::bind`), in the same table under the
 //! key `status:<worktree>`. It holds, per folder of the base projection, its
 //! entries sorted by name: kind, length and executable bit, and for a file
-//! the change index's proof (its listing key and when it was proven), with
-//! whether the proven content is the base's or another. It holds no FileId.
+//! the digest of its FileId and the change index's proof (its listing key and
+//! when it was proven), with whether the proven content is the base's or
+//! another.
 //!
-//! A view only decides clear cases (`Verdict`): every listed entry equal to
-//! a trusted proof of the base content is clean; a deleted tracked path, a
-//! tracked file of another length or proven different, or a new regular
-//! file outside the ignore rules is a change. Anything else (a new folder, a
-//! changed kind, an unproven file of the same length, ignore exceptions, a
-//! name the scan would refuse) is `Unknown`: the caller takes the full path,
-//! so the answer never differs from it. Every fact a view records stays
-//! true for its base: a stale view only answers `Unknown` more often.
+//! A view only decides clear cases (`Verdict`): every listed entry equal to the
+//! base, by a trusted proof or by its content, is clean; a deleted tracked path,
+//! a tracked file of another length or content, or a new regular file outside
+//! the ignore rules is a change. Anything else (a changed kind, a large unproven
+//! file, a new folder of many entries, ignore exceptions, a name the scan would
+//! refuse) is `Unknown`: the caller takes the full path, so the answer never
+//! differs from it. Every fact a view records stays true for its base: a stale
+//! view only answers `Unknown`, or reads files, more often.
 use super::change_index::StatKey;
 use super::checkout::{CheckoutReader, Listings};
 use super::derived_cache::change_index as table;

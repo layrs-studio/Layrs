@@ -160,7 +160,7 @@ fn holds_folder(paths: &[&str], folder: &str) -> bool {
 }
 
 /// One path component's own restrictions.
-fn check_component(component: &str, windows: bool) -> io::Result<()> {
+pub(super) fn check_component(component: &str, windows: bool) -> io::Result<()> {
     if component.eq_ignore_ascii_case(".git") || component.eq_ignore_ascii_case(".layrs") {
         return Err(invalid());
     }

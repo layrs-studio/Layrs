@@ -107,3 +107,24 @@ fn sections_round_trip_with_folders_and_proofs() {
     assert!(StatusView::parse(damaged).is_none());
     assert!(StatusView::parse(full).unwrap().step().is_none());
 }
+
+/// The full comparison refuses such a name: `status` leaves it the answer.
+#[cfg(windows)]
+#[test]
+fn a_new_file_whose_name_windows_reserves_is_left_to_the_full_path() {
+    let root = std::env::temp_dir().join(format!("layrs-status-name-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    // A canonical path is verbatim: the name keeps its last dot.
+    let root = std::fs::canonicalize(&root).unwrap();
+    let sections = encode_sections(&[], 0, &|_, _| Proof::None);
+    let view = StatusView::parse(encode("t", None, 0, &sections)).unwrap();
+    let verdict = |name: &str| {
+        std::fs::write(root.join(name), b"new").unwrap();
+        let verdict = view.verdict(&CheckoutReader::open(&root, None).unwrap());
+        std::fs::remove_file(root.join(name)).unwrap();
+        verdict.unwrap()
+    };
+    assert_eq!(verdict("plain"), Verdict::Changed);
+    assert_eq!(verdict("dotted."), Verdict::Unknown);
+    std::fs::remove_dir_all(root).unwrap();
+}
