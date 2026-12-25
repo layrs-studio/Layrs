@@ -179,7 +179,7 @@ async fn retention_preflight() -> Result<()> {
         "schemaVersion":"layrs.retention-preflight.v1",
         "cooperativeCasExclusion":true,
         "deletionAuthorized":false,
-        "limitations":["Older binaries and external filesystem writers do not participate; all must be stopped.", "No GC plan, unlink, reservation release or catalog deletion is implemented."],
+        "limitations":["Older binaries and external filesystem writers do not participate; all must be stopped.", "This report deletes nothing. On Linux, gc-plan and gc-apply collect unreferenced objects offline; reservations and catalog rows are never deleted."],
         "audit":report
     }))
 }

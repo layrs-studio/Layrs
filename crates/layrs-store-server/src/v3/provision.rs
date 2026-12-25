@@ -67,18 +67,8 @@ pub struct ProvisionSpaceResponse {
 
 impl ProvisionSpaceRequest {
     pub fn validate(&self) -> V3StoreResult<()> {
-        for slug in [&self.space_slug] {
-            if slug.is_empty()
-                || slug.len() > 63
-                || !slug.as_bytes()[0].is_ascii_alphanumeric()
-                || !slug
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            {
-                return Err(V3StoreError::InvalidDescriptor(
-                    "invalid workspace/Space slug".into(),
-                ));
-            }
+        if !super::contexts::valid_slug(&self.space_slug) {
+            return Err(V3StoreError::InvalidDescriptor("invalid Space slug".into()));
         }
         if self.context_id.is_none() && !super::contexts::valid_slug(&self.workspace_slug) {
             return Err(V3StoreError::InvalidDescriptor(
