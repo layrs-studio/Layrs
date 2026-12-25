@@ -171,7 +171,11 @@ pub fn publish(layout: &NativeStoreLayout, record: &Journal) -> CompactionResult
     Ok(())
 }
 pub fn read(layout: &NativeStoreLayout) -> CompactionResult<Journal> {
-    let bytes = read_bytes(&layout.metadata_dir().join(ACTIVE))?;
+    let path = layout.metadata_dir().join(ACTIVE);
+    if !path.try_exists()? {
+        return Err("no interrupted compaction to resume: `layrs compact` starts a new one".into());
+    }
+    let bytes = read_bytes(&path)?;
     let record: Journal = serde_json::from_slice(&bytes)?;
     if serde_jcs::to_vec(&record)? != bytes {
         return Err("compaction journal is not canonical".into());

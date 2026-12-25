@@ -174,7 +174,14 @@ fn cli_compacts_from_nested_checkout_and_resumes_a_fenced_store_without_losing_h
     assert_eq!(fs::read(fixture.0.join("file")).unwrap(), b"unrecorded");
     assert!(reopened.is_dirty().unwrap());
     run(&fixture.0, &["doctor"], true);
-    run(&fixture.0, &["compact", "--resume"], false);
+    let nothing = run(&fixture.0, &["compact", "--resume"], false);
+    assert!(
+        nothing["message"]
+            .as_str()
+            .unwrap()
+            .contains("no interrupted compaction"),
+        "{nothing}"
+    );
 }
 
 /// `layrs maintenance` runs one pack maintenance pass on the Store a checkout

@@ -238,8 +238,16 @@ fn validate_platform(snapshot: &ProjectionSnapshot) -> Result<()> {
     }
     Ok(())
 }
+const COMPLETE_CHECKOUT: &str = "this project has its whole history, and this command is for a \
+     partial checkout (`layrs remote clone-partial` makes one). Use `layrs status` here";
+
 pub(super) fn read_marker(root: &Path) -> Result<Marker> {
-    let file = open_read_no_follow(&root.join(".layrs/FORMAT"))?;
+    let control = root.join(".layrs");
+    // Rooms and Worktrees of a complete Store have a file there.
+    if fs::symlink_metadata(&control)?.is_file() {
+        return Err(invalid(COMPLETE_CHECKOUT));
+    }
+    let file = open_read_no_follow(&control.join("FORMAT"))?;
     if file.metadata()?.len() > 64 * 1024 {
         return Err(invalid("projection FORMAT too large"));
     }
@@ -257,7 +265,13 @@ pub(super) fn parse_marker_bytes(bytes: &[u8]) -> Result<Marker> {
     if bytes.len() > 64 * 1024 {
         return Err(invalid("projection FORMAT too large"));
     }
-    let marker: Marker = serde_json::from_slice(bytes).map_err(invalid)?;
+    let marker: Marker =
+        serde_json::from_slice(bytes).map_err(|error| {
+            match serde_json::from_slice::<crate::scm_v1::FormatMarker>(bytes) {
+                Ok(_) => invalid(COMPLETE_CHECKOUT),
+                Err(_) => invalid(error),
+            }
+        })?;
     marker.validate()?;
     if marker.bytes()? != bytes {
         return Err(invalid("projection FORMAT is not canonical"));

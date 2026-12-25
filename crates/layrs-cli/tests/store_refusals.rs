@@ -55,6 +55,20 @@ fn a_store_of_another_format_says_so_from_its_rooms_too() {
 }
 
 #[test]
+fn partial_commands_say_that_a_project_is_complete() {
+    let (_root, project, room) = project_with_a_room("not-partial");
+    for folder in [&project, &room] {
+        for command in ["status", "fsck", "resume-installation"] {
+            let said = said(folder, &["partial", command]);
+            assert!(
+                said.contains("`layrs remote clone-partial`"),
+                "{command}: {said}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_database_another_layrs_made_says_the_way_out() {
     let (_root, project, _) = project_with_a_room("other-database");
     rusqlite::Connection::open(project.join(".layrs/metadata/layrs.sqlite3"))
