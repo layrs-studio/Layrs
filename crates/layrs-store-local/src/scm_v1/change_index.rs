@@ -1081,17 +1081,11 @@ pub fn now() -> i64 {
 /// Timestamp margin for the volume holding `root`.
 pub(crate) fn margin_nanos(root: &Path) -> i64 {
     #[cfg(windows)]
-    {
-        match volume_file_system(root).as_deref() {
-            Some("NTFS" | "ReFS") => FINE_MARGIN_NANOS,
-            _ => COARSE_MARGIN_NANOS,
-        }
+    if let Some("NTFS" | "ReFS") = volume_file_system(root).as_deref() {
+        return FINE_MARGIN_NANOS;
     }
-    #[cfg(not(windows))]
-    {
-        let _ = root;
-        COARSE_MARGIN_NANOS / 2
-    }
+    let _ = root;
+    COARSE_MARGIN_NANOS
 }
 
 #[cfg(windows)]
