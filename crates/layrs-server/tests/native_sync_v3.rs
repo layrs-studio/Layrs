@@ -728,5 +728,6 @@ async fn a_built_project_moves_between_its_clients_and_the_server() {
     large_merge_drill::many_branches(&facade, &principal).await;
     large_merge_drill::rename_conflict(&facade, &principal).await;
     wide_drill::comment_in_a_wide_folder(&server, &repository, &facade, &principal).await;
+    wide_drill::patch_of_many_paths(&server.pool, &facade, &principal).await;
     server.close().await;
 }

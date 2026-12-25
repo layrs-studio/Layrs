@@ -45,17 +45,21 @@ impl ScopedPatch {
         }
         let epoch_matches = authority.policy_set_id == self.source.expected_policy_set_id
             && authority.authorization_epoch == self.source.expected_authorization_epoch;
-        let mut decisions = Vec::new();
-        for change in &self.source.changes {
-            let decision = if epoch_matches {
-                let base = (&self.source.base_step_id, &self.root);
-                let action = V3Action::ScopedPathWrite;
-                let check = authority.check_path(principal, action, base, &change.path);
-                repo.authorizer().authorize(&check).await?
-            } else {
-                super::AuthorizationDecision::deny("authorization_epoch_changed")
-            };
-            decisions.push(layrs_sync::v3::AuthorizationDecision {
+        let paths = self.source.changes.iter().map(|change| &change.path);
+        let decided = if epoch_matches {
+            let base = (&self.source.base_step_id, &self.root);
+            let write = V3Action::ScopedPathWrite;
+            let checks = paths.map(|path| authority.check_path(principal, write, base, path));
+            let checks: Vec<_> = checks.collect();
+            repo.authorizer().authorize_all(&checks).await?
+        } else {
+            paths
+                .map(|_| super::AuthorizationDecision::deny("authorization_epoch_changed"))
+                .collect()
+        };
+        let decisions = self.source.changes.iter().zip(decided);
+        Ok(decisions
+            .map(|(change, decision)| layrs_sync::v3::AuthorizationDecision {
                 action: "transaction.apply".into(),
                 scope: AuthorizationScope::Path {
                     root: AuthorizationRoot::Step {
@@ -66,8 +70,7 @@ impl ScopedPatch {
                 allowed: decision.allowed,
                 policy_version_ids: versions.to_vec(),
                 reason_code: decision.reason_code,
-            });
-        }
-        Ok(decisions)
+            })
+            .collect())
     }
 }

@@ -40,6 +40,32 @@ fn manifest_record(file: &ScopedPatchFile) -> V3StoreResult<(ObjectDescriptor, V
     record(ObjectKind::FileManifest, manifest.id().as_str(), manifest)
 }
 
+/// Counts the objects a session will bring in the quota of the Space.
+async fn reserve(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    space: &SpaceId,
+    objects: &[ObjectDescriptor],
+) -> V3StoreResult<()> {
+    let lengths = |of: fn(&ObjectDescriptor) -> u64| -> V3StoreResult<Vec<_>> {
+        objects.iter().map(|o| i64_from_u64(of(o))).collect()
+    };
+    let ids = objects.iter().map(|o| o.object_id.as_str());
+    let kinds = objects.iter().map(|o| super::super::object_kind(o.kind));
+    let compressions = objects
+        .iter()
+        .map(|o| super::super::compression(o.compression));
+    sqlx::query("INSERT INTO layrs_collaboration.scoped_patch_reserved_objects(space_id,object_id,object_kind,canonical_byte_length,encoded_byte_length,compression) SELECT $1,* FROM UNNEST($2::TEXT[],$3::TEXT[],$4::BIGINT[],$5::BIGINT[],$6::TEXT[]) ON CONFLICT DO NOTHING")
+        .bind(space.as_str())
+        .bind(ids.collect::<Vec<_>>())
+        .bind(kinds.collect::<Vec<_>>())
+        .bind(lengths(|o| o.canonical_byte_len)?)
+        .bind(lengths(|o| o.encoded_byte_len)?)
+        .bind(compressions.collect::<Vec<_>>())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 fn is_stale(request: &ScopedPathPatchRequest, authority: &SpaceAuthority) -> bool {
     authority.repository_view_id != request.expected_repository_view_id
         || authority.repository_view_generation != request.expected_generation
@@ -71,14 +97,12 @@ impl PgPathPatchService {
     ) -> V3StoreResult<()> {
         let authority = load_authority(self.repository.pool(), &request.space_id).await?;
         let read = V3Action::ReadProjection;
-        let space = authority.check(principal, read);
-        self.repository.require(&space).await?;
         let base = (&request.base_step_id, &request.base_root_tree_id);
-        for change in &request.changes {
-            let path = authority.check_path(principal, read, base, &change.path);
-            self.repository.require(&path).await?;
-        }
-        Ok(())
+        let mut checks = vec![authority.check(principal, read)];
+        let paths = request.changes.iter().map(|change| &change.path);
+        checks.extend(paths.map(|path| authority.check_path(principal, read, base, path)));
+        let decisions = self.repository.authorizer().authorize_all(&checks).await?;
+        decisions.into_iter().try_for_each(require_allowed)
     }
 
     async fn prepare_session(
@@ -226,16 +250,20 @@ impl PgPathPatchService {
                 .bind(match request.intent { ScopedPathPatchIntent::Advance => "advance", ScopedPathPatchIntent::Candidate => "candidate" })
                 .bind(&canonical).bind(request.base_step_id.as_str()).bind(request.base_root_tree_id.as_str()).bind(request.expected_repository_view_id.as_str()).bind(request.expected_policy_set_id.as_str()).bind(i64_from_u64(request.expected_authorization_epoch)?)
                 .execute(&mut *tx).await?;
-            for descriptor in additions.iter().filter(|_| !stale_locked) {
-                sqlx::query("INSERT INTO layrs_collaboration.scoped_patch_reserved_objects(space_id,object_id,object_kind,canonical_byte_length,encoded_byte_length,compression) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
-                    .bind(request.space_id.as_str()).bind(descriptor.object_id.as_str()).bind(super::super::object_kind(descriptor.kind)).bind(i64_from_u64(descriptor.canonical_byte_len)?).bind(i64_from_u64(descriptor.encoded_byte_len)?).bind(super::super::compression(descriptor.compression))
-                    .execute(&mut *tx).await?;
+            if !stale_locked {
+                reserve(&mut tx, &request.space_id, &additions).await?;
             }
-            for file in &request.files { for (ordinal, chunk) in file.manifest.chunks().iter().enumerate() {
-                sqlx::query("INSERT INTO layrs_collaboration.scoped_patch_chunks(session_id,repo_path,ordinal,object_id,byte_length) VALUES($1,$2,$3,$4,$5)")
-                    .bind(&id).bind(file.path.as_str()).bind(ordinal as i32).bind(chunk.chunk_id().as_str()).bind(i64_from_u64(chunk.byte_length())?)
-                    .execute(&mut *tx).await?;
-            }}
+            let chunks: Vec<_> = request.files.iter().flat_map(|file| {
+                let chunks = file.manifest.chunks().iter().enumerate();
+                chunks.map(|(ordinal, chunk)| (file.path.as_str(), ordinal as i32, chunk))
+            }).collect();
+            sqlx::query("INSERT INTO layrs_collaboration.scoped_patch_chunks(session_id,repo_path,ordinal,object_id,byte_length) SELECT $1,* FROM UNNEST($2::TEXT[],$3::INTEGER[],$4::TEXT[],$5::BIGINT[])")
+                .bind(&id)
+                .bind(chunks.iter().map(|(path, _, _)| *path).collect::<Vec<_>>())
+                .bind(chunks.iter().map(|(_, ordinal, _)| *ordinal).collect::<Vec<_>>())
+                .bind(chunks.iter().map(|(_, _, chunk)| chunk.chunk_id().as_str()).collect::<Vec<_>>())
+                .bind(chunks.iter().map(|(_, _, chunk)| i64_from_u64(chunk.byte_length())).collect::<V3StoreResult<Vec<_>>>()?)
+                .execute(&mut *tx).await?;
         }
         tx.commit().await?;
         self.scoped_progress(principal, &request.space_id, &id)
@@ -516,11 +544,7 @@ impl PgPathPatchService {
             self.repository
                 .check_cas_budget(&mut tx, Some(&source.space_id), &descriptors)
                 .await?;
-            for descriptor in &descriptors {
-                sqlx::query("INSERT INTO layrs_collaboration.scoped_patch_reserved_objects(space_id,object_id,object_kind,canonical_byte_length,encoded_byte_length,compression) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
-                    .bind(source.space_id.as_str()).bind(descriptor.object_id.as_str()).bind(super::super::object_kind(descriptor.kind)).bind(i64_from_u64(descriptor.canonical_byte_len)?).bind(i64_from_u64(descriptor.encoded_byte_len)?).bind(super::super::compression(descriptor.compression))
-                    .execute(&mut *tx).await?;
-            }
+            reserve(&mut tx, &source.space_id, &descriptors).await?;
             tx.commit().await?;
         }
         let mut prepared = Vec::new();
@@ -533,7 +557,7 @@ impl PgPathPatchService {
         }
         let (_writer, mut tx) = self.repository.begin_writer().await?;
         transaction_store::lock_identity(&mut tx, principal, &source.space_id).await?;
-        let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR UPDATE")
+        let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR NO KEY UPDATE")
             .bind(source.space_id.as_str()).fetch_one(&mut *tx).await?;
         if row.get::<String, _>("current_policy_set_id") != source.expected_policy_set_id.as_str()
             || row.get::<i64, _>("authorization_epoch")
