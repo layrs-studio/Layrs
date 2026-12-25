@@ -46,6 +46,8 @@ fn corrected_release_is_a_new_version_and_invalid_requests_do_not_capture() {
     assert!(f.1.create_release("v1", "replace silently").is_err());
     assert!(f.1.create_release("", "invalid").is_err());
     assert!(f.1.create_marker("", "invalid").is_err());
+    assert!(f.1.create_layer("").is_err());
+    assert!(f.1.create_layer("main").is_err());
     assert_eq!(f.1.state().unwrap().operation.id(), &before);
     assert!(f.1.is_dirty().unwrap());
     assert_eq!(fs::read(f.0.join("file")).unwrap(), b"corrected");
