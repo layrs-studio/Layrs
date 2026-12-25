@@ -135,7 +135,7 @@ impl RegisteredCatalog {
     /// The body of file record `file` of pack `pack`, unverified.
     fn file_body(&self, cas: &NativeCas, pack: usize, file: usize) -> CasResult<Vec<u8>> {
         let loaded = &self.packs[pack].pack;
-        let location = loaded.index.files[file].location;
+        let location = loaded.index.files.records[file].location;
         let block = self.block(cas, pack, location.block)?;
         Ok(pack::record_body(&block, location, &loaded.path)?.to_vec())
     }
@@ -180,7 +180,7 @@ impl RegisteredCatalog {
         for registration in rows {
             let row = RegisteredRow::read(connection, registration).ok()?;
             let loaded = row.load(cas, &packs, false).ok()?;
-            let Some(ordinal) = loaded.index.find(code, &raw) else {
+            let Some(ordinal) = loaded.index.explicit.find(code, &raw) else {
                 continue;
             };
             let read = |block| loaded.read_block(cas, block).map(Arc::new);
@@ -260,17 +260,17 @@ impl RegisteredCatalog {
         let mut found = Vec::new();
         for (pack, registered) in self.packs.iter().enumerate() {
             let loaded = &registered.pack;
-            if let Some(ordinal) = loaded.index.find(code, &digest) {
+            if let Some(ordinal) = loaded.index.explicit.find(code, &digest) {
                 found.push(Placement::Record { pack, ordinal });
             }
             match id.kind() {
                 StoreObjectKind::ChunkRaw => {
-                    if let Some(file) = loaded.index.find_chunk_alias(&digest) {
+                    if let Some(file) = loaded.index.files.find_chunk(&digest) {
                         found.push(Placement::Chunk { pack, file });
                     }
                 }
                 StoreObjectKind::FileManifest => {
-                    for file in loaded.index.manifest_alias_candidates(&digest) {
+                    for file in loaded.index.files.manifest_candidates(&digest) {
                         if loaded.alias_manifest_digest(file)? == digest {
                             found.push(Placement::Manifest { pack, file });
                         }
@@ -361,13 +361,16 @@ impl RegisteredCatalog {
                 let (_, _, location) = self.packs[pack]
                     .pack
                     .index
-                    .explicit(ordinal)
+                    .explicit
+                    .get(ordinal)
                     .ok_or_else(|| corruption(id, "pack record vanished"))?;
                 u64::from(location.length)
             }
-            Placement::Chunk { pack, file } => {
-                u64::from(self.packs[pack].pack.index.files[file].location.length)
-            }
+            Placement::Chunk { pack, file } => u64::from(
+                self.packs[pack].pack.index.files.records[file]
+                    .location
+                    .length,
+            ),
             Placement::Manifest { pack, file } => encode_object(&CanonicalObject::FileManifest(
                 self.packs[pack].pack.alias_manifest(file)?,
             ))?
@@ -406,7 +409,7 @@ impl RegisteredCatalog {
             }
             Placement::Chunk { pack, file } => {
                 let loaded = &self.packs[pack].pack;
-                let record = loaded.index.files[file];
+                let record = loaded.index.files.records[file];
                 let (_, chunk_id) = loaded.alias_ids(file)?;
                 let object = validate_file_record_chunk(
                     chunk_id,
@@ -577,13 +580,15 @@ impl RegisteredCatalog {
                 let (_, _, location) = self.packs[pack]
                     .pack
                     .index
-                    .explicit(ordinal)
+                    .explicit
+                    .get(ordinal)
                     .ok_or_else(|| corruption(id, "pack record vanished"))?;
                 packed(pack, location)
             }
-            Placement::Chunk { pack, file } | Placement::Manifest { pack, file } => {
-                packed(pack, self.packs[pack].pack.index.files[file].location)
-            }
+            Placement::Chunk { pack, file } | Placement::Manifest { pack, file } => packed(
+                pack,
+                self.packs[pack].pack.index.files.records[file].location,
+            ),
             Placement::Loose => CasLocation::Loose {
                 path: cas.object_path(id)?,
                 length,

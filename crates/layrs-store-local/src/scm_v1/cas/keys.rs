@@ -12,7 +12,7 @@
 //! The filter is decoded only for a pack the catalog found unreadable. Its
 //! fingerprints are keyed by the pack's index digest, which its row is thereby
 //! bound to.
-use super::pack::{FileRecord, Recipe};
+use super::pack::{ExplicitRecords, FileRecord, ManifestFiles, Recipe};
 use rusqlite::{Connection, OptionalExtension};
 use std::io;
 
@@ -56,11 +56,12 @@ pub(crate) fn explicit_key(kind_code: u8, id: &[u8; 32]) -> Key {
 /// Spaces its history names, its file records with their manifests' ids, and
 /// the FileIds of its explicit manifests.
 pub(super) fn keys_of<'a>(
-    explicit: impl Iterator<Item = (u8, &'a [u8; 32])>,
+    explicit: &ExplicitRecords,
     spaces: &[String],
     files: impl Iterator<Item = (&'a FileRecord, &'a [u8; 32])>,
-    section: impl Iterator<Item = &'a [u8; 32]>,
+    manifests: &ManifestFiles,
 ) -> Vec<Key> {
+    let explicit = explicit.identities();
     let mut keys: Vec<Key> = explicit.map(|(code, id)| explicit_key(code, id)).collect();
     keys.extend(spaces.iter().map(|space| space_history_key(space)));
     for (file, manifest_id) in files {
@@ -72,7 +73,8 @@ pub(super) fn keys_of<'a>(
         }
         keys.push(key(MANIFEST_ALIAS_TAG, manifest_id));
     }
-    keys.extend(section.map(|file_id| key(FILEID_SECTION_TAG, file_id)));
+    let manifests = manifests.iter();
+    keys.extend(manifests.map(|entry| key(FILEID_SECTION_TAG, &entry.file_id)));
     keys
 }
 

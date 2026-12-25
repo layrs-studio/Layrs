@@ -8,6 +8,7 @@
 //! never longer than the base and the delta together. A base is always stored
 //! in full: rebuilding a Tree reads two records.
 use super::super::codec::TreeEntries;
+use super::metadata::{Checked, MetadataReader};
 use super::*;
 
 /// The smallest body stored as a delta or used as a base: smaller Trees share a
@@ -123,10 +124,26 @@ pub(in crate::scm_v1::cas) fn apply(base: &[u8], delta: &[u8]) -> Option<Vec<u8>
 pub(super) struct TreeDeltas(Vec<(u32, u32)>);
 
 impl TreeDeltas {
-    /// The section for `deltas`, in a pack of `trees` Trees. `None` when a
-    /// position is out of range or out of order, or when a base is itself a
-    /// delta: no chain, no cycle.
-    pub(super) fn new(deltas: Vec<(u32, u32)>, trees: usize) -> Option<Self> {
+    /// The section of `deltas`, in any order: each Tree's id and its base's.
+    pub(super) fn build(
+        deltas: &[([u8; 32], [u8; 32])],
+        explicit: &ExplicitRecords,
+    ) -> Checked<Self> {
+        let code = kind_code(StoreObjectKind::Tree);
+        let trees = explicit.range(code);
+        let position = |id| Some((explicit.find(code, id)? - trees.start) as u32);
+        let mut deltas = deltas
+            .iter()
+            .map(|(tree, base)| Some((position(tree)?, position(base)?)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("a Tree delta or its base is not in the pack")?;
+        deltas.sort_unstable();
+        Self::checked(deltas, trees.len())
+    }
+
+    /// Positions are in range and in order, and no base is itself a delta: no
+    /// chain, no cycle.
+    fn checked(deltas: Vec<(u32, u32)>, trees: usize) -> Checked<Self> {
         let ordered = deltas.windows(2).all(|pair| pair[0].0 < pair[1].0);
         let known = |position: u32| (position as usize) < trees;
         let section = Self(deltas);
@@ -134,7 +151,11 @@ impl TreeDeltas {
             && section.0.iter().all(|&(tree, base)| {
                 known(tree) && known(base) && section.base_of(base as usize).is_none()
             });
-        sound.then_some(section)
+        if sound {
+            Ok(section)
+        } else {
+            Err("pack Tree deltas are invalid")
+        }
     }
 
     /// The position of the base of the Tree at `position`; `None` for a Tree
@@ -159,16 +180,19 @@ impl TreeDeltas {
         }
     }
 
-    pub(super) fn read(reader: &mut MetadataReader<'_>, trees: usize) -> CasResult<Self> {
+    pub(super) fn read(
+        reader: &mut MetadataReader<'_>,
+        explicit: &ExplicitRecords,
+    ) -> CasResult<Self> {
+        let trees = explicit.range(kind_code(StoreObjectKind::Tree)).len();
         let count = reader.count(trees as u64)?;
-        let mut deltas = Vec::with_capacity(count.min(1 << 16));
+        let mut deltas = Vec::with_capacity(count);
         for _ in 0..count {
             let tree = reader.varint(u64::from(u32::MAX))? as u32;
             let base = reader.varint(u64::from(u32::MAX))? as u32;
             deltas.push((tree, base));
         }
-        Self::new(deltas, trees)
-            .ok_or_else(|| pack_corruption(reader.path, "pack Tree deltas are invalid"))
+        reader.checked(Self::checked(deltas, trees))
     }
 }
 

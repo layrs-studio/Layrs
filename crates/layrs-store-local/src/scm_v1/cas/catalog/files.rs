@@ -30,25 +30,15 @@ impl RegisteredCatalog {
         };
         for registered in &self.packs {
             let loaded = &registered.pack;
-            for entry in loaded.index.fileid_manifests(&raw) {
-                // The FileId-section checks of `file_manifests`. A file
-                // record's length is its record's: its alias manifest is not
-                // rebuilt here (that is what this lookup saves), so a record
-                // whose recipe is damaged answers a length, and its manifest
-                // lookup the corruption.
-                let ordinal = loaded
-                    .index
-                    .manifest_ordinal(entry.manifest)
-                    .ok_or_else(|| {
-                        pack::pack_corruption(&loaded.path, "FileId entry names no manifest")
-                    })?;
-                loaded.index.explicit(ordinal).ok_or_else(|| {
-                    pack::pack_corruption(&loaded.path, "FileId entry names no manifest")
-                })?;
+            for entry in loaded.index.manifests.of_file(&raw) {
                 keep(entry.byte_length);
             }
-            if let Some(file) = loaded.index.find_file(&raw) {
-                keep(u64::from(loaded.index.files[file].location.length));
+            // A file record's length is its record's: its alias manifest is
+            // not rebuilt here (that is what this lookup saves), so a record
+            // whose recipe is damaged answers a length, and its manifest
+            // lookup the corruption.
+            if let Some(file) = loaded.index.files.find(&raw) {
+                keep(u64::from(loaded.index.files.records[file].location.length));
             }
         }
         for (_, file_length) in self.loose_by_file.get(&raw).into_iter().flatten() {
@@ -83,16 +73,9 @@ impl RegisteredCatalog {
         };
         for (pack, registered) in self.packs.iter().enumerate() {
             let loaded = &registered.pack;
-            for entry in loaded.index.fileid_manifests(&raw) {
-                let ordinal = loaded
-                    .index
-                    .manifest_ordinal(entry.manifest)
-                    .ok_or_else(|| {
-                        pack::pack_corruption(&loaded.path, "FileId entry names no manifest")
-                    })?;
-                let (_, digest, _) = loaded.index.explicit(ordinal).ok_or_else(|| {
-                    pack::pack_corruption(&loaded.path, "FileId entry names no manifest")
-                })?;
+            for entry in loaded.index.manifests.of_file(&raw) {
+                let ordinal = entry.ordinal;
+                let (_, digest, _) = loaded.explicit(ordinal)?;
                 let id = parse(&loaded.path, digest)?;
                 found.entry(id.clone()).or_insert(FileManifestEntry {
                     id,
@@ -100,11 +83,11 @@ impl RegisteredCatalog {
                     placement: Placement::Record { pack, ordinal },
                 });
             }
-            if let Some(file) = loaded.index.find_file(&raw) {
+            if let Some(file) = loaded.index.files.find(&raw) {
                 let id = parse(&loaded.path, &loaded.alias_manifest_digest(file)?)?;
                 found.entry(id.clone()).or_insert(FileManifestEntry {
                     id,
-                    file_length: u64::from(loaded.index.files[file].location.length),
+                    file_length: u64::from(loaded.index.files.records[file].location.length),
                     placement: Placement::Manifest { pack, file },
                 });
             }
@@ -129,11 +112,9 @@ impl RegisteredCatalog {
     pub(crate) fn whole_record(&self, chunk_id: &ChunkId) -> bool {
         let raw = chunk_id.digest_bytes();
         self.packs.iter().any(|registered| {
-            registered
-                .pack
-                .index
-                .find_file(&raw)
-                .is_some_and(|file| registered.pack.index.files[file].recipe == Recipe::Whole)
+            registered.pack.index.files.find(&raw).is_some_and(|file| {
+                registered.pack.index.files.records[file].recipe == Recipe::Whole
+            })
         })
     }
 
@@ -164,7 +145,7 @@ impl RegisteredCatalog {
             .iter()
             .filter(|registered| registered.pack.index.files.len() >= REFERENCED_PACK_RECORDS)
             .find_map(|registered| {
-                let file = registered.pack.index.find_file(&raw)?;
+                let file = registered.pack.index.files.find(&raw)?;
                 Some((registered.pack.index.digest, u32::try_from(file).ok()?))
             })
     }
@@ -184,6 +165,7 @@ impl RegisteredCatalog {
             .pack
             .index
             .files
+            .records
             .get(usize::try_from(ordinal).ok()?)?;
         Some((
             FileId::from_digest_bytes(&record.file_id),

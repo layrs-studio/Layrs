@@ -102,11 +102,11 @@ impl LoadedPack {
     fn logical_keys(&self) -> CasResult<Vec<(LogicalKey, Identity)>> {
         let index = &self.index;
         let mut keys = Vec::with_capacity(usize::try_from(index.logical_count()).unwrap_or(0));
-        for ordinal in 0..index.explicit_count() {
+        for ordinal in 0..index.explicit.len() {
             let identity = self.identity(ordinal as u64)?;
             keys.push((LogicalKey::Explicit(identity.0, identity.1), identity));
         }
-        for (file, record) in index.files.iter().enumerate() {
+        for (file, record) in index.files.records.iter().enumerate() {
             keys.push((
                 LogicalKey::ChunkAlias(record.file_id),
                 self.identity(index.chunk_alias_ordinal(file))?,
@@ -200,18 +200,25 @@ impl NativeCas {
                     // By identity: an alias only when the new file record
                     // stands for exactly this object, else the explicit record
                     // it was copied as.
-                    let explicit = || index.find(identity.0, &identity.1).map(|o| o as u64);
+                    let explicit = || {
+                        index
+                            .explicit
+                            .find(identity.0, &identity.1)
+                            .map(|o| o as u64)
+                    };
                     let ordinal = match key {
                         LogicalKey::Explicit(code, id) => {
-                            index.find(code, &id).map(|ordinal| ordinal as u64)
+                            index.explicit.find(code, &id).map(|ordinal| ordinal as u64)
                         }
                         LogicalKey::ChunkAlias(file_id) => index
-                            .find_file(&file_id)
-                            .filter(|file| index.files[*file].chunk_id == identity.1)
+                            .files
+                            .find(&file_id)
+                            .filter(|file| index.files.records[*file].chunk_id == identity.1)
                             .map(|file| index.chunk_alias_ordinal(file))
                             .or_else(explicit),
                         LogicalKey::ManifestAlias(file_id) => index
-                            .find_file(&file_id)
+                            .files
+                            .find(&file_id)
                             .filter(|file| {
                                 new.alias_manifest_digest(*file)
                                     .is_ok_and(|digest| digest == identity.1)

@@ -11,17 +11,15 @@ impl LoadedPack {
     /// sealed it, each file record's alias manifest rebuilt and hashed.
     fn rebuild_keys(&self) -> CasResult<PackKeys> {
         let index = &self.index;
-        let explicit = (0..index.explicit_count())
-            .filter_map(|ordinal| index.explicit(ordinal).map(|(code, id, _)| (code, id)));
         let manifests: Vec<[u8; 32]> = (0..index.files.len())
             .map(|file| self.alias_manifest_digest(file))
             .collect::<CasResult<_>>()?;
-        let section = index.fileid_section.iter().map(|entry| &entry.file_id);
+        let files = index.files.records.iter().zip(&manifests);
         let keys = keys_of(
-            explicit,
-            &index.spaces,
-            index.files.iter().zip(&manifests),
-            section,
+            &index.explicit,
+            &index.history.spaces,
+            files,
+            &index.manifests,
         );
         PackKeys::build(keys, &index.digest)
             .map_err(|error| pack::pack_corruption(&self.path, error.to_string()))
@@ -276,12 +274,12 @@ fn audit_record(
         Ok((code, digest, _)) => (code, *digest),
         Err(error) => return Audited::Pack(error),
     };
-    if let Some(entry) = loaded.index.history_entry(ordinal) {
+    if let Some(entry) = loaded.index.history.entry(ordinal) {
         return Audited::History {
             code,
             key: digest,
             sequence: entry.sequence,
-            space: loaded.index.space_of(entry).map(str::to_owned),
+            space: loaded.index.history.space_of(entry).map(str::to_owned),
             result: body.and_then(|body| history_canonical(&body, &loaded.path)),
         };
     }
@@ -299,7 +297,7 @@ fn audit_record(
 }
 
 fn audit_file(loaded: &LoadedPack, file: usize, body: CasResult<Cow<'_, [u8]>>) -> Audited {
-    let record = loaded.index.files[file];
+    let record = loaded.index.files.records[file];
     let manifest = loaded.alias_manifest_digest(file);
     let result = body.and_then(|body| {
         let (file_id, chunk_id) = loaded.alias_ids(file)?;
@@ -368,7 +366,7 @@ impl<'a> AuditedBlocks<'a> {
                 loaded.explicit_body(raw, ordinal, |base| self.read_base(base))
             }
             pack::RecordRef::File(file) => {
-                let location = loaded.index.files[file].location;
+                let location = loaded.index.files.records[file].location;
                 pack::record_body(raw, location, &loaded.path).map(Cow::Borrowed)
             }
         }

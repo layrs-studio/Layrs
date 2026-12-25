@@ -212,20 +212,12 @@ impl RegisteredCatalog {
         let mut admitted = false;
         for (pack, registered) in self.packs.iter().enumerate() {
             let loaded = &registered.pack;
-            for entry in loaded.index.fileid_manifests(&raw) {
-                let ordinal = loaded
-                    .index
-                    .manifest_ordinal(entry.manifest)
-                    .ok_or_else(|| {
-                        pack::pack_corruption(&loaded.path, "FileId entry names no manifest")
-                    })?;
-                loaded.index.explicit(ordinal).ok_or_else(|| {
-                    pack::pack_corruption(&loaded.path, "FileId entry names no manifest")
-                })?;
+            for entry in loaded.index.manifests.of_file(&raw) {
+                let ordinal = entry.ordinal;
                 placements += 1;
                 admitted |= explicit_counts && set(Placement::Record { pack, ordinal });
             }
-            if let Some(file) = loaded.index.find_file(&raw) {
+            if let Some(file) = loaded.index.files.find(&raw) {
                 placements += 1;
                 admitted |= set(Placement::Manifest { pack, file });
             }

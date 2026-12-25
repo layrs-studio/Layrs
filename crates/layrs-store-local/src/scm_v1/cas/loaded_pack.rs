@@ -156,21 +156,22 @@ impl LoadedPack {
     /// found in the index.
     pub(super) fn explicit(&self, ordinal: usize) -> CasResult<(u8, &[u8; 32], pack::Location)> {
         self.index
-            .explicit(ordinal)
+            .explicit
+            .get(ordinal)
             .ok_or_else(|| pack::pack_corruption(&self.path, "pack record vanished"))
     }
 
     /// What the logical ordinal `ordinal` stands for: an explicit record, or
     /// the chunk or manifest of a file record.
     pub(super) fn identity(&self, ordinal: u64) -> CasResult<Identity> {
-        let explicit = self.index.explicit_count() as u64;
+        let explicit = self.index.explicit.len() as u64;
         let Some(alias) = ordinal.checked_sub(explicit) else {
             return self
                 .explicit(ordinal as usize)
                 .map(|(code, id, _)| (code, *id));
         };
         let file = (alias / 2) as usize;
-        let record = self.index.files.get(file).ok_or_else(|| {
+        let record = self.index.files.records.get(file).ok_or_else(|| {
             pack::pack_corruption(&self.path, "an ordinal is past the pack's entries")
         })?;
         Ok(if alias % 2 == 0 {
@@ -189,7 +190,7 @@ impl LoadedPack {
     }
 
     pub(super) fn alias_ids(&self, file: usize) -> CasResult<(FileId, ChunkId)> {
-        let record = &self.index.files[file];
+        let record = &self.index.files.records[file];
         let file_id = FileId::parse(pack::digest_text(&record.file_id))
             .map_err(|error| alias_corruption(&self.path, error))?;
         let chunk_id = ChunkId::parse(pack::digest_text(&record.chunk_id))
@@ -199,7 +200,7 @@ impl LoadedPack {
 
     /// The canonical one-chunk manifest file record `file` stands for.
     pub(super) fn alias_manifest(&self, file: usize) -> CasResult<FileManifest> {
-        let record = &self.index.files[file];
+        let record = &self.index.files.records[file];
         let (file_id, chunk_id) = self.alias_ids(file)?;
         pack::synthesize_manifest(
             &file_id,
@@ -211,15 +212,20 @@ impl LoadedPack {
     }
 
     pub(super) fn alias_manifest_digest(&self, file: usize) -> CasResult<[u8; 32]> {
-        let known = &self
-            .manifest_digests
-            .get_or_init(|| self.index.files.iter().map(|_| OnceLock::new()).collect())[file];
+        let known = &self.manifest_digests.get_or_init(|| {
+            self.index
+                .files
+                .records
+                .iter()
+                .map(|_| OnceLock::new())
+                .collect()
+        })[file];
         if let Some(digest) = known.get() {
             return Ok(*digest);
         }
         let manifest = self.alias_manifest(file)?;
         let digest = pack::raw_digest(&StoreObjectId::FileManifest(manifest.id().clone()))?;
-        if digest[..4] != self.index.files[file].manifest_prefix {
+        if digest[..4] != self.index.files.records[file].manifest_prefix {
             return Err(pack::pack_corruption(
                 &self.path,
                 "file record manifest prefix differs from its rebuilt manifest",

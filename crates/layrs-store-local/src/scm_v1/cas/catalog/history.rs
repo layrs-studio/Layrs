@@ -32,13 +32,13 @@ impl RegisteredCatalog {
                 continue;
             }
             let index = &registered.pack.index;
-            let Some(ordinal) = index.find(code, key) else {
+            let Some(ordinal) = index.explicit.find(code, key) else {
                 continue;
             };
             let vanished = || pack::pack_corruption(&self_path(), "history record vanished");
-            let entry = index.history_entry(ordinal).ok_or_else(vanished)?;
+            let entry = index.history.entry(ordinal).ok_or_else(vanished)?;
             let sequence = entry.sequence;
-            let (_, _, location) = index.explicit(ordinal).ok_or_else(vanished)?;
+            let (_, _, location) = index.explicit.get(ordinal).ok_or_else(vanished)?;
             let stored = self.history_body(cas, position, location)?;
             let body = history_canonical(&stored, &registered.pack.path)?;
             match &found {
@@ -86,12 +86,13 @@ impl RegisteredCatalog {
             }
             let index = &registered.pack.index;
             let Ok(table) = index
+                .history
                 .spaces
                 .binary_search_by(|name| name.as_str().cmp(space))
             else {
                 continue;
             };
-            for entry in &index.history {
+            for entry in &index.history.entries {
                 if entry.space != Some(table as u32)
                     || bounds
                         .watermark
@@ -100,7 +101,8 @@ impl RegisteredCatalog {
                     continue;
                 }
                 let (kind, key, location) = index
-                    .explicit(entry.ordinal as usize)
+                    .explicit
+                    .get(entry.ordinal as usize)
                     .ok_or_else(vanished)?;
                 if kind != code {
                     continue;
@@ -161,7 +163,7 @@ impl RegisteredCatalog {
     pub(crate) fn max_history_sequence(&self) -> u64 {
         self.packs
             .iter()
-            .flat_map(|registered| registered.pack.index.history.iter())
+            .flat_map(|registered| registered.pack.index.history.entries.iter())
             .map(|entry| entry.sequence)
             .max()
             .unwrap_or(0)

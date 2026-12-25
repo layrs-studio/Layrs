@@ -85,7 +85,7 @@ impl PackStats {
     pub(super) fn of(index: &pack::PackIndex) -> Self {
         Self {
             size: index.file_len,
-            records: (index.explicit_count() + index.files.len()) as u64,
+            records: (index.explicit.len() + index.files.len()) as u64,
             blocks: index.blocks.len() as u64,
             raw: index.raw_len(),
             rebuilt: index.rebuilt_len(),

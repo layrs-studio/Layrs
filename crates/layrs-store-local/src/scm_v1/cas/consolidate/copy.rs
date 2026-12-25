@@ -171,14 +171,14 @@ impl<'a> Source<'a> {
             like,
             written: Written::at(source, location),
         };
-        let mut places = Vec::with_capacity(index.explicit_count() + index.files.len());
-        for ordinal in 0..index.explicit_count() {
+        let mut places = Vec::with_capacity(index.explicit.len() + index.files.len());
+        for ordinal in 0..index.explicit.len() {
             let (code, _, location) = self.loaded().explicit(ordinal)?;
             let named = index.delta_base(ordinal).unwrap_or(ordinal);
             let like = names.get(&named).cloned().map(Likeness::Names);
             places.push((place(code, like, location), RecordRef::Explicit(ordinal)));
         }
-        for (file, record) in index.files.iter().enumerate() {
+        for (file, record) in index.files.records.iter().enumerate() {
             let like = firsts.get(&file).copied().map(Likeness::Start);
             let place = place(FILE_KIND, like, record.location);
             places.push((place, RecordRef::File(file)));
@@ -198,6 +198,7 @@ impl<'a> Source<'a> {
         let mut files = loaded
             .index
             .files
+            .records
             .iter()
             .map(|record| record.location)
             .enumerate()
@@ -221,7 +222,8 @@ impl<'a> Source<'a> {
         let code = pack::kind_code(StoreObjectKind::Tree);
         let mut trees = loaded
             .index
-            .kind_range(code)
+            .explicit
+            .range(code)
             .filter(|ordinal| loaded.index.delta_base(*ordinal).is_none())
             .map(|ordinal| Ok((ordinal, loaded.explicit(ordinal)?.2)))
             .collect::<CasResult<Vec<_>>>()?;
@@ -311,7 +313,7 @@ impl<'a> Copier<'a> {
     fn new(open: &'a mut OpenPack, sources: &[Source<'_>]) -> Self {
         let whole_files = sources
             .iter()
-            .flat_map(|source| source.loaded().index.files.iter())
+            .flat_map(|source| source.loaded().index.files.records.iter())
             .filter(|record| record.recipe == Recipe::Whole)
             .map(|record| record.file_id)
             .collect();
@@ -386,9 +388,10 @@ impl<'a> Copier<'a> {
         let (code, key, location) = loaded.explicit(ordinal)?;
         let entry = loaded
             .index
-            .history_entry(ordinal)
+            .history
+            .entry(ordinal)
             .ok_or_else(|| refused("history record has no entry".to_owned()))?;
-        let space = loaded.index.space_of(entry);
+        let space = loaded.index.history.space_of(entry);
         let stored = pack::record_body(raw, location, &loaded.path)?;
         let body = history_canonical(stored, &loaded.path)?;
         decode_history_record(code, key, &body, space).map_err(refused)?;
@@ -476,7 +479,10 @@ impl<'a> Copier<'a> {
     /// `tree_base`.
     fn written_base(&self, loaded: &LoadedPack, ordinal: usize) -> Option<[u8; 32]> {
         let (written, _) = self.tree_base.as_ref()?;
-        let (_, base, _) = loaded.index.explicit(loaded.index.delta_base(ordinal)?)?;
+        let (_, base, _) = loaded
+            .index
+            .explicit
+            .get(loaded.index.delta_base(ordinal)?)?;
         (written == base).then_some(*base)
     }
 
@@ -489,7 +495,7 @@ impl<'a> Copier<'a> {
         raw: &[u8],
         file: usize,
     ) -> Result<(), CopyFailure> {
-        let record = loaded.index.files[file];
+        let record = loaded.index.files.records[file];
         let identity = FileIdentity {
             file_id: record.file_id,
             chunk_id: record.chunk_id,
