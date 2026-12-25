@@ -113,6 +113,7 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
                     { termId: "term:main", provenance: { stepId: hash("c") }, values: [] },
                     { termId: "term:topic", provenance: { stepId: hash("d") }, values: [] },
                   ],
+                  blocks: [{ blockId: "block:code", baseValues: [{ termId: "term:base" }], sideValues: [{ termId: "term:main" }, { termId: "term:topic" }], resolution: null }],
                 },
               },
               {
@@ -189,6 +190,10 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
                 return reply({ conflicts: conflicts() });
               case "compareConflictVariants":
                 return reply({ available: true, beforeTerm: request.before, afterTerm: request.after, changes: [{ path: "code.ts", executableChanged: false, textOmitted: false, textDiff: [{ op: "delete", text: 'const value = "base";\n' }, { op: "insert", text: 'const value = "topic";\n' }] }] });
+              case "conflictVariant":
+                return reply({ value: { kind: "file", executable: true }, byteLength: 10, text: "#!/bin/sh\n" });
+              case "conflictBlockVariant":
+                throw new Error("invalid_worktree_state: invalid Worktree state: block display exceeds 1 MiB");
               case "previewResolution":
                 return reply({ expectedOperation: "op:1", expectedStep: hash("9"), conflicts: [{}] });
               case "applyResolution":

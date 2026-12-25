@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { CheckCircle2, CircleDashed, Eye } from "lucide-react";
-import { Badge, Button, Checkbox, TechnicalId, TextAreaField } from "@layrs/ui";
+import { Badge, Banner, Button, Checkbox, TechnicalId, TextAreaField } from "@layrs/ui";
 import { useWorkspace } from "../app/workspace";
 import { nativeWorkspace } from "../tauri";
 import type { BlockDraft, Conflict, ConflictBlock, Request, VariantContent } from "./model";
@@ -50,6 +50,7 @@ function BlockEditor({ conflict, block, index, layer, locked, onPreview, onChang
   const key = `${layer}:block:${block.blockId}`;
   const [draft, setDraft] = useState<BlockDraft>(() => (workspace.mergeDrafts.get(key) as BlockDraft | undefined) ?? { text: "", sources: terms.map((term) => term.termId).sort() });
   const [contents, setContents] = useState<Record<string, VariantContent>>({});
+  const [error, setError] = useState("");
   const [expanded, setExpanded] = useState(false);
   const number = index + 1;
 
@@ -65,10 +66,13 @@ function BlockEditor({ conflict, block, index, layer, locked, onPreview, onChang
   }
 
   async function read(termId: string) {
-    const content = await nativeWorkspace<VariantContent>(workspace.root, { action: "conflictBlockVariant", layer, conflict: conflict.conflictId, block: block.blockId, term: termId }).catch(
-      () => ({ text: null }),
-    );
-    setContents((previous) => ({ ...previous, [termId]: content }));
+    setError("");
+    try {
+      const content = await nativeWorkspace<VariantContent>(workspace.root, { action: "conflictBlockVariant", layer, conflict: conflict.conflictId, block: block.blockId, term: termId });
+      setContents((previous) => ({ ...previous, [termId]: content }));
+    } catch (cause) {
+      setError(String(cause));
+    }
   }
 
   return (
@@ -99,17 +103,14 @@ function BlockEditor({ conflict, block, index, layer, locked, onPreview, onChang
                         </Button>
                       </div>
                     </div>
-                    {content &&
-                      (content.text === null ? (
-                        <p className="sync-muted">Passage illisible ici (trop volumineux ou non textuel). Utilisez la CLI.</p>
-                      ) : (
-                        <>
-                          <pre className="conflict__content">{content.text}</pre>
-                          <Button size="sm" variant="ghost" onClick={() => update({ text: content.text ?? "", sources: [term.termId] })}>
-                            Copier dans le brouillon
-                          </Button>
-                        </>
-                      ))}
+                    {content && (
+                      <>
+                        <pre className="conflict__content">{content.text}</pre>
+                        <Button size="sm" variant="ghost" onClick={() => update({ text: content.text ?? "", sources: [term.termId] })}>
+                          Copier dans le brouillon
+                        </Button>
+                      </>
+                    )}
                     <details className="merge__technical">
                       <summary>Identifiant</summary>
                       <TechnicalId value={term.termId} label="Copier" />
@@ -118,6 +119,7 @@ function BlockEditor({ conflict, block, index, layer, locked, onPreview, onChang
                 );
               })}
             </ul>
+            {error && <Banner tone="danger" title="Lecture impossible."><code className="sync-detail">{error}</code></Banner>}
             <TextAreaField label={`Texte du passage ${number}`} rows={5} maxLength={1024 * 1024} value={draft.text} onChange={(event) => update({ ...draft, text: event.target.value })} />
             <fieldset className="conflict__sources">
               <legend>Sources du passage {number}</legend>

@@ -104,7 +104,7 @@ export function ConflictView({ conflict, layer, locked, onPreview, onChange }: P
                   ) : (
                     <>
                       <pre className="conflict__content">{content.text}</pre>
-                      <Button size="sm" variant="ghost" icon={<PenLine aria-hidden size={14} />} onClick={() => updateDraft(content.text ?? "")}>
+                      <Button size="sm" variant="ghost" icon={<PenLine aria-hidden size={14} />} onClick={() => updateDraft(content.text ?? "", content.value?.executable === true)}>
                         Utiliser comme texte final
                       </Button>
                     </>

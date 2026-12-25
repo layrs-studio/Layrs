@@ -509,6 +509,23 @@ test("resolves a conflict in the merge workspace through a preview bound to the 
   expect(applied).toMatchObject({ layer: "layer:main", choices: { "conflict:code": "term:topic" }, expectedOperation: "op:1", expectedStep: hash("9") });
 });
 
+test("the final text taken from an executable variant stays executable", async ({ page }) => {
+  await installWorkStub(page, { conflicted: true });
+  await page.goto(projectPath("merge"));
+  const variant = page.getByRole("listitem", { name: "Variante 1" });
+  await variant.getByRole("button", { name: "Lire le contenu" }).click();
+  await variant.getByRole("button", { name: "Utiliser comme texte final" }).click();
+  await expect(page.getByRole("checkbox", { name: "Fichier exécutable (Unix)" })).toBeChecked();
+});
+
+test("a passage that cannot be read shows the reason of the engine", async ({ page }) => {
+  await installWorkStub(page, { conflicted: true });
+  await page.goto(projectPath("merge"));
+  await page.getByRole("button", { name: /^Passage 1/ }).click();
+  await page.getByRole("listitem", { name: "Base du passage 1" }).getByRole("button", { name: "Lire ce passage" }).click();
+  await expect(page.getByText("block display exceeds 1 MiB")).toBeVisible();
+});
+
 test("a merge that ends once its page was left does not bring it back", async ({ page }) => {
   await installWorkStub(page, { conflicted: true, holdConflicts: true });
   await page.goto(projectPath("merge"));
