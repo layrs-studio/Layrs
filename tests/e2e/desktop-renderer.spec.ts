@@ -282,7 +282,9 @@ test("shows local changes side by side and captures them", async ({ page }) => {
 });
 
 test("captures automatically after polls that brought nothing new", async ({ page }) => {
-  await page.clock.install();
+  // Paused: only `runFor` brings the next poll, however slow the machine is.
+  await page.clock.install({ time: 0 });
+  await page.clock.pauseAt(1);
   await page.addInitScript((snapshot) => {
     const invocations: Invocation[] = [];
     window.__layrsInvocations = invocations;
