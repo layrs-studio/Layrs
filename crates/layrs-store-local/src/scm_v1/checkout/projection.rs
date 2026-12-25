@@ -304,8 +304,8 @@ pub fn remember_projection_tree_id(entries: &[CheckoutProjectionEntry], tree: &T
     }
 }
 
-/// Same physical projection as entries_tree_id, with separate logical byte caps.
-/// Empty directories and tombstones are absent from this physical projection.
+/// The Tree of `entries`, checked as `validate_observed_projection` does. Empty
+/// directories are absent from it.
 /// Memoized by content within a process: a transition validates the same
 /// before/after projections several times.
 pub fn projection_tree_id(entries: &[CheckoutProjectionEntry]) -> io::Result<TreeId> {
@@ -365,4 +365,52 @@ fn projection_tree_id_uncached(entries: &[CheckoutProjectionEntry]) -> io::Resul
         insert_projection(&mut root, &parts, Projection::Leaf(target, executable))?;
     }
     hash_projection(root)
+}
+
+/// Names borrow the projection's paths.
+enum Projection<'a> {
+    Directory(std::collections::BTreeMap<&'a str, Projection<'a>>),
+    Leaf(TreeEntryTarget, bool),
+}
+fn insert_projection<'a>(
+    directory: &mut std::collections::BTreeMap<&'a str, Projection<'a>>,
+    parts: &[&'a str],
+    value: Projection<'a>,
+) -> io::Result<()> {
+    if parts.len() == 1 {
+        if directory.insert(parts[0], value).is_some() {
+            return Err(invalid("duplicate checkout projection path"));
+        }
+        return Ok(());
+    }
+    match directory
+        .entry(parts[0])
+        .or_insert_with(|| Projection::Directory(Default::default()))
+    {
+        Projection::Directory(children) => insert_projection(children, &parts[1..], value),
+        Projection::Leaf(..) => Err(invalid("file/directory projection collision")),
+    }
+}
+fn hash_projection(
+    directory: std::collections::BTreeMap<&str, Projection<'_>>,
+) -> io::Result<TreeId> {
+    use layrs_core::scm::{RepoPathComponent, Tree, TreeEntry};
+    let mut entries = Vec::new();
+    for (name, value) in directory {
+        let (target, executable) = match value {
+            Projection::Directory(children) => {
+                (TreeEntryTarget::tree(hash_projection(children)?), false)
+            }
+            Projection::Leaf(target, executable) => (target, executable),
+        };
+        entries.push(TreeEntry::new(
+            RepoPathComponent::parse(name).map_err(|e| invalid(&e.to_string()))?,
+            target,
+            executable,
+        ));
+    }
+    Ok(Tree::new(entries)
+        .map_err(|e| invalid(&e.to_string()))?
+        .id()
+        .clone())
 }

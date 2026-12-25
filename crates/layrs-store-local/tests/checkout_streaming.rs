@@ -1,8 +1,10 @@
+use layrs_core::scm::{FileId, RepoPathComponent, Tree, TreeEntry, TreeEntryTarget};
 use layrs_store_local::scm_v1::checkout::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
+    path::Path,
 };
 
 mod common;
@@ -15,6 +17,21 @@ fn limits() -> CheckoutLimits {
         max_file_bytes: 4 * 1024 * 1024,
         max_total_bytes: 8 * 1024 * 1024,
     }
+}
+/// The projection of the plain files `paths` of `root`.
+fn projected(root: &Path, paths: &[impl AsRef<str>]) -> Vec<CheckoutProjectionEntry> {
+    let entry = |path: &str| {
+        let bytes = fs::read(root.join(path)).unwrap();
+        CheckoutProjectionEntry {
+            path: path.into(),
+            content: CheckoutProjectionContent::File {
+                file_id: FileId::from_bytes(&bytes),
+                byte_length: bytes.len() as u64,
+                executable: false,
+            },
+        }
+    };
+    paths.iter().map(|path| entry(path.as_ref())).collect()
 }
 #[test]
 fn streaming_scan_rejects_continuous_changes_and_checks_limits_before_content() {
@@ -52,7 +69,7 @@ fn streaming_scan_rejects_continuous_changes_and_checks_limits_before_content() 
     );
 }
 #[test]
-fn streaming_projection_matches_legacy_and_keeps_tracked_ignored_paths() {
+fn a_capture_names_each_file_by_its_content_and_keeps_tracked_ignored_paths() {
     let root = TestRoot::created("scan");
     fs::write(root.0.join(".layrsignore"), b"ignored\n").unwrap();
     fs::write(root.0.join("ignored"), b"tracked").unwrap();
@@ -60,20 +77,26 @@ fn streaming_projection_matches_legacy_and_keeps_tracked_ignored_paths() {
     fs::write(root.0.join("empty"), []).unwrap();
     let reader = CheckoutReader::open(&root.0, None).unwrap();
     let tracked = BTreeSet::from(["ignored".into()]);
-    let legacy = reader.capture_tracked(limits(), &tracked).unwrap();
     let (projection, manifests) = reader
         .capture_streaming(limits(), &tracked, &mut |_| Ok(()), &mut || Ok(()))
         .unwrap();
     assert_eq!(
         projection,
-        legacy
-            .iter()
-            .map(CheckoutProjectionEntry::from)
-            .collect::<Vec<_>>()
+        projected(&root.0, &[".layrsignore", "binary", "empty", "ignored"])
     );
+    let entries = projection.iter().map(|entry| {
+        let CheckoutProjectionContent::File { file_id, .. } = &entry.content else {
+            panic!("{entry:?}");
+        };
+        TreeEntry::new(
+            RepoPathComponent::parse(&entry.path).unwrap(),
+            TreeEntryTarget::file(file_id.clone()),
+            false,
+        )
+    });
     assert_eq!(
         projection_tree_id(&projection).unwrap(),
-        entries_tree_id(&legacy).unwrap()
+        *Tree::new(entries.collect()).unwrap().id()
     );
     assert!(manifests.iter().any(|m| m.byte_length() == 0));
 }
@@ -137,10 +160,10 @@ fn files_around_the_second_hash_thread_length_get_the_ids_of_their_content() {
     assert_eq!(error.to_string(), "observer");
 }
 /// Several root subdirectories are walked as parallel subtrees: the result
-/// equals the sequential walk's, every subtree's chunks reach the observer,
+/// holds every file in path order, every subtree's chunks reach the observer,
 /// and the entry limit holds across all of them.
 #[test]
-fn parallel_subtrees_capture_like_a_sequential_walk_and_share_the_limits() {
+fn parallel_subtrees_capture_every_file_in_order_and_share_the_limits() {
     let root = TestRoot::created("scan");
     fs::write(root.0.join("top.txt"), b"top").unwrap();
     for directory in 0..6 {
@@ -156,7 +179,6 @@ fn parallel_subtrees_capture_like_a_sequential_walk_and_share_the_limits() {
         fs::write(path.join("deep.txt"), format!("deep {directory}")).unwrap();
     }
     let reader = CheckoutReader::open(&root.0, None).unwrap();
-    let legacy = reader.capture_tracked(limits(), &BTreeSet::new()).unwrap();
     let mut chunks = 0;
     let (projection, manifests) = reader
         .capture_streaming(
@@ -169,19 +191,13 @@ fn parallel_subtrees_capture_like_a_sequential_walk_and_share_the_limits() {
             &mut || Ok(()),
         )
         .unwrap();
-    assert_eq!(
-        projection,
-        legacy
-            .iter()
-            .map(CheckoutProjectionEntry::from)
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(projection.len(), 1 + 6 * 6);
-    assert!(
-        projection
-            .windows(2)
-            .all(|pair| pair[0].path < pair[1].path)
-    );
+    let mut paths = vec!["top.txt".to_owned()];
+    for directory in 0..6 {
+        paths.extend((0..5).map(|file| format!("d{directory}/f{file}.txt")));
+        paths.push(format!("d{directory}/nested/deep.txt"));
+    }
+    paths.sort();
+    assert_eq!(projection, projected(&root.0, &paths));
     assert_eq!(manifests.len(), 37);
     assert!(chunks >= 37);
     // 1 file + 6 directories + 6 * (5 files + 1 directory + 1 file) entries.

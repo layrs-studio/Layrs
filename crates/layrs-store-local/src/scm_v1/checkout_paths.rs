@@ -1,17 +1,10 @@
 //! Checkout restrictions are platform properties, not canonical Tree identity.
-use super::checkout::CheckoutEntry;
 use std::io;
-pub(super) fn validate(entries: &[CheckoutEntry]) -> io::Result<()> {
-    validate_for(entries, cfg!(windows))
-}
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
         "Tree paths cannot be represented faithfully on this checkout platform",
     )
-}
-fn validate_for(entries: &[CheckoutEntry], windows: bool) -> io::Result<()> {
-    validate_paths(entries.iter().map(|e| e.path.as_str()), windows)
 }
 pub(super) fn validate_paths<'a>(
     paths: impl Iterator<Item = &'a str> + Clone,
@@ -272,17 +265,8 @@ impl std::hash::Hash for Folded<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn entries(paths: &[&str]) -> Vec<CheckoutEntry> {
-        paths
-            .iter()
-            .map(|p| CheckoutEntry {
-                path: (*p).into(),
-                content: super::super::checkout::CheckoutContent::File {
-                    bytes: vec![],
-                    executable: false,
-                },
-            })
-            .collect()
+    fn valid(paths: &[&str], windows: bool) -> bool {
+        validate_paths(paths.iter().copied(), windows).is_ok()
     }
     #[test]
     fn windows_rejects_aliases_streams_devices_and_type_collisions() {
@@ -300,9 +284,9 @@ mod tests {
             vec!["x/.layrs/store"],
             vec!["a", "a"],
         ] {
-            assert!(validate_for(&entries(&paths), true).is_err(), "{paths:?}");
+            assert!(!valid(&paths, true), "{paths:?}");
         }
-        assert!(validate_for(&entries(&["café/a.txt", "café/b.txt", "COM10.log"]), true).is_ok());
+        assert!(valid(&["café/a.txt", "café/b.txt", "COM10.log"], true));
     }
     /// `validate_added_paths` decides as `validate_paths` of the whole set
     /// whenever the base set is valid, on both platforms.
@@ -362,7 +346,7 @@ mod tests {
 
     #[test]
     fn unix_preserves_distinct_names_and_rejects_file_parent() {
-        assert!(validate_for(&entries(&["a", "A", "NUL.txt", "dir/file:stream"]), false).is_ok());
-        assert!(validate_for(&entries(&["a", "a/b"]), false).is_err());
+        assert!(valid(&["a", "A", "NUL.txt", "dir/file:stream"], false));
+        assert!(!valid(&["a", "a/b"], false));
     }
 }

@@ -1,6 +1,9 @@
 //! Bounded root .layrsignore: ordered globs, ** directories and ! exceptions.
 use crate::secure_fs::PinnedDirectory;
 use std::io::{self, Read};
+
+const MAX_BYTES: usize = 64 * 1024;
+
 #[derive(Default, Clone, Debug)]
 pub struct IgnoreRules {
     rules: Vec<Rule>,
@@ -21,15 +24,14 @@ impl IgnoreRules {
             Err(e) => return Err(e),
         };
         let mut bytes = vec![];
-        file.file().take(65537).read_to_end(&mut bytes)?;
-        if bytes.len() > 65536 {
-            return Err(invalid(".layrsignore exceeds 64 KiB"));
-        }
-        Self::parse(std::str::from_utf8(&bytes).map_err(|_| invalid(".layrsignore must be UTF-8"))?)
+        file.file()
+            .take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Self::parse_bytes(&bytes)
     }
     /// The same rules from a `.layrsignore` file's bytes (at most 64 KiB).
     pub fn parse_bytes(bytes: &[u8]) -> io::Result<Self> {
-        if bytes.len() > 65536 {
+        if bytes.len() > MAX_BYTES {
             return Err(invalid(".layrsignore exceeds 64 KiB"));
         }
         Self::parse(std::str::from_utf8(bytes).map_err(|_| invalid(".layrsignore must be UTF-8"))?)

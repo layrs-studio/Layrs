@@ -87,10 +87,6 @@ fn repeated_file_content_keeps_each_path_and_is_revalidated_on_later_reads() {
             .map(scm_v1::checkout::CheckoutProjectionEntry::from)
             .collect::<Vec<_>>()
     );
-    assert_eq!(
-        scm_v1::checkout::projection_tree_id(&projection).unwrap(),
-        scm_v1::checkout::entries_tree_id(&files).unwrap()
-    );
     for entry in files {
         let CheckoutContent::File { bytes, executable } = entry.content else {
             panic!("expected file");
