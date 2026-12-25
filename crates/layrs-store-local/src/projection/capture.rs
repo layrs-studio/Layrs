@@ -207,14 +207,7 @@ impl ProjectionStore {
         access.run(|c, held| {
             database::require_idle(c)?;
             let patch = storage::load(c, held, sequence)?;
-            let file = patch
-                .changes
-                .iter()
-                .find(|c| &c.path == path)
-                .and_then(|c| c.replacement.as_ref())
-                .ok_or_else(|| invalid("capture has no replacement file at this path"))?;
-            storage::stream_file(c, held, file, out)?;
-            Ok(())
+            storage::stream_file(c, held, replacement(&patch, path)?, out)
         })
     }
     pub fn captured_file_manifest(&self, sequence: u64, path: &RepoPath) -> Result<FileManifest> {

@@ -261,6 +261,11 @@ fn validate_directory_mapping(
         String::new(),
         PinnedDirectory::open(&held.store.root.join(source.as_str()))?,
     )];
+    let first_from = |path: &str| {
+        let entries = &snapshot.entries;
+        let index = entries.partition_point(|entry| entry.path.as_str() < path);
+        entries.get(index).map(|entry| entry.path.as_str())
+    };
     let mut count = 0usize;
     while let Some((relative, directory)) = pending.pop() {
         directory.verify_path_identity()?;
@@ -288,10 +293,10 @@ fn validate_directory_mapping(
                 }
                 continue;
             }
-            let prefix = format!("{mapped}/");
-            if !snapshot.entries.iter().any(|entry| {
-                entry.path.as_str() == mapped || entry.path.as_str().starts_with(&prefix)
-            }) {
+            let below = format!("{mapped}/");
+            if first_from(&mapped) != Some(&mapped)
+                && !first_from(&below).is_some_and(|path| path.starts_with(&below))
+            {
                 return Err(invalid(
                     "directory destination lacks observation for source subtree",
                 ));
@@ -646,9 +651,9 @@ fn verify_record(
         }
         let original = base
             .entries
-            .iter()
-            .find(|entry| entry.path.as_str() == source)
-            .ok_or_else(|| invalid("directory capture source missing"))?;
+            .binary_search_by(|entry| entry.path.as_str().cmp(source))
+            .map_err(|_| invalid("directory capture source missing"))?;
+        let original = &base.entries[original];
         let from = capture
             .changes
             .iter()

@@ -533,15 +533,14 @@ pub(super) fn cancel_with_access(access: format::Access) -> Result<()> {
             ));
         }
         staging::cancel(c, held)?;
-        let active: Option<(String, String)> = c
+        let active: Option<String> = c
             .query_row(
-                "SELECT operation,reservation FROM projection_budgets WHERE state='active'",
+                "SELECT reservation FROM projection_budgets WHERE state='active'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .optional()?;
-        if let Some((operation, reservation)) = active {
-            let _ = operation;
+        if let Some(reservation) = active {
             let lease = held.lease()?;
             lease.cancel_installations(&reservation, &held.store.identity().worktree_id)?;
             c.execute(

@@ -291,11 +291,11 @@ fn captured_state(
     let base = Some(patch.projection_digest.as_str());
     let mut snapshot = snapshot_at(c, patch.projection_generation, base)?.snapshot;
     for change in patch.changes {
-        let e = snapshot
+        let index = snapshot
             .entries
-            .iter_mut()
-            .find(|e| e.path == change.path)
-            .ok_or_else(|| invalid("capture path missing from its base"))?;
+            .binary_search_by(|e| e.path.cmp(&change.path))
+            .map_err(|_| invalid("capture path missing from its base"))?;
+        let e = &mut snapshot.entries[index];
         e.executable = change.replacement.as_ref().is_some_and(|f| f.executable);
         e.state = match change.replacement {
             Some(_) => EntryState::Materialized,
@@ -327,7 +327,10 @@ fn require_generation(c: &Connection, expected: u64) -> Result<()> {
     }
     Ok(())
 }
-fn entry<'a>(snapshot: &'a ProjectionSnapshot, path: &RepoPath) -> Option<&'a ProjectionEntry> {
+pub(super) fn entry<'a>(
+    snapshot: &'a ProjectionSnapshot,
+    path: &RepoPath,
+) -> Option<&'a ProjectionEntry> {
     let n = snapshot
         .entries
         .binary_search_by(|e| e.path.cmp(path))

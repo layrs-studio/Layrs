@@ -197,10 +197,13 @@ fn verify_moved(
         require_unaliased(held, journal, &new.path)?;
         exchange.installed(&new.moved())?;
     }
+    let arrived: BTreeSet<_> = journal.new.iter().map(|new| new.path.as_str()).collect();
     for path in removed {
         let below = format!("{path}/");
-        let replaced = |new: &Record| new.path == *path || new.path.starts_with(&below);
-        if !journal.new.iter().any(replaced) && file::present(&held.store.root.join(path))? {
+        let next = arrived.range(below.as_str()..).next();
+        let replaced =
+            arrived.contains(path.as_str()) || next.is_some_and(|new| new.starts_with(&below));
+        if !replaced && file::present(&held.store.root.join(path))? {
             return Err(invalid("revoked path reappeared during refresh"));
         }
     }

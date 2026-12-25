@@ -381,11 +381,8 @@ fn validate_history_preview(
         let actual = if let Some(change) = capture.changes.iter().find(|ch| &ch.path == path) {
             change.replacement.as_ref().map(CapturedFile::content)
         } else {
-            let entry = base
-                .entries
-                .iter()
-                .find(|e| &e.path == path)
-                .ok_or_else(|| invalid("restore path vanished"))?;
+            let entry =
+                offline::entry(base, path).ok_or_else(|| invalid("restore path vanished"))?;
             capture::expected(entry)?
         };
         if actual != expected.as_ref().map(CapturedFile::content) {

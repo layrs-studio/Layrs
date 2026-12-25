@@ -37,7 +37,7 @@ pub(super) fn normalize(
     if same_observation {
         for entry in &before.entries {
             if entry.state == EntryState::Absent
-                && !next.entries.iter().any(|e| e.path == entry.path)
+                && offline::entry(target, &entry.path).is_none_or(|e| e.state == EntryState::Absent)
             {
                 next.entries.push(entry.clone());
             }

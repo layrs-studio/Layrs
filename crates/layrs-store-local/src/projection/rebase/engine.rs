@@ -326,7 +326,7 @@ fn move_files(exchange: &Exchange, journal: &Journal, faults: &dyn RebaseFaults)
     for new in &journal.new {
         let moved = new.moved();
         exchange.verify(&moved)?;
-        if exchange.holds(&moved)? && !journal.old.iter().any(|old| old.path == new.path) {
+        if exchange.holds(&moved)? && journal.preview.before[&new.path].is_none() {
             exchange.require_absent(moved.path)?;
         }
     }
