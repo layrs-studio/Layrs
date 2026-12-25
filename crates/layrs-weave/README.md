@@ -1,10 +1,9 @@
 # Native reconciliation and supervised WASM
 
-`reconcile_file` is the pure text/code engine. Accepted semantic Weaves use
-`WasmHost`: the exact bundled module runs without imports, with fuel and linear
-memory limits inside a separately supervised, explicitly pinned worker.
-`reconcile_in_worker` alone is resource supervision and **cannot** attest a
-semantic receipt: its native process is not an ambient-capability sandbox.
+`reconcile_file` is the pure text/code engine. A semantic Weave uses `WasmHost`:
+the exact bundled module runs without imports, with fuel and linear memory limits
+inside a separately supervised, explicitly pinned [worker](WORKER.md). A replay or
+a revert leaves no receipt, and runs the same Lenses in this process.
 
 `WasmHost::open(path, expected_sha256, limits)` supports Windows and Linux x86_64.
 The executable path and expected digest are trusted deployment inputs, never
