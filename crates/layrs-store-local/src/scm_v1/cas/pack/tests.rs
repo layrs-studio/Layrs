@@ -443,8 +443,9 @@ fn refused(decoded: CasResult<PackIndex>, reason: &str) {
 fn a_delta_is_against_a_full_tree_of_its_pack() {
     let build = |builder: &mut PackBuilder, sink: &mut dyn Write, base: u8| {
         let mut sink = sink;
+        let wide = [0; BLOCK_TARGET];
         builder
-            .add_record(&mut sink, StoreObjectKind::Tree, [1; 32], b"base", None)
+            .add_record(&mut sink, StoreObjectKind::Tree, [1; 32], &wide, None)
             .unwrap();
         for (id, base) in [(2, 1), (3, base)] {
             builder
@@ -458,6 +459,7 @@ fn a_delta_is_against_a_full_tree_of_its_pack() {
         [0, 1, 2].map(|ordinal| index.delta_base(ordinal)),
         [None, Some(0), Some(0)]
     );
+    assert_eq!(index.wide_trees_len(), BLOCK_TARGET as u64);
     // The section ends the metadata: each delta's position, then its base's.
     let with_deltas = |deltas: [u8; 4]| {
         resealed(&written, |metadata| {

@@ -258,9 +258,11 @@ impl NativeCas {
             .map(|position| Source::new(self, catalog, *position))
             .collect::<CasResult<Vec<_>>>()
             .map_err(general)?;
+        // The wide Trees leave little in the new pack: they become deltas.
         let raw_total = sources
             .iter()
-            .map(|source| source.loaded().index.raw_len())
+            .map(|source| &source.loaded().index)
+            .map(|index| index.raw_len().saturating_sub(index.wide_trees_len()))
             .sum();
         // Versions of a File are too far apart to share a small block.
         let mut starts = (raw_total <= CLUSTER_MAX_RAW).then(FileStarts::new);
@@ -454,7 +456,7 @@ impl<'a> Copier<'a> {
             return self.write(|builder, output| builder.add_tree_delta(output, *id, base, &delta));
         }
         self.write(|builder, output| builder.add_record(output, kind, *id, &body, None))?;
-        if tree_delta::can_be_base(&body) {
+        if tree_delta::is_wide(body.len()) {
             self.tree_base = Some((*id, body.into_owned()));
         }
         Ok(())

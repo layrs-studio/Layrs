@@ -157,6 +157,17 @@ impl PackIndex {
             .sum()
     }
 
+    /// The bytes of the Trees stored in full but large enough for a delta.
+    pub(super) fn wide_trees_len(&self) -> u64 {
+        let length = |tree: usize| self.explicit.locations()[tree].length;
+        self.explicit
+            .range(kind_code(StoreObjectKind::Tree))
+            .filter(|tree| tree_delta::is_wide(length(*tree) as usize))
+            .filter(|tree| self.delta_base(*tree).is_none())
+            .map(|tree| u64::from(length(tree)))
+            .sum()
+    }
+
     /// Logical objects of this pack: the length of an admission bitmap.
     pub(super) fn logical_count(&self) -> u64 {
         self.chunk_alias_ordinal(self.files.len())

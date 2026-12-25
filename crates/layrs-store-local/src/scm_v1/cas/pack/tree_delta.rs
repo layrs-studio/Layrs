@@ -19,15 +19,15 @@ const MIN_BODY: usize = BLOCK_TARGET;
 /// means the folder has moved away from its base, and the next base is due.
 const MAX_SHARE: usize = 16;
 
-/// Whether other Trees may be deltas against `body`.
-pub(in crate::scm_v1::cas) fn can_be_base(body: &[u8]) -> bool {
-    body.len() >= MIN_BODY
+/// Whether a Tree whose body has `length` bytes may be a delta or a base.
+pub(in crate::scm_v1::cas) fn is_wide(length: usize) -> bool {
+    length >= MIN_BODY
 }
 
 /// `body` as a delta against `base`, proven to rebuild it. `None` when a delta
 /// is not worth it: a small body, or too much of it differs.
 pub(in crate::scm_v1::cas) fn encode(base: &[u8], body: &[u8]) -> Option<Vec<u8>> {
-    if body.len() < MIN_BODY {
+    if !is_wide(body.len()) {
         return None;
     }
     let limit = body.len() / MAX_SHARE;

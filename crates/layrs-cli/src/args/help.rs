@@ -51,8 +51,8 @@ Commands:
     An explicit run first consolidates every pack into one while they hold at most 64 MiB
     decompressed, as git gc repacks all into one: the history a clone or an import brings shrinks
     then. Larger packs are left to the geometric groups (as git keeps packs past
-    gc.bigPackThreshold). Every run also removes the cached checkout projections no Worktree or Room
-    stands on and reads the others again.
+    gc.bigPackThreshold), unless the versions of large folders fill them. Every run also removes
+    the cached checkout projections no Worktree or Room stands on and reads the others again.
     Also rewrites the metadata database once it has grown by a quarter (as git gc repacks refs).
     The rewrite holds the Store lock while it runs: automatic runs rewrite databases up to 16 MiB;
     an explicit run rewrites any size, and other commands wait for it up to their own lock wait,

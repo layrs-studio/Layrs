@@ -33,6 +33,11 @@ const IN_BATCH_BYTES: u64 = 64 * 1024 * 1024;
 /// disk.
 const IN_BATCH_RAW_BYTES: u64 = 256 * 1024 * 1024;
 
+/// An explicit maintenance takes a pack of any size once its wide Trees stored
+/// in full are more than one part in this many of it: they become deltas, which
+/// gives back most of their bytes. Its next pass leaves the pack it wrote.
+const WIDE_TREES_SHARE: u64 = 4;
+
 /// What one consolidation may write: its new pack's size on disk, its
 /// decompressed bytes and its records (half the reader's limits always
 /// apply too).
@@ -79,6 +84,8 @@ pub(crate) struct PackStats {
     raw: u64,
     /// Bytes of the Trees rebuilt from its deltas.
     rebuilt: u64,
+    /// Decompressed bytes of its wide Trees stored in full.
+    wide_trees: u64,
 }
 
 impl PackStats {
@@ -89,6 +96,7 @@ impl PackStats {
             blocks: index.blocks.len() as u64,
             raw: index.raw_len(),
             rebuilt: index.rebuilt_len(),
+            wide_trees: index.wide_trees_len(),
         }
     }
 
@@ -99,6 +107,7 @@ impl PackStats {
             blocks: self.blocks.saturating_add(other.blocks),
             raw: self.raw.saturating_add(other.raw),
             rebuilt: self.rebuilt.saturating_add(other.rebuilt),
+            wide_trees: self.wide_trees.saturating_add(other.wide_trees),
         }
     }
 
@@ -229,14 +238,18 @@ impl Candidates {
     /// while their decompressed total stays within `CLUSTER_MAX_RAW`. That
     /// bounds what the user waits for, the memory and the second copy on disk,
     /// however many records they hold: a clone or an import is one pack of a
-    /// whole history. A pack past it is left as it is, to the geometric groups.
-    /// Empty when fewer than two: `init` writes a pack of its own, so a pack
-    /// alone is one a consolidation wrote.
+    /// whole history. A pack past it is left as it is, to the geometric groups,
+    /// unless its wide Trees are worth it (`WIDE_TREES_SHARE`). Empty when fewer
+    /// than two: `init` writes a pack of its own, so a pack alone is one a
+    /// consolidation wrote.
     pub(crate) fn whole_group(&self) -> Vec<usize> {
         let mut all = [&self.files[..], &self.inline[..]].concat();
-        // Outside the Store lock, the Trees to rebuild need no bound.
         for (stats, _) in &mut all {
+            // Outside the Store lock, the Trees to rebuild need no bound.
             stats.rebuilt = 0;
+            if stats.wide_trees > stats.raw / WIDE_TREES_SHARE {
+                stats.raw = 0;
+            }
         }
         all.sort_unstable();
         let budget = Budget {
@@ -334,6 +347,7 @@ mod tests {
             blocks: 1,
             raw,
             rebuilt: 0,
+            wide_trees: 0,
         };
         (stats, position)
     }
@@ -515,5 +529,24 @@ mod tests {
         // Eight inline packs merge whatever the pack files.
         let inline: Vec<_> = (0..8).map(|p| pack(1024, 1, 1024, p)).collect();
         assert_eq!(batch_group(&inline, &large).len(), 8);
+    }
+
+    /// A clone or an import may bring more than `CLUSTER_MAX_RAW` in one pack.
+    /// An explicit pass takes it for the wide Trees it shortens, else leaves it
+    /// to the geometric groups, which would never take it for one small pack.
+    #[test]
+    fn an_explicit_pass_takes_a_large_pack_for_its_wide_trees() {
+        let mib = 1024 * 1024;
+        let whole_group = |wide_trees| {
+            let (mut history, position) = pack(60 * mib, 25_000, 100 * mib, 1);
+            history.wide_trees = wide_trees;
+            let candidates = Candidates {
+                inline: vec![pack(1024, 4, 1024, 0)],
+                files: vec![(history, position)],
+            };
+            candidates.whole_group()
+        };
+        assert!(whole_group(5 * mib).is_empty());
+        assert_eq!(whole_group(60 * mib), vec![0, 1]);
     }
 }
