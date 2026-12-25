@@ -218,6 +218,9 @@ fn denied(plan: FetchPlanResponse) {
     assert_eq!(plan.denied_claims.len(), 1);
 }
 
+/// What both sides of the merge changed.
+const MERGE_BASE: [u8; 3] = [0, 255, 0];
+
 /// The answer goes on after what was received, and leaves out what the client
 /// holds. `step` is a merge.
 fn closures_carry_what_is_not_held(read: &Http, epoch: u64, step: &StepId, objects: &Path) {
@@ -248,17 +251,19 @@ fn closures_carry_what_is_not_held(read: &Http, epoch: u64, step: &StepId, objec
         steps.count()
     };
     assert_eq!((steps(&whole), steps(&new)), (4, 1));
-    // The merged file alone differs: two Trees lead to its Conflict, which
-    // names the three versions that were merged.
+    // The merged file alone differs: two Trees lead to its Conflict. Of the
+    // three versions it names, the parents have two: the base alone is new.
     let kinds: Vec<_> = new.iter().map(|(kind, _)| *kind).collect();
-    let mut expected = vec![
+    let expected = [
         ObjectKind::Step,
         ObjectKind::Tree,
         ObjectKind::Tree,
         ObjectKind::Conflict,
+        ObjectKind::FileManifest,
+        ObjectKind::Chunk,
     ];
-    expected.extend([ObjectKind::FileManifest, ObjectKind::Chunk].repeat(3));
     assert_eq!(kinds, expected);
+    assert_eq!(new[5].1, MERGE_BASE);
     assert!(read.closure(epoch, &[step.clone()], 0, step).is_empty());
 }
 
@@ -293,7 +298,7 @@ pub fn run(
         .unwrap();
     }
     std::fs::write(aroot.join("secret.txt"), b"private unique payload").unwrap();
-    std::fs::write(aroot.join("public/conflict.bin"), [0, 255, 0]).unwrap();
+    std::fs::write(aroot.join("public/conflict.bin"), MERGE_BASE).unwrap();
     let a = NativeWorkspace::initialize(&aroot, "Content ACL fixture").unwrap();
     let provision = remote.provision(&a, "content-acl", "acl", None).unwrap();
     applied(remote.publish(&a, LayerMutationMode::Advance));

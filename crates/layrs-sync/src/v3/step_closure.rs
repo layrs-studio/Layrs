@@ -8,8 +8,8 @@ use std::io::{self, BufRead, Read, Write};
 
 /// Steps a request may name, wanted or held.
 pub const MAX_CLOSURE_STEP_IDS: usize = 4_096;
-/// The answer leaves out a File whose Chunks weigh more: claimed by itself, its
-/// download resumes where it stopped, even in another process.
+/// The answer leaves out a longer File: claimed by itself, its download resumes
+/// where it stopped, even in another process.
 pub const MAX_CLOSURE_FILE_BYTES: u64 = 1024 * 1024;
 /// One Zstandard frame of records.
 pub const STEP_CLOSURE_MEDIA_TYPE: &str = "application/vnd.layrs.step-closure+zstd";

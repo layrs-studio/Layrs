@@ -189,9 +189,9 @@ authorization, compare-and-swap behavior and replay.
     `{"object":{"kind":…,"byteLength":N}}` and the N canonical bytes of the
     object, then the line `{"end":{"objects":N}}`, without which the answer was
     cut short. The same request with `receivedObjects` goes on after so many
-    records. A File whose Chunks weigh more than 1 MiB, and an object that is not
-    available, are left out: they are claimed through a fetch plan. A few objects
-    the client holds may be sent again.
+    records. A File longer than 1 MiB, and an object that is not available, are
+    left out: they are claimed through a fetch plan. A few objects the client
+    holds may be sent again.
     The client takes no completeness from the answer. It verifies every object
     against its ID, follows what the wanted Steps name down to objects its Store
     admits, claims what is missing and drops what nothing names, before it admits

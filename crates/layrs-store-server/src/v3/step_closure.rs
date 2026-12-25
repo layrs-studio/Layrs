@@ -86,7 +86,7 @@ impl PgV3Repository {
             space: authority.space_id.clone(),
             checks: [V3Action::PlanFetch, V3Action::FetchObject]
                 .map(|action| authority.check(principal, action)),
-            named: BTreeSet::new(),
+            known: Known::default(),
             received: request.received_objects,
             objects: 0,
             records: ClosureWriter::new(
@@ -147,22 +147,47 @@ struct Named {
     objects: Vec<String>,
     files: Vec<String>,
 }
-impl Named {
-    fn add_tree(&mut self, tree: &Tree) {
+
+fn target_id(target: &TreeEntryTarget) -> &str {
+    match target {
+        TreeEntryTarget::File { file_id } => file_id.as_str(),
+        TreeEntryTarget::Tree { tree_id } => tree_id.as_str(),
+        TreeEntryTarget::Symlink { symlink_id } => symlink_id.as_str(),
+        TreeEntryTarget::Tombstone { tombstone_id } => tombstone_id.as_str(),
+        TreeEntryTarget::Conflict { conflict_id } => conflict_id.as_str(),
+    }
+}
+
+/// What the answer does not take again.
+#[derive(Default)]
+struct Known {
+    /// Objects and Files of the answer.
+    named: BTreeSet<String>,
+    /// Those that the held Trees read so far name, and whether the answer
+    /// would name them too: what is below is then held as well.
+    held: BTreeMap<String, bool>,
+}
+impl Known {
+    /// Adds `id` to those the answer takes, unless it is known.
+    fn name(&mut self, id: &str, ids: &mut Vec<String>) {
+        if !self.is_held(id) && !self.named.contains(id) {
+            self.named.insert(id.to_owned());
+            ids.push(id.to_owned());
+        }
+    }
+
+    fn is_held(&mut self, id: &str) -> bool {
+        let held = self.held.get_mut(id);
+        held.map(|wanted| *wanted = true).is_some()
+    }
+
+    fn name_tree(&mut self, tree: &Tree, named: &mut Named) {
         for entry in tree.entries() {
-            match entry.target() {
-                TreeEntryTarget::File { file_id } => self.files.push(file_id.to_string()),
-                TreeEntryTarget::Tree { tree_id } => self.objects.push(tree_id.to_string()),
-                TreeEntryTarget::Symlink { symlink_id } => {
-                    self.objects.push(symlink_id.to_string());
-                }
-                TreeEntryTarget::Tombstone { tombstone_id } => {
-                    self.objects.push(tombstone_id.to_string());
-                }
-                TreeEntryTarget::Conflict { conflict_id } => {
-                    self.objects.push(conflict_id.to_string());
-                }
-            }
+            let ids = match entry.target() {
+                TreeEntryTarget::File { .. } => &mut named.files,
+                _ => &mut named.objects,
+            };
+            self.name(target_id(entry.target()), ids);
         }
     }
 }
@@ -171,8 +196,7 @@ struct Closure {
     repository: PgV3Repository,
     space: SpaceId,
     checks: [AuthorizationCheck; 2],
-    /// Objects and Files already taken into the answer.
-    named: BTreeSet<String>,
+    known: Known,
     /// Objects the client has from an answer cut short, and those met so far.
     received: u64,
     objects: u64,
@@ -278,32 +302,24 @@ impl Closure {
         order: &[String],
         steps: &BTreeMap<String, MissingStep>,
     ) -> V3StoreResult<()> {
-        self.add(order.iter().cloned()).await?;
-        // The Trees of the held Steps the missing ones stand on are compared
-        // with theirs, one depth at a time: what both name is held.
-        let mut held: BTreeSet<String> =
-            sqlx::query_scalar("SELECT root_tree_id FROM steps WHERE step_id=ANY($1)")
+        self.add(order.to_vec()).await?;
+        // The Trees of the held Steps that the missing ones stand on are read
+        // beside theirs, one depth at a time: what they name is held.
+        let mut held: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT root_tree_id FROM steps WHERE step_id=ANY($1)")
                 .bind(Vec::from_iter(below(steps)))
                 .fetch_all(self.repository.pool())
-                .await?
-                .into_iter()
-                .collect();
-        let mut objects: Vec<_> = order.iter().map(|id| steps[id].root_tree.clone()).collect();
-        while !objects.is_empty() {
-            let new: Vec<_> = objects
-                .iter()
-                .filter(|id| !held.contains(*id))
-                .cloned()
-                .collect();
-            for id in &objects {
-                held.remove(id);
-            }
-            let below = self.named_by_held(held).await?;
-            let named = self.add(new).await?;
-            let files: BTreeSet<_> = below.files.into_iter().collect();
-            self.add_files(named.files.into_iter().filter(|id| !files.contains(id)))
                 .await?;
-            held = below.objects.into_iter().collect();
+        let names = held.iter().map(|id| (id.clone(), false));
+        self.known.held.extend(names);
+        let mut objects = Vec::new();
+        for id in order {
+            self.known.name(&steps[id].root_tree, &mut objects);
+        }
+        while !objects.is_empty() {
+            held = self.hold_below(held).await?;
+            let named = self.add(objects).await?;
+            self.add_files(named.files).await?;
             objects = named.objects;
         }
         let end = self.records.end()?.finish()?;
@@ -311,38 +327,56 @@ impl Closure {
         sent.await.map_err(|_| client_gone())
     }
 
-    async fn named_by_held(&self, trees: BTreeSet<String>) -> V3StoreResult<Named> {
-        let mut named = Named::default();
-        for lot in trees.into_iter().collect::<Vec<_>>().chunks(LOT) {
+    /// Reads the held Trees that the answer does not name, and returns the
+    /// objects they name first.
+    async fn hold_below(&mut self, mut trees: Vec<String>) -> V3StoreResult<Vec<String>> {
+        trees.retain(|id| !self.known.held[id]);
+        let mut below = Vec::new();
+        for lot in trees.chunks(LOT) {
+            self.require_listener().await?;
             let mut objects = self.read(lot, lot.len()).await?;
             while let Some(object) = objects.next().await {
                 let (descriptor, bytes) = object?;
-                if descriptor.kind == ObjectKind::Tree {
-                    named.add_tree(&parsed_tree(&bytes)?);
+                if descriptor.kind != ObjectKind::Tree {
+                    continue;
+                }
+                for entry in parsed_tree(&bytes)?.entries() {
+                    let id = target_id(entry.target());
+                    if self.known.held.contains_key(id) {
+                        continue;
+                    }
+                    self.known.held.insert(id.to_owned(), false);
+                    if entry.target().file_id().is_none() {
+                        below.push(id.to_owned());
+                    }
                 }
             }
         }
-        Ok(named)
+        Ok(below)
     }
 
-    /// Adds the objects not in the answer yet, and returns what they name.
-    async fn add(&mut self, ids: impl IntoIterator<Item = String>) -> V3StoreResult<Named> {
-        let new: Vec<_> = ids
-            .into_iter()
-            .filter(|id| self.named.insert(id.clone()))
-            .collect();
+    /// The principal may still read, and somebody still listens.
+    async fn require_listener(&self) -> V3StoreResult<()> {
+        self.require_access().await?;
+        match self.pieces.is_closed() {
+            true => Err(client_gone()),
+            false => Ok(()),
+        }
+    }
+
+    /// Adds objects, but for those that turned out to be held, and returns what
+    /// they name first.
+    async fn add(&mut self, mut ids: Vec<String>) -> V3StoreResult<Named> {
+        ids.retain(|id| !self.known.is_held(id));
         let mut named = Named::default();
-        for lot in new.chunks(LOT) {
-            self.require_access().await?;
-            if self.pieces.is_closed() {
-                return Err(client_gone());
-            }
+        for lot in ids.chunks(LOT) {
+            self.require_listener().await?;
             let received = self.received.saturating_sub(self.objects) as usize;
             let mut objects = self.read(lot, received).await?;
             while let Some(object) = objects.next().await {
                 let (descriptor, bytes) = object?;
                 match descriptor.kind {
-                    ObjectKind::Tree => named.add_tree(&parsed_tree(&bytes)?),
+                    ObjectKind::Tree => self.known.name_tree(&parsed_tree(&bytes)?, &mut named),
                     ObjectKind::Conflict => self.add_conflict(&descriptor, &mut named).await?,
                     _ => (),
                 }
@@ -354,7 +388,7 @@ impl Closure {
 
     /// A Conflict does not tell the Files it names from other objects.
     async fn add_conflict(
-        &self,
+        &mut self,
         conflict: &ObjectDescriptor,
         named: &mut Named,
     ) -> V3StoreResult<()> {
@@ -365,26 +399,35 @@ impl Closure {
         .fetch_all(self.repository.pool())
         .await?;
         for (object, file) in targets {
-            named.objects.extend(object);
-            named.files.extend(file);
+            for (id, ids) in [(object, &mut named.objects), (file, &mut named.files)] {
+                if let Some(id) = id {
+                    self.known.name(&id, ids);
+                }
+            }
         }
         Ok(())
     }
 
     /// Adds the Manifest and the Chunks of the Files small enough.
-    async fn add_files(&mut self, ids: impl IntoIterator<Item = String>) -> V3StoreResult<()> {
-        let new: Vec<_> = ids
-            .into_iter()
-            .filter(|id| self.named.insert(id.clone()))
-            .collect();
-        for lot in new.chunks(LOT) {
-            let files = PgRootedFetchResolver::file_objects(&self.repository, &self.space, lot);
+    async fn add_files(&mut self, ids: Vec<String>) -> V3StoreResult<()> {
+        for lot in ids.chunks(LOT) {
+            let small: Vec<String> = sqlx::query_scalar(
+                r#"
+                SELECT file.id FROM UNNEST($1::TEXT[]) WITH ORDINALITY AS file(id,ordinal)
+                WHERE (SELECT file_byte_length FROM file_manifests WHERE file_id=file.id LIMIT 1)<=$2
+                ORDER BY file.ordinal
+                "#,
+            )
+            .bind(lot)
+            .bind(MAX_CLOSURE_FILE_BYTES as i64)
+            .fetch_all(self.repository.pool())
+            .await?;
+            let files = PgRootedFetchResolver::file_objects(&self.repository, &self.space, &small);
             let mut objects = Vec::new();
             for (manifest, chunks) in files.await? {
-                let bytes: u64 = chunks.iter().map(|chunk| chunk.canonical_byte_len).sum();
-                if bytes <= MAX_CLOSURE_FILE_BYTES {
-                    objects.push(manifest.to_string());
-                    objects.extend(chunks.iter().map(|chunk| chunk.object_id.to_string()));
+                self.known.name(manifest.as_str(), &mut objects);
+                for chunk in chunks {
+                    self.known.name(chunk.object_id.as_str(), &mut objects);
                 }
             }
             self.add(objects).await?;

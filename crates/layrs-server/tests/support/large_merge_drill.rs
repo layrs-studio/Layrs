@@ -1,10 +1,6 @@
 //! What a client accepts to merge, the server admits: a rename Conflict between
 //! large projects, and a head that joins many branches.
-use super::*;
-use layrs_weave::{
-    graph_merge::{GraphMergeLimits, MergeMode, MergeObjects, ReceiptContext, plan_graph_merge},
-    reconciliation::{FailureAction, FileMergePolicy},
-};
+use super::{built_project::Project, *};
 
 /// Two folders of this many entries, one per side: more than a receipt's paths.
 const ENTRIES: usize = 50_001;
@@ -12,175 +8,6 @@ const ENTRIES: usize = 50_001;
 const BRANCHES: usize = 60;
 const FOLDERS: usize = 200;
 const MERGES: usize = 10;
-
-struct Project<'a> {
-    facade: &'a ProductionV3Facade,
-    principal: &'a AuthenticatedPrincipal,
-    space: SpaceId,
-    objects: MergeObjects,
-}
-
-impl<'a> Project<'a> {
-    async fn new(
-        facade: &'a ProductionV3Facade,
-        principal: &'a AuthenticatedPrincipal,
-        slug: &str,
-    ) -> Self {
-        let space = facade.provision_space(principal, new_space("team", slug, "Project"));
-        Self {
-            facade,
-            principal,
-            space: space.await.unwrap().space_id,
-            objects: MergeObjects::default(),
-        }
-    }
-
-    async fn link(&mut self) -> TreeEntryTarget {
-        let link = Symlink::new("target").unwrap();
-        let record = serde_jcs::to_vec(&link).unwrap();
-        self.store(ObjectKind::Symlink, link.id().as_str(), record)
-            .await;
-        let id = link.id().clone();
-        self.objects.symlinks.insert(id.clone(), link);
-        TreeEntryTarget::symlink(id)
-    }
-
-    async fn store(&self, kind: ObjectKind, id: &str, bytes: Vec<u8>) {
-        let label = format!("large-{}", &id["blake3:".len()..]);
-        upload(
-            self.facade,
-            self.principal,
-            &self.space,
-            kind,
-            id,
-            bytes,
-            &label,
-        )
-        .await;
-    }
-
-    async fn file(&mut self, bytes: &[u8]) -> TreeEntryTarget {
-        let chunk = Chunk::new(bytes.to_vec()).unwrap();
-        let chunks = std::slice::from_ref(&chunk);
-        let manifest = FileManifest::from_chunks(ChunkingDescriptor::single(), chunks).unwrap();
-        self.store(ObjectKind::Chunk, chunk.id().as_str(), bytes.to_vec())
-            .await;
-        let record = serde_jcs::to_vec(&manifest).unwrap();
-        self.store(ObjectKind::FileManifest, manifest.id().as_str(), record)
-            .await;
-        let id = manifest.file_id().clone();
-        self.objects.files.insert(id.clone(), bytes.to_vec());
-        TreeEntryTarget::file(id)
-    }
-
-    async fn tree(&mut self, entries: Vec<(String, TreeEntryTarget)>) -> TreeEntryTarget {
-        let entries = entries.into_iter().map(|(name, target)| {
-            TreeEntry::new(RepoPathComponent::parse(name).unwrap(), target, false)
-        });
-        let tree = Tree::new(entries.collect()).unwrap();
-        let record = serde_jcs::to_vec(&tree).unwrap();
-        self.store(ObjectKind::Tree, tree.id().as_str(), record)
-            .await;
-        let id = tree.id().clone();
-        self.objects.trees.insert(id.clone(), tree);
-        TreeEntryTarget::tree(id)
-    }
-
-    /// A Step whose root holds `entries`.
-    async fn step(&mut self, parents: &[&Step], entries: &[(&str, &TreeEntryTarget)]) -> Step {
-        let entries = entries.iter();
-        let entries = entries.map(|(name, target)| (String::from(*name), (*target).clone()));
-        let root = self.tree(entries.collect()).await;
-        let parents = parents.iter().map(|step| step.id().clone()).collect();
-        let step = Step::new(parents, root.tree_id().unwrap().clone()).unwrap();
-        self.objects.steps.insert(step.id().clone(), step.clone());
-        step
-    }
-
-    /// Merges two Steps as a client does: the result, and its receipt.
-    async fn merge(
-        &mut self,
-        base: &Step,
-        source: &Step,
-        target: &Step,
-    ) -> (Step, ProductEnvelope) {
-        let plan = plan_graph_merge(
-            &self.objects,
-            None,
-            std::slice::from_ref(source.id()),
-            std::slice::from_ref(target.id()),
-            FileMergePolicy {
-                unsupported: FailureAction::StructuralFallback,
-                quota: FailureAction::Reject,
-                limits: Default::default(),
-            },
-            GraphMergeLimits::default(),
-            MergeMode::Structural,
-        )
-        .unwrap();
-        for (id, conflict) in plan.conflicts() {
-            let record = conflict.canonical_bytes().unwrap();
-            self.store(ObjectKind::Conflict, id.as_str(), record).await;
-        }
-        for tree in plan.installation_bundle().unwrap().trees {
-            if !self.objects.trees.contains_key(tree.id()) {
-                let record = serde_jcs::to_vec(&tree).unwrap();
-                self.store(ObjectKind::Tree, tree.id().as_str(), record)
-                    .await;
-                self.objects.trees.insert(tree.id().clone(), tree);
-            }
-        }
-        let receipt = plan.accepted_receipt(ReceiptContext {
-            space_id: self.space.clone(),
-            operation_id: OperationId::parse("operation:large-merge").unwrap(),
-            created_at: Timestamp::parse("2026-09-20T00:00:00Z").unwrap(),
-            gate_snapshot_id: None,
-        });
-        let receipt = receipt.unwrap();
-        let merged = plan.step().clone();
-        self.objects
-            .steps
-            .insert(merged.id().clone(), merged.clone());
-        let mut depends_on = [base, source, target, &merged].map(|step| step.id().clone());
-        depends_on.sort();
-        let weave = ProductEnvelope::Weave {
-            product_id: WeaveLogicalId::parse(format!("weave:{}", receipt.weave_id)).unwrap(),
-            product_object_id: receipt.weave_id.clone(),
-            depends_on_step_ids: depends_on.into(),
-            depends_on_product_ids: vec![],
-            record: Box::new(receipt),
-        };
-        (merged, weave.identified().unwrap())
-    }
-
-    async fn publish(
-        &self,
-        base: &SpaceBootstrap,
-        steps: Vec<Step>,
-        products: Vec<ProductEnvelope>,
-        key: &str,
-        mode: LayerMutationMode,
-    ) {
-        let mut publication = request(base, steps.last().unwrap(), key, mode);
-        publication.steps = steps;
-        publication.products = products;
-        publication.request_digest = publication.computed_request_digest().unwrap();
-        let published = self.facade.transact(self.principal, publication).await;
-        let published = published.unwrap();
-        let receipt = published.receipt();
-        assert_eq!(
-            receipt.status,
-            ReceiptStatus::Applied,
-            "{key}: {:?}",
-            receipt.rejections
-        );
-    }
-
-    async fn bootstrap(&self) -> SpaceBootstrap {
-        let bootstrap = self.facade.bootstrap(self.principal, &self.space);
-        bootstrap.await.unwrap()
-    }
-}
 
 pub async fn rename_conflict(facade: &ProductionV3Facade, principal: &AuthenticatedPrincipal) {
     let mut project = Project::new(facade, principal, "large-merge").await;
@@ -190,9 +17,9 @@ pub async fn rename_conflict(facade: &ProductionV3Facade, principal: &Authentica
     let link = |name| (name, link.clone());
     let large = project.tree(names(ENTRIES).map(link).collect()).await;
     let larger = project.tree(names(ENTRIES + 1).map(link).collect()).await;
-    let file = project.file(b"before").await;
+    let file = project.file(b"before", 4096).await;
     let before = project.tree(vec![("file".into(), file)]).await;
-    let file = project.file(b"after").await;
+    let file = project.file(b"after", 4096).await;
     let after = project.tree(vec![("file".into(), file)]).await;
     let base = project
         .step(&[], &[("large", &large), ("old", &before)])

@@ -1,6 +1,8 @@
 //! Real PostgreSQL + filesystem CAS + password identity + policy + V3 facade.
 #[path = "support/backup_drill.rs"]
 mod backup_drill;
+#[path = "support/built_project.rs"]
+mod built_project;
 #[path = "support/client_observations.rs"]
 mod client_observations;
 #[path = "support/collaboration_drill.rs"]
@@ -13,6 +15,8 @@ mod installation;
 mod large_merge_drill;
 #[path = "support/published_observations.rs"]
 mod published_observations;
+#[path = "support/step_closure_drill.rs"]
+mod step_closure_drill;
 #[path = "support/webhook_drill.rs"]
 mod webhook_drill;
 use bytes::Bytes;
@@ -702,15 +706,16 @@ async fn a_projection_page_reads_only_the_folders_it_lists_however_wide() {
     server.close().await;
 }
 
-/// The two sides hold the same limits: what a client merged is not refused.
+/// The two sides hold the same limits, and what one has is not sent again.
 #[tokio::test]
 #[ignore = "requires LAYRS_TEST_DATABASE_URL disposable PostgreSQL administrator endpoint"]
-async fn a_large_merge_is_admitted_as_its_client_accepted_it() {
+async fn a_built_project_moves_between_its_clients_and_the_server() {
     let server = Installation::new("merges", &[]).await;
     let repository = server.repository().await;
     let facade = server.facade(&repository);
     let alice = Account::new(&server.router(&repository), server.bootstrap().await);
     let principal = facade.authenticate_bearer(alice.token()).await.unwrap();
+    step_closure_drill::run(&server.pool, &facade, &principal).await;
     large_merge_drill::many_merges(&server.pool, &facade, &principal).await;
     large_merge_drill::many_branches(&facade, &principal).await;
     large_merge_drill::rename_conflict(&facade, &principal).await;
