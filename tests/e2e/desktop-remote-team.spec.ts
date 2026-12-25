@@ -108,20 +108,20 @@ test("reading the organisation teams does not wait for a publication in progress
 });
 
 test("a local failure met by a server operation keeps its explanation", async ({ page }) => {
-  const engine = ["mod.rs", "remote/source.rs"].map((file) => readFileSync(`crates/layrs-client-core/src/native_scm/${file}`, "utf8")).join("\n");
   const failures = [
-    ["checkout has edits; capture, resolve or preserve them first", "Des modifications locales empêchent cette opération."],
-    ["Worktree or repository changed during capture; read a new base and recapture", "Le dossier a changé pendant la capture."],
-    ["Worktree has an interrupted write; run layrs recover before continuing", "Une écriture a été interrompue."],
-    ["integrate concurrent Operations or Layer heads before capture", "Des opérations concurrentes doivent d’abord être réunies."],
+    ["mod.rs", "stale_capture_base", "Le dossier a changé pendant la capture."],
+    ["mod.rs", "worktree_needs_repair", "Une écriture a été interrompue."],
+    ["mod.rs", "operation_integration_required", "Des opérations concurrentes doivent d’abord être réunies."],
+    ["remote/source.rs", "checkout has edits; capture, resolve or preserve them first", "Des modifications locales empêchent cette opération."],
   ];
-  for (const [text] of failures) expect(engine).toContain(`"${text}"`);
+  for (const [file, text] of failures)
+    expect(readFileSync(`crates/layrs-client-core/src/native_scm/${file}`, "utf8")).toContain(`"${text}"`);
   await page.goto(projectPath("sync"));
   const titles = await page.evaluate(async (texts) => {
     const { explainError } = await import("/src/app/errors.ts");
-    return texts.map((text) => explainError(`native_local_error: ${text}`, "publish").title);
-  }, failures.map(([text]) => text));
-  expect(titles).toEqual(failures.map(([, title]) => title));
+    return texts.map((text) => explainError(text, "publish").title);
+  }, failures.map(([, text]) => text));
+  expect(titles).toEqual(failures.map(([, , title]) => title));
 });
 
 test("a lost policy response stays uncertain for the exact native intent after reopening", async ({ page }) => {

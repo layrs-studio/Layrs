@@ -162,8 +162,8 @@ created between pages are excluded, and the descending order cannot shift.
 Proposal versions and lifecycle remain current when each page is read; this is
 not a snapshot of historical review content. An epoch change returns409 and
 requires restarting. Cursors select a range and confer no authorization; every
-page rechecks membership and current policy. The previous `ListReviews` command
-returns the first page; `ListReviewsPage {cursor,limit}` exposes continuation.
+page rechecks membership and current policy. `ListReviewsPage {cursor,limit}`
+reads a page.
 
 `decisionState` on list and detail is
 `{state,approvals,blockingDecisions,requiredApprovals,stale,allowsIntegration:false}`.

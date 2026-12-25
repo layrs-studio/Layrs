@@ -69,7 +69,7 @@ export function explainError(cause: unknown, context: ErrorContext = "local"): E
       "Une sauvegarde locale de ce projet est illisible.",
       "Rien n’a été reçu ni modifié. Ouvrez le diagnostic ; s’il signale un dommage, récupérez de nouveau le projet dans un autre dossier et copiez-y vos fichiers non publiés.",
     );
-  // A server operation gives the text of a local failure, without its code.
+  // A limited checkout says it without a code.
   if (/stale_capture_base|changed during capture/.test(detail))
     return make("Le dossier a changé pendant la capture.", "Rien n’a été enregistré. Recommencez ; vos fichiers sont conservés.");
   if (/stale|cas_mismatch|changed since|projection_stale/i.test(detail))
@@ -77,9 +77,9 @@ export function explainError(cause: unknown, context: ErrorContext = "local"): E
       "Le projet a changé depuis l’aperçu.",
       "Rien n’a été appliqué. Actualisez l’aperçu avant d’appliquer ; votre travail est conservé.",
     );
-  if (/worktree_needs_repair|has an interrupted write/.test(detail))
+  if (detail.includes("worktree_needs_repair"))
     return make("Une écriture a été interrompue.", "Vos sauvegardes sont conservées. Ouvrez le diagnostic pour reprendre l’opération.");
-  if (/operation_integration_required|integrate concurrent Operations/.test(detail))
+  if (detail.includes("operation_integration_required"))
     return make(
       "Des opérations concurrentes doivent d’abord être réunies.",
       "Recevez ou fusionnez les têtes concurrentes, puis capturez à nouveau. Vos fichiers ne sont pas modifiés.",
