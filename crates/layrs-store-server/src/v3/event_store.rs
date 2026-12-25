@@ -208,11 +208,7 @@ impl PgEventStore {
         }
 
         let final_authority = load_authority(self.repository.pool(), space_id).await?;
-        if final_authority.authorization_epoch != authority.authorization_epoch
-            || final_authority.policy_set_id != authority.policy_set_id
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
+        final_authority.require_same_policy(&authority)?;
         let has_more = scanned < final_authority.watermark_sequence;
         let next_cursor = self.cursors.issue(
             space_id,

@@ -10,7 +10,7 @@ use std::{
 };
 
 /// A Space holds no more: one answer still carries its whole history.
-const MAX_SPACE_STEPS: usize = 100_000;
+pub(super) const MAX_SPACE_STEPS: usize = 100_000;
 /// Steps first read above one that a walk lacks, then twice as many each time.
 const NEAREST: usize = 64;
 

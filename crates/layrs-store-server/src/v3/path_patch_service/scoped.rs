@@ -66,10 +66,33 @@ async fn reserve(
     Ok(())
 }
 
+fn scoped_receipt(
+    source: &ScopedPathPatchRequest,
+    receipt: SyncTransactionReceipt,
+) -> ScopedPathPatchReceipt {
+    ScopedPathPatchReceipt {
+        request_digest: source.request_digest.clone(),
+        client_id: source.client_id.clone(),
+        idempotency_key: source.idempotency_key.clone(),
+        capture_digest: source.capture_digest.clone(),
+        layer_id: source.layer_id.clone(),
+        base_step_id: source.base_step_id.clone(),
+        intent: source.intent,
+        candidate_id: (source.intent == ScopedPathPatchIntent::Candidate
+            && receipt.status == ReceiptStatus::Applied)
+            .then(|| format!("candidate:{}", &source.request_digest.as_str()[7..])),
+        receipt,
+    }
+}
+
 fn is_stale(request: &ScopedPathPatchRequest, authority: &SpaceAuthority) -> bool {
     authority.repository_view_id != request.expected_repository_view_id
         || authority.repository_view_generation != request.expected_generation
-        || authority.policy_set_id != request.expected_policy_set_id
+        || policy_moved(request, authority)
+}
+
+fn policy_moved(request: &ScopedPathPatchRequest, authority: &SpaceAuthority) -> bool {
+    authority.policy_set_id != request.expected_policy_set_id
         || authority.authorization_epoch != request.expected_authorization_epoch
 }
 
@@ -436,19 +459,7 @@ impl PgPathPatchService {
             .transact_scoped(principal, &transaction, &scope)
             .await?
             .receipt;
-        Ok(ScopedPathPatchReceipt {
-            request_digest: source.request_digest.clone(),
-            client_id: source.client_id.clone(),
-            idempotency_key: source.idempotency_key.clone(),
-            capture_digest: source.capture_digest.clone(),
-            layer_id: source.layer_id.clone(),
-            base_step_id: source.base_step_id.clone(),
-            intent: source.intent,
-            candidate_id: (source.intent == ScopedPathPatchIntent::Candidate
-                && receipt.status == ReceiptStatus::Applied)
-                .then(|| format!("candidate:{}", &source.request_digest.as_str()[7..])),
-            receipt,
-        })
+        Ok(scoped_receipt(&source, receipt))
     }
 
     async fn replay_scoped(
@@ -500,19 +511,7 @@ impl PgPathPatchService {
             return Err(V3StoreError::IdentityMismatch.into());
         }
         // The session row is the immutable source binding; no base Tree or prior CAS body is needed.
-        Ok(Some(ScopedPathPatchReceipt {
-            request_digest: source.request_digest.clone(),
-            client_id: source.client_id.clone(),
-            idempotency_key: source.idempotency_key.clone(),
-            capture_digest: source.capture_digest.clone(),
-            layer_id: source.layer_id.clone(),
-            base_step_id: source.base_step_id.clone(),
-            intent: source.intent,
-            candidate_id: (source.intent == ScopedPathPatchIntent::Candidate
-                && receipt.status == ReceiptStatus::Applied)
-                .then(|| format!("candidate:{}", &source.request_digest.as_str()[7..])),
-            receipt,
-        }))
+        Ok(Some(scoped_receipt(source, receipt)))
     }
 
     async fn install_scoped_metadata(
@@ -556,13 +555,8 @@ impl PgPathPatchService {
             );
         }
         let (_writer, mut tx) = self.repository.begin_writer().await?;
-        transaction_store::lock_identity(&mut tx, principal, &source.space_id).await?;
-        let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR NO KEY UPDATE")
-            .bind(source.space_id.as_str()).fetch_one(&mut *tx).await?;
-        if row.get::<String, _>("current_policy_set_id") != source.expected_policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch")
-                != i64_from_u64(source.expected_authorization_epoch)?
-        {
+        let current = lock_authority(&mut tx, principal, &source.space_id).await?;
+        if policy_moved(source, &current) {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
         PgCatalogStore::new(self.repository.clone())

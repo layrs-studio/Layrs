@@ -3,7 +3,7 @@
 use super::{
     AuthorizationCheck, PgRootedFetchResolver, PgV3Repository, PrincipalContext, SpaceAuthority,
     V3Action, V3StoreError, V3StoreResult, load_space_descriptors, read_canonical_object,
-    space_access::full_access,
+    space_access::full_access, space_steps::MAX_SPACE_STEPS,
 };
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
@@ -21,8 +21,6 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
-/// Steps an answer may carry.
-const MAX_STEPS: usize = 100_000;
 /// Objects, or Files, looked up together. Access is checked again for each lot.
 const LOT: usize = 1_024;
 /// Objects read from the CAS side by side.
@@ -249,13 +247,13 @@ impl Closure {
         .bind(self.space.as_str())
         .bind(wanted)
         .bind(&held)
-        .bind(MAX_STEPS as i64 + 1)
+        .bind(MAX_SPACE_STEPS as i64 + 1)
         .fetch_all(pool)
         .await?;
-        if rows.len() > MAX_STEPS {
+        if rows.len() > MAX_SPACE_STEPS {
             return Err(V3StoreError::LimitExceeded {
                 resource: "step closure",
-                limit: MAX_STEPS as u64,
+                limit: MAX_SPACE_STEPS as u64,
             });
         }
         let mut steps: BTreeMap<_, _> = rows

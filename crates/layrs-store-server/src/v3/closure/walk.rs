@@ -20,7 +20,6 @@ pub(super) struct ClosureWalk<'a> {
     payload: BTreeMap<FileId, Vec<u8>>,
     payload_bytes: u64,
     pub(super) canonical_bytes: u64,
-    content_bytes: u64,
     verification_bytes: u64,
 }
 
@@ -47,7 +46,6 @@ impl<'a> ClosureWalk<'a> {
             payload: BTreeMap::new(),
             payload_bytes: 0,
             canonical_bytes: 0,
-            content_bytes: 0,
             verification_bytes: 0,
         }
     }
@@ -266,12 +264,10 @@ impl<'a> ClosureWalk<'a> {
             .insert(descriptor.object_id.clone(), descriptor.clone());
         for chunk in manifest.chunks() {
             let descriptor = &chunks[chunk.chunk_id().as_str()];
-            if !self.closure.objects.contains_key(&descriptor.object_id) {
-                charge_stream(&mut self.content_bytes, descriptor.canonical_byte_len)?;
-                self.closure
-                    .objects
-                    .insert(descriptor.object_id.clone(), descriptor.clone());
-            }
+            self.closure
+                .objects
+                .entry(descriptor.object_id.clone())
+                .or_insert_with(|| descriptor.clone());
             self.check_objects()?;
         }
         Ok(())

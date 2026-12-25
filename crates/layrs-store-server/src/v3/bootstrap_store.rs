@@ -78,6 +78,16 @@ impl SpaceAuthority {
         Ok(())
     }
 
+    /// Refuses once the Space has another Policy or epoch than in `earlier`.
+    pub(crate) fn require_same_policy(&self, earlier: &SpaceAuthority) -> V3StoreResult<()> {
+        if self.policy_set_id != earlier.policy_set_id
+            || self.authorization_epoch != earlier.authorization_epoch
+        {
+            return Err(V3StoreError::AuthorizationEpochChanged);
+        }
+        Ok(())
+    }
+
     /// Whether only events were added since `earlier`.
     pub(crate) fn is_still(&self, earlier: &SpaceAuthority) -> bool {
         self == &Self {

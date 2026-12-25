@@ -332,17 +332,6 @@ fn charge_amplified(total: &mut u64, bytes: u64) -> V3StoreResult<()> {
     Ok(())
 }
 
-fn charge_stream(total: &mut u64, bytes: u64) -> V3StoreResult<()> {
-    let next = total
-        .checked_add(bytes)
-        .ok_or(V3StoreError::LimitExceeded {
-            resource: "transaction streamed content bytes",
-            limit: u64::MAX,
-        })?;
-    *total = next;
-    Ok(())
-}
-
 pub(crate) async fn insert_tree_edges(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     closure: &VerifiedClosure,
@@ -402,6 +391,7 @@ mod tests {
         let mut total = 0;
         super::charge_closure(&mut total, 256 * 1024 * 1024).unwrap();
         assert!(super::charge_closure(&mut total, 1).is_err());
+        assert!(super::charge_closure(&mut 0, 1024 * 1024 * 1024).is_err());
         let mut total = u64::MAX;
         assert!(super::charge_closure(&mut total, 1).is_err());
     }
@@ -417,23 +407,5 @@ mod tests {
         // 1 GiB of amplification-free work, far beyond the allowance.
         let excess = ((100_000u64 * 16) << 20).saturating_sub((16u64 << 20) * super::AMPLIFICATION);
         assert!(super::charge_amplified(&mut 0, excess).is_err());
-    }
-
-    #[test]
-    fn streamed_budget_does_not_expand_metadata_or_allow_reconstruction_amplification() {
-        // Streamed content is unbounded (ADR 0027) but never overflows, and
-        // never expands the separately bounded metadata closure.
-        let mut streamed = 0;
-        for _ in 0..4 {
-            super::charge_stream(&mut streamed, 1024 * 1024 * 1024).unwrap();
-        }
-        assert_eq!(streamed, 4 * 1024 * 1024 * 1024);
-        let mut full = u64::MAX;
-        assert!(super::charge_stream(&mut full, 1).is_err());
-        let mut metadata = 0;
-        assert!(super::charge_closure(&mut metadata, 1024 * 1024 * 1024).is_err());
-        let mut overflow = u64::MAX;
-        assert!(super::charge_stream(&mut overflow, 1).is_err());
-        assert_eq!(overflow, u64::MAX);
     }
 }
