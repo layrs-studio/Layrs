@@ -465,14 +465,10 @@ impl PgCollaborationStore {
         if id != event.object_id().map_err(bad)? {
             return Err(V3StoreError::IdentityMismatch);
         }
-        self.install(&mut tx, space, &prepared).await?;
-        let mut dependencies = vec![manifest];
-        if let Some(previous) = event.previous_event_object_id() {
-            dependencies.push(previous.clone());
-        }
-        for (ordinal, target) in dependencies.iter().enumerate() {
-            sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,$2,'evidence',$3) ON CONFLICT DO NOTHING").bind(id.as_str()).bind(ordinal as i32).bind(target.as_str()).execute(&mut *tx).await?;
-        }
+        let named = [Some(&manifest), event.previous_event_object_id()];
+        let named = named.into_iter().flatten().map(ObjectId::as_str);
+        self.install_naming(&mut tx, space, &prepared, named)
+            .await?;
         let kind = if revocation.is_some() {
             "revoked"
         } else {

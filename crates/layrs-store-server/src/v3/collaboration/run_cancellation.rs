@@ -85,19 +85,9 @@ impl PgCollaborationStore {
             "policySetId":authority.policy_set_id,"authorizationEpoch":authority.authorization_epoch,
         });
         let object = self.evidence(&record).await?;
-        self.install(&mut tx, space, &object).await?;
-        let mut references = vec![
-            step,
-            recipe,
-            started_policy,
-            authority.policy_set_id.as_str().to_owned(),
-        ];
-        references.sort();
-        references.dedup();
-        for (ordinal, reference) in references.iter().enumerate() {
-            sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,$2,'evidence',$3)")
-                .bind(object.descriptor.object_id.as_str()).bind(ordinal as i32).bind(reference).execute(&mut *tx).await?;
-        }
+        let policy = authority.policy_set_id.as_str();
+        let named = [step.as_str(), &recipe, &started_policy, policy];
+        self.install_naming(&mut tx, space, &object, named).await?;
         sqlx::query("INSERT INTO layrs_collaboration.run_cancellations(run_id,space_id,cancelled_by,request_digest,evidence_object_id,canonical_document_jcs) VALUES($1,$2,$3,$4,$5,$6)")
             .bind(run).bind(space.as_str()).bind(principal.principal_id.as_str()).bind(request_digest).bind(object.descriptor.object_id.as_str()).bind(jcs(&record)?).execute(&mut *tx).await?;
         self.notify(

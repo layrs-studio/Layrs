@@ -47,7 +47,8 @@ use layrs_core::scm::{ObjectId, SpaceId, Timestamp};
 use layrs_sync::v3::{ObjectKind, evidence_object_id};
 pub use releases::*;
 use serde::{Serialize, de::DeserializeOwned};
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
+use std::collections::BTreeSet;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 pub use types::*;
 
@@ -155,6 +156,25 @@ impl PgCollaborationStore {
         PgCatalogStore::new(self.repository.clone())
             .install(tx, space, &[object])
             .await
+    }
+    /// Installs a record with an edge to each object it names, which keeps
+    /// them as long as the record stands.
+    async fn install_naming<'n>(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        space: &SpaceId,
+        record: &PreparedCasObject,
+        named: impl IntoIterator<Item = &'n str>,
+    ) -> V3StoreResult<()> {
+        self.install(tx, space, record).await?;
+        let named: Vec<_> = named
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) SELECT $1,ordinal-1,'evidence',target FROM UNNEST($2::TEXT[]) WITH ORDINALITY AS named(target,ordinal) ON CONFLICT DO NOTHING")
+            .bind(record.descriptor.object_id.as_str()).bind(named).execute(&mut **tx).await?;
+        Ok(())
     }
     async fn notify(
         &self,

@@ -46,8 +46,8 @@ impl PgCollaborationStore {
                 let proposal: String = row.get("proposal_object_id");
                 let document = serde_json::json!({"schemaVersion":"layrs.review-integration.v1","reviewId":review,"version":version,"spaceId":receipt.space_id,"layerId":layer.layer_id,"proposedStepId":step,"proposalObjectId":proposal,"transactionId":receipt.transaction_id,"receiptDigest":receipt.computed_storage_digest().map_err(bad)?,"previousRepositoryViewId":view.old_repository_view_id,"resultingRepositoryViewId":view.new_repository_view_id,"integratedBy":principal.principal_id,"integratedAt":receipt.stored_at});
                 let object = self.evidence(&document).await?;
-                self.install(tx, &receipt.space_id, &object).await?;
-                sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,0,'evidence',$2) ON CONFLICT DO NOTHING").bind(object.descriptor.object_id.as_str()).bind(&proposal).execute(&mut **tx).await?;
+                self.install_naming(tx, &receipt.space_id, &object, [proposal.as_str()])
+                    .await?;
                 sqlx::query("INSERT INTO layrs_collaboration.review_integrations(review_id,version,space_id,transaction_id,evidence_object_id,canonical_document_jcs) VALUES($1,$2,$3,$4,$5,$6)").bind(&review).bind(version).bind(receipt.space_id.as_str()).bind(receipt.transaction_id.as_str()).bind(object.descriptor.object_id.as_str()).bind(jcs(&document)?).execute(&mut **tx).await?;
                 sqlx::query("UPDATE layrs_collaboration.reviews SET lifecycle='integrated' WHERE review_id=$1 AND lifecycle='open'").bind(&review).execute(&mut **tx).await?;
                 self.notify(

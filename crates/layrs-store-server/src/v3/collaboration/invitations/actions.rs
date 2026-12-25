@@ -99,9 +99,9 @@ impl PgCollaborationStore {
         } else {
             None
         };
-        self.install(&mut tx, &space, &evidence).await?;
-        sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,0,'evidence',$2)")
-            .bind(evidence.descriptor.object_id.as_str()).bind(current.get::<String,_>("proposal_object_id")).execute(&mut *tx).await?;
+        let proposal = current.get::<&str, _>("proposal_object_id");
+        self.install_naming(&mut tx, &space, &evidence, [proposal])
+            .await?;
         sqlx::query("UPDATE layrs_collaboration.space_invitations SET state=$2,decided_at=transaction_timestamp(),decision_object_id=$3,grant_result_jcs=$4 WHERE invitation_id=$1").bind(id).bind(desired).bind(evidence.descriptor.object_id.as_str()).bind(grant).execute(&mut *tx).await?;
         self.notify(
             &mut tx,

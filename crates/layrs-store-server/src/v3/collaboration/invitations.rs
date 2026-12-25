@@ -162,9 +162,9 @@ impl PgCollaborationStore {
         if pending >= 256 {
             return Err(invalid("pending_invitation_limit"));
         }
-        self.install(&mut tx, space, &evidence).await?;
-        sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,0,'evidence',$2)")
-            .bind(evidence.descriptor.object_id.as_str()).bind(authority.policy_set_id.as_str()).execute(&mut *tx).await?;
+        let named = [authority.policy_set_id.as_str()];
+        self.install_naming(&mut tx, space, &evidence, named)
+            .await?;
         sqlx::query("INSERT INTO layrs_collaboration.space_invitations(invitation_id,space_id,inviter_principal_id,recipient_principal_id,member_role,request_digest,policy_set_id,authorization_epoch,expires_at,proposal_object_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::text::timestamptz,$10)").bind(&id).bind(space.as_str()).bind(principal.principal_id.as_str()).bind(request.recipient_principal_id.as_str()).bind(request.role.name()).bind(request_digest).bind(authority.policy_set_id.as_str()).bind(authority.authorization_epoch as i64).bind(expires).bind(evidence.descriptor.object_id.as_str()).execute(&mut *tx).await?;
         self.notify(
             &mut tx,

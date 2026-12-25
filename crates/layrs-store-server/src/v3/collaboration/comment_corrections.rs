@@ -99,19 +99,13 @@ impl PgCollaborationStore {
             });
         }
         let object = self.evidence(&record).await?;
-        self.install(&mut tx, space, &object).await?;
-        let mut references = vec![
-            original_object,
-            original_record.proposal_object_id.to_string(),
-            authority.policy_set_id.to_string(),
+        let named = [
+            original_object.as_str(),
+            original_record.proposal_object_id.as_str(),
+            authority.policy_set_id.as_str(),
         ];
-        references.extend(previous_object);
-        references.sort();
-        references.dedup();
-        for (ordinal, reference) in references.iter().enumerate() {
-            sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,$2,'evidence',$3)")
-                .bind(object.descriptor.object_id.as_str()).bind(ordinal as i32).bind(reference).execute(&mut *tx).await?;
-        }
+        let named = named.into_iter().chain(previous_object.as_deref());
+        self.install_naming(&mut tx, space, &object, named).await?;
         sqlx::query("INSERT INTO layrs_collaboration.comment_corrections(correction_id,action_id,review_id,version,revision,actor_principal_id,request_digest,evidence_object_id,canonical_document_jcs) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
             .bind(&correction).bind(action).bind(review).bind(request.version as i32).bind(revision+1).bind(principal.principal_id.as_str()).bind(request_digest).bind(object.descriptor.object_id.as_str()).bind(encoded).execute(&mut *tx).await?;
         self.notify(
