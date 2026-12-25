@@ -1343,7 +1343,22 @@ impl<'a> CompositeAdmissionResolver<'a> {
         Ok(false)
     }
 
+    /// Whether the topological order of the Steps held here already rules out
+    /// `ancestor`, without a walk.
+    fn ranked_apart(&self, ancestor: &StepId, descendant: &StepId) -> bool {
+        let rank = |id| match self.bounded {
+            true => self.new_step_ranks.get(id),
+            false => self.step_ranks.get(id),
+        };
+        matches!((rank(ancestor), rank(descendant)), (Some(a), Some(d)) if a >= d)
+    }
+
     fn is_step_ancestor_result(&self, ancestor: &StepId, descendant: &StepId) -> Result<bool> {
+        // The cycle check of every Step a batch brings ends here: charged, a
+        // clone would be refused for the length of its history.
+        if self.ranked_apart(ancestor, descendant) {
+            return Ok(false);
+        }
         let key = (ancestor.clone(), descendant.clone());
         if let Some(value) = self
             .ancestor_cache
@@ -1357,13 +1372,9 @@ impl<'a> CompositeAdmissionResolver<'a> {
         require_budget("ancestor queries", query, MAX_ANCESTOR_QUERIES)?;
         let value = if self.bounded {
             self.bounded_is_step_ancestor(ancestor, descendant)?
-        } else if let (Some(ancestor_rank), Some(descendant_rank)) = (
-            self.step_ranks.get(ancestor),
-            self.step_ranks.get(descendant),
-        ) {
-            if ancestor_rank >= descendant_rank {
-                false
-            } else if let Some(value) = self
+        } else if self.step_ranks.contains_key(ancestor) && self.step_ranks.contains_key(descendant)
+        {
+            if let Some(value) = self
                 .ancestor_sets
                 .lock()
                 .ok()
@@ -1448,16 +1459,6 @@ impl<'a> CompositeAdmissionResolver<'a> {
             } else {
                 self.durable_reaches(ancestor, [descendant.clone()])
             };
-        }
-        // Both new: a topological order of the new Steps answers the impossible
-        // cases (an admission's cycle check among them) without a walk.
-        if let (Some(a), Some(d)) = (
-            self.new_step_ranks.get(ancestor),
-            self.new_step_ranks.get(descendant),
-        ) {
-            if a >= d {
-                return Ok(false);
-            }
         }
         let below = self.new_below(descendant)?;
         if new_ancestor {
