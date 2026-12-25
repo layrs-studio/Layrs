@@ -87,6 +87,24 @@ fn every_entry_refuses_another_schema_before_effects() {
 }
 
 #[test]
+fn another_schema_with_a_hot_journal_is_refused_before_a_rollback() {
+    let f = Fixture::new();
+    let store =
+        ProjectionStore::create_selected(&f.0, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap();
+    let binding = ProjectionStore::inspect_recovery(&f.0).unwrap().binding;
+    let handle = ProjectionStore::open_bound_recovery(&f.0, &binding).unwrap();
+    set_version(&store, EARLIER);
+    hot_journal::kill_spilled_writer(&db(&store), "alone", &f.0.join("ready"));
+    let journal = PathBuf::from(format!("{}-journal", db(&store).display()));
+    let bytes = || (fs::read(db(&store)).unwrap(), fs::read(&journal).unwrap());
+    let before = bytes();
+    refused("inspect", EARLIER, ProjectionStore::inspect_recovery(&f.0));
+    refused("recover databases", EARLIER, handle.recover_databases());
+    assert!(bytes() == before, "the refused database or journal changed");
+}
+
+#[test]
 fn a_database_that_changed_its_schema_is_refused_by_the_operation_fence() {
     let f = Fixture::new();
     let family = family(&f);

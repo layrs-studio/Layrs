@@ -1,5 +1,6 @@
 use super::*;
 use rusqlite::{Connection, OpenFlags, params};
+use std::io::{Read, Seek, SeekFrom};
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// The one private schema this Layrs creates and reads. A member of a family
 /// has the tables of `retention::SQL` besides those of a checkout alone.
@@ -105,7 +106,21 @@ pub(super) fn schema(c: &Connection) -> Result<Vec<(String, String, String)>> {
 /// every access. Reclamation validates each owner's exact schema, so an owner
 /// this build cannot interpret never looks unreferenced.
 pub(super) fn require_known_schema(c: &Connection) -> Result<()> {
-    let version: u32 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    require_known_version(c.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
+/// The same for a file that no connection may read yet: SQLite would refuse a
+/// hot journal, or roll it back. Its header keeps the version at byte 60.
+pub(super) fn require_known_file(pin: &super::file::DatabasePin) -> Result<()> {
+    let mut file = &pin.file;
+    file.seek(SeekFrom::Start(60))?;
+    let mut version = Vec::new();
+    file.take(4).read_to_end(&mut version)?;
+    // An interrupted creation may leave the file empty.
+    require_known_version(version.try_into().map_or(0, u32::from_be_bytes))
+}
+
+fn require_known_version(version: u32) -> Result<()> {
     if version > SCHEMA_VERSION {
         return Err(invalid(
             "projection schema is newer than this Layrs; ordinary access refused",

@@ -74,6 +74,7 @@ fn inspect(
         Some(expected) => expected.require(&held)?.clone(),
         None => RecoveryBinding::of(&held)?,
     };
+    database::require_known_file(&held.database)?;
     let verify = || -> Result<()> {
         caller.verify_path_identity()?;
         held.verify()
