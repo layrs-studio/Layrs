@@ -1,9 +1,10 @@
+use super::schema_check::schema_catalog;
 use super::*;
 use crate::scm_v1::schema::{REQUIRED_TABLES, SCHEMA_FINGERPRINT, SCHEMA_VERSION};
 use rusqlite::TransactionBehavior;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -325,7 +326,7 @@ fn metadata_foreign_and_real_schema_tampering_are_refused() {
 }
 
 #[test]
-fn begin_immediate_is_atomic_and_observes_writer_timeout() {
+fn a_writer_waits_out_its_timeout_for_another() {
     let temporary = TempDirectory::new("immediate");
     let path = temporary.database("layrs.sqlite3");
     let mut first = create_fresh(&path, Duration::from_millis(25), &test_store_id()).unwrap();
@@ -345,13 +346,8 @@ fn begin_immediate_is_atomic_and_observes_writer_timeout() {
     );
     drop(first_transaction);
     drop(first);
-    let mut second = open_existing(&path, Duration::from_millis(25)).unwrap();
-
-    with_immediate_transaction(&mut second, |transaction| {
-        insert_space(transaction, "space:test")?;
-        Ok(())
-    })
-    .unwrap();
+    let second = open_existing(&path, Duration::from_millis(25)).unwrap();
+    insert_space(&second, "space:test").unwrap();
     assert_eq!(count_spaces(&second), 1);
 }
 

@@ -1,375 +1,32 @@
-//! SQLite connection and bootstrap boundary of the native SCM Store.
+//! Connections to the SQLite database of a native SCM Store.
 
-use super::format::WAY_OUT;
-use super::schema::{
-    PAGE_SIZE, REQUIRED_TABLES, SCHEMA_CHECKSUM, SCHEMA_FINGERPRINT, SCHEMA_MAGIC, SCHEMA_SQL,
-    SCHEMA_VERSION, schema_checksum,
-};
-use layrs_core::scm::StoreId;
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
-use std::collections::HashMap;
-use std::error::Error;
-use std::fmt;
-use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, SystemTime};
-
+use super::guarded_vfs;
+use super::schema::{SCHEMA_CHECKSUM, SCHEMA_MAGIC, SCHEMA_VERSION};
 use crate::layout::{create_new_file_no_follow, sync_directory};
+use layrs_core::scm::StoreId;
+use rusqlite::{Connection, OpenFlags};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
-pub type Result<T> = std::result::Result<T, ScmSchemaError>;
+mod creation;
+mod error;
+mod linked_names;
+mod schema_check;
+
+pub(super) use creation::create_fresh;
+use creation::{remove_staged_for_retry, staged_database_path};
+pub use error::{Result, ScmSchemaError};
+use linked_names::take_back_linked_names;
+pub(super) use schema_check::schema_fingerprint;
+use schema_check::{validate_schema_once, verify_persistent_wal};
 
 const APPLICATION_ID: u32 = 0x4c59_5253;
-
-#[derive(Debug)]
-pub enum ScmSchemaError {
-    Io(std::io::Error),
-    Sqlite(rusqlite::Error),
-    AlreadyExists(PathBuf),
-    NotFound(PathBuf),
-    UncheckpointedWal(PathBuf),
-    InvalidStagedDatabase {
-        path: PathBuf,
-        reason: String,
-    },
-    ForeignDatabase {
-        path: PathBuf,
-        tables: Vec<String>,
-    },
-    MagicMismatch {
-        expected: String,
-        actual: String,
-    },
-    UnsupportedSchema {
-        found: u32,
-        supported: u32,
-    },
-    ChecksumMismatch {
-        expected: String,
-        actual: String,
-    },
-    SchemaStructureMismatch {
-        missing_tables: Vec<String>,
-        unexpected_tables: Vec<String>,
-    },
-    SchemaFingerprintMismatch {
-        expected: String,
-        actual: String,
-    },
-    EmbeddedChecksumMismatch {
-        published: String,
-        actual: String,
-    },
-    InvalidMetadata(String),
-    PragmaMismatch {
-        name: &'static str,
-        expected: String,
-        actual: String,
-    },
-}
-
-impl fmt::Display for ScmSchemaError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(error) => write!(formatter, "I/O error: {error}"),
-            Self::Sqlite(error) => write!(formatter, "SQLite error: {error}"),
-            Self::AlreadyExists(path) => {
-                write!(
-                    formatter,
-                    "native SCM database already exists: {}",
-                    path.display()
-                )
-            }
-            Self::NotFound(path) => {
-                write!(
-                    formatter,
-                    "native SCM database does not exist: {}",
-                    path.display()
-                )
-            }
-            Self::UncheckpointedWal(path) => write!(
-                formatter,
-                "read-only native SCM open refused because WAL is not checkpointed: {}",
-                path.display()
-            ),
-            Self::InvalidStagedDatabase { path, reason } => write!(
-                formatter,
-                "invalid staged native SCM database {}: {reason}",
-                path.display()
-            ),
-            Self::ForeignDatabase { path, tables } => write!(
-                formatter,
-                "database {} is not a native SCM Store (tables: {})",
-                path.display(),
-                tables.join(", ")
-            ),
-            Self::MagicMismatch { expected, actual } => {
-                write!(
-                    formatter,
-                    "schema magic mismatch: expected {expected}, got {actual}"
-                )
-            }
-            Self::UnsupportedSchema { found, supported } => write!(
-                formatter,
-                "the database of this Store has schema {found}, and this Layrs reads only schema \
-                 {supported}. {WAY_OUT}"
-            ),
-            Self::ChecksumMismatch { expected, actual } => write!(
-                formatter,
-                "the database of this Store was made by another Layrs (schema checksum: expected \
-                 {expected}, got {actual}). {WAY_OUT}"
-            ),
-            Self::SchemaStructureMismatch {
-                missing_tables,
-                unexpected_tables,
-            } => write!(
-                formatter,
-                "native SCM table set mismatch: missing [{}], unexpected [{}]",
-                missing_tables.join(", "),
-                unexpected_tables.join(", ")
-            ),
-            Self::SchemaFingerprintMismatch { expected, actual } => write!(
-                formatter,
-                "the database of this Store was made by another Layrs, or altered (sqlite_schema \
-                 fingerprint: expected {expected}, got {actual}). {WAY_OUT}"
-            ),
-            Self::EmbeddedChecksumMismatch { published, actual } => write!(
-                formatter,
-                "embedded SCM baseline changed without publishing its checksum: expected {published}, got {actual}"
-            ),
-            Self::InvalidMetadata(message) => write!(formatter, "invalid SCM metadata: {message}"),
-            Self::PragmaMismatch {
-                name,
-                expected,
-                actual,
-            } => write!(
-                formatter,
-                "SQLite PRAGMA {name} mismatch: expected {expected}, got {actual}"
-            ),
-        }
-    }
-}
-
-impl Error for ScmSchemaError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Io(error) => Some(error),
-            Self::Sqlite(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<std::io::Error> for ScmSchemaError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-impl From<rusqlite::Error> for ScmSchemaError {
-    fn from(error: rusqlite::Error) -> Self {
-        Self::Sqlite(error)
-    }
-}
-
-/// Creates and durably publishes the one supported schema at a path that does
-/// not exist.
-///
-/// The caller must hold the exclusive Store lock and have authenticated the
-/// Store's `Initializing` FORMAT marker. Creation happens in the deterministic
-/// path returned by [`staged_database_path`] in the final file's directory.
-/// The baseline is committed, checkpointed, synced, and only then atomically
-/// published without clobbering an existing final file. A retry removes and
-/// durably recreates only this exact authenticated staging path. This function
-/// never opens, upgrades, or replaces an existing final database.
-pub fn create_fresh(path: &Path, busy_timeout: Duration, store_id: &StoreId) -> Result<Connection> {
-    let embedded = schema_checksum();
-    if embedded != SCHEMA_CHECKSUM {
-        return Err(ScmSchemaError::EmbeddedChecksumMismatch {
-            published: SCHEMA_CHECKSUM.into(),
-            actual: embedded,
-        });
-    }
-    if path.exists() {
-        return Err(ScmSchemaError::AlreadyExists(path.to_path_buf()));
-    }
-    let parent = path.parent().ok_or_else(|| {
-        ScmSchemaError::InvalidMetadata("database path has no parent directory".into())
-    })?;
-    if !parent.is_dir() {
-        return Err(ScmSchemaError::NotFound(parent.to_path_buf()));
-    }
-
-    let staged = staged_database_path(path)?;
-    remove_staged_for_retry(&staged)?;
-    let staged_file = create_new_file_no_follow(&staged)?;
-    staged_file.sync_all()?;
-    drop(staged_file);
-    sync_directory(parent)?;
-
-    let mut connection = open_guarded_writer(
-        &staged,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    // The switch to WAL writes the header in a transaction that uses a
-    // rollback journal unless the journal is off: kept in memory (the
-    // guarded VFS opens no journal file), as SQLite moves from MEMORY to WAL
-    // through OFF. A staged file: a crash only means a retry.
-    let journal: String =
-        connection.query_row("PRAGMA journal_mode = MEMORY", [], |row| row.get(0))?;
-    require_pragma("journal_mode", "memory", journal.to_ascii_lowercase())?;
-    // Only an empty database takes these. The vacuum mode returns the pages
-    // a commit frees (retired inline packs, a dropped Room's rows) to the
-    // file system.
-    connection.pragma_update(None, "page_size", PAGE_SIZE)?;
-    connection.pragma_update(None, "auto_vacuum", "FULL")?;
-    configure_writer(&connection, busy_timeout)?;
-    if !schema_catalog(&connection)?.0.is_empty() {
-        return Err(ScmSchemaError::InvalidStagedDatabase {
-            path: staged,
-            reason: "exclusive staging file was not empty".into(),
-        });
-    }
-
-    with_immediate_transaction(&mut connection, |transaction| {
-        transaction.execute_batch(SCHEMA_SQL)?;
-        transaction.execute(
-            "INSERT INTO meta(singleton, magic, schema_version, schema_checksum, store_id)
-             VALUES (1, ?1, ?2, ?3, ?4)",
-            params![
-                SCHEMA_MAGIC,
-                SCHEMA_VERSION,
-                SCHEMA_CHECKSUM,
-                store_id.as_str()
-            ],
-        )?;
-        transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
-        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        Ok(())
-    })?;
-    validate_schema(&connection, &staged)?;
-    validate_writer_pragmas(&connection, busy_timeout)?;
-    checkpoint_clean(&connection, &staged)?;
-    drop(connection);
-    require_clean_stage_sidecars(&staged)?;
-
-    let staged_file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&staged)?;
-    staged_file.sync_all()?;
-    drop(staged_file);
-    sync_directory(parent)?;
-    publish_no_clobber(&staged, path)?;
-    sync_directory(parent)?;
-    remove_regular_staged_file(&staged)?;
-    sync_directory(parent)?;
-    open_existing(path, busy_timeout)
-}
-
-/// Deterministic, same-directory path reserved for fresh SQLite bootstrap.
-pub fn staged_database_path(final_path: &Path) -> Result<PathBuf> {
-    let parent = final_path.parent().ok_or_else(|| {
-        ScmSchemaError::InvalidMetadata("database path has no parent directory".into())
-    })?;
-    let name = final_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            ScmSchemaError::InvalidMetadata(format!(
-                "database filename is not valid UTF-8: {}",
-                final_path.display()
-            ))
-        })?;
-    Ok(parent.join(format!(".{name}.initializing")))
-}
-
-fn remove_staged_for_retry(staged: &Path) -> Result<()> {
-    for candidate in [
-        staged.to_path_buf(),
-        sidecar_path(staged, "-wal"),
-        sidecar_path(staged, "-shm"),
-        sidecar_path(staged, "-journal"),
-    ] {
-        remove_regular_staged_file(&candidate)?;
-    }
-    let parent = staged.parent().ok_or_else(|| {
-        ScmSchemaError::InvalidMetadata("staged database has no parent directory".into())
-    })?;
-    sync_directory(parent)?;
-    Ok(())
-}
-
-fn remove_regular_staged_file(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-            fs::remove_file(path)?;
-            Ok(())
-        }
-        Ok(_) => Err(ScmSchemaError::InvalidStagedDatabase {
-            path: path.to_path_buf(),
-            reason: "expected a regular non-link file".into(),
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn checkpoint_clean(connection: &Connection, staged: &Path) -> Result<()> {
-    let (busy, remaining, checkpointed): (u32, u32, u32) =
-        connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?;
-    if busy != 0 || remaining != checkpointed {
-        return Err(ScmSchemaError::InvalidStagedDatabase {
-            path: staged.to_path_buf(),
-            reason: format!(
-                "WAL checkpoint was incomplete: busy={busy}, remaining={remaining}, checkpointed={checkpointed}"
-            ),
-        });
-    }
-    Ok(())
-}
-
-fn require_clean_stage_sidecars(staged: &Path) -> Result<()> {
-    for sidecar in [sidecar_path(staged, "-wal"), sidecar_path(staged, "-shm")] {
-        match fs::symlink_metadata(&sidecar) {
-            Ok(metadata)
-                if metadata.is_file()
-                    && !metadata.file_type().is_symlink()
-                    && metadata.len() == 0 =>
-            {
-                fs::remove_file(&sidecar)?;
-            }
-            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-                return Err(ScmSchemaError::InvalidStagedDatabase {
-                    path: sidecar,
-                    reason: "checkpoint left a non-empty SQLite sidecar".into(),
-                });
-            }
-            Ok(_) => {
-                return Err(ScmSchemaError::InvalidStagedDatabase {
-                    path: sidecar,
-                    reason: "SQLite sidecar is not a regular non-link file".into(),
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-fn publish_no_clobber(staged: &Path, final_path: &Path) -> Result<()> {
-    match fs::hard_link(staged, final_path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            Err(ScmSchemaError::AlreadyExists(final_path.to_path_buf()))
-        }
-        Err(error) => Err(error.into()),
-    }
-}
+/// How much of a database file is read through a memory map: a new connection
+/// otherwise pays one system call per page it touches.
+const MMAP_BYTES: i64 = 256 * 1024 * 1024;
 
 /// Opens an existing native SCM database for writes without creating or
 /// migrating anything.
@@ -381,17 +38,13 @@ pub fn open_existing(path: &Path, busy_timeout: Duration) -> Result<Connection> 
     if fs::symlink_metadata(&staged).is_ok() {
         remove_staged_for_retry(&staged)?;
     }
-    let connection = open_guarded_writer(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let connection = open_guarded_writer(path)?;
     configure_common(&connection, busy_timeout)?;
     validate_schema_once(&connection, path)?;
     configure_writer(&connection, busy_timeout)?;
     validate_writer_pragmas(&connection, busy_timeout)?;
-    // Memory-mapped reads of the database file during the write transaction
-    // (admission reads many rows); writes still go through the WAL.
-    connection.pragma_update(None, "mmap_size", 256i64 * 1024 * 1024)?;
+    // Admission reads many rows; writes still go through the WAL.
+    connection.pragma_update(None, "mmap_size", MMAP_BYTES)?;
     Ok(connection)
 }
 
@@ -430,12 +83,7 @@ pub(crate) fn open_writer_existing_no_mutation(
     let reader = open_read_only(path, busy_timeout)?;
     validate_store_identity(&reader, store_id)?;
     drop(reader);
-    let connection = open_guarded_writer(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let connection = open_guarded_writer(path)?;
     connection.busy_timeout(busy_timeout)?;
     configure_session_writer(&connection, durability)?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
@@ -444,13 +92,14 @@ pub(crate) fn open_writer_existing_no_mutation(
     // for the pages a batch changes. SQLite's default of 2 MiB wrote the
     // changed pages of a large batch to the WAL and read them back, over and
     // over.
-    connection.pragma_update(None, "mmap_size", 256i64 * 1024 * 1024)?;
+    connection.pragma_update(None, "mmap_size", MMAP_BYTES)?;
     connection.pragma_update(None, "cache_size", -64 * 1024)?;
     Ok(connection)
 }
 
-/// The session settings of a writer on an exclusively locked Store. All are
-/// connection-local; none changes the database file.
+/// The session settings of a writer on an exclusively locked Store, beside
+/// those of `open_guarded_writer`. All are connection-local; none changes the
+/// database file.
 ///
 /// - Durability (`WriterDurability`): `synchronous=FULL` (each COMMIT flushes
 ///   the WAL) for every writer, except a session that ends with `finish_writer`
@@ -460,10 +109,6 @@ pub(crate) fn open_writer_existing_no_mutation(
 ///   flushes the database before the session reports success. Nothing that
 ///   depends on a commit happens between it and that checkpoint, so a power
 ///   loss there equals one just before the commit, which recovery covers.
-/// - `locking_mode=EXCLUSIVE`, set before the first read: the WAL index
-///   lives in this connection's memory, so no `-shm` file is created and
-///   deleted per session. Readers open the database `immutable=1` and take
-///   no SQLite lock; the Store lock already excludes them.
 /// - A persistent WAL truncated to zero bytes (`journal_size_limit=0`) at
 ///   every checkpoint and close: no `-wal` file is created and deleted per
 ///   session. Readers already accept an empty WAL.
@@ -471,9 +116,6 @@ pub(crate) fn open_writer_existing_no_mutation(
 /// Measured on a fast-forward Room merge (three sessions): a commit costs
 /// 1.5–2.5 ms instead of 3.5–6 ms; the checkpoint is unchanged.
 fn configure_session_writer(connection: &Connection, durability: WriterDurability) -> Result<()> {
-    let mode: String =
-        connection.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |row| row.get(0))?;
-    require_pragma("locking_mode", "exclusive", mode.to_ascii_lowercase())?;
     connection.pragma_update(
         None,
         "synchronous",
@@ -521,17 +163,24 @@ pub(crate) enum WriterDurability {
 /// the commits (touch a checkout, acknowledge).
 pub(crate) fn finish_writer(connection: Connection, path: &Path) -> Result<()> {
     let _span = crate::perf::span("sqlite.finish_writer");
-    let (busy, log, checkpointed): (i64, i64, i64) =
+    let checkpointed = checkpoint(&connection, path);
+    connection.close().map_err(|(_, error)| error)?;
+    checkpointed?;
+    refuse_uncheckpointed_wal(path)
+}
+
+/// Copies every frame of the WAL into the database at `path`, flushes it and
+/// empties the WAL; refused while a reader is in the way or a frame is left.
+fn checkpoint(connection: &Connection, path: &Path) -> Result<()> {
+    let (busy, frames, copied): (i64, i64, i64) =
         connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
-    connection.close().map_err(|(_, error)| error)?;
-    if busy != 0 || log != checkpointed || has_uncheckpointed_wal(path)? {
-        return Err(ScmSchemaError::UncheckpointedWal(sidecar_path(
-            path, "-wal",
-        )));
+    if busy == 0 && frames == copied {
+        Ok(())
+    } else {
+        Err(uncheckpointed_wal(path))
     }
-    Ok(())
 }
 
 /// Opens an existing database read-only. Missing files and foreign
@@ -542,21 +191,9 @@ pub(crate) fn finish_writer(connection: Connection, path: &Path) -> Result<()> {
 /// `journal_mode=delete`, persistent WAL is verified directly from the
 /// database header instead of issuing a mutating PRAGMA.
 pub fn open_read_only(path: &Path, busy_timeout: Duration) -> Result<Connection> {
-    require_existing_file(path)?;
-    refuse_uncheckpointed_wal(path)?;
+    let connection = open_audit_read_only(path, busy_timeout)?;
     verify_persistent_wal(path)?;
-    let uri = immutable_file_uri(path)?;
-    let connection = Connection::open_with_flags(
-        uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    connection.busy_timeout(busy_timeout)?;
-    // Memory-mapped reads: a fresh read connection otherwise pays one read
-    // syscall per page it touches. Read-only and immutable, so no writes.
-    connection.pragma_update(None, "mmap_size", 256i64 * 1024 * 1024)?;
+    connection.pragma_update(None, "mmap_size", MMAP_BYTES)?;
     validate_schema_once(&connection, path)?;
     let synchronous: u32 = connection.pragma_query_value(None, "synchronous", |row| row.get(0))?;
     require_pragma("synchronous", "2", synchronous.to_string())?;
@@ -582,68 +219,15 @@ pub(crate) fn open_audit_read_only(path: &Path, busy_timeout: Duration) -> Resul
     Ok(connection)
 }
 
-/// The length and modification time of a database file.
-type FileVersion = (u64, Option<SystemTime>);
-/// The version of each database file a check last passed for, one entry per
-/// path: a new version replaces the old one, so a long-lived process keeps one
-/// entry per Store, not one per commit.
-type FileVersions = Mutex<HashMap<PathBuf, Arc<Mutex<Option<FileVersion>>>>>;
-
-fn current_version(path: &Path) -> Option<FileVersion> {
-    fs::metadata(path)
-        .ok()
-        .map(|metadata| (metadata.len(), metadata.modified().ok()))
-}
-
-/// Runs `check` unless it last passed for this very version of `path`.
-/// Openings of the same file wait for a running check rather than repeat it.
-fn once_per_version(
-    versions: &FileVersions,
-    path: &Path,
-    check: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let passed = Arc::clone(
-        versions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(path.to_path_buf())
-            .or_default(),
-    );
-    let mut passed = passed.lock().unwrap_or_else(PoisonError::into_inner);
-    let version = current_version(path);
-    if version.is_none() || *passed != version {
-        check()?;
-        *passed = version;
-    }
-    Ok(())
-}
-
-fn verify_persistent_wal(path: &Path) -> Result<()> {
-    // The header's journal-mode bytes only change with the file.
-    static VERIFIED: OnceLock<FileVersions> = OnceLock::new();
-    once_per_version(VERIFIED.get_or_init(Default::default), path, || {
-        verify_persistent_wal_header(path)
-    })
-}
-
-fn verify_persistent_wal_header(path: &Path) -> Result<()> {
-    let mut header = [0_u8; 20];
-    fs::File::open(path)?.read_exact(&mut header)?;
-    let actual = if header.starts_with(b"SQLite format 3\0") && header[18..20] == [2, 2] {
-        "wal"
-    } else {
-        "not-wal"
-    };
-    require_pragma("journal_mode", "wal", actual.into())
-}
-
 fn refuse_uncheckpointed_wal(path: &Path) -> Result<()> {
     if has_uncheckpointed_wal(path)? {
-        return Err(ScmSchemaError::UncheckpointedWal(sidecar_path(
-            path, "-wal",
-        )));
+        return Err(uncheckpointed_wal(path));
     }
     Ok(())
+}
+
+fn uncheckpointed_wal(path: &Path) -> ScmSchemaError {
+    ScmSchemaError::UncheckpointedWal(sidecar_path(path, "-wal"))
 }
 
 pub(crate) fn has_uncheckpointed_wal(path: &Path) -> Result<bool> {
@@ -658,23 +242,12 @@ pub(crate) fn has_uncheckpointed_wal(path: &Path) -> Result<bool> {
 pub(crate) fn checkpoint_orphaned_wal(path: &Path, busy_timeout: Duration) -> Result<()> {
     require_existing_file(path)?;
     verify_persistent_wal(path)?;
-    let connection = open_guarded_writer(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let connection = open_guarded_writer(path)?;
     connection.busy_timeout(busy_timeout)?;
     connection.pragma_update(None, "synchronous", "FULL")?;
-    let busy: i64 =
-        connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    checkpoint(&connection, path)?;
     drop(connection);
-    if busy != 0 || has_uncheckpointed_wal(path)? {
-        return Err(ScmSchemaError::UncheckpointedWal(sidecar_path(
-            path, "-wal",
-        )));
-    }
-    Ok(())
+    refuse_uncheckpointed_wal(path)
 }
 
 /// Opens the Store's database for a writer through the guarded VFS: it opens
@@ -691,8 +264,8 @@ pub(crate) fn checkpoint_orphaned_wal(path: &Path, busy_timeout: Duration) -> Re
 /// Always `SQLITE_OPEN_NOFOLLOW`: SQLite refuses a path whose resolution
 /// follows a link. A database or `-wal` name with another link (a hard-link
 /// backup) is first given a file of its own (`take_back_linked_names`).
-fn open_guarded_writer(path: &Path, flags: OpenFlags) -> Result<Connection> {
-    if !super::guarded_vfs::register() {
+fn open_guarded_writer(path: &Path) -> Result<Connection> {
+    if !guarded_vfs::register() {
         return Err(ScmSchemaError::InvalidMetadata(
             "the guarded SQLite VFS is unavailable".into(),
         ));
@@ -700,119 +273,15 @@ fn open_guarded_writer(path: &Path, flags: OpenFlags) -> Result<Connection> {
     take_back_linked_names(path)?;
     let connection = Connection::open_with_flags_and_vfs(
         path,
-        flags | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        super::guarded_vfs::MAIN_AND_WAL,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        guarded_vfs::MAIN_AND_WAL,
     )?;
     let mode: String =
         connection.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |row| row.get(0))?;
     require_pragma("locking_mode", "exclusive", mode.to_ascii_lowercase())?;
     Ok(connection)
-}
-
-/// Gives the database at `path` and its `-wal` names of their own when another
-/// link shares their file (a hard-link backup, `cp -al`), as git, which never
-/// writes into an existing file, keeps such a backup intact. The caller holds
-/// the Store's exclusive lock.
-/// - The database: its bytes are copied to a staged file in the same folder,
-///   synced, and renamed over its name; the other link keeps its bytes. On Unix
-///   the staged file is created `0600` and takes the database's mode before it
-///   is published; on Windows it inherits the folder's access rules, as the
-///   database did when created. A failed copy removes the staged file.
-/// - An empty `-wal`: its name is removed (SQLite makes a new one).
-/// - A `-wal` holding frames: copied like the database, so the other link keeps
-///   its frames and this Store folds in its own copy.
-///
-/// A copy is staged beside its name, created `0600` on Unix, given the
-/// source's mode (and, where permitted, its owner) before it is published,
-/// and removed if the copy fails.
-fn take_back_linked_names(path: &Path) -> Result<()> {
-    let _span = crate::perf::span("sqlite.take_back");
-    let linked = |path: &Path| -> Result<bool> {
-        Ok(super::guarded_vfs::link_count(path)?.is_some_and(|links| links > 1))
-    };
-    let wal = sidecar_path(path, "-wal");
-    if linked(&wal)? {
-        if fs::symlink_metadata(&wal)?.len() == 0 {
-            fs::remove_file(&wal)?;
-        } else {
-            give_own_file(&wal, linked)?;
-        }
-    }
-    if linked(path)? {
-        give_own_file(path, linked)?;
-    }
-    Ok(())
-}
-
-/// Replaces the name `path` with a copy of its bytes in a file of its own.
-fn give_own_file(path: &Path, linked: impl Fn(&Path) -> Result<bool>) -> Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        ScmSchemaError::InvalidMetadata("database path has no parent directory".into())
-    })?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| ScmSchemaError::InvalidMetadata("database name is not UTF-8".into()))?;
-    let staged = parent.join(format!(".{name}.unlinking"));
-    remove_regular_staged_file(&staged)?;
-    let copied = (|| -> std::io::Result<()> {
-        let mut source = crate::layout::open_read_no_follow(path)?;
-        let mut copy = create_private_file_no_follow(&staged)?;
-        std::io::copy(&mut source, &mut copy)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = source.metadata()?;
-            // Only root may give the copy another owner; anyone else already
-            // owns it as the original's owner would.
-            let _ = std::os::unix::fs::fchown(&copy, Some(metadata.uid()), Some(metadata.gid()));
-            copy.set_permissions(metadata.permissions())?;
-        }
-        copy.sync_all()
-    })();
-    if let Err(error) = copied {
-        let _ = remove_regular_staged_file(&staged);
-        return Err(error.into());
-    }
-    super::format::atomic_replace(&staged, path)?;
-    sync_directory(parent)?;
-    if linked(path)? {
-        return Err(ScmSchemaError::InvalidMetadata(format!(
-            "{} still has another hard link",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-/// A new file only its owner can read and write on Unix (`0600`, whatever
-/// the umask), not following a link at its name.
-fn create_private_file_no_follow(path: &Path) -> std::io::Result<fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc_o_nofollow())
-            .open(path)?;
-        Ok(file)
-    }
-    #[cfg(not(unix))]
-    {
-        create_new_file_no_follow(path)
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn libc_o_nofollow() -> i32 {
-    0o400_000
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-fn libc_o_nofollow() -> i32 {
-    0x100
 }
 
 fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
@@ -825,15 +294,12 @@ fn immutable_file_uri(path: &Path) -> Result<String> {
     // The canonical form of a Store's database path, resolved once per
     // process (its Store root is pinned and its identity checked by every
     // session that uses the connection).
-    static URIS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>,
-    > = std::sync::OnceLock::new();
-    let uris = URIS.get_or_init(Default::default);
-    if let Some(uri) = uris.lock().ok().and_then(|map| map.get(path).cloned()) {
+    static URIS: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Mutex::default);
+    if let Some(uri) = URIS.lock().ok().and_then(|map| map.get(path).cloned()) {
         return Ok(uri);
     }
     let uri = immutable_file_uri_uncached(path)?;
-    if let Ok(mut map) = uris.lock() {
+    if let Ok(mut map) = URIS.lock() {
         map.insert(path.to_path_buf(), uri.clone());
     }
     Ok(uri)
@@ -871,17 +337,6 @@ fn immutable_file_uri_uncached(path: &Path) -> Result<String> {
     }
     uri.push_str("?immutable=1");
     Ok(uri)
-}
-
-/// Runs one closure under `BEGIN IMMEDIATE`, committing only on success.
-pub fn with_immediate_transaction<T>(
-    connection: &mut Connection,
-    operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
-) -> Result<T> {
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let value = operation(&transaction)?;
-    transaction.commit()?;
-    Ok(value)
 }
 
 fn require_existing_file(path: &Path) -> Result<()> {
@@ -931,138 +386,6 @@ fn validate_writer_pragmas(connection: &Connection, busy_timeout: Duration) -> R
         &expected_timeout.to_string(),
         actual_timeout.to_string(),
     )
-}
-
-/// `validate_schema` once per database file state (path, length, last
-/// write): the schema only changes through a write, which moves both. A
-/// read-only opening of an unchanged file needs no new fingerprint.
-fn validate_schema_once(connection: &Connection, path: &Path) -> Result<()> {
-    static VALIDATED: OnceLock<FileVersions> = OnceLock::new();
-    once_per_version(VALIDATED.get_or_init(Default::default), path, || {
-        let _span = crate::perf::span("sqlite.validate_schema");
-        validate_schema(connection, path)
-    })
-}
-
-fn validate_schema(connection: &Connection, path: &Path) -> Result<()> {
-    let (tables, fingerprint) = schema_catalog(connection)?;
-    if !tables.iter().any(|table| table == "meta") {
-        return Err(ScmSchemaError::ForeignDatabase {
-            path: path.to_path_buf(),
-            tables,
-        });
-    }
-    validate_required_tables(&tables)?;
-    if fingerprint != SCHEMA_FINGERPRINT {
-        return Err(ScmSchemaError::SchemaFingerprintMismatch {
-            expected: SCHEMA_FINGERPRINT.into(),
-            actual: fingerprint,
-        });
-    }
-
-    let meta_count: u32 =
-        connection.query_row("SELECT COUNT(*) FROM meta", [], |row| row.get(0))?;
-    if meta_count != 1 {
-        return Err(ScmSchemaError::InvalidMetadata(format!(
-            "meta must contain exactly one row, found {meta_count}"
-        )));
-    }
-    let (magic, version, checksum): (String, u32, String) = connection.query_row(
-        "SELECT magic, schema_version, schema_checksum FROM meta WHERE singleton = 1",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    if magic != SCHEMA_MAGIC {
-        return Err(ScmSchemaError::MagicMismatch {
-            expected: SCHEMA_MAGIC.into(),
-            actual: magic,
-        });
-    }
-    if version != SCHEMA_VERSION {
-        return Err(ScmSchemaError::UnsupportedSchema {
-            found: version,
-            supported: SCHEMA_VERSION,
-        });
-    }
-    if checksum != SCHEMA_CHECKSUM {
-        return Err(ScmSchemaError::ChecksumMismatch {
-            expected: SCHEMA_CHECKSUM.into(),
-            actual: checksum,
-        });
-    }
-
-    let application_id: u32 =
-        connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
-    require_pragma(
-        "application_id",
-        &APPLICATION_ID.to_string(),
-        application_id.to_string(),
-    )?;
-    let user_version: u32 =
-        connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if user_version != SCHEMA_VERSION {
-        return Err(ScmSchemaError::UnsupportedSchema {
-            found: user_version,
-            supported: SCHEMA_VERSION,
-        });
-    }
-    Ok(())
-}
-
-fn validate_required_tables(actual: &[String]) -> Result<()> {
-    let expected: std::collections::BTreeSet<_> = REQUIRED_TABLES
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect();
-    let actual: std::collections::BTreeSet<_> = actual.iter().cloned().collect();
-    let missing_tables = expected.difference(&actual).cloned().collect::<Vec<_>>();
-    let unexpected_tables = actual.difference(&expected).cloned().collect::<Vec<_>>();
-    if missing_tables.is_empty() && unexpected_tables.is_empty() {
-        Ok(())
-    } else {
-        Err(ScmSchemaError::SchemaStructureMismatch {
-            missing_tables,
-            unexpected_tables,
-        })
-    }
-}
-
-/// Fingerprints the real ordered SQLite catalog, not just the metadata claim.
-pub fn schema_fingerprint(connection: &Connection) -> Result<String> {
-    Ok(schema_catalog(connection)?.1)
-}
-
-/// The table names, in order, and the fingerprint of the SQLite catalog.
-fn schema_catalog(connection: &Connection) -> Result<(Vec<String>, String)> {
-    let mut statement = connection.prepare(
-        "SELECT type, name, tbl_name, sql FROM sqlite_schema \
-         WHERE type IN ('table', 'index', 'trigger', 'view') \
-           AND name NOT LIKE 'sqlite_%' \
-         ORDER BY type, name",
-    )?;
-    let mut rows = statement.query([])?;
-    let mut tables = Vec::new();
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"layrs-sqlite-schema-v1");
-    hasher.update(&[0]);
-    while let Some(row) = rows.next()? {
-        for index in 0..4 {
-            let value: Option<String> = row.get(index)?;
-            match value {
-                Some(value) => {
-                    hasher.update(&(value.len() as u64).to_le_bytes());
-                    hasher.update(value.as_bytes());
-                }
-                None => {
-                    hasher.update(&u64::MAX.to_le_bytes());
-                }
-            }
-        }
-        if row.get_ref(0)?.as_str() == Ok("table") {
-            tables.push(row.get(1)?);
-        }
-    }
-    Ok((tables, hasher.finalize().to_hex().to_string()))
 }
 
 fn require_pragma(name: &'static str, expected: &str, actual: String) -> Result<()> {
