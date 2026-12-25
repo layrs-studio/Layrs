@@ -521,6 +521,38 @@ fn partial_file_resolution_produces_descendant_and_preserves_other_conflicts() {
 }
 
 #[test]
+fn a_resolution_is_bounded_by_the_conflict_and_proposes_no_folder_it_leaves_alone() {
+    let mut objects = MergeObjects::default();
+    let entries = (0..20).map(|n| file(&mut objects, &format!("{n:02}.txt"), b"same"));
+    let folder = Tree::new(entries.collect()).unwrap();
+    let kept = TreeEntry::new(
+        RepoPathComponent::parse("kept").unwrap(),
+        TreeEntryTarget::tree(folder.id().clone()),
+        false,
+    );
+    objects.trees.insert(folder.id().clone(), folder);
+    let mut version = |objects: &mut MergeObjects, bytes: &[u8], parents: &[StepId]| {
+        let code = file(objects, "code.ts", bytes);
+        step(objects, vec![code, kept.clone()], parents)
+    };
+    let base = version(&mut objects, b"base\n", &[]);
+    let ours = version(&mut objects, b"ours\n", std::slice::from_ref(&base));
+    let theirs = version(&mut objects, b"theirs\n", &[base]);
+    let limits = GraphMergeLimits {
+        max_paths: 10,
+        ..GraphMergeLimits::default()
+    };
+    let merged = merge(&objects, &[theirs], &[ours], policy(), limits).unwrap();
+    install(&mut objects, &merged);
+    let (id, conflict) = merged.conflicts.iter().next().unwrap();
+    let term = conflict.document()["sides"][0]["termId"].as_str().unwrap();
+    let terms = BTreeMap::from([(id.clone(), ObjectId::parse(term).unwrap())]);
+    let resolved = resolve_terms(&objects, merged.step.id(), &terms, limits).unwrap();
+    let proposed: Vec<_> = resolved.trees.iter().map(Tree::id).collect();
+    assert_eq!(proposed, [resolved.step.root_tree_id()]);
+}
+
+#[test]
 fn selected_absent_term_deletes_instead_of_creating_empty_file() {
     let (mut objects, base, a, _) = branches();
     let deleted = step(&mut objects, vec![], &[base]);

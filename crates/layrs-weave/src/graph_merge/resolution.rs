@@ -96,7 +96,6 @@ pub fn resolve_conflicts(
         limits,
         applied: BTreeSet::new(),
         trees: BTreeMap::new(),
-        paths: 0,
         bytes: replacement_wire,
     };
     let root = resolution.tree(parent_step.root_tree_id(), "", 0)?;
@@ -150,11 +149,13 @@ struct Resolution<'a> {
     files: BTreeMap<FileId, std::borrow::Cow<'a, [u8]>>,
     limits: GraphMergeLimits,
     applied: BTreeSet<ConflictId>,
+    /// The folders a choice changed.
     trees: BTreeMap<TreeId, Tree>,
-    paths: usize,
     bytes: usize,
 }
 impl Resolution<'_> {
+    /// The Tree `id` with the choices applied, itself if none is in it. The
+    /// validator bounded the entries it walks.
     fn tree(&mut self, id: &TreeId, prefix: &str, depth: usize) -> MergeResult<TreeId> {
         if depth > self.limits.max_depth {
             return Err(GraphMergeError::Limit("depth"));
@@ -166,10 +167,6 @@ impl Resolution<'_> {
             .ok_or_else(|| GraphMergeError::Missing(id.to_string()))?;
         let mut entries = vec![];
         for entry in tree.entries() {
-            self.paths += 1;
-            if self.paths > self.limits.max_paths {
-                return Err(GraphMergeError::Limit("paths"));
-            }
             let mut entry = entry.clone();
             let path = joined(prefix, entry.name().as_str());
             if let Some(id) = entry.target().conflict_id() {
@@ -194,11 +191,6 @@ impl Resolution<'_> {
                         replacement.executable,
                     );
                 } else if let Some(choices) = self.block_choices.get(id) {
-                    let conflict = self
-                        .objects
-                        .conflicts
-                        .get(id)
-                        .ok_or_else(|| GraphMergeError::Missing(id.to_string()))?;
                     let result = semantic_blocks::resolve_blocks(
                         conflict,
                         choices,
@@ -229,13 +221,8 @@ impl Resolution<'_> {
                             TreeEntry::new(entry.name().clone(), TreeEntryTarget::file(file), mode);
                     }
                 } else if let Some(chosen) = self.choices.get(id) {
-                    let value = self
-                        .objects
-                        .conflicts
-                        .get(id)
-                        .ok_or_else(|| GraphMergeError::Missing(id.to_string()))?;
                     self.applied.insert(id.clone());
-                    match value.selected_at(chosen, &path)? {
+                    match conflict.selected_at(chosen, &path)? {
                         Some(selected) => entry = selected,
                         None => continue,
                     }
@@ -246,6 +233,9 @@ impl Resolution<'_> {
                 entry = TreeEntry::new(entry.name().clone(), TreeEntryTarget::tree(root), false);
             }
             entries.push(entry);
+        }
+        if entries == tree.entries() {
+            return Ok(id.clone());
         }
         let tree = Tree::new(entries).map_err(invalid)?;
         let id = tree.id().clone();
