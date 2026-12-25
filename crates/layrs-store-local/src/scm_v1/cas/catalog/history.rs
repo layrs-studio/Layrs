@@ -1,7 +1,7 @@
 //! The history records (Operations and StepObservations) of the registered packs.
 use super::super::pack::{self, Location};
 use super::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 impl RegisteredCatalog {
     /// A history record's body, from a block checked against its registered
@@ -176,64 +176,6 @@ impl RegisteredCatalog {
         ))
     }
 
-    /// Every history record of the readable packs, streamed: each read is
-    /// authorized first (`HistoryStep::Authorize`); `false` stops the visit and
-    /// returns `false` (fsck's budgets). A second registered copy of a key is
-    /// reported, never read.
-    pub(crate) fn visit_history(
-        &self,
-        cas: &NativeCas,
-        mut visit: impl FnMut(HistoryStep) -> bool,
-    ) -> bool {
-        let mut seen: HashSet<(u8, [u8; 32])> = HashSet::new();
-        for (position, registered) in self.packs.iter().enumerate() {
-            let index = &registered.pack.index;
-            for entry in &index.history {
-                let Some((code, key, location)) = index.explicit(entry.ordinal as usize) else {
-                    continue;
-                };
-                if !seen.insert((code, *key)) {
-                    visit(HistoryStep::Duplicate { code, key: *key });
-                    continue;
-                }
-                if !visit(HistoryStep::Authorize(u64::from(location.length))) {
-                    return false;
-                }
-                // The canonical form is larger: authorized before it is
-                // built (budgets charge expanded sizes).
-                let raw = self.history_raw_body(cas, position, code, location);
-                if let Ok(raw) = &raw {
-                    let extra = binary_expanded_len(code, None, raw)
-                        .map_or(0, |expanded| expanded.saturating_sub(raw.len() as u64));
-                    if extra > 0 && !visit(HistoryStep::Expand(extra)) {
-                        return false;
-                    }
-                }
-                let body = raw.and_then(|raw| history_canonical(&raw, &registered.pack.path));
-                match body {
-                    Ok(body) => {
-                        visit(HistoryStep::Record((
-                            code,
-                            *key,
-                            entry.sequence,
-                            index.space_of(entry).map(str::to_owned),
-                            body,
-                        )));
-                    }
-                    Err(error) => {
-                        visit(HistoryStep::Unreadable {
-                            code,
-                            key: *key,
-                            sequence: entry.sequence,
-                            error,
-                        });
-                    }
-                }
-            }
-        }
-        true
-    }
-
     /// The highest history sequence of the readable packs (0: none).
     pub(crate) fn max_history_sequence(&self) -> u64 {
         self.packs
@@ -243,41 +185,10 @@ impl RegisteredCatalog {
             .max()
             .unwrap_or(0)
     }
-
-    /// Every registered pack record that is not content (Trees, Steps,
-    /// Views, ...). Loose objects of every kind are in `content_objects`.
-    pub(crate) fn history_objects(&self) -> (Vec<StoreObjectId>, Vec<CasError>) {
-        let mut ids = Vec::new();
-        let mut errors = Vec::new();
-        for registered in &self.packs {
-            let index = &registered.pack.index;
-            for ordinal in 0..index.explicit_count() {
-                let Some((code, digest, _)) = index.explicit(ordinal) else {
-                    continue;
-                };
-                match pack::kind_of_code(code) {
-                    Some(kind) if !super::is_content(kind) => {
-                        match pack::object_id_of(kind, digest) {
-                            Ok(id) => ids.push(id),
-                            Err(error) => errors.push(error),
-                        }
-                    }
-                    Some(_) => {}
-                    // History records are read by `visit_history`.
-                    None if pack::is_history_code(code) => {}
-                    None => errors.push(pack::pack_corruption(&self_path(), "pack record kind")),
-                }
-            }
-        }
-        (ids, errors)
-    }
 }
 
 /// A Space's history records in sequence order: (sequence, key, body).
 pub(crate) type SpaceHistory = Vec<(u64, [u8; 32], Vec<u8>)>;
-
-/// A registered history record: (code, key, sequence, Space, body).
-pub(crate) type HistoryCopy = (u8, [u8; 32], u64, Option<String>, Vec<u8>);
 
 /// A history record's typed form, checked: its bytes canonical, its id the
 /// one `key` names, its Space the one its section entry names.
@@ -315,26 +226,6 @@ pub(crate) fn decode_history_record(
         return Err("history record's Space differs from its section entry".into());
     }
     Ok(record)
-}
-
-/// One step of `RegisteredCatalog::visit_history`.
-pub(crate) enum HistoryStep {
-    /// May `bytes` of the next record be read? (`false` stops the visit.)
-    Authorize(u64),
-    /// May the record just read grow by `bytes` when decoded (its canonical
-    /// form)? A byte charge only.
-    Expand(u64),
-    /// A record read: (code, key, sequence, Space, body).
-    Record(HistoryCopy),
-    /// A record whose body cannot be read: unknown, not missing.
-    Unreadable {
-        code: u8,
-        key: [u8; 32],
-        sequence: u64,
-        error: CasError,
-    },
-    /// A second registered copy of a key (one copy per key).
-    Duplicate { code: u8, key: [u8; 32] },
 }
 
 /// What a history query may read: records at or below `watermark` (all

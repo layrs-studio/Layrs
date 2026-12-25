@@ -47,17 +47,18 @@ use loaded_pack::*;
 use pack_writer::*;
 use value_codec::*;
 
-pub(crate) use audit::AuditEvent;
+pub(crate) use audit::Audited;
 pub(crate) use batch::{FileRecordPlan, HistoryPut, PackPublication};
 pub(crate) use candidates::{AddedPack, Candidates};
 pub(crate) use catalog::{
-    DurableHorizon, HistoryBounds, HistoryStep, Placement, RegisteredCatalog, RegisteredPack,
-    SpaceAdmissions, bit, check_bitmap, decode_history_record, set_bit,
+    DurableHorizon, HistoryBounds, Placement, RegisteredCatalog, RegisteredPack, SpaceAdmissions,
+    bit, check_bitmap, decode_history_record, set_bit,
 };
-pub(crate) use consolidate::{ConsolidatedPack, Consolidation};
+pub(crate) use consolidate::{ConsolidatedPack, Consolidation, Identity};
 pub use location::CasLocation;
 pub(crate) use pack::{
-    OBSERVATION_KIND, OPERATION_KIND, digest_text, history_key, is_history_code,
+    FILE_KIND, OBSERVATION_KIND, OPERATION_KIND, digest_text, hex, history_key, identity_of,
+    is_history_code, kind_code, kind_of_code,
 };
 pub(crate) use paths::{kind_name, parse_kind, valid_object_id};
 

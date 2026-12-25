@@ -26,36 +26,20 @@ fn invalid_core_payload_never_yields_a_projection_rebuild_action() {
 }
 
 #[test]
-fn uncheckpointed_wal_and_hostile_row_volume_are_bounded_reports() {
-    let wal_root = TestRoot::new("wal-finding");
-    initialize(&wal_root);
-    let wal_path = PathBuf::from(format!("{}-wal", wal_root.database().display()));
+fn an_uncheckpointed_wal_ends_the_inspection() {
+    let root = TestRoot::new("wal-finding");
+    initialize(&root);
+    let wal_path = PathBuf::from(format!("{}-wal", root.database().display()));
     fs::write(&wal_path, b"uncheckpointed").unwrap();
-    let report = fsck_existing(wal_root.path(), FsckOptions { max_findings: 1 }).unwrap();
+    let report = fsck_existing(root.path(), FsckOptions { max_findings: 1 }).unwrap();
     assert_eq!(report.findings[0].code, FsckFindingCode::UncheckpointedWal);
-
-    let hostile = TestRoot::new("bounded-hostile");
-    initialize(&hostile);
-    mutate(&hostile, |connection| {
-        for value in 0..100 {
-            connection
-                .execute(
-                    "INSERT INTO marker_proofs VALUES('marker:missing',?1,?2)",
-                    params![format!("proof:{value}"), value],
-                )
-                .unwrap();
-        }
-    });
-    let report = fsck_existing(hostile.path(), FsckOptions { max_findings: 1 }).unwrap();
-    assert!(report.is_truncated());
-    assert!(report.findings.len() <= 1);
-    assert_eq!(report.findings[0].code, FsckFindingCode::WorkBudgetExceeded);
-    assert_eq!(report.checked_objects, 0);
 }
 
+/// One walk judges all the heads of a Layer, so no number of them stops the
+/// inspection.
 #[test]
-fn hostile_quadratic_head_pairs_exhaust_the_hard_cpu_budget() {
-    let root = TestRoot::new("bounded-head-pairs");
+fn every_head_that_another_descends_from_is_reported() {
+    let root = TestRoot::new("chained-heads");
     initialize(&root);
     let space = space("space:pairs");
     let layer = layer("layer:pairs", &space);
@@ -77,14 +61,13 @@ fn hostile_quadratic_head_pairs_exhaust_the_hard_cpu_budget() {
         objects,
         vec![EntityRecord::Space(space), EntityRecord::Layer(layer)],
     );
-    let report = fsck_existing(root.path(), FsckOptions { max_findings: 16 }).unwrap();
-    assert!(report.is_truncated());
-    assert!(
-        report
-            .findings
-            .iter()
-            .any(|finding| finding.code == FsckFindingCode::WorkBudgetExceeded)
-    );
+    let report = audit(&root);
+    assert!(!report.is_truncated());
+    let chained = report
+        .findings
+        .iter()
+        .filter(|finding| finding.code == FsckFindingCode::ViewHeadsNotAntichain);
+    assert_eq!(chained.count(), 99);
 }
 
 #[test]

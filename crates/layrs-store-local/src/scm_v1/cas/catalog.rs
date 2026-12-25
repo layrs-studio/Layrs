@@ -374,57 +374,12 @@ impl RegisteredCatalog {
 
     /// Stored byte length of `id`'s first copy, from metadata only: the
     /// canonical length, except a binary body (a Tree, Step or View), which
-    /// expands when decoded (`expanded_length`).
+    /// expands when decoded.
     pub(crate) fn stored_length(&self, id: &StoreObjectId) -> CasResult<Option<u64>> {
         let Some(placement) = self.placements(id)?.into_iter().next() else {
             return self.complete(|| object_keys(id), None);
         };
         self.placement_length(id, placement).map(Some)
-    }
-
-    /// What reading `id` may cost: the sum, over the copies that can be sized,
-    /// of each one's decoded size (a binary record's exact expansion, else its
-    /// stored length). A read decodes copies in order until one is `id`, so a
-    /// copy that decodes as another Tree is paid for as well as the sound one
-    /// after it. An error only when no copy can be sized.
-    pub(crate) fn expanded_length(
-        &self,
-        cas: &NativeCas,
-        id: &StoreObjectId,
-    ) -> CasResult<Option<u64>> {
-        let placements = self.placements(id)?;
-        if placements.is_empty() {
-            return self.complete(|| object_keys(id), None);
-        }
-        let mut total: Option<u64> = None;
-        let mut first_error = None;
-        for placement in placements {
-            let sized = match placement {
-                Placement::Record { pack, ordinal } => {
-                    let code = pack::kind_code(id.kind());
-                    if pack::record_codec(code) == pack::CODEC_BINARY {
-                        let own = id.to_string();
-                        self.explicit_body(cas, pack, ordinal).and_then(|body| {
-                            binary_expanded_len(code, Some(&own), &body)
-                                .ok_or_else(|| corruption(id, "binary record: malformed"))
-                        })
-                    } else {
-                        self.placement_length(id, placement)
-                    }
-                }
-                placement => self.placement_length(id, placement),
-            };
-            match sized {
-                Ok(length) => total = Some(total.unwrap_or(0).saturating_add(length)),
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        match total {
-            Some(total) => Ok(Some(total)),
-            None => Err(first_error.unwrap_or_else(|| corruption(id, "no copy could be sized"))),
-        }
     }
 
     fn placement_length(&self, id: &StoreObjectId, placement: Placement) -> CasResult<u64> {
@@ -604,51 +559,6 @@ impl RegisteredCatalog {
             }
         }
         Err(first_error.unwrap_or_else(|| corruption(&id, "no readable copy")))
-    }
-
-    /// Every registered content object: explicit content records, the chunk
-    /// and the manifest each file record stands for, and loose objects of
-    /// every kind. Records whose identity cannot be rebuilt are
-    /// returned as errors.
-    pub(crate) fn content_objects(&self) -> (Vec<StoreObjectId>, Vec<CasError>) {
-        let mut ids = Vec::new();
-        let mut errors = Vec::new();
-        for registered in &self.packs {
-            let loaded = &registered.pack;
-            for kind in [StoreObjectKind::ChunkRaw, StoreObjectKind::FileManifest] {
-                for ordinal in loaded.index.kind_range(pack::kind_code(kind)) {
-                    if let Some((_, digest, _)) = loaded.index.explicit(ordinal) {
-                        match pack::object_id_of(kind, digest) {
-                            Ok(id) => ids.push(id),
-                            Err(error) => errors.push(error),
-                        }
-                    }
-                }
-            }
-            for file in 0..loaded.index.files.len() {
-                match loaded.alias_ids(file) {
-                    Ok((_, chunk)) => ids.push(StoreObjectId::ChunkRaw(chunk)),
-                    Err(error) => errors.push(error),
-                }
-                match loaded
-                    .alias_manifest_digest(file)
-                    .and_then(|digest| pack::object_id_of(StoreObjectKind::FileManifest, &digest))
-                {
-                    Ok(id) => ids.push(id),
-                    Err(error) => errors.push(error),
-                }
-            }
-        }
-        for (digest, entry) in &self.loose {
-            match pack::kind_of_code(entry.kind)
-                .ok_or_else(|| pack::pack_corruption(&self_path(), "loose object kind"))
-                .and_then(|kind| pack::object_id_of(kind, digest))
-            {
-                Ok(id) => ids.push(id),
-                Err(error) => errors.push(error),
-            }
-        }
-        (ids, errors)
     }
 
     /// Where `id`'s first copy is (`CasLocation`), from metadata.

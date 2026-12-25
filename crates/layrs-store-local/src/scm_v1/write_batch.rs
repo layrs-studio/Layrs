@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use super::cas::hex;
 use super::varint::{Reader, put_varint};
 use layrs_store::scm::{RequestDigest, StoreError, TransactionId, WriteBatch};
 
@@ -58,16 +59,6 @@ const TAG_LEN: usize = 8;
 const RECEIPT_KEY_TEXT: u8 = 0;
 const RECEIPT_KEY_UUID: u8 = 1;
 const TRANSACTION_PREFIX: &str = "transaction:";
-/// The schema's check of a receipt key (tests/fixtures/scm-v4.sql), which
-/// fsck runs to find rows forged past it; `receipt_key_check_matches_the_schema`
-/// keeps the two equal.
-pub(crate) const RECEIPT_KEY_CHECK: &str = "(substr(transaction_key, 1, 1) = x'01' AND length(transaction_key) = 17) \
-    OR (substr(transaction_key, 1, 1) = x'00' \
-    AND length(transaction_key) BETWEEN 2 AND 256 \
-    AND instr(substr(transaction_key, 2), x'00') = 0 \
-    AND CAST(substr(transaction_key, 2) AS TEXT) NOT GLOB '*[^A-Za-z0-9._:-]*' \
-    AND CAST(substr(transaction_key, 2) AS TEXT) NOT GLOB 'transaction:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]')";
-
 /// The 16 bytes of a canonical lowercase hyphenated UUID, if `text` is one.
 fn canonical_uuid(text: &str) -> Option<[u8; 16]> {
     let bytes = text.as_bytes();
@@ -111,16 +102,14 @@ pub(crate) fn receipt_key(transaction_id: &str) -> Vec<u8> {
 pub(crate) fn receipt_transaction(key: &[u8]) -> Option<String> {
     match key.split_first()? {
         (&RECEIPT_KEY_UUID, uuid) if uuid.len() == 16 => {
-            let mut text = String::with_capacity(TRANSACTION_PREFIX.len() + 36);
-            text.push_str(TRANSACTION_PREFIX);
-            for (at, byte) in uuid.iter().enumerate() {
-                if matches!(at, 4 | 6 | 8 | 10) {
-                    text.push('-');
-                }
-                use std::fmt::Write as _;
-                let _ = write!(text, "{byte:02x}");
-            }
-            Some(text)
+            let groups = [
+                &uuid[..4],
+                &uuid[4..6],
+                &uuid[6..8],
+                &uuid[8..10],
+                &uuid[10..],
+            ];
+            Some(format!("{TRANSACTION_PREFIX}{}", groups.map(hex).join("-")))
         }
         (&RECEIPT_KEY_TEXT, text) => {
             let text = std::str::from_utf8(text).ok()?;
@@ -130,6 +119,12 @@ pub(crate) fn receipt_transaction(key: &[u8]) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// The request digest beside a receipt, as text. The schema keeps 32 bytes; any
+/// other length never equals a digest.
+pub(crate) fn request_digest_text(digest: &[u8]) -> String {
+    format!("blake3:{}", hex(digest))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,20 +264,6 @@ mod tests {
     use super::{
         ApplyBatchReceipt, RECEIPT_APPLIED, RECEIPT_SCHEMA, receipt_key, receipt_transaction,
     };
-
-    /// fsck's copy of the schema's key check is the schema's (whitespace
-    /// aside).
-    #[test]
-    fn receipt_key_check_matches_the_schema() {
-        let squash = |text: &str| text.split_whitespace().collect::<String>();
-        let schema = crate::scm_v1::schema::SCHEMA_SQL;
-        let at = schema
-            .find("transaction_key BLOB PRIMARY KEY CHECK (")
-            .unwrap();
-        let body = &schema[at + "transaction_key BLOB PRIMARY KEY CHECK (".len()..];
-        let end = body.find("\n    ),").unwrap();
-        assert_eq!(squash(&body[..end]), squash(super::RECEIPT_KEY_CHECK));
-    }
 
     /// A receipt key is 17 bytes for `transaction:` plus a canonical lowercase
     /// UUID, the tagged text otherwise; each id has one key, and a key stands

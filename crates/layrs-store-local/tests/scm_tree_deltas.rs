@@ -287,20 +287,3 @@ fn a_replaced_delta_is_never_copied() {
     assert_eq!(damaged_in(&pack, &fixture, &versions), [last.clone()]);
     assert_left_out(&fixture, &pack);
 }
-
-/// Fsck charges a delta for the Tree it stands for: 60 versions of 21 KB are
-/// a few kilobytes of deltas, but more than 4 MiB once decoded.
-#[test]
-fn fsck_charges_a_delta_its_whole_tree() {
-    let fixture = Fixture::new("delta-budget");
-    let versions = fixture.versions(folder_of(500), 60);
-    let objects = versions.iter().cloned().map(CanonicalObject::Tree);
-    fixture.put(objects.collect());
-    fixture.maintain();
-    assert!(fixture.stored_length(&versions[59]) < 16 * 1024);
-    assert_fsck_clean(&fixture.root.0);
-    let report = fsck_existing(&fixture.root.0, FsckOptions { max_findings: 1 }).unwrap();
-    assert!(report.is_truncated(), "{:#?}", report.findings);
-    let audit = |message: &str| message.contains("pack envelopes");
-    assert!(report.findings.iter().any(|found| audit(&found.message)));
-}

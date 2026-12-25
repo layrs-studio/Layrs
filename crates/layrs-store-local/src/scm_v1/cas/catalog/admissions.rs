@@ -45,80 +45,27 @@ impl RegisteredCatalog {
         Some((self.packs[pack].seq, ordinal))
     }
 
-    /// Every admission of an object that is not content (Trees, Steps, Views,
-    /// ...), from the bitmaps and loose admissions. Bits of a pack this catalog
-    /// cannot read are left out (the catalog reports the pack). Rows are
-    /// streamed and charged to `work` as they are read (a bitmap row one unit
-    /// and one per 8 of its bytes, a loose row one unit), and at most `limit` +
-    /// 1 admissions are kept: `None` once `work` is spent.
-    pub(crate) fn non_content_admissions(
+    /// Every object each Space admits: the bits of its bitmaps, but those of
+    /// a pack this catalog cannot read, and its loose admissions. A row that
+    /// does not check is an error of its Space.
+    pub(crate) fn visit_admissions(
         &self,
         connection: &Connection,
-        limit: usize,
-        work: &mut u64,
-        history_bits: &mut Vec<(String, i64)>,
-    ) -> CasResult<Option<Vec<(String, StoreObjectId)>>> {
-        fn spend(work: &mut u64, units: u64) -> bool {
-            match work.checked_sub(units) {
-                Some(left) => {
-                    *work = left;
-                    true
-                }
-                None => {
-                    *work = 0;
-                    false
-                }
-            }
-        }
-        let mut admitted = Vec::new();
+        mut visit: impl FnMut(&str, CasResult<Identity>),
+    ) -> CasResult<()> {
         let mut statement = connection
             .prepare("SELECT space_id, pack_seq, bitmap FROM space_pack_admissions")
             .map_err(sql_error)?;
         let mut rows = statement.query([]).map_err(sql_error)?;
         while let Some(row) = rows.next().map_err(sql_error)? {
-            let bytes = row.get_ref(2).map_err(sql_error)?.as_bytes().map_err(|_| {
-                pack::pack_corruption(&self_path(), "admission bitmap is not a blob")
-            })?;
-            if !spend(work, 1 + (bytes.len() as u64).div_ceil(8)) {
-                return Ok(None);
-            }
-            let seq: i64 = row.get(1).map_err(sql_error)?;
-            let Some(registered) = self.packs.iter().find(|pack| pack.seq == seq) else {
-                continue;
-            };
             let space: String = row.get(0).map_err(sql_error)?;
-            let index = &registered.pack.index;
-            for (position, byte) in bytes.iter().enumerate() {
-                if *byte == 0 {
-                    continue;
-                }
-                for shift in 0..8 {
-                    if byte & (1 << shift) == 0 {
-                        continue;
-                    }
-                    let ordinal = position * 8 + shift;
-                    if ordinal >= index.explicit_count() {
-                        break;
-                    }
-                    let Some((code, digest, _)) = index.explicit(ordinal) else {
-                        continue;
-                    };
-                    // History records are never admitted.
-                    if pack::is_history_code(code) {
-                        history_bits.push((space.clone(), seq));
-                        continue;
-                    }
-                    let Some(kind) = pack::kind_of_code(code) else {
-                        continue;
-                    };
-                    if super::is_content(kind) {
-                        continue;
-                    }
-                    admitted.push((space.clone(), pack::object_id_of(kind, digest)?));
-                    if admitted.len() > limit {
-                        return Ok(Some(admitted));
-                    }
-                }
+            let bitmap: Vec<u8> = row.get(2).map_err(sql_error)?;
+            match self.admitting_pack(row.get(1).map_err(sql_error)?, &bitmap) {
+                Ok(Some(registered)) => (0..registered.entries)
+                    .filter(|ordinal| bit(&bitmap, *ordinal))
+                    .for_each(|ordinal| visit(&space, registered.pack.identity(ordinal))),
+                Ok(None) => {}
+                Err(error) => visit(&space, Err(error)),
             }
         }
         drop(rows);
@@ -127,30 +74,35 @@ impl RegisteredCatalog {
             .map_err(sql_error)?;
         let mut rows = statement.query([]).map_err(sql_error)?;
         while let Some(row) = rows.next().map_err(sql_error)? {
-            if !spend(work, 1) {
-                return Ok(None);
-            }
-            let digest: Vec<u8> = row.get(1).map_err(sql_error)?;
-            let Ok(digest) = <[u8; 32]>::try_from(digest) else {
-                continue;
-            };
-            let Some(kind) = self
-                .loose
-                .get(&digest)
-                .and_then(|entry| pack::kind_of_code(entry.kind))
-            else {
-                continue;
-            };
-            if super::is_content(kind) {
-                continue;
-            }
             let space: String = row.get(0).map_err(sql_error)?;
-            admitted.push((space, pack::object_id_of(kind, &digest)?));
-            if admitted.len() > limit {
-                return Ok(Some(admitted));
+            let digest = loose_digest(row.get(1).map_err(sql_error)?);
+            // A row that names no loose object breaks a foreign key.
+            let identity = digest.map(|digest| {
+                let entry = self.loose.get(&digest);
+                entry.map(|entry| (entry.kind, digest))
+            });
+            if let Some(identity) = identity.transpose() {
+                visit(&space, identity);
             }
         }
-        Ok(Some(admitted))
+        Ok(())
+    }
+
+    /// The registered pack whose admission bitmap this is, or none for one that
+    /// cannot be read.
+    fn admitting_pack(&self, seq: i64, bitmap: &[u8]) -> CasResult<Option<&RegisteredPack>> {
+        if let Some(registered) = self.packs.iter().find(|pack| pack.seq == seq) {
+            check_bitmap(bitmap, registered.entries)
+                .map_err(|reason| pack::pack_corruption(&registered.pack.path, reason))?;
+            return Ok(Some(registered));
+        }
+        if self.damaged.iter().any(|(damaged, _)| *damaged == seq) {
+            return Ok(None);
+        }
+        Err(pack::pack_corruption(
+            &self_path(),
+            "an admission bitmap names an unregistered pack",
+        ))
     }
 
     /// Content admissions of `space` in this snapshot, read once.
@@ -180,15 +132,7 @@ impl RegisteredCatalog {
             .map_err(sql_error)?;
         for row in rows {
             let (seq, bitmap) = row.map_err(sql_error)?;
-            if let Some(registered) = self.packs.iter().find(|pack| pack.seq == seq) {
-                check_bitmap(&bitmap, registered.entries)
-                    .map_err(|reason| pack::pack_corruption(&registered.pack.path, reason))?;
-            } else if !self.damaged.iter().any(|(damaged, _)| *damaged == seq) {
-                return Err(pack::pack_corruption(
-                    &self_path(),
-                    "an admission bitmap names an unregistered pack",
-                ));
-            }
+            self.admitting_pack(seq, &bitmap)?;
             admissions.bitmaps.insert(seq, bitmap);
         }
         drop(statement);
@@ -199,11 +143,9 @@ impl RegisteredCatalog {
             .query_map([space], |row| row.get::<_, Vec<u8>>(0))
             .map_err(sql_error)?;
         for row in rows {
-            let id: [u8; 32] = row
-                .map_err(sql_error)?
-                .try_into()
-                .map_err(|_| pack::pack_corruption(&self_path(), "invalid loose admission"))?;
-            admissions.loose.insert(id);
+            admissions
+                .loose
+                .insert(loose_digest(row.map_err(sql_error)?)?);
         }
         let admissions = Arc::new(admissions);
         if let Ok(mut cache) = self.admissions.lock() {
@@ -296,17 +238,9 @@ impl RegisteredCatalog {
     }
 
     /// Whether some registered copy of `id` is admitted to the Space whose
-    /// admissions these are.
+    /// admissions these are; `positive` as in `settle`: a bit of a readable
+    /// pack.
     pub(crate) fn admitted(
-        &self,
-        admissions: &SpaceAdmissions,
-        id: &StoreObjectId,
-    ) -> CasResult<bool> {
-        self.admitted_with(admissions, id, false)
-    }
-
-    /// `admitted`, `positive` as in `settle`: a bit of a readable pack.
-    pub(crate) fn admitted_with(
         &self,
         admissions: &SpaceAdmissions,
         id: &StoreObjectId,
@@ -319,6 +253,11 @@ impl RegisteredCatalog {
         }
         self.settle(positive, || object_keys(id), false)
     }
+}
+
+fn loose_digest(id: Vec<u8>) -> CasResult<[u8; 32]> {
+    id.try_into()
+        .map_err(|_| pack::pack_corruption(&self_path(), "invalid loose admission"))
 }
 
 /// A bitmap of a pack with `entries` logical objects: exactly

@@ -85,7 +85,7 @@ fn product_is_canonical_cas_admitted_replayable_and_retained_by_fsck() {
     );
     let report = fsck_existing(&fixture.0, FsckOptions::default()).unwrap();
     assert!(report.is_clean(), "{report:?}");
-    assert_eq!(report.gc_reachability().reachable_objects, 1);
+    assert_eq!(report.gc_reachability.reachable_objects, 1);
 }
 
 #[test]

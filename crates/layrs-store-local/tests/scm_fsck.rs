@@ -6,11 +6,11 @@ use layrs_core::scm::{
     WorktreeId, WorktreeStatus, WorktreeViewState,
 };
 use layrs_store::scm::{CanonicalObject, EntityRecord, StoreObjectId, TransactionId, WriteBatch};
-use layrs_store_local::scm_v1::fsck::{NativeFsck, fsck_existing};
 use layrs_store_local::scm_v1::{
-    FsckFindingCode, FsckOptions, FsckReport, NativeCas, init, open, open_audit, plant_records,
+    FsckFindingCode, FsckOptions, FsckReport, NativeCas, fsck, fsck_existing, init, open,
+    open_audit, plant_records,
 };
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use std::fs;
 use std::path::PathBuf;
 

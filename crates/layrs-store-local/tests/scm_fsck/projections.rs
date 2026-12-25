@@ -6,7 +6,7 @@ fn empty_native_store_is_clean_and_fsck_changes_no_bytes_or_paths() {
     initialize(&root);
     let before = snapshot(root.path());
     let audit = open_audit(root.path()).unwrap();
-    let report = NativeFsck::run(&audit, FsckOptions::default()).unwrap();
+    let report = fsck(&audit, FsckOptions::default()).unwrap();
     assert!(report.is_clean(), "{:?}", report.findings);
     drop(audit);
     assert_eq!(snapshot(root.path()), before);

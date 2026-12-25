@@ -145,7 +145,7 @@ const MAX_METADATA_BYTES: u64 = 512 * 1024 * 1024;
 /// StepObservations.
 const MAX_KINDS: u64 = 11;
 /// Kind code of a file record (codes 1..=9 are `StoreObjectKind`s).
-pub(super) const FILE_KIND: u8 = 10;
+pub(crate) const FILE_KIND: u8 = 10;
 const CODEC_CANONICAL: u8 = 0;
 /// A record in its binary form (`codec::encode_tree_binary` for Trees,
 /// `value_codec` for Steps, Views and history records).
@@ -547,7 +547,7 @@ pub(super) enum RecordRef {
 
 /// The code of `kind` in the packs of every format: never renumbered.
 #[inline]
-pub(super) fn kind_code(kind: StoreObjectKind) -> u8 {
+pub(crate) fn kind_code(kind: StoreObjectKind) -> u8 {
     match kind {
         StoreObjectKind::ChunkRaw => 1,
         StoreObjectKind::FileManifest => 2,
@@ -562,7 +562,7 @@ pub(super) fn kind_code(kind: StoreObjectKind) -> u8 {
 }
 
 #[inline]
-pub(super) fn kind_of_code(code: u8) -> Option<StoreObjectKind> {
+pub(crate) fn kind_of_code(code: u8) -> Option<StoreObjectKind> {
     Some(match code {
         1 => StoreObjectKind::ChunkRaw,
         2 => StoreObjectKind::FileManifest,
@@ -585,6 +585,11 @@ pub(super) fn raw_digest(object_id: &StoreObjectId) -> CasResult<[u8; 32]> {
     })
 }
 
+/// An object's kind code and raw digest.
+pub(crate) fn identity_of(object_id: &StoreObjectId) -> CasResult<Identity> {
+    Ok((kind_code(object_id.kind()), raw_digest(object_id)?))
+}
+
 pub(super) fn hex_digest(hex: &str) -> Option<[u8; 32]> {
     let bytes = hex.as_bytes();
     if bytes.len() != 64 {
@@ -603,10 +608,13 @@ pub(super) fn hex_digest(hex: &str) -> Option<[u8; 32]> {
 }
 
 pub(crate) fn digest_text(digest: &[u8; 32]) -> String {
-    let mut text = String::with_capacity(71);
-    text.push_str("blake3:");
-    for byte in digest {
-        use std::fmt::Write;
+    format!("blake3:{}", hex(digest))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(2 * bytes.len());
+    for byte in bytes {
         let _ = write!(text, "{byte:02x}");
     }
     text

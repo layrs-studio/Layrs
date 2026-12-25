@@ -836,14 +836,7 @@ pub(super) fn read_receipt(
     let Some((digest, bytes)) = row else {
         return Ok(None);
     };
-    // The schema keeps 32 bytes; other lengths never equal a digest.
-    let digest = digest
-        .iter()
-        .fold(String::from("blake3:"), |mut text, byte| {
-            use std::fmt::Write as _;
-            let _ = write!(text, "{byte:02x}");
-            text
-        });
+    let digest = super::write_batch::request_digest_text(&digest);
     let receipt = ApplyBatchReceipt::from_bytes(transaction_id, &digest, &bytes);
     Ok(Some((digest, receipt)))
 }
@@ -1547,17 +1540,6 @@ pub(super) fn json<T: Serialize>(v: &T) -> Result<String> {
     .map_err(|e| StoreError::Serialization {
         message: e.to_string(),
     })
-}
-pub(super) fn enum_name<T: Serialize>(v: T) -> Result<String> {
-    serde_json::to_value(v)
-        .map_err(|e| StoreError::Serialization {
-            message: e.to_string(),
-        })?
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| StoreError::Serialization {
-            message: "enum did not serialize as string".into(),
-        })
 }
 fn native_backend(e: impl std::fmt::Display) -> StoreError {
     StoreError::Backend {

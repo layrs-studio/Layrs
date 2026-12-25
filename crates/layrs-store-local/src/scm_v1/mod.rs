@@ -59,8 +59,8 @@ pub use consolidation::{
 #[cfg(any(test, feature = "test-support"))]
 pub use forced::{set_consolidation_budget, set_inline_pack_limit, set_vacuum_min_pages};
 pub use fsck::{
-    FsckError, FsckFinding, FsckFindingCode, FsckOptions, FsckReport, FsckSeverity, GcReachability,
-    NativeFsck, ProjectionAction, ProjectionRebuildPlan, fsck, fsck_existing,
+    FsckError, FsckFinding, FsckFindingCode, FsckOptions, FsckReport, GcReachability,
+    ProjectionAction, ProjectionRebuildPlan, fsck, fsck_existing,
 };
 
 pub use format::{

@@ -1,41 +1,25 @@
-//! Format, schema, SQLite and canonical object integrity.
+//! The format marker, the schema and SQLite's own checks.
 use super::*;
-use crate::scm_v1::schema::{REQUIRED_TABLES, SCHEMA_CHECKSUM, SCHEMA_FINGERPRINT, SCHEMA_VERSION};
+use crate::scm_v1::schema::{
+    REQUIRED_TABLES, SCHEMA_CHECKSUM, SCHEMA_FINGERPRINT, SCHEMA_MAGIC, SCHEMA_VERSION,
+};
+use FsckFindingCode::{
+    ForeignKeyViolation, FormatInvalid, SchemaFingerprintMismatch, SchemaMetadataMismatch,
+    SqliteIntegrityFailure, StoreIdMismatch,
+};
 
 impl Context<'_> {
-    pub(super) fn check_format(&mut self) -> Result<(), FsckError> {
-        let format_path = self.audit.layout().format_path();
-        let mut file = open_read_no_follow(format_path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            self.finding(
-                FsckFindingCode::FormatInvalid,
-                FsckSeverity::Error,
-                Some(format_path.to_path_buf()),
-                None,
-                None,
-                "FORMAT is not a regular file",
-            );
+    pub(super) fn check_format(&mut self) -> Checked {
+        let path = self.audit.layout().format_path().to_path_buf();
+        let file = open_read_no_follow(&path)?;
+        if !file.metadata()?.is_file() {
+            self.finding(FsckFinding::new(FormatInvalid, "FORMAT is not a regular file").at(path));
             return Ok(());
         }
-        let length = metadata.len();
-        if !self.reserve_bytes(length, MAX_FORMAT_BYTES, "FORMAT") {
-            return Ok(());
-        }
-        let mut bytes = Vec::with_capacity(length as usize);
-        file.by_ref()
-            .take(MAX_FORMAT_BYTES.saturating_add(1))
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != length {
-            self.finding(
-                FsckFindingCode::FormatInvalid,
-                FsckSeverity::Error,
-                Some(format_path.to_path_buf()),
-                None,
-                None,
-                "FORMAT size changed during bounded inspection",
-            );
-            return Ok(());
+        let mut bytes = Vec::new();
+        file.take(MAX_FORMAT_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_FORMAT_BYTES {
+            return Err(self.stop("FORMAT is too large to be read"));
         }
         let marker: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|error| FsckError::Native(format!("FORMAT is not valid JSON: {error}")))?;
@@ -43,31 +27,27 @@ impl Context<'_> {
             .map_err(|error| FsckError::Native(format!("FORMAT is not canonical: {error}")))?;
         if canonical != bytes {
             self.finding(
-                FsckFindingCode::FormatInvalid,
-                FsckSeverity::Error,
-                Some(self.audit.layout().format_path().to_path_buf()),
-                None,
-                None,
-                "FORMAT marker is not exact canonical JSON",
+                FsckFinding::new(FormatInvalid, "FORMAT marker is not exact canonical JSON")
+                    .at(&path),
             );
         }
-        if marker.get("storeId").and_then(serde_json::Value::as_str)
-            != Some(self.audit.store_id().as_str())
-        {
+        let store_id = self.audit.store_id();
+        if marker.get("storeId").and_then(serde_json::Value::as_str) != Some(store_id.as_str()) {
             self.finding(
-                FsckFindingCode::StoreIdMismatch,
-                FsckSeverity::Error,
-                Some(self.audit.layout().format_path().to_path_buf()),
-                None,
-                None,
-                "FORMAT StoreId differs from the audit capability",
+                FsckFinding::new(
+                    StoreIdMismatch,
+                    "FORMAT StoreId differs from the audit capability",
+                )
+                .at(path),
             );
         }
-        if sqlite::validate_store_identity(self.connection, self.audit.store_id()).is_err() {
-            self.error(
-                FsckFindingCode::StoreIdMismatch,
-                Some(self.audit.store_id().to_string()),
-                "the database does not name the FORMAT Store",
+        if sqlite::validate_store_identity(self.connection, store_id).is_err() {
+            self.finding(
+                FsckFinding::new(
+                    StoreIdMismatch,
+                    "the database does not name the FORMAT Store",
+                )
+                .entity(store_id.to_string()),
             );
         }
         Ok(())
@@ -85,101 +65,83 @@ impl Context<'_> {
                 ))
             },
         );
-        match meta {
-            Ok((magic, version, checksum))
-                if magic == SCHEMA_MAGIC
-                    && version == SCHEMA_VERSION
-                    && checksum == SCHEMA_CHECKSUM => {}
-            Ok((magic, version, checksum)) => self.error(
-                FsckFindingCode::SchemaMetadataMismatch,
-                None,
-                format!("meta mismatch: magic={magic}, version={version}, checksum={checksum}"),
-            ),
-            Err(error) => self.error(
-                FsckFindingCode::SchemaMetadataMismatch,
-                None,
-                format!("meta cannot be read: {error}"),
-            ),
+        let problem = match meta {
+            Ok((magic, version, checksum)) => (magic != SCHEMA_MAGIC
+                || version != SCHEMA_VERSION
+                || checksum != SCHEMA_CHECKSUM)
+                .then(|| {
+                    format!("meta mismatch: magic={magic}, version={version}, checksum={checksum}")
+                }),
+            Err(error) => Some(format!("meta cannot be read: {error}")),
+        };
+        if let Some(problem) = problem {
+            self.finding(FsckFinding::new(SchemaMetadataMismatch, problem));
         }
-        match sqlite::schema_fingerprint(self.connection) {
-            Ok(actual) if actual == SCHEMA_FINGERPRINT => {}
-            Ok(actual) => self.error(
-                FsckFindingCode::SchemaFingerprintMismatch,
-                None,
-                sqlite::ScmSchemaError::SchemaFingerprintMismatch {
-                    expected: SCHEMA_FINGERPRINT.into(),
-                    actual,
-                }
-                .to_string(),
-            ),
-            Err(error) => self.error(
-                FsckFindingCode::SchemaFingerprintMismatch,
-                None,
-                format!("schema fingerprint failed: {error}"),
-            ),
+        let problem = match sqlite::schema_fingerprint(self.connection) {
+            Ok(actual) => (actual != SCHEMA_FINGERPRINT).then(|| {
+                let expected = SCHEMA_FINGERPRINT.into();
+                sqlite::ScmSchemaError::SchemaFingerprintMismatch { expected, actual }.to_string()
+            }),
+            Err(error) => Some(format!("schema fingerprint failed: {error}")),
+        };
+        if let Some(problem) = problem {
+            self.finding(FsckFinding::new(SchemaFingerprintMismatch, problem));
         }
     }
 
-    pub(super) fn has_required_tables(&mut self) -> bool {
-        let result = (|| -> rusqlite::Result<BTreeSet<String>> {
-            let mut statement = self.connection.prepare(
-                "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-            )?;
-            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect()
-        })();
-        let Ok(actual) = result else {
-            return false;
-        };
-        REQUIRED_TABLES.iter().all(|table| actual.contains(*table))
+    pub(super) fn has_required_tables(&self) -> bool {
+        let tables = self
+            .connection
+            .prepare("SELECT name FROM sqlite_schema WHERE type='table'")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<HashSet<_>>>()
+            });
+        tables.is_ok_and(|tables| REQUIRED_TABLES.iter().all(|table| tables.contains(*table)))
     }
 
     pub(super) fn check_sqlite_integrity(&mut self) {
-        let result = (|| -> rusqlite::Result<Vec<String>> {
-            let mut statement = self.connection.prepare("PRAGMA integrity_check")?;
-            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect()
-        })();
-        match result {
-            Ok(rows) => {
-                for row in rows.into_iter().filter(|value| value != "ok") {
-                    self.error(FsckFindingCode::SqliteIntegrityFailure, None, row);
-                }
-            }
-            Err(error) => self.error(
-                FsckFindingCode::SqliteIntegrityFailure,
-                None,
-                error.to_string(),
-            ),
-        }
+        self.pragma("PRAGMA integrity_check", SqliteIntegrityFailure, |row| {
+            let problem: String = row.get(0)?;
+            Ok((problem != "ok").then(|| FsckFinding::new(SqliteIntegrityFailure, problem)))
+        });
     }
 
     pub(super) fn check_foreign_keys(&mut self) {
-        // A WITHOUT ROWID table reports no rowid.
-        type ForeignKeyRow = (String, Option<i64>, String, i64);
-        let result = (|| -> rusqlite::Result<Vec<ForeignKeyRow>> {
-            let mut statement = self.connection.prepare("PRAGMA foreign_key_check")?;
-            let rows = statement.query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?;
-            rows.collect()
-        })();
-        match result {
-            Ok(rows) => {
-                for (table, rowid, parent, constraint) in rows {
-                    let rowid = rowid.map_or_else(|| "-".to_owned(), |rowid| rowid.to_string());
-                    self.error(
-                        FsckFindingCode::ForeignKeyViolation,
-                        Some(format!("{table}:{rowid}")),
-                        format!("references {parent}, foreign-key index {constraint}"),
-                    );
+        self.pragma("PRAGMA foreign_key_check", ForeignKeyViolation, |row| {
+            let (table, parent): (String, String) = (row.get(0)?, row.get(2)?);
+            // A WITHOUT ROWID table reports no rowid.
+            let rowid: Option<i64> = row.get(1)?;
+            let rowid = rowid.map_or_else(|| "-".to_owned(), |rowid| rowid.to_string());
+            let constraint: i64 = row.get(3)?;
+            let message = format!("references {parent}, foreign-key index {constraint}");
+            Ok(Some(
+                FsckFinding::new(ForeignKeyViolation, message).entity(format!("{table}:{rowid}")),
+            ))
+        });
+    }
+
+    /// Runs a check of SQLite's: each row may give a finding, and a failure to
+    /// run is one of `code`.
+    fn pragma(
+        &mut self,
+        sql: &str,
+        code: FsckFindingCode,
+        finding: impl Fn(&rusqlite::Row) -> rusqlite::Result<Option<FsckFinding>>,
+    ) {
+        let connection = self.connection;
+        let checked = connection.prepare(sql).and_then(|mut statement| {
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                if let Some(finding) = finding(row)? {
+                    self.finding(finding);
                 }
             }
-            Err(error) => self.error(
-                FsckFindingCode::ForeignKeyViolation,
-                None,
-                error.to_string(),
-            ),
+            Ok(())
+        });
+        if let Err(error) = checked {
+            self.finding(FsckFinding::new(code, error.to_string()));
         }
     }
 }

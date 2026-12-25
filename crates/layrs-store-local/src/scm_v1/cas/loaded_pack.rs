@@ -165,6 +165,29 @@ impl LoadedPack {
             .ok_or_else(|| pack::pack_corruption(&self.path, "pack record vanished"))
     }
 
+    /// What the logical ordinal `ordinal` stands for: an explicit record, or
+    /// the chunk or manifest of a file record.
+    pub(super) fn identity(&self, ordinal: u64) -> CasResult<Identity> {
+        let explicit = self.index.explicit_count() as u64;
+        let Some(alias) = ordinal.checked_sub(explicit) else {
+            return self
+                .explicit(ordinal as usize)
+                .map(|(code, id, _)| (code, *id));
+        };
+        let file = (alias / 2) as usize;
+        let record = self.index.files.get(file).ok_or_else(|| {
+            pack::pack_corruption(&self.path, "an ordinal is past the pack's entries")
+        })?;
+        Ok(if alias % 2 == 0 {
+            (pack::kind_code(StoreObjectKind::ChunkRaw), record.chunk_id)
+        } else {
+            (
+                pack::kind_code(StoreObjectKind::FileManifest),
+                self.alias_manifest_digest(file)?,
+            )
+        })
+    }
+
     /// Whether this pack is registered inline (it has no file).
     pub(crate) fn is_inline(&self) -> bool {
         self.image.is_some()

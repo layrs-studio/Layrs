@@ -172,7 +172,8 @@ pub(crate) fn row_exists(
         .map(|found| found.is_some())
 }
 
-fn label(reference: &Reference) -> &'static str {
+/// What `reference` names, for a message.
+pub(crate) fn label(reference: &Reference) -> &'static str {
     match reference {
         Reference::Record(id) => match id {
             StoreObjectId::ChunkRaw(_) => "Chunk",

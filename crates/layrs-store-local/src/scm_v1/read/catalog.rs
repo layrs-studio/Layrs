@@ -164,7 +164,7 @@ impl NativeScmReader<'_> {
         let catalog = self.catalog()?;
         let admissions = self.admissions(&catalog, space)?;
         catalog
-            .admitted_with(&admissions, object_id, self.positive)
+            .admitted(&admissions, object_id, self.positive)
             .map_err(cas_read_error)
     }
 
@@ -252,7 +252,7 @@ impl NativeScmReader<'_> {
             for entry in entries {
                 let object = StoreObjectId::FileManifest(entry.id.clone());
                 if catalog
-                    .admitted_with(&admissions, &object, self.positive)
+                    .admitted(&admissions, &object, self.positive)
                     .map_err(cas_read_error)?
                 {
                     admitted.insert(file.clone(), entry.id);
@@ -340,7 +340,7 @@ impl NativeScmReader<'_> {
                     }
                     let object = StoreObjectId::ChunkRaw(chunk.clone());
                     if catalog
-                        .admitted_with(&admissions, &object, self.positive)
+                        .admitted(&admissions, &object, self.positive)
                         .map_err(cas_read_error)?
                     {
                         ids.insert(chunk);

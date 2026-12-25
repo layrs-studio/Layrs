@@ -1,203 +1,225 @@
-//! The relational form of Trees, Steps, Views and history records, which the
-//! Store keeps only in packs: the audit writes it into its temporary tables
-//! and checks references and roots over it in SQL.
+//! The metadata rows by themselves: the entities against their payloads, the
+//! replay receipts, and what rows say of each other. What they say of records
+//! is judged with the records (`references.rs`).
+use super::*;
+use crate::scm_v1::entity_tables::{
+    EntityTable, LAYERS, MARKERS, RELEASE_PUBLICATIONS, RELEASES, SPACES, WORKTREES,
+};
+use crate::scm_v1::write_batch::{self, ApplyBatchReceipt};
+use FsckFindingCode::{CrossSpaceReference, CurrentReferenceInvalid, SqliteIntegrityFailure};
+use layrs_core::scm::{Layer, Marker, Release, ReleasePublication, Space, Worktree};
 
-use layrs_core::scm::RepositoryView;
-use layrs_store::scm::{CanonicalObject, CanonicalProduct, EntityRecord, Result, StoreError};
-use rusqlite::{Connection, params};
+/// The largest payload an entity row may have to be read.
+const MAX_ENTITY_PAYLOAD_BYTES: u64 = 16 * 1024 * 1024;
 
-use crate::scm_v1::repository::{enum_name, run, sql_backend};
+/// The longest receipt key and receipt the schema allows.
+const MAX_RECEIPT_KEY_BYTES: u64 = 256;
+const MAX_RECEIPT_BYTES: u64 = 50;
 
-/// The edges and rows of one object.
-pub(super) fn insert_object(connection: &Connection, object: &CanonicalObject) -> Result<()> {
-    match object {
-        CanonicalObject::Tree(v) => {
-            for (i, e) in v.entries().iter().enumerate() {
-                let target = e.target();
-                let id = target
-                    .tree_id()
-                    .map(ToString::to_string)
-                    .or_else(|| target.conflict_id().map(ToString::to_string))
-                    .or_else(|| target.symlink_id().map(ToString::to_string))
-                    .or_else(|| target.tombstone_id().map(ToString::to_string));
-                if let Some(id) = id {
-                    edge(connection, v.id().as_str(), "tree_entry", i, &id)?;
+type Decode = fn(&str) -> Result<serde_json::Value, serde_json::Error>;
+
+const ENTITIES: &[(EntityTable, Decode)] = &[
+    (SPACES, decode::<Space>),
+    (LAYERS, decode::<Layer>),
+    (WORKTREES, decode::<Worktree>),
+    (MARKERS, decode::<Marker>),
+    (RELEASES, decode::<Release>),
+    (RELEASE_PUBLICATIONS, decode::<ReleasePublication>),
+];
+
+/// A payload as Core reads it, all its invariants checked.
+fn decode<T>(payload: &str) -> Result<serde_json::Value, serde_json::Error>
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    serde_json::to_value(serde_json::from_str::<T>(payload)?)
+}
+
+/// Rows that name one of another Space or Store: (each one's id, why).
+const FOREIGN_ROWS: &[(&str, &str)] = &[
+    (
+        "SELECT p.layer_id FROM layer_parents p
+           JOIN layers c ON c.layer_id=p.layer_id
+           JOIN layers a ON a.layer_id=p.parent_layer_id
+         WHERE c.space_id<>a.space_id",
+        "Layer parent belongs to another Space",
+    ),
+    (
+        "SELECT worktree_id FROM worktrees
+         WHERE json_extract(payload_json,'$.storeId') IS NOT (SELECT store_id FROM meta)",
+        "Worktree references another Store identity",
+    ),
+    (
+        "SELECT p.release_publication_id FROM release_publications p
+           JOIN releases r ON r.release_id=p.release_id
+         WHERE p.space_id<>r.space_id",
+        "ReleasePublication references a Release from another Space",
+    ),
+];
+
+/// Spaces with a current View and no Operation head, or the reverse.
+const HALF_CURRENT_SPACES: &str = "
+    SELECT space_id FROM current_repository_views
+     WHERE space_id NOT IN (SELECT space_id FROM operation_heads)
+    UNION
+    SELECT space_id FROM operation_heads
+     WHERE space_id NOT IN (SELECT space_id FROM current_repository_views)";
+
+impl Context<'_> {
+    pub(super) fn check_entities(&mut self) -> Checked {
+        let connection = self.connection;
+        for (table, decode) in ENTITIES {
+            let (name, id_column) = (table.name, table.id_column);
+            let mut statement = connection.prepare(&format!(
+                "SELECT {id_column}, length(CAST(payload_json AS BLOB)) FROM {name}
+                 ORDER BY {id_column}"
+            ))?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let (id, length): (String, u64) = (row.get(0)?, row.get(1)?);
+                self.report.checked_rows += 1;
+                if length > MAX_ENTITY_PAYLOAD_BYTES {
+                    let message = format!("the payload of {name} {id} is too large to be read");
+                    return Err(self.stop(message));
                 }
+                self.check_entity(table, *decode, &id)?;
             }
         }
-        CanonicalObject::Step(v) => {
-            run(
-                connection,
-                "INSERT OR IGNORE INTO steps(step_id,root_tree_id,parent_count) VALUES(?1,?2,?3)",
-                params![
-                    v.id().as_str(),
-                    v.root_tree_id().as_str(),
-                    v.parent_step_ids().len()
-                ],
-            )?;
-            for (i, p) in v.parent_step_ids().iter().enumerate() {
-                run(
-                    connection,
-                    "INSERT OR IGNORE INTO step_parents(step_id,parent_step_id,ordinal) VALUES(?1,?2,?3)",
-                    params![v.id().as_str(), p.as_str(), i],
-                )?;
-                edge(connection, v.id().as_str(), "step_parent", i, p.as_str())?;
+        Ok(())
+    }
+
+    fn check_entity(&mut self, table: &EntityTable, decode: Decode, id: &str) -> Checked {
+        let Some(row) = table.read(self.connection, id)? else {
+            return Ok(());
+        };
+        let value = match decode(&row.payload) {
+            Ok(value) => value,
+            // No rebuild action: the columns can be rebuilt only from a payload
+            // that Core accepts.
+            Err(error) => {
+                let message = format!("{}: payload rejected by Core: {error}", table.name);
+                self.finding(
+                    FsckFinding::new(FsckFindingCode::ProjectionDivergence, message).entity(id),
+                );
+                return Ok(());
             }
-            edge(
-                connection,
-                v.id().as_str(),
-                "step_tree",
-                0,
-                v.root_tree_id().as_str(),
-            )?;
+        };
+        let canonical =
+            canonical_json(&value).map_err(|error| FsckError::Native(error.to_string()))?;
+        if canonical != row.payload.as_bytes() {
+            self.projection_divergence(table.name, id, "payload_json is not exact JCS");
         }
-        CanonicalObject::RepositoryView(v) => insert_view_rows(connection, v)?,
-        CanonicalObject::Product(v) => insert_product_edges(connection, v)?,
-        _ => {}
-    }
-    Ok(())
-}
-
-fn insert_product_edges(connection: &Connection, value: &CanonicalProduct) -> Result<()> {
-    for (index, dependency) in value.direct_dependencies().iter().enumerate() {
-        edge(
-            connection,
-            value.id().as_str(),
-            "product_dependency",
-            index,
-            dependency.as_str(),
-        )?;
-    }
-    Ok(())
-}
-
-fn insert_view_rows(c: &Connection, v: &RepositoryView) -> Result<()> {
-    run(
-        c,
-        "INSERT OR IGNORE INTO repository_views(repository_view_id,space_id) VALUES(?1,?2)",
-        params![v.id().as_str(), v.space_id().as_str()],
-    )?;
-    let mut edge_ordinal = 0_usize;
-    for h in v.layer_heads() {
-        for (i, s) in h.step_ids().iter().enumerate() {
-            run(
-                c,
-                "INSERT OR IGNORE INTO repository_view_layer_heads(repository_view_id,layer_id,step_id,ordinal) VALUES(?1,?2,?3,?4)",
-                params![v.id().as_str(), h.layer_id().as_str(), s.as_str(), i],
-            )?;
-            edge(c, v.id().as_str(), "view_step", edge_ordinal, s.as_str())?;
-            edge_ordinal += 1;
+        if let Some(divergence) = table.divergence(id, &row, &value) {
+            self.projection_divergence(table.name, id, &divergence);
         }
+        Ok(())
     }
-    for (i, m) in v.marker_ids().iter().enumerate() {
-        run(
-            c,
-            "INSERT OR IGNORE INTO repository_view_markers(repository_view_id,marker_id,ordinal) VALUES(?1,?2,?3)",
-            params![v.id().as_str(), m.as_str(), i],
-        )?;
-    }
-    for (i, r) in v.release_ids().iter().enumerate() {
-        run(
-            c,
-            "INSERT OR IGNORE INTO repository_view_releases(repository_view_id,release_id,ordinal) VALUES(?1,?2,?3)",
-            params![v.id().as_str(), r.as_str(), i],
-        )?;
-    }
-    for (i, w) in v.worktrees().iter().enumerate() {
-        run(
-            c,
-            "INSERT OR IGNORE INTO repository_view_worktrees(repository_view_id,worktree_id,active_layer_id,base_step_id,materialized_tree_id,status,ordinal) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                v.id().as_str(),
-                w.worktree_id().as_str(),
-                w.active_layer_id().map(|x| x.as_str()),
-                w.base_step_id().map(|x| x.as_str()),
-                w.materialized_tree_id().map(|x| x.as_str()),
-                enum_name(w.status())?,
-                i
-            ],
-        )?;
-    }
-    Ok(())
-}
 
-/// The rows of one Operation or StepObservation.
-pub(super) fn insert_history(c: &Connection, record: &EntityRecord) -> Result<()> {
-    match record {
-        EntityRecord::Operation(v) => {
-            run(
-                c,
-                "INSERT OR IGNORE INTO operations(operation_id,space_id,resulting_view_id,operation_kind,actor_id,device_id) VALUES(?1,?2,?3,?4,?5,?6)",
-                params![
-                    v.id().as_str(),
-                    v.space_id().as_str(),
-                    v.resulting_view_id().as_str(),
-                    enum_name(v.kind())?,
-                    v.actor_id().map(|x| x.as_str()),
-                    v.device_id().map(|x| x.as_str())
-                ],
-            )?;
-            for (i, p) in v.parent_operation_ids().iter().enumerate() {
-                run(
-                    c,
-                    "INSERT OR IGNORE INTO operation_parents(operation_id,parent_operation_id,ordinal) VALUES(?1,?2,?3)",
-                    params![v.id().as_str(), p.as_str(), i],
-                )?;
-            }
-            for (i, r) in v.rewrite_map().iter().enumerate() {
-                run(
-                    c,
-                    "INSERT OR IGNORE INTO operation_rewrites(operation_id,old_step_id,ordinal) VALUES(?1,?2,?3)",
-                    params![v.id().as_str(), r.old_step_id().as_str(), i],
-                )?;
-                for (j, n) in r.new_step_ids().iter().enumerate() {
-                    run(
-                        c,
-                        "INSERT OR IGNORE INTO operation_rewrite_targets(operation_id,old_step_id,new_step_id,ordinal) VALUES(?1,?2,?3,?4)",
-                        params![v.id().as_str(), r.old_step_id().as_str(), n.as_str(), j],
-                    )?;
-                }
-            }
-        }
-        EntityRecord::StepObservation(v) => {
-            run(
-                c,
-                "INSERT OR IGNORE INTO step_observations(observation_id,step_id,space_id,operation_id,worktree_id,actor_id,device_id) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![
-                    v.id().as_str(),
-                    v.step_id().as_str(),
-                    v.space_id().map(|x| x.as_str()),
-                    v.operation_id().map(|x| x.as_str()),
-                    v.worktree_id().map(|x| x.as_str()),
-                    v.actor_id().map(|x| x.as_str()),
-                    v.device_id().map(|x| x.as_str())
-                ],
-            )?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn edge(c: &Connection, s: &str, k: &str, i: usize, t: &str) -> Result<()> {
-    let inserted = run(
-        c,
-        "INSERT OR IGNORE INTO object_edges(source_object_id,target_object_id,edge_kind,ordinal) VALUES(?1,?2,?3,?4)",
-        params![s, t, k, i],
-    )?;
-    if inserted == 0 {
-        // An existing edge must have this very target.
-        let existing: String = c
-            .prepare_cached(
-                "SELECT target_object_id FROM object_edges WHERE source_object_id=?1 AND edge_kind=?2 AND ordinal=?3",
+    /// What `table` repeats of `id` is not what its source says.
+    pub(super) fn projection_divergence(&mut self, table: &str, id: &str, reason: &str) {
+        self.finding(
+            FsckFinding::new(
+                FsckFindingCode::ProjectionDivergence,
+                format!("{table}: {reason}"),
             )
-            .and_then(|mut statement| statement.query_row(params![s, k, i], |row| row.get(0)))
-            .map_err(sql_backend)?;
-        if existing != t {
-            return Err(StoreError::Corruption {
-                message: format!("object edge {s}:{k}[{i}] points to {existing}, expected {t}"),
+            .entity(id),
+        );
+        let actions = &mut self.report.projection_rebuild_plan.actions;
+        if actions.len() < self.max_findings {
+            actions.push(ProjectionAction {
+                table: table.to_owned(),
+                entity_id: id.to_owned(),
+                reason: reason.to_owned(),
             });
         }
     }
-    Ok(())
+
+    /// Every replay receipt, decoded as a replay would: its key is one
+    /// transaction id's only encoding, and its tag binds it to that id and to
+    /// the request digest beside it. A key or a receipt longer than the schema
+    /// allows is not loaded.
+    pub(super) fn check_receipts(&mut self) -> Checked {
+        let connection = self.connection;
+        let mut statement = connection.prepare(
+            "SELECT length(transaction_key),
+                    CASE WHEN length(transaction_key) <= ?1 THEN transaction_key END,
+                    request_digest,
+                    CASE WHEN length(receipt) <= ?2 THEN receipt END
+             FROM applied_transactions",
+        )?;
+        let mut rows = statement.query([MAX_RECEIPT_KEY_BYTES, MAX_RECEIPT_BYTES])?;
+        while let Some(row) = rows.next()? {
+            self.report.checked_rows += 1;
+            let key: Option<Vec<u8>> = row.get(1)?;
+            let transaction = key.as_deref().and_then(write_batch::receipt_transaction);
+            let Some(transaction) = transaction else {
+                let shown = key.as_deref().map_or_else(
+                    || format!("of {} bytes", row.get_unwrap::<_, i64>(0)),
+                    crate::scm_v1::cas::hex,
+                );
+                self.finding(FsckFinding::new(
+                    SqliteIntegrityFailure,
+                    format!("receipt key {shown} is not a transaction id's one encoding"),
+                ));
+                continue;
+            };
+            let digest: Vec<u8> = row.get(2)?;
+            let receipt: Option<Vec<u8>> = row.get(3)?;
+            let decoded = receipt.ok_or_else(|| "receipt is too long".to_owned());
+            let decoded = decoded.and_then(|receipt| {
+                let digest = write_batch::request_digest_text(&digest);
+                ApplyBatchReceipt::from_bytes(&transaction, &digest, &receipt)
+            });
+            if let Err(reason) = decoded {
+                self.finding(
+                    FsckFinding::new(SqliteIntegrityFailure, format!("replay receipt: {reason}"))
+                        .entity(transaction),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_row_links(&mut self) -> Checked {
+        let connection = self.connection;
+        for (sql, reason) in FOREIGN_ROWS {
+            for id in strings(connection, sql)? {
+                self.finding(FsckFinding::new(CrossSpaceReference, *reason).entity(id));
+            }
+        }
+        for space in strings(connection, HALF_CURRENT_SPACES)? {
+            self.finding(
+                FsckFinding::new(
+                    CurrentReferenceInvalid,
+                    "current View and Operation heads must coexist",
+                )
+                .entity(space),
+            );
+        }
+        let mut statement = connection.prepare(
+            "SELECT space_id, updated_by_transaction_id FROM current_repository_views
+             UNION SELECT space_id, updated_by_transaction_id FROM operation_heads",
+        )?;
+        let mut receipt = connection.prepare(
+            "SELECT EXISTS(SELECT 1 FROM applied_transactions WHERE transaction_key=?1)",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let (space, transaction): (String, String) = (row.get(0)?, row.get(1)?);
+            let key = write_batch::receipt_key(&transaction);
+            if !receipt.query_row([key], |row| row.get::<_, bool>(0))? {
+                let message =
+                    format!("reference generation cites missing transaction {transaction}");
+                self.finding(FsckFinding::new(CurrentReferenceInvalid, message).entity(space));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn strings(connection: &Connection, sql: &str) -> rusqlite::Result<Vec<String>> {
+    connection
+        .prepare(sql)?
+        .query_map([], |row| row.get(0))?
+        .collect()
 }

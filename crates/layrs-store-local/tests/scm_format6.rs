@@ -1168,10 +1168,10 @@ fn uuid_transaction_keys_take_17_bytes() {
     );
 }
 
-/// A replay decodes the stored receipt; another
-/// request digest is a replay mismatch even when the receipt does not decode; a
-/// receipt that does not decode exactly, or disagrees with the batch, is
-/// corruption.
+/// A replay decodes the stored receipt; another request digest is a replay
+/// mismatch even when the receipt does not decode; a receipt that does not
+/// decode exactly, or disagrees with the batch, is corruption, which fsck
+/// reports too.
 #[test]
 fn replays_decode_the_receipt_and_refuse_damaged_ones() {
     let root = TestRoot::new("compact-receipt");
@@ -1267,6 +1267,15 @@ fn replays_decode_the_receipt_and_refuse_damaged_ones() {
             .unwrap_err()
             .code(),
         "corruption"
+    );
+    let report = fsck_existing(&root.0, FsckOptions::default()).unwrap();
+    assert!(
+        report.findings.iter().any(|finding| {
+            finding.code == FsckFindingCode::SqliteIntegrityFailure
+                && finding.entity_id.as_deref() == Some(moved.as_str())
+        }),
+        "{:#?}",
+        report.findings
     );
 }
 
@@ -2147,15 +2156,13 @@ fn trees_are_stored_binary_and_reused() {
     assert_fsck_clean(&root.0);
 }
 
-/// Budgets charge a binary Tree's expanded size. A Tree of 20,000 entries
-/// sharing a 200-byte prefix is under 1 MB binary and about 7 MB canonical:
-/// fsck with a 4 MiB budget stops in its audit before decoding it, where it
-/// charged only the binary bytes before.
+/// What a healthy Store holds never stops its inspection, however few findings
+/// may be reported: here a Tree of 20,000 long names, 7 MB once decoded.
 #[test]
-fn fsck_charges_a_binary_tree_its_expanded_size() {
-    let root = TestRoot::new("tree-expanded");
-    create(&root.0, "tree-expanded");
-    let (lane, batch) = Lane::begin("tree-expanded", &[]);
+fn a_healthy_store_is_checked_to_the_end() {
+    let root = TestRoot::new("large-healthy");
+    create(&root.0, "large-healthy");
+    let (lane, batch) = Lane::begin("large-healthy", &[]);
     let mut repository = NativeScmRepository::new(&root.0);
     repository.apply_batch(&batch).unwrap();
     // Every entry names one File the batch carries too.
@@ -2175,36 +2182,17 @@ fn fsck_charges_a_binary_tree_its_expanded_size() {
     objects.push(CanonicalObject::Tree(tree));
     repository
         .apply_batch(&carrying(
-            "tree-expanded-big",
+            "large-healthy-tree",
             lane.space.id(),
             objects,
             true,
         ))
         .unwrap();
     drop(repository);
-    assert_fsck_clean(&root.0);
     let report = fsck_existing(&root.0, FsckOptions { max_findings: 1 }).unwrap();
-    assert!(report.is_truncated(), "{:#?}", report.findings);
-    assert!(
-        report
-            .findings
-            .iter()
-            .any(|finding| finding.message.contains("pack envelopes")),
-        "{:#?}",
-        report.findings
-    );
-    // With 8 MiB, the audit's charge fits; the logical pass charges the
-    // expanded size again and stops there.
-    let report = fsck_existing(&root.0, FsckOptions { max_findings: 2 }).unwrap();
-    assert!(report.is_truncated(), "{:#?}", report.findings);
-    assert!(
-        report
-            .findings
-            .iter()
-            .any(|finding| finding.message.contains("CAS object")),
-        "{:#?}",
-        report.findings
-    );
+    assert!(report.is_clean(), "{:#?}", report.findings);
+    // No Step holds the Tree, nor the manifest and chunk of its File.
+    assert_eq!(report.gc_reachability.unreachable_count, 3);
 }
 
 /// Fsck sizes and reads a binary Tree through its sound copy when the first one
@@ -2266,88 +2254,6 @@ fn fsck_reads_a_binary_tree_through_its_sound_copy() {
             "only the damaged copy is reported for the Tree: {finding:#?}"
         );
     }
-}
-
-/// Fsck charges the expansion of every copy a read may decode. The first copy
-/// of a Tree is forged (its shared control-character prefix rewritten as ASCII,
-/// the block recompressed to its length and its stored checksum recomputed): it
-/// decodes as another, smaller Tree, so a read decodes it and then the sound
-/// copy. With 8 MiB the audit fits and the logical pass must stop; charging the
-/// forged copy alone would let it decode the sound one past its budget.
-#[test]
-fn fsck_charges_every_copy_a_read_may_decode() {
-    let root = TestRoot::new("tree-forged-copy");
-    create(&root.0, "tree-forged-copy");
-    let (lane, batch) = Lane::begin("tree-forged-copy", &[]);
-    let mut repository = NativeScmRepository::new(&root.0);
-    repository.apply_batch(&batch).unwrap();
-    let shared = file("shared.txt", b"shared", Recipe::Fixed);
-    let prefix = "\u{1}".repeat(200);
-    let entries = (0..3_000)
-        .map(|n| {
-            TreeEntry::new(
-                RepoPathComponent::parse(format!("{prefix}{n:05}")).unwrap(),
-                TreeEntryTarget::file(shared.manifest.file_id().clone()),
-                false,
-            )
-        })
-        .collect();
-    let tree = Tree::new(entries).unwrap();
-    let mut objects = file_objects(std::slice::from_ref(&shared));
-    objects.push(CanonicalObject::Tree(tree.clone()));
-    repository
-        .apply_batch(&carrying(
-            "tree-forged-one",
-            lane.space.id(),
-            objects,
-            false,
-        ))
-        .unwrap();
-    drop(repository);
-    // Forge the copy: the 200 control bytes of the first name become `p`.
-    let mut forged = false;
-    for name in registered_packs(&root.0) {
-        let path = root.0.join("objects/packs").join(&name);
-        let mut image = fs::read(&path).unwrap();
-        // The first name, whole: its length's varint ends in a 0x01 too.
-        let from = [vec![1_u8; 200], b"00000".to_vec()].concat();
-        if replace_block(&mut image, |raw| {
-            let Some(found) = raw.windows(from.len()).position(|w| w == from) else {
-                return false;
-            };
-            raw[found..found + 200].fill(b'p');
-            true
-        }) {
-            fs::write(&path, &image).unwrap();
-            forged = true;
-            break;
-        }
-    }
-    assert!(forged);
-    forget_loaded_packs();
-    // The writer finds the copy is not this Tree and stores a sound one.
-    let mut repository = NativeScmRepository::new(&root.0);
-    repository
-        .apply_batch(&carrying(
-            "tree-forged-two",
-            lane.space.id(),
-            vec![CanonicalObject::Tree(tree.clone())],
-            false,
-        ))
-        .unwrap();
-    assert_eq!(repository.get_tree(tree.id()).unwrap(), Some(tree));
-    drop(repository);
-    forget_loaded_packs();
-    let report = fsck_existing(&root.0, FsckOptions { max_findings: 2 }).unwrap();
-    assert!(report.is_truncated(), "{:#?}", report.findings);
-    assert!(
-        report
-            .findings
-            .iter()
-            .any(|finding| finding.message.contains("CAS object")),
-        "{:#?}",
-        report.findings
-    );
 }
 
 /// History records are never admitted; fsck reports a bitmap that admits one.
@@ -2516,43 +2422,6 @@ fn beside_a_lost_pack_fsck_reports_only_the_pack() {
             report.findings
         );
     }
-}
-
-/// The admission projection is charged to fsck's budget as it is expanded: a
-/// small budget stops there, truncated, before any check.
-#[test]
-fn fsck_stops_the_admission_projection_at_its_budget() {
-    let root = TestRoot::new("projection-budget");
-    create(&root.0, "projection-budget");
-    let mut files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
-    let (mut lane, batch) = Lane::begin("projection-budget", &files);
-    let mut repository = NativeScmRepository::new(&root.0);
-    repository.apply_batch(&batch).unwrap();
-    // Each capture admits a Tree, a Step and a View: past 64 rows.
-    for index in 0..30 {
-        let added = file(
-            &format!("f{index}.txt"),
-            format!("{index}").as_bytes(),
-            Recipe::Fixed,
-        );
-        let carried = file_objects(std::slice::from_ref(&added));
-        files.push(added);
-        repository
-            .apply_batch(&lane.capture(&files, carried))
-            .unwrap();
-    }
-    drop(repository);
-    assert_fsck_clean(&root.0);
-    let report = fsck_existing(&root.0, FsckOptions { max_findings: 1 }).unwrap();
-    assert!(report.is_truncated(), "{:#?}", report.findings);
-    assert_eq!(
-        report
-            .findings
-            .iter()
-            .map(|finding| finding.code)
-            .collect::<Vec<_>>(),
-        [FsckFindingCode::WorkBudgetExceeded]
-    );
 }
 
 /// A record whose pack is lost and that another Space carries again is

@@ -101,24 +101,19 @@ impl LoadedPack {
     /// The identity and form of each logical ordinal of this pack.
     fn logical_keys(&self) -> CasResult<Vec<(LogicalKey, Identity)>> {
         let index = &self.index;
-        let chunk = pack::kind_code(StoreObjectKind::ChunkRaw);
-        let manifest = pack::kind_code(StoreObjectKind::FileManifest);
         let mut keys = Vec::with_capacity(usize::try_from(index.logical_count()).unwrap_or(0));
         for ordinal in 0..index.explicit_count() {
-            let (code, id, _) = index
-                .explicit(ordinal)
-                .ok_or_else(|| pack::pack_corruption(&self.path, "pack record vanished"))?;
-            keys.push((LogicalKey::Explicit(code, *id), (code, *id)));
+            let identity = self.identity(ordinal as u64)?;
+            keys.push((LogicalKey::Explicit(identity.0, identity.1), identity));
         }
-        for file in 0..index.files.len() {
-            let record = index.files[file];
+        for (file, record) in index.files.iter().enumerate() {
             keys.push((
                 LogicalKey::ChunkAlias(record.file_id),
-                (chunk, record.chunk_id),
+                self.identity(index.chunk_alias_ordinal(file))?,
             ));
             keys.push((
                 LogicalKey::ManifestAlias(record.file_id),
-                (manifest, self.alias_manifest_digest(file)?),
+                self.identity(index.manifest_alias_ordinal(file))?,
             ));
         }
         Ok(keys)

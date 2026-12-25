@@ -28,277 +28,144 @@ impl LoadedPack {
     }
 }
 
-/// One physical copy an audit checked: a pack record or a loose object.
+/// What an audit read, verified at its own place.
 #[derive(Debug)]
-pub(crate) struct AuditedCopy {
-    pub(crate) path: PathBuf,
-    /// The object id (for a file record: its chunk), or the pack itself.
-    pub(crate) object: String,
-    pub(crate) message_prefix: String,
-    pub(crate) result: CasResult<()>,
-    /// The whole registered pack is unreadable (its records unnamed).
-    pub(crate) pack_level: bool,
-    /// One block failed its registered hash: reported for the block, not
-    /// counted as a copy.
-    pub(crate) block_level: bool,
+pub(crate) enum Audited {
+    /// A registered pack that cannot be read: its records are unnamed.
+    Pack(CasError),
+    /// A block that fails its registered hash. Its history records fail with
+    /// it; its content records are judged by their ids.
+    Block(u32, CasError),
+    /// A copy of an object: the object, or none for a chunk, which is hashed
+    /// and dropped.
+    Object {
+        code: u8,
+        digest: [u8; 32],
+        result: CasResult<Option<CanonicalObject>>,
+    },
+    /// A file record: the File, its one chunk, and the manifest it stands for
+    /// unless that does not rebuild.
+    File {
+        file: [u8; 32],
+        chunk: [u8; 32],
+        manifest: Option<[u8; 32]>,
+        result: CasResult<()>,
+    },
+    /// A history record, in its canonical form.
+    History {
+        code: u8,
+        key: [u8; 32],
+        sequence: u64,
+        space: Option<String>,
+        result: CasResult<Vec<u8>>,
+    },
 }
 
-/// An audit's next step: the bytes it is about to read and decode (so the
-/// auditor authorizes them first, against its budgets), or a copy checked.
-#[derive(Debug)]
-pub(crate) enum AuditEvent {
-    /// One pack block: its records' canonical bytes split into envelope
-    /// (decoded) and chunk (hashed) bytes, from the validated index.
-    Block {
-        envelope_bytes: u64,
-        chunk_bytes: u64,
-    },
-    /// One registered loose object of `bytes` canonical bytes.
-    Loose {
-        envelope: bool,
-        bytes: u64,
-    },
-    Copy(AuditedCopy),
+impl Audited {
+    /// The error of what failed, and the name a message gives it.
+    pub(crate) fn failure(&self) -> Option<(String, &CasError)> {
+        let digest = pack::digest_text;
+        match self {
+            Self::Pack(error) | Self::Block(_, error) => Some((String::new(), error)),
+            Self::Object {
+                digest: id, result, ..
+            } => result
+                .as_ref()
+                .err()
+                .map(|error| (format!("{}: ", digest(id)), error)),
+            Self::File { file, result, .. } => result
+                .as_ref()
+                .err()
+                .map(|error| (format!("file {}: ", digest(file)), error)),
+            Self::History { key, result, .. } => result
+                .as_ref()
+                .err()
+                .map(|error| (format!("history:{}: ", digest(key)), error)),
+        }
+    }
 }
 
 impl NativeCas {
-    /// Scrub of the registered packs (`audit_registered`; loose files are
-    /// walked by `scrub` itself).
+    /// Scrub of the registered packs (loose files are walked by `scrub`
+    /// itself).
     pub(super) fn scrub_registered(
         &self,
         catalog: &RegisteredCatalog,
         report: &mut CasScrubReport,
     ) {
-        catalog.audit_registered(self, false, |event| {
-            let AuditEvent::Copy(copy) = event else {
-                return true;
-            };
-            if !copy.block_level {
+        catalog.audit_packs(self, |path, audited| {
+            if !matches!(audited, Audited::Block(..)) {
                 report.checked_objects += 1;
             }
-            if let Err(error) = copy.result {
+            if let Some((name, error)) = audited.failure() {
                 report.issues.push(CasScrubIssue {
-                    path: copy.path,
+                    path: path.to_path_buf(),
                     code: error.code(),
-                    message: format!("{}{error}", copy.message_prefix),
+                    message: format!("{name}{error}"),
                 });
             }
-            true
         });
     }
 }
 
 impl RegisteredCatalog {
-    /// Verifies every registered physical copy at its own place, never
-    /// through the lookup by id (a sound copy elsewhere cannot hide a
-    /// damaged one), from the metadata on disk now (never the process
-    /// cache): each registered pack's metadata against its registered digest
-    /// and entry count, then every block decompressed and every record
-    /// verified; with `loose`, every registered loose object. A damaged
-    /// block names every record whose index entry points into it; an
-    /// unreadable pack is one copy (its records are then named by
-    /// reachability, as `git fsck` does). Unregistered pack files are not
-    /// present and are not checked. `visit` returns `false` to stop.
-    pub(crate) fn audit_registered(
-        &self,
-        cas: &NativeCas,
-        loose: bool,
-        mut event: impl FnMut(AuditEvent) -> bool,
-    ) {
-        let unreadable = |path: PathBuf, name: &OsStr, error: CasError| {
-            AuditEvent::Copy(AuditedCopy {
-                path,
-                object: name.to_string_lossy().into_owned(),
-                message_prefix: String::new(),
-                result: Err(error),
-                pack_level: true,
-                block_level: false,
-            })
-        };
+    /// Verifies every copy of the registered packs at its own place, never
+    /// through the lookup by id (a sound copy elsewhere cannot hide a damaged
+    /// one), from the metadata on disk now (never the process cache): each
+    /// pack's index against its registered digest and entry count, then every
+    /// block decompressed and every record verified, one block held at a time.
+    /// Unreadable packs come first, so that a report cut short names them.
+    /// Unregistered pack files are not present and are not checked.
+    pub(crate) fn audit_packs(&self, cas: &NativeCas, mut visit: impl FnMut(&Path, Audited)) {
+        let mut readable = Vec::with_capacity(self.rows.len());
         for row in &self.rows {
-            let path = row.location(cas);
-            // An audit catalog already holds this pack's fresh metadata (or
-            // why it is unreadable); any other catalog is reread now.
-            let loaded = if self.fresh {
-                match self.packs.iter().find(|pack| pack.seq == row.seq) {
-                    Some(pack) => Ok(Arc::clone(&pack.pack)),
-                    None => Err(self
-                        .damaged
-                        .iter()
-                        .find(|(seq, _)| *seq == row.seq)
-                        .map(|(_, error)| error.clone())
-                        .unwrap_or_else(|| {
-                            pack::pack_corruption(&path, "registered pack is unreadable")
-                        })),
-                }
-            } else {
-                row.load(cas, &PacksDirectory::default(), true)
-                    .and_then(|pack| {
-                        check_registration(&pack, &row.name, &row.digest, row.entries)
-                            .map(|()| pack)
-                    })
-            };
-            let loaded = match loaded {
-                Ok(loaded) => loaded,
-                Err(error) => {
-                    if !event(unreadable(path, &row.name, error)) {
-                        return;
-                    }
-                    continue;
-                }
-            };
-            let mut blocks = AuditedBlocks::open(cas, &loaded);
-            for (block, records) in loaded.index.records_by_block().into_iter().enumerate() {
-                let (mut envelope_bytes, mut chunk_bytes) = (0_u64, 0_u64);
-                for record in &records {
-                    match record {
-                        pack::RecordRef::Explicit(ordinal) => {
-                            if let Some((kind, _, location)) = loaded.index.explicit(*ordinal) {
-                                let length = u64::from(location.length);
-                                if kind == pack::kind_code(StoreObjectKind::ChunkRaw) {
-                                    chunk_bytes += length;
-                                } else {
-                                    envelope_bytes += length;
-                                }
-                            }
-                        }
-                        pack::RecordRef::File(file) => {
-                            chunk_bytes += u64::from(loaded.index.files[*file].location.length);
-                        }
-                    }
-                }
-                if !event(AuditEvent::Block {
-                    envelope_bytes,
-                    chunk_bytes,
-                }) {
-                    return;
-                }
-                let raw = blocks.read(block as u32);
-                // The block against its registered hash, which commits to
-                // its history records' bytes. A failure is reported once for
-                // the block and fails its history records; its content
-                // records are still checked against their ids.
-                let hash = match &raw {
-                    Ok(raw) => {
-                        pack::check_block_hash(&loaded.index, block as u32, raw, &loaded.path)
-                    }
-                    Err(_) => Ok(()),
-                };
-                if let Err(error) = &hash {
-                    let copy = AuditedCopy {
-                        path: loaded.path.clone(),
-                        object: format!("block {block}"),
-                        message_prefix: String::new(),
-                        result: Err(error.clone()),
-                        pack_level: false,
-                        block_level: true,
-                    };
-                    if !event(AuditEvent::Copy(copy)) {
-                        return;
-                    }
-                }
-                for record in records {
-                    // A delta is rebuilt and a binary record expands when
-                    // decoded: the auditor authorizes each first. History
-                    // records are decoded and charged by fsck's history visit,
-                    // not here.
-                    let mut authorized = |envelope_bytes: u64| {
-                        envelope_bytes == 0
-                            || event(AuditEvent::Block {
-                                envelope_bytes,
-                                chunk_bytes: 0,
-                            })
-                    };
-                    if !authorized(blocks.rebuild_cost(record, block as u32)) {
-                        return;
-                    }
-                    let body = raw
-                        .as_ref()
-                        .map_err(Clone::clone)
-                        .and_then(|raw| blocks.body(raw, record));
-                    let expansion = body
-                        .as_ref()
-                        .map_or(0, |body| content_expansion(&loaded, record, body));
-                    if !authorized(expansion) {
-                        return;
-                    }
-                    let (object, name, result) = scrub_record(&loaded, record, body, hash.as_ref());
-                    let copy = AuditedCopy {
-                        path: loaded.path.clone(),
-                        object,
-                        message_prefix: format!("{name}: "),
-                        result,
-                        pack_level: false,
-                        block_level: false,
-                    };
-                    if !event(AuditEvent::Copy(copy)) {
-                        return;
-                    }
-                }
+            match self.audited_pack(cas, row) {
+                Ok(loaded) => readable.push(loaded),
+                Err(error) => visit(&row.location(cas), Audited::Pack(error)),
             }
         }
-        if !loose {
-            return;
+        for loaded in readable {
+            audit_pack(cas, &loaded, &mut visit);
         }
+    }
+
+    /// An audit catalog already holds a pack's fresh index (or why it is
+    /// unreadable); any other catalog is reread now.
+    fn audited_pack(&self, cas: &NativeCas, row: &RegisteredRow) -> CasResult<Arc<LoadedPack>> {
+        if !self.fresh {
+            let loaded = row.load(cas, &PacksDirectory::default(), true)?;
+            check_registration(&loaded, &row.name, &row.digest, row.entries)?;
+            return Ok(loaded);
+        }
+        if let Some(registered) = self.packs.iter().find(|pack| pack.seq == row.seq) {
+            return Ok(Arc::clone(&registered.pack));
+        }
+        let known = self.damaged.iter().find(|(seq, _)| *seq == row.seq);
+        Err(known.map_or_else(
+            || pack::pack_corruption(&row.location(cas), "registered pack is unreadable"),
+            |(_, error)| error.clone(),
+        ))
+    }
+
+    /// Verifies every registered loose object at its own place.
+    pub(crate) fn audit_loose(&self, cas: &NativeCas, mut visit: impl FnMut(&Path, Audited)) {
         for (digest, entry) in &self.loose {
-            let chunk = entry.kind == pack::kind_code(StoreObjectKind::ChunkRaw);
-            if !event(AuditEvent::Loose {
-                envelope: !chunk,
-                bytes: entry.byte_length,
-            }) {
-                return;
-            }
-            let audited = pack::kind_of_code(entry.kind)
+            let named = pack::kind_of_code(entry.kind)
                 .ok_or_else(|| pack::pack_corruption(&self_path(), "loose object kind"))
                 .and_then(|kind| pack::object_id_of(kind, digest))
-                .and_then(|id| {
-                    let path = cas.object_path(&id)?;
-                    let missing = |error| match error {
-                        CasError::NotFound { .. } => {
-                            corruption(&id, "registered loose object is missing")
-                        }
-                        other => other,
-                    };
-                    // A chunk is streamed and hashed, never held whole.
-                    let length = match &id {
-                        StoreObjectId::ChunkRaw(_) => {
-                            cas.stream_loose_chunk(&id, &mut |_| {}).map_err(missing)
-                        }
-                        _ => cas
-                            .read_loose(&id)
-                            .map_err(missing)
-                            .and_then(|object| Ok(encode_object(&object)?.len() as u64)),
-                    };
-                    let result = length.and_then(|length| {
-                        if length == entry.byte_length {
-                            Ok(())
-                        } else {
-                            Err(corruption(&id, "loose object length differs from its row"))
-                        }
-                    });
-                    Ok((id.to_string(), path, result))
-                });
-            let copy = match audited {
-                Ok((object, path, result)) => AuditedCopy {
-                    path,
-                    message_prefix: format!("{object}: "),
-                    object,
-                    result,
-                    pack_level: false,
-                    block_level: false,
-                },
-                Err(error) => AuditedCopy {
-                    path: self_path(),
-                    object: pack::digest_text(digest),
-                    message_prefix: String::new(),
-                    result: Err(error),
-                    pack_level: false,
-                    block_level: false,
-                },
+                .and_then(|id| Ok((cas.object_path(&id)?, id)));
+            let (path, result) = match named {
+                Ok((path, id)) => (path, read_loose_copy(cas, &id, entry.byte_length)),
+                Err(error) => (self_path(), Err(error)),
             };
-            if !event(AuditEvent::Copy(copy)) {
-                return;
-            }
+            visit(
+                &path,
+                Audited::Object {
+                    code: entry.kind,
+                    digest: *digest,
+                    result,
+                },
+            );
         }
     }
 
@@ -341,17 +208,17 @@ impl RegisteredCatalog {
         Ok(problems)
     }
 
-    /// Whether an unreadable registered pack may hold a manifest of `file`
-    /// (its keys row does not exclude it): `false` on a sound catalog.
-    pub(crate) fn file_may_be_unreadable(&self, file: &FileId) -> bool {
-        self.unknown_to(|| Ok(file_keys(file)))
+    /// Whether an unreadable registered pack may hold the record of `code` and
+    /// `digest`, or for `FILE_KIND` a manifest of that File: its keys row does
+    /// not exclude it. `false` on a sound catalog.
+    pub(crate) fn may_hold_unreadably(&self, code: u8, digest: &[u8; 32]) -> bool {
+        let keys = || match pack::kind_of_code(code) {
+            Some(kind) => object_keys(&pack::object_id_of(kind, digest)?),
+            None if code == FILE_KIND => Ok(file_keys(&FileId::from_digest_bytes(digest))),
+            None => Ok(vec![super::keys::explicit_key(code, digest)]),
+        };
+        self.unknown_to(keys)
             .map_or(true, |unknown| unknown.is_some())
-    }
-
-    /// Whether an unreadable registered pack may hold `id` (its keys row
-    /// does not exclude it): `false` on a sound catalog.
-    pub(crate) fn may_hold_unreadably(&self, id: &StoreObjectId) -> CasResult<bool> {
-        Ok(self.unknown_to(|| object_keys(id))?.is_some())
     }
 
     /// Where the registered pack `seq` is.
@@ -361,13 +228,116 @@ impl RegisteredCatalog {
             .find(|row| row.seq == seq)
             .map_or_else(|| cas.objects_dir.join(PACKS_DIR), |row| row.location(cas))
     }
+}
 
-    /// The registered packs that cannot be read, with their paths.
-    pub(crate) fn unreadable_packs(&self, cas: &NativeCas) -> Vec<(PathBuf, CasError)> {
-        self.damaged
-            .iter()
-            .map(|(seq, error)| (self.registered_path(cas, *seq), error.clone()))
-            .collect()
+/// A registered loose object, of the `length` its row gives; a chunk is
+/// streamed and hashed, never held whole.
+fn read_loose_copy(
+    cas: &NativeCas,
+    id: &StoreObjectId,
+    length: u64,
+) -> CasResult<Option<CanonicalObject>> {
+    let read = match id {
+        StoreObjectId::ChunkRaw(_) => cas
+            .stream_loose_chunk(id, &mut |_| {})
+            .map(|length| (length, None)),
+        _ => cas
+            .read_loose(id)
+            .and_then(|object| Ok((encode_object(&object)?.len() as u64, Some(object)))),
+    };
+    let (actual, object) = read.map_err(|error| match error {
+        CasError::NotFound { .. } => corruption(id, "registered loose object is missing"),
+        other => other,
+    })?;
+    if actual != length {
+        return Err(corruption(id, "loose object length differs from its row"));
+    }
+    Ok(object)
+}
+
+fn audit_pack(cas: &NativeCas, loaded: &LoadedPack, visit: &mut impl FnMut(&Path, Audited)) {
+    let path = &loaded.path;
+    let mut blocks = AuditedBlocks::open(cas, loaded);
+    for (block, records) in loaded.index.records_by_block().into_iter().enumerate() {
+        let block = block as u32;
+        let raw = blocks.read(block);
+        let hash = match &raw {
+            Ok(raw) => pack::check_block_hash(&loaded.index, block, raw, path),
+            Err(_) => Ok(()),
+        };
+        if let Err(error) = &hash {
+            visit(path, Audited::Block(block, error.clone()));
+        }
+        for record in records {
+            let body = raw
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|raw| blocks.body(raw, record));
+            visit(path, audit_record(loaded, record, body, &hash));
+        }
+    }
+}
+
+/// One pack record verified, from its body and whether its block has its
+/// registered `hash`.
+fn audit_record(
+    loaded: &LoadedPack,
+    record: pack::RecordRef,
+    body: CasResult<Cow<'_, [u8]>>,
+    hash: &CasResult<()>,
+) -> Audited {
+    let ordinal = match record {
+        pack::RecordRef::Explicit(ordinal) => ordinal,
+        pack::RecordRef::File(file) => return audit_file(loaded, file, body),
+    };
+    let (code, digest) = match loaded.explicit(ordinal) {
+        Ok((code, digest, _)) => (code, *digest),
+        Err(error) => return Audited::Pack(error),
+    };
+    if let Some(entry) = loaded.index.history_entry(ordinal) {
+        return Audited::History {
+            code,
+            key: digest,
+            sequence: entry.sequence,
+            space: loaded.index.space_of(entry).map(str::to_owned),
+            result: hash
+                .clone()
+                .and(body)
+                .and_then(|body| history_canonical(&body, &loaded.path)),
+        };
+    }
+    let result = body.and_then(|body| {
+        let kind = pack::kind_of_code(code)
+            .ok_or_else(|| pack::pack_corruption(&loaded.path, "unknown record kind"))?;
+        let object = validate_pack_record(&pack::object_id_of(kind, &digest)?, &body)?;
+        Ok(Some(object).filter(|object| !matches!(object, CanonicalObject::ChunkRaw(_))))
+    });
+    Audited::Object {
+        code,
+        digest,
+        result,
+    }
+}
+
+fn audit_file(loaded: &LoadedPack, file: usize, body: CasResult<Cow<'_, [u8]>>) -> Audited {
+    let record = loaded.index.files[file];
+    let manifest = loaded.alias_manifest_digest(file);
+    let result = body.and_then(|body| {
+        let (file_id, chunk_id) = loaded.alias_ids(file)?;
+        validate_file_record_chunk(chunk_id, &body, record.recipe)?;
+        if FileId::from_bytes(&body) != file_id {
+            return Err(pack::pack_corruption(
+                &loaded.path,
+                "file record bytes differ from its FileId",
+            ));
+        }
+        manifest.clone().map(|_| ())
+    });
+    Audited::File {
+        file: record.file_id,
+        chunk: record.chunk_id,
+        manifest: manifest.ok(),
+        result,
     }
 }
 
@@ -422,108 +392,6 @@ impl<'a> AuditedBlocks<'a> {
                 let location = loaded.index.files[file].location;
                 pack::record_body(raw, location, FILE_KIND, &loaded.path).map(Cow::Borrowed)
             }
-        }
-    }
-
-    /// The bytes `body` reads and rebuilds for `record` beside its own
-    /// `block`: none unless it is a delta.
-    fn rebuild_cost(&self, record: pack::RecordRef, block: u32) -> u64 {
-        let index = &self.loaded.index;
-        let base = match record {
-            pack::RecordRef::Explicit(ordinal) => index.delta_base(ordinal),
-            pack::RecordRef::File(_) => None,
-        };
-        let Some((_, _, base)) = base.and_then(|base| index.explicit(base)) else {
-            return 0;
-        };
-        let held = self.base.as_ref().map(|(held, _)| *held);
-        let read = if base.block == block || held == Some(base.block) {
-            0
-        } else {
-            index.blocks[base.block as usize].raw_len
-        };
-        u64::from(read) + u64::from(base.length)
-    }
-}
-
-/// How much a content record's binary `body` grows when decoded: 0 for any
-/// other record, and for a body that does not walk.
-fn content_expansion(loaded: &LoadedPack, record: pack::RecordRef, body: &[u8]) -> u64 {
-    let pack::RecordRef::Explicit(ordinal) = record else {
-        return 0;
-    };
-    let Some((code, digest, _)) = loaded.index.explicit(ordinal) else {
-        return 0;
-    };
-    if pack::record_codec(code) != pack::CODEC_BINARY || pack::is_history_code(code) {
-        return 0;
-    }
-    let own = pack::kind_of_code(code)
-        .and_then(|kind| pack::object_id_of(kind, digest).ok())
-        .map(|id| id.to_string());
-    binary_expanded_len(code, own.as_deref(), body)
-        .map_or(0, |expanded| expanded.saturating_sub(body.len() as u64))
-}
-
-/// (object id, display name, verification) of one pack record, from its body.
-fn scrub_record(
-    loaded: &LoadedPack,
-    record: pack::RecordRef,
-    body: CasResult<Cow<'_, [u8]>>,
-    hash: Result<&(), &CasError>,
-) -> (String, String, CasResult<()>) {
-    match record {
-        pack::RecordRef::Explicit(ordinal) => {
-            let Some((kind, digest, _)) = loaded.index.explicit(ordinal) else {
-                return (
-                    "pack entry".into(),
-                    "pack entry".into(),
-                    Err(pack::pack_corruption(&loaded.path, "entry vanished")),
-                );
-            };
-            // Its block was checked against its registered hash by the
-            // caller; its id, key and canonical bytes are checked by fsck's
-            // history projection.
-            if pack::is_history_code(kind) {
-                let name = format!("history:{}", pack::digest_text(digest));
-                let checked = hash.map_err(Clone::clone).and(body.map(|_| ()));
-                return (name.clone(), name, checked);
-            }
-            let Some(object_kind) = pack::kind_of_code(kind) else {
-                return (
-                    "pack entry".into(),
-                    "pack entry".into(),
-                    Err(pack::pack_corruption(&loaded.path, "unknown kind")),
-                );
-            };
-            let id = match pack::object_id_of(object_kind, digest) {
-                Ok(id) => id,
-                Err(error) => return ("pack entry".into(), "pack entry".into(), Err(error)),
-            };
-            let checked = body.and_then(|body| validate_pack_record(&id, &body).map(|_| ()));
-            (id.to_string(), id.to_string(), checked)
-        }
-        pack::RecordRef::File(file) => {
-            let file_record = loaded.index.files[file];
-            let name = pack::digest_text(&file_record.file_id);
-            let chunk = StoreObjectId::ChunkRaw(
-                ChunkId::parse(pack::digest_text(&file_record.chunk_id))
-                    .unwrap_or_else(|_| unreachable!("a 32-byte digest is a ChunkId")),
-            )
-            .to_string();
-            let checked = (|| {
-                let body = body?;
-                let (file_id, chunk_id) = loaded.alias_ids(file)?;
-                validate_file_record_chunk(chunk_id, &body, file_record.recipe)?;
-                if FileId::from_bytes(&body) != file_id {
-                    return Err(pack::pack_corruption(
-                        &loaded.path,
-                        "file record bytes differ from its FileId",
-                    ));
-                }
-                loaded.alias_manifest_digest(file).map(|_| ())
-            })();
-            (chunk, format!("file {name}"), checked)
         }
     }
 }
