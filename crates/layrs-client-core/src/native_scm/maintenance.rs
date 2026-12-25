@@ -16,53 +16,58 @@ pub const MAINTENANCE_COMMAND: &str = "__layrs-maintenance";
 /// The most passes one maintenance run makes: each consolidates one group.
 const MAX_PASSES: usize = 8;
 
-/// What maintenance passes did: the last outcome, the pack files
-/// consolidated in all, and the failure that ended them after some did.
+/// What maintenance passes did together: every pack file they consolidated, or
+/// why there was none, and the failure that ended them after some did.
 pub struct MaintenancePasses {
-    pub last: MaintenanceOutcome,
-    pub consolidated: usize,
+    pub outcome: MaintenanceOutcome,
     pub failure: Option<String>,
+}
+impl MaintenancePasses {
+    /// Whether they retired pack files, which cached projections may name.
+    pub fn consolidated(&self) -> bool {
+        matches!(self.outcome, MaintenanceOutcome::Consolidated { .. })
+    }
 }
 
 /// Passes over the Store at `store_root` while they consolidate (or a
-/// candidate moved meanwhile), at most `MAX_PASSES`; `explicit` passes first
-/// consolidate every pack into one.
+/// candidate moved meanwhile), at most `MAX_PASSES`; `explicit` ones first
+/// consolidate every pack into one while their decompressed total stays small
+/// (`maintain_explicit`).
 pub fn run_maintenance_passes(
     store_root: &Path,
     explicit: bool,
 ) -> Result<MaintenancePasses, String> {
     let mut consolidated = 0;
     let mut last = MaintenanceOutcome::NothingToDo;
+    let mut failure = None;
     for _ in 0..MAX_PASSES {
         let pass = if explicit {
             maintain_explicit(store_root)
         } else {
             maintain(store_root)
         };
-        last = match pass {
-            Ok(outcome) => outcome,
+        match pass {
+            Ok(MaintenanceOutcome::Consolidated { packs }) => consolidated += packs,
+            Ok(outcome) => {
+                last = outcome;
+                if !matches!(outcome, MaintenanceOutcome::Abandoned) {
+                    break;
+                }
+            }
             // What earlier passes consolidated stays done; the failure is
             // recorded by the Store and reported.
             Err(error) if consolidated > 0 => {
-                return Ok(MaintenancePasses {
-                    last,
-                    consolidated,
-                    failure: Some(error),
-                });
+                failure = Some(error);
+                break;
             }
             Err(error) => return Err(error),
-        };
-        match last {
-            MaintenanceOutcome::Consolidated { packs } => consolidated += packs,
-            MaintenanceOutcome::Abandoned => {}
-            MaintenanceOutcome::Busy | MaintenanceOutcome::NothingToDo => break,
         }
     }
-    Ok(MaintenancePasses {
-        last,
-        consolidated,
-        failure: None,
-    })
+    let outcome = match consolidated {
+        0 => last,
+        packs => MaintenanceOutcome::Consolidated { packs },
+    };
+    Ok(MaintenancePasses { outcome, failure })
 }
 
 /// Starts, detached, a maintenance run on each Store a batch of this process
@@ -131,7 +136,7 @@ pub fn run_detached_maintenance(args: &[String]) -> i32 {
     };
     let root = Path::new(root);
     let passes = run_maintenance_passes(root, false);
-    let consolidated = passes.as_ref().map_or(0, |passes| passes.consolidated);
+    let consolidated = passes.as_ref().is_ok_and(MaintenancePasses::consolidated);
     let code = match passes {
         Ok(MaintenancePasses { failure: None, .. }) => 0,
         Ok(_) | Err(_) => 1,
@@ -141,7 +146,7 @@ pub fn run_detached_maintenance(args: &[String]) -> i32 {
     // recorded by the Store). The kept projections are read again only once a
     // pass retired packs they may name files in.
     if let Ok(ProjectionTrim::Trimmed { bases, .. }) = trim_projections(root) {
-        if consolidated > 0 {
+        if consolidated {
             warm_step_projections(root, &bases);
         }
     }

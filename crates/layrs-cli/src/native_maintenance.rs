@@ -11,7 +11,7 @@ use std::path::Path;
 /// files batches leave out, building outside the Store lock.
 pub(super) fn maintain(store_root: &Path) -> Result<Rendered, CliError> {
     let passes = run_maintenance_passes(store_root, true);
-    let consolidated = passes.as_ref().map_or(0, |passes| passes.consolidated);
+    let consolidated = passes.as_ref().is_ok_and(MaintenancePasses::consolidated);
     // The cached projections no Worktree or Room stands on are
     // removed, and once a pass retired packs the others may name files in,
     // they are read again so the next command finds them (best effort,
@@ -19,7 +19,7 @@ pub(super) fn maintain(store_root: &Path) -> Result<Rendered, CliError> {
     let projections = match trim_projections(store_root) {
         Ok(ProjectionTrim::NoCache) => None,
         Ok(ProjectionTrim::Trimmed { removed, bases }) => {
-            if consolidated > 0 {
+            if consolidated {
                 warm_step_projections(store_root, &bases);
             }
             Some(serde_json::json!({ "status": "trimmed", "removed": removed }))
@@ -50,55 +50,40 @@ pub(super) fn maintain(store_root: &Path) -> Result<Rendered, CliError> {
         Some(line) => format!("{human}\n{line}"),
         None => human,
     };
-    let MaintenancePasses {
-        last: outcome,
-        consolidated,
-        failure,
-    } = passes.map_err(|error| CliError::runtime(with_rewrite(error)))?;
-    let with_data = |mut data: serde_json::Value| {
-        data["metadata"] = rewrite_data.clone();
-        if let Some(projections) = &projections {
-            data["projections"] = projections.clone();
-        }
-        data
-    };
-    if consolidated > 0 {
-        let packs = if consolidated == 1 { "pack" } else { "packs" };
-        let mut human = format!("Consolidated {consolidated} {packs}.");
-        if let Some(failure) = &failure {
-            human.push_str(&format!("\nA later pass failed: {failure}"));
-        }
-        return Ok(Rendered {
-            human: with_rewrite(human),
-            data: with_data(serde_json::json!({
-                "status": "consolidated",
-                "packs": consolidated,
-                "warning": failure,
-            })),
-        });
-    }
-    let (human, status, packs) = match outcome {
+    let MaintenancePasses { outcome, failure } =
+        passes.map_err(|error| CliError::runtime(with_rewrite(error)))?;
+    let nothing = |status| serde_json::json!({ "status": status, "packs": 0 });
+    let (human, mut data) = match outcome {
         MaintenanceOutcome::Busy => (
             "Busy: another maintenance pass or a long command holds the Store. Run it again."
                 .to_owned(),
-            "busy",
-            0,
+            nothing("busy"),
         ),
-        MaintenanceOutcome::NothingToDo => ("Nothing to consolidate.".to_owned(), "nothingToDo", 0),
+        MaintenanceOutcome::NothingToDo => {
+            ("Nothing to consolidate.".to_owned(), nothing("nothingToDo"))
+        }
         MaintenanceOutcome::Abandoned => (
             "Pack files changed during maintenance; nothing published. Run it again.".to_owned(),
-            "abandoned",
-            0,
+            nothing("abandoned"),
         ),
-        MaintenanceOutcome::Consolidated { packs } => (
-            format!("Consolidated {packs} packs into one."),
-            "consolidated",
-            packs,
-        ),
+        MaintenanceOutcome::Consolidated { packs } => {
+            let noun = if packs == 1 { "pack" } else { "packs" };
+            let mut human = format!("Consolidated {packs} {noun}.");
+            if let Some(failure) = &failure {
+                human.push_str(&format!("\nA later pass failed: {failure}"));
+            }
+            let status = "consolidated";
+            let data = serde_json::json!({ "status": status, "packs": packs, "warning": failure });
+            (human, data)
+        }
     };
+    data["metadata"] = rewrite_data;
+    if let Some(projections) = projections {
+        data["projections"] = projections;
+    }
     Ok(Rendered {
         human: with_rewrite(human),
-        data: with_data(serde_json::json!({ "status": status, "packs": packs })),
+        data,
     })
 }
 
