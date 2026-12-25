@@ -206,95 +206,14 @@ impl PgCatalogStore {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         uploads: &[&CompleteUploadRequest],
     ) -> V3StoreResult<PlanBinding> {
-        let actor = &uploads[0].actor;
-        let object_ids: Vec<_> = uploads
-            .iter()
-            .map(|u| u.descriptor.object_id.as_str())
-            .collect();
-        let descriptor_digests = uploads
-            .iter()
-            .map(|u| {
-                Ok(super::super::capability::digest_json(
-                    "layrs.sync.v3/descriptor",
-                    &u.descriptor,
-                )?
-                .to_string())
-            })
-            .collect::<V3StoreResult<Vec<_>>>()?;
-        let token_digests: Vec<_> = uploads
-            .iter()
-            .map(|u| token_digest(&u.capability_token))
-            .collect();
-        let now = uploads
-            .iter()
-            .map(|u| i64_from_u64(u.now_unix_seconds))
-            .collect::<V3StoreResult<Vec<_>>>()?;
-        let bindings = sqlx::query(
-            r#"
-            SELECT u.ordinal,
-                   p.status AS principal_status,
-                   s.lifecycle_state,
-                   s.authorization_epoch,
-                   s.current_policy_set_id,
-                   d.store_id AS expected_store_id,
-                   op.expires_at > to_timestamp(u.now) AS unexpired,
-                   uc.expires_at > to_timestamp(u.now) AS capability_unexpired,
-                   op.expires_at = uc.expires_at AS expiry_matches,
-                   op.plan_state,
-                   opi.object_kind,
-                   opi.canonical_byte_length,
-                   opi.encoded_byte_length,
-                   opi.compression,
-                   wm.state AS membership_state
-            FROM object_plans op
-            CROSS JOIN UNNEST($7::TEXT[],$8::TEXT[],$9::TEXT[],$10::BIGINT[])
-                WITH ORDINALITY AS u(object_id,descriptor_digest,token_digest,now,ordinal)
-            JOIN object_plan_items opi
-              ON opi.plan_id = op.plan_id
-             AND opi.object_id = u.object_id
-             AND opi.descriptor_digest = u.descriptor_digest
-             AND opi.disposition = 'missing'
-            JOIN upload_capabilities uc
-              ON uc.plan_id = op.plan_id
-             AND uc.item_ordinal = opi.ordinal
-             AND uc.object_id = opi.object_id
-             AND uc.token_digest = u.token_digest
-            JOIN spaces s ON s.space_id = op.space_id
-            JOIN workspaces w ON w.workspace_id = s.workspace_id
-            JOIN deployments d ON d.deployment_id = w.deployment_id
-            JOIN principals p ON p.principal_id = op.principal_id
-            JOIN workspace_memberships wm
-              ON wm.workspace_id = s.workspace_id
-             AND wm.principal_id = p.principal_id
-            WHERE op.plan_id = $1
-              AND op.space_id = $2
-              AND op.client_id = $3
-              AND op.request_id = $4
-              AND op.principal_id = $5
-              AND op.authorization_epoch = $6
-            ORDER BY u.ordinal
-            FOR UPDATE OF op, uc
-            "#,
-        )
-        .bind(actor.plan_id.as_str())
-        .bind(actor.space_id.as_str())
-        .bind(actor.client_id.as_str())
-        .bind(actor.request_id.as_str())
-        .bind(actor.principal_id.as_str())
-        .bind(i64_from_u64(actor.authorization_epoch)?)
-        .bind(&object_ids)
-        .bind(&descriptor_digests)
-        .bind(&token_digests)
-        .bind(&now)
-        .fetch_all(&mut **tx)
-        .await?;
+        let bindings = lock_capabilities(tx, uploads).await?;
         let bound = bindings.iter().map(|row| row.get::<i64, _>("ordinal"));
         if !bound.eq(1..=uploads.len() as i64) {
             return Err(V3StoreError::InvalidCapability);
         }
         for (upload, binding) in uploads.iter().zip(&bindings) {
             let epoch: i64 = binding.get("authorization_epoch");
-            if epoch != i64_from_u64(actor.authorization_epoch)? {
+            if epoch != i64_from_u64(upload.actor.authorization_epoch)? {
                 return Err(V3StoreError::AuthorizationEpochChanged);
             }
             if binding.get::<String, _>("principal_status") != "active"
@@ -310,7 +229,7 @@ impl PgCatalogStore {
             verify_stored_descriptor(binding, &upload.descriptor)?;
             self.repository.capabilities().verify_upload(
                 &upload.capability_token,
-                actor,
+                &upload.actor,
                 &upload.descriptor,
                 u64::try_from(epoch).map_err(|_| V3StoreError::InvalidCapability)?,
                 upload.now_unix_seconds,
@@ -322,6 +241,95 @@ impl PgCatalogStore {
             store_id: bindings[0].get("expected_store_id"),
         })
     }
+}
+
+/// One row for each of `uploads` that its plan expects, in their order: what
+/// binds its capability, all of it locked.
+async fn lock_capabilities(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    uploads: &[&CompleteUploadRequest],
+) -> V3StoreResult<Vec<sqlx::postgres::PgRow>> {
+    let actor = &uploads[0].actor;
+    let object_ids: Vec<_> = uploads
+        .iter()
+        .map(|u| u.descriptor.object_id.as_str())
+        .collect();
+    let descriptor_digests = uploads
+        .iter()
+        .map(|u| {
+            Ok(
+                super::super::capability::digest_json("layrs.sync.v3/descriptor", &u.descriptor)?
+                    .to_string(),
+            )
+        })
+        .collect::<V3StoreResult<Vec<_>>>()?;
+    let token_digests: Vec<_> = uploads
+        .iter()
+        .map(|u| token_digest(&u.capability_token))
+        .collect();
+    let now = uploads
+        .iter()
+        .map(|u| i64_from_u64(u.now_unix_seconds))
+        .collect::<V3StoreResult<Vec<_>>>()?;
+    Ok(sqlx::query(
+        r#"
+        SELECT u.ordinal,
+               p.status AS principal_status,
+               s.lifecycle_state,
+               s.authorization_epoch,
+               s.current_policy_set_id,
+               d.store_id AS expected_store_id,
+               op.expires_at > to_timestamp(u.now) AS unexpired,
+               uc.expires_at > to_timestamp(u.now) AS capability_unexpired,
+               op.expires_at = uc.expires_at AS expiry_matches,
+               op.plan_state,
+               opi.object_kind,
+               opi.canonical_byte_length,
+               opi.encoded_byte_length,
+               opi.compression,
+               wm.state AS membership_state
+        FROM object_plans op
+        CROSS JOIN UNNEST($7::TEXT[],$8::TEXT[],$9::TEXT[],$10::BIGINT[])
+            WITH ORDINALITY AS u(object_id,descriptor_digest,token_digest,now,ordinal)
+        JOIN object_plan_items opi
+          ON opi.plan_id = op.plan_id
+         AND opi.object_id = u.object_id
+         AND opi.descriptor_digest = u.descriptor_digest
+         AND opi.disposition = 'missing'
+        JOIN upload_capabilities uc
+          ON uc.plan_id = op.plan_id
+         AND uc.item_ordinal = opi.ordinal
+         AND uc.object_id = opi.object_id
+         AND uc.token_digest = u.token_digest
+        JOIN spaces s ON s.space_id = op.space_id
+        JOIN workspaces w ON w.workspace_id = s.workspace_id
+        JOIN deployments d ON d.deployment_id = w.deployment_id
+        JOIN principals p ON p.principal_id = op.principal_id
+        JOIN workspace_memberships wm
+          ON wm.workspace_id = s.workspace_id
+         AND wm.principal_id = p.principal_id
+        WHERE op.plan_id = $1
+          AND op.space_id = $2
+          AND op.client_id = $3
+          AND op.request_id = $4
+          AND op.principal_id = $5
+          AND op.authorization_epoch = $6
+        ORDER BY u.ordinal
+        FOR UPDATE OF op, uc
+        "#,
+    )
+    .bind(actor.plan_id.as_str())
+    .bind(actor.space_id.as_str())
+    .bind(actor.client_id.as_str())
+    .bind(actor.request_id.as_str())
+    .bind(actor.principal_id.as_str())
+    .bind(i64_from_u64(actor.authorization_epoch)?)
+    .bind(&object_ids)
+    .bind(&descriptor_digests)
+    .bind(&token_digests)
+    .bind(&now)
+    .fetch_all(&mut **tx)
+    .await?)
 }
 
 /// What the Space of a plan requires of its uploads.
