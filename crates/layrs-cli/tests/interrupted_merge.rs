@@ -38,11 +38,13 @@ fn a_weave_the_room_never_recorded_is_found_below_the_target_head() {
     run(&project, &["room", "drop", "side"], true);
 }
 
-/// A fast-forward killed part way leaves each path it writes as it was,
-/// missing, or already merged. Run again, it finishes, and still refuses to
-/// write over anything else.
+/// A fast-forward stopped part way leaves each path it writes missing or
+/// already merged. Run again, it finishes, and still refuses to write over
+/// anything else.
+#[cfg(unix)]
 #[test]
 fn a_fast_forward_killed_part_way_is_finished_by_the_next_one() {
+    use std::os::unix::fs::PermissionsExt;
     let root = TempDir::best_effort("interrupted-fast-forward");
     let project = root.directory("project");
     for (path, content) in [
@@ -51,6 +53,7 @@ fn a_fast_forward_killed_part_way_is_finished_by_the_next_one() {
         ("removed/file.txt", "base\n"),
         ("becomes-a-file/file.txt", "base\n"),
         ("becomes-a-folder", "base\n"),
+        ("locked/file.txt", "base\n"),
     ] {
         write(&project, path, content);
     }
@@ -71,18 +74,24 @@ fn a_fast_forward_killed_part_way_is_finished_by_the_next_one() {
         ("added/file.txt", "merged\n"),
         ("becomes-a-file", "merged\n"),
         ("becomes-a-folder/file.txt", "merged\n"),
+        ("locked/added.txt", "merged\n"),
     ];
     for (path, content) in merged {
         write(&room, path, content);
     }
     run(&room, &["room", "step"], true);
 
-    fs::remove_file(project.join("moved-aside.txt")).unwrap();
-    fs::remove_file(project.join("removed/file.txt")).unwrap();
-    fs::remove_file(project.join("becomes-a-folder")).unwrap();
-    fs::remove_dir_all(project.join("becomes-a-file")).unwrap();
-    write(&project, "becomes-a-file", "merged\n");
-    write(&project, "added/file.txt", "merged\n");
+    // It stops at the file it cannot create, the originals moved and the files
+    // before that one installed.
+    let lock = |mode| {
+        let locked = fs::Permissions::from_mode(mode);
+        fs::set_permissions(project.join("locked"), locked).unwrap();
+    };
+    lock(0o555);
+    run(&project, &["room", "merge", "side"], false);
+    lock(0o755);
+    assert_eq!(read(&project, "becomes-a-file"), "merged\n");
+    assert!(!project.join("moved-aside.txt").exists());
 
     write(&project, "untouched.txt", "the user's\n");
     let refused = run(&project, &["room", "merge", "side"], false);
@@ -100,6 +109,35 @@ fn a_fast_forward_killed_part_way_is_finished_by_the_next_one() {
     }
     assert!(!project.join("removed").exists());
     assert_eq!(run(&project, &["status"], true)["dirty"], false);
+    let left = fs::read_dir(project.join(".layrs/metadata/repair-backups")).unwrap();
+    assert_eq!(left.count(), 0);
+}
+
+/// A tracked file that is missing with no trace of an interrupted fast-forward
+/// was removed by the user: nothing brings it back.
+#[test]
+fn a_fast_forward_refuses_to_bring_back_a_removed_file() {
+    let root = TempDir::best_effort("fast-forward-over-a-removal");
+    let project = root.directory("project");
+    write(&project, "removed.txt", "base\n");
+    write(&project, "other.txt", "base\n");
+    run(&project, &["init", "Rooms"], true);
+    let room = root.join("room");
+    run(
+        &project,
+        &["room", "new", "side", "--physical", "--dir", text(&room)],
+        true,
+    );
+    write(&room, "removed.txt", "the Room's\n");
+    write(&room, "other.txt", "the Room's\n");
+    run(&room, &["room", "step"], true);
+
+    fs::remove_file(project.join("removed.txt")).unwrap();
+    let refused = run(&project, &["room", "merge", "side"], false);
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("overwritten: removed.txt."), "{message}");
+    assert!(!project.join("removed.txt").exists());
+    assert_eq!(read(&project, "other.txt"), "base\n");
 }
 
 fn write(root: &Path, path: &str, content: &str) {

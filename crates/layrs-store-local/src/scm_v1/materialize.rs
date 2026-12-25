@@ -153,7 +153,7 @@ pub fn apply_checkout(
         .and_then(|reader| reader.get_worktree(target.worktree_id))
         .map_err(error)?
         .ok_or_else(|| error("missing Worktree"))?;
-    let attempt = Attempt::next(&session, target.worktree_id, batch)?;
+    let attempt = Attempt::next(&store, &session, target.worktree_id, batch)?;
     drop(session_span);
 
     let change = {
@@ -246,12 +246,14 @@ impl CheckoutWrite<'_> {
         self.change.check_writable()?;
         let checkout = self.open_checkout()?;
         let root = Path::new(self.worktree.checkout_root());
-        let change = &mut self.change;
-        if change.prior.is_empty() && fresh::is_fresh(&checkout, root)? {
-            checkout_paths::validate_paths(change.paths.iter().copied(), cfg!(windows))?;
+        if self.change.prior.is_empty() && fresh::is_fresh(&checkout, root)? {
+            checkout_paths::validate_paths(self.change.paths.iter().copied(), cfg!(windows))?;
             return Ok(true);
         }
-        change.check_applicable(&checkout, root, self.faults.fast_forward().is_some())?;
+        attempt::put_stopped_originals_back(self, &checkout)?;
+        let fast_forward = self.faults.fast_forward().is_some();
+        self.change
+            .check_applicable(&checkout, root, fast_forward)?;
         Ok(false)
     }
 

@@ -408,8 +408,8 @@ fn a_stop_after_staging_leaves_no_journal_and_its_folder_is_swept() {
 }
 
 /// A direct write killed part way leaves its originals in a folder that no
-/// journal names. The Store holds them, so the folder goes too; an edit that no
-/// Step holds stays.
+/// journal names. The Store holds them, so the folder goes with its Room; an
+/// edit that no Step holds stays, a change of mode included.
 #[test]
 fn a_swept_folder_keeps_only_the_originals_no_step_holds() {
     let checkout = Checkout::new();
@@ -418,16 +418,36 @@ fn a_swept_folder_keeps_only_the_originals_no_step_holds() {
     fs::write(checkout.0.join("hello"), b"saved work").unwrap();
     workspace.capture().unwrap();
     let backups = workspace.store_root().join("metadata/repair-backups");
-    for (original, stays) in [("saved work", false), ("in no Step", true)] {
-        assert!(workspace
-            .restore_step_with_faults(marker.target_step_id(), None, &StopAfterStaging)
-            .is_err());
-        let left = backups.join(&attempts(&workspace)[0]);
-        fs::write(left.join("old-0"), original).unwrap();
-        workspace.recover().unwrap();
-        assert_eq!(left.exists(), stays, "{original}");
-        assert_eq!(left.join("old-0").exists(), stays, "{original}");
+    let mut edits = vec![
+        ("old-0", "saved work", false),
+        ("old-1", "in no Step", true),
+    ];
+    if cfg!(unix) {
+        // Tracked as executable, and no longer so.
+        edits.push(("old-2-x", "saved work", true));
     }
+    assert!(workspace
+        .restore_step_with_faults(marker.target_step_id(), None, &StopAfterStaging)
+        .is_err());
+    let left = backups.join(&attempts(&workspace)[0]);
+    for (name, original, _) in &edits {
+        fs::write(left.join(name), original).unwrap();
+    }
+    let sweep = || workspace.forget_staged_attempts(workspace.worktree_id().as_str());
+    workspace.recover().unwrap();
+    for (name, _, _) in &edits {
+        assert!(
+            left.join(name).exists(),
+            "{name}: the next write puts it back"
+        );
+    }
+    sweep().unwrap();
+    for (name, _, stays) in edits {
+        assert_eq!(left.join(name).exists(), stays, "{name}");
+        let _ = fs::remove_file(left.join(name));
+    }
+    sweep().unwrap();
+    assert!(!left.exists());
 }
 
 /// The index still names the File; its bytes in the Store are damaged.
@@ -454,7 +474,9 @@ fn a_swept_folder_keeps_the_last_sound_copy_of_a_file() {
     )
     .flip_stored_byte()
     .unwrap();
-    workspace.recover().unwrap();
+    workspace
+        .forget_staged_attempts(workspace.worktree_id().as_str())
+        .unwrap();
     assert_eq!(fs::read(original).unwrap(), b"saved work");
 }
 

@@ -9,9 +9,9 @@
 //! goes back, never over another entry. Once files are installed, a crash or a
 //! failure leaves the folder partly at the target while the Worktree's base has
 //! not moved: `status` shows those paths as changes, as after an interrupted
-//! git. The same fast-forward run again finishes it: a path that is missing, or
-//! already at the target, does not stop it. The originals held base content,
-//! which is in the Store: the next write sweeps the attempt folder.
+//! git. The next write puts back each original that nothing replaced; the same
+//! fast-forward run again leaves out the paths already at the target, and so
+//! finishes it.
 use super::attempt::AttemptFolder;
 use super::indexing::{PreparedIndex, Proven};
 use super::staging::Staged;
@@ -77,7 +77,11 @@ pub(super) fn apply(
         drop(staging::close_in_background(staged));
         outcome.map_err(io::Error::other)
     });
-    attempt.purge(false);
+    match &outcome {
+        Ok(_) => attempt.purge(false),
+        // An original that did not go back is there for the next write.
+        Err(_) => attempt.discard(),
+    }
     outcome
 }
 
@@ -107,9 +111,9 @@ impl<'w> DirectWrite<'w> {
 
     fn move_originals(&mut self) -> io::Result<()> {
         let change = &self.write.change;
-        for (index, path) in change.paths.iter().enumerate() {
+        for path in &change.paths {
             if let Some(content) = change.prior.get(path) {
-                self.move_original(path, format!("old-{index}"), content)?;
+                self.move_original(path, content)?;
             }
         }
         leaves::clear_obstructing_directories(
@@ -123,22 +127,29 @@ impl<'w> DirectWrite<'w> {
     fn move_original(
         &mut self,
         path: &'w str,
-        aside: String,
         content: &CheckoutProjectionContent,
     ) -> io::Result<()> {
+        let changed = || {
+            error(format!(
+                "{path} changed while this operation replaced it. {KEEP_THEM}"
+            ))
+        };
         self.checkout.verify_path_identity()?;
         let Some(original) = leaves::current(&self.checkout, path)? else {
-            return Ok(());
+            // Somebody else removed it, which is all this write may have to do.
+            return match self.write.change.next.get(path) {
+                None => Ok(()),
+                Some(_) => Err(changed()),
+            };
         };
+        let aside = attempt::original_name(path, content);
         if original.rename_to(&self.attempt.folder, aside.as_ref())? {
             return Err(error("an attempt folder entry already exists"));
         }
         drop(original);
         self.moved.push((aside.clone(), path));
         if !self.attempt.seal(aside, content, &mut || Ok(()))? {
-            return Err(error(format!(
-                "{path} changed while this operation replaced it. {KEEP_THEM}"
-            )));
+            return Err(changed());
         }
         Ok(())
     }
@@ -148,8 +159,6 @@ impl<'w> DirectWrite<'w> {
     /// original that is not back at its own path; one that could not go back at
     /// all stays in the attempt folder.
     fn put_originals_back(&mut self, failure: io::Error) -> io::Error {
-        // What stays aside is then the only copy.
-        self.attempt.sealed.clear();
         let mut beside = Vec::new();
         let mut kept = Vec::new();
         for (aside, path) in self.moved.iter().rev() {
@@ -177,20 +186,15 @@ impl<'w> DirectWrite<'w> {
     }
 
     /// Never over another entry: when the path was taken meanwhile, the
-    /// original is kept next to it as `<name>.layrs-kept-<ms>`, the name
+    /// original is kept next to it as `<path>.layrs-kept-<ms>`, the name
     /// returned.
     fn put_back(&self, aside: &str, path: &str) -> io::Result<Option<String>> {
-        // Its folders are made again if they were removed as obstructions.
-        let (parent, name) = self
-            .checkout
-            .components_to_parent_with(Path::new(path), false)?;
-        parent.verify_path_identity()?;
-        let original = self.attempt.folder.open_leaf(aside.as_ref())?;
-        if !original.rename_to(&parent, &name)? {
+        let back = |to: &str| attempt::put_back(&self.attempt.folder, aside, &self.checkout, to);
+        if back(path)? {
             return Ok(None);
         }
-        let kept = format!("{}.layrs-kept-{}", name.to_string_lossy(), now_ms()?);
-        if original.rename_to(&parent, kept.as_ref())? {
+        let kept = format!("{path}.layrs-kept-{}", now_ms()?);
+        if !back(&kept)? {
             return Err(error("a kept original's name is taken"));
         }
         Ok(Some(kept))

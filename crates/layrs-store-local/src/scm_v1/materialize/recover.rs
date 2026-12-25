@@ -14,7 +14,7 @@ pub fn recover_checkout(
 ) -> io::Result<usize> {
     let store = BoundStore::pin(target)?;
     let _checkout_lock = lock_checkout(&store.open()?, target.worktree_id)?;
-    attempt::sweep_worktree(&store, target.worktree_id);
+    let _ = attempt::discard_staged(&store, target.worktree_id);
     let Some((plan, lease)) = claim(&store, target.worktree_id, faults)? else {
         return Ok(0);
     };

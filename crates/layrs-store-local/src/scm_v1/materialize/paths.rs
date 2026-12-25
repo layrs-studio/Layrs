@@ -182,14 +182,14 @@ impl<'a> Change<'a> {
     /// and every new leaf is free. Any other path is never written: an edit
     /// there stays a working change.
     ///
-    /// A write that `may_resume` has no journal to say where an earlier run was
-    /// stopped. An original may then be missing, and a path that already holds
-    /// its new content is left out of the write.
+    /// A `fast_forward` may finish an earlier run that stopped part way: what
+    /// that one did at a path is no local change. A new content that is there
+    /// already is left out of the write.
     pub fn check_applicable(
         &mut self,
         checkout: &PinnedDirectory,
         root: &Path,
-        may_resume: bool,
+        fast_forward: bool,
     ) -> io::Result<()> {
         let mut written = Vec::new();
         let mut edited = Vec::new();
@@ -198,18 +198,13 @@ impl<'a> Change<'a> {
             let holds =
                 |content| leaves::matches_content(current.as_ref(), content, &mut || Ok(()));
             let (original, new) = (self.prior.get(path), self.next.get(path));
-            let replaceable = if current.is_some() {
-                holds(original)?
-            } else {
-                (original.is_none() || may_resume) && (new.is_none() || self.is_free(root, path)?)
-            };
-            if replaceable {
+            if holds(original)? && (original.is_some() || self.is_free(root, path)?) {
                 continue;
             }
-            if may_resume && new.is_some() && holds(new)? {
-                written.push(*path);
-            } else {
+            if !fast_forward || !holds(new)? {
                 edited.push(*path);
+            } else if new.is_some() {
+                written.push(*path);
             }
         }
         if !edited.is_empty() {
