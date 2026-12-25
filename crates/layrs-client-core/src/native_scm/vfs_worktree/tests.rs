@@ -116,6 +116,30 @@ fn accept_test_image(
     operation.id().clone()
 }
 
+/// The host's reply to a Room drop holds this list, whatever was ignored.
+#[test]
+fn the_ignored_files_reported_before_a_deletion_are_few_and_not_captured() {
+    use layrs_vfs::CaptureEvidence;
+    let kept_out = capture::KeptOut::default();
+    let ignores_all = kept_out.noting(Arc::new(|_: &str, _: bool| true));
+    for path in ["build", "tracked", "tracked-too"] {
+        assert!(ignores_all(path, true));
+    }
+    for n in 0..10_000 {
+        assert!(ignores_all(&format!("x-{n}.tmp"), false));
+    }
+    let walked = ["tracked/file", "tracked-too"].map(|path| {
+        let evidence = CaptureEvidence::NeedsHash {
+            base: None,
+            size: 1,
+        };
+        (RepoPath::parse(path).unwrap(), evidence)
+    });
+    let lost = kept_out.lost(&walked);
+    assert_eq!(lost.len(), 6);
+    assert_eq!(lost[..2], ["build", "x-0.tmp"]);
+}
+
 struct LegacyMount {
     parent: PathBuf,
     workspace: NativeWorkspace,

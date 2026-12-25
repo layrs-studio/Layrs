@@ -361,7 +361,7 @@ impl Scan<'_> {
 /// meets it (its own metadata-only walk, the attached control entry excepted):
 /// deleting the folder would lose it.
 #[derive(Clone, Default)]
-struct KeptOut(Arc<Mutex<BTreeSet<String>>>);
+pub(super) struct KeptOut(Arc<Mutex<BTreeSet<String>>>);
 
 impl KeptOut {
     fn paths(&self) -> MutexGuard<'_, BTreeSet<String>> {
@@ -370,7 +370,7 @@ impl KeptOut {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn noting(&self, filter: CaptureFilter) -> CaptureFilter {
+    pub(super) fn noting(&self, filter: CaptureFilter) -> CaptureFilter {
         let kept_out = self.clone();
         Arc::new(move |path: &str, directory: bool| {
             let skipped = filter(path, directory);
@@ -381,25 +381,25 @@ impl KeptOut {
         })
     }
 
-    /// What the filter named but the checkpoint walked anyway (tracked
-    /// content) is captured, hence not lost. Deletion evidence is not
+    /// The first ones a deletion would lose: enough to refuse it, in a reply
+    /// of bounded size. What the filter named but the checkpoint walked anyway
+    /// (tracked content) is captured, hence not lost. Deletion evidence is not
     /// content: a tracked file replaced by an ignored folder stays listed.
-    fn lost(&self, entries: &[Evidence]) -> Vec<String> {
-        let captured = |ignored: &str| {
-            entries.iter().any(|(path, evidence)| {
-                !matches!(evidence, CaptureEvidence::Deleted { .. })
-                    && path
-                        .as_str()
-                        .strip_prefix(ignored)
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-            })
+    pub(super) fn lost(&self, entries: &[Evidence]) -> Vec<String> {
+        const REPORTED: usize = 6;
+        let captured: BTreeSet<&str> = entries
+            .iter()
+            .filter(|(_, evidence)| !matches!(evidence, CaptureEvidence::Deleted { .. }))
+            .map(|(path, _)| path.as_str())
+            .collect();
+        let is_captured = |ignored: &str| {
+            let inside = format!("{ignored}/");
+            let first_inside = captured.range(inside.as_str()..).next();
+            captured.contains(ignored) || first_inside.is_some_and(|path| path.starts_with(&inside))
         };
         let paths = self.paths();
-        paths
-            .iter()
-            .filter(|ignored| !captured(ignored))
-            .cloned()
-            .collect()
+        let lost = paths.iter().filter(|ignored| !is_captured(ignored));
+        lost.take(REPORTED).cloned().collect()
     }
 }
 

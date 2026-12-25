@@ -155,8 +155,8 @@ pub struct VfsCaptureReport {
     pub active_operation_id: OperationId,
     pub changed: bool,
     pub counts: VfsCaptureCounts,
-    /// Verifying captures only: the entries `.layrsignore` kept out of the
-    /// capture, which deleting the folder would lose (ADR 0025).
+    /// Verifying captures only: the first entries `.layrsignore` kept out of
+    /// the capture, which deleting the folder would lose (ADR 0025).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ignored: Option<Vec<String>>,
 }
