@@ -1,6 +1,6 @@
 //! Immutable native policy admission. Policies are inert until an explicit root CAS.
+use super::transaction_plan::{Checked, refuse};
 use super::*;
-use bytes::Bytes;
 use layrs_core::scm::{ObjectId, SpaceId};
 use layrs_sync::v3::*;
 use sqlx::{Postgres, Transaction};
@@ -29,31 +29,6 @@ fn invalid() -> V3StoreError {
 fn bad(e: impl std::fmt::Display) -> V3StoreError {
     V3StoreError::CorruptObject(e.to_string())
 }
-async fn prepare_exact(
-    repository: &PgV3Repository,
-    kind: ObjectKind,
-    id: &ObjectId,
-    bytes: Vec<u8>,
-) -> V3StoreResult<PreparedCasObject> {
-    let descriptor = ObjectDescriptor {
-        kind,
-        object_id: id.clone(),
-        canonical_byte_len: bytes.len() as u64,
-        encoded_byte_len: bytes.len() as u64,
-        compression: Compression::Identity,
-    };
-    repository
-        .cas()
-        .put_if_absent(
-            &descriptor,
-            Box::pin(futures_util::stream::once(
-                async move { Ok(Bytes::from(bytes)) },
-            )),
-        )
-        .await?;
-    repository.cas().verify_existing(&descriptor).await
-}
-
 async fn object(
     repository: &PgV3Repository,
     space: &SpaceId,
@@ -188,11 +163,10 @@ pub(crate) async fn prepare(
         if bytes.len() > 1024 * 1024 || total > 8 * 1024 * 1024 {
             return Err(invalid());
         }
-        let prepared =
-            prepare_exact(repository, ObjectKind::Product, product.object_id(), bytes).await?;
-        if prepared.descriptor.object_id != *product.object_id() {
-            return Err(V3StoreError::IdentityMismatch);
-        }
+        let prepared = repository
+            .cas()
+            .store_canonical(ObjectKind::Product, product.object_id().clone(), bytes)
+            .await?;
         overlay.insert(product.object_id().clone(), product.clone());
         result.products.push((product.clone(), prepared));
     }
@@ -285,11 +259,10 @@ pub(crate) async fn prepare(
         if bytes.len() > 1024 * 1024 {
             return Err(invalid());
         }
-        let prepared =
-            prepare_exact(repository, ObjectKind::PolicySet, &set.policy_set_id, bytes).await?;
-        if prepared.descriptor.object_id != set.policy_set_id {
-            return Err(V3StoreError::IdentityMismatch);
-        }
+        let prepared = repository
+            .cas()
+            .store_canonical(ObjectKind::PolicySet, set.policy_set_id.clone(), bytes)
+            .await?;
         result.proposed = Some((set, prepared));
     }
     result
@@ -305,7 +278,7 @@ pub(crate) async fn recheck(
     tx: &mut Transaction<'_, Postgres>,
     space: &SpaceId,
     prepared: &PreparedPolicies,
-) -> V3StoreResult<Option<Rejection>> {
+) -> Checked {
     let logical: BTreeSet<_> = prepared
         .products
         .iter()
@@ -318,19 +291,19 @@ pub(crate) async fn recheck(
             .await?;
         let wrong: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM products WHERE logical_id=$1 AND (space_id<>$2 OR product_kind<>'policy'))").bind(id).bind(space.as_str()).fetch_one(&mut **tx).await?;
         if wrong {
-            return Ok(Some(super::transaction_plan::reject(
+            return Err(refuse(
                 RejectionCode::DuplicateIdentity,
                 "Policy logical identity belongs to another Space or kind",
-            )));
+            ));
         }
     }
     for id in &prepared.availability {
         let found: Option<String> = sqlx::query_scalar("SELECT a.object_id FROM space_object_availability a JOIN canonical_objects o USING(object_id) WHERE a.space_id=$1 AND a.object_id=$2 AND a.availability_state='available' AND o.verification_state='verified' FOR SHARE OF a,o").bind(space.as_str()).bind(id.as_str()).fetch_optional(&mut **tx).await?;
         if found.is_none() {
-            return Ok(Some(super::transaction_plan::reject(
+            return Err(refuse(
                 RejectionCode::MissingObject,
                 "Policy dependency became unavailable",
-            )));
+            ));
         }
     }
     for id in &prepared.predecessors {
@@ -340,36 +313,36 @@ pub(crate) async fn recheck(
         let found: Option<String> = sqlx::query_scalar("SELECT product_object_id FROM products WHERE space_id=$1 AND product_object_id=$2 AND product_kind='policy'")
             .bind(space.as_str()).bind(id.as_str()).fetch_optional(&mut **tx).await?;
         if found.is_none() {
-            return Ok(Some(super::transaction_plan::reject(
+            return Err(refuse(
                 RejectionCode::MissingObject,
                 "Policy predecessor is no longer admitted",
-            )));
+            ));
         }
     }
     let mut versions = BTreeMap::new();
     for (product, _) in &prepared.products {
         let ProductEnvelope::Policy { record, .. } = product else {
-            return Err(invalid());
+            return Err(invalid().into());
         };
         let key = (record.policy_id.clone(), record.version_id.clone());
         if versions
             .insert(key, product.object_id())
             .is_some_and(|old| old != product.object_id())
         {
-            return Ok(Some(super::transaction_plan::reject(
+            return Err(refuse(
                 RejectionCode::DuplicateIdentity,
                 "Policy version is bound to two immutable Products",
-            )));
+            ));
         }
         let conflict: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM products WHERE space_id=$1 AND product_kind='policy' AND logical_id=$2 AND product_object_id<>$3 AND canonical_envelope_jcs::jsonb->'record'->>'versionId'=$4)").bind(space.as_str()).bind(record.policy_id.as_str()).bind(product.object_id().as_str()).bind(record.version_id.as_str()).fetch_one(&mut **tx).await?;
         if conflict {
-            return Ok(Some(super::transaction_plan::reject(
+            return Err(refuse(
                 RejectionCode::DuplicateIdentity,
                 "Policy version already identifies another immutable Product",
-            )));
+            ));
         }
     }
-    Ok(None)
+    Ok(())
 }
 
 pub(crate) async fn install(

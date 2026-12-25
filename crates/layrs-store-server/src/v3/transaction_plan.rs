@@ -1,4 +1,5 @@
 //! Deterministic View transition independent of PostgreSQL and CAS.
+use super::{V3StoreError, V3StoreResult};
 use layrs_core::scm::{LayerHeadSet, LayerId, ObjectId, RepositoryView, StepId};
 use layrs_graph::scm::Ancestry;
 use layrs_sync::v3::{
@@ -6,6 +7,40 @@ use layrs_sync::v3::{
     Rejection, RejectionCode, RepositoryViewMutation, ViewOutcome,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Why a transaction ends early.
+#[derive(Debug)]
+pub(crate) enum Stop {
+    /// Its receipt says so to the client.
+    Refused(Rejection),
+    /// The request fails, without a receipt.
+    Failed(V3StoreError),
+}
+impl From<Rejection> for Stop {
+    fn from(rejection: Rejection) -> Self {
+        Self::Refused(rejection)
+    }
+}
+impl<E: Into<V3StoreError>> From<E> for Stop {
+    fn from(error: E) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+pub(crate) type Checked<T = ()> = Result<T, Stop>;
+
+/// A refusal is a decision about the transaction, not an error of the server.
+pub(crate) fn decided<T>(checked: Checked<T>) -> V3StoreResult<Result<T, Rejection>> {
+    match checked {
+        Ok(value) => Ok(Ok(value)),
+        Err(Stop::Refused(rejection)) => Ok(Err(rejection)),
+        Err(Stop::Failed(error)) => Err(error),
+    }
+}
+
+pub(crate) fn refuse(code: RejectionCode, message: &str) -> Stop {
+    reject(code, message).into()
+}
 
 pub(crate) fn reject(code: RejectionCode, message: impl Into<String>) -> Rejection {
     Rejection {

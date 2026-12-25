@@ -1,4 +1,5 @@
 use super::*;
+use crate::v3::transaction_plan::decided;
 use layrs_core::scm::{LayerId, ProofId, StepId};
 use layrs_sync::v3::*;
 use types::{invalid, validate_key};
@@ -43,14 +44,15 @@ impl PgCollaborationStore {
             divergence_created: false,
             decision_product_object_id: Nullable::null(),
         };
-        let rejection = super::gates::enforce(
+        let gates = super::gates::enforce(
             self.repository.cas().as_ref(),
             &mut tx,
             &authority,
             &[planned],
             &locked,
         )
-        .await?;
+        .await;
+        let rejection = decided(gates)?.err();
         let proof_rows=sqlx::query("SELECT r.proof_object_id,p.logical_id FROM layrs_collaboration.runs r JOIN products p ON p.product_object_id=r.proof_object_id WHERE r.space_id=$1 AND r.step_id=$2 AND r.policy_set_id=$3 AND r.authorization_epoch=$4 ORDER BY p.logical_id LIMIT 100").bind(space.as_str()).bind(step.as_str()).bind(authority.policy_set_id.as_str()).bind(authority.authorization_epoch as i64).fetch_all(&mut *tx).await?;
         let proofs: Vec<ObjectId> = proof_rows
             .iter()

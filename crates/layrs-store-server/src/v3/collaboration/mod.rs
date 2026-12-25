@@ -43,10 +43,8 @@ pub use space_catalog::{
 mod types;
 mod webhooks;
 use super::*;
-use bytes::Bytes;
-use futures_util::stream;
 use layrs_core::scm::{ObjectId, SpaceId, Timestamp};
-use layrs_sync::v3::{Compression, ObjectDescriptor, ObjectKind, evidence_object_id};
+use layrs_sync::v3::{ObjectKind, evidence_object_id};
 pub use releases::*;
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{Postgres, Row, Transaction};
@@ -146,21 +144,7 @@ impl PgCollaborationStore {
         id: ObjectId,
         bytes: Vec<u8>,
     ) -> V3StoreResult<PreparedCasObject> {
-        let descriptor = ObjectDescriptor {
-            kind,
-            object_id: id,
-            canonical_byte_len: bytes.len() as u64,
-            encoded_byte_len: bytes.len() as u64,
-            compression: Compression::Identity,
-        };
-        self.repository
-            .cas()
-            .put_if_absent(
-                &descriptor,
-                Box::pin(stream::once(async move { Ok(Bytes::from(bytes)) })),
-            )
-            .await?;
-        self.repository.cas().verify_existing(&descriptor).await
+        self.repository.cas().store_canonical(kind, id, bytes).await
     }
     async fn install(
         &self,
@@ -197,7 +181,7 @@ fn jcs<T: Serialize>(value: &T) -> V3StoreResult<String> {
 fn digest<T: Serialize>(value: &T) -> V3StoreResult<String> {
     Ok(blake3::hash(jcs(value)?.as_bytes()).to_hex().to_string())
 }
-fn now() -> V3StoreResult<Timestamp> {
+pub(super) fn now() -> V3StoreResult<Timestamp> {
     Timestamp::parse(OffsetDateTime::now_utc().format(&Rfc3339).map_err(bad)?).map_err(bad)
 }
 fn key_id(prefix: &str, principal: &PrincipalContext, space: &SpaceId, key: &str) -> String {

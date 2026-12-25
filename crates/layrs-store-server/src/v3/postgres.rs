@@ -4,6 +4,8 @@ use sqlx::{PgPool, Row};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::stream;
+use layrs_core::scm::ObjectId;
 use layrs_sync::v3::{ObjectDescriptor, ObjectKind};
 
 use super::{CapabilityCodec, PolicyAuthorizer, ServerCas, V3StoreError, V3StoreResult, schema};
@@ -31,6 +33,19 @@ pub trait CatalogedCas: ServerCas + Send + Sync {
         kind: ObjectKind,
         canonical_bytes: Bytes,
     ) -> V3StoreResult<PreparedCasObject>;
+
+    /// Makes an object durable as its canonical bytes, which `id` names.
+    async fn store_canonical(
+        &self,
+        kind: ObjectKind,
+        id: ObjectId,
+        bytes: Vec<u8>,
+    ) -> V3StoreResult<PreparedCasObject> {
+        let descriptor = ObjectDescriptor::uncompressed(kind, id, bytes.len() as u64);
+        let body = Box::pin(stream::once(async move { Ok(Bytes::from(bytes)) }));
+        self.put_if_absent(&descriptor, body).await?;
+        self.verify_existing(&descriptor).await
+    }
 }
 
 #[derive(Clone)]

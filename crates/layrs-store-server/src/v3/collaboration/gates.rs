@@ -1,6 +1,11 @@
 use super::*;
-use layrs_sync::v3::{LayerMutationResult, Rejection, RejectionCode};
+use crate::v3::transaction_plan::{Checked, Stop, refuse};
+use layrs_sync::v3::{LayerMutationResult, RejectionCode};
 use std::collections::BTreeSet;
+
+pub(super) fn closed(message: &str) -> Stop {
+    refuse(RejectionCode::GateRejected, message)
+}
 
 /// Lock all bounded workspace identities/memberships before the Space lock. A
 /// new member not in this captured set cannot contribute a counted decision.
@@ -25,45 +30,37 @@ pub(crate) async fn enforce_conflicts(
     authority: &SpaceAuthority,
     layer: &layrs_core::scm::LayerId,
     step: &layrs_core::scm::StepId,
-) -> V3StoreResult<Option<Rejection>> {
+) -> Checked {
     let raw: Option<String> = sqlx::query_scalar("SELECT canonical_document_jcs FROM layrs_collaboration.layer_protections WHERE space_id=$1 AND layer_id=$2")
         .bind(authority.space_id.as_str()).bind(layer.as_str())
         .fetch_optional(&mut **tx).await?;
-    let Some(raw) = raw else { return Ok(None) };
+    let Some(raw) = raw else { return Ok(()) };
     let protection: LayerProtection = serde_json::from_str(&raw).map_err(bad)?;
-    if !protection.reject_conflicts {
-        return Ok(None);
+    if protection.reject_conflicts {
+        check_no_conflicts(tx, step).await?;
     }
-    reject_conflicts_for_step(tx, step).await
+    Ok(())
 }
 
-async fn reject_conflicts_for_step(
+async fn check_no_conflicts(
     tx: &mut Transaction<'_, Postgres>,
     step: &layrs_core::scm::StepId,
-) -> V3StoreResult<Option<Rejection>> {
-    let reject = |message| {
-        Some(super::super::transaction_plan::reject(
-            RejectionCode::GateRejected,
-            message,
-        ))
-    };
+) -> Checked {
     let raw: Option<String> =
         sqlx::query_scalar("SELECT canonical_record_jcs FROM steps WHERE step_id=$1")
             .bind(step.as_str())
             .fetch_optional(&mut **tx)
             .await?;
     let Some(raw) = raw else {
-        return Ok(reject("protected Step must be admitted before evaluation"));
+        return Err(closed("protected Step must be admitted before evaluation"));
     };
     let record: layrs_core::scm::Step = serde_json::from_str(&raw).map_err(bad)?;
     let conflicts: bool = sqlx::query_scalar("WITH RECURSIVE nodes(id) AS (SELECT $1::text UNION SELECT e.target_object_id FROM canonical_object_edges e JOIN nodes n ON n.id=e.source_object_id WHERE e.edge_kind='tree_entry') SELECT EXISTS(SELECT 1 FROM nodes n JOIN canonical_objects o ON o.object_id=n.id WHERE o.object_kind='conflict')")
         .bind(record.root_tree_id().as_str()).fetch_one(&mut **tx).await?;
-    Ok(conflicts.then(|| {
-        super::super::transaction_plan::reject(
-            RejectionCode::GateRejected,
-            "protected Step contains unresolved conflicts",
-        )
-    }))
+    if conflicts {
+        return Err(closed("protected Step contains unresolved conflicts"));
+    }
+    Ok(())
 }
 
 pub(crate) async fn enforce(
@@ -72,13 +69,7 @@ pub(crate) async fn enforce(
     authority: &SpaceAuthority,
     layers: &[LayerMutationResult],
     locked: &BTreeSet<String>,
-) -> V3StoreResult<Option<Rejection>> {
-    let reject = |message: &str| {
-        Some(super::super::transaction_plan::reject(
-            RejectionCode::GateRejected,
-            message,
-        ))
-    };
+) -> Checked {
     for layer in layers {
         if layer.resulting_heads == layer.previous_heads {
             continue;
@@ -86,19 +77,17 @@ pub(crate) async fn enforce(
         let Some(raw)=sqlx::query_scalar::<_,String>("SELECT canonical_document_jcs FROM layrs_collaboration.layer_protections WHERE space_id=$1 AND layer_id=$2").bind(authority.space_id.as_str()).bind(layer.layer_id.as_str()).fetch_optional(&mut **tx).await? else{continue};
         let protection: LayerProtection = serde_json::from_str(&raw).map_err(bad)?;
         if layer.resulting_heads.len() != 1 {
-            return Ok(reject("protected Layer requires exactly one reviewed head"));
+            return Err(closed("protected Layer requires exactly one reviewed head"));
         }
         let step = &layer.resulting_heads[0];
         if protection.reject_conflicts {
-            if let Some(rejection) = reject_conflicts_for_step(tx, step).await? {
-                return Ok(Some(rejection));
-            }
+            check_no_conflicts(tx, step).await?;
         }
         if protection.minimum_approvals > 0 {
             let row=sqlx::query("SELECT r.review_id,r.author_principal_id,v.version FROM layrs_collaboration.reviews r JOIN layrs_collaboration.review_versions v ON v.review_id=r.review_id AND v.version=r.latest_version WHERE r.space_id=$1 AND r.layer_id=$2 AND r.lifecycle='open' AND v.proposed_step_id=$3 AND v.base_repository_view_id=$4 AND v.policy_set_id=$5 AND v.authorization_epoch=$6 ORDER BY r.created_at DESC,r.review_id LIMIT 1")
                 .bind(authority.space_id.as_str()).bind(layer.layer_id.as_str()).bind(step.as_str()).bind(authority.repository_view_id.as_str()).bind(authority.policy_set_id.as_str()).bind(authority.authorization_epoch as i64).fetch_optional(&mut **tx).await?;
             let Some(row) = row else {
-                return Ok(reject(
+                return Err(closed(
                     "current Step, target View and policy require a review",
                 ));
             };
@@ -112,19 +101,19 @@ pub(crate) async fn enforce(
                     continue;
                 }
                 if decision.get::<String, _>("action_kind") == "request_changes" {
-                    return Ok(reject("review has an outstanding change request"));
+                    return Err(closed("review has an outstanding change request"));
                 }
                 approvals += 1;
             }
             if approvals < protection.minimum_approvals {
-                return Ok(reject("review has insufficient current approvals"));
+                return Err(closed("review has insufficient current approvals"));
             }
         }
         if let Some(recipe) = &protection.recipe_object_id {
             let rows=sqlx::query("SELECT DISTINCT ON (r.runner_principal_id) r.run_id,r.proof_object_id,r.completion_digest,r.runner_principal_id,r.outcome,r.completed_at>clock_timestamp()-($6::bigint*interval '1 second') AS fresh FROM layrs_collaboration.runs r JOIN principals p ON p.principal_id=r.runner_principal_id JOIN spaces s ON s.space_id=r.space_id JOIN workspace_memberships m ON m.workspace_id=s.workspace_id AND m.principal_id=p.principal_id WHERE r.space_id=$1 AND r.step_id=$2 AND r.recipe_object_id=$3 AND r.policy_set_id=$4 AND r.authorization_epoch=$5 AND r.completed_at IS NOT NULL AND p.status='active' AND p.principal_kind='service' AND m.state='active' ORDER BY r.runner_principal_id,r.completed_at DESC,r.run_id DESC LIMIT 257")
                 .bind(authority.space_id.as_str()).bind(step.as_str()).bind(recipe.as_str()).bind(authority.policy_set_id.as_str()).bind(authority.authorization_epoch as i64).bind(protection.maximum_proof_age_seconds as i64).fetch_all(&mut **tx).await?;
             if rows.len() > 256 {
-                return Ok(reject("too many proof producers"));
+                return Err(closed("too many proof producers"));
             }
             let mut passed = false;
             for row in &rows {
@@ -141,7 +130,7 @@ pub(crate) async fn enforce(
                         .await
                         .is_err()
                     {
-                        return Ok(reject(
+                        return Err(closed(
                             "passing Proof or its Evidence is unavailable or invalid",
                         ));
                     }
@@ -149,13 +138,13 @@ pub(crate) async fn enforce(
                 }
             }
             if !passed {
-                return Ok(reject(
+                return Err(closed(
                     "missing fresh passing Proof for exact Step, recipe and policy",
                 ));
             }
         }
     }
-    Ok(None)
+    Ok(())
 }
 
 /// Releases carry no Layer ID. Conservatively apply every protected Layer in
@@ -166,7 +155,7 @@ pub(crate) async fn enforce_release(
     authority: &SpaceAuthority,
     step: &layrs_core::scm::StepId,
     locked: &BTreeSet<String>,
-) -> V3StoreResult<Option<Rejection>> {
+) -> Checked {
     let ids:Vec<String>=sqlx::query_scalar("SELECT layer_id FROM layrs_collaboration.layer_protections WHERE space_id=$1 ORDER BY layer_id").bind(authority.space_id.as_str()).fetch_all(&mut **tx).await?;
     let mut layers = vec![];
     for id in ids {

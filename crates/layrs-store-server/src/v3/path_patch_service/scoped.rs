@@ -1,6 +1,4 @@
 use super::*;
-use bytes::Bytes;
-use futures_util::stream;
 use layrs_core::scm::{Chunk, RepoPath, SpaceId};
 use sqlx::Row;
 
@@ -18,27 +16,28 @@ fn session_identity(request: &ScopedPathPatchRequest) -> V3StoreResult<PatchIden
 }
 
 fn chunk_descriptor(chunk: &layrs_core::scm::FileChunk) -> V3StoreResult<ObjectDescriptor> {
-    Ok(ObjectDescriptor {
-        kind: ObjectKind::Chunk,
-        object_id: ObjectId::parse(chunk.chunk_id().as_str()).map_err(invalid)?,
-        canonical_byte_len: chunk.byte_length(),
-        encoded_byte_len: chunk.byte_length(),
-        compression: Compression::Identity,
-    })
+    let id = ObjectId::parse(chunk.chunk_id().as_str()).map_err(invalid)?;
+    Ok(ObjectDescriptor::uncompressed(
+        ObjectKind::Chunk,
+        id,
+        chunk.byte_length(),
+    ))
 }
 
-fn manifest_descriptor(file: &ScopedPatchFile) -> V3StoreResult<(ObjectDescriptor, Vec<u8>)> {
-    let bytes = serde_jcs::to_vec(&file.manifest).map_err(invalid)?;
-    Ok((
-        ObjectDescriptor {
-            kind: ObjectKind::FileManifest,
-            object_id: ObjectId::parse(file.manifest.id().as_str()).map_err(invalid)?,
-            canonical_byte_len: bytes.len() as u64,
-            encoded_byte_len: bytes.len() as u64,
-            compression: Compression::Identity,
-        },
-        bytes,
-    ))
+fn record(
+    kind: ObjectKind,
+    id: &str,
+    value: &impl serde::Serialize,
+) -> V3StoreResult<(ObjectDescriptor, Vec<u8>)> {
+    let bytes = serde_jcs::to_vec(value).map_err(invalid)?;
+    let id = ObjectId::parse(id).map_err(invalid)?;
+    let descriptor = ObjectDescriptor::uncompressed(kind, id, bytes.len() as u64);
+    Ok((descriptor, bytes))
+}
+
+fn manifest_record(file: &ScopedPatchFile) -> V3StoreResult<(ObjectDescriptor, Vec<u8>)> {
+    let manifest = &file.manifest;
+    record(ObjectKind::FileManifest, manifest.id().as_str(), manifest)
 }
 
 impl PgPathPatchService {
@@ -250,7 +249,7 @@ impl PgPathPatchService {
         }
         let mut descriptors = BTreeMap::new();
         for file in &request.files {
-            let (manifest, _) = manifest_descriptor(file)?;
+            let (manifest, _) = manifest_record(file)?;
             descriptors.insert(manifest.object_id.clone(), manifest);
             for chunk in file.manifest.chunks() {
                 let descriptor = chunk_descriptor(chunk)?;
@@ -397,14 +396,11 @@ impl PgPathPatchService {
         }
         let descriptor = chunk_descriptor(entry)?;
         // The entire supplied body is hashed above, even if this object already exists in CAS.
-        self.repository
+        let object = self
+            .repository
             .cas()
-            .put_if_absent(
-                &descriptor,
-                Box::pin(stream::once(async move { Ok(Bytes::from(bytes)) })),
-            )
+            .store_canonical(ObjectKind::Chunk, descriptor.object_id.clone(), bytes)
             .await?;
-        let object = self.repository.cas().verify_existing(&descriptor).await?;
         let _writer = self.repository.cas_budget_writer().await;
         let mut tx = self.repository.pool().begin().await?;
         self.repository.lock_cas_budget(&mut tx).await?;
@@ -580,18 +576,11 @@ impl PgPathPatchService {
     ) -> V3StoreResult<()> {
         let mut objects = BTreeMap::new();
         for file in &source.files {
-            let (descriptor, bytes) = manifest_descriptor(file)?;
+            let (descriptor, bytes) = manifest_record(file)?;
             objects.insert(descriptor.object_id.clone(), (descriptor, bytes));
         }
         for tree in trees {
-            let bytes = serde_jcs::to_vec(tree).map_err(invalid)?;
-            let descriptor = ObjectDescriptor {
-                kind: ObjectKind::Tree,
-                object_id: ObjectId::parse(tree.id().as_str()).map_err(invalid)?,
-                canonical_byte_len: bytes.len() as u64,
-                encoded_byte_len: bytes.len() as u64,
-                compression: Compression::Identity,
-            };
+            let (descriptor, bytes) = record(ObjectKind::Tree, tree.id().as_str(), tree)?;
             objects.insert(descriptor.object_id.clone(), (descriptor, bytes));
         }
         let descriptors: Vec<_> = objects
@@ -619,14 +608,11 @@ impl PgPathPatchService {
         }
         let mut prepared = Vec::new();
         for (descriptor, bytes) in objects.into_values() {
-            self.repository
-                .cas()
-                .put_if_absent(
-                    &descriptor,
-                    Box::pin(stream::once(async move { Ok(Bytes::from(bytes)) })),
-                )
-                .await?;
-            prepared.push(self.repository.cas().verify_existing(&descriptor).await?);
+            let cas = self.repository.cas();
+            prepared.push(
+                cas.store_canonical(descriptor.kind, descriptor.object_id, bytes)
+                    .await?,
+            );
         }
         let _writer = self.repository.cas_budget_writer().await;
         let mut tx = self.repository.pool().begin().await?;

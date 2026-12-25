@@ -3,15 +3,13 @@
 //! the selected company context may grant the caller its baseline membership.
 use super::*;
 use bytes::Bytes;
-use futures_util::stream;
 use layrs_core::scm::{
     Layer, LayerHeadSet, LayerId, LayerKind, LayerSettings, LayerStatus, Metadata, ObjectId,
-    RepositoryView, SpaceId, Timestamp,
+    RepositoryView, SpaceId,
 };
 use layrs_sync::v3::*;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -235,8 +233,7 @@ impl PgV3Repository {
             space_id: space_id.clone(),
             layer_id: layer_id.clone(),
         };
-        let timestamp = Timestamp::parse(OffsetDateTime::now_utc().format(&Rfc3339).map_err(bad)?)
-            .map_err(bad)?;
+        let timestamp = collaboration::now()?;
         let placeholder =
             ObjectId::parse(format!("blake3:{}", "0".repeat(64))).expect("valid placeholder");
         let layer = match &request.initial_layer {
@@ -363,20 +360,7 @@ impl PgV3Repository {
                 serde_jcs::to_vec(&policy_set).map_err(bad)?,
             ),
         ] {
-            let descriptor = ObjectDescriptor {
-                kind,
-                object_id: id,
-                canonical_byte_len: bytes.len() as u64,
-                encoded_byte_len: bytes.len() as u64,
-                compression: Compression::Identity,
-            };
-            self.cas()
-                .put_if_absent(
-                    &descriptor,
-                    Box::pin(stream::once(async move { Ok(Bytes::from(bytes)) })),
-                )
-                .await?;
-            prepared.push(self.cas().verify_existing(&descriptor).await?);
+            prepared.push(self.cas().store_canonical(kind, id, bytes).await?);
         }
         prepared.push(
             self.cas()

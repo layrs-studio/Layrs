@@ -1,8 +1,9 @@
 //! Candidate-bound review access. Generic collaboration endpoints remain whole-Space only.
 use super::*;
+use crate::v3::path_patch_scope::ScopedIntegrationBinding;
+use crate::v3::transaction_plan::Checked;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use layrs_core::scm::RepoPath;
-use layrs_sync::v3::{Rejection, RejectionCode};
 use layrs_sync::v3::{
     ScopedIntegrationStatus, ScopedReview, ScopedReviewAction, ScopedReviewActionKind,
     ScopedReviewActionRequest, ScopedReviewDetail, ScopedReviewListQuery, ScopedReviewPage,
@@ -554,44 +555,42 @@ impl PgCollaborationStore {
 
     /// Called by the trusted candidate integration path under its Space lock.
     /// The candidate ID must come from that path's verified request binding.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn enforce_scoped_candidate_gates(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         authority: &SpaceAuthority,
-        review_id: &str,
-        candidate_id: &str,
-        step: &layrs_core::scm::StepId,
-        layer: &layrs_core::scm::LayerId,
+        binding: &ScopedIntegrationBinding,
         locked_reviewers: &BTreeSet<String>,
-    ) -> V3StoreResult<Option<Rejection>> {
-        let reject = |reason: &str| {
-            Some(super::super::transaction_plan::reject(
-                RejectionCode::GateRejected,
-                reason,
-            ))
-        };
+    ) -> Checked {
+        let ScopedIntegrationBinding {
+            review_id,
+            candidate_id,
+            step_id,
+            layer_id,
+        } = binding;
         let Some(candidate) =
             load_candidate(&self.repository, &authority.space_id, candidate_id).await?
         else {
-            return Ok(reject("scoped candidate provenance missing"));
+            return Err(gates::closed("scoped candidate provenance missing"));
         };
-        if &candidate.candidate_step_id != step
-            || &candidate.layer_id != layer
+        if &candidate.candidate_step_id != step_id
+            || &candidate.layer_id != layer_id
             || candidate.expected_view_id != authority.repository_view_id
             || candidate.expected_policy_set_id != authority.policy_set_id
             || candidate.expected_authorization_epoch != authority.authorization_epoch
         {
-            return Ok(reject("scoped candidate root, view or policy changed"));
+            return Err(gates::closed(
+                "scoped candidate root, view or policy changed",
+            ));
         }
         let row = sqlx::query("SELECT review_id,lifecycle FROM layrs_collaboration.scoped_reviews WHERE space_id=$1 AND candidate_id=$2 AND review_id=$3")
             .bind(authority.space_id.as_str()).bind(candidate_id).bind(review_id)
             .fetch_optional(&mut **tx).await?;
         let Some(row) = row else {
-            return Ok(reject("scoped candidate requires review"));
+            return Err(gates::closed("scoped candidate requires review"));
         };
         if row.get::<String, _>("lifecycle") != "open" {
-            return Ok(reject("scoped review is not open"));
+            return Err(gates::closed("scoped review is not open"));
         }
         let status = scoped_status_with_locked(
             self,
@@ -603,14 +602,16 @@ impl PgCollaborationStore {
         )
         .await?;
         if status.state != "approved" {
-            return Ok(reject(
+            return Err(gates::closed(
                 "scoped review has insufficient current approvals or blocking decisions",
             ));
         }
         if status.proof_status != "passed" && status.proof_status != "not_required" {
-            return Ok(reject("missing current passing Proof for scoped candidate"));
+            return Err(gates::closed(
+                "missing current passing Proof for scoped candidate",
+            ));
         }
-        Ok(None)
+        Ok(())
     }
 
     /// Record the exact transaction binding only after a successful candidate
@@ -620,10 +621,14 @@ impl PgCollaborationStore {
         tx: &mut Transaction<'_, Postgres>,
         principal: &PrincipalContext,
         authority: &SpaceAuthority,
-        review_id: &str,
-        candidate_id: &str,
+        binding: &ScopedIntegrationBinding,
         receipt: &layrs_sync::v3::SyncTransactionReceipt,
     ) -> V3StoreResult<()> {
+        let ScopedIntegrationBinding {
+            review_id,
+            candidate_id,
+            ..
+        } = binding;
         let candidate = load_candidate(&self.repository, &authority.space_id, candidate_id)
             .await?
             .ok_or(V3StoreError::NotFound)?;

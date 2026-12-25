@@ -1,5 +1,6 @@
 //! Append-only release publication lifecycle, scoped and checked against CAS.
 use super::*;
+use crate::v3::transaction_plan::decided;
 use layrs_core::scm::{
     Metadata, Release, ReleaseId, ReleaseLifecycleAction, ReleaseLifecycleEvent,
     ReleasePublication, ReleasePublicationId,
@@ -418,16 +419,15 @@ impl PgCollaborationStore {
             if !visible {
                 return Err(V3StoreError::NotFound);
             }
-            if gates::enforce_release(
+            let gates = gates::enforce_release(
                 self.repository.cas().as_ref(),
                 &mut tx,
                 &authority,
                 record.target_step_id(),
                 &reviewers,
             )
-            .await?
-            .is_some()
-            {
+            .await;
+            if decided(gates)?.is_err() {
                 return Err(V3StoreError::ReleaseGateRejected);
             }
             let publication = ReleasePublication::new(

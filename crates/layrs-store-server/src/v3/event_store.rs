@@ -4,7 +4,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use layrs_core::scm::{ObjectId, SpaceId};
 use layrs_sync::v3::{
-    ActorKind, Cursor, EventActor, EventPageResponseType, PrincipalId, SpaceEvent, SpaceEventPage,
+    ActorKind, Cursor, EventPageResponseType, PrincipalId, SpaceEvent, SpaceEventPage,
     SyncV3Protocol,
 };
 use serde::{Deserialize, Serialize};
@@ -230,12 +230,12 @@ impl PgEventStore {
                 let event: SpaceEvent = serde_json::from_str(&stored_jcs).map_err(|error| {
                     V3StoreError::CorruptObject(format!("invalid stored SpaceEvent: {error}"))
                 })?;
-                if event.sequence() != sequence || event_kind(&event) != stored_kind {
+                if event.sequence() != sequence || event.kind() != stored_kind {
                     return Err(V3StoreError::CorruptObject(
                         "stored SpaceEvent metadata mismatch".into(),
                     ));
                 }
-                let actor = event_actor(&event);
+                let actor = event.actor();
                 let stored_actor_kind: String = row.get("actor_kind");
                 let stored_actor_id: String = row.get("actor_id");
                 let stored_device_id: Option<String> = row.get("device_id");
@@ -336,26 +336,6 @@ async fn load_event_authority(
         watermark_sequence: u64::try_from(row.get::<i64, _>("watermark"))
             .map_err(|_| V3StoreError::CorruptObject("invalid watermark".into()))?,
     })
-}
-
-fn event_kind(event: &SpaceEvent) -> &'static str {
-    match event {
-        SpaceEvent::StepsAccepted { .. } => "steps.accepted",
-        SpaceEvent::ProductsAccepted { .. } => "products.accepted",
-        SpaceEvent::LayerDefinitionChanged { .. } => "layer.definition_changed",
-        SpaceEvent::RepositoryViewChanged { .. } => "repository_view.changed",
-        SpaceEvent::PolicyRootChanged { .. } => "policy.root_changed",
-    }
-}
-
-fn event_actor(event: &SpaceEvent) -> &EventActor {
-    match event {
-        SpaceEvent::StepsAccepted { actor, .. }
-        | SpaceEvent::ProductsAccepted { actor, .. }
-        | SpaceEvent::LayerDefinitionChanged { actor, .. }
-        | SpaceEvent::RepositoryViewChanged { actor, .. }
-        | SpaceEvent::PolicyRootChanged { actor, .. } => actor,
-    }
 }
 
 fn actor_kind(kind: ActorKind) -> &'static str {

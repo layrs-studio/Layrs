@@ -231,6 +231,19 @@ pub struct ObjectDescriptor {
     pub compression: Compression,
 }
 
+impl ObjectDescriptor {
+    /// An object stored as its canonical bytes.
+    pub fn uncompressed(kind: ObjectKind, object_id: ObjectId, byte_len: u64) -> Self {
+        Self {
+            kind,
+            object_id,
+            canonical_byte_len: byte_len,
+            encoded_byte_len: byte_len,
+            compression: Compression::Identity,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum ProductRoot {

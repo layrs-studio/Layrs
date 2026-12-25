@@ -1,5 +1,6 @@
 //! Client assertions are append-only statements by the authenticated account.
 use super::super::space_steps::SpaceSteps;
+use super::super::transaction_plan::{Checked, refuse, reject};
 use super::*;
 use layrs_sync::v3::{Rejection, RejectionCode, SyncTransactionRequest, client_observation_id};
 
@@ -12,9 +13,6 @@ pub(crate) struct PreparedAssertion {
     observation: StepObservation,
     canonical: String,
     existing: bool,
-}
-fn reject(code: RejectionCode, message: &str) -> Rejection {
-    super::super::transaction_plan::reject(code, message)
 }
 pub(crate) fn prepare(
     principal: &PrincipalContext,
@@ -39,15 +37,15 @@ pub(crate) fn prepare(
 pub(crate) async fn validate_steps(
     assertions: &[PreparedAssertion],
     steps: &mut SpaceSteps,
-) -> V3StoreResult<Option<Rejection>> {
+) -> Checked {
     let observed = assertions.iter().map(|entry| entry.observation.step_id());
-    let known = steps.has(observed).await?;
-    Ok((!known).then(|| {
-        reject(
+    if !steps.has(observed).await? {
+        return Err(refuse(
             RejectionCode::MissingObject,
             "observation Step is not admitted in this Space or batch",
-        )
-    }))
+        ));
+    }
+    Ok(())
 }
 
 /// Called under identity/Space locks before any accepted effects. Duplicate
@@ -57,9 +55,9 @@ pub(crate) async fn recheck(
     principal: &PrincipalContext,
     space: &SpaceId,
     assertions: &mut [PreparedAssertion],
-) -> V3StoreResult<Option<Rejection>> {
+) -> Checked {
     if assertions.is_empty() {
-        return Ok(None);
+        return Ok(());
     }
     let ids: Vec<_> = assertions
         .iter()
@@ -87,10 +85,10 @@ pub(crate) async fn recheck(
                 || row.get::<Option<String>, _>("record_digest").as_deref()
                     != Some(digest(entry.canonical.as_bytes()).as_str())
             {
-                return Ok(Some(reject(
+                return Err(refuse(
                     RejectionCode::ImmutableObjectMismatch,
                     "observation identity already has different bytes or provenance",
-                )));
+                ));
             }
             entry.existing = true;
         } else {
@@ -113,10 +111,10 @@ pub(crate) async fn recheck(
             .ok_or_else(corrupt)?;
     }
     if added_by_step.values().any(|&n| n > MAX_PER_STEP) {
-        return Ok(Some(reject(
+        return Err(refuse(
             RejectionCode::InvalidRequest,
             "client observation per-Step quota exceeded",
-        )));
+        ));
     }
     let budget=sqlx::query("SELECT count(*) AS total,count(*) FILTER (WHERE p.principal_id=$2) AS actor,COALESCE(sum(octet_length(o.canonical_record_jcs)),0)::bigint AS bytes FROM layrs_collaboration.published_step_observations p JOIN step_observations o ON o.observation_id=p.observation_id WHERE p.space_id=$1 AND p.provenance='client_assertion'")
         .bind(space.as_str()).bind(principal.principal_id.as_str()).fetch_one(&mut **tx).await?;
@@ -133,12 +131,12 @@ pub(crate) async fn recheck(
             .checked_add(bytes)
             .is_none_or(|v| v > MAX_ASSERTION_BYTES)
     {
-        return Ok(Some(reject(
+        return Err(refuse(
             RejectionCode::InvalidRequest,
             "client observation quota exceeded",
-        )));
+        ));
     }
-    Ok(None)
+    Ok(())
 }
 
 pub(crate) async fn insert(
