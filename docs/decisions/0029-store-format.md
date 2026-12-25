@@ -36,9 +36,9 @@ network. Losing a note costs work, never content.
 
 A pack is one immutable file: header, blocks of records, index, and the length of
 the index. It says nothing twice: a record is its bytes alone. A batch or a
-consolidation writes it and publishes it with one rename that replaces
-nothing. A small one is an image in SQLite instead, committed with its
-registration, which saves the durable creation of a file.
+consolidation writes it and publishes it with one rename that replaces nothing. A
+small one is an image in SQLite instead, committed with its registration, which
+saves the durable creation of a file.
 
 - **Registration.** `cas_packs` holds each pack's name and the blake3 of its
   index, written in the batch's transaction. A pack without its row is never

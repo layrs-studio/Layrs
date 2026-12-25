@@ -80,6 +80,18 @@ impl std::error::Error for AcquisitionTimeout {
     }
 }
 
+/// `acquire`, `None` when the Store stayed busy for the whole budget.
+pub(super) fn acquire_unless_busy<T>(
+    stage: &'static str,
+    budget: Duration,
+    attempt: impl FnMut() -> Result<T, NativeStoreError>,
+) -> Result<Option<T>, NativeStoreError> {
+    match acquire(stage, budget, attempt) {
+        Err(NativeStoreError::Io(error)) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
+        acquired => acquired.map(Some),
+    }
+}
+
 pub(super) fn acquire<T>(
     stage: &'static str,
     budget: Duration,

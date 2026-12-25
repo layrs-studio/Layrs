@@ -64,7 +64,9 @@ pub(crate) use catalog::{
     DurableHorizon, HistoryBounds, Placement, RegisteredCatalog, RegisteredPack, SpaceAdmissions,
     bit, check_bitmap, decode_history_record, set_bit,
 };
-pub(crate) use consolidate::{ConsolidatedPack, Consolidation, Identity};
+pub(crate) use consolidate::{
+    BuiltPack, ConsolidatedPack, Consolidation, ConsolidationFailure, Identity,
+};
 pub use error::{CasError, CasFaultInjector, CasFaultPoint, CasResult};
 pub use location::CasLocation;
 pub(crate) use pack::{
