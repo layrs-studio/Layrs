@@ -23,11 +23,12 @@ impl Names {
                 }
             }
             CanonicalObject::Conflict(conflict) => {
-                let (origins, targets) = conflict_references(conflict)?;
-                names.add_steps(&origins);
-                for target in &targets {
-                    names.add(target);
-                }
+                let named = conflict_references(conflict)?;
+                names.add_steps(&named.origins);
+                let (trees, symlinks) = (named.trees.into_iter(), named.symlinks.into_iter());
+                names.objects.extend(trees.map(StoreObjectId::Tree));
+                names.objects.extend(symlinks.map(StoreObjectId::Symlink));
+                names.files = named.files;
             }
             _ => (),
         }

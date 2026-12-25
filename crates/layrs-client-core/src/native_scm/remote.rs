@@ -53,6 +53,7 @@ use layrs_store::scm::{
 use layrs_store_local::scm_v1::checkout::{CheckoutContent, CheckoutEntry};
 use layrs_store_local::scm_v1::{self, NativeScmReader};
 use layrs_sync::v3::*;
+use layrs_weave::graph_merge::{ConflictReferences, PlannedConflict};
 use reqwest::{
     blocking::{Client, Response},
     Certificate, Url,
@@ -686,12 +687,10 @@ fn decode(kind: ObjectKind, bytes: &[u8]) -> RemoteResult<CanonicalObject> {
     Ok(object)
 }
 
-fn conflict_references(
-    conflict: &CanonicalConflict,
-) -> RemoteResult<(Vec<StepId>, Vec<TreeEntryTarget>)> {
-    let parsed =
-        layrs_weave::graph_merge::PlannedConflict::from_canonical_bytes(conflict.canonical_json())
-            .map_err(|_| NativeRemoteError::Invalid("invalid structural Conflict"))?;
+/// What `conflict`, sent by a server or read in the Store, names.
+fn conflict_references(conflict: &CanonicalConflict) -> RemoteResult<ConflictReferences> {
+    let parsed = PlannedConflict::from_canonical_bytes(conflict.canonical_json())
+        .map_err(|_| NativeRemoteError::Invalid("invalid structural Conflict"))?;
     let document = parsed.document();
     if !document["lensPin"].is_null() {
         // Historical conflicts remain readable after a project unpins a Lens.
@@ -708,39 +707,7 @@ fn conflict_references(
             ));
         }
     }
-    let mut origins = BTreeSet::new();
-    let mut targets = Vec::new();
-    for role in ["bases", "sides"] {
-        for term in document[role].as_array().expect("validated terms") {
-            origins.insert(StepId::parse(
-                term["provenance"]["stepId"]
-                    .as_str()
-                    .expect("validated provenance"),
-            )?);
-            for placed in term["values"].as_array().expect("validated placements") {
-                let value = &placed["value"];
-                let kind = value["kind"].as_str().expect("validated kind");
-                if kind == "absent" {
-                    continue;
-                }
-                let id = value["objectId"].as_str().expect("validated object");
-                targets.push(match kind {
-                    "file" => TreeEntryTarget::file(FileId::parse(id)?),
-                    "tree" => TreeEntryTarget::tree(TreeId::parse(id)?),
-                    "symlink" => TreeEntryTarget::symlink(SymlinkId::parse(id)?),
-                    _ => return Err(NativeRemoteError::Invalid("unsupported Conflict term")),
-                });
-            }
-        }
-    }
-    for file in parsed
-        .payload_file_ids()
-        .map_err(|_| NativeRemoteError::Invalid("invalid Conflict payload"))?
-    {
-        let target = TreeEntryTarget::file(file);
-        if !targets.contains(&target) {
-            targets.push(target);
-        }
-    }
-    Ok((origins.into_iter().collect(), targets))
+    parsed
+        .references()
+        .map_err(|_| NativeRemoteError::Invalid("invalid Conflict terms"))
 }

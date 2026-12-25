@@ -434,13 +434,13 @@ impl<'a> Walk<'a> {
                 let Some(CanonicalObject::Conflict(conflict)) = self.graph.objects.get(&id) else {
                     unreachable!("the graph has it")
                 };
-                for term in conflict_references(conflict)?.1 {
-                    let term = placed.child(placed.path.clone(), term);
-                    match term.target.file_id() {
-                        Some(_) => self.terms.push(term),
-                        None => pending.push(term),
-                    }
-                }
+                let named = conflict_references(conflict)?;
+                let term = |target| placed.child(placed.path.clone(), target);
+                let files = named.files.into_iter().map(TreeEntryTarget::file);
+                self.terms.extend(files.map(term));
+                let trees = named.trees.into_iter().map(TreeEntryTarget::tree);
+                let symlinks = named.symlinks.into_iter().map(TreeEntryTarget::symlink);
+                pending.extend(trees.chain(symlinks).map(term));
                 self.conflicts.insert(conflict_id.clone());
             }
             _ => (),
