@@ -297,11 +297,6 @@ impl NativeWorkspace {
         }
     }
 
-    /// Ends a session held by `adopt_session` (or `hold_session`).
-    pub fn release_held_session(&self) {
-        self.release_session();
-    }
-
     /// `NativeClient::worktree_base_step_with`, in the held session if one is.
     pub fn worktree_base_step(&self, worktree_id: &WorktreeId) -> Result<StepId> {
         self.client
@@ -325,7 +320,7 @@ impl NativeWorkspace {
     }
 
     /// Ends the held session; every read using it must have ended.
-    pub(super) fn release_session(&self) {
+    pub fn release_session(&self) {
         if let Ok(mut held) = self.held.0.lock() {
             let store = held.take();
             debug_assert!(

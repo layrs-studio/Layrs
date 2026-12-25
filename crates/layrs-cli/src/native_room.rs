@@ -276,7 +276,7 @@ pub fn run(cli: &Cli, command: &RoomCommand) -> Result<Rendered, CliError> {
                 *preview,
                 *capture,
             );
-            context.project.release_held_session();
+            context.project.release_session();
             merged
         }
         RoomCommand::Drop {
