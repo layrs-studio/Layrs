@@ -8,13 +8,12 @@ import {
   EmptyState,
   Loading,
   PageHeader,
-  RelativeTime,
   RowGroups,
   SelectField,
   Tabs,
   TechnicalId,
   TextField,
-  formatDateTime,
+  When,
   useLocation,
   useStableCallback,
 } from "@layrs/ui";
@@ -307,10 +306,7 @@ const CaptureRow = memo(function CaptureRow({ step, seen, me, locked, wholeProje
         </p>
         {first ? (
           <p className="history-row__meta">
-            <time dateTime={first.observedAt} title={formatDateTime(first.observedAt)}>
-              <RelativeTime value={first.observedAt} />
-            </time>{" "}
-            · {actorName(first.actorId)}
+            <When value={first.observedAt} /> · {actorName(first.actorId)}
             {seen.length > 1 && ` · ${seen.length} observations`}
           </p>
         ) : (
@@ -417,9 +413,7 @@ function OperationHistory({ locked }: { locked: boolean }) {
                 <div className="history-row__text">
                   <p className="history-row__title">{item.summary}</p>
                   <p className="history-row__meta">
-                    <time dateTime={item.createdAt} title={formatDateTime(item.createdAt)}>
-                      <RelativeTime value={item.createdAt} />
-                    </time>
+                    <When value={item.createdAt} />
                   </p>
                   <details className="merge__technical">
                     <summary>Identifiant</summary>

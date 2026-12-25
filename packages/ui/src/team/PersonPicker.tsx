@@ -1,5 +1,6 @@
 import { useId, useMemo, useState } from "react";
 import { Check, Search } from "lucide-react";
+import { Button } from "../components/Button";
 import { Avatar } from "../components/Feedback";
 import { TextField } from "../components/Field";
 import type { Person } from "./types";
@@ -92,14 +93,9 @@ export function PersonPicker({
             error={manual && !PRINCIPAL.test(manual.trim()) ? "Format attendu : principal:…" : undefined}
             onChange={(event) => setManual(event.target.value)}
           />
-          <button
-            type="button"
-            className="layrs-button layrs-button--secondary layrs-button--md"
-            disabled={!PRINCIPAL.test(manual.trim())}
-            onClick={() => onChange(manual.trim())}
-          >
+          <Button disabled={!PRINCIPAL.test(manual.trim())} onClick={() => onChange(manual.trim())}>
             Utiliser cet identifiant
-          </button>
+          </Button>
         </div>
         {selectedManual && <p className="team-muted">Identifiant saisi : {value}. Le serveur vérifiera qu’il désigne un compte actif.</p>}
       </details>

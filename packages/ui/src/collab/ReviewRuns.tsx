@@ -4,12 +4,13 @@ import { Button } from "../components/Button";
 import { Badge, Banner, EmptyState, type Tone } from "../components/Feedback";
 import { Dialog } from "../components/Dialog";
 import { TextAreaField } from "../components/Field";
+import { When } from "../components/RelativeTime";
 import { SegmentedControl } from "../components/SegmentedControl";
 import { useToast } from "../components/Toast";
 import { formatDateTime } from "../foundation/format";
 import { nativeRunPresentation, type NativeRunPresentation } from "../native-run-state";
 import { captureTitle, denied, personInSentence, personLabel } from "./model";
-import { CollabError, DelayedRows, TechnicalDetails, When } from "./parts";
+import { CollabError, DelayedRows, TechnicalDetails } from "./parts";
 import type { CollabCapabilities, CollabTransport, PeopleDirectory, ProjectReferences, RunDetailData, RunSummary } from "./types";
 import { useScopedTasks } from "./useScopedTasks";
 

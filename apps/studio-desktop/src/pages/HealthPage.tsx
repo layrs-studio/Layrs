@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ShieldCheck } from "lucide-react";
-import { Banner, Button, Card, Link, PageHeader, StatusDot, TechnicalId, RelativeTime, formatDateTime, segment } from "@layrs/ui";
+import { Banner, Button, Card, Link, PageHeader, StatusDot, TechnicalId, When, segment } from "@layrs/ui";
 import { useProjection, type ResumeKind } from "../app/projection";
 import { useWorkspace } from "../app/workspace";
 import { nativeProjection, nativeWorkspace } from "../tauri";
@@ -60,10 +60,7 @@ function CompleteHealth() {
         </div>
         {operation && (
           <p className="sync-muted">
-            Dernière opération : {operation.summary} ·{" "}
-            <time dateTime={operation.createdAt} title={formatDateTime(operation.createdAt)}>
-              <RelativeTime value={operation.createdAt} />
-            </time>
+            Dernière opération : {operation.summary} · <When value={operation.createdAt} />
           </p>
         )}
       </Card>

@@ -171,6 +171,7 @@
 .layrs-menu__list {
   position: absolute;
   top: calc(100% + 4px);
+  right: 0;
   z-index: 60;
   min-width: 200px;
   padding: var(--space-1);
@@ -179,10 +180,6 @@
   background: var(--surface-2);
   box-shadow: var(--shadow-2);
   animation: layrs-fade-in var(--motion-fast) ease;
-}
-
-.layrs-menu .layrs-menu__list {
-  right: 0;
 }
 
 .layrs-menu__item {

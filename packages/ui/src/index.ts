@@ -33,7 +33,7 @@ export { DiffView } from "./components/DiffView";
 export type { DiffMode } from "./components/DiffView";
 export { diffStats } from "./components/diff-model";
 export { formatBytes, formatDateTime, formatRelativeTime } from "./foundation/format";
-export { RelativeTime } from "./components/RelativeTime";
+export { RelativeTime, When } from "./components/RelativeTime";
 export { RowGroups } from "./components/RowGroups";
 export { useStableCallback } from "./foundation/useStableCallback";
 export { AppearanceSettings } from "./pages/AppearanceSettings";

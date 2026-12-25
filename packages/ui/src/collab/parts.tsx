@@ -2,8 +2,6 @@ import { useEffect, useState } from "react";
 import { Check, Copy, Lock } from "lucide-react";
 import { Button } from "../components/Button";
 import { Banner, Skeleton, TechnicalId, useDelayedFlag } from "../components/Feedback";
-import { RelativeTime } from "../components/RelativeTime";
-import { formatDateTime } from "../foundation/format";
 import { explainCollabError, type CollabErrorInfo } from "./model";
 
 /** Error that says what failed, what is kept and what to do; the code stays in details. */
@@ -78,15 +76,6 @@ export function CopyButton({ value, label, done = "Copié" }: { value: string; l
     >
       <span aria-live="polite">{state === "done" ? done : state === "failed" ? "Copie impossible : sélectionnez le texte" : label}</span>
     </Button>
-  );
-}
-
-export function When({ value }: { value: string | null | undefined }) {
-  if (!value) return <span>date inconnue</span>;
-  return (
-    <time dateTime={value} title={formatDateTime(value)}>
-      <RelativeTime value={value} />
-    </time>
   );
 }
 

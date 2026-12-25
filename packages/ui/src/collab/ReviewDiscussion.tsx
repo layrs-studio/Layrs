@@ -3,6 +3,7 @@ import { Check, CornerDownRight, FileCode2, MessageSquare, PencilLine, RotateCcw
 import { Button } from "../components/Button";
 import { Avatar, Badge, Banner, EmptyState } from "../components/Feedback";
 import { TextAreaField, TextField } from "../components/Field";
+import { When } from "../components/RelativeTime";
 import { RowGroups } from "../components/RowGroups";
 import { useToast } from "../components/Toast";
 import { useStableCallback } from "../foundation/useStableCallback";
@@ -10,7 +11,7 @@ import { commentHistory, type CommentCorrection, type CommentCorrectionRequest, 
 import { useReviewCommentDraft } from "../native-review-draft-form";
 import type { ReviewDraftIdentity } from "../native-review-drafts";
 import { actionVerb, decisionSuperseded, denied, personAvatarName, personInSentence, personLabel } from "./model";
-import { CollabError, TechnicalDetails, When } from "./parts";
+import { CollabError, TechnicalDetails } from "./parts";
 import type { CollabCapabilities, CollabTransport, PeopleDirectory, ReviewDetailData, ReviewProposal } from "./types";
 import { useScopedTasks } from "./useScopedTasks";
 

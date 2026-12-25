@@ -17,24 +17,26 @@ export function DiffView({ lines, mode = "split", beforeLabel = "Avant", afterLa
 }) {
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(() => new Set());
   const stats = useMemo(() => diffStats(lines), [lines]);
+  const removed = <span className="layrs-diff__removed">−{stats.removed} ligne{stats.removed === 1 ? "" : "s"} supprimée{stats.removed === 1 ? "" : "s"}</span>;
+  const added = <span className="layrs-diff__added">+{stats.added} ligne{stats.added === 1 ? "" : "s"} ajoutée{stats.added === 1 ? "" : "s"}</span>;
   const expand = useCallback((id: number) => setExpanded((current) => new Set(current).add(id)), []);
 
   return (
     <div className={`layrs-diff layrs-diff--${mode}`}>
       {mode === "inline" ? (
         <div className="layrs-diff__summary">
-          <span className="layrs-diff__removed">−{stats.removed} ligne{stats.removed === 1 ? "" : "s"} supprimée{stats.removed === 1 ? "" : "s"}</span>
-          <span className="layrs-diff__added">+{stats.added} ligne{stats.added === 1 ? "" : "s"} ajoutée{stats.added === 1 ? "" : "s"}</span>
+          {removed}
+          {added}
         </div>
       ) : (
         <div className="layrs-diff__heads">
           <div className="layrs-diff__head layrs-diff__head--before">
             <span>{beforeLabel}</span>
-            <span className="layrs-diff__removed">−{stats.removed} ligne{stats.removed === 1 ? "" : "s"} supprimée{stats.removed === 1 ? "" : "s"}</span>
+            {removed}
           </div>
           <div className="layrs-diff__head layrs-diff__head--after">
             <span>{afterLabel}</span>
-            <span className="layrs-diff__added">+{stats.added} ligne{stats.added === 1 ? "" : "s"} ajoutée{stats.added === 1 ? "" : "s"}</span>
+            {added}
           </div>
         </div>
       )}

@@ -3,6 +3,7 @@ import { ArrowLeft, Camera, GitMerge, History, Monitor } from "lucide-react";
 import { Button } from "../components/Button";
 import { Badge, Banner, EmptyState } from "../components/Feedback";
 import { SelectField, TextField } from "../components/Field";
+import { When } from "../components/RelativeTime";
 import { RowGroups } from "../components/RowGroups";
 import { formatDateTime } from "../foundation/format";
 import { useStableCallback } from "../foundation/useStableCallback";
@@ -18,7 +19,7 @@ import {
   personInSentence,
   type HistoryFilters,
 } from "./model";
-import { CollabError, DelayedRows, TechnicalDetails, When } from "./parts";
+import { CollabError, DelayedRows, TechnicalDetails } from "./parts";
 import type { CollabTransport, HistoryObservation, HistoryPageData, HistoryStep, PeopleDirectory, ProjectReferences } from "./types";
 import { useScopedTasks } from "./useScopedTasks";
 
