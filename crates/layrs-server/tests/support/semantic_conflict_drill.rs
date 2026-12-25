@@ -115,7 +115,9 @@ pub fn run(
     assert_eq!(initial["blocks"].as_array().unwrap().len(), 2);
     let accepted = a.accept_merge(&preview).unwrap();
     assert!(!accepted.materialized);
-    let provision = remote.provision(&a, "semantic-sync", "blocks").unwrap();
+    let provision = remote
+        .provision(&a, "semantic-sync", "blocks", None)
+        .unwrap();
     lose_response.store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(matches!(
         remote.publish(&a, LayerMutationMode::Advance),

@@ -92,7 +92,7 @@ impl NativeRemote {
                         Err(error) => return Err(error),
                     };
                     validate_response(&response, ranged, offset, end, total)?;
-                    copy_segment_controlled(
+                    copy_segment(
                         &mut response,
                         &mut spool,
                         &mut offset,
@@ -237,16 +237,7 @@ mod tests;
 #[path = "download_reuse_tests.rs"]
 mod reuse_tests;
 
-#[cfg(test)]
 fn copy_segment(
-    response: &mut impl Read,
-    spool: &mut File,
-    offset: &mut u64,
-    end: u64,
-) -> RemoteResult<()> {
-    copy_segment_controlled(response, spool, offset, end, None)
-}
-fn copy_segment_controlled(
     response: &mut impl Read,
     spool: &mut File,
     offset: &mut u64,

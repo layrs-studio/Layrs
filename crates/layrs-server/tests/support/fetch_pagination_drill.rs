@@ -27,7 +27,7 @@ pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint) {
     workspace.capture().unwrap();
     let second = head(&workspace);
     let project = remote
-        .provision(&workspace, "fetch-pagination", "fetch-pagination")
+        .provision(&workspace, "fetch-pagination", "fetch-pagination", None)
         .unwrap();
     applied(remote.publish(&workspace, LayerMutationMode::Advance));
     let url = format!("/v3/spaces/{}/fetch-plans", project.space_id);

@@ -11,18 +11,9 @@ impl NativeRemote {
         binding.require_cloned()?;
         Ok(binding.space_id)
     }
-    /// Provision a new Workspace using the existing native Space and base Layer IDs.
+    /// Creates the project of `workspace` on the server, in the context given or
+    /// in that of `workspace_slug`, under its own Space and base Layer IDs.
     pub fn provision(
-        &self,
-        workspace: &NativeWorkspace,
-        workspace_slug: &str,
-        space_slug: &str,
-    ) -> RemoteResult<RemoteProvisionedSpace> {
-        self.provision_in_context(workspace, workspace_slug, space_slug, None)
-    }
-
-    /// Select a server context while preserving the local Space and Layer IDs.
-    pub fn provision_in_context(
         &self,
         workspace: &NativeWorkspace,
         workspace_slug: &str,

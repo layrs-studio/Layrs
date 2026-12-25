@@ -94,7 +94,9 @@ pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint, probe: &Probe)
     std::fs::create_dir(&path).unwrap();
     std::fs::write(path.join("content"), b"initial").unwrap();
     let workspace = NativeWorkspace::initialize(&path, "Restart").unwrap();
-    let provision = remote.provision(&workspace, "restart", "restart").unwrap();
+    let provision = remote
+        .provision(&workspace, "restart", "restart", None)
+        .unwrap();
     applied(remote.publish(&workspace, LayerMutationMode::Advance));
     for phase in [1, 2] {
         let bytes = format!("phase {phase}: exact saved work");

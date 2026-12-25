@@ -51,7 +51,7 @@ fn disk_spool_preserves_prefix_and_bounds_each_read_without_a_file_sized_buffer(
         interrupt: true,
     };
     assert!(matches!(
-        copy_segment(&mut first, &mut spool, &mut offset, 8 * 1024 * 1024),
+        copy_segment(&mut first, &mut spool, &mut offset, 8 * 1024 * 1024, None),
         Err(NativeRemoteError::Transport)
     ));
     assert_eq!(offset, 75_001);
@@ -61,7 +61,7 @@ fn disk_spool_preserves_prefix_and_bounds_each_read_without_a_file_sized_buffer(
         largest_read: 0,
         interrupt: false,
     };
-    copy_segment(&mut suffix, &mut spool, &mut offset, 8 * 1024 * 1024).unwrap();
+    copy_segment(&mut suffix, &mut spool, &mut offset, 8 * 1024 * 1024, None).unwrap();
     assert!(first.largest_read <= 16 * 1024 && suffix.largest_read <= 16 * 1024);
     spool.seek(SeekFrom::Start(0)).unwrap();
     let mut block = [0u8; 8192];
@@ -75,5 +75,12 @@ fn disk_spool_preserves_prefix_and_bounds_each_read_without_a_file_sized_buffer(
         total += count;
     }
     assert_eq!(total, 8 * 1024 * 1024);
-    assert!(copy_segment(&mut &b"excess"[..], &mut spool, &mut offset, total as u64).is_err());
+    assert!(copy_segment(
+        &mut &b"excess"[..],
+        &mut spool,
+        &mut offset,
+        total as u64,
+        None
+    )
+    .is_err());
 }

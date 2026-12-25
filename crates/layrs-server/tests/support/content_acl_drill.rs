@@ -1,6 +1,8 @@
 //! Actual HTTPS content ACLs, including aliases and no local checkout mutation.
 use crate::endpoint::{Endpoint, applied, ok};
-use layrs_client_core::native_scm::{NativeRemote, NativeTransferControl, NativeWorkspace};
+use layrs_client_core::native_scm::{
+    NativeRemote, NativeRemoteError, NativeTransferControl, NativeWorkspace,
+};
 use layrs_core::scm::{
     Chunk, FileId, ObjectId, RepoPath, SpaceId, Step, StepId, Timestamp, Tree, TreeEntryTarget,
 };
@@ -263,6 +265,21 @@ fn closures_carry_what_is_not_held(read: &Http, epoch: u64, step: &StepId, objec
     assert!(read.closure(epoch, &[step.clone()], 0, step).is_empty());
 }
 
+/// Downloads one file, and gives its identity and its bytes.
+pub fn remote_file(
+    remote: &NativeRemote,
+    workspace: &NativeWorkspace,
+    step: &StepId,
+    path: &RepoPath,
+) -> Result<(FileId, Vec<u8>), NativeRemoteError> {
+    let output = std::env::temp_dir().join(format!("layrs-remote-file-{}", uuid::Uuid::new_v4()));
+    let (file, length) = remote.download_remote_file(workspace, step, path, &output)?;
+    let bytes = std::fs::read(&output).unwrap();
+    std::fs::remove_file(&output).unwrap();
+    assert_eq!(length, bytes.len() as u64);
+    Ok((file, bytes))
+}
+
 pub fn run(
     remote: &NativeRemote,
     root: &Path,
@@ -281,7 +298,7 @@ pub fn run(
     std::fs::write(aroot.join("secret.txt"), b"private unique payload").unwrap();
     std::fs::write(aroot.join("public/conflict.bin"), [0, 255, 0]).unwrap();
     let a = NativeWorkspace::initialize(&aroot, "Content ACL fixture").unwrap();
-    let provision = remote.provision(&a, "content-acl", "acl").unwrap();
+    let provision = remote.provision(&a, "content-acl", "acl", None).unwrap();
     applied(remote.publish(&a, LayerMutationMode::Advance));
     let admin = Http {
         server: server.clone(),
@@ -394,16 +411,11 @@ pub fn run(
     for cap in &allowed.download_capabilities {
         assert!(read.server.download(cap).status().is_success());
     }
-    let (read_id, read_bytes) = reader
-        .read_remote_file(&b, &step, &RepoPath::parse("public/allowed.txt").unwrap())
-        .unwrap();
+    let read_file = |path| remote_file(&reader, &b, &step, &RepoPath::parse(path).unwrap());
+    let (read_id, read_bytes) = read_file("public/allowed.txt").unwrap();
     assert_eq!(read_id, file);
     assert_eq!(read_bytes, b"same bytes with three distinct access paths");
-    assert!(
-        reader
-            .read_remote_file(&b, &step, &RepoPath::parse("private.txt").unwrap())
-            .is_err()
-    );
+    assert!(read_file("private.txt").is_err());
     let conflict = merge.conflict_ids.first().unwrap();
     let conflict_claim = object_claim(
         &step,

@@ -1,6 +1,7 @@
 //! Process-local cooperative cancellation. Registrations contain no credential.
 //! A single atomic transition decides whether cancellation or commit wins.
-use super::{remote::RemoteResult, NativeRemoteError};
+use super::remote::{is_plain, RemoteResult};
+use super::NativeRemoteError;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -100,11 +101,7 @@ fn registry() -> &'static Mutex<BTreeMap<String, Entry>> {
     REGISTRY.get_or_init(Default::default)
 }
 fn validate_id(id: &str) -> RemoteResult<()> {
-    if !(16..=128).contains(&id.len())
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-    {
+    if !is_plain(id, 16..=128, b"_-") {
         return Err(NativeRemoteError::Invalid("invalid transfer identifier"));
     }
     Ok(())

@@ -21,7 +21,7 @@ pub fn run(remote: &NativeRemote, root: &Path, lose_response: &AtomicBool) {
         std::fs::write(seed_root.join("baseline.txt"), b"shared baseline").unwrap();
         let seed = NativeWorkspace::initialize(&seed_root, "Concurrent publication").unwrap();
         let provision = remote
-            .provision(&seed, "writer-tests", &format!("writers-{count}"))
+            .provision(&seed, "writer-tests", &format!("writers-{count}"), None)
             .unwrap();
         applied(remote.publish(&seed, LayerMutationMode::Advance));
         let mut clients = vec![];

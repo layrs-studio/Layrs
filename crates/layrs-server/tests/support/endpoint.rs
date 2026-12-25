@@ -68,9 +68,9 @@ impl Endpoint {
 
     /// Signs an account in.
     pub fn login(&self, login: &str, password: &str) -> Self {
-        let ca = Some(self.ca.as_bytes());
-        let session = NativeRemote::login(&self.origin, login, password, ca).unwrap();
-        self.with_token(&session.access_token)
+        let request = json!({"login":login,"password":password});
+        let session: Value = ok(self.post("/v3/auth/login", request));
+        self.with_token(session["access_token"].as_str().unwrap())
     }
 
     /// Gives an account a role in a Space.

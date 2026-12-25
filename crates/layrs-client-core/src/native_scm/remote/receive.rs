@@ -49,10 +49,19 @@ impl NativeRemote {
     /// Download rooted history, preserve concurrent heads, and record a local
     /// ReceiveRemoteState Operation. Only an unambiguous head is materialized.
     pub fn receive(&self, workspace: &NativeWorkspace) -> RemoteResult<ReceiveReport> {
-        self.receive_with_faults(workspace, &scm_v1::materialize::NoMaterializationFaults)
+        self.receive_captured(workspace, &scm_v1::materialize::NoMaterializationFaults)
     }
-    /// Recovery test seam; faults cannot bypass native journal or CAS checks.
+
+    #[cfg(feature = "test-support")]
     pub fn receive_with_faults(
+        &self,
+        workspace: &NativeWorkspace,
+        faults: &dyn scm_v1::materialize::MaterializationFaults,
+    ) -> RemoteResult<ReceiveReport> {
+        self.receive_captured(workspace, faults)
+    }
+
+    fn receive_captured(
         &self,
         workspace: &NativeWorkspace,
         faults: &dyn scm_v1::materialize::MaterializationFaults,

@@ -17,7 +17,9 @@ pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint, lose: &AtomicB
     std::fs::create_dir_all(&broot).unwrap();
     std::fs::write(aroot.join("retained.txt"), b"immutable checkout bytes").unwrap();
     let a = NativeWorkspace::initialize(&aroot, "Policy operator").unwrap();
-    let project = remote.provision(&a, "policy-client", "operator").unwrap();
+    let project = remote
+        .provision(&a, "policy-client", "operator", None)
+        .unwrap();
     let initial = remote.bootstrap(&project.space_id).unwrap();
     applied(remote.publish(&a, LayerMutationMode::Advance));
     let b = remote

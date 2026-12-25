@@ -227,7 +227,7 @@ pub fn run(mut settings: Settings, token: String, root: &Path) {
     let remote = make_remote();
     let server = Server::start(&settings);
     let provision = remote
-        .provision(&workspace, "server-restart", "server-restart")
+        .provision(&workspace, "server-restart", "server-restart", None)
         .unwrap();
     applied(remote.publish(&workspace, LayerMutationMode::Advance));
     let mut baseline = remote

@@ -37,7 +37,7 @@ layrs-weave = { path = "../layrs-weave" }
 layrs-runner = { path = "../layrs-runner" }
 axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 rcgen = "0.13"
-layrs-client-core = { path = "../layrs-client-core" }
+layrs-client-core = { path = "../layrs-client-core", features = ["test-support"] }
 layrs-store-local = { path = "../layrs-store-local", features = ["test-support"] }
 tower = { version = "0.5", features = ["util"] }
 zstd = "0.13"

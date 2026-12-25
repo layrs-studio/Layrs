@@ -1,6 +1,7 @@
 //! Shared CLI/Desktop remote actions. Secrets live only in the user's
 //! `SecretStore` and process memory. Authentication responses omit bearer/device codes;
 //! explicit administration can return newly issued service/webhook secrets once.
+use super::remote::is_plain;
 use super::{NativeDevicePoll, NativeRemote, NativeWorkspace};
 use crate::secret_store::{OsSecretStore, SecretStore};
 use layrs_core::scm::{LayerId, ObjectId, SpaceId, StepId};
@@ -350,7 +351,7 @@ fn execute_remote_with_store(
             cursor,
             context_id,
         } => remote
-            .list_spaces_in_context(limit, cursor.as_deref(), context_id.as_deref())
+            .list_spaces(limit, cursor.as_deref(), context_id.as_deref())
             .map_err(remote_error),
         NativeRemoteAction::SpaceCapabilities { space } => {
             remote.space_capabilities(&space).map_err(remote_error)
@@ -604,7 +605,7 @@ fn execute_remote_with_store(
                         return Err("expectedSpace requires an explicit project context".into());
                     }
                     Ok(
-                        json!({"provisioned":remote.provision_in_context(&workspace, &slug, &space, context_id.as_deref()).map_err(remote_error)?}),
+                        json!({"provisioned":remote.provision(&workspace, &slug, &space, context_id.as_deref()).map_err(remote_error)?}),
                     )
                 }
                 NativeRemoteAction::Publish { integrate } => Ok(
@@ -703,12 +704,12 @@ fn execute_remote_with_store(
                         json!({"fileId":id,"stepId":step,"path":path,"output":output,"byteLength":length}),
                     )
                 }
-                NativeRemoteAction::Collaboration { command } => super::collaboration::execute(
-                    &remote,
-                    workspace.state().map_err(|e| e.to_string())?.space.id(),
-                    command,
-                )
-                .map_err(remote_error),
+                NativeRemoteAction::Collaboration { command } => {
+                    let state = workspace.state().map_err(|e| e.to_string())?;
+                    remote
+                        .collaborate(state.space.id(), command)
+                        .map_err(remote_error)
+                }
                 _ => unreachable!("handled without a checkout"),
             }
         }
@@ -771,12 +772,7 @@ fn validate_offline_action(action: &NativeRemoteAction) -> Result<(), String> {
             expected_generation,
             preparation_id,
         } => {
-            if preparation_id.is_empty()
-                || preparation_id.len() > 128
-                || !preparation_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
+            if !is_plain(preparation_id, 1..=128, b"-") {
                 return Err("invalid offline preparation ID".into());
             }
             expected_generation
@@ -983,12 +979,12 @@ mod tests {
             (None, Some("a&limit=1")),
         ] {
             assert!(matches!(
-                remote.list_spaces(limit, cursor),
+                remote.list_spaces(limit, cursor, None),
                 Err(super::super::NativeRemoteError::Invalid(_))
             ));
         }
         let too_long = "A".repeat(2049);
-        assert!(remote.list_spaces(None, Some(&too_long)).is_err());
+        assert!(remote.list_spaces(None, Some(&too_long), None).is_err());
         for context in [
             "workspace:",
             "space:wrong",
@@ -997,7 +993,7 @@ mod tests {
             "workspace:a?limit=1",
         ] {
             assert!(matches!(
-                remote.list_spaces_in_context(None, None, Some(context)),
+                remote.list_spaces(None, None, Some(context)),
                 Err(super::super::NativeRemoteError::Invalid(_))
             ));
         }

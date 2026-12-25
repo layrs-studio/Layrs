@@ -268,23 +268,6 @@ impl NativeRemote {
         validate_session(&session)?;
         Ok(NativeDevicePoll::Authorized(session))
     }
-    pub fn login(
-        origin: &str,
-        login: &str,
-        password: &str,
-        ca: Option<&[u8]>,
-    ) -> RemoteResult<NativeRemoteSession> {
-        let remote = Self::build(origin, "login-pending", ca)?;
-        let session: NativeRemoteSession = json(
-            remote
-                .http
-                .post(remote.url("v3/auth/login")?)
-                .json(&serde_json::json!({"login":login,"password":password}))
-                .send()?,
-        )?;
-        validate_session(&session)?;
-        Ok(session)
-    }
     fn build(origin: &str, token: &str, ca: Option<&[u8]>) -> RemoteResult<Self> {
         let origin =
             Url::parse(origin).map_err(|_| NativeRemoteError::Invalid("invalid remote URL"))?;
@@ -440,15 +423,19 @@ fn checked(response: Response) -> RemoteResult<Response> {
 fn service_error_code(bytes: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let code = value.get("error")?.get("code")?.as_str()?;
-    if code.is_empty()
-        || code.len() > 96
-        || !code
+    is_plain(code, 1..=96, b"_-").then(|| code.into())
+}
+/// Whether `value` stands as it is in a path or a query: ASCII letters, digits
+/// and `marks`.
+pub(super) fn is_plain(
+    value: &str,
+    lengths: std::ops::RangeInclusive<usize>,
+    marks: &[u8],
+) -> bool {
+    lengths.contains(&value.len())
+        && value
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return None;
-    }
-    Some(code.into())
+            .all(|b| b.is_ascii_alphanumeric() || marks.contains(&b))
 }
 fn validate_session(session: &NativeRemoteSession) -> RemoteResult<()> {
     if session.token_type != "Bearer"

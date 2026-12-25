@@ -12,7 +12,7 @@ pub fn run(remote: &NativeRemote, root: &Path) {
     std::fs::write(aroot.join("choice.txt"), b"base").unwrap();
     let a = NativeWorkspace::initialize(&aroot, "Choose client fixture").unwrap();
     let project = remote
-        .provision(&a, "client-choose", "exact-heads")
+        .provision(&a, "client-choose", "exact-heads", None)
         .unwrap();
     applied(remote.publish(&a, LayerMutationMode::Advance));
     let b = remote

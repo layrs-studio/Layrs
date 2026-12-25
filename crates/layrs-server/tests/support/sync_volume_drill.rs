@@ -110,7 +110,7 @@ pub fn run(remote: &NativeRemote, root: &Path) {
             );
             let began = Instant::now();
             let project = remote
-                .provision(&workspace, &format!("volume-{count}"), "project")
+                .provision(&workspace, &format!("volume-{count}"), "project", None)
                 .unwrap();
             applied(remote.publish(&workspace, LayerMutationMode::Advance));
             stage(

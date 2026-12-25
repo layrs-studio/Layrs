@@ -14,7 +14,10 @@ pub fn one_large_file(remote: &NativeRemote, root: &Path, name: &str) -> (SpaceI
     let bytes: Vec<u8> = (0..length).map(|n| ((n * 37) % 251) as u8).collect();
     std::fs::write(directory.join("asset.bin"), bytes).unwrap();
     let workspace = NativeWorkspace::initialize(&directory, name).unwrap();
-    let space = remote.provision(&workspace, name, name).unwrap().space_id;
+    let space = remote
+        .provision(&workspace, name, name, None)
+        .unwrap()
+        .space_id;
     applied(remote.publish(&workspace, LayerMutationMode::Advance));
     let step = workspace.state().unwrap().view.layer_heads()[0].step_ids()[0].clone();
     (space, step)
@@ -74,7 +77,7 @@ pub fn large_file(
     drop(file);
     let workspace = NativeWorkspace::initialize(&directory, "Large transfer").unwrap();
     let provision = remote
-        .provision(&workspace, "transfer-tests", "asset")
+        .provision(&workspace, "transfer-tests", "asset", None)
         .unwrap();
     applied(remote.publish(&workspace, LayerMutationMode::Advance));
     let step = workspace.state().unwrap().view.layer_heads()[0].step_ids()[0].clone();

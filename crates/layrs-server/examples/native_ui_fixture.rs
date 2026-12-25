@@ -202,7 +202,7 @@ async fn main() -> Result<()> {
         let checkout=fixture_root.join("project");std::fs::create_dir(&checkout)?;std::fs::create_dir(checkout.join("docs"))?;std::fs::write(checkout.join("docs/readme.txt"),"Première capture partagée.\n")?;
         let workspace=NativeWorkspace::initialize(&checkout,"Projet de test UI")?;
         let remote=NativeRemote::with_trusted_ca(&fixture_origin,&fixture_token,fixture_ca.as_bytes())?;
-        let provisioned=remote.provision(&workspace,"ui-team","project")?;
+        let provisioned=remote.provision(&workspace,"ui-team","project", None)?;
         let first=remote.publish(&workspace,LayerMutationMode::Advance)?;if first.status!=ReceiptStatus::Applied{return Err("fixture first publication rejected".into())}
         std::fs::write(checkout.join("docs/readme.txt"),"Première capture partagée.\nModification proposée pour la revue.\n")?;workspace.capture()?;
         let release=workspace.create_release("0.1.0-ui", "Version de recette UI")?;

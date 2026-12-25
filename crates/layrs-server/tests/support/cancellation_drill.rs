@@ -19,7 +19,7 @@ pub fn run(remote: &NativeRemote, root: &Path, gate: &Gate) {
     std::fs::write(source_root.join("contents.txt"), b"before cancellation").unwrap();
     let source = NativeWorkspace::initialize(&source_root, "Cancellation fixture").unwrap();
     let project = remote
-        .provision(&source, "cancellation", "cancellation")
+        .provision(&source, "cancellation", "cancellation", None)
         .unwrap();
     applied(remote.publish(&source, LayerMutationMode::Advance));
     let control = NativeTransferControl::new();

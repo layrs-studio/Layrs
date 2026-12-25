@@ -291,15 +291,8 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         std::fs::create_dir(aroot.join("docs")).unwrap();
         std::fs::write(aroot.join("docs/readme.txt"), b"initial contents").unwrap();
         let a = NativeWorkspace::initialize(&aroot, "Project").unwrap();
-        let logged = NativeRemote::login(
-            &origin,
-            "alice@example.com",
-            installation::PASSWORD,
-            Some(ca.as_bytes()),
-        )
-        .unwrap();
-        assert_eq!(logged.principal_id, session.principal_id);
-        let authenticated = alice.with_token(&logged.access_token).remote();
+        let authenticated = alice.login("alice@example.com", installation::PASSWORD);
+        let authenticated = authenticated.remote();
         assert_eq!(
             authenticated.whoami().unwrap()["principal_id"].as_str(),
             Some(session.principal_id.as_str())
@@ -322,14 +315,16 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
             "remote_unauthorized"
         );
         let remote = alice.remote();
-        let provision = remote.provision(&a, "native-team", "project").unwrap();
+        let provision = remote
+            .provision(&a, "native-team", "project", None)
+            .unwrap();
         let feature = a.create_layer("feature").unwrap();
         let marker = a.create_marker("baseline", "initial publication").unwrap();
         let release = a.create_release("1.0.0", "first release").unwrap();
         assert_eq!(provision.space_id, *a.state().unwrap().space.id());
         assert_eq!(
             remote
-                .provision(&a, "native-team", "project")
+                .provision(&a, "native-team", "project", None)
                 .unwrap()
                 .space_id,
             provision.space_id
@@ -624,7 +619,9 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         }
         std::fs::create_dir(client_root.join("other")).unwrap();
         let other = NativeWorkspace::initialize(client_root.join("other"), "Other").unwrap();
-        let other_provision = remote.provision(&other, "native-team", "other").unwrap();
+        let other_provision = remote
+            .provision(&other, "native-team", "other", None)
+            .unwrap();
         compare_drill::run(
             &alice,
             &provision.space_id,

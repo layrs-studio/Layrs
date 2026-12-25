@@ -211,7 +211,7 @@ pub fn run(remote: &NativeRemote, root: &Path) {
         });
         let project = report.phase(blocks, "provision", || {
             remote
-                .provision(&workspace, &format!("stream-{blocks}"), "project")
+                .provision(&workspace, &format!("stream-{blocks}"), "project", None)
                 .unwrap()
         });
         report.phase(blocks, "publish", || {

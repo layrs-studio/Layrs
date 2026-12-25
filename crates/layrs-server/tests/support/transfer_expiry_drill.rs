@@ -167,7 +167,9 @@ pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint, probe: &Probe)
         .collect::<Vec<_>>();
     std::fs::write(source.join("asset.bin"), &expected).unwrap();
     let workspace = NativeWorkspace::initialize(&source, "Expiry").unwrap();
-    let provision = remote.provision(&workspace, "expiry", "expiry").unwrap();
+    let provision = remote
+        .provision(&workspace, "expiry", "expiry", None)
+        .unwrap();
     applied(remote.publish(&workspace, LayerMutationMode::Advance));
     let target = root.join("expiry-clone");
     std::fs::create_dir(&target).unwrap();

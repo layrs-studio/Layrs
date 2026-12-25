@@ -3,17 +3,6 @@ use super::closure::object_claim;
 use super::*;
 
 impl NativeRemote {
-    pub fn read_remote_file(
-        &self,
-        workspace: &NativeWorkspace,
-        step: &StepId,
-        path: &RepoPath,
-    ) -> RemoteResult<(FileId, Vec<u8>)> {
-        let (graph, file_id) = self.authorized_file(workspace, step, path)?;
-        let bytes = graph.file_bytes(&file_id)?;
-        Ok((file_id, bytes))
-    }
-
     /// Verify the complete authorized file before creating a new output, then
     /// write one verified chunk at a time. Never replaces an existing path.
     pub fn download_remote_file(
@@ -23,7 +12,9 @@ impl NativeRemote {
         path: &RepoPath,
         output: &Path,
     ) -> RemoteResult<(FileId, u64)> {
-        let (graph, file_id) = self.authorized_file(workspace, step, path)?;
+        let binding = self.binding(workspace)?;
+        let mut graph = GraphObjects::default();
+        let file_id = self.fetch_authorized_file(&binding, step, path, &mut graph)?;
         graph.verify_file(graph.manifest(&file_id)?)?;
         let mut file = OpenOptions::new()
             .write(true)
@@ -32,18 +23,6 @@ impl NativeRemote {
         let length = graph.write_file(&file_id, &mut file)?;
         file.sync_all()?;
         Ok((file_id, length))
-    }
-
-    fn authorized_file(
-        &self,
-        workspace: &NativeWorkspace,
-        step: &StepId,
-        path: &RepoPath,
-    ) -> RemoteResult<(GraphObjects, FileId)> {
-        let binding = self.binding(workspace)?;
-        let mut graph = GraphObjects::default();
-        let file_id = self.fetch_authorized_file(&binding, step, path, &mut graph)?;
-        Ok((graph, file_id))
     }
 
     pub(super) fn fetch_authorized_file(

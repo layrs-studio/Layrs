@@ -57,7 +57,7 @@ pub fn run(
     target: &Path,
 ) {
     let space = remote
-        .provision(workspace, "long-history", "long-history")
+        .provision(workspace, "long-history", "long-history", None)
         .unwrap()
         .space_id;
     applied(remote.publish(workspace, LayerMutationMode::Advance));

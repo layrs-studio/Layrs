@@ -67,7 +67,9 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &LostResponse, server: &En
     }
     std::fs::write(aroot.join("history.txt"), b"baseline").unwrap();
     let a = NativeWorkspace::initialize(&aroot, "Published rewrite").unwrap();
-    let project = remote.provision(&a, "published-rewrite", "main").unwrap();
+    let project = remote
+        .provision(&a, "published-rewrite", "main", None)
+        .unwrap();
     let password = "rewrite member fixture password phrase";
     let account = server.account("rewrite-member@example.invalid", password, "Rewrite member");
     let member = server

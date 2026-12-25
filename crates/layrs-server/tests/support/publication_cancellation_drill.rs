@@ -32,6 +32,7 @@ pub fn run(remote: &NativeRemote, root: &Path, gate: &Gate, lose_response: &Atom
             &workspace,
             "publication-cancellation",
             "publication-cancellation",
+            None,
         )
         .unwrap();
     assert_eq!(

@@ -395,12 +395,7 @@ fn validate_progress(
     progress: &ScopedPatchProgress,
 ) -> RemoteResult<()> {
     if progress.request_digest != request.request_digest
-        || progress.session_id.is_empty()
-        || progress.session_id.len() > 128
-        || !progress
-            .session_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'_'))
+        || !is_plain(&progress.session_id, 1..=128, b"-:_")
         || progress.missing.len() > MAX_SCOPED_CHUNKS
     {
         return Err(NativeRemoteError::Invalid(

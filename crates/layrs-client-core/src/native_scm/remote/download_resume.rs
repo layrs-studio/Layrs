@@ -34,8 +34,7 @@ pub(super) struct Resume {
 
 impl NativeRemote {
     /// Dedicated owner-only cache directory. Its parent must already exist.
-    /// An override is useful for isolated clients and tests; it must not point
-    /// at a Worktree or an existing directory containing unrelated files.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_download_cache(mut self, path: impl Into<PathBuf>) -> Self {
         self.download_cache = Some(path.into());
         self

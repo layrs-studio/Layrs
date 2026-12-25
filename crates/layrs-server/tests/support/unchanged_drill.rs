@@ -103,7 +103,9 @@ pub fn run(
     std::fs::create_dir(&dest).unwrap();
     std::fs::write(source_root.join("contents.txt"), b"unchanged bytes").unwrap();
     let source = NativeWorkspace::initialize(&source_root, "Unchanged source").unwrap();
-    let project = remote.provision(&source, "unchanged", "unchanged").unwrap();
+    let project = remote
+        .provision(&source, "unchanged", "unchanged", None)
+        .unwrap();
     applied(remote.publish(&source, LayerMutationMode::Advance));
     // The clone writes its packs as files, so that one can be damaged below.
     scm_v1::set_inline_pack_limit(&dest.join(".layrs"), Some(0));
