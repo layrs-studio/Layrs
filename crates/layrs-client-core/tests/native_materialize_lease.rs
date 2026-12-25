@@ -3,7 +3,7 @@
 mod temp_dir;
 
 use layrs_client_core::native_scm::NativeWorkspace;
-use layrs_core::scm::StepId;
+use layrs_core::scm::{StepId, WorktreeId};
 use layrs_store_local::scm_v1::{
     self,
     materialize::{MaterializationFaults, MaterializationPoint},
@@ -83,14 +83,21 @@ impl MaterializationFaults for Clock {
         }
     }
 }
-fn assert_renewed(w: &NativeWorkspace) {
+/// The journal ended more than one lease after `started_ms`.
+fn assert_renewed(w: &NativeWorkspace, started_ms: i64) {
     let db = rusqlite::Connection::open(w.store_root().join("metadata/layrs.sqlite3")).unwrap();
-    let (elapsed,pending):(i64,i64)=db.query_row("SELECT min(heartbeat_at_ms-acquired_at_ms),sum(released_at_ms IS NULL) FROM materialization_leases",[],|row|Ok((row.get(0)?,row.get(1)?))).unwrap();
+    let (elapsed, unfinished): (i64, i64) = db
+        .query_row(
+            "SELECT min(updated_at_ms-?1), sum(state<>'completed') FROM recovery_journals",
+            [started_ms],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
     assert!(
         elapsed > 300_000,
         "the recipe must span more than the original lease"
     );
-    assert_eq!(pending, 0);
+    assert_eq!(unfinished, 0);
     assert!(
         scm_v1::fsck_existing(w.store_root(), scm_v1::FsckOptions::default())
             .unwrap()
@@ -108,6 +115,7 @@ fn checkout_and_both_recovery_directions_renew_over_multiple_lease_periods() {
         let (w, target) = f.prepare();
         let old = w.state().unwrap().operation.id().clone();
         let clock = Clock::new(stop);
+        let started_ms = clock.now.load(Ordering::SeqCst);
         let result = w.restore_step_with_faults(&target, None, &clock);
         if let Some(point) = stop {
             assert!(result.is_err());
@@ -128,7 +136,7 @@ fn checkout_and_both_recovery_directions_renew_over_multiple_lease_periods() {
             f.assert_files(true);
             assert_ne!(w.state().unwrap().operation.id(), &old);
         }
-        assert_renewed(&w);
+        assert_renewed(&w, started_ms);
         assert!(!w.needs_repair().unwrap());
     }
 }
@@ -136,6 +144,7 @@ fn checkout_and_both_recovery_directions_renew_over_multiple_lease_periods() {
 struct LoseLease {
     clock: Clock,
     store: PathBuf,
+    worktree: WorktreeId,
     mode: u8,
     hit: AtomicBool,
 }
@@ -154,7 +163,7 @@ impl MaterializationFaults for LoseLease {
         }
         let mut store = scm_v1::open_exclusive(&self.store).unwrap();
         let mut journal = NativeRecovery::new(&mut store).unwrap();
-        let record = journal.list_pending().unwrap().remove(0);
+        let record = journal.unfinished(&self.worktree).unwrap().unwrap();
         // Advance beyond expiry then exercise the real claim API. Mode0 leaves
         // the original owner expired; modes1/2 change owner or generation.
         let takeover_time = self.clock.now.load(Ordering::SeqCst) + 300_001;
@@ -163,10 +172,10 @@ impl MaterializationFaults for LoseLease {
             let owner = if self.mode == 1 {
                 "competing-owner"
             } else {
-                record.owner_token.as_deref().unwrap()
+                record.owner.as_deref().unwrap()
             };
             journal
-                .claim(&record.id, owner, takeover_time, 300_000)
+                .claim(&record.plan.id, owner, takeover_time)
                 .unwrap();
         }
         Ok(())
@@ -181,9 +190,11 @@ fn expired_or_reclaimed_lease_stops_before_next_filesystem_mutation() {
         let faults = LoseLease {
             clock: Clock::new(None),
             store: w.store_root().to_path_buf(),
+            worktree: w.worktree_id().clone(),
             mode,
             hit: AtomicBool::new(false),
         };
+        let started_ms = faults.clock.now.load(Ordering::SeqCst);
         assert!(w.restore_step_with_faults(&target, None, &faults).is_err());
         assert!(faults.hit.load(Ordering::SeqCst));
         assert_eq!(w.state().unwrap().operation.id(), &old);
@@ -202,7 +213,7 @@ fn expired_or_reclaimed_lease_stops_before_next_filesystem_mutation() {
         assert_eq!(w.recover_with_faults(&faults.clock).unwrap(), 1);
         f.assert_files(false);
         assert_eq!(w.state().unwrap().operation.id(), &old);
-        assert_renewed(&w);
+        assert_renewed(&w, started_ms);
     }
 }
 

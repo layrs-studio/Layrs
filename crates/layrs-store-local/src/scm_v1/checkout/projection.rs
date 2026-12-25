@@ -1,8 +1,14 @@
 use super::*;
 use layrs_core::scm::{FileId, Symlink, TreeEntryTarget, TreeId};
+use serde::{Deserialize, Serialize};
 
 /// Physical checkout identity without retaining file content in memory.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum CheckoutProjectionContent {
     File {
         file_id: FileId,

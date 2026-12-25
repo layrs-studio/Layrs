@@ -4,13 +4,13 @@ use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use std::{fs, path::Path, time::Duration};
 
 pub fn require_idle(db: &Connection) -> CompactionResult<()> {
-    for query in [
-        "SELECT EXISTS(SELECT 1 FROM recovery_operations WHERE state!='completed')",
-        "SELECT EXISTS(SELECT 1 FROM materialization_leases WHERE released_at_ms IS NULL)",
-    ] {
-        if db.query_row(query, [], |row| row.get::<_, bool>(0))? {
-            return Err("metadata compaction refused: recovery or lease in a Worktree".into());
-        }
+    let unfinished: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM recovery_journals WHERE state<>'completed')",
+        [],
+        |row| row.get(0),
+    )?;
+    if unfinished {
+        return Err("metadata compaction refused: a Worktree has an unfinished recovery".into());
     }
     Ok(())
 }

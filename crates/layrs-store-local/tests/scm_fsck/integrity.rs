@@ -156,15 +156,6 @@ fn metadata_rows_that_contradict_the_store_are_reported() {
             .execute("UPDATE meta SET store_id='store:wrong'", [])
             .unwrap();
         connection.execute("INSERT INTO layers(layer_id,space_id,payload_json) VALUES('layer:orphan','space:missing','{}')", []).unwrap();
-        connection.execute(
-            "INSERT INTO recovery_operations(
-                recovery_operation_id,idempotency_key,request_digest,worktree_id,operation_id,
-                recovery_type,state,payload_json,evidence_json,attempt_count,owner_token,last_error,
-                created_at_ms,updated_at_ms,completed_at_ms
-             ) VALUES('operation:mixed','recovery:test','digest','worktree:missing','operation:mixed',
-                      'restore','pending','{}','{}',0,NULL,NULL,0,0,NULL)",
-            [],
-        ).unwrap();
         connection
             .execute(
                 "INSERT INTO markers VALUES('marker:orphan','space:a',?1,'{}')",
@@ -177,7 +168,6 @@ fn metadata_rows_that_contradict_the_store_are_reported() {
         FsckFindingCode::StoreIdMismatch,
         FsckFindingCode::ProjectionDivergence,
         FsckFindingCode::ForeignKeyViolation,
-        FsckFindingCode::RecoveryOperationMixing,
         FsckFindingCode::GcRootInvalid,
     ] {
         assert!(codes.contains(&expected), "missing {expected:?}: {codes:?}");

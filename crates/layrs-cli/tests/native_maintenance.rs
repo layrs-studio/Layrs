@@ -222,11 +222,14 @@ fn maintenance_rewrites_the_metadata() {
         outcome(&mut command, true)
     };
     json(&["init", "Project"]);
-    for n in 0..3 {
-        fs::write(checkout.join(format!("f{n}")), format!("content {n}")).unwrap();
-        json(&["step"]);
-    }
     let store = checkout.join(".layrs");
+    rusqlite::Connection::open(store.join("metadata/layrs.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<9999)
+             INSERT INTO history_identities SELECT 'actor', printf('actor:%05d', i) FROM n;",
+        )
+        .unwrap();
     let note = store.join("metadata").join("metadata-rewritten");
     let data = json(&["maintenance"]);
     assert_eq!(data["metadata"]["status"], "rewritten", "{data}");

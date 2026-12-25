@@ -114,7 +114,9 @@ fn reads_writes_and_leases_refuse_compaction_without_mutation() {
     let db = rusqlite::Connection::open(f.database()).unwrap();
     db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
     db.execute(
-        "INSERT INTO materialization_leases(worktree_id,resource_key,recovery_operation_id,owner_token,generation,acquired_at_ms,heartbeat_at_ms,expires_at_ms,released_at_ms) VALUES('worktree:fixture','fixture','recovery:fixture','owner',1,0,1,2,NULL)",
+        "INSERT INTO recovery_journals
+         VALUES('recovery:fixture','worktree:fixture','digest','operation:old','operation:new',
+                '/checkout','identity',NULL,'applying','owner',1,2,1)",
         [],
     )
     .unwrap();

@@ -1,100 +1,77 @@
-//! Cooperative lease renewal during bounded filesystem work. Expired or stolen
-//! leases are never reacquired here: the pending journal must be recovered.
+//! Renewal of a journal's lease during the bounded filesystem work it covers.
+//! An expired or lost lease is never taken again here: the journal is left for
+//! recovery.
 use super::*;
 
-pub(super) const LEASE_MS: i64 = 300_000;
 const RENEW_EVERY_MS: i64 = 30_000;
 
+/// Ticks run per path and per chunk read: the directory bindings are checked
+/// again there this often only, like `NativeStoreOpen::connection()`. They are
+/// always checked before staging, in `force()`, by every renewal's exclusive
+/// session and at the batch's commit.
+const TICK_IDENTITY_RECHECK: std::time::Duration = std::time::Duration::from_millis(250);
+
 pub(super) struct LeaseKeeper<'a> {
-    root: &'a Path,
-    store_directory: &'a PinnedDirectory,
-    metadata_directory: &'a PinnedDirectory,
-    id: &'a RecoveryId,
-    owner: &'a str,
-    pub leases: Vec<ResourceLease>,
+    store: &'a BoundStore<'a>,
+    pub lease: RecoveryLease,
     faults: &'a dyn MaterializationFaults,
-    last_ms: i64,
-    /// Last implicit identity recheck by `tick()`; `force()` always rechecks.
+    renewed_at_ms: i64,
     verified_at: Option<std::time::Instant>,
-    /// The materialization holds the exclusive Store capability: nobody can
-    /// take the Store, so nobody can claim its leases and they are not renewed
-    /// (a renewal would open the Store again). The metadata commit extends
-    /// them, then completes the journal.
+    /// The materialization holds the exclusive Store capability: nobody else
+    /// can claim its journal and the lease is not renewed (a renewal would open
+    /// the Store again). The metadata commit extends it, then completes the
+    /// journal.
     holding: bool,
 }
 
-/// Progress ticks run per scanned entry and chunk. Rebinding checks there are
-/// throttled like `NativeStoreOpen::connection()`. Unconditional Store and
-/// metadata checks remain before staging, in `force()` before metadata, in the
-/// 30 s renewal's bound exclusive open and at the batch commit.
-const TICK_IDENTITY_RECHECK: std::time::Duration = std::time::Duration::from_millis(250);
 impl<'a> LeaseKeeper<'a> {
     pub fn new(
-        root: &'a Path,
-        store_directory: &'a PinnedDirectory,
-        metadata_directory: &'a PinnedDirectory,
-        id: &'a RecoveryId,
-        owner: &'a str,
-        leases: Vec<ResourceLease>,
+        store: &'a BoundStore<'a>,
+        lease: RecoveryLease,
         faults: &'a dyn MaterializationFaults,
-    ) -> io::Result<Self> {
-        let last_ms = leases
-            .iter()
-            .map(|lease| lease.expires_at_ms - LEASE_MS)
-            .min()
-            .ok_or_else(|| error("materialization has no resource leases"))?;
-        Ok(Self {
-            root,
-            store_directory,
-            metadata_directory,
-            id,
-            owner,
-            leases,
+    ) -> Self {
+        Self {
+            store,
+            renewed_at_ms: lease.expires_at_ms - LEASE_MS,
+            lease,
             faults,
-            last_ms,
             verified_at: None,
             holding: false,
-        })
+        }
     }
+
     /// See `holding`.
     pub fn holding_store(mut self, holding: bool) -> Self {
         self.holding = holding;
         self
     }
+
     pub fn tick(&mut self) -> io::Result<()> {
         self.renew(false)
     }
+
     pub fn force(&mut self) -> io::Result<()> {
         self.renew(true)
     }
+
     fn renew(&mut self, force: bool) -> io::Result<()> {
         if force
             || self
                 .verified_at
                 .is_none_or(|at| at.elapsed() >= TICK_IDENTITY_RECHECK)
         {
-            self.store_directory.verify_path_identity()?;
-            self.metadata_directory.verify_path_identity()?;
+            self.store.verify()?;
             self.verified_at = Some(std::time::Instant::now());
         }
+        // A wall clock set back does not end a lease: no renewal until it has
+        // caught up.
         let now = self.faults.lease_time_ms()?;
-        // A backwards wall-clock correction does not expire an existing lease.
-        // Avoid an O(paths²) renewal storm while time catches up.
-        if !self.holding && (force || now.saturating_sub(self.last_ms) >= RENEW_EVERY_MS) {
-            let mut store = open_exclusive(self.root)
-                .map_err(error)?
-                .with_filesystem_identity(&self.store_directory.identity_token())?
-                .with_metadata_identity(&self.metadata_directory.identity_token())?;
-            self.leases = NativeRecovery::new(&mut store)
-                .map_err(error)?
-                .heartbeat(self.id, self.owner, &self.leases, now, LEASE_MS)
+        if !self.holding && (force || now.saturating_sub(self.renewed_at_ms) >= RENEW_EVERY_MS) {
+            let mut session = self.store.open_exclusive()?;
+            self.lease = NativeRecovery::new(&mut session)
+                .and_then(|mut journal| journal.renew(&self.lease, now))
                 .map_err(error)?;
-            self.last_ms = self
-                .leases
-                .iter()
-                .map(|lease| lease.expires_at_ms - LEASE_MS)
-                .min()
-                .ok_or_else(|| error("materialization lost resource leases"))?;
+            self.renewed_at_ms = self.lease.expires_at_ms - LEASE_MS;
         }
         Ok(())
     }

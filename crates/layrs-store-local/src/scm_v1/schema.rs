@@ -13,12 +13,12 @@ pub const SCHEMA_VERSION: u32 = 4;
 
 /// BLAKE3 of [`SCHEMA_SQL`] exactly as embedded in the binary.
 pub const SCHEMA_CHECKSUM: &str =
-    "f517202b32f1c36c3501e824b103f440c06d5595d02e5ce1bb4c56de4c7dd696";
+    "e6697eb2b9bbb2df79f7e6077ec361d1d49f8c7c945e6337098ca248911255c5";
 
 /// BLAKE3 fingerprint of ordered non-internal `sqlite_schema` rows produced
 /// by the baseline, including tables and explicit indexes.
 pub const SCHEMA_FINGERPRINT: &str =
-    "6f124848d8570f226baf64ffe94592b03f13accd006c3751bbdbc051dcbc4fed";
+    "71d8f1634b48b655326802ed318230acd776d53b6fe5d5d158ff75eaa722720a";
 
 /// The statements that create a fresh database.
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
@@ -48,9 +48,8 @@ pub const REQUIRED_TABLES: &[&str] = &[
     "release_publications",
     "current_repository_views",
     "operation_heads",
-    "recovery_operations",
+    "recovery_journals",
     "recovery_paths",
-    "materialization_leases",
     "history_clock",
     "space_initializers",
     "history_identities",

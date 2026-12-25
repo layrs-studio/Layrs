@@ -283,7 +283,7 @@ fn metadata_foreign_and_real_schema_tampering_are_refused() {
     let index_path = temporary.database("missing-index.sqlite3");
     let index = create_fresh(&index_path, Duration::from_millis(50), &test_store_id()).unwrap();
     index
-        .execute("DROP INDEX recovery_operations_worktree_idx", [])
+        .execute("DROP INDEX recovery_journals_worktree_idx", [])
         .unwrap();
     drop(index);
     assert!(matches!(

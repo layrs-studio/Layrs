@@ -1,4 +1,4 @@
-//! Entity payload projections and recovery separation.
+//! The entity rows against their payloads.
 use super::*;
 use crate::scm_v1::entity_tables::{
     EntityTable, LAYERS, MARKERS, RELEASE_PUBLICATIONS, RELEASES, SPACES, WORKTREES,
@@ -77,22 +77,6 @@ impl Context<'_> {
         }
         if let Some(divergence) = table.divergence(id, &row, &value) {
             self.projection_divergence(table.name, id, &divergence);
-        }
-        Ok(())
-    }
-
-    pub(super) fn check_recovery_separation(&mut self) -> Result<(), FsckError> {
-        let mixed = query_strings_no_param(
-            self.connection,
-            "SELECT r.recovery_operation_id FROM recovery_operations r \
-             JOIN operations o ON o.operation_id=r.recovery_operation_id",
-        )?;
-        for id in mixed {
-            self.error(
-                FsckFindingCode::RecoveryOperationMixing,
-                Some(id),
-                "technical RecoveryOperation identity is also a user-visible Operation",
-            );
         }
         Ok(())
     }

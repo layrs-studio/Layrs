@@ -78,10 +78,8 @@ pub use read::{
     ObservationProjection, ObservationSnapshot,
 };
 pub use recovery::{
-    ClaimOutcome, MutationOutcome, NativeRecovery, PathEvidence, RecoveryError,
-    RecoveryFaultInjector, RecoveryFaultPoint, RecoveryId, RecoveryPathPlan, RecoveryPathRecord,
-    RecoveryPathResult, RecoveryPathRole, RecoveryPathState, RecoveryPlan, RecoveryPreparation,
-    RecoveryRecord, RecoveryResult, RecoveryState, RecoveryType, ResourceLease,
+    NativeRecovery, PathEvidence, RecoveryError, RecoveryId, RecoveryLease, RecoveryPath,
+    RecoveryPlan, RecoveryRecord, RecoveryResult, StagedFile,
 };
 pub use repository::NativeScmRepository;
 #[cfg(any(test, feature = "test-support"))]

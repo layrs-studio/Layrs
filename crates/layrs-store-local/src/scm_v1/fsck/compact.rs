@@ -470,13 +470,6 @@ impl Context<'_> {
                 "operation_id",
             ),
             (
-                "recovery_operations",
-                "recovery_operation_id",
-                "operation_id",
-                "operations",
-                "operation_id",
-            ),
-            (
                 "step_observations",
                 "observation_id",
                 "operation_id",
@@ -1031,29 +1024,6 @@ impl Context<'_> {
                             ),
                         );
                     }
-                }
-            }
-        }
-        for (table, sql) in [(
-            "recovery_paths",
-            "SELECT expected_object_id FROM recovery_paths WHERE expected_object_id IS NOT NULL",
-        )] {
-            for id in query_strings_no_param(self.connection, sql)? {
-                if !self.consume_cpu(1) {
-                    return Ok(());
-                }
-                // Beside an unreadable pack, an object it may hold is
-                // unknown, not absent.
-                let unknown = damaged && may_be_unreadable(&catalog, &id);
-                if !unknown && !self.object_ids.contains_key(&id) {
-                    self.finding(
-                        FsckFindingCode::ForeignKeyViolation,
-                        FsckSeverity::Error,
-                        None,
-                        Some(id),
-                        None,
-                        format!("{table} references an object that is not registered"),
-                    );
                 }
             }
         }

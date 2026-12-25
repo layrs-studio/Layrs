@@ -248,8 +248,7 @@ pub fn trim_projections(root: impl AsRef<std::path::Path>) -> Result<ProjectionT
         let connection = store.connection().map_err(error)?;
         let pending: bool = connection
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM recovery_operations \
-                 WHERE state IN ('pending', 'prepared', 'applying'))",
+                "SELECT EXISTS(SELECT 1 FROM recovery_journals WHERE state<>'completed')",
                 [],
                 |row| row.get(0),
             )

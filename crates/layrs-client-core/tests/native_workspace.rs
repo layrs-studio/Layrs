@@ -5,7 +5,7 @@ use layrs_client_core::native_scm::*;
 use layrs_core::scm::{Chunk, OperationKind, StoreId};
 use layrs_store::scm::StoreObjectId;
 use layrs_store_local::scm_v1;
-use std::{fs, path::PathBuf};
+use std::fs;
 use stored_object::stored_object;
 use temp_dir::TempDir;
 
@@ -278,10 +278,14 @@ fn interrupted_materialization_retains_backup_and_blocks_new_capture() {
     let mut store = scm_v1::open_exclusive(workspace.store_root()).unwrap();
     let pending = scm_v1::NativeRecovery::new(&mut store)
         .unwrap()
-        .list_pending()
+        .unfinished(workspace.worktree_id())
+        .unwrap()
         .unwrap();
-    assert_eq!(pending.len(), 1);
-    let backup = PathBuf::from(pending[0].payload["backupRoot"].as_str().unwrap()).join("old-0");
+    let backup = workspace
+        .store_root()
+        .join("metadata/repair-backups")
+        .join(pending.plan.attempt_folder.unwrap())
+        .join("old-0");
     assert_eq!(fs::read(backup).unwrap(), b"valuable new work");
     drop(store);
     assert!(workspace.capture().is_err());

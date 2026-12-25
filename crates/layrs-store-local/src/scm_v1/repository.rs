@@ -23,6 +23,7 @@ use super::cas::{
     CasFaultInjector, CasFaultPoint, DurableHorizon, NativeCasWriter, PackPublication, PutItem,
     RegisteredCatalog,
 };
+use super::recovery::{self, RecoveryLease};
 use super::write_batch::{
     ApplyBatchReceipt, RepositoryFaultInjector, RepositoryFaultPoint, no_faults,
 };
@@ -43,7 +44,7 @@ pub struct NativeScmRepository {
     root: PathBuf,
     faults: Arc<dyn RepositoryFaultInjector>,
     cas_faults: Arc<dyn CasFaultInjector>,
-    materialization_permit: Option<(String, String)>,
+    materialization_permit: Option<RecoveryLease>,
     expected_identity: Option<String>,
     expected_metadata_identity: Option<String>,
     expected_store_id: Option<StoreId>,
@@ -52,8 +53,6 @@ pub struct NativeScmRepository {
 
 /// The materializer's lease (`materialize::lease::LEASE_MS`): what a lease
 /// still live when a batch took the Store is extended to, from now.
-const MATERIALIZATION_LEASE_MS: i64 = 300_000;
-
 fn wall_time_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -62,16 +61,9 @@ fn wall_time_ms() -> i64 {
         })
 }
 
-/// What completes a materialization journal (`completing`).
-pub(crate) struct MaterializationCompletion {
-    pub(crate) leases: Vec<super::recovery::ResourceLease>,
-    pub(crate) evidence: serde_json::Value,
-    pub(crate) path_results: Vec<super::recovery::RecoveryPathResult>,
-}
-
-/// A completion and the lease clock it reads when it runs, inside the
-/// batch's transaction.
-type Completing<'c> = Option<(&'c MaterializationCompletion, &'c dyn Fn() -> Result<i64>)>;
+/// The lease clock of a batch that also completes its permit's journal, read
+/// when the completion runs, inside the batch's transaction.
+type Completing<'c> = Option<&'c dyn Fn() -> Result<i64>>;
 
 struct NoCasFaults;
 impl CasFaultInjector for NoCasFaults {
@@ -172,9 +164,9 @@ impl NativeScmRepository {
         Ok(())
     }
 
-    pub(crate) fn for_materialization(root: &Path, recovery_id: &str, owner: &str) -> Self {
+    pub(crate) fn for_materialization(root: &Path, permit: RecoveryLease) -> Self {
         let mut repository = Self::new(root).with_short_acquisition();
-        repository.materialization_permit = Some((recovery_id.into(), owner.into()));
+        repository.materialization_permit = Some(permit);
         repository
     }
 
@@ -187,7 +179,6 @@ impl NativeScmRepository {
         batch: &WriteBatch,
         chunks: &[(ChunkId, u64)],
         read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
-        completion: &MaterializationCompletion,
         clock: &dyn Fn() -> Result<i64>,
     ) -> Result<ApplyBatchOutcome> {
         self.apply_batch_with_chunks_guarded(
@@ -196,7 +187,7 @@ impl NativeScmRepository {
             read_chunk,
             |_| Ok(()),
             self.acquisition_budget,
-            Some((completion, clock)),
+            Some(clock),
         )
     }
 
@@ -214,7 +205,6 @@ impl NativeScmRepository {
         batch: &WriteBatch,
         chunks: &[(ChunkId, u64)],
         read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
-        completion: &MaterializationCompletion,
         clock: &dyn Fn() -> Result<i64>,
     ) -> Result<ApplyBatchOutcome> {
         Self::preflight_batch(batch, chunks)?;
@@ -227,7 +217,7 @@ impl NativeScmRepository {
             chunks,
             read_chunk,
             |_| Ok(()),
-            Some((completion, clock)),
+            Some(clock),
         )
     }
 
@@ -658,26 +648,15 @@ impl NativeScmRepository {
                 receipt.to_bytes()
             ],
         )?;
-        if let Some((completion, clock)) = completing {
-            let (id, owner) = self
+        if let Some(clock) = completing {
+            let lease = self
                 .materialization_permit
                 .as_ref()
                 .ok_or_else(|| native_backend("a journal completion needs a permit"))?;
-            let id = super::recovery::RecoveryId::parse(id.clone())
+            // Read now: a lease that expired while the batch was validated is
+            // refused.
+            recovery::complete(&guard, lease, clock()?)
                 .map_err(|error| native_backend(error.to_string()))?;
-            // The lease clock read now, inside the transaction: a lease that
-            // expired while the batch was validated is refused.
-            let now_ms = clock()?;
-            super::recovery::complete_in_transaction(
-                &guard,
-                &id,
-                owner,
-                &completion.leases,
-                completion.evidence.clone(),
-                &completion.path_results,
-                now_ms,
-            )
-            .map_err(|error| native_backend(error.to_string()))?;
         }
         self.hit(RepositoryFaultPoint::AfterReceiptBeforeCommit)?;
         Ok(ApplyBatchOutcome::Applied {
@@ -708,11 +687,10 @@ impl NativeScmRepository {
         Ok(has_receipt)
     }
 
-    /// A pending materialization of a Worktree this batch moves must be ours
-    /// (permit, owner, `applying`, digest) with every lease live when this
-    /// batch took the exclusive Store (`locked_at_ms`). Those leases are then
-    /// extended from now: nothing could claim them since, and the journal
-    /// completion later in this transaction checks them at its own time.
+    /// A Worktree with an unfinished journal moves only by that journal's own
+    /// batch, whose lease was live when this one took the exclusive Store
+    /// (`locked_at_ms`). Nothing could claim it since: it is extended from now,
+    /// and the completion later in this transaction checks it at its own time.
     fn check_materializations(
         &self,
         connection: &Mutex<Connection>,
@@ -724,40 +702,26 @@ impl NativeScmRepository {
             let StoreMutation::WorktreeActiveOperation(change) = mutation else {
                 continue;
             };
-            let mut query = guard.prepare("SELECT recovery_operation_id,state,owner_token,json_extract(payload_json,'$.batchDigest') FROM recovery_operations WHERE worktree_id=?1 AND recovery_type IN ('materialize','restore') AND state <> 'completed'").map_err(sql_backend)?;
-            let rows = query
-                .query_map([change.worktree_id().as_str()], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                    ))
-                })
-                .map_err(sql_backend)?;
-            for row in rows {
-                let (id, state, owner, digest) = row.map_err(sql_backend)?;
-                let permitted =
-                    self.materialization_permit
-                        .as_ref()
-                        .is_some_and(|(permit_id, token)| {
-                            permit_id == &id && owner.as_ref() == Some(token)
-                        })
-                        && state == "applying"
-                        && digest.as_deref() == Some(batch.request_digest().to_string().as_str());
-                let (total, expired): (i64,i64) = guard.query_row("SELECT count(*),COALESCE(sum(CASE WHEN released_at_ms IS NOT NULL OR expires_at_ms <= ?2 THEN 1 ELSE 0 END),0) FROM materialization_leases WHERE recovery_operation_id=?1", params![&id, locked_at_ms], |r| Ok((r.get(0)?,r.get(1)?))).map_err(sql_backend)?;
-                if !permitted || total == 0 || expired != 0 {
-                    return Err(StoreError::Backend {
-                        message: format!("worktree_needs_repair: pending materialization {id}"),
-                    });
-                }
-                guard
-                    .execute(
-                        "UPDATE materialization_leases SET expires_at_ms = MAX(expires_at_ms, ?2) \
-                         WHERE recovery_operation_id = ?1 AND released_at_ms IS NULL",
-                        params![&id, wall_time_ms().saturating_add(MATERIALIZATION_LEASE_MS)],
-                    )
-                    .map_err(sql_backend)?;
+            let worktree = change.worktree_id();
+            if !recovery::is_unfinished(&guard, worktree).map_err(sql_backend)? {
+                continue;
+            }
+            let permitted = match &self.materialization_permit {
+                Some(lease) => recovery::extend_for_batch(
+                    &guard,
+                    lease,
+                    worktree,
+                    &batch.request_digest().to_string(),
+                    locked_at_ms,
+                    wall_time_ms(),
+                )
+                .map_err(sql_backend)?,
+                None => false,
+            };
+            if !permitted {
+                return Err(StoreError::Backend {
+                    message: format!("worktree_needs_repair: unfinished checkout of {worktree}"),
+                });
             }
         }
         Ok(())

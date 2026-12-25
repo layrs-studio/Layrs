@@ -93,8 +93,13 @@ fn public_read_and_repository_callers_keep_ordinary_and_short_policies_distinct(
     });
     assert_eq!(guard_calls.get(), 0);
     assert_caller_policy("repository acceptance", 5, || {
-        NativeScmRepository::for_materialization(&root, "recovery:probe", "owner:probe")
-            .apply_batch(&batch)
+        let permit = crate::scm_v1::RecoveryLease {
+            recovery_id: crate::scm_v1::RecoveryId::parse("recovery:probe").unwrap(),
+            owner: "owner:probe".into(),
+            generation: 1,
+            expires_at_ms: 1,
+        };
+        NativeScmRepository::for_materialization(&root, permit).apply_batch(&batch)
     });
     assert_caller_policy("repository acceptance", 5, || {
         NativeScmRepository::new(&root)

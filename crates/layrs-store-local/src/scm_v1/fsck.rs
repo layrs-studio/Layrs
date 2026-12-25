@@ -54,7 +54,6 @@ pub enum FsckFindingCode {
     CrossSpaceReference,
     CurrentReferenceInvalid,
     ProjectionDivergence,
-    RecoveryOperationMixing,
     GcRootInvalid,
     UncheckpointedWal,
     WorkBudgetExceeded,
@@ -83,7 +82,6 @@ impl FsckFindingCode {
             Self::CrossSpaceReference => "cross_space_reference",
             Self::CurrentReferenceInvalid => "current_reference_invalid",
             Self::ProjectionDivergence => "projection_divergence",
-            Self::RecoveryOperationMixing => "recovery_operation_mixing",
             Self::GcRootInvalid => "gc_root_invalid",
             Self::UncheckpointedWal => "uncheckpointed_wal",
             Self::WorkBudgetExceeded => "work_budget_exceeded",
@@ -281,7 +279,6 @@ impl NativeFsck {
         if context.work_truncated {
             return Ok(context.finish());
         }
-        context.check_recovery_separation()?;
         context.compute_gc_reachability()?;
         Ok(context.finish())
     }
@@ -531,7 +528,7 @@ impl<'a> Context<'a> {
             UNION ALL SELECT 1 FROM releases UNION ALL SELECT 1 FROM release_proofs
             UNION ALL SELECT 1 FROM release_publications
             UNION ALL SELECT 1 FROM current_repository_views UNION ALL SELECT 1 FROM operation_heads
-            UNION ALL SELECT 1 FROM recovery_operations UNION ALL SELECT 1 FROM recovery_paths
+            UNION ALL SELECT 1 FROM recovery_journals UNION ALL SELECT 1 FROM recovery_paths
         ";
         let sql = format!("SELECT 1 FROM ({WORK_ROWS}) LIMIT ?1");
         let mut statement = self.connection.prepare(&sql)?;

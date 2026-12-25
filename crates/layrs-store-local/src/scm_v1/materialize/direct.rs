@@ -20,15 +20,12 @@
 use super::*;
 
 pub(super) struct DirectCheckout<'a> {
-    pub(super) store_root: &'a Path,
-    pub(super) store_identity: &'a str,
-    pub(super) metadata_identity: &'a str,
-    pub(super) store_directory: &'a PinnedDirectory,
+    pub(super) store: &'a BoundStore<'a>,
     pub(super) worktree_id: &'a WorktreeId,
     pub(super) checkout_root: &'a str,
     pub(super) identity: &'a str,
     pub(super) attempt_name: &'a str,
-    pub(super) journaled_folders: &'a std::collections::BTreeSet<std::ffi::OsString>,
+    pub(super) journaled_folders: &'a std::collections::BTreeSet<String>,
     pub(super) recovery_pending: bool,
     pub(super) target_step: Option<&'a layrs_core::scm::StepId>,
     pub(super) projection: &'a layrs_core::scm::TreeId,
@@ -50,10 +47,7 @@ pub(super) fn apply(
     if context.recovery_pending {
         return Err(error("worktree_needs_repair: pending checkout journal"));
     }
-    let backups = context
-        .store_directory
-        .ensure_child_unsynced("metadata".as_ref())?
-        .ensure_child_unsynced("repair-backups".as_ref())?;
+    let backups = context.store.ensure_backups()?;
     sweep_unjournaled_attempts(&backups, context.worktree_id, context.journaled_folders);
     let attempt = empty_attempt_folder(&backups, context.attempt_name.as_ref())?;
     let mut sealed = Vec::new();
@@ -61,14 +55,14 @@ pub(super) fn apply(
         // The change index (a cache) is read while the files are staged and
         // the batch validated (`write` records it).
         let loading = super::super::change_index::ChangeIndex::is_enabled(
-            context.store_root,
+            context.store.root,
             context.worktree_id,
         )
         .then(|| {
             scope.spawn(|| {
                 let _span = crate::perf::span("materialize.change_index_load");
                 super::super::change_index::ChangeIndex::load(
-                    context.store_root,
+                    context.store.root,
                     context.worktree_id,
                 )
             })
@@ -100,11 +94,13 @@ pub(super) fn apply(
     // the staged files left (the transition failed) go with the folder.
     // Best effort: a leftover is swept later; a retry of the same batch
     // needs the folder empty.
-    let root = super::super::NativeStoreLayout::new(context.store_root)
-        .map_err(error)?
-        .repair_backups_dir()
-        .join(context.attempt_name);
-    purge_completed_backup(&backups, attempt, &root, &sealed, false);
+    purge_completed_backup(
+        &backups,
+        attempt,
+        context.attempt_name.as_ref(),
+        &sealed,
+        false,
+    );
     discard_attempt(&backups, context.attempt_name.as_ref());
     result
 }
@@ -144,7 +140,6 @@ fn write(
                     continue;
                 };
                 checkout.verify_path_identity()?;
-                let expected = fingerprint(Some(content));
                 let (parent, name) = checkout.existing_parent(Path::new(path))?;
                 let original = parent.open_leaf(&name)?;
                 let aside = format!("old-{index}");
@@ -159,7 +154,7 @@ fn write(
                 // for bytes that were not proven.
                 let seal = BackupSeal::of(&file);
                 let unchanged = seal.is_some()
-                    && matches_fingerprint(Some(&file), &expected, &mut || Ok(()))?
+                    && matches_content(Some(&file), Some(content), &mut || Ok(()))?
                     && BackupSeal::of(&file) == seal;
                 drop(file);
                 match seal {
@@ -322,7 +317,7 @@ fn write(
                     return;
                 };
                 let _span = crate::perf::span("materialize.change_index");
-                record_index(index, context.store_root, paths, proven, |index| {
+                record_index(index, context.store.root, paths, proven, |index| {
                     index.bind_digested(context.projection, context.after, &digest);
                     if let Some(step) = context.target_step {
                         index.set_base_step(step);
@@ -331,10 +326,9 @@ fn write(
             });
         }
         let metadata = crate::perf::span("materialize.direct_metadata");
-        let outcome = NativeScmRepository::new(context.store_root)
-            .with_short_acquisition()
-            .with_store_identity(context.store_identity)
-            .with_metadata_identity(context.metadata_identity)
+        let outcome = context
+            .store
+            .bind_repository(NativeScmRepository::new(context.store.root).with_short_acquisition())
             .apply_batch_with_chunks_before_commit(
                 context.batch,
                 sources.chunks,

@@ -190,77 +190,44 @@ CREATE TABLE operation_heads (
     FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE
 ) STRICT;
 
-CREATE TABLE recovery_operations (
-    recovery_operation_id TEXT PRIMARY KEY CHECK (length(recovery_operation_id) > 0),
-    idempotency_key TEXT NOT NULL UNIQUE CHECK (
-        length(idempotency_key) > 0 AND instr(idempotency_key, char(0)) = 0
-    ),
-    request_digest TEXT NOT NULL CHECK (length(request_digest) > 0),
+-- What recovery needs of a checkout write (scm_v1/recovery.rs). The lease of
+-- an unfinished journal is its owner's until it expires; each claim gives it a
+-- new generation. A completed journal numbers the attempts of its batch and
+-- names their folders. attempt_folder: none for a first checkout, which is
+-- written in place.
+CREATE TABLE recovery_journals (
+    recovery_id TEXT PRIMARY KEY CHECK (recovery_id GLOB 'recovery:?*'),
     worktree_id TEXT NOT NULL,
-    operation_id TEXT,
-    recovery_type TEXT NOT NULL CHECK (recovery_type IN (
-        'materialize', 'restore', 'quarantine', 'cas_staging_cleanup'
-    )),
-    state TEXT NOT NULL CHECK (state IN (
-        'pending', 'prepared', 'applying', 'completed', 'failed'
-    )),
-    payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
-    evidence_json TEXT NOT NULL CHECK (json_valid(evidence_json)),
-    attempt_count INTEGER NOT NULL CHECK (attempt_count >= 0),
+    batch_digest TEXT NOT NULL,
+    old_operation_id TEXT NOT NULL,
+    new_operation_id TEXT NOT NULL,
+    checkout_root TEXT NOT NULL,
+    filesystem_identity TEXT NOT NULL,
+    attempt_folder TEXT,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'applying', 'completed')),
     owner_token TEXT,
-    last_error TEXT,
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-    updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= created_at_ms),
-    completed_at_ms INTEGER,
-    CHECK ((state = 'completed') = (completed_at_ms IS NOT NULL)),
+    lease_generation INTEGER NOT NULL CHECK (lease_generation >= 0),
+    lease_expires_at_ms INTEGER,
+    updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0),
+    CHECK ((state = 'applying') = (owner_token IS NOT NULL)),
+    CHECK ((state = 'applying') = (lease_expires_at_ms IS NOT NULL)),
     FOREIGN KEY (worktree_id) REFERENCES worktrees(worktree_id) ON DELETE RESTRICT
 ) STRICT;
 
-CREATE INDEX recovery_operations_state_idx ON recovery_operations(state, updated_at_ms);
-CREATE INDEX recovery_operations_worktree_idx
-ON recovery_operations(worktree_id, state, updated_at_ms);
+CREATE INDEX recovery_journals_worktree_idx ON recovery_journals(worktree_id);
+-- At most one unfinished journal per Worktree.
+CREATE UNIQUE INDEX recovery_journals_unfinished_idx
+ON recovery_journals(worktree_id) WHERE state <> 'completed';
 
+-- The paths an unfinished journal changes, each with what recovery recognises
+-- there.
 CREATE TABLE recovery_paths (
-    recovery_operation_id TEXT NOT NULL,
-    path TEXT NOT NULL CHECK (length(path) > 0 AND instr(path, char(0)) = 0),
-    path_role TEXT NOT NULL CHECK (path_role IN (
-        'source', 'destination', 'temporary', 'quarantine', 'materialized'
-    )),
-    expected_object_id TEXT,
+    recovery_id TEXT NOT NULL,
+    path TEXT NOT NULL,
     evidence_json TEXT NOT NULL CHECK (json_valid(evidence_json)),
-    state TEXT NOT NULL CHECK (state IN (
-        'pending', 'verified', 'applied', 'rolled_back', 'quarantined'
-    )),
-    PRIMARY KEY (recovery_operation_id, path, path_role),
-    -- expected_object_id is checked in code inside the inserting
-    -- transaction and by fsck: objects have no SQL row.
-    FOREIGN KEY (recovery_operation_id)
-        REFERENCES recovery_operations(recovery_operation_id) ON DELETE CASCADE
-) STRICT;
-
-CREATE TABLE materialization_leases (
-    worktree_id TEXT NOT NULL,
-    resource_key TEXT NOT NULL CHECK (
-        length(resource_key) > 0 AND instr(resource_key, char(0)) = 0
-    ),
-    recovery_operation_id TEXT NOT NULL,
-    owner_token TEXT NOT NULL CHECK (length(owner_token) > 0),
-    generation INTEGER NOT NULL CHECK (generation > 0),
-    acquired_at_ms INTEGER NOT NULL CHECK (acquired_at_ms >= 0),
-    heartbeat_at_ms INTEGER NOT NULL CHECK (heartbeat_at_ms >= acquired_at_ms),
-    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > acquired_at_ms),
-    released_at_ms INTEGER,
-    PRIMARY KEY (worktree_id, resource_key),
-    CHECK (expires_at_ms > heartbeat_at_ms),
-    CHECK (released_at_ms IS NULL OR released_at_ms >= heartbeat_at_ms),
-    FOREIGN KEY (worktree_id) REFERENCES worktrees(worktree_id) ON DELETE CASCADE,
-    FOREIGN KEY (recovery_operation_id)
-        REFERENCES recovery_operations(recovery_operation_id) ON DELETE RESTRICT
-) STRICT;
-
-CREATE INDEX materialization_leases_expiry_idx ON materialization_leases(expires_at_ms);
-CREATE UNIQUE INDEX materialization_leases_owner_resource_idx
-ON materialization_leases(recovery_operation_id, owner_token, worktree_id, resource_key);
+    PRIMARY KEY (recovery_id, path),
+    FOREIGN KEY (recovery_id) REFERENCES recovery_journals(recovery_id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE products (
     product_object_id TEXT PRIMARY KEY,

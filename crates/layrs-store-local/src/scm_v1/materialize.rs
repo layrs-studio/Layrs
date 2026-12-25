@@ -2,9 +2,9 @@
 //! durable backup; failures leave the journal pending and block further captures.
 use super::repository::{open_exclusive_retry as open_exclusive, open_read_retry as open};
 use super::{
-    checkout::{
-        CheckoutLimits, CheckoutProjectionContent, CheckoutProjectionEntry, CheckoutReader,
-    },
+    checkout::{CheckoutProjectionContent, CheckoutProjectionEntry, CheckoutReader},
+    layout::REPAIR_BACKUPS_DIR_NAME as BACKUPS,
+    recovery::LEASE_MS,
     *,
 };
 use crate::secure_fs::{PinnedDirectory, PinnedFile, PinnedLeaf};
@@ -19,7 +19,9 @@ use std::{
 mod direct;
 mod fresh;
 mod lease;
+mod recover;
 mod sources;
+mod store;
 
 /// A projection's contents by path, searched in place: its paths, sorted
 /// and unique, beside their contents (a map of every path cost a transition
@@ -115,8 +117,10 @@ impl<'a> ByPath<'a> {
         changed
     }
 }
-use lease::{LEASE_MS, LeaseKeeper};
+use lease::LeaseKeeper;
+pub use recover::recover_checkout_bound_metadata;
 pub use sources::{CheckoutSources, SharedSource, StageContent, WriteContent};
+use store::BoundStore;
 
 pub trait MaterializationFaults {
     fn check(&self, point: MaterializationPoint) -> io::Result<()>;
@@ -219,8 +223,10 @@ impl MaterializationFaults for FastForwardContract {
     }
 }
 
+/// Whether a checkout write of `worktree` was interrupted and not recovered.
 pub fn recovery_pending(store: &NativeStoreOpen, worktree: &WorktreeId) -> io::Result<bool> {
-    store.connection().map_err(error)?.query_row("SELECT EXISTS(SELECT 1 FROM recovery_operations WHERE worktree_id=?1 AND recovery_type IN ('materialize','restore') AND state <> 'completed')",[worktree.as_str()],|r|r.get(0)).map_err(error)
+    let connection = store.connection().map_err(error)?;
+    super::recovery::is_unfinished(&connection, worktree).map_err(error)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -235,9 +241,7 @@ pub fn apply_checkout_with_sources_bound_metadata(
     faults: &dyn MaterializationFaults,
     sources: &mut CheckoutSources<'_>,
 ) -> io::Result<ApplyBatchOutcome> {
-    let store_directory = pin_store(store_root, store_identity)?;
-    let metadata_directory = pin_store(&store_root.join("metadata"), metadata_identity)?;
-    // One shared session takes the checkout lock and reads the Worktree.
+    let bound = BoundStore::pin(store_root, store_identity, metadata_identity)?;
     // One shared session takes the checkout lock, reads the Worktree and
     // counts this batch's earlier attempts: a rolled-back attempt keeps its
     // journal and backups, so a retry of the same immutable batch needs
@@ -249,11 +253,9 @@ pub fn apply_checkout_with_sources_bound_metadata(
         .and_then(|slot| slot.lock().ok().and_then(|mut slot| slot.take()));
     let (_checkout_lock, worktree, attempt, journaled_folders, pending, session) = {
         let store = match handed {
-            Some(store) => store,
-            None => open(store_root).map_err(error)?,
-        }
-        .with_filesystem_identity(store_identity)?
-        .with_metadata_identity(metadata_identity)?;
+            Some(store) => bound.bind(store)?,
+            None => bound.open()?,
+        };
         let lock = lock_checkout_in(&store, worktree_id)?;
         let worktree = super::NativeScmReader::new(&store)
             .map_err(error)?
@@ -326,10 +328,8 @@ pub fn apply_checkout_with_sources_bound_metadata(
     crate::perf::count("materialize.changed_paths", paths.len() as u64);
     if paths.is_empty() {
         drop(session.take());
-        return NativeScmRepository::new(store_root)
-            .with_short_acquisition()
-            .with_store_identity(store_identity)
-            .with_metadata_identity(metadata_identity)
+        return bound
+            .bind_repository(NativeScmRepository::new(store_root).with_short_acquisition())
             .apply_batch_with_chunks(batch, sources.chunks, &mut sources.read_chunk)
             .map_err(io::Error::other);
     }
@@ -399,10 +399,7 @@ pub fn apply_checkout_with_sources_bound_metadata(
         );
         return direct::apply(
             &direct::DirectCheckout {
-                store_root,
-                store_identity,
-                metadata_identity,
-                store_directory: &store_directory,
+                store: &bound,
                 worktree_id,
                 checkout_root: worktree.checkout_root(),
                 identity: worktree.filesystem_identity(),
@@ -433,23 +430,17 @@ pub fn apply_checkout_with_sources_bound_metadata(
         attempt_prefix(worktree_id),
         batch.request_digest().to_string().replace(':', "-")
     );
-    let backup_root = super::NativeStoreLayout::new(store_root)
-        .map_err(error)?
-        .repair_backups_dir()
-        .join(&attempt_name);
     let checkout = PinnedDirectory::open(Path::new(worktree.checkout_root()))?;
     if checkout.identity_token() != worktree.filesystem_identity() {
         return Err(error("checkout identity changed"));
     }
-    store_directory.verify_path_identity()?;
-    metadata_directory.verify_path_identity()?;
-    let store_dir = &store_directory;
+    bound.verify()?;
     // On one NTFS volume (checkout and Store), directory updates are ordered
     // by the NTFS journal: none needs its own flush; one barrier before the
     // metadata commit makes every earlier one durable (as the CAS batches,
     // and git's batch mode, do). Elsewhere each directory is synced as before.
     #[cfg(windows)]
-    let ordered = checkout.same_volume(store_dir)
+    let ordered = checkout.same_volume(&bound.directory)
         && super::change_index::local_ntfs(Path::new(worktree.checkout_root()));
     #[cfg(not(windows))]
     let ordered = false;
@@ -474,8 +465,7 @@ pub fn apply_checkout_with_sources_bound_metadata(
         (None, None)
     } else {
         faults.check(MaterializationPoint::BeforeStaging)?;
-        let metadata = store_dir.ensure_child_unsynced("metadata".as_ref())?;
-        let backups = metadata.ensure_child_unsynced("repair-backups".as_ref())?;
+        let backups = bound.ensure_backups()?;
         sweep_unjournaled_attempts(&backups, worktree_id, &journaled_folders);
         let backup = empty_attempt_folder(&backups, attempt_name.as_ref())?;
         let stage = crate::perf::span("materialize.stage");
@@ -487,7 +477,7 @@ pub fn apply_checkout_with_sources_bound_metadata(
             // The attempt's own folder is always durable (its entry too) before
             // the journal is applying: recovery of an applying journal needs
             // it.
-            let folders = [&backup, &backups, &metadata, store_dir];
+            let folders = [&backup, &backups, &bound.metadata, &bound.directory];
             let folders = &folders[..if ordered { 2 } else { 4 }];
             crate::in_parallel(folders, 1, |folder| folder.sync())?;
             Ok(staged)
@@ -522,10 +512,7 @@ pub fn apply_checkout_with_sources_bound_metadata(
     }
     let journaled = (|| -> io::Result<_> {
         let _session = crate::perf::span("materialize.session_journal");
-        let store = open_exclusive(store_root)
-            .map_err(error)?
-            .with_filesystem_identity(store_identity)?
-            .with_metadata_identity(metadata_identity)?;
+        let store = bound.open_exclusive()?;
         // On the lease clock: the leases claimed below are checked against
         // it at the metadata commit.
         let locked_at_ms = faults.lease_time_ms()?;
@@ -591,46 +578,34 @@ pub fn apply_checkout_with_sources_bound_metadata(
                     .validate_batch()
             })
             .map_err(error)?;
-        let active = worktree.active_operation_id().clone();
-        let target = change.new_operation_id().clone();
         // The attempt counted under the checkout lock still holds.
         if attempts_of(&*connection.lock().map_err(error)?, worktree_id, batch)? + 1 != attempt {
             return Err(error("concurrent materialization attempt"));
         }
-        let payload = if fresh {
-            serde_json::json!({ "schema":fresh::SCHEMA, "batchDigest":batch.request_digest().to_string(), "attempt":attempt, "oldOperation":active, "newOperation":target, "checkoutRoot":worktree.checkout_root(), "filesystemIdentity":worktree.filesystem_identity(), "leaseScope":"worktree" })
-        } else {
-            serde_json::json!({ "schema":CHECKOUT_WRITE_STAGED_FIRST, "batchDigest":batch.request_digest().to_string(), "attempt":attempt, "oldOperation":active, "newOperation":target, "backupRoot":backup_root, "checkoutRoot":worktree.checkout_root(), "filesystemIdentity":worktree.filesystem_identity(), "leaseScope":"worktree" })
+        let plan = RecoveryPlan {
+            id: recovery_id.clone(),
+            worktree_id: worktree_id.clone(),
+            batch_digest: batch.request_digest().to_string(),
+            old_operation: worktree.active_operation_id().clone(),
+            new_operation: change.new_operation_id().clone(),
+            checkout_root: worktree.checkout_root().to_owned(),
+            filesystem_identity: worktree.filesystem_identity().to_owned(),
+            attempt_folder: (!fresh).then(|| attempt_name.clone()),
+            paths: evidence.take().unwrap_or_default(),
         };
-        // A fresh checkout journals the top-level entries it creates: there is
-        // no original to restore, and recovery quarantines the folder's content.
-        let planned = if fresh {
-            fresh::top_level(&paths)
-        } else {
-            paths.clone()
-        };
-        let path_plans = planned
-            .iter()
-            .map(|p| RecoveryPathPlan::new(*p, RecoveryPathRole::Materialized, None))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(error)?;
-        let plan = RecoveryPlan::new(
-            recovery_id.clone(),
-            format!("checkout:{}:{attempt}", batch.request_digest()),
-            worktree_id.clone(),
-            Some(active.clone()),
-            RecoveryType::Materialize,
-            payload,
-            path_plans,
-            faults.lease_time_ms()?,
-        )
-        .map_err(error)?;
         let root = worktree.checkout_root().to_owned();
         let identity = worktree.filesystem_identity().to_owned();
         if !fresh && (root != staged_root || identity != staged_identity) {
             return Err(error("checkout changed between staging and journal"));
         }
         drop(reader);
+        drop(cas);
+        // An interrupted write must be recovered first.
+        if super::recovery::is_unfinished(&*connection.lock().map_err(error)?, worktree_id)
+            .map_err(error)?
+        {
+            return Err(error("worktree_needs_repair: pending checkout journal"));
+        }
         let connection = connection.into_inner().map_err(error)?;
         connection.execute_batch("ROLLBACK").map_err(error)?;
         if held {
@@ -641,34 +616,17 @@ pub fn apply_checkout_with_sources_bound_metadata(
                 .map_err(error)?;
         }
         // The journal is created on the same writer.
-        let mut journal = NativeRecovery::with_writer(&store, connection, cas);
-        // Another failed or pending checkout write must be recovered first.
-        if journal
-            .list_pending()
-            .map_err(error)?
-            .iter()
-            .any(|r| r.worktree_id == *worktree_id)
-        {
-            return Err(error("worktree_needs_repair: pending checkout journal"));
-        }
-        let leases = match evidence.take() {
-            Some(evidence) => Some(
+        let mut journal = NativeRecovery::with_writer(&store, connection);
+        let now_ms = faults.lease_time_ms()?;
+        let lease = if fresh {
+            journal.create(&plan, now_ms).map_err(error)?;
+            None
+        } else {
+            Some(
                 journal
-                    .create_and_claim(
-                        &plan,
-                        &RecoveryPreparation::new(serde_json::json!({"staged":true}), evidence)
-                            .map_err(error)?,
-                        &owner,
-                        faults.lease_time_ms()?,
-                        LEASE_MS,
-                    )
-                    .map_err(error)?
-                    .leases,
-            ),
-            None => {
-                journal.create(&plan).map_err(error)?;
-                None
-            }
+                    .create_and_claim(&plan, &owner, now_ms)
+                    .map_err(error)?,
+            )
         };
         journal_committed.set(true);
         if held {
@@ -680,20 +638,13 @@ pub fn apply_checkout_with_sources_bound_metadata(
                 .map_err(error)?;
             // Writer first: on an early return it closes (checkpointing its
             // WAL) before the Store lock is released.
-            return Ok((
-                root,
-                identity,
-                active,
-                target,
-                leases,
-                Some((writer, store, locked_at_ms)),
-            ));
+            return Ok((root, identity, lease, Some((writer, store, locked_at_ms))));
         }
         // Durable before any checkout path moves.
         journal.finish().map_err(error)?;
-        Ok((root, identity, active, target, leases, None))
+        Ok((root, identity, lease, None))
     })();
-    let (checkout_root, identity, active, target, leases, held_session) = match journaled {
+    let (checkout_root, identity, lease, held_session) = match journaled {
         Ok(journaled) => journaled,
         Err(failure) => {
             // Without a journal nothing refers to the staged files.
@@ -708,21 +659,14 @@ pub fn apply_checkout_with_sources_bound_metadata(
     };
     faults.check(MaterializationPoint::AfterJournal)?;
     if fresh {
-        let (old_operation, new_operation) = (active.to_string(), target.to_string());
         return fresh::write(
             &fresh::FreshCheckout {
-                store_root,
-                store_identity,
-                metadata_identity,
-                store_directory: &store_directory,
-                metadata_directory: &metadata_directory,
+                store: &bound,
                 worktree_id,
                 checkout_root: &checkout_root,
                 identity: &identity,
                 recovery_id: &recovery_id,
                 owner: &owner,
-                old_operation: &old_operation,
-                new_operation: &new_operation,
                 batch,
                 faults,
             },
@@ -733,21 +677,12 @@ pub fn apply_checkout_with_sources_bound_metadata(
     }
     let (backups, backup, staged, written) =
         prestaged.ok_or_else(|| error("existing checkout was not staged"))?;
-    let leases = leases.ok_or_else(|| error("staged journal holds no lease"))?;
+    let lease = lease.ok_or_else(|| error("staged journal holds no lease"))?;
     debug_assert_eq!(
         (&checkout_root, &identity),
         (&staged_root, &staged_identity)
     );
-    let mut lease = LeaseKeeper::new(
-        store_root,
-        &store_directory,
-        &metadata_directory,
-        &recovery_id,
-        &owner,
-        leases,
-        faults,
-    )?
-    .holding_store(held_session.is_some());
+    let mut lease = LeaseKeeper::new(&bound, lease, faults).holding_store(held_session.is_some());
     let phases = crate::perf::span("materialize.phases");
     // What each moved original looked like once proven equal to its tracked
     // content: the completed attempt deletes only backups still exactly so.
@@ -784,9 +719,7 @@ pub fn apply_checkout_with_sources_bound_metadata(
             let parent = &moved_from[directory];
             parent.verify_path_identity()?;
             let original = parent.open_leaf(name.as_ref())?;
-            if !matches_fingerprint(Some(&original), &fingerprint(Some(content)), &mut || {
-                lease.tick()
-            })? {
+            if !matches_content(Some(&original), Some(content), &mut || lease.tick())? {
                 return Err(error(
                     "checkout leaf changed before replacement; original retained",
                 ));
@@ -795,9 +728,7 @@ pub fn apply_checkout_with_sources_bound_metadata(
                 return Err(error("backup already exists"));
             }
             let protected = backup.open_leaf(format!("old-{index}").as_ref())?;
-            if !matches_fingerprint(Some(&protected), &fingerprint(Some(content)), &mut || {
-                lease.tick()
-            })? {
+            if !matches_content(Some(&protected), Some(content), &mut || lease.tick())? {
                 return Err(error(
                     "checkout leaf changed during backup; moved entry retained",
                 ));
@@ -965,28 +896,8 @@ pub fn apply_checkout_with_sources_bound_metadata(
     // the batch digest and that no lease expired or was released, which is
     // stronger than a heartbeat: renew only when one is due.
     lease.tick()?;
-    let results = paths
-        .iter()
-        .map(|p| {
-            RecoveryPathResult::new(
-                *p,
-                RecoveryPathRole::Materialized,
-                RecoveryPathState::Applied,
-                serde_json::json!({"verified":true}),
-            )
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(error)?;
-    let completion_evidence =
-        serde_json::json!({"oldOperation":active,"newOperation":target,"verified":true});
     // The metadata and the completed journal commit in one transaction: a crash
-    // leaves either the old state with an Applying journal, or the new state
-    // with a completed one.
-    let completion = super::repository::MaterializationCompletion {
-        leases: lease.leases.clone(),
-        evidence: completion_evidence.clone(),
-        path_results: results.clone(),
-    };
+    // leaves the old state with an unfinished journal, or the new state.
     let clock = || {
         faults
             .lease_time_ms()
@@ -994,10 +905,10 @@ pub fn apply_checkout_with_sources_bound_metadata(
                 message: format!("lease clock: {failure}"),
             })
     };
-    let mut repository =
-        NativeScmRepository::for_materialization(store_root, recovery_id.as_str(), &owner)
-            .with_store_identity(store_identity)
-            .with_metadata_identity(metadata_identity);
+    let mut repository = bound.bind_repository(NativeScmRepository::for_materialization(
+        store_root,
+        lease.lease.clone(),
+    ));
     let (outcome, mut held_store) = std::thread::scope(|scope| {
         if indexed {
             // While the batch commits, as a fast-forward does (`direct`): an
@@ -1026,45 +937,21 @@ pub fn apply_checkout_with_sources_bound_metadata(
                     batch,
                     sources.chunks,
                     &mut sources.read_chunk,
-                    &completion,
                     &clock,
                 )
                 .map(|outcome| (outcome, Some(store))),
             None => repository
-                .apply_batch_completing(
-                    batch,
-                    sources.chunks,
-                    &mut sources.read_chunk,
-                    &completion,
-                    &clock,
-                )
+                .apply_batch_completing(batch, sources.chunks, &mut sources.read_chunk, &clock)
                 .map(|outcome| (outcome, None)),
         }
     })
     .map_err(io::Error::other)?;
     faults.check(MaterializationPoint::AfterMetadata)?;
     if matches!(outcome, ApplyBatchOutcome::AlreadyApplied { .. }) {
-        // A batch applied earlier (a replayed request): its journal is
-        // completed as before, in its own transaction.
+        // A replayed batch wrote nothing: its journal is completed alone.
+        drop(held_store.take());
         lease.tick()?;
-        let mut store = match held_store.take() {
-            Some(store) => store,
-            None => open_exclusive(store_root)
-                .map_err(error)?
-                .with_filesystem_identity(store_identity)?
-                .with_metadata_identity(metadata_identity)?,
-        };
-        NativeRecovery::new(&mut store)
-            .map_err(error)?
-            .complete(
-                &recovery_id,
-                &owner,
-                &lease.leases,
-                completion_evidence,
-                &results,
-                faults.lease_time_ms()?,
-            )
-            .map_err(error)?;
+        recover::complete(&bound, &lease.lease, faults)?;
     }
     // Closing the staged handles and purging backups need no Store lock: a
     // held session ends here.
@@ -1080,7 +967,7 @@ pub fn apply_checkout_with_sources_bound_metadata(
         // keeping them only doubled the disk use of every replaced file.
         // Best effort: a leftover backup is harmless and never read again.
         let _purge = crate::perf::span("materialize.purge_backup");
-        purge_completed_backup(&backups, backup, &backup_root, &sealed, true);
+        purge_completed_backup(&backups, backup, attempt_name.as_ref(), &sealed, true);
     }
     Ok(outcome)
 }
@@ -1107,14 +994,6 @@ fn record_index(
     }
 }
 
-/// Journal of an existing checkout's write, staged after its journal
-/// (older attempts; still recovered).
-const CHECKOUT_WRITE: &str = "layrs.checkout-write.v1";
-/// Journal of an existing checkout's write staged before it, its attempt folder
-/// named after the Worktree. A binary that knows only v1 leaves it pending
-/// (captures refuse) instead of looking for the folder under the other name.
-const CHECKOUT_WRITE_STAGED_FIRST: &str = "layrs.checkout-write.v2";
-
 /// Journals of `batch` already recorded for `worktree` (its attempts).
 fn attempts_of(
     connection: &rusqlite::Connection,
@@ -1123,8 +1002,7 @@ fn attempts_of(
 ) -> io::Result<u64> {
     connection
         .query_row(
-            "SELECT count(*) FROM recovery_operations WHERE worktree_id=?1 \
-             AND json_extract(payload_json,'$.batchDigest')=?2",
+            "SELECT count(*) FROM recovery_journals WHERE worktree_id=?1 AND batch_digest=?2",
             rusqlite::params![worktree.as_str(), batch.request_digest().to_string()],
             |row| row.get(0),
         )
@@ -1167,30 +1045,22 @@ fn attempt_prefix(worktree: &WorktreeId) -> String {
     format!("w{}", &digest.as_str()[..16])
 }
 
-/// The folder names of every journal of `worktree` (`backupRoot`).
+/// The attempt folders the journals of `worktree` name.
 fn journaled_attempt_folders(
     connection: &rusqlite::Connection,
     worktree: &WorktreeId,
-) -> io::Result<std::collections::BTreeSet<std::ffi::OsString>> {
-    let mut statement = connection
+) -> io::Result<std::collections::BTreeSet<String>> {
+    connection
         .prepare(
-            "SELECT json_extract(payload_json,'$.backupRoot') FROM recovery_operations \
-             WHERE worktree_id=?1",
+            "SELECT attempt_folder FROM recovery_journals
+             WHERE worktree_id=?1 AND attempt_folder IS NOT NULL",
         )
-        .map_err(error)?;
-    let rows = statement
-        .query_map([worktree.as_str()], |row| row.get::<_, Option<String>>(0))
-        .map_err(error)?;
-    let mut names = std::collections::BTreeSet::new();
-    for row in rows {
-        if let Some(name) = row
-            .map_err(error)?
-            .and_then(|root| Path::new(&root).file_name().map(ToOwned::to_owned))
-        {
-            names.insert(name);
-        }
-    }
-    Ok(names)
+        .and_then(|mut statement| {
+            statement
+                .query_map([worktree.as_str()], |row| row.get(0))?
+                .collect()
+        })
+        .map_err(error)
 }
 
 /// Best effort, for a retired Worktree (`room drop`): its attempt folders that
@@ -1211,15 +1081,9 @@ pub fn sweep_retired_attempts(
     {
         return Ok(());
     }
-    let store_directory = pin_store(store_root, store_identity)?;
-    let metadata_directory = pin_store(&store_root.join("metadata"), metadata_identity)?;
-    let _checkout_lock = lock_checkout(store_root, store_identity, metadata_identity, worktree_id)?;
-    sweep_after_recovery(
-        &store_directory,
-        &metadata_directory,
-        store_root,
-        worktree_id,
-    );
+    let store = BoundStore::pin(store_root, store_identity, metadata_identity)?;
+    let _checkout_lock = lock_checkout_in(&store.open()?, worktree_id)?;
+    sweep_after_recovery(&store, worktree_id);
     Ok(())
 }
 
@@ -1227,24 +1091,17 @@ pub fn sweep_retired_attempts(
 /// Worktree's attempt folders that no journal names, as a materialization
 /// does before staging. A Worktree never materialized again is still
 /// cleaned when it is recovered.
-fn sweep_after_recovery(
-    store_directory: &PinnedDirectory,
-    metadata_directory: &PinnedDirectory,
-    store_root: &Path,
-    worktree: &WorktreeId,
-) {
-    let journaled = open(store_root)
+fn sweep_after_recovery(store: &BoundStore<'_>, worktree: &WorktreeId) {
+    let journaled = open(store.root)
         .ok()
         .and_then(|store| journaled_attempt_folders(&*store.connection().ok()?, worktree).ok());
     let Some(journaled) = journaled else {
         return;
     };
-    if store_directory.verify_path_identity().is_err()
-        || metadata_directory.verify_path_identity().is_err()
-    {
+    if store.verify().is_err() {
         return;
     }
-    if let Ok(backups) = metadata_directory.open_child("repair-backups".as_ref()) {
+    if let Ok(backups) = store.metadata.open_child(BACKUPS.as_ref()) {
         sweep_unjournaled_attempts(&backups, worktree, &journaled);
     }
 }
@@ -1256,7 +1113,7 @@ fn sweep_after_recovery(
 fn sweep_unjournaled_attempts(
     backups: &PinnedDirectory,
     worktree: &WorktreeId,
-    journaled: &std::collections::BTreeSet<std::ffi::OsString>,
+    journaled: &std::collections::BTreeSet<String>,
 ) {
     let prefix = format!("{}-", attempt_prefix(worktree));
     let Ok(entries) = fs::read_dir(backups.display_path()) else {
@@ -1264,10 +1121,10 @@ fn sweep_unjournaled_attempts(
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let ours = name
-            .to_str()
-            .is_some_and(|name| name.starts_with(&prefix) && name.contains("-attempt-"));
-        if ours && !journaled.contains(&name) {
+        let unjournaled = name.to_str().is_some_and(|name| {
+            name.starts_with(&prefix) && name.contains("-attempt-") && !journaled.contains(name)
+        });
+        if unjournaled {
             crate::perf::count("materialize.swept_attempt", 1);
             discard_attempt(backups, &name);
         }
@@ -1368,7 +1225,7 @@ impl BackupSeal {
 fn purge_completed_backup(
     backups: &PinnedDirectory,
     backup: PinnedDirectory,
-    root: &Path,
+    name: &std::ffi::OsStr,
     sealed: &[(String, BackupSeal)],
     synced: bool,
 ) {
@@ -1396,13 +1253,11 @@ fn purge_completed_backup(
     }
     drop(backup);
     if deleted == sealed.len() {
-        if let Some(name) = root.file_name() {
-            let _ = if synced {
-                backups.remove_empty_child(name)
-            } else {
-                backups.remove_empty_child_unsynced(name)
-            };
-        }
+        let _ = if synced {
+            backups.remove_empty_child(name)
+        } else {
+            backups.remove_empty_child_unsynced(name)
+        };
     }
 }
 
@@ -1447,7 +1302,7 @@ struct StagedStamp {
 
 type Staged<'a> = (
     BTreeMap<&'a str, PinnedLeaf>,
-    Vec<PathEvidence>,
+    Vec<RecoveryPath>,
     BTreeMap<&'a str, StagedStamp>,
 );
 
@@ -1485,7 +1340,7 @@ fn stage_all<'a>(
     let mut evidence = Vec::with_capacity(paths.len());
     let mut stamps = BTreeMap::new();
     for (index, path) in paths.iter().enumerate() {
-        let mut staged_identity = serde_json::Value::Null;
+        let mut staged_file = None;
         match next.get(path).copied() {
             Some(CheckoutProjectionContent::File { executable, .. }) => {
                 let file = written
@@ -1500,10 +1355,10 @@ fn stage_all<'a>(
                         modified: metadata.modified().ok(),
                     },
                 );
-                staged_identity = serde_json::json!({
-                    "identity": file.identity_token(),
-                    "length": metadata.len(),
-                    "modified": modified_nanos(metadata.modified().ok()),
+                staged_file = Some(StagedFile {
+                    identity: file.identity_token(),
+                    length: metadata.len(),
+                    modified: modified_nanos(&metadata),
                 });
                 staged.insert(*path, PinnedLeaf::File(file));
             }
@@ -1515,19 +1370,14 @@ fn stage_all<'a>(
             }
             None => {}
         }
-        evidence.push(
-            PathEvidence::new(
-                *path,
-                RecoveryPathRole::Materialized,
-                serde_json::json!({
-                    "backup": format!("old-{index}"),
-                    "before": fingerprint(prior.get(path).copied()),
-                    "after": fingerprint(next.get(path).copied()),
-                    "staged": staged_identity,
-                }),
-            )
-            .map_err(error)?,
-        );
+        evidence.push(RecoveryPath {
+            path: (*path).to_owned(),
+            evidence: PathEvidence {
+                before: prior.get(path).map(|content| (*content).clone()),
+                after: next.get(path).map(|content| (*content).clone()),
+                staged: staged_file,
+            },
+        });
     }
     Ok((staged, evidence, stamps))
 }
@@ -1545,11 +1395,7 @@ fn touched_paths_match(
     }
     for path in paths {
         let current = current_file(checkout, path)?;
-        if !matches_fingerprint(
-            current.as_ref(),
-            &fingerprint(prior.get(path).copied()),
-            &mut || Ok(()),
-        )? {
+        if !matches_content(current.as_ref(), prior.get(path).copied(), &mut || Ok(()))? {
             return Ok(false);
         }
         if prior.contains_key(path) {
@@ -1662,11 +1508,7 @@ fn touched_paths_installed(
             continue;
         }
         let current = current_file(checkout, path)?;
-        if !matches_fingerprint(
-            current.as_ref(),
-            &fingerprint(next.get(path).copied()),
-            &mut *progress,
-        )? {
+        if !matches_content(current.as_ref(), next.get(path).copied(), &mut *progress)? {
             return Ok(false);
         }
     }
@@ -1762,30 +1604,6 @@ fn clear_obstructing_directories<'a>(
     Ok(())
 }
 
-fn fingerprint(content: Option<&CheckoutProjectionContent>) -> serde_json::Value {
-    match content {
-        None => serde_json::Value::Null,
-        Some(CheckoutProjectionContent::File {
-            file_id,
-            byte_length,
-            executable,
-        }) => {
-            serde_json::json!({"kind":"file","fileId":file_id,"byteLength":byte_length,"executable":executable})
-        }
-        Some(CheckoutProjectionContent::Symlink { target }) => {
-            serde_json::json!({"kind":"symlink","target":target})
-        }
-    }
-}
-fn limits() -> CheckoutLimits {
-    CheckoutLimits {
-        max_entries: 100_000,
-        max_depth: 128,
-        // Materialization streams one chunk at a time (ADR 0027).
-        max_file_bytes: usize::MAX,
-        max_total_bytes: usize::MAX,
-    }
-}
 fn now_ms() -> io::Result<i64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1820,27 +1638,6 @@ fn set_executable(file: &fs::File, executable: bool) -> io::Result<()> {
     }
 }
 
-fn pin_store(root: &Path, expected: &str) -> io::Result<PinnedDirectory> {
-    let directory = PinnedDirectory::open(root)?;
-    if directory.identity_token() != expected {
-        return Err(error("Store filesystem identity changed"));
-    }
-    Ok(directory)
-}
-
-fn lock_checkout(
-    store_root: &Path,
-    store_identity: &str,
-    metadata_identity: &str,
-    worktree: &WorktreeId,
-) -> io::Result<PinnedFile> {
-    let store = open(store_root)
-        .map_err(error)?
-        .with_filesystem_identity(store_identity)?
-        .with_metadata_identity(metadata_identity)?;
-    lock_checkout_in(&store, worktree)
-}
-
 /// `lock_checkout` in an open, bound session.
 fn lock_checkout_in(
     store: &super::NativeStoreOpen,
@@ -1861,443 +1658,97 @@ fn lock_checkout_in(
     Ok(file)
 }
 
-pub fn recover_checkout_bound_metadata(
-    store_root: &Path,
-    store_identity: &str,
-    metadata_identity: &str,
-    worktree_id: &WorktreeId,
-    faults: &dyn MaterializationFaults,
-) -> io::Result<usize> {
-    let store_directory = pin_store(store_root, store_identity)?;
-    let metadata_directory = pin_store(&store_root.join("metadata"), metadata_identity)?;
-    let _checkout_lock = lock_checkout(store_root, store_identity, metadata_identity, worktree_id)?;
-    let worktree = NativeScmRepository::new(store_root)
-        .with_store_identity(store_identity)
-        .with_metadata_identity(metadata_identity)
-        .get_worktree(worktree_id)
-        .map_err(error)?
-        .ok_or_else(|| error("missing Worktree"))?;
-    let mut store = open_exclusive(store_root)
-        .map_err(error)?
-        .with_filesystem_identity(store_identity)?
-        .with_metadata_identity(metadata_identity)?;
-    let pending = NativeRecovery::new(&mut store)
-        .map_err(error)?
-        .list_pending()
-        .map_err(error)?;
-    drop(store);
-    let mut count = 0;
-    for record in pending
-        .iter()
-        .filter(|r| r.worktree_id == *worktree_id && r.payload["schema"] == fresh::SCHEMA)
-    {
-        fresh::recover(
-            store_root,
-            store_identity,
-            metadata_identity,
-            &store_directory,
-            &metadata_directory,
-            &worktree,
-            record,
-            faults,
-        )?;
-        count += 1;
-    }
-    sweep_after_recovery(
-        &store_directory,
-        &metadata_directory,
-        store_root,
-        worktree_id,
-    );
-    for record in pending.into_iter().filter(|r| {
-        r.worktree_id == *worktree_id
-            && (r.payload["schema"] == CHECKOUT_WRITE
-                || r.payload["schema"] == CHECKOUT_WRITE_STAGED_FIRST)
-    }) {
-        if record.payload["checkoutRoot"].as_str() != Some(worktree.checkout_root())
-            || record.payload["filesystemIdentity"].as_str() != Some(worktree.filesystem_identity())
-        {
-            return Err(error("recovery checkout identity differs from Worktree"));
-        }
-        let checkout_reader = CheckoutReader::open(
-            worktree.checkout_root(),
-            Some(worktree.filesystem_identity()),
-        )?;
-        let checkout = PinnedDirectory::open(checkout_reader.root())?;
-        let committed = record.payload["newOperation"].as_str()
-            == Some(worktree.active_operation_id().as_str());
-        if !committed
-            && record.payload["oldOperation"].as_str()
-                != Some(worktree.active_operation_id().as_str())
-        {
-            return Err(error("Worktree moved beyond pending recovery"));
-        }
-        let untouched = matches!(
-            record.state,
-            RecoveryState::Pending | RecoveryState::Prepared
-        );
-        let owner = record
-            .owner_token
-            .clone()
-            .unwrap_or_else(|| format!("recovery-owner:{}", record.id));
-        let leases = {
-            let mut store = open_exclusive(store_root)
-                .map_err(error)?
-                .with_filesystem_identity(store_identity)?
-                .with_metadata_identity(metadata_identity)?;
-            let mut journal = NativeRecovery::new(&mut store).map_err(error)?;
-            if record.state == RecoveryState::Pending {
-                let evidence = record
-                    .paths
-                    .iter()
-                    .map(|p| {
-                        PathEvidence::new(&p.path, p.role, serde_json::json!({"untouched":true}))
-                    })
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(error)?;
-                journal
-                    .prepare(
-                        &record.id,
-                        &RecoveryPreparation::new(serde_json::json!({"untouched":true}), evidence)
-                            .map_err(error)?,
-                        faults.lease_time_ms()?,
-                    )
-                    .map_err(error)?;
-            }
-            let leases = journal
-                .claim(&record.id, &owner, faults.lease_time_ms()?, LEASE_MS)
-                .map_err(error)?
-                .leases;
-            journal
-                .heartbeat(
-                    &record.id,
-                    &owner,
-                    &leases,
-                    faults.lease_time_ms()?,
-                    LEASE_MS,
-                )
-                .map_err(error)?
-        };
-        let mut lease = LeaseKeeper::new(
-            store_root,
-            &store_directory,
-            &metadata_directory,
-            &record.id,
-            &owner,
-            leases,
-            faults,
-        )?;
-        if !untouched {
-            let digest = record.payload["batchDigest"]
-                .as_str()
-                .ok_or_else(|| error("missing recovery digest"))?;
-            if !digest
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b.is_ascii_lowercase())
-            {
-                return Err(error("invalid recovery digest"));
-            }
-            store_directory.verify_path_identity()?;
-            metadata_directory.verify_path_identity()?;
-            let backups = store_directory
-                .open_child_for_traversal("metadata".as_ref())?
-                .open_child_for_traversal("repair-backups".as_ref())?;
-            let backup_name = match record.payload.get("attempt") {
-                Some(value) => {
-                    let attempt = value
-                        .as_u64()
-                        .filter(|v| *v > 0)
-                        .ok_or_else(|| error("invalid recovery attempt"))?;
-                    let name = format!("{}-attempt-{attempt}", digest.replace(':', "-"));
-                    // Staged before their journal, attempts are named after
-                    // their Worktree (swept under its checkout lock).
-                    // (`worktreePrefixed`: unreleased v1 journals of the same
-                    // order)
-                    if record.payload["schema"] == CHECKOUT_WRITE_STAGED_FIRST
-                        || record.payload.get("worktreePrefixed")
-                            == Some(&serde_json::Value::Bool(true))
-                    {
-                        format!("{}-{name}", attempt_prefix(&record.worktree_id))
-                    } else {
-                        name
-                    }
-                }
-                None => digest.replace(':', "-"),
-            };
-            let backup = backups.open_child(backup_name.as_ref())?;
-            // Recovery phase one quarantines all installed leaves before any
-            // original is restored, so file/directory prefixes cannot collide.
-            for (index, path) in record.paths.iter().enumerate() {
-                lease.tick()?;
-                checkout.verify_path_identity()?;
-                let current = current_file(&checkout, &path.path)?;
-                if committed {
-                    // Our own installed file whose unflushed bytes did not
-                    // survive (checkout durability contract) is kept: it shows
-                    // as a working change, its content stays durable in the
-                    // CAS. Anything else that differs is someone's edit.
-                    if !matches_fingerprint(current.as_ref(), &path.evidence["after"], &mut || {
-                        lease.tick()
-                    })? && !staged_by_us(current.as_ref(), &path.evidence, false)
-                    {
-                        return Err(error(
-                            "committed checkout was edited; recovery needs manual inspection",
-                        ));
-                    }
-                    continue;
-                }
-                let original = match backup.open_leaf(format!("old-{index}").as_ref()) {
-                    Ok(file) => Some(file),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(e),
-                };
-                if let Some(original) = original.as_ref() {
-                    if !matches_fingerprint(Some(original), &path.evidence["before"], &mut || {
-                        lease.tick()
-                    })? {
-                        return Err(error("original backup changed; manual inspection required"));
-                    }
-                }
-                // No old backup means the old path was never moved, or it has
-                // already been restored by an interrupted recovery attempt.
-                if original.is_none() && !path.evidence["before"].is_null() {
-                    if !matches_fingerprint(
-                        current.as_ref(),
-                        &path.evidence["before"],
-                        &mut || lease.tick(),
-                    )? {
-                        return Err(error(
-                            "original checkout changed during recovery; manual inspection required",
-                        ));
-                    }
-                    continue;
-                }
-                if let Some(current) = current {
-                    // Our own installed file whose unflushed bytes did not
-                    // survive is quarantined (moved, never deleted) only if
-                    // nothing wrote to it after us: same identity, length and
-                    // modification time as journaled right after our write.
-                    // Identity alone is provenance, not authority to move an
-                    // edit made after the interruption.
-                    if !matches_fingerprint(Some(&current), &path.evidence["after"], &mut || {
-                        lease.tick()
-                    })? && !staged_by_us(Some(&current), &path.evidence, true)
-                    {
-                        return Err(error(
-                            "checkout edited after interruption; both current and backup preserved",
-                        ));
-                    }
-                    if current.rename_to(&backup, format!("aborted-new-{index}").as_ref())? {
-                        return Err(error("recovery quarantine already occupied"));
-                    }
-                    current.sync_parent()?;
-                    backup.sync()?;
-                    faults.check(MaterializationPoint::AfterBackup)?;
-                }
-            }
-            if !committed {
-                clear_obstructing_directories(
-                    &checkout,
-                    record
-                        .paths
-                        .iter()
-                        .filter(|p| !p.evidence["after"].is_null())
-                        .map(|p| p.path.as_str()),
-                    record
-                        .paths
-                        .iter()
-                        .filter(|p| !p.evidence["before"].is_null())
-                        .map(|p| p.path.as_str()),
-                    &mut || lease.tick(),
-                )?;
-                faults.check(MaterializationPoint::AfterDirectoryRemoval)?;
-                // Phase two restores originals after every new leaf is removed.
-                for (index, path) in record.paths.iter().enumerate() {
-                    lease.tick()?;
-                    let original = match backup.open_leaf(format!("old-{index}").as_ref()) {
-                        Ok(file) => Some(file),
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                        Err(e) => return Err(e),
-                    };
-                    if let Some(original) = original {
-                        checkout.verify_path_identity()?;
-                        let (parent, name) =
-                            checkout.components_to_parent(Path::new(&path.path))?;
-                        if original.rename_to(&parent, &name)? {
-                            return Err(error("checkout path appeared during recovery"));
-                        }
-                        parent.sync()?;
-                        backup.sync()?;
-                        faults.check(MaterializationPoint::AfterPath)?;
-                    }
-                }
-                for path in &record.paths {
-                    lease.tick()?;
-                    let current = current_file(&checkout, &path.path)?;
-                    if !matches_fingerprint(
-                        current.as_ref(),
-                        &path.evidence["before"],
-                        &mut || lease.tick(),
-                    )? {
-                        return Err(error(
-                            "recovered checkout differs from original; backup retained",
-                        ));
-                    }
-                }
-            }
-        }
-        let path_results = record
-            .paths
-            .iter()
-            .map(|p| {
-                RecoveryPathResult::new(
-                    &p.path,
-                    p.role,
-                    if committed {
-                        RecoveryPathState::Applied
-                    } else {
-                        RecoveryPathState::RolledBack
-                    },
-                    serde_json::json!({"verified":true,"originalsRetained":true}),
-                )
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(error)?;
-        lease.force()?;
-        let mut store = open_exclusive(store_root)
-            .map_err(error)?
-            .with_filesystem_identity(store_identity)?
-            .with_metadata_identity(metadata_identity)?;
-        NativeRecovery::new(&mut store)
-            .map_err(error)?
-            .complete(
-                &record.id,
-                &owner,
-                &lease.leases,
-                serde_json::json!({"committed":committed,"recovered":true}),
-                &path_results,
-                faults.lease_time_ms()?,
-            )
-            .map_err(error)?;
-        count += 1;
-    }
-    Ok(count)
-}
-
 /// Whether `current` is the very file this materialization staged for the
 /// path (identity journaled with the evidence before any install) and, with
 /// `unchanged`, still has the length and modification time journaled right
 /// after our write (nothing wrote to it since).
-fn staged_by_us(
-    current: Option<&PinnedLeaf>,
-    evidence: &serde_json::Value,
-    unchanged: bool,
-) -> bool {
-    let staged = &evidence["staged"];
-    let Some(current) = current else {
+fn staged_by_us(current: Option<&PinnedLeaf>, evidence: &PathEvidence, unchanged: bool) -> bool {
+    let (Some(current), Some(staged)) = (current, &evidence.staged) else {
         return false;
     };
-    if current.identity_token().as_deref() != staged["identity"].as_str()
-        || staged["identity"].is_null()
-    {
+    if current.identity_token().as_deref() != Some(staged.identity.as_str()) {
         return false;
     }
     if !unchanged {
         return true;
     }
-    let Some(file) = current.regular_file() else {
+    let Some(metadata) = current
+        .regular_file()
+        .and_then(|file| file.file().metadata().ok())
+    else {
         return false;
     };
-    let Ok(metadata) = file.file().metadata() else {
-        return false;
-    };
-    // A mode change keeps identity, length and modification time: the
-    // staged file was given the executable bit journaled as `after`.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if evidence["after"]["executable"].as_bool()
-            != Some(metadata.permissions().mode() & 0o111 != 0)
-        {
-            return false;
-        }
-    }
-    let modified = modified_nanos(metadata.modified().ok());
-    !modified.is_null()
-        && staged["modified"] == modified
-        && staged["length"].as_u64() == Some(metadata.len())
+    // A mode change keeps identity, length and modification time.
+    let mode_kept = matches!(
+        evidence.after,
+        Some(CheckoutProjectionContent::File { executable, .. })
+            if has_mode(&metadata, executable)
+    );
+    mode_kept
+        && staged.modified.is_some()
+        && staged.modified == modified_nanos(&metadata)
+        && staged.length == metadata.len()
 }
 
-/// A modification time as decimal nanoseconds since the Unix epoch (JSON
-/// string, exact), or null when unavailable.
-fn modified_nanos(modified: Option<std::time::SystemTime>) -> serde_json::Value {
-    modified
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(serde_json::Value::Null, |since| {
-            serde_json::Value::String(since.as_nanos().to_string())
-        })
+fn modified_nanos(metadata: &fs::Metadata) -> Option<u64> {
+    let modified = metadata.modified().ok()?;
+    let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_nanos()).ok()
 }
 
-fn matches_fingerprint(
-    file: Option<&PinnedLeaf>,
-    expected: &serde_json::Value,
+/// Whether the file is executable exactly as asked, where that can be told.
+#[cfg(unix)]
+fn has_mode(metadata: &fs::Metadata, executable: bool) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    executable == (metadata.permissions().mode() & 0o111 != 0)
+}
+#[cfg(not(unix))]
+fn has_mode(_: &fs::Metadata, _: bool) -> bool {
+    true
+}
+
+/// Whether `leaf` holds exactly `expected` (nothing, when none), read without
+/// loading the file into memory.
+fn matches_content(
+    leaf: Option<&PinnedLeaf>,
+    expected: Option<&CheckoutProjectionContent>,
     progress: &mut dyn FnMut() -> io::Result<()>,
 ) -> io::Result<bool> {
-    let Some(file) = file else {
-        return Ok(expected.is_null());
+    let (leaf, expected) = match (leaf, expected) {
+        (Some(leaf), Some(expected)) => (leaf, expected),
+        (leaf, expected) => return Ok(leaf.is_none() && expected.is_none()),
     };
-    if let Some(target) = file.link_target()? {
-        return Ok(
-            expected["kind"] == "symlink" && expected["target"].as_str() == Some(target.as_str())
-        );
-    }
-    let file = file
+    let link = leaf.link_target()?;
+    let (file_id, byte_length, executable) = match expected {
+        CheckoutProjectionContent::Symlink { target } => return Ok(link.as_ref() == Some(target)),
+        CheckoutProjectionContent::File { .. } if link.is_some() => return Ok(false),
+        CheckoutProjectionContent::File {
+            file_id,
+            byte_length,
+            executable,
+        } => (file_id, *byte_length, *executable),
+    };
+    let mut source = leaf
         .regular_file()
-        .ok_or_else(|| error("unsupported checkout leaf"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if expected["executable"].as_bool()
-            != Some(file.file().metadata()?.permissions().mode() & 0o111 != 0)
-        {
-            return Ok(false);
-        }
-    }
-    if expected["kind"] != "file" || file.file().metadata()?.len() > limits().max_file_bytes as u64
-    {
+        .ok_or_else(|| error("unsupported checkout leaf"))?
+        .file();
+    let metadata = source.metadata()?;
+    if metadata.len() != byte_length || !has_mode(&metadata, executable) {
         return Ok(false);
     }
-    let mut source = file.file();
     source.seek(SeekFrom::Start(0))?;
     let mut hash = blake3::Hasher::new();
-    let v2 = expected["fileId"].as_str();
-    if v2.is_some() {
-        hash.update(b"layrs-file-v1\0");
-    }
+    hash.update(b"layrs-file-v1\0");
     let mut buffer = [0u8; 64 * 1024];
-    let mut length = 0u64;
     loop {
         progress()?;
-        let n = source.read(&mut buffer)?;
-        if n == 0 {
+        let read = source.read(&mut buffer)?;
+        if read == 0 {
             break;
         }
-        length = length
-            .checked_add(n as u64)
-            .ok_or_else(|| error("fingerprint size overflow"))?;
-        if length > limits().max_file_bytes as u64 {
-            return Ok(false);
-        }
-        hash.update(&buffer[..n]);
+        hash.update(&buffer[..read]);
     }
-    if let Some(id) = v2 {
-        Ok(expected["byteLength"].as_u64() == Some(length)
-            && id == format!("blake3:{}", hash.finalize().to_hex()))
-    } else {
-        // Existing durable journals use unprefixed BLAKE3. Preserve recovery
-        // without loading the full original/new file into memory.
-        Ok(expected["blake3"].as_str() == Some(hash.finalize().to_hex().as_str()))
-    }
+    Ok(file_id.as_str() == format!("blake3:{}", hash.finalize().to_hex()))
 }
 
 #[cfg(test)]

@@ -10,16 +10,6 @@ fn fresh() -> Connection {
     connection
 }
 
-fn table_sql(connection: &Connection, table: &str) -> String {
-    connection
-        .query_row(
-            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1",
-            [table],
-            |row| row.get(0),
-        )
-        .unwrap()
-}
-
 #[test]
 fn the_schema_has_its_published_checksum_and_tables() {
     assert_eq!(schema_checksum(), SCHEMA_CHECKSUM);
@@ -41,49 +31,6 @@ fn the_schema_has_its_published_checksum_and_tables() {
         .collect();
     expected.sort();
     assert_eq!(actual, expected);
-}
-
-#[test]
-fn recovery_schema_exposes_only_native_states_and_fenced_resources() {
-    let connection = fresh();
-    let recovery_sql = table_sql(&connection, "recovery_operations");
-    for state in ["pending", "prepared", "applying", "completed", "failed"] {
-        assert!(recovery_sql.contains(&format!("'{state}'")));
-    }
-    for obsolete in [
-        "metadata_committed",
-        "finalized",
-        "rolling_back",
-        "rolled_back",
-        "needs_repair",
-    ] {
-        assert!(!recovery_sql.contains(obsolete));
-    }
-    for column in [
-        "idempotency_key",
-        "request_digest",
-        "evidence_json",
-        "attempt_count",
-        "owner_token",
-    ] {
-        assert!(recovery_sql.contains(column));
-    }
-
-    let lease_sql = table_sql(&connection, "materialization_leases");
-    for column in [
-        "worktree_id",
-        "resource_key",
-        "recovery_operation_id",
-        "owner_token",
-        "generation",
-        "heartbeat_at_ms",
-        "expires_at_ms",
-        "released_at_ms",
-    ] {
-        assert!(lease_sql.contains(column));
-    }
-    assert!(lease_sql.contains("PRIMARY KEY (worktree_id, resource_key)"));
-    assert!(lease_sql.contains("REFERENCES recovery_operations(recovery_operation_id)"));
 }
 
 /// One key per transaction id, a whole digest, and a receipt of a possible

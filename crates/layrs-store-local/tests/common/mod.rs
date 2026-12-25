@@ -2,8 +2,8 @@
 //! and fault injectors.
 #![allow(dead_code)] // Each suite uses its part of it.
 use layrs_store_local::scm_v1::{
-    CasFaultInjector, CasFaultPoint, FsckOptions, RecoveryFaultInjector, RecoveryFaultPoint,
-    RepositoryFaultInjector, RepositoryFaultPoint, fsck_existing,
+    CasFaultInjector, CasFaultPoint, FsckOptions, RepositoryFaultInjector, RepositoryFaultPoint,
+    fsck_existing,
 };
 use rusqlite::Connection;
 use std::collections::BTreeMap;
@@ -217,12 +217,6 @@ impl CasFaultInjector for FailAt<CasFaultPoint> {
 
 impl RepositoryFaultInjector for FailAt<RepositoryFaultPoint> {
     fn check(&self, point: RepositoryFaultPoint) -> Result<(), String> {
-        self.pass(point)
-    }
-}
-
-impl RecoveryFaultInjector for FailAt<RecoveryFaultPoint> {
-    fn check(&self, point: RecoveryFaultPoint) -> Result<(), String> {
         self.pass(point)
     }
 }

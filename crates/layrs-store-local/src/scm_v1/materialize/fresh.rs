@@ -4,8 +4,7 @@
 //! proven against the FileId while written. Nothing is staged in the Store and
 //! then renamed into place.
 //!
-//! There is no original to protect, so the journal records the top-level
-//! entries it creates instead of every path. Recovery of an uncommitted fresh
+//! There is no original to protect, so the journal names no path. Recovery of an uncommitted fresh
 //! checkout quarantines every entry but `.layrs` by renaming it into a sibling
 //! folder on the same volume, and never deletes. A committed one is kept: its
 //! files are then the Worktree's working copy, and any difference shows as a
@@ -13,12 +12,7 @@
 //! metadata commit and the journal completion need not share one transaction:
 //! a committed fresh checkout is never quarantined.
 use super::*;
-use layrs_core::scm::Worktree;
 use std::collections::BTreeSet;
-
-/// Payload schema of a fresh checkout journal. An older binary does not
-/// know it, sees a pending checkout journal and refuses: it fails closed.
-pub(super) const SCHEMA: &str = "layrs.fresh-checkout.v1";
 
 /// Upper bound on entries listed when proving a folder fresh.
 const PROBE: usize = 1;
@@ -55,32 +49,14 @@ pub(super) fn is_fresh(checkout: &PinnedDirectory, root: &Path) -> io::Result<bo
     Ok(foreign_entries(checkout, root, PROBE)?.is_empty())
 }
 
-/// The first component of every path, sorted and unique: the entries a fresh
-/// checkout creates in its root, and the journal's path rows.
-pub(super) fn top_level<'a>(paths: &[&'a str]) -> Vec<&'a str> {
-    let mut top: Vec<&str> = paths
-        .iter()
-        .map(|path| path.split_once('/').map_or(*path, |(first, _)| first))
-        .collect();
-    top.sort_unstable();
-    top.dedup();
-    top
-}
-
 /// What the journal of an attempt already fixed, shared by every phase.
 pub(super) struct FreshCheckout<'a> {
-    pub store_root: &'a Path,
-    pub store_identity: &'a str,
-    pub metadata_identity: &'a str,
-    pub store_directory: &'a PinnedDirectory,
-    pub metadata_directory: &'a PinnedDirectory,
+    pub store: &'a BoundStore<'a>,
     pub worktree_id: &'a WorktreeId,
     pub checkout_root: &'a str,
     pub identity: &'a str,
     pub recovery_id: &'a RecoveryId,
     pub owner: &'a str,
-    pub old_operation: &'a str,
-    pub new_operation: &'a str,
     pub batch: &'a WriteBatch,
     pub faults: &'a dyn MaterializationFaults,
 }
@@ -107,23 +83,15 @@ pub(super) fn write(
     sources: &mut CheckoutSources<'_>,
 ) -> io::Result<ApplyBatchOutcome> {
     let root = Path::new(fresh.checkout_root);
-    let top = top_level(paths);
     let checkout = PinnedDirectory::open(root)?;
     if checkout.identity_token() != fresh.identity {
         return Err(error("checkout identity changed"));
     }
-    fresh.store_directory.verify_path_identity()?;
-    fresh.metadata_directory.verify_path_identity()?;
+    fresh.store.verify()?;
     // Under the journal, the folder must still be fresh: an entry that
     // appeared since is someone else's and is left exactly where it is.
     if !is_fresh(&checkout, root)? {
-        close(
-            fresh,
-            &top,
-            None,
-            false,
-            serde_json::json!({"untouched": true}),
-        )?;
+        close(fresh)?;
         return Err(error(
             "the new Worktree folder is no longer empty; nothing was written",
         ));
@@ -141,7 +109,7 @@ pub(super) fn write(
     // taken before reading them. A volume that refuses the date leaves every
     // entry racy.
     let indexed =
-        super::super::change_index::ChangeIndex::is_enabled(fresh.store_root, fresh.worktree_id);
+        super::super::change_index::ChangeIndex::is_enabled(fresh.store.root, fresh.worktree_id);
     let margin = super::super::change_index::margin_nanos(root);
     let settling = (cfg!(windows) && indexed && (0..=250_000_000).contains(&margin)).then(|| {
         SettlingClose::new(std::time::Duration::from_nanos(
@@ -173,18 +141,10 @@ pub(super) fn write(
             let rolled_back = quarantine(
                 fresh.checkout_root,
                 fresh.identity,
-                &digest_tag(fresh),
+                &quarantine_tag(&fresh.batch.request_digest().to_string(), fresh.recovery_id),
                 &mut || Ok(()),
             )
-            .and_then(|moved| {
-                close(
-                    fresh,
-                    &top,
-                    None,
-                    false,
-                    serde_json::json!({"writeFailed": true, "quarantine": moved}),
-                )
-            });
+            .and_then(|()| close(fresh));
             return Err(match rolled_back {
                 Ok(()) => failure,
                 Err(rollback) => error(format!(
@@ -231,16 +191,7 @@ pub(super) fn write(
     synced.map_err(|_| error("checkout worker panicked"))??;
     let proven = proven?;
     drop(written);
-    let leases = prepare_and_claim(fresh, &top, serde_json::json!({"fresh": true}))?;
-    let mut lease = LeaseKeeper::new(
-        fresh.store_root,
-        fresh.store_directory,
-        fresh.metadata_directory,
-        fresh.recovery_id,
-        fresh.owner,
-        leases,
-        fresh.faults,
-    )?;
+    let mut lease = LeaseKeeper::new(fresh.store, claim(fresh)?, fresh.faults);
     fresh.faults.check(MaterializationPoint::BeforeMetadata)?;
     let metadata = crate::perf::span("materialize.metadata_and_complete");
     lease.tick()?;
@@ -249,38 +200,26 @@ pub(super) fn write(
             scope.spawn(|| {
                 let _span = crate::perf::span("materialize.change_index");
                 let index = super::super::change_index::ChangeIndex::load(
-                    fresh.store_root,
+                    fresh.store.root,
                     fresh.worktree_id,
                 );
                 if let Some(index) = index {
-                    record_index(index, fresh.store_root, paths, proven, |_| ());
+                    record_index(index, fresh.store.root, paths, proven, |_| ());
                 }
             });
         }
-        NativeScmRepository::for_materialization(
-            fresh.store_root,
-            fresh.recovery_id.as_str(),
-            fresh.owner,
-        )
-        .with_store_identity(fresh.store_identity)
-        .with_metadata_identity(fresh.metadata_identity)
-        .apply_batch_with_chunks(fresh.batch, sources.chunks, &mut sources.read_chunk)
+        fresh
+            .store
+            .bind_repository(NativeScmRepository::for_materialization(
+                fresh.store.root,
+                lease.lease.clone(),
+            ))
+            .apply_batch_with_chunks(fresh.batch, sources.chunks, &mut sources.read_chunk)
     })
     .map_err(io::Error::other)?;
     fresh.faults.check(MaterializationPoint::AfterMetadata)?;
     lease.tick()?;
-    close(
-        fresh,
-        &top,
-        Some(&lease.leases),
-        true,
-        serde_json::json!({
-            "oldOperation": fresh.old_operation,
-            "newOperation": fresh.new_operation,
-            "verified": true,
-            "fresh": true,
-        }),
-    )?;
+    recover::complete(fresh.store, &lease.lease, fresh.faults)?;
     drop(metadata);
     Ok(outcome)
 }
@@ -550,93 +489,23 @@ fn verify(
     Ok(proven)
 }
 
-/// Prepares (when still pending) and claims the journal, returning its leases.
-fn prepare_and_claim(
-    fresh: &FreshCheckout<'_>,
-    top: &[&str],
-    evidence: serde_json::Value,
-) -> io::Result<Vec<ResourceLease>> {
-    let mut store = open_exclusive(fresh.store_root)
-        .map_err(error)?
-        .with_filesystem_identity(fresh.store_identity)?
-        .with_metadata_identity(fresh.metadata_identity)?;
-    let mut journal = NativeRecovery::new(&mut store).map_err(error)?;
-    let rows = top
-        .iter()
-        .map(|path| PathEvidence::new(*path, RecoveryPathRole::Materialized, evidence.clone()))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(error)?;
-    journal
-        .prepare_and_claim(
-            fresh.recovery_id,
-            &RecoveryPreparation::new(evidence, rows).map_err(error)?,
-            fresh.owner,
-            fresh.faults.lease_time_ms()?,
-            LEASE_MS,
-        )
+/// Claims the journal, held by nobody while the files are written.
+fn claim(fresh: &FreshCheckout<'_>) -> io::Result<RecoveryLease> {
+    let mut session = fresh.store.open_exclusive()?;
+    let now_ms = fresh.faults.lease_time_ms()?;
+    NativeRecovery::new(&mut session)
+        .and_then(|mut journal| journal.claim(fresh.recovery_id, fresh.owner, now_ms))
         .map_err(error)
 }
 
-/// What the journal records of each top-level entry when it ends.
-fn path_results(top: &[&str], committed: bool) -> io::Result<Vec<RecoveryPathResult>> {
-    top.iter()
-        .map(|path| {
-            RecoveryPathResult::new(
-                *path,
-                RecoveryPathRole::Materialized,
-                if committed {
-                    RecoveryPathState::Applied
-                } else {
-                    RecoveryPathState::RolledBack
-                },
-                serde_json::json!({"verified": true, "fresh": true}),
-            )
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(error)
-}
-
-/// Completes the journal: applied when committed, rolled back otherwise.
-/// Without leases the journal is still pending and is prepared first.
-fn close(
-    fresh: &FreshCheckout<'_>,
-    top: &[&str],
-    leases: Option<&[ResourceLease]>,
-    committed: bool,
-    evidence: serde_json::Value,
-) -> io::Result<()> {
-    let leases = match leases {
-        Some(leases) => leases.to_vec(),
-        None => prepare_and_claim(fresh, top, evidence.clone())?,
-    };
-    let mut store = open_exclusive(fresh.store_root)
-        .map_err(error)?
-        .with_filesystem_identity(fresh.store_identity)?
-        .with_metadata_identity(fresh.metadata_identity)?;
-    let results = path_results(top, committed)?;
-    NativeRecovery::new(&mut store)
-        .map_err(error)?
-        .complete(
-            fresh.recovery_id,
-            fresh.owner,
-            &leases,
-            evidence,
-            &results,
-            fresh.faults.lease_time_ms()?,
-        )
-        .map_err(error)?;
-    Ok(())
+/// Ends the journal of a checkout that wrote nothing, or whose files are
+/// quarantined.
+fn close(fresh: &FreshCheckout<'_>) -> io::Result<()> {
+    recover::complete(fresh.store, &claim(fresh)?, fresh.faults)
 }
 
 /// A short, stable tag of the attempt for its quarantine folder name.
-fn digest_tag(fresh: &FreshCheckout<'_>) -> String {
-    tag_of(
-        &fresh.batch.request_digest().to_string(),
-        fresh.recovery_id.as_str(),
-    )
-}
-
-fn tag_of(batch_digest: &str, recovery_id: &str) -> String {
+pub(super) fn quarantine_tag(batch_digest: &str, recovery_id: &RecoveryId) -> String {
     let digest: String = batch_digest
         .rsplit(':')
         .next()
@@ -645,20 +514,19 @@ fn tag_of(batch_digest: &str, recovery_id: &str) -> String {
         .filter(char::is_ascii_hexdigit)
         .take(12)
         .collect();
-    let attempt = recovery_id.rsplit(':').next().unwrap_or("0");
+    let attempt = recovery_id.as_str().rsplit(':').next().unwrap_or("0");
     format!("{digest}-{attempt}")
 }
 
 /// Moves every entry of the checkout but `.layrs` into the sibling folder
 /// `.<name>.layrs-abandoned-<tag>` on the same volume, never deleting.
-/// Idempotent: a rerun moves what an interrupted run left. Returns the
-/// quarantine folder name, or null when nothing had to move.
-fn quarantine(
+/// Idempotent: a rerun moves what an interrupted run left.
+pub(super) fn quarantine(
     checkout_root: &str,
     identity: &str,
     tag: &str,
     tick: &mut dyn FnMut() -> io::Result<()>,
-) -> io::Result<serde_json::Value> {
+) -> io::Result<()> {
     let root = Path::new(checkout_root);
     let checkout = PinnedDirectory::open(root)?;
     if checkout.identity_token() != identity {
@@ -666,7 +534,7 @@ fn quarantine(
     }
     let names = foreign_entries(&checkout, root, usize::MAX - 1)?;
     if names.is_empty() {
-        return Ok(serde_json::Value::Null);
+        return Ok(());
     }
     let (Some(parent_path), Some(name)) = (root.parent(), root.file_name()) else {
         return Err(error(
@@ -715,107 +583,6 @@ fn quarantine(
             "the Worktree folder gained entries during its quarantine",
         ));
     }
-    Ok(serde_json::Value::String(folder))
-}
-
-/// Recovers one pending fresh checkout journal of `worktree`, under the
-/// caller's checkout lock: kept when its metadata committed, quarantined
-/// otherwise.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn recover(
-    store_root: &Path,
-    store_identity: &str,
-    metadata_identity: &str,
-    store_directory: &PinnedDirectory,
-    metadata_directory: &PinnedDirectory,
-    worktree: &Worktree,
-    record: &RecoveryRecord,
-    faults: &dyn MaterializationFaults,
-) -> io::Result<()> {
-    if record.payload["checkoutRoot"].as_str() != Some(worktree.checkout_root())
-        || record.payload["filesystemIdentity"].as_str() != Some(worktree.filesystem_identity())
-    {
-        return Err(error("recovery checkout identity differs from Worktree"));
-    }
-    let active = worktree.active_operation_id().as_str();
-    let committed = record.payload["newOperation"].as_str() == Some(active);
-    if !committed && record.payload["oldOperation"].as_str() != Some(active) {
-        return Err(error("Worktree moved beyond pending recovery"));
-    }
-    let owner = record
-        .owner_token
-        .clone()
-        .unwrap_or_else(|| format!("recovery-owner:{}", record.id));
-    let top: Vec<&str> = record.paths.iter().map(|p| p.path.as_str()).collect();
-    let leases = {
-        let mut store = open_exclusive(store_root)
-            .map_err(error)?
-            .with_filesystem_identity(store_identity)?
-            .with_metadata_identity(metadata_identity)?;
-        let mut journal = NativeRecovery::new(&mut store).map_err(error)?;
-        if record.state == RecoveryState::Pending {
-            let evidence = serde_json::json!({"fresh": true, "recovering": true});
-            let rows = top
-                .iter()
-                .map(|path| {
-                    PathEvidence::new(*path, RecoveryPathRole::Materialized, evidence.clone())
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(error)?;
-            journal
-                .prepare(
-                    &record.id,
-                    &RecoveryPreparation::new(evidence, rows).map_err(error)?,
-                    faults.lease_time_ms()?,
-                )
-                .map_err(error)?;
-        }
-        journal
-            .claim(&record.id, &owner, faults.lease_time_ms()?, LEASE_MS)
-            .map_err(error)?
-            .leases
-    };
-    let mut lease = LeaseKeeper::new(
-        store_root,
-        store_directory,
-        metadata_directory,
-        &record.id,
-        &owner,
-        leases,
-        faults,
-    )?;
-    let moved = if committed {
-        serde_json::Value::Null
-    } else {
-        let digest = record.payload["batchDigest"]
-            .as_str()
-            .ok_or_else(|| error("missing recovery digest"))?;
-        let moved = quarantine(
-            worktree.checkout_root(),
-            worktree.filesystem_identity(),
-            &tag_of(digest, record.id.as_str()),
-            &mut || lease.tick(),
-        )?;
-        faults.check(MaterializationPoint::AfterBackup)?;
-        moved
-    };
-    lease.force()?;
-    let results = path_results(&top, committed)?;
-    let mut store = open_exclusive(store_root)
-        .map_err(error)?
-        .with_filesystem_identity(store_identity)?
-        .with_metadata_identity(metadata_identity)?;
-    NativeRecovery::new(&mut store)
-        .map_err(error)?
-        .complete(
-            &record.id,
-            &owner,
-            &lease.leases,
-            serde_json::json!({"committed": committed, "recovered": true, "quarantine": moved}),
-            &results,
-            faults.lease_time_ms()?,
-        )
-        .map_err(error)?;
     Ok(())
 }
 
@@ -981,17 +748,12 @@ mod tests {
     }
 
     #[test]
-    fn top_level_entries_are_sorted_and_unique() {
-        assert_eq!(
-            top_level(&["b/x", "a", "b/y/z", "c/d", "a2"]),
-            vec!["a", "a2", "b", "c"]
-        );
-    }
-
-    #[test]
     fn quarantine_tag_is_short_and_names_the_attempt() {
         assert_eq!(
-            tag_of("blake3:0123456789abcdef0123", "recovery:x:attempt:3"),
+            quarantine_tag(
+                "blake3:0123456789abcdef0123",
+                &RecoveryId::parse("recovery:x:attempt:3").unwrap()
+            ),
             "0123456789ab-3"
         );
     }

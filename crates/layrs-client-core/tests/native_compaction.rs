@@ -87,7 +87,13 @@ fn unfinished_recovery_in_store_refuses_compaction_without_changing_metadata() {
         let guard = scm_v1::open_exclusive(w.store_root()).unwrap();
         let path = guard.layout().sqlite_path().to_path_buf();
         let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute("INSERT INTO recovery_operations(recovery_operation_id,idempotency_key,request_digest,worktree_id,recovery_type,state,payload_json,evidence_json,attempt_count,created_at_ms,updated_at_ms) VALUES ('recovery:compaction','compaction-fixture','digest',?1,'materialize','pending','{}','{}',0,0,0)",[w.worktree_id().as_str()]).unwrap();
+        db.execute(
+            "INSERT INTO recovery_journals
+             VALUES ('recovery:compaction',?1,'digest','operation:old','operation:new',
+                     '/checkout','identity',NULL,'pending',NULL,0,NULL,0)",
+            [w.worktree_id().as_str()],
+        )
+        .unwrap();
         path
     };
     let before = fs::read(&path).unwrap();
