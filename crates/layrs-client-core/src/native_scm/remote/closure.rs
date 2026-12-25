@@ -1,0 +1,442 @@
+//! Downloads what a bootstrap names and this Store lacks: in one answer for
+//! whole Steps, then object by object for what it left out.
+use super::download::local::Admitted;
+use super::graph::Names;
+use super::*;
+use std::io::{BufReader, ErrorKind};
+
+/// The code a server answers with for a route it does not have.
+const UNKNOWN_ROUTE: &str = "not_found";
+/// Times an answer may be cut short without bringing anything.
+const MAX_FAILURES: usize = 3;
+
+/// The Steps `bootstrap` names itself. Every other one is above them, or named
+/// by a Weave.
+pub(super) fn named_steps(bootstrap: &SpaceBootstrap) -> BTreeSet<StepId> {
+    let view = &bootstrap.current_repository_view.record;
+    let heads = view.layer_heads().iter().flat_map(|heads| heads.step_ids());
+    let markers = bootstrap.markers.iter().map(|m| m.record.target_step_id());
+    let releases = bootstrap.releases.iter().map(|r| r.record.target_step_id());
+    let roots = bootstrap.graph_root_step_ids.iter();
+    let named = roots.chain(heads).chain(markers).chain(releases);
+    named.cloned().collect()
+}
+
+/// What a Step places at a path, which is empty for its root Tree.
+struct Placed {
+    step: StepId,
+    path: String,
+    target: TreeEntryTarget,
+    /// Trees above it.
+    depth: usize,
+}
+impl Placed {
+    fn child(&self, path: String, target: TreeEntryTarget) -> Self {
+        Self {
+            step: self.step.clone(),
+            path,
+            depth: self.depth + usize::from(target.tree_id().is_some()),
+            target,
+        }
+    }
+    fn claim(&self) -> RemoteResult<FetchClaim> {
+        let root = AuthorizationRoot::Step {
+            step_id: self.step.clone(),
+        };
+        let (kind, id) = match &self.target {
+            TreeEntryTarget::File { file_id } => {
+                return Ok(FetchClaim::File {
+                    file_id: file_id.clone(),
+                    preferred_manifest_ids: vec![],
+                    root,
+                    repo_path: RepoPath::parse(self.path.as_str())?,
+                })
+            }
+            TreeEntryTarget::Tree { tree_id } => (ObjectKind::Tree, tree_id.as_str()),
+            TreeEntryTarget::Conflict { conflict_id } => {
+                (ObjectKind::Conflict, conflict_id.as_str())
+            }
+            TreeEntryTarget::Symlink { symlink_id } => (ObjectKind::Symlink, symlink_id.as_str()),
+            TreeEntryTarget::Tombstone { tombstone_id } => {
+                (ObjectKind::Tombstone, tombstone_id.as_str())
+            }
+        };
+        object_claim(kind, id, root, &self.path)
+    }
+}
+fn object_claim(
+    kind: ObjectKind,
+    id: &str,
+    root: AuthorizationRoot,
+    path: &str,
+) -> RemoteResult<FetchClaim> {
+    Ok(FetchClaim::Object {
+        object: ObjectReference {
+            kind,
+            object_id: ObjectId::parse(id)?,
+        },
+        root,
+        repo_path: match path {
+            "" => Nullable::null(),
+            path => Nullable::some(RepoPath::parse(path)?),
+        },
+    })
+}
+
+impl NativeRemote {
+    /// All that `bootstrap` names, without what `local` admits.
+    pub(super) fn download_graph(
+        &self,
+        binding: &Binding,
+        bootstrap: &SpaceBootstrap,
+        local: Option<&NativeWorkspace>,
+    ) -> RemoteResult<GraphObjects> {
+        let mut walk = Walk::new(self, binding, bootstrap, local)?;
+        let mut wanted = named_steps(bootstrap);
+        wanted.extend(walk.weaves()?);
+        walk.steps(wanted)
+    }
+    /// All that `step` and its history name.
+    pub(super) fn download_step(
+        &self,
+        binding: &Binding,
+        bootstrap: &SpaceBootstrap,
+        step: &StepId,
+    ) -> RemoteResult<GraphObjects> {
+        let walk = Walk::new(self, binding, bootstrap, None)?;
+        walk.steps(BTreeSet::from([step.clone()]))
+    }
+}
+
+/// Follows what the wanted objects name. The Store admits an object with all
+/// that it names: nothing is asked for beyond one it has.
+struct Walk<'a> {
+    remote: &'a NativeRemote,
+    binding: &'a Binding,
+    bootstrap: &'a SpaceBootstrap,
+    admitted: Option<Admitted<'a>>,
+    graph: GraphObjects,
+    /// What was followed so far.
+    met: Names,
+    /// Trees met first under each Step.
+    trees: BTreeMap<StepId, usize>,
+    conflicts: BTreeSet<ConflictId>,
+    /// The Files these Conflicts name.
+    terms: Vec<Placed>,
+}
+impl<'a> Walk<'a> {
+    fn new(
+        remote: &'a NativeRemote,
+        binding: &'a Binding,
+        bootstrap: &'a SpaceBootstrap,
+        local: Option<&'a NativeWorkspace>,
+    ) -> RemoteResult<Self> {
+        receive::require_complete_access(bootstrap)?;
+        Ok(Self {
+            remote,
+            binding,
+            bootstrap,
+            admitted: local.map(|workspace| Admitted {
+                workspace,
+                bootstrap,
+            }),
+            graph: GraphObjects::default(),
+            met: Names::default(),
+            trees: BTreeMap::new(),
+            conflicts: BTreeSet::new(),
+            terms: Vec::new(),
+        })
+    }
+
+    /// What of `names` the Store admits.
+    fn held(&self, names: &Names) -> RemoteResult<Names> {
+        match self.admitted {
+            Some(admitted) => admitted.held(names),
+            None => Ok(Names::default()),
+        }
+    }
+    fn missing_steps(&self, mut steps: BTreeSet<StepId>) -> RemoteResult<BTreeSet<StepId>> {
+        let mut names = Names::default();
+        names.add_steps(&steps);
+        let held = self.held(&names)?.objects;
+        steps.retain(|id| !held.contains(&StoreObjectId::Step(id.clone())));
+        Ok(steps)
+    }
+
+    fn claim(
+        &mut self,
+        claims: impl IntoIterator<Item = RemoteResult<FetchClaim>>,
+    ) -> RemoteResult<()> {
+        let claims = claims.into_iter().collect::<RemoteResult<Vec<_>>>()?;
+        let insert = |object| self.graph.insert(object);
+        self.remote
+            .fetch_visit_from_store(self.binding, &claims, self.admitted, insert)
+    }
+
+    /// Downloads the Weaves, and returns the Steps they name.
+    fn weaves(&mut self) -> RemoteResult<Vec<StepId>> {
+        let roots = self.bootstrap.product_roots.iter();
+        let weaves = roots.filter(|root| matches!(root, ProductRoot::Weave { .. }));
+        let mut names = Names::default();
+        let weave = |id: &ObjectId| StoreObjectId::Product(id.clone());
+        names.objects = weaves.clone().map(|root| weave(root.object_id())).collect();
+        let held = self.held(&names)?.objects;
+        let missing = weaves.filter(|root| !held.contains(&weave(root.object_id())));
+        self.claim(missing.map(|product| {
+            let root = AuthorizationRoot::Product {
+                product: product.clone(),
+            };
+            object_claim(ObjectKind::Product, product.object_id().as_str(), root, "")
+        }))?;
+        let mut steps = Vec::new();
+        for (id, object) in &self.graph.objects {
+            if let CanonicalObject::Product(product) = object {
+                steps.extend(product.envelope().dependencies().0.iter().cloned());
+                self.met.objects.insert(id.clone());
+            }
+        }
+        Ok(steps)
+    }
+
+    /// Ends with the graph of what the Store lacks of `wanted`, verified.
+    fn steps(mut self, wanted: BTreeSet<StepId>) -> RemoteResult<GraphObjects> {
+        let wanted = self.missing_steps(wanted)?;
+        if !wanted.is_empty() {
+            let held = self.known_steps()?;
+            let wanted = Vec::from_iter(wanted.iter().cloned());
+            for wanted in wanted.chunks(MAX_CLOSURE_STEP_IDS) {
+                self.receive_closure(wanted, &held)?;
+            }
+        }
+        self.history(wanted)?;
+        self.content()?;
+        self.graph.retain(&self.met);
+        // FileId is a reconstruction identity, not the manifest hash.
+        let check = || self.remote.transfer_check();
+        self.graph.verify_all_files(check)?;
+        match self.admitted {
+            Some(admitted) => {
+                let store = admitted.workspace.open_store()?;
+                let reader = NativeScmReader::new(&store)?;
+                rename_validation::validate(&self.graph, Some(&reader))?;
+            }
+            None => rename_validation::validate(&self.graph, None)?,
+        }
+        Ok(self.graph)
+    }
+
+    /// Steps the Store admits and the server may know, nearest to the new ones.
+    fn known_steps(&self) -> RemoteResult<Vec<StepId>> {
+        let Some(admitted) = self.admitted else {
+            return Ok(vec![]);
+        };
+        let mut known = named_steps(self.bootstrap);
+        known.extend(self.binding.observed.iter().flat_map(named_steps));
+        let view = admitted.workspace.state()?.view;
+        let heads = view.layer_heads().iter().flat_map(|heads| heads.step_ids());
+        known.extend(heads.cloned());
+        let missing = self.missing_steps(known.clone())?;
+        let known = known.into_iter().filter(|id| !missing.contains(id));
+        Ok(known.take(MAX_CLOSURE_STEP_IDS).collect())
+    }
+
+    /// Asks for all that `wanted` and their history name beyond the Steps
+    /// `held`. An answer cut short goes on where it stopped. A server without
+    /// this answer is asked for each object.
+    fn receive_closure(&mut self, wanted: &[StepId], held: &[StepId]) -> RemoteResult<()> {
+        let mut request = StepClosureRequest {
+            protocol: SyncV3Protocol::V3,
+            message_type: StepClosureRequestType::Request,
+            space_id: self.binding.space_id.clone(),
+            authorization_epoch: self.bootstrap.authorization_epoch,
+            wanted_step_ids: wanted.to_vec(),
+            held_step_ids: held.to_vec(),
+            received_objects: 0,
+        };
+        let mut failures = 0;
+        loop {
+            let before = request.received_objects;
+            match self.read_closure(&mut request) {
+                Err(NativeRemoteError::Service { status: 404, code }) if code == UNKNOWN_ROUTE => {
+                    return Ok(())
+                }
+                Err(NativeRemoteError::Transport) => {
+                    self.remote.transfer_check()?;
+                    failures = match request.received_objects > before {
+                        true => 0,
+                        false => failures + 1,
+                    };
+                    if failures > MAX_FAILURES {
+                        return Err(NativeRemoteError::Transport);
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn read_closure(&mut self, request: &mut StepClosureRequest) -> RemoteResult<()> {
+        self.remote.transfer_check()?;
+        let path = format!("v3/spaces/{}/step-closures", request.space_id);
+        // Its length is unknown: only a silence ends it, never its duration.
+        let response = checked(
+            self.remote
+                .http
+                .post(self.remote.url(&path)?)
+                .bearer_auth(&self.remote.token)
+                .json(request)
+                .send()?,
+        )?;
+        let media_type = response.headers().get(reqwest::header::CONTENT_TYPE);
+        if media_type.is_none_or(|value| value != STEP_CLOSURE_MEDIA_TYPE) {
+            return Err(NativeRemoteError::Invalid("unknown step closure format"));
+        }
+        let records = BufReader::new(zstd::stream::read::Decoder::new(response)?);
+        let mut records = ClosureReader::new(records, request.received_objects);
+        loop {
+            self.remote.transfer_check()?;
+            match records.object(MAX_OBJECT) {
+                Ok(Some((kind, bytes))) => self.graph.insert(decode(kind, &bytes)?)?,
+                Ok(None) => return Ok(()),
+                // The connection ended or went silent. Anything else is an
+                // answer that no request will make right.
+                Err(error)
+                    if error.kind() == ErrorKind::UnexpectedEof
+                        || error.get_ref().is_some_and(|e| e.is::<reqwest::Error>()) =>
+                {
+                    return Err(NativeRemoteError::Transport)
+                }
+                Err(_) => return Err(NativeRemoteError::Invalid("invalid step closure")),
+            }
+            request.received_objects = records.objects();
+        }
+    }
+
+    /// Follows the Steps from `wanted` up to those the Store admits.
+    fn history(&mut self, wanted: BTreeSet<StepId>) -> RemoteResult<()> {
+        let mut pending = Vec::from_iter(wanted);
+        while !pending.is_empty() {
+            let mut missing = BTreeSet::new();
+            while let Some(id) = pending.pop() {
+                let Some(step) = self.graph.steps.get(&id) else {
+                    missing.insert(id);
+                    continue;
+                };
+                if self.met.objects.insert(StoreObjectId::Step(id)) {
+                    pending.extend(step.parent_step_ids().iter().cloned());
+                }
+            }
+            let missing = self.missing_steps(missing)?;
+            // Each Step is its own root: a history may be deeper than the
+            // server walks below one.
+            self.claim(missing.iter().map(|id| {
+                let root = AuthorizationRoot::Step {
+                    step_id: id.clone(),
+                };
+                object_claim(ObjectKind::Step, id.as_str(), root, "")
+            }))?;
+            if missing.iter().any(|id| !self.graph.steps.contains_key(id)) {
+                return Err(NativeRemoteError::Invalid("missing fetched Step"));
+            }
+            pending.extend(missing);
+        }
+        Ok(())
+    }
+
+    /// Follows what the Steps met place. They share most of it: what comes
+    /// again at the same path is not followed again.
+    fn content(&mut self) -> RemoteResult<()> {
+        let steps = self.graph.steps.values().filter(|step| {
+            let id = StoreObjectId::Step(step.id().clone());
+            self.met.objects.contains(&id)
+        });
+        let mut pending: Vec<_> = steps
+            .map(|step| Placed {
+                step: step.id().clone(),
+                path: String::new(),
+                target: TreeEntryTarget::tree(step.root_tree_id().clone()),
+                depth: 0,
+            })
+            .collect();
+        let mut met = BTreeMap::<String, Names>::new();
+        while !pending.is_empty() {
+            let mut missing = Vec::new();
+            while let Some(placed) = pending.pop() {
+                let met = met.entry(placed.path.clone()).or_default();
+                if !met.add(&placed.target) {
+                    continue;
+                }
+                match self.graph.has(&placed.target) {
+                    true => self.follow(&placed, &mut pending)?,
+                    false => missing.push(placed),
+                }
+            }
+            let mut names = Names::default();
+            for placed in &missing {
+                names.add(&placed.target);
+            }
+            let held = self.held(&names)?;
+            missing.retain(|placed| !held.contains(&placed.target));
+            self.claim(missing.iter().map(Placed::claim))?;
+            for placed in &missing {
+                self.follow(placed, &mut pending)?;
+            }
+        }
+        // Their bytes must rebuild the origins of a Conflict: those the Store
+        // admits are read too.
+        let terms = std::mem::take(&mut self.terms);
+        let absent = terms.iter().filter(|term| !self.graph.has(&term.target));
+        let claims: Vec<_> = absent.map(Placed::claim).collect();
+        self.claim(claims)?;
+        for term in &terms {
+            self.met.add(&term.target);
+        }
+        let mut conflicts = self.conflicts.iter();
+        conflicts.try_for_each(|id| self.graph.verify_conflict_payload(id))
+    }
+
+    /// Adds what `placed`, which the graph must have, names itself.
+    fn follow(&mut self, placed: &Placed, pending: &mut Vec<Placed>) -> RemoteResult<()> {
+        if !self.graph.has(&placed.target) {
+            return Err(NativeRemoteError::Invalid("missing fetched object"));
+        }
+        self.met.add(&placed.target);
+        match &placed.target {
+            TreeEntryTarget::Tree { tree_id } => {
+                let trees = self.trees.entry(placed.step.clone()).or_default();
+                *trees += 1;
+                if placed.depth > 128 || *trees > MAX_OBJECTS {
+                    return Err(NativeRemoteError::Invalid("Tree closure exceeds limits"));
+                }
+                let id = StoreObjectId::Tree(tree_id.clone());
+                let Some(CanonicalObject::Tree(tree)) = self.graph.objects.get(&id) else {
+                    unreachable!("the graph has it")
+                };
+                pending.extend(tree.entries().iter().rev().map(|entry| {
+                    let name = entry.name().as_str();
+                    let path = match placed.path.as_str() {
+                        "" => name.to_owned(),
+                        parent => format!("{parent}/{name}"),
+                    };
+                    placed.child(path, entry.target().clone())
+                }));
+            }
+            TreeEntryTarget::Conflict { conflict_id } => {
+                let id = StoreObjectId::Conflict(conflict_id.clone());
+                let Some(CanonicalObject::Conflict(conflict)) = self.graph.objects.get(&id) else {
+                    unreachable!("the graph has it")
+                };
+                for term in conflict_references(conflict)?.1 {
+                    let term = placed.child(placed.path.clone(), term);
+                    match term.target.file_id() {
+                        Some(_) => self.terms.push(term),
+                        None => pending.push(term),
+                    }
+                }
+                self.conflicts.insert(conflict_id.clone());
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+}

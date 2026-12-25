@@ -35,6 +35,11 @@ impl ChunkSpool {
         self.entries.entry(id).or_insert((None, length));
     }
 
+    /// The bytes of the others stay in the file, where nothing finds them.
+    pub(super) fn retain(&mut self, kept: impl Fn(&ChunkId) -> bool) {
+        self.entries.retain(|id, _| kept(id));
+    }
+
     pub(super) fn insert(&mut self, chunk: &Chunk) -> RemoteResult<()> {
         if self.is_spooled(chunk.id()) {
             return Ok(());

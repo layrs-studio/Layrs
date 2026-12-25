@@ -215,6 +215,20 @@ pub(super) fn view(space: &SpaceId, layer: &LayerId, step: &StepId) -> Repositor
     let heads = LayerHeadSet::new(layer.clone(), vec![step.clone()]).unwrap();
     RepositoryView::new(space.clone(), vec![heads], vec![], vec![], vec![]).unwrap()
 }
+/// All that `workspace` holds. Its chunks are only named.
+pub(super) fn whole_graph(workspace: &NativeWorkspace) -> GraphObjects {
+    let state = workspace.state().unwrap();
+    let view = RepositoryView::new(state.space.id().clone(), vec![], vec![], vec![], vec![]);
+    let view = view.unwrap();
+    let mut empty = example_bootstrap();
+    empty["currentRepositoryView"] = json!({"repositoryViewId": view.id(), "record": view});
+    let empty = serde_json::from_value(empty).unwrap();
+    let (steps, mut graph) = GraphObjects::unpublished(workspace, &state, &[], &empty).unwrap();
+    for step in steps {
+        graph.insert(CanonicalObject::Step(step)).unwrap();
+    }
+    graph
+}
 /// Moves the only Layer of `base` to `step`.
 pub(super) fn move_head(base: &mut SpaceBootstrap, step: &StepId) {
     let record = view(&base.space_id, base.layers[0].record.id(), step);

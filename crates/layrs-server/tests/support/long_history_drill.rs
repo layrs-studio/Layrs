@@ -30,6 +30,16 @@ fn admissions(database: &PgPool, space: &SpaceId) -> i64 {
     Handle::current().block_on(statements).unwrap()
 }
 
+/// The Fetch Plans of `space`, and the objects of its Object Plans.
+fn planned(database: &PgPool, space: &SpaceId) -> (i64, i64) {
+    let counts = "SELECT (SELECT count(*) FROM fetch_plans WHERE space_id=$1),\
+        (SELECT count(*) FROM object_plan_items JOIN object_plans USING(plan_id) WHERE space_id=$1)";
+    let counts = sqlx::query_as(counts).bind(space.as_str());
+    Handle::current()
+        .block_on(counts.fetch_one(database))
+        .unwrap()
+}
+
 pub fn run(
     remote: &NativeRemote,
     database: &PgPool,
@@ -44,6 +54,8 @@ pub fn run(
     applied(remote.publish(workspace, LayerMutationMode::Advance));
     assert_eq!(admissions(database, &space), 1);
 
+    // From here on, nothing is asked for again, nor object by object.
+    let (_, first) = planned(database, &space);
     std::fs::create_dir(target).unwrap();
     let clone = remote.clone_into(target, &space, "Long history").unwrap();
     std::fs::write(source.join("file"), "last").unwrap();
@@ -54,4 +66,6 @@ pub fn run(
         clone.state().unwrap().view.layer_heads(),
         workspace.state().unwrap().view.layer_heads()
     );
+    // A chunk, its manifest and a Tree.
+    assert_eq!(planned(database, &space), (0, first + 3));
 }

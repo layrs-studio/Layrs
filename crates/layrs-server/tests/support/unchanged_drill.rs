@@ -66,7 +66,7 @@ pub fn wrap(app: Router) -> (Router, Arc<Probe>) {
                 if path == "/v3/transfers/downloads" {
                     state.downloads.fetch_add(1, Ordering::AcqRel);
                 }
-                if path.ends_with("/fetch-plans") {
+                if path.ends_with("/fetch-plans") || path.ends_with("/step-closures") {
                     state.plans.fetch_add(1, Ordering::AcqRel);
                 }
                 let hold = path.ends_with("/bootstrap")
@@ -81,6 +81,14 @@ pub fn wrap(app: Router) -> (Router, Arc<Probe>) {
         })),
         probe,
     )
+}
+/// A complete receive asks for the bootstrap once; one that reuses the witness
+/// of an earlier receive asks for it again before it ends.
+fn receive_anew(remote: &NativeRemote, clone: &NativeWorkspace, probe: &Probe, why: &str) {
+    let (_, _, before) = probe.counts();
+    let control = NativeTransferControl::new();
+    remote.receive_cancellable(clone, &control).unwrap();
+    assert_eq!(probe.counts().2, before + 1, "{why}");
 }
 pub fn run(
     remote: &NativeRemote,
@@ -240,13 +248,11 @@ pub fn run(
     let mut forged: serde_json::Value = serde_json::from_slice(&binding).unwrap();
     forged["observed"] = serde_json::to_value(new).unwrap();
     std::fs::write(&binding_path, serde_json::to_vec(&forged).unwrap()).unwrap();
-    let before = probe.counts();
-    remote
-        .receive_cancellable(&clone, &NativeTransferControl::new())
-        .unwrap();
-    assert!(
-        probe.counts().1 > before.1,
-        "new Product must force full fetch even when binding is forged"
+    receive_anew(
+        remote,
+        &clone,
+        probe,
+        "a forged binding cannot hide a new Product",
     );
 
     // Obtain a new witnessed receive by publishing an actual change.
@@ -271,12 +277,7 @@ pub fn run(
         std::fs::read(dest.join("contents.txt")).unwrap(),
         b"concurrent local bytes"
     );
-    let before = probe.counts();
-    remote.receive(&clone).unwrap();
-    assert!(
-        probe.counts().1 > before.1,
-        "local capture cannot reuse witness"
-    );
+    receive_anew(remote, &clone, probe, "local capture cannot reuse witness");
     // A local rewrite retains different heads even with unchanged remote state.
     let rewrite_root = root.join("unchanged-rewrite");
     std::fs::create_dir(&rewrite_root).unwrap();
@@ -300,9 +301,12 @@ pub fn run(
     let rewritten_step = rewritten
         .apply_rewrite(&rewritten.prepare_squash(&first).unwrap())
         .unwrap();
-    let before = probe.counts();
-    remote.receive(&rewritten).unwrap();
-    assert!(probe.counts().1 > before.1);
+    receive_anew(
+        remote,
+        &rewritten,
+        probe,
+        "local rewrite cannot reuse witness",
+    );
     assert!(
         rewritten
             .state()
@@ -334,11 +338,11 @@ pub fn run(
             .authorization_epoch
             > before_epoch
     );
-    let before = probe.counts();
-    remote.receive(&epoch_clone).unwrap();
-    assert!(
-        probe.counts().1 > before.1,
-        "epoch change cannot reuse witness"
+    receive_anew(
+        remote,
+        &epoch_clone,
+        probe,
+        "epoch change cannot reuse witness",
     );
     let session = server.login("unchanged@example.com", password);
     let member = session.remote();
@@ -347,11 +351,11 @@ pub fn run(
     let principal_clone = remote
         .clone_into(&principal_root, &project.space_id, "Principal witness")
         .unwrap();
-    let before = probe.counts();
-    member.receive(&principal_clone).unwrap();
-    assert!(
-        probe.counts().1 > before.1,
-        "principal change cannot reuse witness"
+    receive_anew(
+        &member,
+        &principal_clone,
+        probe,
+        "principal change cannot reuse witness",
     );
     let revoked_root = root.join("unchanged-revoked");
     std::fs::create_dir(&revoked_root).unwrap();

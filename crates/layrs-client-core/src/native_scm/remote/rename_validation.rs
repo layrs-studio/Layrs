@@ -4,26 +4,30 @@ use layrs_weave::graph_merge::{
     validate_conflict_layout, GraphMergeLimits, MergeObjects, PlannedConflict,
 };
 
-pub(super) fn validate(graph: &GraphObjects) -> RemoteResult<()> {
-    let mut objects = MergeObjects {
-        steps: graph.steps.clone(),
-        ..MergeObjects::default()
-    };
-    for object in graph.objects.values() {
-        match object {
-            CanonicalObject::Tree(tree) => {
-                objects.trees.insert(tree.id().clone(), tree.clone());
-            }
-            CanonicalObject::Conflict(conflict) => {
-                let parsed = PlannedConflict::from_canonical_bytes(conflict.canonical_json())
-                    .map_err(|_| NativeRemoteError::Invalid("invalid remote Conflict"))?;
-                objects.conflicts.insert(parsed.id(), parsed);
-            }
-            _ => {}
-        }
+/// Checks the Conflicts that the new Steps place, against the whole history when
+/// one of them comes from a rename. What `graph` leaves out is read in `held`.
+pub(super) fn validate(graph: &GraphObjects, held: Option<&NativeScmReader>) -> RemoteResult<()> {
+    let mut objects = MergeObjects::default();
+    let roots = graph.steps.values().map(Step::root_tree_id);
+    for id in graph.conflicts_under(roots, held)? {
+        let conflict = graph.object(&StoreObjectId::Conflict(id), held)?;
+        add(&mut objects, &conflict)?;
     }
     if !objects.conflicts.values().any(|c| c.is_multi_placement()) {
         return Ok(());
+    }
+    let mut pending: Vec<_> = graph.objects.keys().cloned().collect();
+    let mut met = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        let judged = matches!(
+            id,
+            StoreObjectId::Step(_) | StoreObjectId::Tree(_) | StoreObjectId::Conflict(_)
+        );
+        if judged && met.insert(id.clone()) {
+            let object = graph.object(&id, held)?;
+            pending.extend(graph::Names::of(&object)?.objects);
+            add(&mut objects, &object)?;
+        }
     }
     let limits = GraphMergeLimits::default();
     if objects.steps.len() > limits.max_steps {
@@ -52,4 +56,22 @@ pub(super) fn validate(graph: &GraphObjects) -> RemoteResult<()> {
             )
         },
     )
+}
+
+fn add(objects: &mut MergeObjects, object: &CanonicalObject) -> RemoteResult<()> {
+    match object {
+        CanonicalObject::Step(step) => {
+            objects.steps.insert(step.id().clone(), step.clone());
+        }
+        CanonicalObject::Tree(tree) => {
+            objects.trees.insert(tree.id().clone(), tree.clone());
+        }
+        CanonicalObject::Conflict(conflict) => {
+            let parsed = PlannedConflict::from_canonical_bytes(conflict.canonical_json())
+                .map_err(|_| NativeRemoteError::Invalid("invalid remote Conflict"))?;
+            objects.conflicts.insert(parsed.id(), parsed);
+        }
+        _ => (),
+    }
+    Ok(())
 }

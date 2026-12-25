@@ -1,5 +1,7 @@
 //! A fast receive is derived from an admitted Operation, never from the mutable
 //! remote binding alone. No stored value grants remote authorization.
+use super::closure::named_steps;
+use super::graph::{content_of, read_step, verify_files};
 use super::*;
 
 const KEY: &str = "layrs.native-receive.v1";
@@ -113,8 +115,9 @@ impl NativeRemote {
         Ok(())
     }
 
-    /// Reads and verifies the current local closure, then drops every Store
+    /// Reads and verifies what the current heads name, then drops every Store
     /// capability before the caller obtains a second authenticated bootstrap.
+    /// Their history was verified when it was admitted.
     pub(super) fn unchanged_candidate(
         &self,
         workspace: &NativeWorkspace,
@@ -130,27 +133,29 @@ impl NativeRemote {
         {
             return Ok(false);
         }
-        let graph = GraphObjects::local(workspace, source)?;
-        for id in &bootstrap.graph_root_step_ids {
-            if !graph.steps.contains_key(id) {
-                return Ok(false);
-            }
-        }
-        self.transfer_check()?;
-        rename_validation::validate(&graph)?;
-        for product in &bootstrap.product_roots {
-            // These are the canonical Product roots consumed by download_graph.
-            // All other root identities still participate in exact bootstrap equality.
-            if matches!(product, ProductRoot::Weave { .. })
-                && !graph
-                    .objects
-                    .contains_key(&StoreObjectId::Product(product.object_id().clone()))
-            {
-                return Ok(false);
-            }
-        }
         let store = workspace.open_store()?;
         let reader = NativeScmReader::new(&store)?;
+        // These are the roots consumed by download_graph. All other root
+        // identities still participate in exact bootstrap equality.
+        let steps = named_steps(bootstrap).into_iter().map(StoreObjectId::Step);
+        let weaves = bootstrap
+            .product_roots
+            .iter()
+            .filter_map(|root| match root {
+                ProductRoot::Weave { .. } => Some(StoreObjectId::Product(root.object_id().clone())),
+                _ => None,
+            });
+        for id in steps.chain(weaves) {
+            if !reader.object_admitted_metadata(&id, source.space.id())? {
+                return Ok(false);
+            }
+        }
+        let heads = source.view.layer_heads().iter().flat_map(|h| h.step_ids());
+        let heads = heads
+            .map(|id| read_step(&reader, id))
+            .collect::<RemoteResult<Vec<_>>>()?;
+        verify_files(&reader, &content_of(&reader, &heads)?.files)?;
+        self.transfer_check()?;
         if reader.operation_heads(source.space.id())? != [source.operation.id().clone()] {
             return Ok(false);
         }

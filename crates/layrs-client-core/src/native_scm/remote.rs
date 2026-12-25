@@ -2,7 +2,6 @@
 //! Network work holds no native Store capability; acceptance uses exact local CAS.
 use super::{prepare, *};
 use layrs_core::scm::*;
-use layrs_graph::scm::{normalize_heads, StepDag};
 use layrs_store::scm::{
     CanonicalConflict, CanonicalObject, CanonicalProduct, EntityRecord, FileAvailability,
     OperationHeadsCas, RepositoryViewCas, ScmReader, StoreMutation, StoreObjectId,
@@ -430,11 +429,7 @@ impl NativeRemote {
         space: &SpaceId,
         step: &StepId,
     ) -> RemoteResult<Vec<CheckoutEntry>> {
-        let mut bootstrap = self.bootstrap(space)?;
-        bootstrap.graph_root_step_ids = vec![step.clone()];
-        bootstrap.markers.clear();
-        bootstrap.releases.clear();
-        bootstrap.product_roots.clear();
+        let bootstrap = self.bootstrap(space)?;
         let binding = Binding {
             origin: self.origin.to_string(),
             space_id: space.clone(),
@@ -444,7 +439,7 @@ impl NativeRemote {
             pending: None,
             last_receipt: None,
         };
-        let graph = self.download_graph(&binding, &bootstrap)?;
+        let graph = self.download_step(&binding, &bootstrap, step)?;
         graph.validate_runner_namespace(step)?;
         graph.entries(step)
     }
@@ -564,9 +559,6 @@ fn json<T: DeserializeOwned>(response: Response) -> RemoteResult<T> {
 fn new_request_id() -> RequestId {
     RequestId::parse(format!("request:{}", uuid::Uuid::new_v4())).expect("UUID")
 }
-fn graph_error(_: layrs_graph::scm::ScmGraphError) -> NativeRemoteError {
-    NativeRemoteError::Invalid("invalid or incomplete Step DAG")
-}
 fn bounded_file(path: &Path, max: u64) -> RemoteResult<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?.take(max + 1).read_to_end(&mut bytes)?;
@@ -677,6 +669,7 @@ fn decode(kind: ObjectKind, bytes: &[u8]) -> RemoteResult<CanonicalObject> {
 }
 
 mod catalog;
+mod closure;
 mod destination;
 pub use destination::CloneDestination;
 mod chunk_spool;

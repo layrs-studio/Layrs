@@ -69,7 +69,7 @@ fn named_empty_and_tombstone_only_directories_are_refused() {
         let target = step(&mut graph, root);
         // The ordinary checkout projection remains unchanged; only the runner
         // boundary refuses to silently lose this namespace entry.
-        assert!(graph.projection(&target).unwrap().is_empty());
+        assert!(graph.projection(&target, None).unwrap().is_empty());
         assert_empty_directory(graph.validate_runner_namespace(&target));
     }
 }

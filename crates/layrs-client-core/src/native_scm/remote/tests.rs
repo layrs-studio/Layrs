@@ -177,13 +177,13 @@ fn manifest_lookup_is_order_independent_and_does_not_hide_missing_chunks() {
         [fixed.clone(), single.clone()],
     ] {
         let mut graph = GraphObjects::default();
-        assert!(!graph.has_manifest(single.file_id()));
+        assert!(graph.manifest(single.file_id()).is_err());
         for manifest in manifests {
             graph
                 .insert(CanonicalObject::FileManifest(manifest))
                 .unwrap();
         }
-        assert!(graph.has_manifest(single.file_id()));
+        assert!(graph.manifest(single.file_id()).is_ok());
         assert!(graph.file_bytes(single.file_id()).is_err());
         graph
             .insert(CanonicalObject::ChunkRaw(chunk.clone()))

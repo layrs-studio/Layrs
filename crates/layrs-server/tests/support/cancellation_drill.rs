@@ -7,9 +7,9 @@ use layrs_client_core::native_scm::{
 use layrs_sync::v3::LayerMutationMode;
 use std::path::Path;
 
-/// Holds the next object download of `gate`.
+/// Holds the next download of new Steps at `gate`.
 fn hold_download(gate: &Gate) {
-    gate.arm(axum::http::Method::GET, "/v3/transfers/downloads");
+    gate.arm(axum::http::Method::POST, "/step-closures");
 }
 pub fn run(remote: &NativeRemote, root: &Path, gate: &Gate) {
     let source_root = root.join("cancel-source");

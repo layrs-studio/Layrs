@@ -1,6 +1,9 @@
 //! Download, validate and accept native remote state.
-use super::download::local::Admitted;
+use super::graph::verify_files;
 use super::*;
+use crate::native_scm::restore_projection;
+use layrs_graph::scm::Ancestry;
+use layrs_store_local::scm_v1::checkout::{CheckoutProjectionContent, CheckoutProjectionEntry};
 pub(super) fn require_complete_access(bootstrap: &SpaceBootstrap) -> RemoteResult<()> {
     if bootstrap.content_access.is_some() {
         return Err(NativeRemoteError::ContentRestricted);
@@ -35,67 +38,6 @@ fn is_empty_project(bootstrap: &SpaceBootstrap) -> bool {
             .product_roots
             .iter()
             .all(|root| matches!(root, ProductRoot::Layer { .. } | ProductRoot::Policy { .. }))
-}
-
-/// What a Step places at a path, which is empty for its root Tree.
-struct Placed {
-    step: StepId,
-    path: String,
-    target: TreeEntryTarget,
-    /// Trees above it.
-    depth: usize,
-}
-impl Placed {
-    fn child(&self, path: String, target: TreeEntryTarget) -> Self {
-        Self {
-            step: self.step.clone(),
-            path,
-            depth: self.depth + usize::from(target.tree_id().is_some()),
-            target,
-        }
-    }
-    fn claim(&self) -> RemoteResult<FetchClaim> {
-        let root = AuthorizationRoot::Step {
-            step_id: self.step.clone(),
-        };
-        let (kind, id) = match &self.target {
-            TreeEntryTarget::File { file_id } => {
-                return Ok(FetchClaim::File {
-                    file_id: file_id.clone(),
-                    preferred_manifest_ids: vec![],
-                    root,
-                    repo_path: RepoPath::parse(self.path.as_str())?,
-                })
-            }
-            TreeEntryTarget::Tree { tree_id } => (ObjectKind::Tree, tree_id.as_str()),
-            TreeEntryTarget::Conflict { conflict_id } => {
-                (ObjectKind::Conflict, conflict_id.as_str())
-            }
-            TreeEntryTarget::Symlink { symlink_id } => (ObjectKind::Symlink, symlink_id.as_str()),
-            TreeEntryTarget::Tombstone { tombstone_id } => {
-                (ObjectKind::Tombstone, tombstone_id.as_str())
-            }
-        };
-        object_claim(kind, id, root, &self.path)
-    }
-}
-fn object_claim(
-    kind: ObjectKind,
-    id: &str,
-    root: AuthorizationRoot,
-    path: &str,
-) -> RemoteResult<FetchClaim> {
-    Ok(FetchClaim::Object {
-        object: ObjectReference {
-            kind,
-            object_id: ObjectId::parse(id)?,
-        },
-        root,
-        repo_path: match path {
-            "" => Nullable::null(),
-            path => Nullable::some(RepoPath::parse(path)?),
-        },
-    })
 }
 
 impl NativeRemote {
@@ -156,7 +98,7 @@ impl NativeRemote {
             }
             bootstrap = refreshed;
         }
-        let graph = self.download_graph_from_store(&binding, &bootstrap, Some(workspace))?;
+        let graph = self.download_graph(&binding, &bootstrap, Some(workspace))?;
         let report = self.accept_remote(
             workspace,
             &source,
@@ -208,7 +150,7 @@ impl NativeRemote {
             pending: None,
             last_receipt: None,
         };
-        let graph = self.download_graph(&binding, &bootstrap)?;
+        let graph = self.download_graph(&binding, &bootstrap, None)?;
         // All network/download verification precedes creation of local metadata.
         let (identity, snapshot) = capture_checkout(&root, None, SnapshotLimits::default())?;
         if snapshot.root_tree_id() != Tree::new(vec![])?.id() {
@@ -267,178 +209,18 @@ impl NativeRemote {
         self.sync_project_lenses(&workspace)?;
         Ok(workspace)
     }
-    pub(super) fn download_graph(
-        &self,
-        binding: &Binding,
-        bootstrap: &SpaceBootstrap,
-    ) -> RemoteResult<GraphObjects> {
-        self.download_graph_from_store(binding, bootstrap, None)
-    }
-    pub(super) fn download_graph_from_store(
-        &self,
-        binding: &Binding,
-        bootstrap: &SpaceBootstrap,
-        local_workspace: Option<&NativeWorkspace>,
-    ) -> RemoteResult<GraphObjects> {
-        require_complete_access(bootstrap)?;
-        let admitted = local_workspace.map(|workspace| Admitted {
-            workspace,
-            bootstrap,
-        });
-        let mut graph = GraphObjects::default();
-        let mut pending: BTreeSet<_> = bootstrap
-            .graph_root_step_ids
-            .iter()
-            .chain(bootstrap.markers.iter().map(|p| p.record.target_step_id()))
-            .chain(bootstrap.releases.iter().map(|p| p.record.target_step_id()))
-            .cloned()
-            .collect();
-        let weaves = bootstrap
-            .product_roots
-            .iter()
-            .filter(|p| matches!(p, ProductRoot::Weave { .. }))
-            .map(|product| {
-                let root = AuthorizationRoot::Product {
-                    product: product.clone(),
-                };
-                object_claim(ObjectKind::Product, product.object_id().as_str(), root, "")
-            })
-            .collect::<RemoteResult<Vec<_>>>()?;
-        self.fetch_visit_from_store(binding, &weaves, admitted, |object| {
-            if let CanonicalObject::Product(value) = &object {
-                pending.extend(value.envelope().dependencies().0.iter().cloned());
-            }
-            graph.insert(object)
-        })?;
-        while !pending.is_empty() {
-            // Each Step is its own root: a history may be deeper than the
-            // server walks below one.
-            let claims = pending
-                .iter()
-                .map(|id| {
-                    let root = AuthorizationRoot::Step {
-                        step_id: id.clone(),
-                    };
-                    object_claim(ObjectKind::Step, id.as_str(), root, "")
-                })
-                .collect::<RemoteResult<Vec<_>>>()?;
-            self.fetch_visit_from_store(binding, &claims, admitted, |object| graph.insert(object))?;
-            let mut parents = BTreeSet::new();
-            for id in &pending {
-                let step = graph
-                    .steps
-                    .get(id)
-                    .ok_or(NativeRemoteError::Invalid("missing fetched Step"))?;
-                parents.extend(step.parent_step_ids().iter().cloned());
-            }
-            parents.retain(|id| !graph.steps.contains_key(id));
-            pending = parents;
-        }
-        self.download_trees(binding, &mut graph, admitted)?;
-        graph.dag()?;
-        // FileId is a reconstruction identity, not the manifest hash.
-        graph.verify_all_files(|| self.transfer_check())?;
-        rename_validation::validate(&graph)?;
-        Ok(graph)
-    }
-    /// Downloads what the Steps of `graph` name, one level of all their Trees
-    /// at a time. Steps share most of their content: an object fetched for a
-    /// path under one Step is not requested again for that path under another.
-    fn download_trees(
-        &self,
-        binding: &Binding,
-        graph: &mut GraphObjects,
-        admitted: Option<Admitted>,
-    ) -> RemoteResult<()> {
-        let mut pending: Vec<_> = graph
-            .steps
-            .values()
-            .map(|step| Placed {
-                step: step.id().clone(),
-                path: String::new(),
-                target: TreeEntryTarget::tree(step.root_tree_id().clone()),
-                depth: 0,
-            })
-            .collect();
-        let mut visited = BTreeSet::new();
-        let mut trees = BTreeMap::new();
-        let mut conflicts = BTreeSet::new();
-        while !pending.is_empty() {
-            let mut level = Vec::new();
-            let mut claims = Vec::new();
-            for placed in std::mem::take(&mut pending) {
-                let claim = placed.claim()?;
-                let id = match &claim {
-                    FetchClaim::File { file_id, .. } => file_id.as_str(),
-                    FetchClaim::Object { object, .. } => object.object_id.as_str(),
-                    _ => unreachable!("placed objects claim files and objects"),
-                };
-                if visited.insert((placed.path.clone(), id.to_owned())) {
-                    claims.push(claim);
-                    level.push(placed);
-                }
-            }
-            self.fetch_visit_from_store(binding, &claims, admitted, |object| graph.insert(object))?;
-            for placed in level {
-                match &placed.target {
-                    TreeEntryTarget::Tree { tree_id } => {
-                        let trees = trees.entry(placed.step.clone()).or_insert(0usize);
-                        *trees += 1;
-                        if placed.depth > 128 || *trees > MAX_OBJECTS {
-                            return Err(NativeRemoteError::Invalid("Tree closure exceeds limits"));
-                        }
-                        let Some(CanonicalObject::Tree(tree)) =
-                            graph.objects.get(&StoreObjectId::Tree(tree_id.clone()))
-                        else {
-                            return Err(NativeRemoteError::Invalid("missing fetched Tree"));
-                        };
-                        pending.extend(tree.entries().iter().map(|entry| {
-                            let name = entry.name().as_str();
-                            placed.child(
-                                match placed.path.as_str() {
-                                    "" => name.to_owned(),
-                                    parent => format!("{parent}/{name}"),
-                                },
-                                entry.target().clone(),
-                            )
-                        }));
-                    }
-                    TreeEntryTarget::Conflict { conflict_id } => {
-                        let Some(CanonicalObject::Conflict(conflict)) = graph
-                            .objects
-                            .get(&StoreObjectId::Conflict(conflict_id.clone()))
-                        else {
-                            return Err(NativeRemoteError::Invalid("missing fetched Conflict"));
-                        };
-                        let (_, terms) = conflict_references(conflict)?;
-                        pending.extend(
-                            terms
-                                .into_iter()
-                                .map(|term| placed.child(placed.path.clone(), term)),
-                        );
-                        conflicts.insert(conflict_id.clone());
-                    }
-                    _ => (),
-                }
-            }
-        }
-        conflicts
-            .iter()
-            .try_for_each(|id| graph.verify_conflict_payload(id))
-    }
     pub(super) fn accept_remote(
         &self,
         workspace: &NativeWorkspace,
         source: &WorkspaceState,
         remote: &SpaceBootstrap,
-        mut graph: GraphObjects,
+        graph: GraphObjects,
         clone_pending: bool,
         faults: &dyn scm_v1::materialize::MaterializationFaults,
     ) -> RemoteResult<ReceiveReport> {
-        graph.add_local(workspace, source)?;
-        let chunks: Vec<_> = graph.chunk_descriptors();
-        graph.hold(workspace, chunks.iter().map(|(id, _)| id))?;
-        let dag = graph.dag()?;
+        // The Store admits what the graph leaves out.
+        let store = workspace.open_store()?;
+        let reader = NativeScmReader::new(&store)?;
         let mut heads: BTreeMap<LayerId, BTreeSet<StepId>> = BTreeMap::new();
         if !clone_pending {
             for h in source.view.layer_heads() {
@@ -462,16 +244,15 @@ impl NativeRemote {
                 .or_default()
                 .extend(h.step_ids().iter().cloned());
         }
+        let parents_of = |id: &StepId| {
+            let step = graph.step(id, Some(&reader))?;
+            RemoteResult::Ok(step.parent_step_ids().to_vec())
+        };
         let heads = heads
             .into_iter()
             .map(|(layer, steps)| {
-                Ok(LayerHeadSet::new(
-                    layer,
-                    normalize_heads(&dag, &steps.into_iter().collect::<Vec<_>>())
-                        .map_err(graph_error)?
-                        .as_slice()
-                        .to_vec(),
-                )?)
+                let ancestry = Ancestry::read(&Vec::from_iter(steps), parents_of)?;
+                Ok(LayerHeadSet::new(layer, ancestry.maximal())?)
             })
             .collect::<RemoteResult<Vec<_>>>()?;
         let divergent = heads.iter().any(|h| h.step_ids().len() > 1);
@@ -494,7 +275,7 @@ impl NativeRemote {
             });
         let conflicted = target
             .as_ref()
-            .map(|step| graph.has_conflicts(step))
+            .map(|step| graph.has_conflicts(step, Some(&reader)))
             .transpose()?
             .unwrap_or(false);
         let materialize = !conflicted
@@ -518,7 +299,7 @@ impl NativeRemote {
         }
         if materialize {
             let target = target.as_ref().expect("one head");
-            let entries = graph.projection(target)?;
+            let entries = graph.projection(target, Some(&reader))?;
             let tree = scm_v1::checkout::projection_tree_id(&entries)?;
             for state in &mut states {
                 if state.worktree_id() == workspace.worktree_id() {
@@ -554,8 +335,6 @@ impl NativeRemote {
             releases.into_iter().collect(),
             states,
         )?;
-        let store = workspace.open_store()?;
-        let reader = NativeScmReader::new(&store)?;
         let current = reader
             .current_repository_view(source.space.id())?
             .ok_or(NativeRemoteError::Invalid("missing current View"))?;
@@ -649,7 +428,7 @@ impl NativeRemote {
         }
         let received = prepare::new_objects(&reader, source.space.id(), received)?;
         let mut external_chunks = Vec::new();
-        for (id, length) in chunks {
+        for (id, length) in graph.chunk_descriptors() {
             if !received.redundant_chunks.contains(&id)
                 && !held(&StoreObjectId::ChunkRaw(id.clone()))?
             {
@@ -692,42 +471,56 @@ impl NativeRemote {
                 )?),
             ],
         )?;
+        let before = match &after {
+            Some(after) => {
+                let before = workspace.read_step_projection_with(
+                    &store,
+                    source.space.id(),
+                    old_state
+                        .base_step_id()
+                        .ok_or(NativeRemoteError::Invalid("missing Worktree base"))?,
+                )?;
+                verify_stored_targets(&reader, &graph, &before, after)?;
+                before
+            }
+            None => vec![],
+        };
         drop(reader);
         drop(store);
         if let Some(after) = after {
-            let before = workspace.read_step_projection(
-                old_state
-                    .base_step_id()
-                    .ok_or(NativeRemoteError::Invalid("missing Worktree base"))?,
-            )?;
-            let files: BTreeMap<_, _> = after
-                .iter()
-                .filter_map(|entry| match &entry.content {
-                    scm_v1::checkout::CheckoutProjectionContent::File { file_id, .. } => {
-                        Some((entry.path.as_str(), file_id))
-                    }
-                    scm_v1::checkout::CheckoutProjectionContent::Symlink { .. } => None,
-                })
-                .collect();
-            // Target bytes come from the received graph and are proven while
-            // staging; the Store copy of each displaced base file must be
-            // intact before the journal, or its backup would be the only copy.
+            let files: BTreeMap<_, _> = after.iter().map(|e| (e.path.as_str(), e)).collect();
+            // Every target byte is proven while staging; the Store copy of each
+            // displaced base file must be intact before the journal, or its
+            // backup would be the only copy.
             workspace.verify_displaced_content(&before, &after)?;
             let mut read_chunk = |id: &ChunkId| graph.read_chunk(id);
+            let stored = restore_projection::SharedStagingStore::new(|| workspace.open_store());
             let mut write_file = |path: &str, output: &mut dyn std::io::Write| {
-                let id = files
+                let entry = *files
                     .get(path)
                     .ok_or_else(|| std::io::Error::other("missing prepared checkout file"))?;
-                graph
-                    .write_file(id, output)
-                    .map(|_| ())
-                    .map_err(std::io::Error::other)
+                match &entry.content {
+                    CheckoutProjectionContent::File { file_id, .. } if graph.has_file(file_id) => {
+                        let written = graph.write_file(file_id, output);
+                        written.map(|_| ()).map_err(std::io::Error::other)
+                    }
+                    _ => stored.with_reader(|reader| {
+                        restore_projection::write_files(
+                            reader,
+                            &[],
+                            None,
+                            &[entry],
+                            &mut |_, content| content(&mut *output),
+                        )
+                    }),
+                }
             };
+            let mut end_staging = || stored.end();
             let mut sources = scm_v1::materialize::CheckoutSources {
                 chunks: &external_chunks,
                 read_chunk: &mut read_chunk,
                 write_file: &mut write_file,
-                end_staging: None,
+                end_staging: Some(&mut end_staging),
                 write_file_shared: None,
                 session: None,
             };
@@ -751,4 +544,26 @@ impl NativeRemote {
             materialized: materialize,
         })
     }
+}
+
+/// Refuses a checkout to which a damaged Store copy would be written. The files
+/// of `graph` were verified when they arrived.
+fn verify_stored_targets(
+    reader: &NativeScmReader,
+    graph: &GraphObjects,
+    before: &[CheckoutProjectionEntry],
+    after: &[CheckoutProjectionEntry],
+) -> RemoteResult<()> {
+    let unchanged: BTreeMap<_, _> = before.iter().map(|e| (&e.path, &e.content)).collect();
+    let written = after
+        .iter()
+        .filter(|entry| unchanged.get(&entry.path) != Some(&&entry.content));
+    let files: BTreeSet<_> = written
+        .filter_map(|entry| match &entry.content {
+            CheckoutProjectionContent::File { file_id, .. } => Some(file_id),
+            CheckoutProjectionContent::Symlink { .. } => None,
+        })
+        .filter(|id| !graph.has_file(id))
+        .collect();
+    verify_files(reader, files)
 }

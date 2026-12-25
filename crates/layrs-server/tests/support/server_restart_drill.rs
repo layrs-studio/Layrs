@@ -8,7 +8,7 @@ use axum::{
 use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
 use layrs_server::config::ServerConfig;
 use layrs_store_server::v3::CapabilityCodec;
-use layrs_sync::v3::LayerMutationMode;
+use layrs_sync::v3::{LayerMutationMode, MAX_CLOSURE_FILE_BYTES};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -399,7 +399,7 @@ fn download_restart(
     workspace: &NativeWorkspace,
     space: &layrs_core::scm::SpaceId,
 ) {
-    let bytes = (0..512 * 1024)
+    let bytes = (0..MAX_CLOSURE_FILE_BYTES + 512 * 1024)
         .map(|index| ((index * 17 + index / 251) % 256) as u8)
         .collect::<Vec<_>>();
     std::fs::write(root.join("asset.bin"), &bytes).unwrap();

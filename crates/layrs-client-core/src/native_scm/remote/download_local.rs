@@ -1,5 +1,6 @@
 //! Read admitted objects, releasing all Store capabilities before HTTP.
 use super::*;
+use crate::native_scm::remote::graph::{read_object, v1_equivalent, Names};
 
 /// The Store a receive adds to, and the authority it began under.
 #[derive(Clone, Copy)]
@@ -27,6 +28,23 @@ impl Admitted<'_> {
                 false => Ok(None),
             })
             .collect()
+    }
+
+    /// What of `names` the Store admits, with all that it names in its turn.
+    pub fn held(self, names: &Names) -> RemoteResult<Names> {
+        let space = &self.bootstrap.space_id;
+        let store = self.workspace.open_store()?;
+        let reader = NativeScmReader::new(&store)?;
+        let mut held = Names {
+            files: reader.files_durably_closed_metadata(&names.files, space)?,
+            ..Names::default()
+        };
+        for id in &names.objects {
+            if reader.object_admitted_metadata(id, space)? {
+                held.objects.insert(id.clone());
+            }
+        }
+        Ok(held)
     }
 }
 
@@ -80,26 +98,12 @@ fn read_held(
         ) {
             return Ok(None);
         }
-        let object = super::super::graph::v1_equivalent(reader, file_id, &cap.space_id, &key)?;
+        let object = v1_equivalent(reader, file_id, &cap.space_id, &key)?;
         return described(object, descriptor);
     }
-    // Typed readers verify CAS identity, durable verification and projections.
     // A missing or corrupt admitted object must fail, not silently repair the
     // Store: its rows say it is held, so a downloaded copy would not be kept.
-    let object = match key {
-        StoreObjectId::ChunkRaw(id) => reader.get_chunk(&id)?.map(CanonicalObject::ChunkRaw),
-        StoreObjectId::FileManifest(id) => reader
-            .get_file_manifest(&id)?
-            .map(CanonicalObject::FileManifest),
-        StoreObjectId::Tree(id) => reader.get_tree(&id)?.map(CanonicalObject::Tree),
-        StoreObjectId::Step(id) => reader.get_step(&id)?.map(CanonicalObject::Step),
-        StoreObjectId::Symlink(id) => reader.get_symlink(&id)?.map(CanonicalObject::Symlink),
-        StoreObjectId::Tombstone(id) => reader.get_tombstone(&id)?.map(CanonicalObject::Tombstone),
-        StoreObjectId::Conflict(id) => reader.get_conflict(&id)?.map(CanonicalObject::Conflict),
-        StoreObjectId::Product(id) => reader.get_product(&id)?.map(CanonicalObject::Product),
-        _ => unreachable!(),
-    };
-    let object = object.ok_or(NativeRemoteError::Invalid("it is missing"))?;
+    let object = read_object(reader, &key)?.ok_or(NativeRemoteError::Invalid("it is missing"))?;
     described(Some(object), descriptor)
 }
 

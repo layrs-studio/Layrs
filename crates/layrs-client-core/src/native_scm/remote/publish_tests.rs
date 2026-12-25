@@ -75,7 +75,6 @@ fn upload_all(
         std::fs::write(checkout.join(format!("{n}.bin")), bytes).unwrap();
     }
     let workspace = NativeWorkspace::initialize(&checkout, "Publish").unwrap();
-    let state = workspace.state().unwrap();
     let server = Arc::new(Mutex::new(Server::default()));
     let service = {
         let server = server.clone();
@@ -98,7 +97,7 @@ fn upload_all(
     let mut remote = service.remote("fixture-bearer");
     remote.transfer_timeout = timeout;
     let binding = remote.binding(&workspace).unwrap();
-    let mut graph = GraphObjects::local(&workspace, &state).unwrap();
+    let mut graph = whole_graph(&workspace);
     let phases = graph.uploads().unwrap();
     let sent = phases
         .iter()

@@ -1,8 +1,12 @@
 //! Counted HTTPS fixture: real plans, ranged responses and native admission.
 use super::*;
 use crate::native_scm::remote::test_server::*;
+use layrs_store_local::scm_v1::checkout::CheckoutProjectionEntry;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
+
+#[path = "closure_tests.rs"]
+mod closure_tests;
 
 #[derive(Clone, Debug, Default)]
 struct Counts {
@@ -44,6 +48,8 @@ struct Server {
     expiry_rejected: bool,
     renewal_drift: RenewalDrift,
     receipt: Option<serde_json::Value>,
+    /// A server may lack this answer.
+    step_closures: Option<closure_tests::StepClosures>,
 }
 struct Fixture {
     workspace: NativeWorkspace,
@@ -67,7 +73,7 @@ impl Fixture {
         let workspace = NativeWorkspace::initialize(&checkout, "Transfer reuse").unwrap();
         let prepared = prepare(&workspace);
         let source = workspace.state().unwrap();
-        let mut graph = GraphObjects::local(&workspace, &source).unwrap();
+        let mut graph = whole_graph(&workspace);
         let chunks = graph.chunk_descriptors();
         graph
             .hold(&workspace, chunks.iter().map(|(id, _)| id))
@@ -132,6 +138,7 @@ impl Fixture {
             expiry_rejected: false,
             renewal_drift: RenewalDrift::None,
             receipt: None,
+            step_closures: None,
         }));
         let service = {
             let state = state.clone();
@@ -170,11 +177,18 @@ impl Fixture {
         self.state.lock().unwrap().counts = Counts::default();
     }
     fn graph(&self, reuse: bool) -> RemoteResult<GraphObjects> {
-        self.remote.download_graph_from_store(
+        self.remote.download_graph(
             &self.binding,
             &self.bootstrap(),
             reuse.then_some(&self.workspace),
         )
+    }
+    /// What `graph` and the Store place under the current head.
+    fn checkout(&self, graph: &GraphObjects) -> Vec<CheckoutProjectionEntry> {
+        let store = self.workspace.open_store().unwrap();
+        let reader = NativeScmReader::new(&store).unwrap();
+        let head = &self.bootstrap().graph_root_step_ids[0];
+        graph.projection(head, Some(&reader)).unwrap()
     }
     fn admitted<'a>(&'a self, bootstrap: &'a SpaceBootstrap) -> Option<local::Admitted<'a>> {
         Some(local::Admitted {
@@ -279,6 +293,11 @@ impl Server {
                     Some(plan) => ok(serde_json::to_vec(&plan).unwrap()),
                     None => refused("413 Payload Too Large", "payload_too_large"),
                 }
+            }
+        } else if path.ends_with("/step-closures") {
+            match &mut self.step_closures {
+                Some(closures) => closures.answer(&self.objects, request),
+                None => refused("404 Not Found", "not_found"),
             }
         } else {
             assert_eq!(path, "/v3/transfers/downloads");
@@ -469,11 +488,13 @@ fn admitted_small_delta_reuses_bytes_and_batches_exact_path_claims() {
     fixture.reset_counts();
     let warm = fixture.graph(true).unwrap();
     let warm_counts = fixture.counts();
-    let step = fixture.bootstrap().graph_root_step_ids[0].clone();
-    assert_eq!(cold.entries(&step).unwrap(), warm.entries(&step).unwrap());
-    // Every object is still named and authorized in a plan; only the Step, the
-    // Tree, the manifest and the chunk this Store lacks are requested, whole.
-    assert_eq!(warm_counts.claims, cold_counts.claims);
+    let checkout = fixture.checkout(&cold);
+    assert_eq!(fixture.checkout(&warm), checkout);
+    // Only the Step, the Tree, the manifest and the chunk this Store lacks are
+    // named, authorized and requested, whole.
+    assert_eq!(warm_counts.claims.len(), 3);
+    let mut claims = warm_counts.claims.iter();
+    assert!(claims.all(|claim| cold_counts.claims.contains(claim)));
     assert_eq!((warm_counts.gets, warm_counts.ranges.len()), (4, 4));
     let requested: usize = warm_counts.ranges.iter().map(|(a, b)| b - a + 1).sum();
     assert_eq!(warm_counts.bytes, requested);
@@ -494,18 +515,16 @@ fn admitted_small_delta_reuses_bytes_and_batches_exact_path_claims() {
     // the same path/Step authorization work and resulting canonical closure.
     fixture.reset_counts();
     let mut sequential = GraphObjects::default();
-    for claim in &warm_counts.claims {
+    for claim in &cold_counts.claims {
         fixture
             .remote
             .fetch_visit(&fixture.binding, claim.clone(), |o| sequential.insert(o))
             .unwrap();
     }
     let before = fixture.counts();
-    assert_eq!(
-        sequential.entries(&step).unwrap(),
-        warm.entries(&step).unwrap()
-    );
-    assert!(warm_counts.plans + warm_counts.gets < before.plans + before.gets);
+    assert_eq!(fixture.checkout(&sequential), checkout);
+    assert!(cold_counts.plans + cold_counts.gets < before.plans + before.gets);
+    assert!(warm_counts.plans + warm_counts.gets < cold_counts.plans + cold_counts.gets);
     println!("small delta, same exact claims: sequential cold plans={} GETs={} object_bytes={}; batched cold plans={} GETs={} object_bytes={}; admitted reuse plans={} GETs={} object_bytes={}", before.plans,before.gets,before.bytes,cold_counts.plans,cold_counts.gets,cold_counts.bytes,warm_counts.plans,warm_counts.gets,warm_counts.bytes);
     fixture.bind();
     fixture.remote.receive(&fixture.workspace).unwrap();
@@ -553,14 +572,23 @@ fn admitted_bytes_never_override_revocation_or_cancelled_receive() {
     );
     assert_eq!(fixture.counts().gets, 1);
     fixture.state.lock().unwrap().deny_download = false;
-    // A path of an admitted file that is no longer granted refuses the whole.
-    fixture.state.lock().unwrap().deny_path = Some("a.bin".into());
+    // A path that is not granted refuses the whole, and so does an access that
+    // no longer covers every path, whatever the Store holds.
+    fixture.state.lock().unwrap().deny_path = Some("delta.txt".into());
     assert!(fixture.remote.receive(&fixture.workspace).is_err());
+    fixture.state.lock().unwrap().deny_path = None;
+    let restricted = json!({"schemaVersion": "layrs.content-access.v1", "mode": "restricted"});
+    fixture.state.lock().unwrap().bootstrap.content_access =
+        Some(serde_json::from_value(restricted).unwrap());
+    assert!(matches!(
+        fixture.remote.receive(&fixture.workspace),
+        Err(NativeRemoteError::ContentRestricted)
+    ));
+    fixture.state.lock().unwrap().bootstrap.content_access = None;
     assert_eq!(
         fixture.workspace.state().unwrap().operation,
         before.operation
     );
-    fixture.state.lock().unwrap().deny_path = None;
     let control = NativeTransferControl::new();
     fixture.state.lock().unwrap().cancel = Some(control.clone());
     assert!(matches!(
@@ -662,24 +690,18 @@ fn versions_of_one_path_share_the_objects_each_step_authorizes() {
 fn paginated_batches_split_but_denied_or_incomplete_closures_never_succeed() {
     let fixture = Fixture::new();
     fixture.state.lock().unwrap().page_claims = 1;
-    let graph = fixture.graph(true).unwrap();
-    assert_eq!(
-        graph
-            .entries(&fixture.bootstrap().graph_root_step_ids[0])
-            .unwrap()
-            .len(),
-        4
-    );
+    let graph = fixture.graph(false).unwrap();
+    assert_eq!(fixture.checkout(&graph).len(), 4);
     fixture.state.lock().unwrap().page_claims = 0;
-    assert!(fixture.graph(true).is_err());
+    assert!(fixture.graph(false).is_err());
     fixture.state.lock().unwrap().page_claims = usize::MAX;
     fixture.state.lock().unwrap().snapshot_claims = 1;
-    fixture.graph(true).unwrap();
+    fixture.graph(false).unwrap();
     fixture.state.lock().unwrap().snapshot_claims = 0;
-    assert!(fixture.graph(true).is_err());
+    assert!(fixture.graph(false).is_err());
     fixture.state.lock().unwrap().snapshot_claims = usize::MAX;
     fixture.state.lock().unwrap().omit_capability = true;
-    assert!(fixture.graph(true).is_err());
+    assert!(fixture.graph(false).is_err());
 }
 
 #[test]
@@ -756,12 +778,7 @@ fn compressed_or_nonranged_objects_are_downloaded_whole_or_read_in_the_store() {
         );
         assert_eq!(after.gets, 4);
         assert!(before.gets > after.gets);
-        assert_eq!(
-            cold.entries(&fixture.bootstrap().graph_root_step_ids[0])
-                .unwrap(),
-            warm.entries(&fixture.bootstrap().graph_root_step_ids[0])
-                .unwrap()
-        );
+        assert_eq!(fixture.checkout(&warm), fixture.checkout(&cold));
     }
 }
 
@@ -861,13 +878,13 @@ fn local_bytes_require_same_space_admission_and_exact_descriptor() {
 fn local_corruption_and_changed_final_byte_fail_without_admission() {
     // A folder that only an older Step has: the project works without it.
     let bytes = vec![7; 40 * 1024];
-    let (fixture, (step, folder)) = Fixture::after(|workspace| {
+    let (fixture, folder) = Fixture::after(|workspace| {
         let folder = workspace.checkout_root().unwrap().join("old");
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("x.bin"), &bytes).unwrap();
         workspace.capture().unwrap();
         let state = workspace.state().unwrap();
-        let graph = GraphObjects::local(workspace, &state).unwrap();
+        let graph = whole_graph(workspace);
         let step = &graph.steps[&state.view.layer_heads()[0].step_ids()[0]];
         let CanonicalObject::Tree(root) =
             &graph.objects[&StoreObjectId::Tree(step.root_tree_id().clone())]
@@ -877,7 +894,7 @@ fn local_corruption_and_changed_final_byte_fail_without_admission() {
         std::fs::remove_dir_all(&folder).unwrap();
         workspace.capture().unwrap();
         let folder = root.entry_named("old").unwrap().target().tree_id();
-        (step.id().clone(), folder.unwrap().clone())
+        folder.unwrap().clone()
     });
     fixture.bind();
     fixture.add_to_remote("again", TreeEntryTarget::tree(folder.clone()));
@@ -902,21 +919,12 @@ fn local_corruption_and_changed_final_byte_fail_without_admission() {
     fixture.state.lock().unwrap().corrupt_download = true;
     refused("download");
     fixture.state.lock().unwrap().corrupt_download = false;
-    // The Store keeps a small file whole; the server names it by a manifest.
     let whole = Chunk::whole(bytes.clone()).unwrap();
-    let manifest = FileManifest::from_chunks(
-        layrs_core::scm::fixed_chunking(bytes.len() as u64),
-        &[Chunk::new(bytes.clone()).unwrap()],
-    )
-    .unwrap();
+    let file = FileId::from_bytes(&bytes);
     for (stored, named) in [
-        (
-            StoreObjectId::ChunkRaw(whole.id().clone()),
-            manifest.id().as_str(),
-        ),
+        (StoreObjectId::ChunkRaw(whole.id().clone()), file.as_str()),
         // Small records share a block: another one may be read first.
         (StoreObjectId::Tree(folder), "blake3:"),
-        (StoreObjectId::Step(step), "blake3:"),
     ] {
         let location = {
             let store = fixture.workspace.open_store().unwrap();

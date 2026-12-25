@@ -1,21 +1,42 @@
 use crate::endpoint::applied;
-use layrs_client_core::native_scm::NativeRemote;
+use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
 use layrs_core::scm::{SpaceId, StepId};
+use layrs_sync::v3::{LayerMutationMode, MAX_CLOSURE_FILE_BYTES};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{io::Write, path::Path};
 
+/// A published project whose file is downloaded by itself: a Chunk of 1 MiB,
+/// then a small one.
+pub fn one_large_file(remote: &NativeRemote, root: &Path, name: &str) -> (SpaceId, StepId) {
+    let directory = root.join(name);
+    std::fs::create_dir(&directory).unwrap();
+    let length = MAX_CLOSURE_FILE_BYTES as usize + SMALL_CHUNK;
+    let bytes: Vec<u8> = (0..length).map(|n| ((n * 37) % 251) as u8).collect();
+    std::fs::write(directory.join("asset.bin"), bytes).unwrap();
+    let workspace = NativeWorkspace::initialize(&directory, name).unwrap();
+    let space = remote.provision(&workspace, name, name).unwrap().space_id;
+    applied(remote.publish(&workspace, LayerMutationMode::Advance));
+    let step = workspace.state().unwrap().view.layer_heads()[0].step_ids()[0].clone();
+    (space, step)
+}
+const SMALL_CHUNK: usize = 64 * 1024;
+/// Cut in half four times, the large Chunk is all that is interrupted.
+pub const INTERRUPTED_BYTES: usize = 2 * SMALL_CHUNK;
+
 pub fn run(
     remote: &NativeRemote,
-    space: &SpaceId,
-    step: &StepId,
+    root: &Path,
     interrupted: &AtomicUsize,
     resumed: &AtomicUsize,
+    minimum: &AtomicUsize,
 ) {
-    let expected = remote.fetch_step_files(space, step).unwrap();
+    let (space, step) = one_large_file(remote, root, "transfer-resume");
+    minimum.store(INTERRUPTED_BYTES, Ordering::SeqCst);
+    let expected = remote.fetch_step_files(&space, &step).unwrap();
     interrupted.store(1, Ordering::SeqCst);
     assert_eq!(
         remote
-            .fetch_step_files(space, step)
+            .fetch_step_files(&space, &step)
             .expect("interrupted download must resume verified bytes"),
         expected
     );
@@ -26,11 +47,12 @@ pub fn run(
     );
     interrupted.store(4, Ordering::SeqCst);
     assert!(
-        remote.fetch_step_files(space, step).is_err(),
+        remote.fetch_step_files(&space, &step).is_err(),
         "repeated disconnects must exhaust a finite retry budget"
     );
     assert_eq!(interrupted.load(Ordering::SeqCst), 0);
-    assert_eq!(remote.fetch_step_files(space, step).unwrap(), expected);
+    assert_eq!(remote.fetch_step_files(&space, &step).unwrap(), expected);
+    minimum.store(0, Ordering::SeqCst);
 }
 
 pub fn large_file(
@@ -39,9 +61,7 @@ pub fn large_file(
     interrupted: &AtomicUsize,
     minimum: &AtomicUsize,
 ) {
-    use layrs_client_core::native_scm::NativeWorkspace;
     use layrs_store_local::scm_v1::checkout::CheckoutContent;
-    use layrs_sync::v3::LayerMutationMode;
     let directory = root.join("transfer-large-file");
     std::fs::create_dir(&directory).unwrap();
     let mut file = std::fs::File::create(directory.join("asset.bin")).unwrap();

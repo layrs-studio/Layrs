@@ -239,7 +239,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
                         .body(axum::body::Body::empty())
                         .unwrap();
                 }
-                if path == "/v3/transfers/downloads"
+                if path.ends_with("/step-closures")
                     && corrupt.swap(false, std::sync::atomic::Ordering::SeqCst)
                 {
                     let (parts, body) = response.into_parts();
@@ -370,10 +370,15 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
             return provision.space_id;
         }
         if std::env::var_os("LAYRS_TEST_DURABLE_DOWNLOAD_ONLY").is_some() {
+            let project = transfer_drill::one_large_file(&remote, &client_root, "durable");
+            interrupt_min_bytes.store(
+                transfer_drill::INTERRUPTED_BYTES,
+                std::sync::atomic::Ordering::SeqCst,
+            );
             durable_download_drill::run(
                 &client_root,
                 &alice,
-                &provision.space_id,
+                &project.0,
                 &interrupted_download,
                 &resumed_download,
             );
@@ -426,10 +431,10 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         publication_cancellation_drill::run(&remote, &client_root, &gate, &lose_response);
         transfer_drill::run(
             &remote,
-            &provision.space_id,
-            &first.accepted_step_ids[0],
+            &client_root,
             &interrupted_download,
             &resumed_download,
+            &interrupt_min_bytes,
         );
         transfer_drill::large_file(
             &remote,

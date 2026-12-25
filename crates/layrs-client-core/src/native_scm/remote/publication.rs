@@ -85,23 +85,16 @@ impl NativeRemote {
             None => self.bootstrap(state.space.id())?,
         };
         let products = super::remote_products::prepare(workspace, state, &remote)?;
-        let mut graph = GraphObjects::local(workspace, state)?;
-        // Every publication carries the whole history: refuse before uploading.
-        if graph.steps.len() > MAX_TRANSACTION_STEPS {
+        let (steps, mut graph) = GraphObjects::unpublished(workspace, state, &products, &remote)?;
+        if steps.len() > MAX_TRANSACTION_STEPS {
             return Err(NativeRemoteError::Invalid(
-                "this history has more than 10000 Steps, the most a publication carries",
+                "this project has more than 10000 unpublished Steps, the most a publication \
+                 carries",
             ));
         }
         for objects in graph.uploads()? {
             self.upload_missing(binding, workspace, &mut graph, &objects)?;
         }
-        let dag = graph.dag()?;
-        let steps = dag
-            .topological()
-            .map_err(graph_error)?
-            .into_iter()
-            .map(|id| graph.steps[&id].clone())
-            .collect();
         let view = RepositoryView::new(
             state.space.id().clone(),
             state.view.layer_heads().to_vec(),

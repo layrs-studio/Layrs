@@ -1,0 +1,197 @@
+//! What new Steps name, in one answer.
+use super::*;
+use crate::native_scm::remote::graph::Names;
+
+/// How the service answers for whole Steps, right unless told otherwise.
+#[derive(Default)]
+pub(super) struct StepClosures {
+    requests: Vec<StepClosureRequest>,
+    objects_sent: usize,
+    /// The connection ends after so many objects.
+    cut_after: Option<usize>,
+    left_out: Option<ObjectId>,
+    added: Vec<CanonicalObject>,
+}
+impl StepClosures {
+    pub(super) fn answer(
+        &mut self,
+        objects: &BTreeMap<ObjectId, CanonicalObject>,
+        request: &Request,
+    ) -> Answer {
+        let request: StepClosureRequest = serde_json::from_slice(&request.body).unwrap();
+        let held = closure(objects, &request.held_step_ids);
+        let mut sent = closure(objects, &request.wanted_step_ids);
+        sent.retain(|id, _| !held.contains_key(id) && self.left_out.as_ref() != Some(id));
+        let sent = self.added.iter().chain(sent.into_values());
+        let received = request.received_objects;
+        self.requests.push(request);
+
+        let typed = |body| {
+            let media_type = format!("Content-Type: {STEP_CLOSURE_MEDIA_TYPE}\r\n");
+            ("200 OK", media_type, body)
+        };
+        let output = zstd::stream::write::Encoder::new(Vec::new(), 0).unwrap();
+        let mut records = ClosureWriter::new(output, received);
+        for (n, object) in sent.skip(received as usize).enumerate() {
+            if self.cut_after == Some(n) {
+                return typed(records.get_mut().get_ref().clone());
+            }
+            let (kind, bytes) = encode(object).unwrap();
+            records.object(kind, &bytes).unwrap();
+            records.get_mut().flush().unwrap();
+            self.objects_sent += 1;
+        }
+        typed(records.end().unwrap().finish().unwrap())
+    }
+}
+/// All that `steps` name, of what the server knows.
+fn closure<'a>(
+    objects: &'a BTreeMap<ObjectId, CanonicalObject>,
+    steps: &[StepId],
+) -> BTreeMap<ObjectId, &'a CanonicalObject> {
+    let mut closure = BTreeMap::new();
+    let mut pending: Vec<_> = steps.iter().map(|id| object_id(id.as_str())).collect();
+    while let Some(id) = pending.pop() {
+        let Some(object) = objects.get(&id) else {
+            continue;
+        };
+        if closure.insert(id, object).is_none() {
+            let named = Names::of(object).unwrap();
+            pending.extend(named.objects.iter().map(|id| object_id(id.as_str())));
+            for file in &named.files {
+                let manifest = manifest_of(objects, file);
+                pending.push(object_id(manifest.id().as_str()));
+                let chunks = manifest.chunks().iter();
+                pending.extend(chunks.map(|chunk| object_id(chunk.chunk_id().as_str())));
+            }
+        }
+    }
+    closure
+}
+fn object_id(id: &str) -> ObjectId {
+    ObjectId::parse(id).unwrap()
+}
+
+/// The remote is two Steps ahead of a project of `steps` more captures.
+fn ahead(steps: usize) -> Fixture {
+    let (fixture, ()) = Fixture::after(|workspace| {
+        let checkout = workspace.checkout_root().unwrap();
+        for step in 0..steps {
+            std::fs::write(checkout.join("a.bin"), format!("version {step}")).unwrap();
+            workspace.capture().unwrap();
+        }
+    });
+    fixture.advance_remote();
+    fixture.bind();
+    fixture.state.lock().unwrap().step_closures = Some(StepClosures::default());
+    fixture
+}
+fn received(root: &Path) -> [Vec<u8>; 2] {
+    ["delta.txt", "remote.txt"].map(|name| std::fs::read(root.join(name)).unwrap())
+}
+const RECEIVED: [&[u8]; 2] = [b"small delta", b"remote advance"];
+
+#[test]
+fn new_steps_arrive_in_one_answer_whatever_the_history() {
+    for steps in [0, 12] {
+        let fixture = ahead(steps);
+        fixture.remote.receive(&fixture.workspace).unwrap();
+        let root = fixture.workspace.checkout_root().unwrap();
+        assert_eq!(received(&root), RECEIVED);
+        let counts = fixture.counts();
+        assert_eq!((counts.plans, counts.gets), (0, 0));
+        // Two bootstraps at most, the answer and the Lenses.
+        assert!(
+            counts.requests.len() <= 4,
+            "{} requests",
+            counts.requests.len()
+        );
+        let state = fixture.state.lock().unwrap();
+        let closures = state.step_closures.as_ref().unwrap();
+        // Two Steps, their Trees, and two files of one chunk.
+        assert_eq!((closures.requests.len(), closures.objects_sent), (1, 8));
+    }
+}
+
+#[test]
+fn a_clone_takes_one_answer() {
+    let fixture = ahead(3);
+    let target = fixture.root.directory("clone");
+    let space = fixture.bootstrap().space_id;
+    let clone = fixture.remote.clone_into(&target, &space, "Clone").unwrap();
+    assert_eq!(received(&target), RECEIVED);
+    assert_eq!((fixture.counts().plans, fixture.counts().gets), (0, 0));
+    let audit = scm_v1::fsck_existing(clone.store_root(), scm_v1::FsckOptions::default()).unwrap();
+    assert!(audit.is_clean(), "{:?}", audit.findings);
+}
+
+#[test]
+fn an_answer_cut_short_goes_on_where_it_stopped() {
+    let fixture = ahead(0);
+    let cut_after = |objects| {
+        let mut state = fixture.state.lock().unwrap();
+        state.step_closures.as_mut().unwrap().cut_after = objects;
+    };
+    let before = fixture.workspace.state().unwrap().operation;
+    cut_after(Some(0));
+    let error = fixture.remote.receive(&fixture.workspace).unwrap_err();
+    assert!(matches!(error, NativeRemoteError::Transport), "{error}");
+    assert_eq!(fixture.workspace.state().unwrap().operation, before);
+    cut_after(Some(3));
+    fixture.remote.receive(&fixture.workspace).unwrap();
+    let state = fixture.state.lock().unwrap();
+    let requests = &state.step_closures.as_ref().unwrap().requests;
+    let received = requests.iter().map(|request| request.received_objects);
+    assert_eq!(received.collect::<Vec<_>>(), [0, 0, 0, 0, 0, 3, 6]);
+}
+
+#[test]
+fn an_answer_is_checked_against_what_the_steps_name() {
+    let fixture = ahead(0);
+    let head = fixture.bootstrap().graph_root_step_ids[0].clone();
+    // The Tree of the new head is not there, but a Step nobody asked for, and
+    // bytes that are not those of a chunk.
+    let empty = Tree::new(vec![]).unwrap();
+    let foreign = Step::new(vec![], empty.id().clone()).unwrap();
+    let wrong = Chunk::new(b"remote advancE".to_vec()).unwrap();
+    let missing = {
+        let mut state = fixture.state.lock().unwrap();
+        let CanonicalObject::Step(step) = &state.objects[&object_id(head.as_str())] else {
+            panic!()
+        };
+        let missing = object_id(step.root_tree_id().as_str());
+        let closures = state.step_closures.as_mut().unwrap();
+        closures.left_out = Some(missing.clone());
+        closures.added = vec![
+            CanonicalObject::Step(foreign.clone()),
+            CanonicalObject::Tree(empty.clone()),
+            CanonicalObject::ChunkRaw(wrong.clone()),
+        ];
+        missing
+    };
+    let before = fixture.workspace.state().unwrap().operation;
+    fixture.state.lock().unwrap().deny_download = true;
+    fixture.remote.receive(&fixture.workspace).unwrap_err();
+    assert_eq!(fixture.workspace.state().unwrap().operation, before);
+
+    fixture.state.lock().unwrap().deny_download = false;
+    fixture.reset_counts();
+    fixture.remote.receive(&fixture.workspace).unwrap();
+    let root = fixture.workspace.checkout_root().unwrap();
+    assert_eq!(received(&root), RECEIVED);
+    let claims = fixture.counts().claims;
+    let [FetchClaim::Object { object, .. }] = claims.as_slice() else {
+        panic!("{claims:?}")
+    };
+    assert_eq!(object.object_id, missing);
+    let store = fixture.workspace.open_store().unwrap();
+    let reader = NativeScmReader::new(&store).unwrap();
+    let space = fixture.bootstrap().space_id;
+    for id in [
+        StoreObjectId::Step(foreign.id().clone()),
+        StoreObjectId::Tree(empty.id().clone()),
+        StoreObjectId::ChunkRaw(wrong.id().clone()),
+    ] {
+        assert!(!reader.object_admitted_metadata(&id, &space).unwrap());
+    }
+}
