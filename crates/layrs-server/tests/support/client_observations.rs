@@ -323,7 +323,7 @@ pub async fn epoch_race(
     let epoch = async {
         let mut waiting = false;
         for _ in 0..100 {
-            waiting=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT current_repository_view_id,current_repository_view_generation,%FOR UPDATE')").fetch_one(pool).await.unwrap();
+            waiting=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT current_repository_view_id,current_repository_view_generation,%FOR NO KEY UPDATE')").fetch_one(pool).await.unwrap();
             if waiting {
                 break;
             }

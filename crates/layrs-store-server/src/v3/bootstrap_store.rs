@@ -122,17 +122,7 @@ where
                 });
         require_allowed(bootstrap_decision)?;
 
-        let mut tx = self.repository.pool().begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .execute(&mut *tx)
-            .await?;
-        let authority = load_authority(&mut *tx, space_id).await?;
-        if authority.authorization_epoch != initial.authorization_epoch
-            || authority.policy_set_id != initial.policy_set_id
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-
+        let (mut tx, authority) = self.repository.snapshot(&initial).await?;
         let view_jcs: String = sqlx::query_scalar(
             r#"
             SELECT canonical_record_jcs
@@ -236,13 +226,14 @@ pub async fn load_authority(
 
 /// As `load_authority`, and nothing changes it, nor the account of
 /// `principal`, before the end of `tx`. It locks in the order all writers do.
+/// A row that only names the Space, as a plan does, waits for none of this.
 pub(crate) async fn lock_authority(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     principal: &PrincipalContext,
     space_id: &SpaceId,
 ) -> V3StoreResult<SpaceAuthority> {
     super::transaction_store::lock_identity(tx, principal, space_id).await?;
-    let space = sqlx::query(authority!("FOR UPDATE")).bind(space_id.as_str());
+    let space = sqlx::query(authority!("FOR NO KEY UPDATE")).bind(space_id.as_str());
     parse_authority(space_id, space.fetch_optional(&mut **tx).await?)
 }
 

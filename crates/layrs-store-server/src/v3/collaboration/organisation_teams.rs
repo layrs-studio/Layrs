@@ -232,10 +232,9 @@ impl PgCollaborationStore {
         principal: &PrincipalContext,
         space: &SpaceId,
     ) -> V3StoreResult<serde_json::Value> {
-        let authority = self
-            .authority(principal, space, V3Action::AdministerPolicy)
+        self.authority(principal, space, V3Action::AdministerPolicy)
             .await?;
-        let (_writer, mut tx) = self.locked(principal, &authority).await?;
+        let mut tx = self.repository.pool().begin().await?;
         let workspace = self
             .organisation_scope(&mut tx, principal, space, false)
             .await?;

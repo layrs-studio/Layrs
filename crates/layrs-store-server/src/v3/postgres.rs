@@ -9,8 +9,8 @@ use layrs_core::scm::{ObjectId, SpaceId, StepId};
 use layrs_sync::v3::{ObjectDescriptor, ObjectKind};
 
 use super::{
-    AuthorizationCheck, CapabilityCodec, PolicyAuthorizer, PrincipalContext, ServerCas,
-    SpaceAuthority, V3StoreError, V3StoreResult, require_allowed, schema,
+    AuthorizationCheck, CapabilityCodec, PolicyAuthorizer, ServerCas, SpaceAuthority, V3StoreError,
+    V3StoreResult, load_authority, require_allowed, schema,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,19 +96,23 @@ impl PgV3Repository {
         }
     }
 
-    /// A transaction during which neither the account of `principal` nor what
-    /// `authority` says can change. It locks in the order the writers do.
-    pub(crate) async fn begin_current(
+    /// One state of a Space, still under the Policy that `authorized` a read,
+    /// and what the Space is in it. No writer waits for it, nor it for them.
+    pub(crate) async fn snapshot(
         &self,
-        principal: &PrincipalContext,
-        authority: &SpaceAuthority,
-    ) -> V3StoreResult<Transaction<'_, Postgres>> {
+        authorized: &SpaceAuthority,
+    ) -> V3StoreResult<(Transaction<'_, Postgres>, SpaceAuthority)> {
         let mut tx = self.pool.begin().await?;
-        super::transaction_store::lock_identity(&mut tx, principal, &authority.space_id).await?;
-        let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR SHARE")
-            .bind(authority.space_id.as_str()).fetch_one(&mut *tx).await?;
-        authority.recheck(&row)?;
-        Ok(tx)
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let current = load_authority(&mut *tx, &authorized.space_id).await?;
+        if current.policy_set_id != authorized.policy_set_id
+            || current.authorization_epoch != authorized.authorization_epoch
+        {
+            return Err(V3StoreError::AuthorizationEpochChanged);
+        }
+        Ok((tx, current))
     }
 
     pub fn with_quotas(mut self, quotas: super::CasQuotas) -> V3StoreResult<Self> {

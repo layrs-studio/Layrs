@@ -18,7 +18,7 @@ fn corrupt() -> V3StoreError {
     V3StoreError::CorruptObject("policy management provenance".into())
 }
 
-/// Caller holds the Space lock. Never infer a managed root from equivalent rules.
+/// `tx` holds the Space lock, or one snapshot. Never infer a managed root from equivalent rules.
 pub(crate) async fn state(
     repository: &PgV3Repository,
     tx: &mut Transaction<'_, Postgres>,
@@ -97,7 +97,7 @@ pub(crate) async fn state(
             return Err(corrupt());
         }
         let managed = ObjectId::parse(id).map_err(|_| corrupt())?;
-        let descriptor = load_space_descriptor(repository.pool(), space, &managed).await?;
+        let descriptor = load_space_descriptor(&mut **tx, space, &managed).await?;
         if descriptor.kind != layrs_sync::v3::ObjectKind::PolicySet {
             return Err(corrupt());
         }

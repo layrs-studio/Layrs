@@ -91,16 +91,12 @@ impl PgCollaborationStore {
         query: InvitationListQuery,
     ) -> V3StoreResult<Value> {
         let after = i64::try_from(query.after.unwrap_or(0)).map_err(bad)?;
-        let (_writer, mut tx) = if let Some(space) = space {
-            let auth = self
-                .authority(principal, space, V3Action::AdministerPolicy)
+        if let Some(space) = space {
+            self.authority(principal, space, V3Action::AdministerPolicy)
                 .await?;
             self.require_shared_team_context(space).await?;
-            let (writer, tx) = self.locked(principal, &auth).await?;
-            (Some(writer), tx)
-        } else {
-            (None, self.repository.pool().begin().await?)
-        };
+        }
+        let mut tx = self.repository.pool().begin().await?;
         self.lock_invitation_principal(&mut tx, principal).await?;
         sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,18))")
             .bind(&principal.deployment_id)

@@ -48,7 +48,6 @@ impl PgV3Repository {
             Err(V3StoreError::LimitExceeded { .. }) => None,
             Err(error) => return Err(error),
         };
-        let tx = self.begin_current(principal, authority).await?;
         let final_access = self
             .projection_access(principal, authority, access_request)
             .await?;
@@ -59,7 +58,6 @@ impl PgV3Repository {
         {
             return Err(V3StoreError::InvalidCapability);
         }
-        tx.commit().await?;
         let text = bytes.and_then(|bytes| {
             if bytes.contains(&0) {
                 None

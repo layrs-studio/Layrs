@@ -3,7 +3,7 @@ use super::{CatalogedCas, PrincipalContext, V3StoreError, V3StoreResult};
 use futures_util::StreamExt;
 use layrs_core::scm::{ActorId, ObjectId, SpaceId};
 use layrs_sync::v3::{Compression, ObjectDescriptor, PrincipalId};
-use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgRow};
+use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
 use std::{collections::BTreeMap, io::Read};
 
 pub async fn load_principal_context(
@@ -22,11 +22,11 @@ pub async fn load_principal_context(
 }
 
 pub async fn load_space_descriptor(
-    pool: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     space: &SpaceId,
     id: &ObjectId,
 ) -> V3StoreResult<ObjectDescriptor> {
-    load_space_descriptors(pool, space, &[id.as_str()])
+    load_space_descriptors(db, space, &[id.as_str()])
         .await?
         .remove(id.as_str())
         .ok_or(V3StoreError::NotFound)

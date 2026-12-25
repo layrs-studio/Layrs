@@ -59,9 +59,9 @@ impl PgCollaborationStore {
         {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
-        // Run creation and this snapshot use the same Space lock: no later
-        // commit can insert a sequence below this anchor. Completion stays live.
-        let (_writer, mut tx) = self.locked(principal, &authority).await?;
+        // Runs are created one at a time, under the lock of the writers: none
+        // appears later below this anchor. Completion stays live.
+        let (mut tx, _) = self.repository.snapshot(&authority).await?;
         let anchor = match &cursor {
             Some(c) => c.anchor,
             None => sqlx::query_scalar("SELECT coalesce(max(list_sequence),0) FROM layrs_collaboration.runs WHERE space_id=$1")

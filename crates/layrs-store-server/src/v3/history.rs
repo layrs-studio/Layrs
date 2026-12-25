@@ -237,10 +237,8 @@ impl PgV3Repository {
         let page = self
             .history_page(principal, authority, &request, offset, &projection)
             .await?;
-        let tx = self.begin_current(principal, authority).await?;
         self.history_allowed(principal, authority, vec![whole_space])
             .await?;
-        tx.commit().await?;
         let next = if page.has_next {
             let cursor = Cursor {
                 version: 2,

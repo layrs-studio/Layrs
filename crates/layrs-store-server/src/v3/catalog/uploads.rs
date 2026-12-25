@@ -120,7 +120,7 @@ impl PgCatalogStore {
         let mut tx = self.repository.pool().begin().await?;
         self.repository.lock_cas_budget(&mut tx).await?;
         super::super::transaction_store::lock_identity(&mut tx, principal, &actor.space_id).await?;
-        sqlx::query("SELECT space_id FROM spaces WHERE space_id=$1 FOR UPDATE")
+        sqlx::query("SELECT space_id FROM spaces WHERE space_id=$1 FOR NO KEY UPDATE")
             .bind(actor.space_id.as_str())
             .execute(&mut *tx)
             .await?;

@@ -1,5 +1,7 @@
 use super::*;
 
+/// Does not wait for the publications of the Space: a plan is only good for
+/// its epoch, which each of its transfers checks again.
 pub(super) async fn revalidate_plan_authority(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     principal: &PrincipalContext,
@@ -19,7 +21,7 @@ pub(super) async fn revalidate_plan_authority(
               AND s.authorization_epoch=$3
               AND p.actor_id=$4 AND p.subject_digest=$5 AND p.status='active'
               AND wm.state='active'
-            FOR SHARE OF s, p, wm
+            FOR SHARE OF p, wm
         )
         "#,
     )

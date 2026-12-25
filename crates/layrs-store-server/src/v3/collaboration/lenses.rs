@@ -530,21 +530,6 @@ async fn read_config_tx(
     ))
 }
 
-async fn lock_authorized_read(
-    tx: &mut Transaction<'_, Postgres>,
-    principal: &PrincipalContext,
-    authority: &SpaceAuthority,
-) -> V3StoreResult<()> {
-    super::super::transaction_store::lock_identity(tx, principal, &authority.space_id).await?;
-    let epoch: Option<i64> = sqlx::query_scalar("SELECT authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' AND current_policy_set_id=$2 FOR SHARE")
-        .bind(authority.space_id.as_str()).bind(authority.policy_set_id.as_str())
-        .fetch_optional(&mut **tx).await?;
-    if epoch != Some(authority.authorization_epoch as i64) {
-        return Err(V3StoreError::AuthorizationEpochChanged);
-    }
-    Ok(())
-}
-
 impl PgCollaborationStore {
     pub async fn lens_catalog(
         &self,
@@ -652,8 +637,7 @@ impl PgCollaborationStore {
                 .decide(principal, &authority, V3Action::AdministerPolicy)
                 .await?,
         );
-        let mut tx = self.repository.pool().begin().await?;
-        lock_authorized_read(&mut tx, principal, &authority).await?;
+        let (mut tx, _) = self.repository.snapshot(&authority).await?;
         let deployment = deployment_for_space(&mut tx, space).await?;
         if deployment != principal.deployment_id {
             return Err(V3StoreError::NotFound);
@@ -747,9 +731,8 @@ impl PgCollaborationStore {
         {
             return Err(V3StoreError::NotFound);
         }
-        let mut tx = self.repository.pool().begin().await?;
-        lock_authorized_read(&mut tx, principal, &authority).await?;
-        let packet: Option<String> = sqlx::query_scalar("SELECT v.packet_jcs FROM layrs_collaboration.space_lens_pins p JOIN layrs_collaboration.lens_versions v ON (v.deployment_id,v.lens_id,v.version,v.digest)=(p.deployment_id,p.lens_id,p.version,p.digest) JOIN spaces s ON s.space_id=p.space_id JOIN workspaces w ON w.workspace_id=s.workspace_id WHERE p.space_id=$1 AND p.lens_id=$2 AND p.version=$3 AND p.digest=$4 AND p.deployment_id=$5 AND w.deployment_id=$5 AND v.state<>'revoked' FOR SHARE OF p,v")
+        let (mut tx, _) = self.repository.snapshot(&authority).await?;
+        let packet: Option<String> = sqlx::query_scalar("SELECT v.packet_jcs FROM layrs_collaboration.space_lens_pins p JOIN layrs_collaboration.lens_versions v ON (v.deployment_id,v.lens_id,v.version,v.digest)=(p.deployment_id,p.lens_id,p.version,p.digest) JOIN spaces s ON s.space_id=p.space_id JOIN workspaces w ON w.workspace_id=s.workspace_id WHERE p.space_id=$1 AND p.lens_id=$2 AND p.version=$3 AND p.digest=$4 AND p.deployment_id=$5 AND w.deployment_id=$5 AND v.state<>'revoked'")
             .bind(space.as_str()).bind(&pin.lens_id).bind(&pin.version).bind(&pin.digest).bind(&principal.deployment_id)
             .fetch_optional(&mut *tx).await?;
         let packet = packet.ok_or(V3StoreError::NotFound)?;

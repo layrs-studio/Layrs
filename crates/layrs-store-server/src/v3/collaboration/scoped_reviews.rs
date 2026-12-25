@@ -328,15 +328,14 @@ impl PgCollaborationStore {
                 Ok(value)
             })
             .transpose()?;
-        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let anchor = if let Some(cursor) = &cursor {
             cursor.anchor.clone()
         } else {
             sqlx::query_scalar::<_,String>("SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")
-                .fetch_one(&mut *tx).await?
+                .fetch_one(self.repository.pool()).await?
         };
         let rows = sqlx::query("SELECT r.review_id,r.candidate_id,r.author_principal_id,r.title,r.lifecycle,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at,r.author_content_restricted,r.author_visibility_fingerprint FROM layrs_collaboration.scoped_reviews r WHERE r.space_id=$1 AND r.created_at <= $2::timestamptz ORDER BY r.created_at,r.review_id LIMIT 10001")
-            .bind(space.as_str()).bind(&anchor).fetch_all(&mut *tx).await?;
+            .bind(space.as_str()).bind(&anchor).fetch_all(self.repository.pool()).await?;
         if rows.len() > 10000 {
             return Err(V3StoreError::LimitExceeded {
                 resource: "scoped_reviews",
@@ -355,12 +354,12 @@ impl PgCollaborationStore {
             let Some(candidate) = load_candidate(&self.repository, space, &id).await? else {
                 continue;
             };
-            if self
+            match self
                 .scoped_paths(principal, &authority, &candidate, false)
                 .await
-                .is_err()
             {
-                continue;
+                Err(V3StoreError::InvalidCapability) => continue,
+                read => read?,
             }
             let author = parse(row.get("author_principal_id"))?;
             visible.push(scoped_review_from(

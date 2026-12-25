@@ -68,7 +68,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::AdministerPolicy)
             .await?;
-        let (_writer, mut tx) = self.locked(principal, &authority).await?;
+        let (mut tx, _) = self.repository.snapshot(&authority).await?;
         if !super::transaction_choose::administrator(&mut tx, principal, space).await? {
             return Err(V3StoreError::InvalidCapability);
         }

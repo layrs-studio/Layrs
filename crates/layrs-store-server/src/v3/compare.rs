@@ -223,11 +223,9 @@ impl PgV3Repository {
         let before = reader.step(&request.before).await?;
         let after = reader.step(&request.after).await?;
         let changes = diff_entries(&entries(&before), &entries(&after));
-        let tx = self.begin_current(principal, authority).await?;
         reader
             .allowed(AuthorizationTarget::Space(authority.space_id.clone()))
             .await?;
-        tx.commit().await?;
         Ok(CompareStepsResponse {
             before: request.before,
             after: request.after,

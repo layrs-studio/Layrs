@@ -15,6 +15,8 @@ mod installation;
 mod large_merge_drill;
 #[path = "support/published_observations.rs"]
 mod published_observations;
+#[path = "support/readers_drill.rs"]
+mod readers_drill;
 #[path = "support/step_closure_drill.rs"]
 mod step_closure_drill;
 #[path = "support/webhook_drill.rs"]
@@ -716,6 +718,7 @@ async fn a_built_project_moves_between_its_clients_and_the_server() {
     let alice = Account::new(&server.router(&repository), server.bootstrap().await);
     let principal = facade.authenticate_bearer(alice.token()).await.unwrap();
     step_closure_drill::run(&server.pool, &facade, &principal).await;
+    readers_drill::run(&server, &facade, &principal, &alice).await;
     large_merge_drill::many_merges(&server.pool, &facade, &principal).await;
     large_merge_drill::many_branches(&facade, &principal).await;
     large_merge_drill::rename_conflict(&facade, &principal).await;

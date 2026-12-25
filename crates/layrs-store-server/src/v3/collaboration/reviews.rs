@@ -257,7 +257,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::ReadReviews)
             .await?;
-        let (_writer, mut tx) = self.locked(principal, &authority).await?;
+        let (mut tx, authority) = self.repository.snapshot(&authority).await?;
         let lifecycle: Option<String> = sqlx::query_scalar(
             "SELECT lifecycle FROM layrs_collaboration.reviews WHERE space_id=$1 AND review_id=$2",
         )

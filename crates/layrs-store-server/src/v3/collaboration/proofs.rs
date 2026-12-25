@@ -112,7 +112,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::Bootstrap)
             .await?;
-        let (_writer, mut tx) = self.locked(principal, &authority).await?;
+        let (mut tx, _) = self.repository.snapshot(&authority).await?;
         let row=sqlx::query("SELECT r.run_id,r.step_id,r.recipe_object_id,r.runner_principal_id,r.proof_object_id,r.outcome,to_char(r.expires_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS expires_at,to_char(r.completed_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS completed_at,p.canonical_envelope_jcs,c.evidence_object_id AS cancellation_object_id,c.canonical_document_jcs AS cancellation_document,CASE WHEN c.run_id IS NOT NULL THEN 'cancelled' WHEN r.proof_object_id IS NOT NULL THEN 'completed' WHEN r.expires_at<=clock_timestamp() THEN 'expired' WHEN r.execution_requested AND r.execution_started_at IS NULL THEN 'queued' ELSE 'running' END AS status FROM layrs_collaboration.runs r LEFT JOIN products p ON p.product_object_id=r.proof_object_id LEFT JOIN layrs_collaboration.run_cancellations c ON c.run_id=r.run_id AND c.space_id=r.space_id WHERE r.space_id=$1 AND r.run_id=$2").bind(space.as_str()).bind(run).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::NotFound)?;
         let cancellation = super::run_cancellation::cancellation_from_row(&row)?;
         let raw: Option<String> = row.get("canonical_envelope_jcs");
@@ -122,7 +122,7 @@ impl PgCollaborationStore {
         let mut evidence = vec![];
         if let Some(ProductEnvelope::Proof { record, .. }) = &product {
             for id in &record.evidence_object_ids {
-                let descriptor = load_space_descriptor(self.repository.pool(), space, id).await?;
+                let descriptor = load_space_descriptor(&mut *tx, space, id).await?;
                 let bytes =
                     read_canonical_object(self.repository.cas().as_ref(), &descriptor, 1024 * 1024)
                         .await?;
@@ -307,7 +307,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::Bootstrap)
             .await?;
-        let (_writer, mut tx) = self.locked(principal, &authority).await?;
+        let (mut tx, _) = self.repository.snapshot(&authority).await?;
         let raw:Option<String>=sqlx::query_scalar("SELECT canonical_document_jcs FROM layrs_collaboration.layer_protections WHERE space_id=$1 AND layer_id=$2").bind(space.as_str()).bind(layer.as_str()).fetch_optional(&mut *tx).await?;
         match raw {
             Some(raw) => serde_json::from_str(&raw).map_err(bad),

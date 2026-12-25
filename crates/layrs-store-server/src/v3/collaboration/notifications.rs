@@ -10,7 +10,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::ReadReviews)
             .await?;
-        let (_writer, mut tx) = self.locked(principal, &authority).await?;
+        let (mut tx, _) = self.repository.snapshot(&authority).await?;
         let read:Option<i64>=sqlx::query_scalar("SELECT last_sequence FROM layrs_collaboration.notification_reads WHERE space_id=$1 AND principal_id=$2").bind(space.as_str()).bind(principal.principal_id.as_str()).fetch_optional(&mut *tx).await?;
         // Context comes from the exact immutable evidence associated with this
         // event, never reviews.latest_version. Subject and Space must also match.
