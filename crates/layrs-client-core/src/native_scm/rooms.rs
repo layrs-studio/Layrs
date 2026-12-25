@@ -39,6 +39,21 @@ pub struct RoomRecord {
     pub merged_step_id: Option<String>,
 }
 
+/// Paths that a Room's folder holds and its last Step does not.
+#[derive(Debug, Default)]
+pub struct LostWithFolder {
+    /// Edited or made since the capture. A path gone since loses nothing.
+    pub changed: Vec<String>,
+    /// What the capture leaves out (`.layrsignore`, `.git`), each non-empty
+    /// folder named once.
+    pub left_out: Vec<String>,
+}
+
+fn is_empty_folder(path: &Path) -> std::io::Result<bool> {
+    // Never the folder a link leads to.
+    Ok(std::fs::symlink_metadata(path)?.is_dir() && std::fs::read_dir(path)?.next().is_none())
+}
+
 /// 1-64 characters of `[A-Za-z0-9._-]`, not starting with `.` or `-`: safe as
 /// a file name on every platform and inside a Layer name.
 fn validate_room_name(name: &str) -> Result<()> {
@@ -307,21 +322,59 @@ impl NativeWorkspace {
         Ok(())
     }
 
-    /// Entries of the folder at `root`, of filesystem `identity`, that
-    /// `step` does not keep: what deleting that folder would lose although
-    /// its capture is kept (what `.layrsignore` or `.git` keeps out of the
-    /// capture). At most `report` of them.
-    pub fn entries_outside_step(
+    /// What deleting `room`'s folder, set aside at `root` since its capture as
+    /// `step`, would lose. Read as before any deletion: a file whose stamp the
+    /// capture recorded is not opened.
+    pub fn lost_with_folder(
         &self,
+        room: &RoomRecord,
         root: &Path,
         identity: &str,
         step: &layrs_core::scm::StepId,
-        report: usize,
-    ) -> Result<Vec<String>> {
-        use layrs_store_local::scm_v1::checkout::CheckoutReader;
+    ) -> Result<LostWithFolder> {
+        use layrs_store_local::scm_v1::{change_index::ChangeIndex, checkout};
         let kept = self.read_step_projection(step)?;
-        let limits = super::SnapshotLimits::streaming().into();
-        Ok(CheckoutReader::open(root, Some(identity))?.entries_outside(&kept, limits, report)?)
+        let worktree = room.worktree_id.clone();
+        let worktree = worktree
+            .map(layrs_core::scm::WorktreeId::parse)
+            .transpose()?;
+        let mut index = worktree.and_then(|id| ChangeIndex::load(self.store_root(), &id));
+        if let Some(index) = &mut index {
+            index.resolve(&kept);
+        }
+        let tracked = checkout::SortedPaths::new(&kept)
+            .ok_or(NativeClientError::InvalidState("unsorted Step projection"))?;
+        let found = checkout::CheckoutReader::open(root, Some(identity))?
+            .with_expected_stored(true)
+            .capture_streaming_trusting(
+                super::SnapshotLimits::streaming().into(),
+                &tracked,
+                Some(&kept),
+                &|path, listed| super::filesystem::trusted_file(index.as_ref()?, path, listed),
+                &mut |_| Ok(()),
+                &mut || Ok(()),
+            )?;
+        let mut lost = LostWithFolder::default();
+        if found.entries != kept {
+            let kept: std::collections::HashMap<_, _> = kept
+                .iter()
+                .map(|entry| (entry.path.as_str(), &entry.content))
+                .collect();
+            let changed = found.entries.into_iter();
+            lost.changed = changed
+                .filter(|entry| kept.get(entry.path.as_str()) != Some(&&entry.content))
+                .map(|entry| entry.path)
+                .collect();
+        }
+        for path in found.left_out {
+            // Only the exact marker of this folder: on a case-sensitive
+            // volume, a `.LAYRS` beside it is an ordinary entry.
+            if path != ".layrs" && !is_empty_folder(&root.join(&path))? {
+                lost.left_out.push(path);
+            }
+        }
+        lost.left_out.sort();
+        Ok(lost)
     }
 
     /// Whether the Worktree `id` was retired (its Room dropped).

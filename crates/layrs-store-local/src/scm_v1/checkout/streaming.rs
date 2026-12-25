@@ -271,6 +271,10 @@ pub struct TrustedCapture {
     pub hashed: Vec<(String, fs::Metadata)>,
     /// Regular files vouched for by the trust hook (not opened).
     pub trusted: usize,
+    /// What the checkout leaves out, unsorted: ignored entries, each folder
+    /// named without being walked where no rule brings back what it holds,
+    /// and the metadata of Layrs and git.
+    pub left_out: Vec<String>,
 }
 
 impl TrustedCapture {
@@ -279,6 +283,7 @@ impl TrustedCapture {
         self.manifests.extend(other.manifests);
         self.hashed.extend(other.hashed);
         self.trusted += other.trusted;
+        self.left_out.extend(other.left_out);
     }
 }
 

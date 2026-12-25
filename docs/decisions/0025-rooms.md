@@ -238,9 +238,11 @@ Garde-fous :
   identités du Store et de ses métadonnées) : un autre projet installé à ce
   chemin n'est ni capturé ni supprimé, `--force` compris. L'identité du
   dossier lie ensuite le renommage et la purge à ce dossier-là ;
-- le dossier supprimé est d'abord renommé à côté (instantané), puis listé
-  là : une entrée apparue depuis la capture qu'aucune Step ne garde (fichier
-  ignoré ou nouveau) refuse le `drop`, sauf `--discard-ignored`. Le Worktree
+- le dossier supprimé est d'abord renommé à côté (instantané), puis relu là
+  comme par la capture qui vient de finir : un fichier dont l'index garde les
+  dates et la taille n'est pas rouvert. Un fichier modifié ou créé depuis
+  refuse le `drop`, `--discard-ignored` compris ; une entrée ignorée le
+  refuse aussi, sauf `--discard-ignored`. Le Worktree
   n'est retiré qu'ensuite : un refus remet le dossier à sa place et garde la
   Room. Une retraite publiée puis en échec (synchronisation des métadonnées)
   reste acquise : le dossier reste à côté et le `drop` demande d'être

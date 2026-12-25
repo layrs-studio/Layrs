@@ -149,6 +149,13 @@ pub(super) struct ScannedDirectory {
     complete: bool,
 }
 
+/// What a listed entry is to the checkout, with its path.
+enum Observed {
+    Entry(String),
+    /// Ignored, or the metadata of Layrs or git.
+    LeftOut(String),
+}
+
 /// Batch bounds: pending files to hash, and walked directories kept open.
 const FLUSH_FILES: usize = 2_048;
 pub(super) const FLUSH_DIRECTORIES: usize = 32;
@@ -225,8 +232,12 @@ impl<'a> Scan<'a> {
                 return Err(stopped());
             }
             self.report_progress()?;
-            let Some(path) = self.observed_path(relative, &name, &metadata)? else {
-                continue;
+            let path = match self.observe(relative, &name, &metadata)? {
+                Observed::Entry(path) => path,
+                Observed::LeftOut(path) => {
+                    self.found.left_out.push(path);
+                    continue;
+                }
             };
             if metadata.file_type().is_symlink() {
                 self.read_link(&disk.join(&name), path)?;
@@ -286,23 +297,17 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// The checkout path of an entry of the folder `relative`; `None` for one
-    /// the checkout leaves out.
-    fn observed_path(
-        &self,
-        relative: &str,
-        name: &str,
-        metadata: &fs::Metadata,
-    ) -> io::Result<Option<String>> {
-        if name.eq_ignore_ascii_case(".layrs") || name.eq_ignore_ascii_case(".git") {
-            return Ok(None);
-        }
-        self.context.charge_entry()?;
+    /// The entry `name` of the folder `relative`.
+    fn observe(&self, relative: &str, name: &str, metadata: &fs::Metadata) -> io::Result<Observed> {
         let path = if relative.is_empty() {
             name.to_owned()
         } else {
             format!("{relative}/{name}")
         };
+        if name.eq_ignore_ascii_case(".layrs") || name.eq_ignore_ascii_case(".git") {
+            return Ok(Observed::LeftOut(path));
+        }
+        self.context.charge_entry()?;
         let Request { tracked, .. } = self.context.request;
         // A tracked path is a path of the validated base projection, so
         // already canonical; any other is validated here.
@@ -319,9 +324,9 @@ impl<'a> Scan<'a> {
         let kept = exact || (is_dir && tracked.holds_below(&format!("{path}/")));
         let ignored = self.context.ignored;
         if !kept && ignored.ignores(&path, is_dir) && !(is_dir && ignored.has_exceptions) {
-            return Ok(None);
+            return Ok(Observed::LeftOut(path));
         }
-        Ok(Some(path))
+        Ok(Observed::Entry(path))
     }
 
     /// The listing only classified the entry: the link is read here, twice.

@@ -1009,10 +1009,10 @@ fn drop_virtual_folder(
     Ok(purging)
 }
 
-/// Undone until the Worktree is retired: the folder is set aside, listed
-/// (nothing may have appeared since the capture that no Step keeps), the
-/// Worktree retired, and only then is the folder deleted. A refusal before the
-/// retirement puts the folder back.
+/// Undone until the Worktree is retired: the folder is set aside, read again
+/// there (it may have changed since the capture), the Worktree retired, and
+/// only then is the folder deleted. A refusal before the retirement puts the
+/// folder back.
 fn drop_physical_folder(
     project: &NativeWorkspace,
     room: &RoomRecord,
@@ -1035,17 +1035,7 @@ fn drop_physical_folder(
             path.display()
         )),
     };
-    if !discard_ignored {
-        StepId::parse(head)
-            .map_err(error)
-            .and_then(|step| {
-                project
-                    .entries_outside_step(&aside, identity, &step, 6)
-                    .map_err(error)
-            })
-            .and_then(|outside| refuse_ignored(room, &outside))
-            .map_err(put_back)?;
-    }
+    refuse_to_lose(project, room, &aside, identity, head, discard_ignored).map_err(put_back)?;
     if let Err(e) = retire(project, room) {
         // Once published, the retirement stands even if it failed after: the
         // folder stays set aside for a new drop to finish.
@@ -1066,17 +1056,56 @@ fn drop_physical_folder(
     purge_aside(&aside, identity)
 }
 
+/// Refuses to delete a Room's folder, set aside at `aside`, that holds more
+/// than its capture as `head` keeps.
+fn refuse_to_lose(
+    project: &NativeWorkspace,
+    room: &RoomRecord,
+    aside: &Path,
+    identity: &str,
+    head: &str,
+    discard_ignored: bool,
+) -> Result<(), CliError> {
+    let head = StepId::parse(head).map_err(error)?;
+    let lost = project
+        .lost_with_folder(room, aside, identity, &head)
+        .map_err(error)?;
+    if !lost.changed.is_empty() {
+        return Err(CliError::runtime(format!(
+            "Room {} changed while it was being dropped: {}. Nothing was deleted; stop what writes there, then drop it again.",
+            room.name,
+            first_paths(&lost.changed)
+        )));
+    }
+    if discard_ignored {
+        return Ok(());
+    }
+    refuse_ignored(room, &lost.left_out)
+}
+
+/// Paths a refusal names.
+const SHOWN_PATHS: usize = 5;
+
+fn first_paths(paths: &[String]) -> String {
+    let more = if paths.len() > SHOWN_PATHS {
+        ", ..."
+    } else {
+        ""
+    };
+    let shown = paths.len().min(SHOWN_PATHS);
+    format!("{}{more}", paths[..shown].join(", "))
+}
+
 /// Refuses to delete a Room's folder holding the files `outside` no Step
 /// keeps.
 fn refuse_ignored(room: &RoomRecord, outside: &[String]) -> Result<(), CliError> {
     if outside.is_empty() {
         return Ok(());
     }
-    let more = if outside.len() > 5 { ", ..." } else { "" };
     Err(CliError::usage(format!(
-        "Room {} holds files no Step keeps (ignored): {}{more}. Move them out of {}, or drop it with --discard-ignored to delete them with the folder.",
+        "Room {} holds files no Step keeps (ignored): {}. Move them out of {}, or drop it with --discard-ignored to delete them with the folder.",
         room.name,
-        outside[..outside.len().min(5)].join(", "),
+        first_paths(outside),
         room.path
     )))
 }
@@ -1511,3 +1540,7 @@ fn unix_millis() -> String {
         .map(|since| since.as_millis().to_string())
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+#[path = "native_room_tests.rs"]
+mod tests;
