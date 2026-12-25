@@ -8,7 +8,6 @@ use layrs_core::{
 };
 use std::collections::BTreeMap;
 
-pub const MAX_PATCH_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CAPTURE_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_CAPTURE_BYTES: u64 = 4 * MAX_CAPTURE_FILE_BYTES;
 pub const CAPTURE_CHUNK_BYTES: usize = 1024 * 1024;

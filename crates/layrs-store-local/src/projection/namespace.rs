@@ -225,9 +225,6 @@ fn preview(
             .get(source.as_str())
             .and_then(|f| f.clone())
             .ok_or_else(|| invalid("namespace source is absent"))?;
-        if file.bytes > MAX_PATCH_BYTES as u64 {
-            return Err(invalid("namespace move exceeds16MiB patch limit"));
-        }
         Some(file)
     } else {
         None

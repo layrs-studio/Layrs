@@ -293,3 +293,21 @@ fn a_created_file_can_be_renamed_before_publication_without_inventing_a_deletion
     assert_eq!(store.captured_patch(first.sequence).unwrap(), first);
     assert_eq!(store.fsck().unwrap().namespace_operations, 2);
 }
+
+#[test]
+fn a_file_moves_with_all_the_bytes_a_capture_takes() {
+    let (f, store) = ready(false);
+    let edited = vec![7u8; 17 * 1024 * 1024];
+    fs::write(f.0.join("a.txt"), &edited).unwrap();
+    let state = destination(&store, "moved.txt");
+    let movement = NamespaceMutation::Move {
+        source: RepoPath::parse("a.txt").unwrap(),
+        destination: RepoPath::parse("moved.txt").unwrap(),
+    };
+    let preview = store
+        .preview_namespace(state.generation, &movement)
+        .unwrap();
+    let capture = store.apply_namespace(&preview, None).unwrap();
+    assert_eq!(capture.changes.len(), 2);
+    assert!(fs::read(f.0.join("moved.txt")).unwrap() == edited);
+}

@@ -49,12 +49,14 @@ pub(super) fn apply(
         retention::require_no_staging(c, held)?;
         let operation = format!("namespace:{}", expected.operation_id);
         let file = resulting_file(expected, create_bytes)?;
-        require_budget(c, held, &state.snapshot, &expected.mutation, &file)?;
         let destination = expected.mutation.destination().to_string();
         let mut changes = BTreeMap::from([(destination, Some(file.clone()))]);
         if let NamespaceMutation::Move { source, .. } = &expected.mutation {
             changes.insert(source.to_string(), None);
         }
+        let mut resulting = capture::scan::scan(c, held, &state.snapshot)?.files;
+        resulting.extend(changes.clone());
+        capture::require_budget(&state.snapshot, &resulting)?;
         retention::reserve_checkout(c, held, &operation, &state.snapshot, &changes)?;
         let root = PinnedDirectory::open(&held.store.root)?;
         let source_path = match (&expected.mutation, create_bytes) {
@@ -106,36 +108,6 @@ fn resulting_file(expected: &NamespacePreview, bytes: Option<&[u8]>) -> Result<C
             "create needs bytes; move must not carry replacement bytes",
         )),
     }
-}
-
-/// The capture that records the mutation is within its limits. This is known
-/// before anything durable says that the mutation runs.
-fn require_budget(
-    c: &rusqlite::Connection,
-    held: &format::Held,
-    snapshot: &ProjectionSnapshot,
-    mutation: &NamespaceMutation,
-    file: &CapturedFile,
-) -> Result<()> {
-    let source = match mutation {
-        NamespaceMutation::Move { source, .. } => Some(source),
-        NamespaceMutation::Create { .. } => None,
-    };
-    let scan = capture::scan::scan(c, held, snapshot)?;
-    let others = scan
-        .changes
-        .iter()
-        .filter(|change| Some(&change.path) != source);
-    let files = others.clone().filter_map(|c| c.replacement.as_ref());
-    let bytes = file.bytes + files.map(|f| f.bytes).sum::<u64>();
-    // Its destination, and its source if the base has it.
-    let mut entries = snapshot.entries.iter();
-    let removed = entries.any(|e| Some(&e.path) == source && e.target.is_some());
-    let changes = others.count() + 1 + usize::from(removed);
-    if bytes > MAX_PATCH_BYTES as u64 || changes > 1024 {
-        return Err(invalid("the change would exceed the capture budget"));
-    }
-    Ok(())
 }
 
 /// Writes the bytes of a new file where they wait for their journal. Returns
@@ -249,7 +221,7 @@ fn validate_journal(state: &VersionedProjection, journal: &Journal) -> Result<()
         || expected.digest != expected.computed_digest()?
         || state.generation != expected.projection_generation
         || state.digest != expected.projection_digest
-        || journal.file.bytes > MAX_PATCH_BYTES as u64
+        || journal.file.bytes > MAX_CAPTURE_FILE_BYTES
     {
         return Err(invalid("namespace recovery identity mismatch"));
     }

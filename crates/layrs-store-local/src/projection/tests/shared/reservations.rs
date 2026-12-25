@@ -8,6 +8,13 @@ fn namespace_limit_fails_before_reserving_and_changed_capture_remains_possible()
     let family = family(&f);
     let store = member(&f, &family, "a", true);
     let state = store.state().unwrap();
+    // As many changes as one capture carries.
+    let paths: Vec<_> = (0..1024)
+        .map(|n| RepoPath::parse(format!("new-{n:04}")).unwrap())
+        .collect();
+    let state = store
+        .observe_absent_paths(state.generation, &state.digest, &paths)
+        .unwrap();
     let destination = RepoPath::parse("new.txt").unwrap();
     let state = store
         .observe_absent_paths(
@@ -16,31 +23,22 @@ fn namespace_limit_fails_before_reserving_and_changed_capture_remains_possible()
             std::slice::from_ref(&destination),
         )
         .unwrap();
-    fs::write(
-        store.checkout_root().join("a.txt"),
-        vec![3u8; 15 * 1024 * 1024],
-    )
-    .unwrap();
+    let root = store.checkout_root();
+    for path in &paths {
+        fs::write(root.join(path.as_str()), b"new").unwrap();
+    }
     let preview = store
         .preview_namespace(state.generation, &NamespaceMutation::Create { destination })
         .unwrap();
-    let error = store
-        .apply_namespace(&preview, Some(&vec![4u8; 2 * 1024 * 1024]))
-        .unwrap_err();
+    let error = store.apply_namespace(&preview, Some(b"")).unwrap_err();
     assert!(error.to_string().contains("capture budget"), "{error}");
     assert_eq!(family.usage().unwrap().reserved_bytes, 0);
-    assert!(!store.checkout_root().join("new.txt").exists());
-    assert_eq!(
-        fs::metadata(store.checkout_root().join("a.txt"))
-            .unwrap()
-            .len(),
-        15 * 1024 * 1024
-    );
-    fs::write(
-        store.checkout_root().join("a.txt"),
-        b"changed after refusal",
-    )
-    .unwrap();
+    assert!(!root.join("new.txt").exists());
+    for path in &paths {
+        assert_eq!(fs::read(root.join(path.as_str())).unwrap(), b"new");
+        fs::remove_file(root.join(path.as_str())).unwrap();
+    }
+    fs::write(root.join("a.txt"), b"changed after refusal").unwrap();
     store.capture_patch(state.generation).unwrap();
     store.fsck().unwrap();
 }
