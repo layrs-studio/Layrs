@@ -17,9 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// What an Operation does to the folder and to the View.
 pub(super) struct Transition<'a> {
-    /// The projection of the base Step, which the folder holds.
-    pub before: &'a [CheckoutProjectionEntry],
-    pub after: &'a [CheckoutProjectionEntry],
+    pub stamp: MutationStamp,
+    /// The projection of the base Step, which the folder holds, and the one it
+    /// moves to. `None`: the folder stays as it is.
+    pub files: Option<(&'a [CheckoutProjectionEntry], &'a [CheckoutProjectionEntry])>,
     pub view: RepositoryView,
     /// Objects of the View that the Store may not hold yet.
     pub created: Vec<CanonicalObject>,
@@ -163,8 +164,8 @@ impl NativeWorkspace {
         self.apply_transition(
             source,
             Transition {
-                before: &before,
-                after: &after,
+                stamp: MutationStamp::fresh()?,
+                files: Some((&before, &after)),
                 view,
                 created: vec![],
                 kind,
@@ -205,8 +206,8 @@ impl NativeWorkspace {
         self.apply_transition(
             &source,
             Transition {
-                before: &before,
-                after: &after,
+                stamp: MutationStamp::fresh()?,
+                files: Some((&before, &after)),
                 view: next_view(&source, source.view.layer_heads().to_vec(), worktree)?,
                 created: vec![],
                 kind: OperationKind::SwitchLayer,
@@ -326,8 +327,8 @@ impl NativeWorkspace {
             self.apply_transition(
                 &source,
                 Transition {
-                    before: &before,
-                    after: &after,
+                    stamp: MutationStamp::fresh()?,
+                    files: Some((&before, &after)),
                     view: next_view(&source, heads, worktree)?,
                     created: vec![],
                     kind: OperationKind::MoveLayerHeads,
@@ -398,8 +399,8 @@ impl NativeWorkspace {
         self.apply_transition(
             source,
             Transition {
-                before: &before,
-                after: &target,
+                stamp: MutationStamp::fresh()?,
+                files: Some((&before, &target)),
                 view: view_on_step(source, layer, &step, false)?,
                 created,
                 kind: OperationKind::Restore,
@@ -475,8 +476,8 @@ impl NativeWorkspace {
         faults: &dyn MaterializationFaults,
     ) -> Result<()> {
         let Transition {
-            before,
-            after,
+            stamp,
+            files,
             view,
             created,
             kind,
@@ -487,10 +488,10 @@ impl NativeWorkspace {
         // base file is verified before the journal; target bytes are proven
         // while staged, and a staging failure leaves the checkout untouched
         // with its journal closed.
-        let span = layrs_store_local::perf::span("transition.verify_displaced");
-        self.verify_displaced_content(before, after)?;
-        drop(span);
-        let stamp = MutationStamp::fresh()?;
+        if let Some((before, after)) = files {
+            let _span = layrs_store_local::perf::span("transition.verify_displaced");
+            self.verify_displaced_content(before, after)?;
+        }
         let prepare_span = layrs_store_local::perf::span("transition.prepare_batch");
         let store = self.session_store()?;
         let reader = NativeScmReader::new(&store)?.with_positive_evidence();
@@ -509,7 +510,7 @@ impl NativeWorkspace {
             Metadata::empty(),
         )?;
         // As a capture: only new objects, and no second form of a File the
-        // Space already holds (a revert rebuilds existing files).
+        // Space already holds (a merge or a revert can result in one).
         let mut objects = prepare::new_objects(&reader, source.space.id(), created)?.in_one_form();
         objects.push(CanonicalObject::RepositoryView(view.clone()));
         let admissions = prepare::admissions(source.space.id(), &objects);
@@ -528,6 +529,11 @@ impl NativeWorkspace {
         // before that.
         let session = self.take_held_session();
         let _span = layrs_store_local::perf::span("transition.materialize");
+        let Some((before, after)) = files else {
+            drop(session);
+            self.client().repository().apply_batch(&batch)?;
+            return Ok(());
+        };
         self.materialize_projection(before, after, &batch, faults, session)
     }
 

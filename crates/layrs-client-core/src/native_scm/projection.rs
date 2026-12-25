@@ -255,7 +255,7 @@ impl NativeWorkspace {
     }
 }
 
-pub(super) fn verify_changed_content(
+fn verify_changed_content(
     reader: &NativeScmReader<'_>,
     before: &[CheckoutProjectionEntry],
     after: &[CheckoutProjectionEntry],
