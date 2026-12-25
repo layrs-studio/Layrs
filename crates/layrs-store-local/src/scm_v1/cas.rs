@@ -49,7 +49,7 @@ use value_codec::*;
 
 pub(crate) use audit::AuditEvent;
 pub(crate) use batch::{FileRecordPlan, HistoryPut, PackPublication};
-pub(crate) use candidates::PackStats;
+pub(crate) use candidates::{AddedPack, Candidates};
 pub(crate) use catalog::{
     DurableHorizon, HistoryBounds, HistoryStep, Placement, RegisteredCatalog, RegisteredPack,
     SpaceAdmissions, bit, check_bitmap, decode_history_record, set_bit,

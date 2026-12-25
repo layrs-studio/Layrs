@@ -186,7 +186,7 @@ impl NativeCas {
                 return Ok((
                     (name, sealed.digest, sealed.logical),
                     Some(image),
-                    pack_stats(&index),
+                    PackStats::of(&index),
                     sealed.keys,
                 ));
             }
@@ -215,7 +215,7 @@ impl NativeCas {
         }
         let stats = {
             let _span = crate::perf::span("cas.pack_verify");
-            pack_stats(&pack::verify_written(open.file()?.file(), &path, sealed)?)
+            PackStats::of(&pack::verify_written(open.file()?.file(), &path, sealed)?)
         };
         self.hit(CasFaultPoint::BeforePackPublication)?;
         let objects = self.pinned_objects()?;

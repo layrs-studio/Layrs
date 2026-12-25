@@ -7,8 +7,10 @@
 //! registered, are removed when the CAS is opened exclusively again, in the
 //! same session. A reader holding an older catalog (the VFS between lock holds)
 //! reloads it when a pack it names is gone, as git does.
-use super::cas::Consolidation;
-use super::cas::{CasFaultInjector, NativeCas, NativeCasWriter};
+use super::cas::{
+    AddedPack, Candidates, CasFaultInjector, Consolidation, NativeCas, NativeCasWriter,
+    RegisteredCatalog,
+};
 use super::forced::forced;
 use super::{NativeStoreExclusive, sqlite};
 use rusqlite::params;
@@ -88,7 +90,8 @@ pub fn maintain(root: impl AsRef<std::path::Path>) -> Result<MaintenanceOutcome,
 
 /// An explicit `layrs maintenance` pass: `maintain`, except that it first
 /// consolidates every pack, inline or not, into one, as `git gc` repacks all
-/// into one, while their decompressed total stays small; packs past that are left to the geometric groups of `maintain`.
+/// into one, while their decompressed total stays small; packs past that are
+/// left to the geometric groups of `maintain`.
 pub fn maintain_explicit(root: impl AsRef<std::path::Path>) -> Result<MaintenanceOutcome, String> {
     maintain_recorded(root.as_ref(), &mut || Ok(()), true)
 }
@@ -574,17 +577,19 @@ fn maintain_pausing(
         let mut candidates = Vec::new();
         let mut exhausted = true;
         for _ in 0..MAX_ATTEMPTS {
-            // An explicit pass: every pack into one, up to a total size; else (or when that leaves fewer than two) a geometric
-            // group of pack files.
+            // An explicit pass: every pack into one, up to a total size; else
+            // (or when that leaves fewer than two) a geometric group of pack
+            // files.
+            let left = catalog.candidates(&excluded, None);
             let mut group = if whole {
-                catalog.whole_candidates(&excluded)
+                left.whole_group()
             } else {
                 Vec::new()
             };
-            if group.len() < 2 {
-                group = catalog.maintenance_candidates(&excluded);
+            if group.is_empty() {
+                group = left.maintenance_group();
             }
-            if group.len() < 2 {
+            if group.is_empty() {
                 exhausted = false;
                 break;
             }
@@ -706,7 +711,7 @@ fn maintain_pausing(
 /// short exclusive session; nothing when there are none.
 fn remember_damaged(
     root: &std::path::Path,
-    catalog: &super::cas::RegisteredCatalog,
+    catalog: &RegisteredCatalog,
     damaged: &[usize],
     wait: std::time::Duration,
 ) -> Result<(), String> {
@@ -735,10 +740,7 @@ fn remember_damaged(
 }
 
 /// The positions in `catalog` of the `skipped` pack names.
-fn skipped_positions(
-    skipped: &BTreeSet<String>,
-    catalog: &super::cas::RegisteredCatalog,
-) -> Vec<usize> {
+fn skipped_positions(skipped: &BTreeSet<String>, catalog: &RegisteredCatalog) -> Vec<usize> {
     catalog
         .packs()
         .iter()
@@ -752,20 +754,18 @@ fn skipped_positions(
         .collect()
 }
 
-/// Whether a batch that just committed leaves a maintenance pass to do: at
-/// least `CONSOLIDATE_AT_PACKS` pack files, besides the skipped ones, among
-/// which a group only maintenance may write. Read from the batch's catalog; the
-/// skipped list only once there are that many pack files.
-pub(crate) fn maintenance_due(
+/// The packs left to consolidate once a batch that `added` one has committed,
+/// decided from the batch's own catalog; `None` when there are too few. The
+/// list of the skipped packs is read only once there are enough.
+pub(crate) fn left_to_consolidate(
     store: &NativeStoreExclusive,
-    catalog: &super::cas::RegisteredCatalog,
-    added: Option<(bool, super::cas::PackStats)>,
-) -> bool {
-    if !catalog.many_pack_files(added) {
-        return false;
-    }
-    let excluded = skipped_positions(&skipped_packs(store), catalog);
-    catalog.maintenance_due(&excluded, added)
+    catalog: &RegisteredCatalog,
+    added: Option<AddedPack>,
+) -> Option<Candidates> {
+    catalog.many_packs(added).then(|| {
+        let excluded = skipped_positions(&skipped_packs(store), catalog);
+        catalog.candidates(&excluded, added)
+    })
 }
 
 /// The Store roots for which a batch of this process found a maintenance
@@ -942,8 +942,10 @@ fn consolidate(
         }
     };
     for _ in 0..MAX_ATTEMPTS {
-        let candidates = catalog.consolidation_candidates(&excluded, cas.consolidation_budget());
-        if candidates.len() < 2 {
+        let candidates = catalog
+            .candidates(&excluded, None)
+            .batch_group(cas.consolidation_budget());
+        if candidates.is_empty() {
             return Ok(0);
         }
         // A candidate with a malformed admission bitmap is left out before any
@@ -998,11 +1000,7 @@ fn skipped_packs(store: &NativeStoreExclusive) -> BTreeSet<String> {
 
 /// Adds `name` to `SKIPPED_FILE`, keeping only packs still registered.
 /// Best effort: a lost list only costs one failed attempt again.
-fn remember_skipped(
-    store: &NativeStoreExclusive,
-    catalog: &super::cas::RegisteredCatalog,
-    name: &str,
-) {
+fn remember_skipped(store: &NativeStoreExclusive, catalog: &RegisteredCatalog, name: &str) {
     let registered: BTreeSet<&str> = catalog
         .packs()
         .iter()
@@ -1023,7 +1021,7 @@ fn remember_skipped(
 /// fit its pack, read in one scan of the admissions.
 fn malformed_bitmap(
     sqlite_path: &std::path::Path,
-    catalog: &super::cas::RegisteredCatalog,
+    catalog: &RegisteredCatalog,
     candidates: &[usize],
 ) -> Result<Option<usize>, String> {
     Ok(malformed_bitmaps(sqlite_path, catalog, candidates, true)?
@@ -1035,7 +1033,7 @@ fn malformed_bitmap(
 /// their pack, in one scan of the admissions; only the first when `first`.
 fn malformed_bitmaps(
     sqlite_path: &std::path::Path,
-    catalog: &super::cas::RegisteredCatalog,
+    catalog: &RegisteredCatalog,
     candidates: &[usize],
     first: bool,
 ) -> Result<Vec<usize>, String> {
@@ -1267,4 +1265,44 @@ fn register(store: &NativeStoreExclusive, consolidation: &Consolidation) -> Resu
     transaction.commit().map_err(sql)?;
     sqlite::finish_writer(connection, store.layout().sqlite_path())
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use layrs_core::scm::{Chunk, StoreId};
+    use layrs_store::scm::{CanonicalObject, TransactionId, WriteBatch};
+
+    /// Pack files a consolidation left out before make no later batch open the
+    /// CAS again to find nothing, nor start a maintenance pass.
+    #[test]
+    fn skipped_packs_are_not_left_to_consolidate() {
+        let root = std::env::temp_dir().join(format!("layrs-skipped-packs-{}", now_ms()));
+        drop(super::super::init(&root, StoreId::parse("store:skipped").unwrap()).unwrap());
+        super::super::set_inline_pack_limit(&root, Some(0));
+        for number in 0..6_u8 {
+            let chunk = CanonicalObject::ChunkRaw(Chunk::new(vec![number; 64]).unwrap());
+            let transaction = TransactionId::new(format!("transaction:{number}")).unwrap();
+            let batch = WriteBatch::new(transaction, vec![chunk], vec![], vec![], vec![]);
+            super::super::plant_records(&root, &batch.unwrap()).unwrap();
+        }
+        let store = super::super::open_exclusive(&root).unwrap();
+        let cas = NativeCas::open_exclusive(&store).unwrap();
+        let catalog = cas.catalog().unwrap();
+        let groups = || {
+            let left = left_to_consolidate(&store, catalog, None).unwrap();
+            let group = left.batch_group(cas.consolidation_budget());
+            (group.len(), left.maintenance_due())
+        };
+        assert_eq!(groups(), (6, true));
+        let names: Vec<_> = catalog
+            .packs()
+            .iter()
+            .map(|pack| pack.name().to_str().unwrap())
+            .collect();
+        write_note(&store, SKIPPED_FILE, &names[..5].join("\n"));
+        assert_eq!(groups(), (0, false));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

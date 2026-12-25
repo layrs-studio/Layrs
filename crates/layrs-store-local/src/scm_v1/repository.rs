@@ -522,7 +522,9 @@ impl NativeScmRepository {
                 let added = publication
                     .stats
                     .map(|stats| (publication.inline.is_some(), stats));
-                let due = catalog.consolidation_due(added, cas.consolidation_budget());
+                let left = || super::consolidation::left_to_consolidate(store, &catalog, added);
+                let budget = cas.consolidation_budget();
+                let due = left().is_some_and(|left| !left.batch_group(budget).is_empty());
                 drop(cas);
                 let mut consolidated = 0;
                 if due {
@@ -542,9 +544,7 @@ impl NativeScmRepository {
                 // A group only maintenance may write, when this batch wrote
                 // none (none due, paused, failed or found nothing): started
                 // detached by the CLI once its command is done.
-                if consolidated == 0
-                    && super::consolidation::maintenance_due(store, &catalog, added)
-                {
+                if consolidated == 0 && left().is_some_and(|left| left.maintenance_due()) {
                     super::consolidation::note_maintenance_due(store.layout().root());
                 }
                 Ok(outcome)
