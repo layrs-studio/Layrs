@@ -31,6 +31,7 @@ mod resolution;
 mod semantic_blocks;
 mod structural;
 pub use receipt::ReceiptContext;
+pub use renames::RenameMerge;
 pub use replay::plan_replay;
 pub use resolution::{ConflictChoices, ConflictReplacement, resolve_conflicts};
 pub use semantic_blocks::ConflictBlockResolution;
@@ -76,9 +77,8 @@ pub struct MergeObjects {
 
 impl MergeObjects {
     fn step(&self, id: &StepId) -> MergeResult<&Step> {
-        self.steps
-            .get(id)
-            .ok_or_else(|| GraphMergeError::Missing(id.to_string()))
+        let step = self.steps.get(id).filter(|step| step.id() == id);
+        step.ok_or_else(|| GraphMergeError::Missing(id.to_string()))
     }
     fn parents(&self, id: &StepId) -> MergeResult<Vec<StepId>> {
         Ok(self.step(id)?.parent_step_ids().to_vec())
@@ -443,12 +443,7 @@ fn plan_with(
     if bases.len() > 64 {
         return Err(GraphMergeError::Limit("conflict bases"));
     }
-    let mut validator = InputValidator::new(objects, &files, limits);
-    // Validate the complete selected closure before planning, including objects
-    // a trivial rule would otherwise reuse without examining their contents.
-    for step in heads.iter().chain(&bases) {
-        validator.tree(objects.step(step)?.root_tree_id(), &mut String::new(), 0)?;
-    }
+    InputValidator::new(objects, &files, limits).steps(heads.iter().chain(&bases))?;
     let empty = Tree::new(vec![]).map_err(invalid)?;
     let placeholder = Step::new(heads.clone(), empty.id().clone()).map_err(invalid)?;
     let plan = GraphMergePlan {
@@ -527,6 +522,19 @@ impl<'a> InputValidator<'a> {
     fn metadata(&mut self, id: &str, byte_length: usize) -> MergeResult<()> {
         if self.seen_metadata.insert(id.to_string()) {
             self.files.charge(byte_length)?;
+        }
+        Ok(())
+    }
+    /// Validates everything `steps` hold, including objects that a trivial rule
+    /// would otherwise reuse without examining their contents.
+    fn steps<'s>(&mut self, steps: impl IntoIterator<Item = &'s StepId>) -> MergeResult<()> {
+        for id in steps {
+            let root = self.objects.step(id)?.root_tree_id();
+            self.tree(root, &mut String::new(), 0)?;
+        }
+        let conflicts = self.validated_conflicts.iter();
+        for merge in RenameMerge::of(conflicts.map(|id| &self.objects.conflicts[id])) {
+            merge.validate(self.objects, self.limits)?;
         }
         Ok(())
     }
@@ -624,7 +632,6 @@ impl<'a> InputValidator<'a> {
                             self.retained_entry(&retained, retained_path.as_str(), depth + 1)?;
                         }
                     }
-                    conflict.validate_rename_context(self.objects, self.limits)?;
                     self.validated_conflicts.insert(conflict_id.clone());
                 }
                 TreeEntryTarget::Tombstone { tombstone_id } => {

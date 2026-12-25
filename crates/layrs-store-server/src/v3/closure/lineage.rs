@@ -161,8 +161,7 @@ fn leading_entries<'t>(
 
 /// Whether this Weave made the Conflict.
 fn made_by(weave: &WeaveReceiptRecord, id: &ConflictId, conflict: &PlannedConflict) -> bool {
-    weave.conflict_ids.contains(id)
-        && (!conflict.is_multi_placement() || renames::matches_receipt(conflict, weave))
+    weave.conflict_ids.contains(id) && renames::matches_receipt(conflict, weave)
 }
 
 fn monotonic(old: &Value, new: &Value) -> bool {

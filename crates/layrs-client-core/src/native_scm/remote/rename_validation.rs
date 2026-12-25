@@ -2,7 +2,7 @@
 use super::*;
 use layrs_graph::scm::Ancestry;
 use layrs_weave::graph_merge::{
-    validate_conflict_layout, GraphMergeLimits, MergeObjects, PlannedConflict,
+    validate_conflict_layout, GraphMergeLimits, MergeObjects, PlannedConflict, RenameMerge,
 };
 
 /// Checks the Conflicts that the new Steps place when one of them comes from a
@@ -25,32 +25,22 @@ pub(super) fn validate(
             .map_err(|_| NativeRemoteError::Invalid("invalid remote Conflict"))?;
         objects.conflicts.insert(conflict.id(), conflict);
     }
-    let renames = objects.conflicts.values();
-    let renames: Vec<_> = renames
-        .filter(|conflict| conflict.is_multi_placement())
-        .cloned()
-        .collect();
-    if renames.is_empty() {
+    let merges = RenameMerge::of(objects.conflicts.values());
+    if merges.is_empty() {
         return Ok(());
     }
     let limits = GraphMergeLimits::default();
-    let mut origins = BTreeSet::new();
-    let mut merges = BTreeSet::new();
-    for conflict in &renames {
-        let sides = steps_of(conflict, "sides")?;
-        origins.extend(steps_of(conflict, "bases")?);
-        origins.extend(sides.iter().cloned());
-        merges.insert(sides);
-    }
     let mut read = |id: &StepId| {
         let step = graph.step(id, held)?;
         let parents = step.parent_step_ids().to_vec();
         objects.steps.insert(id.clone(), step.into_owned());
         RemoteResult::Ok(parents)
     };
-    for sides in &merges {
-        Ancestry::read(sides, &mut read)?.merge_bases(&mut read)?;
+    for merge in &merges {
+        Ancestry::read(merge.sides(), &mut read)?.merge_bases(&mut read)?;
     }
+    let origins = merges.iter().flat_map(|m| [m.bases(), m.sides()].concat());
+    let origins: BTreeSet<_> = origins.collect();
     for id in &origins {
         read(id)?;
     }
@@ -58,13 +48,11 @@ pub(super) fn validate(
     graph.visit_trees(origins.chain(roots.iter().copied()), held, |tree| {
         objects.trees.insert(tree.id().clone(), tree.clone());
     })?;
-    for conflict in &renames {
+    for merge in &merges {
         check()?;
-        conflict
-            .validate_rename_context(&objects, limits)
-            .map_err(|_| {
-                NativeRemoteError::Invalid("remote rename differs from original Trees or ancestry")
-            })?;
+        merge.validate(&objects, limits).map_err(|_| {
+            NativeRemoteError::Invalid("remote rename differs from original Trees or ancestry")
+        })?;
     }
     let conflicted = leading_to_conflicts(&objects.trees);
     for root in roots.into_iter().filter(|root| conflicted.contains(root)) {
@@ -76,17 +64,6 @@ pub(super) fn validate(
         })?;
     }
     Ok(())
-}
-
-/// The Steps that the terms `role` of `conflict` come from.
-fn steps_of(conflict: &PlannedConflict, role: &str) -> RemoteResult<Vec<StepId>> {
-    let terms = conflict.document()[role].as_array();
-    let terms = terms.expect("validated terms").iter();
-    let step = |term: &serde_json::Value| {
-        let id = term["provenance"]["stepId"].as_str();
-        Ok(StepId::parse(id.expect("validated provenance"))?)
-    };
-    terms.map(step).collect()
 }
 
 /// The Trees that place a Conflict, themselves or below.

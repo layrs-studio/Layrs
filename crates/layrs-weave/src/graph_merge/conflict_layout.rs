@@ -28,19 +28,6 @@ impl PlannedConflict {
             .collect())
     }
 
-    /// Required after loading the complete origin Step/Tree closure. Replaying
-    /// the exact analysis binds every rename placement to its real source tree.
-    pub fn validate_rename_context(
-        &self,
-        objects: &MergeObjects,
-        limits: GraphMergeLimits,
-    ) -> MergeResult<()> {
-        if self.is_multi_placement() {
-            renames::parse_shape(&self.0)?.validate_trees(objects, limits)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn placed_entries(
         &self,
         role: &str,

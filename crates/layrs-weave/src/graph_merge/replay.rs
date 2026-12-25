@@ -40,10 +40,7 @@ pub fn plan_replay(
     let mut sides = vec![incoming.clone(), target.clone()];
     sides.sort();
     sides.dedup();
-    let mut validator = InputValidator::new(objects, &files, limits);
-    for id in sides.iter().chain(&bases) {
-        validator.tree(objects.step(id)?.root_tree_id(), &mut String::new(), 0)?;
-    }
+    InputValidator::new(objects, &files, limits).steps(sides.iter().chain(&bases))?;
     let placeholder = Step::new(
         vec![target.clone()],
         objects.steps[target].root_tree_id().clone(),

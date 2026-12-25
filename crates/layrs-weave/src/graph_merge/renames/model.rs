@@ -2,43 +2,13 @@ use super::*;
 
 /// A normative multi-placement proposal derived from exact original Trees.
 /// PlannedConflict accepts its canonical shape; readers must additionally
-/// validate the original Tree closure before planning or resolving it.
+/// validate its [`RenameMerge`] before planning or resolving it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedRenameConflict(Value);
 
 impl PlannedRenameConflict {
     pub(super) fn from_shape(value: Value) -> Self {
         Self(value)
-    }
-    pub(in crate::graph_merge) fn validate_trees(
-        &self,
-        objects: &MergeObjects,
-        limits: GraphMergeLimits,
-    ) -> MergeResult<()> {
-        let step = |term: &Value| -> MergeResult<StepId> {
-            let id =
-                StepId::parse(term["provenance"]["stepId"].as_str().unwrap()).map_err(invalid)?;
-            if objects.steps.get(&id).is_none_or(|s| s.id() != &id) {
-                return Err(GraphMergeError::Missing(id.to_string()));
-            }
-            Ok(id)
-        };
-        let base = step(&self.0["bases"][0])?;
-        let sides = self.0["sides"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(step)
-            .collect::<MergeResult<Vec<_>>>()?;
-        let bases = Ancestry::read(&sides, |id| objects.parents(id))?
-            .merge_bases(|id| objects.parents(id))?;
-        if bases != [base.clone()] {
-            return Err(invalid("rename base does not match original side ancestry"));
-        }
-        if !conflicts(objects, &base, &sides, limits)?.contains(self) {
-            return Err(invalid("rename proposal differs from actual source Trees"));
-        }
-        Ok(())
     }
     pub fn id(&self) -> ConflictId {
         ConflictId::parse(self.0["conflictId"].as_str().unwrap()).expect("derived Conflict ID")
@@ -48,6 +18,63 @@ impl PlannedRenameConflict {
     }
     pub fn canonical_bytes(&self) -> MergeResult<Vec<u8>> {
         canonical_json(&self.0).map_err(invalid)
+    }
+}
+
+/// The merge of two Steps that renames made conflict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameMerge {
+    bases: Vec<StepId>,
+    sides: Vec<StepId>,
+    conflicts: BTreeSet<ConflictId>,
+}
+
+impl RenameMerge {
+    /// The merges that the Conflicts of renames among `conflicts` name.
+    pub fn of<'a>(conflicts: impl IntoIterator<Item = &'a PlannedConflict>) -> Vec<Self> {
+        let mut merges = BTreeMap::<_, BTreeSet<_>>::new();
+        for conflict in conflicts.into_iter().filter(|c| c.is_multi_placement()) {
+            let steps = ["bases", "sides"].map(|role| {
+                let terms = conflict.0[role].as_array().unwrap().iter();
+                let ids = terms.map(|term: &Value| term["provenance"]["stepId"].as_str().unwrap());
+                let steps: BTreeSet<_> = ids.map(|id| StepId::parse(id).unwrap()).collect();
+                Vec::from_iter(steps)
+            });
+            merges.entry(steps).or_default().insert(conflict.id());
+        }
+        let mut found = Vec::with_capacity(merges.len());
+        for ([bases, sides], conflicts) in merges {
+            found.push(Self {
+                bases,
+                sides,
+                conflicts,
+            });
+        }
+        found
+    }
+
+    pub fn bases(&self) -> &[StepId] {
+        &self.bases
+    }
+
+    pub fn sides(&self) -> &[StepId] {
+        &self.sides
+    }
+
+    /// Finds the Conflicts again in the Steps they name: only their complete
+    /// Trees, and the ancestry of the sides, prove a placement.
+    pub fn validate(&self, objects: &MergeObjects, limits: GraphMergeLimits) -> MergeResult<()> {
+        let bases = Ancestry::read(&self.sides, |id| objects.parents(id))?
+            .merge_bases(|id| objects.parents(id))?;
+        if bases != self.bases {
+            return Err(invalid("rename base does not match original side ancestry"));
+        }
+        let found = conflicts(objects, &bases[0], &self.sides, limits)?;
+        let found: BTreeSet<_> = found.iter().map(PlannedRenameConflict::id).collect();
+        if !self.conflicts.is_subset(&found) {
+            return Err(invalid("rename proposal differs from actual source Trees"));
+        }
+        Ok(())
     }
 }
 

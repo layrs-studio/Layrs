@@ -4,7 +4,7 @@ use super::*;
 
 mod model;
 mod shape;
-pub use model::PlannedRenameConflict;
+pub use model::{PlannedRenameConflict, RenameMerge};
 pub(super) use shape::parse as parse_shape;
 
 pub const POLICY_ID: &str = "layrs.exact-value-rename.v1";

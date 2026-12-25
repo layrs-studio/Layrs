@@ -146,48 +146,26 @@ impl<'a> ClosureWalk<'a> {
     async fn enter_conflict(&mut self, bytes: &[u8]) -> V3StoreResult<()> {
         let conflict = PlannedConflict::from_canonical_bytes(bytes).map_err(corrupt)?;
         conflicts::verify_origins(self.repo, self.space, &conflict, self.steps).await?;
-        self.payload_ids
-            .extend(conflicts::required_files(&conflict)?);
-        let document = conflict.document();
+        let named = conflict.references().map_err(corrupt)?;
+        for step in &named.origins {
+            self.enter_origin(step).await?;
+        }
+        let trees = named.trees.iter();
+        let trees = trees.map(|id| (id.as_str(), ObjectKind::Tree));
+        let symlinks = named.symlinks.iter();
+        let symlinks = symlinks.map(|id| (id.as_str(), ObjectKind::Symlink));
         let mut edges = Vec::new();
-        for role in ["bases", "sides"] {
-            for term in document[role].as_array().expect("validated terms") {
-                let step = StepId::parse(
-                    term["provenance"]["stepId"]
-                        .as_str()
-                        .expect("validated Step"),
-                )
-                .map_err(|_| V3StoreError::IdentityMismatch)?;
-                self.enter_origin(&step).await?;
-                for placed in term["values"].as_array().expect("validated placements") {
-                    let value = &placed["value"];
-                    let kind = match value["kind"].as_str().expect("validated term kind") {
-                        "absent" => continue,
-                        "file" => None,
-                        "tree" => Some(ObjectKind::Tree),
-                        _ => Some(ObjectKind::Symlink),
-                    };
-                    let target = value["objectId"].as_str().expect("validated term object");
-                    if let Some(kind) = kind {
-                        let target =
-                            ObjectId::parse(target).map_err(|_| V3StoreError::IdentityMismatch)?;
-                        self.pending.insert((target.clone(), kind));
-                        edges.push((Some(target), None));
-                    } else {
-                        let file =
-                            FileId::parse(target).map_err(|_| V3StoreError::IdentityMismatch)?;
-                        self.files.insert(file.clone());
-                        edges.push((None, Some(file)));
-                    }
-                }
-            }
+        for (id, kind) in trees.chain(symlinks) {
+            let id = ObjectId::parse(id).map_err(|_| V3StoreError::IdentityMismatch)?;
+            self.pending.insert((id.clone(), kind));
+            edges.push((Some(id), None));
         }
-        for file in conflict.payload_file_ids().map_err(corrupt)? {
-            self.files.insert(file.clone());
-            edges.push((None, Some(file)));
-        }
+        edges.extend(named.files.iter().map(|id| (None, Some(id.clone()))));
         edges.sort();
-        edges.dedup();
+        if !conflict.payload_file_ids().map_err(corrupt)?.is_empty() {
+            self.payload_ids.extend(named.files.iter().cloned());
+        }
+        self.files.extend(named.files);
         let id = conflict.id();
         self.closure.conflict_edges.insert(id.clone(), edges);
         self.closure.conflict_documents.insert(id, conflict);

@@ -1,4 +1,5 @@
 use super::*;
+use crate::graph_merge::RenameMerge;
 use crate::graph_merge::renames::{PlannedRenameConflict, conflicts as rename_conflicts};
 
 fn snapshot(objects: &mut MergeObjects, files: &[(&str, &[u8])], parents: &[StepId]) -> StepId {
@@ -7,6 +8,10 @@ fn snapshot(objects: &mut MergeObjects, files: &[(&str, &[u8])], parents: &[Step
         .map(|(path, bytes)| file(objects, path, bytes))
         .collect();
     step(objects, entries, parents)
+}
+
+fn validate(objects: &MergeObjects, conflict: &PlannedConflict) -> MergeResult<()> {
+    RenameMerge::of([conflict])[0].validate(objects, GraphMergeLimits::default())
 }
 
 fn fixture(
@@ -110,9 +115,7 @@ fn concurrent_move_modify_delete_and_destination_divergence_are_one_complete_con
         assert_eq!(merged.conflicts.len(), 1);
         let parsed =
             PlannedConflict::from_canonical_bytes(&conflict.canonical_bytes().unwrap()).unwrap();
-        parsed
-            .validate_rename_context(&objects, GraphMergeLimits::default())
-            .unwrap();
+        validate(&objects, &parsed).unwrap();
         assert_eq!(merged.conflicts.values().next().unwrap(), &parsed);
         assert_eq!(
             merged.trees[merged.step.root_tree_id()].entries().len(),
@@ -334,11 +337,7 @@ fn proposed_rename_rejects_tampered_or_missing_context_and_bounded_output() {
     forged.as_object_mut().unwrap().remove("conflictId");
     forged["conflictId"] = json!(digest("layrs-conflict-v1", &forged).unwrap());
     let parsed = PlannedConflict::from_canonical_bytes(&canonical_json(&forged).unwrap()).unwrap();
-    assert!(
-        parsed
-            .validate_rename_context(&objects, GraphMergeLimits::default())
-            .is_err()
-    );
+    assert!(validate(&objects, &parsed).is_err());
     let mut tampered = conflict.document().clone();
     tampered["sides"][0]["values"].as_array_mut().unwrap().pop();
     assert!(PlannedConflict::from_canonical_bytes(&canonical_json(&tampered).unwrap()).is_err());

@@ -5,7 +5,7 @@ impl PlannedConflict {
     /// text-block subset, plus coupled exact-identity rename placements.
     /// Identity and exact JCS are checked here; call validate_payload after
     /// loading all referenced Files to validate semantic reconstruction, and
-    /// validate_rename_context for the complete original Step/Tree closure.
+    /// [`RenameMerge::validate`] for the complete original Step/Tree closure.
     pub fn from_canonical_bytes(bytes: &[u8]) -> MergeResult<Self> {
         let value: Value = serde_json::from_slice(bytes).map_err(invalid)?;
         if canonical_json(&value).map_err(invalid)? != bytes {

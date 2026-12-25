@@ -121,30 +121,6 @@ pub(super) async fn verify_origins(
     Ok(())
 }
 
-pub(super) fn required_files(conflict: &PlannedConflict) -> V3StoreResult<BTreeSet<FileId>> {
-    let mut ids = conflict
-        .payload_file_ids()
-        .map_err(|e| V3StoreError::CorruptObject(e.to_string()))?;
-    if !ids.is_empty() {
-        for role in ["bases", "sides"] {
-            for term in conflict.document()[role]
-                .as_array()
-                .expect("validated terms")
-            {
-                ids.insert(
-                    FileId::parse(
-                        term["values"][0]["value"]["objectId"]
-                            .as_str()
-                            .expect("block File"),
-                    )
-                    .map_err(|_| V3StoreError::IdentityMismatch)?,
-                );
-            }
-        }
-    }
-    Ok(ids)
-}
-
 pub(super) async fn read_payload_file(
     repo: &PgV3Repository,
     space: &SpaceId,
