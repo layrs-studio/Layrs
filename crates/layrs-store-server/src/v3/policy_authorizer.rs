@@ -1,6 +1,6 @@
 //! Bounded, explicit whole-Space authorization for native self-hosting.
 use super::{
-    AuthorizationCheck, AuthorizationDecision, AuthorizationTarget, CatalogedCas, PolicyAuthorizer,
+    AuthorizationCheck, AuthorizationDecision, AuthorizationTarget, PolicyAuthorizer, ServerCas,
     V3Action, V3StoreError, V3StoreResult, load_space_descriptor, read_canonical_object,
     service_io::load_policy_descriptors,
 };
@@ -19,10 +19,10 @@ mod scoped_tests;
 #[derive(Clone)]
 pub struct PgPolicyAuthorizer {
     pool: PgPool,
-    cas: Arc<dyn CatalogedCas>,
+    cas: Arc<dyn ServerCas>,
 }
 impl PgPolicyAuthorizer {
-    pub fn new(pool: PgPool, cas: Arc<dyn CatalogedCas>) -> Self {
+    pub fn new(pool: PgPool, cas: Arc<dyn ServerCas>) -> Self {
         Self { pool, cas }
     }
 

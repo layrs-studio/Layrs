@@ -3,7 +3,7 @@ use layrs_core::scm::{
     WorktreeViewState,
 };
 use layrs_store_server::v3::{
-    CasLimits, CatalogedCas, CatalogedFsCas, FsServerCas, PreparedCasObject, V3StoreError,
+    CasLimits, CatalogedFsCas, FsServerCas, PreparedCasObject, ServerCas, V3StoreError,
     V3StoreResult,
 };
 use layrs_sync::v3::{

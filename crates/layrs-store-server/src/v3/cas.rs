@@ -2,7 +2,8 @@ use super::{V3StoreError, V3StoreResult, conflict::verify_conflict_object};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_core::Stream;
-use layrs_core::scm::{FileManifest, RepositoryView, Step, Symlink, Tombstone, Tree};
+use futures_util::stream;
+use layrs_core::scm::{FileManifest, ObjectId, RepositoryView, Step, Symlink, Tombstone, Tree};
 use layrs_sync::v3::{AuthorizationSnapshot, PolicySet, ProductEnvelope, ValidateV3};
 use layrs_sync::v3::{Compression, ObjectDescriptor, ObjectKind};
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,17 @@ pub enum PutOutcome {
     AlreadyPresent,
 }
 
+/// An object the CAS holds, as the catalog records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedCasObject {
+    pub descriptor: ObjectDescriptor,
+    pub store_id: String,
+    pub storage_key: String,
+}
+
+/// The CAS of the server's catalog. An object is durable and verified before
+/// its [`PreparedCasObject`] is returned: a later PostgreSQL rollback leaves
+/// at worst an object nothing refers to.
 #[async_trait]
 pub trait ServerCas: Send + Sync {
     async fn put_if_absent(
@@ -72,14 +84,35 @@ pub trait ServerCas: Send + Sync {
         descriptor: &ObjectDescriptor,
         body: CasByteStream,
     ) -> V3StoreResult<PutOutcome>;
-    /// Whether the object is there. One that is there is verified whole.
-    async fn holds(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<bool>;
-    async fn verified_stream(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<CasByteStream>;
+
     async fn verified_range(
         &self,
         descriptor: &ObjectDescriptor,
         range: ByteRange,
     ) -> V3StoreResult<CasByteStream>;
+
+    async fn verify_existing(
+        &self,
+        descriptor: &ObjectDescriptor,
+    ) -> V3StoreResult<PreparedCasObject>;
+
+    async fn verified_stream(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<CasByteStream> {
+        self.verified_range(descriptor, ByteRange::full(descriptor.encoded_byte_len)?)
+            .await
+    }
+
+    /// Makes an object durable as its canonical bytes, which `id` names.
+    async fn store_canonical(
+        &self,
+        kind: ObjectKind,
+        id: ObjectId,
+        bytes: Vec<u8>,
+    ) -> V3StoreResult<PreparedCasObject> {
+        let descriptor = ObjectDescriptor::uncompressed(kind, id, bytes.len() as u64);
+        let body = Box::pin(stream::once(async move { Ok(Bytes::from(bytes)) }));
+        self.put_if_absent(&descriptor, body).await?;
+        self.verify_existing(&descriptor).await
+    }
 }
 
 pub(crate) fn validate_descriptor(

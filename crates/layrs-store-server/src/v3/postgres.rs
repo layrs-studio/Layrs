@@ -2,52 +2,17 @@ use std::sync::Arc;
 
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
-use async_trait::async_trait;
-use bytes::Bytes;
-use futures_util::stream;
-use layrs_core::scm::{ObjectId, SpaceId, StepId};
-use layrs_sync::v3::{ObjectDescriptor, ObjectKind};
+use layrs_core::scm::{SpaceId, StepId};
 
 use super::{
     AuthorizationCheck, CapabilityCodec, PolicyAuthorizer, ServerCas, SpaceAuthority, V3StoreError,
     V3StoreResult, load_authority, require_allowed, schema,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreparedCasObject {
-    pub descriptor: ObjectDescriptor,
-    pub store_id: String,
-    pub storage_key: String,
-}
-
-/// Backend-specific CAS/catalog bridge. The CAS implementation must finish
-/// and verify durable installation before returning a catalog binding. A later
-/// PostgreSQL rollback may therefore leave a safe, unreachable CAS orphan.
-#[async_trait]
-pub trait CatalogedCas: ServerCas + Send + Sync {
-    async fn verify_existing(
-        &self,
-        descriptor: &ObjectDescriptor,
-    ) -> V3StoreResult<PreparedCasObject>;
-
-    /// Makes an object durable as its canonical bytes, which `id` names.
-    async fn store_canonical(
-        &self,
-        kind: ObjectKind,
-        id: ObjectId,
-        bytes: Vec<u8>,
-    ) -> V3StoreResult<PreparedCasObject> {
-        let descriptor = ObjectDescriptor::uncompressed(kind, id, bytes.len() as u64);
-        let body = Box::pin(stream::once(async move { Ok(Bytes::from(bytes)) }));
-        self.put_if_absent(&descriptor, body).await?;
-        self.verify_existing(&descriptor).await
-    }
-}
-
 #[derive(Clone)]
 pub struct PgV3Repository {
     pool: PgPool,
-    cas: Arc<dyn CatalogedCas>,
+    cas: Arc<dyn ServerCas>,
     capabilities: CapabilityCodec,
     authorizer: Arc<dyn PolicyAuthorizer>,
     quotas: super::CasQuotas,
@@ -59,7 +24,7 @@ pub struct PgV3Repository {
 impl PgV3Repository {
     pub fn new(
         pool: PgPool,
-        cas: Arc<dyn CatalogedCas>,
+        cas: Arc<dyn ServerCas>,
         capabilities: CapabilityCodec,
         authorizer: Arc<dyn PolicyAuthorizer>,
     ) -> Self {
@@ -107,11 +72,7 @@ impl PgV3Repository {
             .execute(&mut *tx)
             .await?;
         let current = load_authority(&mut *tx, &authorized.space_id).await?;
-        if current.policy_set_id != authorized.policy_set_id
-            || current.authorization_epoch != authorized.authorization_epoch
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
+        current.require_same_policy(authorized)?;
         Ok((tx, current))
     }
 
@@ -136,7 +97,7 @@ impl PgV3Repository {
         &self.answer_turns
     }
 
-    pub fn cas(&self) -> &Arc<dyn CatalogedCas> {
+    pub fn cas(&self) -> &Arc<dyn ServerCas> {
         &self.cas
     }
 

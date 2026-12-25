@@ -24,7 +24,7 @@ struct Verdict {
 
 async fn read(
     tx: &mut Transaction<'_, Postgres>,
-    cas: &dyn CatalogedCas,
+    cas: &dyn ServerCas,
     space: &SpaceId,
     id: &ObjectId,
     kind: ObjectKind,
@@ -41,7 +41,7 @@ async fn read(
 
 pub(super) async fn verify(
     tx: &mut Transaction<'_, Postgres>,
-    cas: &dyn CatalogedCas,
+    cas: &dyn ServerCas,
     authority: &SpaceAuthority,
     step: &StepId,
     recipe: &ObjectId,

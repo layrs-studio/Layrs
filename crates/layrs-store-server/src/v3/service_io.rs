@@ -1,5 +1,5 @@
 //! Shared bounded reads for the native service and policy evaluator.
-use super::{CatalogedCas, PrincipalContext, V3StoreError, V3StoreResult};
+use super::{PrincipalContext, ServerCas, V3StoreError, V3StoreResult};
 use futures_util::StreamExt;
 use layrs_core::scm::{ActorId, ObjectId, SpaceId};
 use layrs_sync::v3::{Compression, ObjectDescriptor, PrincipalId};
@@ -111,7 +111,7 @@ pub(crate) async fn lock_available<'a>(
 
 /// Collects only explicitly bounded metadata/content. Large transfers use CAS streams.
 pub async fn read_canonical_object(
-    cas: &dyn CatalogedCas,
+    cas: &dyn ServerCas,
     descriptor: &ObjectDescriptor,
     limit: u64,
 ) -> V3StoreResult<Vec<u8>> {

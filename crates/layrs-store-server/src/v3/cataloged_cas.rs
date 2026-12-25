@@ -3,10 +3,11 @@ use layrs_core::scm::StoreId;
 use layrs_sync::v3::ObjectDescriptor;
 
 use super::{
-    ByteRange, CasByteStream, CatalogedCas, FsServerCas, PreparedCasObject, PutOutcome, ServerCas,
-    V3StoreError, V3StoreResult, fs_cas::storage_key,
+    ByteRange, CasByteStream, FsServerCas, PreparedCasObject, PutOutcome, ServerCas, V3StoreError,
+    V3StoreResult, fs_cas::storage_key,
 };
 
+/// The filesystem CAS of the Store `store_id`.
 #[derive(Clone)]
 pub struct CatalogedFsCas {
     store_id: StoreId,
@@ -29,14 +30,6 @@ impl ServerCas for CatalogedFsCas {
         self.inner.put_if_absent(descriptor, body).await
     }
 
-    async fn holds(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<bool> {
-        self.inner.holds(descriptor).await
-    }
-
-    async fn verified_stream(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<CasByteStream> {
-        self.inner.verified_stream(descriptor).await
-    }
-
     async fn verified_range(
         &self,
         descriptor: &ObjectDescriptor,
@@ -44,10 +37,7 @@ impl ServerCas for CatalogedFsCas {
     ) -> V3StoreResult<CasByteStream> {
         self.inner.verified_range(descriptor, range).await
     }
-}
 
-#[async_trait]
-impl CatalogedCas for CatalogedFsCas {
     async fn verify_existing(
         &self,
         descriptor: &ObjectDescriptor,

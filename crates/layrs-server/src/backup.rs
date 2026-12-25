@@ -3,7 +3,7 @@
 use crate::{config::ServerConfig, installation};
 use layrs_core::scm::{FileIdHasher, FileManifest, ObjectId, StoreId};
 use layrs_store_server::v3::{
-    CasLimits, CatalogedFsCas, FsServerCas, ServerCas, read_canonical_object, schema,
+    CasLimits, CatalogedFsCas, FsServerCas, read_canonical_object, schema,
 };
 use layrs_sync::v3::{ObjectDescriptor, ObjectKind, ProductEnvelope};
 use serde::{Deserialize, Serialize};

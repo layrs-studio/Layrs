@@ -1,10 +1,7 @@
-use super::{
-    ByteRange, CasByteStream, CasLimits, PutOutcome, ServerCas, V3StoreError, V3StoreResult,
-};
+use super::{ByteRange, CasByteStream, CasLimits, PutOutcome, V3StoreError, V3StoreResult};
 use crate::v3::cas::{
     file_stream, spool_encoded, validate_descriptor, verify_and_hold, verify_file,
 };
-use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
 use layrs_sync::v3::{ObjectDescriptor, ObjectKind};
 use std::{
@@ -102,9 +99,8 @@ impl FsServerCas {
     }
 }
 
-#[async_trait]
-impl ServerCas for FsServerCas {
-    async fn put_if_absent(
+impl FsServerCas {
+    pub async fn put_if_absent(
         &self,
         descriptor: &ObjectDescriptor,
         body: CasByteStream,
@@ -143,7 +139,8 @@ impl ServerCas for FsServerCas {
         Ok(outcome)
     }
 
-    async fn holds(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<bool> {
+    /// Whether the object is there. One that is there is verified whole.
+    pub async fn holds(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<bool> {
         validate_descriptor(descriptor, self.limits)?;
         let path = self.object_path(descriptor);
         if !tokio::fs::try_exists(&path).await? {
@@ -153,12 +150,15 @@ impl ServerCas for FsServerCas {
         Ok(true)
     }
 
-    async fn verified_stream(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<CasByteStream> {
+    pub async fn verified_stream(
+        &self,
+        descriptor: &ObjectDescriptor,
+    ) -> V3StoreResult<CasByteStream> {
         self.verified_range(descriptor, ByteRange::full(descriptor.encoded_byte_len)?)
             .await
     }
 
-    async fn verified_range(
+    pub async fn verified_range(
         &self,
         descriptor: &ObjectDescriptor,
         range: ByteRange,

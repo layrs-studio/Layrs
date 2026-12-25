@@ -149,7 +149,7 @@ pub(crate) struct FirstVersion {
 }
 
 pub(crate) async fn first_version(
-    cas: &dyn CatalogedCas,
+    cas: &dyn ServerCas,
     space: &SpaceId,
     policy_id: PolicyId,
     version_id: PolicyVersionId,
@@ -196,7 +196,7 @@ pub(crate) async fn first_version(
 
 /// The set of `versions`, durable but not admitted yet.
 pub(crate) async fn policy_set(
-    cas: &dyn CatalogedCas,
+    cas: &dyn ServerCas,
     space: &SpaceId,
     mut versions: Vec<PolicyVersionEntry>,
 ) -> V3StoreResult<(PolicySet, PreparedCasObject)> {

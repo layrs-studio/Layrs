@@ -6,7 +6,7 @@ use database::Database;
 use futures_util::stream;
 use layrs_core::scm::{ActorId, ObjectId, SpaceId};
 use layrs_store_server::v3::{
-    AuthorizationCheck, AuthorizationDecision, CapabilityActor, CapabilityCodec, CatalogedCas,
+    AuthorizationCheck, AuthorizationDecision, CapabilityActor, CapabilityCodec,
     CompleteUploadOutcome, CompleteUploadRequest, EventCursorCodec, PgCatalogStore, PgPlanStore,
     PgV3Repository, PlanContext, PlanLimits, PolicyAuthorizer, PreparedCasObject, PrincipalContext,
     ServerCas, TransferUrlPolicy, V3StoreError, V3StoreResult, deterministic_plan_id,
@@ -41,17 +41,6 @@ impl ServerCas for BoundTestCas {
         Ok(PutOutcome::AlreadyPresent)
     }
 
-    async fn holds(&self, _descriptor: &ObjectDescriptor) -> V3StoreResult<bool> {
-        Ok(true)
-    }
-
-    async fn verified_stream(
-        &self,
-        _descriptor: &ObjectDescriptor,
-    ) -> V3StoreResult<CasByteStream> {
-        Ok(Box::pin(stream::once(async { Ok(Bytes::new()) })))
-    }
-
     async fn verified_range(
         &self,
         _descriptor: &ObjectDescriptor,
@@ -59,10 +48,7 @@ impl ServerCas for BoundTestCas {
     ) -> V3StoreResult<CasByteStream> {
         Ok(Box::pin(stream::once(async { Ok(Bytes::new()) })))
     }
-}
 
-#[async_trait]
-impl CatalogedCas for BoundTestCas {
     async fn verify_existing(
         &self,
         descriptor: &ObjectDescriptor,

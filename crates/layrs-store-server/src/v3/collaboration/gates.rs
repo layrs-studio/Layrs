@@ -58,7 +58,7 @@ async fn check_no_conflicts(
 }
 
 pub(crate) async fn enforce(
-    cas: &dyn CatalogedCas,
+    cas: &dyn ServerCas,
     tx: &mut Transaction<'_, Postgres>,
     authority: &SpaceAuthority,
     layers: &[LayerMutationResult],
@@ -144,7 +144,7 @@ pub(crate) async fn enforce(
 /// Releases carry no Layer ID. Conservatively apply every protected Layer in
 /// their Space to the exact release target; no unscoped publication bypass.
 pub(crate) async fn enforce_release(
-    cas: &dyn CatalogedCas,
+    cas: &dyn ServerCas,
     tx: &mut Transaction<'_, Postgres>,
     authority: &SpaceAuthority,
     step: &layrs_core::scm::StepId,
