@@ -97,6 +97,27 @@ fn a_link_deleted_during_a_capture_is_left_out_of_it() {
     assert_eq!(entries, projected(&root.0, &["a"]));
 }
 
+/// One name among thousands is found from the refusal.
+#[cfg(unix)]
+#[test]
+fn a_refused_capture_names_the_entry() {
+    use std::os::unix::ffi::OsStrExt;
+    for (name, shown) in [
+        (&b"bad\xff"[..], "folder/bad\u{fffd}"),
+        ("e\u{301}".as_bytes(), "folder/e\u{301}"),
+    ] {
+        let root = TestRoot::created("refused-name");
+        let folder = root.0.join("folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join(std::ffi::OsStr::from_bytes(name)), b"content").unwrap();
+        let error = CheckoutReader::open(&root.0, None)
+            .unwrap()
+            .capture_streaming(limits(), &BTreeSet::new(), &mut |_| Ok(()), &mut || Ok(()))
+            .unwrap_err();
+        assert!(error.to_string().contains(shown), "{error}");
+    }
+}
+
 #[test]
 fn a_capture_names_each_file_by_its_content_and_keeps_tracked_ignored_paths() {
     let root = TestRoot::created("scan");

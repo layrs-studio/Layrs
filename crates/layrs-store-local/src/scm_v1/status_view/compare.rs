@@ -4,7 +4,7 @@ use super::*;
 use crate::layout::has_reparse_point;
 use crate::scm_v1::checkout::{executable, list_with_metadata};
 use crate::scm_v1::checkout_ignore::IgnoreRules;
-use crate::scm_v1::checkout_paths::check_component;
+use crate::scm_v1::checkout_paths::representable;
 use layrs_core::scm::{FileId, MAX_CHECKOUT_ENTRIES, RepoPath};
 use std::cmp::Ordering as Order;
 use std::fs;
@@ -292,7 +292,7 @@ impl Walk<'_> {
         }
         if has_reparse_point(metadata) {
             Untracked::Other
-        } else if check_component(name, cfg!(windows)).is_err() {
+        } else if !representable(name, cfg!(windows)) {
             // A name the platform cannot give back to every program.
             Untracked::Refused
         } else if metadata.is_file() {

@@ -372,13 +372,17 @@ impl Outside<'_> {
     }
 }
 
+fn not_utf8(path: &Path) -> io::Error {
+    invalid(&format!("{}: the name is not UTF-8", path.display()))
+}
+
 fn list(path: &Path, limit: usize) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in fs::read_dir(path)? {
         let name = entry?
             .file_name()
             .into_string()
-            .map_err(|_| invalid("checkout filename is not UTF-8"))?;
+            .map_err(|name| not_utf8(&path.join(name)))?;
         if names.len() >= limit {
             return Err(invalid("checkout directory entry limit exceeded"));
         }
@@ -399,7 +403,7 @@ pub(super) fn list_with_metadata(
         let name = entry
             .file_name()
             .into_string()
-            .map_err(|_| invalid("checkout filename is not UTF-8"))?;
+            .map_err(|name| not_utf8(&path.join(name)))?;
         if entries.len() >= limit {
             return Err(invalid("checkout directory entry limit exceeded"));
         }

@@ -134,7 +134,7 @@ pub fn validate_observed_projection(entries: &[CheckoutProjectionEntry]) -> io::
         let length = match &entry.content {
             CheckoutProjectionContent::File { byte_length, .. } => *byte_length,
             CheckoutProjectionContent::Symlink { target } => {
-                Symlink::new(target).map_err(|e| invalid(&e.to_string()))?;
+                Symlink::new(target).map_err(|e| invalid(&format!("{}: {e}", entry.path)))?;
                 target.len() as u64
             }
         };
@@ -181,7 +181,7 @@ pub fn validate_observed_projection_beside(
             CheckoutProjectionContent::File { byte_length, .. } => *byte_length,
             CheckoutProjectionContent::Symlink { target } => {
                 if old.is_none_or(|old| old.content != entry.content) {
-                    Symlink::new(target).map_err(|e| invalid(&e.to_string()))?;
+                    Symlink::new(target).map_err(|e| invalid(&format!("{}: {e}", entry.path)))?;
                 }
                 target.len() as u64
             }

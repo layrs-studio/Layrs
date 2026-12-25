@@ -246,7 +246,9 @@ impl<'a> Scan<'a> {
             } else if metadata.is_file() {
                 self.record_file(index, &disk, name, path, metadata)?;
             } else {
-                return Err(invalid("unsupported checkout filesystem entry"));
+                return Err(invalid(&format!(
+                    "{path}: neither a file, a folder nor a link"
+                )));
             }
         }
         if depth == 0 {
@@ -306,10 +308,10 @@ impl<'a> Scan<'a> {
         // already canonical; any other is validated here.
         let exact = tracked.contains(&path);
         if !exact {
-            let canonical =
-                layrs_core::scm::RepoPath::parse(&path).map_err(|e| invalid(&e.to_string()))?;
+            let canonical = layrs_core::scm::RepoPath::parse(&path)
+                .map_err(|e| invalid(&format!("{path}: {e}")))?;
             if canonical.as_str() != path {
-                return Err(invalid("checkout path is not canonical NFC"));
+                return Err(invalid(&format!("{path}: the name is not canonical NFC")));
             }
         }
         let is_dir = metadata.is_dir();
@@ -331,7 +333,7 @@ impl<'a> Scan<'a> {
         let target = fs::read_link(disk)?;
         let target = target
             .to_str()
-            .ok_or_else(|| invalid("symlink target is not UTF-8"))?
+            .ok_or_else(|| invalid(&format!("{path}: the link's target is not UTF-8")))?
             .to_owned();
         self.context.charge_bytes(target.len() as u64)?;
         if !same_metadata(&metadata, &fs::symlink_metadata(disk)?)
