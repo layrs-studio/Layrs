@@ -4,6 +4,7 @@ use layrs_lens_sdk::{
     LensReconcileContent, LensReconcileInput, LensReconcileResult, PreviewKind, ResolutionMethod,
     ResolutionMethods, ViewerContract,
 };
+use std::ops::Range;
 
 pub const TEXT_LENS_ID: &str = "layrs.text";
 pub const TEXT_LENS_VERSION: &str = "1.0.0";
@@ -68,11 +69,11 @@ pub fn resolution_methods() -> ResolutionMethods {
     ResolutionMethods::block(text_block_resolution_methods())
 }
 
-#[derive(Clone)]
-struct TextChangeRange {
+/// Lines of the base, and what one side holds in their place.
+struct TextChangeRange<'a> {
     base_start: usize,
     base_end: usize,
-    replacement: Vec<String>,
+    replacement: &'a [&'a str],
 }
 
 pub fn reconcile_text(input: LensReconcileInput<'_>) -> LensReconcileResult {
@@ -99,208 +100,172 @@ pub fn reconcile_text(input: LensReconcileInput<'_>) -> LensReconcileResult {
             "Text delete/modify conflicts require explicit resolution",
         );
     }
-
-    let Ok(base_text) = side_text(input.base.bytes, input.base.exists) else {
+    let Ok(base) = std::str::from_utf8(input.base.bytes) else {
         return LensReconcileResult::unsupported("Base text is not valid UTF-8");
     };
-    let Ok(ours_text) = side_text(input.ours.bytes, input.ours.exists) else {
+    let Ok(ours) = std::str::from_utf8(input.ours.bytes) else {
         return LensReconcileResult::unsupported("Existing text is not valid UTF-8");
     };
-    let Ok(theirs_text) = side_text(input.theirs.bytes, input.theirs.exists) else {
+    let Ok(theirs) = std::str::from_utf8(input.theirs.bytes) else {
         return LensReconcileResult::unsupported("Incoming text is not valid UTF-8");
     };
 
-    let base_lines = split_text_lines(base_text);
-    let ours_lines = split_text_lines(ours_text);
-    let theirs_lines = split_text_lines(theirs_text);
-    let ours_changes = text_change_ranges(&base_lines, &ours_lines);
-    let theirs_changes = text_change_ranges(&base_lines, &theirs_lines);
-    let mut blocks = Vec::new();
-    let mut merged = Vec::new();
-    let mut segments = Vec::new();
-    let mut base_index = 0usize;
-    let mut ours_index = 0usize;
-    let mut theirs_index = 0usize;
+    let [base, ours, theirs] =
+        [base, ours, theirs].map(|text| text.split_inclusive('\n').collect::<Vec<_>>());
+    let changes = [&ours, &theirs].map(|side| text_change_ranges(&base, side));
+    let labels = [input.ours_label, input.theirs_label];
+    TextMerge::new(&base, labels).run([&changes[0], &changes[1]])
+}
 
-    while ours_index < ours_changes.len() || theirs_index < theirs_changes.len() {
-        let next_ours = ours_changes.get(ours_index);
-        let next_theirs = theirs_changes.get(theirs_index);
-        match (next_ours, next_theirs) {
-            (Some(ours_change), Some(theirs_change))
-                if ours_change.base_end <= theirs_change.base_start =>
-            {
-                append_plain_lines_segment(
-                    &mut merged,
-                    &mut segments,
-                    &base_lines,
-                    base_index,
-                    ours_change.base_start,
-                );
-                append_plain_text_segment(
-                    &mut merged,
-                    &mut segments,
-                    join_lines(&ours_change.replacement),
-                );
-                base_index = ours_change.base_end;
-                ours_index += 1;
-            }
-            (Some(ours_change), Some(theirs_change))
-                if theirs_change.base_end <= ours_change.base_start =>
-            {
-                append_plain_lines_segment(
-                    &mut merged,
-                    &mut segments,
-                    &base_lines,
-                    base_index,
-                    theirs_change.base_start,
-                );
-                append_plain_text_segment(
-                    &mut merged,
-                    &mut segments,
-                    join_lines(&theirs_change.replacement),
-                );
-                base_index = theirs_change.base_end;
-                theirs_index += 1;
-            }
-            (Some(_), Some(_)) => {
-                let start = next_ours
-                    .map(|change| change.base_start)
-                    .into_iter()
-                    .chain(next_theirs.map(|change| change.base_start))
-                    .min()
-                    .unwrap_or(base_index);
-                let mut end = start;
-                let mut ours_group = Vec::new();
-                let mut theirs_group = Vec::new();
-                loop {
-                    let mut advanced = false;
-                    while let Some(change) = ours_changes.get(ours_index) {
-                        if change.base_start <= end {
-                            end = end.max(change.base_end);
-                            ours_group.push(change.clone());
-                            ours_index += 1;
-                            advanced = true;
-                        } else {
-                            break;
-                        }
-                    }
-                    while let Some(change) = theirs_changes.get(theirs_index) {
-                        if change.base_start <= end {
-                            end = end.max(change.base_end);
-                            theirs_group.push(change.clone());
-                            theirs_index += 1;
-                            advanced = true;
-                        } else {
-                            break;
-                        }
-                    }
-                    if !advanced {
-                        break;
-                    }
-                }
+/// The merged text up to `cursor`, a line of the base.
+struct TextMerge<'a> {
+    base: &'a [&'a str],
+    labels: [&'a str; 2],
+    cursor: usize,
+    merged: String,
+    segments: Vec<LensConflictSegment>,
+    blocks: Vec<LensConflictBlock>,
+}
 
-                append_plain_lines_segment(
-                    &mut merged,
-                    &mut segments,
-                    &base_lines,
-                    base_index,
-                    start,
-                );
-                let base_text = join_lines(&base_lines[start..end]);
-                let ours_text = apply_text_changes_to_region(&base_lines, start, end, &ours_group);
-                let theirs_text =
-                    apply_text_changes_to_region(&base_lines, start, end, &theirs_group);
-                if ours_text == theirs_text {
-                    append_plain_text_segment(&mut merged, &mut segments, ours_text);
-                } else {
-                    let block_id = format!("block-{}", blocks.len() + 1);
-                    append_conflict_marker(
-                        &mut merged,
-                        input.ours_label,
-                        input.theirs_label,
-                        &ours_text,
-                        &theirs_text,
-                    );
-                    segments.push(LensConflictSegment {
-                        kind: LensConflictSegmentKind::Block,
-                        text: None,
-                        block_id: Some(block_id.clone()),
-                    });
-                    blocks.push(LensConflictBlock::new(
-                        block_id,
-                        base_text,
-                        ours_text,
-                        theirs_text,
-                        text_block_resolution_methods(),
-                    ));
-                }
-                base_index = end;
-            }
-            (Some(ours_change), None) => {
-                append_plain_lines_segment(
-                    &mut merged,
-                    &mut segments,
-                    &base_lines,
-                    base_index,
-                    ours_change.base_start,
-                );
-                append_plain_text_segment(
-                    &mut merged,
-                    &mut segments,
-                    join_lines(&ours_change.replacement),
-                );
-                base_index = ours_change.base_end;
-                ours_index += 1;
-            }
-            (None, Some(theirs_change)) => {
-                append_plain_lines_segment(
-                    &mut merged,
-                    &mut segments,
-                    &base_lines,
-                    base_index,
-                    theirs_change.base_start,
-                );
-                append_plain_text_segment(
-                    &mut merged,
-                    &mut segments,
-                    join_lines(&theirs_change.replacement),
-                );
-                base_index = theirs_change.base_end;
-                theirs_index += 1;
-            }
-            (None, None) => break,
+impl<'a> TextMerge<'a> {
+    fn new(base: &'a [&'a str], labels: [&'a str; 2]) -> Self {
+        Self {
+            base,
+            labels,
+            cursor: 0,
+            merged: String::new(),
+            segments: Vec::new(),
+            blocks: Vec::new(),
         }
     }
 
-    append_plain_lines_segment(
-        &mut merged,
-        &mut segments,
-        &base_lines,
-        base_index,
-        base_lines.len(),
-    );
-    let merged_text = join_lines(&merged);
-    if blocks.is_empty() {
-        return LensReconcileResult::auto_resolved(
-            "Text auto-merged without conflicts",
-            LensReconcileContent::present(merged_text.into_bytes()),
-        );
+    fn run(mut self, [mut ours, mut theirs]: [&[TextChangeRange]; 2]) -> LensReconcileResult {
+        let ends_before = |change: &TextChangeRange, other: Option<&TextChangeRange>| {
+            other.is_none_or(|other| change.base_end <= other.base_start)
+        };
+        loop {
+            match (ours, theirs) {
+                ([change, rest @ ..], _) if ends_before(change, theirs.first()) => {
+                    self.take(change);
+                    ours = rest;
+                }
+                (_, [change, rest @ ..]) if ends_before(change, ours.first()) => {
+                    self.take(change);
+                    theirs = rest;
+                }
+                ([_, ..], [_, ..]) => [ours, theirs] = self.join([ours, theirs]),
+                _ => break,
+            }
+        }
+        self.keep_base_until(self.base.len());
+        let content = LensReconcileContent::present(self.merged.into_bytes());
+        if self.blocks.is_empty() {
+            return LensReconcileResult::auto_resolved(
+                "Text auto-merged without conflicts",
+                content,
+            );
+        }
+        LensReconcileResult::conflicted(
+            format!("Text merge has {} unresolved block(s)", self.blocks.len()),
+            content,
+            self.blocks,
+            self.segments,
+        )
     }
 
-    LensReconcileResult::conflicted(
-        format!("Text merge has {} unresolved block(s)", blocks.len()),
-        LensReconcileContent::present(merged_text.into_bytes()),
-        blocks,
-        segments,
-    )
+    fn keep_base_until(&mut self, line: usize) {
+        self.push_text(self.base[self.cursor..line].concat());
+        self.cursor = line;
+    }
+
+    /// Takes a change that the other side does not touch.
+    fn take(&mut self, change: &TextChangeRange) {
+        self.keep_base_until(change.base_start);
+        self.push_text(change.replacement.concat());
+        self.cursor = change.base_end;
+    }
+
+    /// Merges the region of the first changes, which touch, with every change
+    /// that touches it in turn. Returns the changes after it.
+    fn join<'c>(
+        &mut self,
+        sides: [&'c [TextChangeRange<'c>]; 2],
+    ) -> [&'c [TextChangeRange<'c>]; 2] {
+        let start = sides[0][0].base_start.min(sides[1][0].base_start);
+        let mut end = start;
+        let mut taken = [0, 0];
+        loop {
+            let before = taken;
+            for (changes, taken) in sides.iter().zip(&mut taken) {
+                while let Some(change) = changes.get(*taken).filter(|c| c.base_start <= end) {
+                    end = end.max(change.base_end);
+                    *taken += 1;
+                }
+            }
+            if taken == before {
+                break;
+            }
+        }
+        self.keep_base_until(start);
+        let [ours, theirs] =
+            [0, 1].map(|side| changed_region(self.base, start..end, &sides[side][..taken[side]]));
+        if ours == theirs {
+            self.push_text(ours);
+        } else {
+            self.push_conflict(self.base[start..end].concat(), ours, theirs);
+        }
+        self.cursor = end;
+        [0, 1].map(|side| &sides[side][taken[side]..])
+    }
+
+    fn push_text(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        self.merged.push_str(&text);
+        self.segments.push(LensConflictSegment {
+            kind: LensConflictSegmentKind::Text,
+            text: Some(text),
+            block_id: None,
+        });
+    }
+
+    fn push_conflict(&mut self, base: String, ours: String, theirs: String) {
+        let [ours_label, theirs_label] = self.labels;
+        let line_end = |text: &str| match text.is_empty() || text.ends_with('\n') {
+            true => "",
+            false => "\n",
+        };
+        self.merged.push_str(&format!(
+            "<<<<<<< target:{ours_label}\n{ours}{}=======\n{theirs}{}>>>>>>> source:{theirs_label}\n",
+            line_end(&ours),
+            line_end(&theirs),
+        ));
+        let block_id = format!("block-{}", self.blocks.len() + 1);
+        self.segments.push(LensConflictSegment {
+            kind: LensConflictSegmentKind::Block,
+            text: None,
+            block_id: Some(block_id.clone()),
+        });
+        let methods = text_block_resolution_methods();
+        self.blocks.push(LensConflictBlock::new(
+            block_id, base, ours, theirs, methods,
+        ));
+    }
 }
 
-fn side_text(bytes: &[u8], exists: bool) -> Result<&str, std::str::Utf8Error> {
-    if exists {
-        std::str::from_utf8(bytes)
-    } else {
-        Ok("")
+/// `region` of the base as one side holds it, `changes` being all its changes
+/// there, in order.
+fn changed_region(base: &[&str], region: Range<usize>, changes: &[TextChangeRange]) -> String {
+    let mut text = String::new();
+    let mut cursor = region.start;
+    for change in changes {
+        text.extend(base[cursor..change.base_start].iter().copied());
+        text.extend(change.replacement.iter().copied());
+        cursor = change.base_end;
     }
+    text.extend(base[cursor..region.end].iter().copied());
+    text
 }
 
 fn same_side(
@@ -327,93 +292,8 @@ fn text_block_resolution_methods() -> Vec<ResolutionMethod> {
     ]
 }
 
-fn split_text_lines(text: &str) -> Vec<String> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    text.split_inclusive('\n')
-        .map(ToString::to_string)
-        .collect()
-}
-
-fn append_base_lines(output: &mut Vec<String>, base: &[String], start: usize, end: usize) {
-    if start < end {
-        output.extend(base[start..end].iter().cloned());
-    }
-}
-
-fn append_plain_lines_segment(
-    output: &mut Vec<String>,
-    segments: &mut Vec<LensConflictSegment>,
-    base: &[String],
-    start: usize,
-    end: usize,
-) {
-    append_plain_text_segment(output, segments, join_lines(&base[start..end]));
-}
-
-fn append_plain_text_segment(
-    output: &mut Vec<String>,
-    segments: &mut Vec<LensConflictSegment>,
-    text: String,
-) {
-    if text.is_empty() {
-        return;
-    }
-    output.push(text.clone());
-    segments.push(LensConflictSegment {
-        kind: LensConflictSegmentKind::Text,
-        text: Some(text),
-        block_id: None,
-    });
-}
-
-fn append_conflict_marker(
-    output: &mut Vec<String>,
-    ours_label: &str,
-    theirs_label: &str,
-    ours: &str,
-    theirs: &str,
-) {
-    output.push(format!("<<<<<<< target:{ours_label}\n"));
-    output.push(ensure_trailing_newline(ours));
-    output.push("=======\n".to_string());
-    output.push(ensure_trailing_newline(theirs));
-    output.push(format!(">>>>>>> source:{theirs_label}\n"));
-}
-
-fn ensure_trailing_newline(text: &str) -> String {
-    if text.is_empty() || text.ends_with('\n') {
-        text.to_string()
-    } else {
-        format!("{text}\n")
-    }
-}
-
-fn join_lines(lines: &[String]) -> String {
-    lines.concat()
-}
-
-fn apply_text_changes_to_region(
-    base: &[String],
-    start: usize,
-    end: usize,
-    changes: &[TextChangeRange],
-) -> String {
-    let mut output = Vec::new();
-    let mut cursor = start;
-    let mut ordered = changes.to_vec();
-    ordered.sort_by_key(|change| (change.base_start, change.base_end));
-    for change in ordered {
-        append_base_lines(&mut output, base, cursor, change.base_start);
-        output.extend(change.replacement);
-        cursor = change.base_end;
-    }
-    append_base_lines(&mut output, base, cursor, end);
-    join_lines(&output)
-}
-
-fn text_change_ranges(base: &[String], variant: &[String]) -> Vec<TextChangeRange> {
+/// What `variant` changes, in the order of the base. Two ranges never touch.
+fn text_change_ranges<'a>(base: &[&str], variant: &'a [&'a str]) -> Vec<TextChangeRange<'a>> {
     if base == variant {
         return Vec::new();
     }
@@ -421,7 +301,7 @@ fn text_change_ranges(base: &[String], variant: &[String]) -> Vec<TextChangeRang
         return vec![TextChangeRange {
             base_start: 0,
             base_end: base.len(),
-            replacement: variant.to_vec(),
+            replacement: variant,
         }];
     };
     let mut ranges = Vec::new();
@@ -436,7 +316,7 @@ fn text_change_ranges(base: &[String], variant: &[String]) -> Vec<TextChangeRang
             ranges.push(TextChangeRange {
                 base_start: base_cursor,
                 base_end: base_match,
-                replacement: variant[variant_cursor..variant_match].to_vec(),
+                replacement: &variant[variant_cursor..variant_match],
             });
         }
         base_cursor = base_match.saturating_add(1);
@@ -446,7 +326,7 @@ fn text_change_ranges(base: &[String], variant: &[String]) -> Vec<TextChangeRang
     ranges
 }
 
-fn lcs_line_matches(base: &[String], variant: &[String]) -> Option<Vec<(usize, usize)>> {
+fn lcs_line_matches(base: &[&str], variant: &[&str]) -> Option<Vec<(usize, usize)>> {
     const MAX_LCS_CELLS: usize = 4_000_000;
     let cells = base.len().saturating_add(1) * variant.len().saturating_add(1);
     if cells > MAX_LCS_CELLS {

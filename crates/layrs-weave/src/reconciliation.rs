@@ -77,6 +77,22 @@ pub enum FallbackReason {
     LensFailure,
 }
 
+impl FileMergePolicy {
+    /// What to do with a file that `reason` keeps from being merged.
+    pub(crate) fn action(&self, reason: FallbackReason) -> FailureAction {
+        match reason {
+            FallbackReason::InputLimit
+            | FallbackReason::DiffWorkLimit
+            | FallbackReason::OutputLimit
+            | FallbackReason::ExecutionLimit => self.quota,
+            FallbackReason::UnsupportedLens
+            | FallbackReason::UnsupportedContent
+            | FallbackReason::OrderDependentOutput
+            | FallbackReason::LensFailure => self.unsupported,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FileMergeError {
     InvalidInput(String),
@@ -144,6 +160,38 @@ pub fn reconcile_file(
     request: &LensReconcileRequest,
     policy: FileMergePolicy,
 ) -> Result<FileMergePlan, FileMergeError> {
+    let lens = admit(request, policy.limits)?;
+    let result = match lens {
+        Some(lens) => resolve(request, lens, policy.limits),
+        None => Err(Stop::Keep(FallbackReason::UnsupportedLens)),
+    };
+    let outcome = match result {
+        Ok(result) => FileMergeOutcome::Semantic(result),
+        Err(Stop::Keep(reason)) => match policy.action(reason) {
+            FailureAction::Reject => return Err(FileMergeError::Rejected(reason)),
+            FailureAction::StructuralFallback => FileMergeOutcome::Structural(reason),
+        },
+        Err(Stop::Invalid(error)) => return Err(error),
+    };
+    Ok(FileMergePlan {
+        request: request.clone(),
+        policy,
+        outcome,
+    })
+}
+
+/// Why no semantic result is made.
+enum Stop {
+    /// The file stays whole, if the policy lets it.
+    Keep(FallbackReason),
+    Invalid(FileMergeError),
+}
+
+/// Checks `request` before any payload is copied, and finds its Lens.
+fn admit(
+    request: &LensReconcileRequest,
+    limits: FileMergeLimits,
+) -> Result<Option<NativeLens>, FileMergeError> {
     request
         .validate()
         .map_err(|e| FileMergeError::InvalidInput(e.to_string()))?;
@@ -154,124 +202,131 @@ pub fn reconcile_file(
         layrs_lens_code::CODE_LENS_ID => Some(NativeLens::Code),
         _ => None,
     };
-    if let Some(lens) = lens {
-        if native_manifest(lens).pin().as_ref() != Some(&request.lens) {
-            return Err(FileMergeError::PinMismatch);
-        }
+    if lens.is_some_and(|lens| native_manifest(lens).pin().as_ref() != Some(&request.lens)) {
+        return Err(FileMergeError::PinMismatch);
     }
-    // Checked before cloning any payload.
-    let input_size = input_bytes(request);
-    if input_size.is_none_or(|size| size > policy.limits.max_input_bytes) {
+    if input_bytes(request).is_none_or(|size| size > limits.max_input_bytes) {
         // A fallback would still clone an unbounded request. Admission must
         // reject this input rather than pretending a fallback meets its quota.
         return Err(FileMergeError::Rejected(FallbackReason::InputLimit));
     }
     for side in [&request.base, &request.existing, &request.incoming] {
-        if side
-            .content_hash
-            .as_ref()
-            .is_some_and(|digest| *digest != sha256_digest(&side.bytes))
-        {
+        let digest = side.content_hash.as_ref();
+        if digest.is_some_and(|digest| *digest != sha256_digest(&side.bytes)) {
             return Err(FileMergeError::ContentDigestMismatch);
         }
     }
-    let Some(lens) = lens else {
-        return fallback(
-            request,
-            policy,
-            FallbackReason::UnsupportedLens,
-            policy.unsupported,
-        );
-    };
+    Ok(lens)
+}
+
+fn resolve(
+    request: &LensReconcileRequest,
+    lens: NativeLens,
+    limits: FileMergeLimits,
+) -> Result<LensReconcileResult, Stop> {
     // Trivial byte-wise rules also handle binary data and Absent faithfully.
-    let resolved = if same_value(&request.existing, &request.incoming) {
-        Some(&request.existing)
-    } else if same_value(&request.base, &request.existing) {
-        Some(&request.incoming)
-    } else if same_value(&request.base, &request.incoming) {
-        Some(&request.existing)
-    } else {
-        None
-    };
-    if let Some(side) = resolved {
-        if side.bytes.len() > policy.limits.max_output_bytes {
-            return fallback(request, policy, FallbackReason::OutputLimit, policy.quota);
+    if let Some(side) = unopposed(request) {
+        if side.bytes.len() > limits.max_output_bytes {
+            return Err(Stop::Keep(FallbackReason::OutputLimit));
         }
-        return Ok(plan(
-            request,
-            policy,
-            LensReconcileResult::auto_resolved("Identical or unchanged whole value", content(side)),
+        return Ok(LensReconcileResult::auto_resolved(
+            "Identical or unchanged whole value",
+            LensReconcileContent {
+                exists: side.exists,
+                bytes: side.bytes.clone(),
+            },
         ));
     }
     if [&request.base, &request.existing, &request.incoming]
         .iter()
         .any(|side| !side.exists || std::str::from_utf8(&side.bytes).is_err())
     {
-        return fallback(
-            request,
-            policy,
-            FallbackReason::UnsupportedContent,
-            policy.unsupported,
-        );
+        return Err(Stop::Keep(FallbackReason::UnsupportedContent));
     }
-    let lines = |side: &LensReconcileSideContract| -> usize {
-        if side.bytes.is_empty() {
-            0
-        } else {
-            side.bytes.iter().filter(|b| **b == b'\n').count()
-                + usize::from(side.bytes.last() != Some(&b'\n'))
-        }
+    check_work(request, limits)?;
+    let result = run_both_ways(request, lens)?;
+    if result.blocks.len() > limits.max_blocks
+        || result.segments.len() > limits.max_segments
+        || output_bytes(&result).is_none_or(|size| size > limits.max_output_bytes)
+    {
+        return Err(Stop::Keep(FallbackReason::OutputLimit));
+    }
+    Ok(result)
+}
+
+/// The side to take when at most one of them changed the file, or both alike.
+fn unopposed(request: &LensReconcileRequest) -> Option<&LensReconcileSideContract> {
+    let (base, existing, incoming) = (&request.base, &request.existing, &request.incoming);
+    if same_value(existing, incoming) || same_value(base, incoming) {
+        Some(existing)
+    } else if same_value(base, existing) {
+        Some(incoming)
+    } else {
+        None
+    }
+}
+
+/// Bounds the comparisons and the output of the Lens before it allocates them.
+fn check_work(request: &LensReconcileRequest, limits: FileMergeLimits) -> Result<(), Stop> {
+    // One more than its lines: a row or a column of the comparison.
+    let lines = |side: &LensReconcileSideContract| {
+        let ends = side.bytes.iter().filter(|b| **b == b'\n').count();
+        ends + usize::from(side.bytes.last().is_some_and(|b| *b != b'\n')) + 1
     };
-    let base = lines(&request.base) + 1;
-    // The symmetry check below runs both orders, so account for both passes.
-    let cells = (lines(&request.existing) + 1)
-        .checked_add(lines(&request.incoming) + 1)
+    let [base, existing, incoming] =
+        [&request.base, &request.existing, &request.incoming].map(lines);
+    // Both orders run, so account for both passes.
+    let cells = existing
+        .checked_add(incoming)
         .and_then(|n| n.checked_mul(base))
         .and_then(|n| n.checked_mul(2));
-    if cells.is_none_or(|n| n > policy.limits.max_diff_cells) {
-        return fallback(request, policy, FallbackReason::DiffWorkLimit, policy.quota);
+    if cells.is_none_or(|n| n > limits.max_diff_cells) {
+        return Err(Stop::Keep(FallbackReason::DiffWorkLimit));
     }
     // Conservatively budget repeated marker labels and retained block/segment
-    // text before the Lens allocates them, then check the actual output below.
-    let line_sum = base
-        .checked_add(lines(&request.existing) + 1)
-        .and_then(|n| n.checked_add(lines(&request.incoming) + 1));
-    let label_cost = request
-        .labels
-        .existing
-        .len()
-        .checked_add(request.labels.incoming.len())
-        .and_then(|n| n.checked_add(128));
-    let output_bound = line_sum
-        .zip(label_cost)
-        .and_then(|(n, width)| n.checked_mul(width))
-        .zip(input_size)
-        .and_then(|(markers, bytes)| {
-            bytes
-                .checked_mul(8)
-                .and_then(|bytes| bytes.checked_add(markers))
-        });
-    if output_bound.is_none_or(|n| n > policy.limits.max_output_bytes) {
-        return fallback(request, policy, FallbackReason::OutputLimit, policy.quota);
+    // text; the actual output is checked too.
+    let labels = [&request.labels.existing, &request.labels.incoming];
+    let marker = labels
+        .iter()
+        .try_fold(128usize, |sum, label| sum.checked_add(label.len()));
+    let markers = [base, existing, incoming]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+        .zip(marker)
+        .and_then(|(lines, width)| lines.checked_mul(width));
+    let output = input_bytes(request)
+        .and_then(|bytes| bytes.checked_mul(8))
+        .zip(markers)
+        .and_then(|(bytes, markers)| bytes.checked_add(markers));
+    if output.is_none_or(|n| n > limits.max_output_bytes) {
+        return Err(Stop::Keep(FallbackReason::OutputLimit));
     }
+    Ok(())
+}
+
+/// Line merging can concatenate competing insertions at the same boundary in
+/// side order. Such ordering must never select accepted bytes: a clean result
+/// must come out of both orders.
+fn run_both_ways(
+    request: &LensReconcileRequest,
+    lens: NativeLens,
+) -> Result<LensReconcileResult, Stop> {
     let input = request
         .try_as_execution_input()
-        .map_err(|e| FileMergeError::InvalidInput(e.to_string()))?;
-    let execute = |input| match lens {
-        NativeLens::Text => layrs_lens_text::reconcile_text(input),
-        NativeLens::Code => layrs_lens_code::reconcile_code(input),
+        .map_err(|e| Stop::Invalid(FileMergeError::InvalidInput(e.to_string())))?;
+    let execute = |input| {
+        let result = match lens {
+            NativeLens::Text => layrs_lens_text::reconcile_text(input),
+            NativeLens::Code => layrs_lens_code::reconcile_code(input),
+        };
+        match result.validate() {
+            Ok(()) => Ok(result),
+            Err(e) => Err(Stop::Invalid(FileMergeError::InvalidOutput(e.to_string()))),
+        }
     };
-    let result = execute(input);
-    result
-        .validate()
-        .map_err(|e| FileMergeError::InvalidOutput(e.to_string()))?;
+    let result = execute(input)?;
     if result.status == LensReconcileResultStatus::Unsupported {
-        return fallback(
-            request,
-            policy,
-            FallbackReason::UnsupportedContent,
-            policy.unsupported,
-        );
+        return Err(Stop::Keep(FallbackReason::UnsupportedContent));
     }
     if result.status == LensReconcileResultStatus::AutoResolved {
         let reverse = execute(layrs_lens_sdk::LensReconcileInput {
@@ -280,85 +335,27 @@ pub fn reconcile_file(
             ours_label: input.theirs_label,
             theirs_label: input.ours_label,
             ..input
-        });
-        reverse
-            .validate()
-            .map_err(|e| FileMergeError::InvalidOutput(e.to_string()))?;
-        // Legacy line merging can concatenate competing insertions at the same
-        // boundary in side order. Such ordering must never select accepted bytes.
+        })?;
         if reverse.status != result.status || reverse.resolved != result.resolved {
-            return fallback(
-                request,
-                policy,
-                FallbackReason::OrderDependentOutput,
-                policy.unsupported,
-            );
+            return Err(Stop::Keep(FallbackReason::OrderDependentOutput));
         }
     }
-    let bytes = result
-        .resolved
-        .iter()
-        .chain(result.conflict.iter())
-        .map(|v| v.bytes.len())
-        .chain(
-            result
-                .blocks
-                .iter()
-                .flat_map(|b| [b.base.len(), b.ours.len(), b.theirs.len()]),
-        )
-        .chain(
-            result
-                .segments
-                .iter()
-                .map(|s| s.text.as_ref().map_or(0, String::len)),
-        )
-        .try_fold(0usize, usize::checked_add);
-    if result.blocks.len() > policy.limits.max_blocks
-        || result.segments.len() > policy.limits.max_segments
-        || bytes.is_none_or(|n| n > policy.limits.max_output_bytes)
-    {
-        return fallback(request, policy, FallbackReason::OutputLimit, policy.quota);
-    }
-    Ok(plan(request, policy, result))
+    Ok(result)
+}
+
+fn output_bytes(result: &LensReconcileResult) -> Option<usize> {
+    let contents = result.resolved.iter().chain(&result.conflict);
+    let blocks = result.blocks.iter();
+    let segments = result.segments.iter();
+    contents
+        .map(|content| content.bytes.len())
+        .chain(blocks.flat_map(|b| [b.base.len(), b.ours.len(), b.theirs.len()]))
+        .chain(segments.map(|s| s.text.as_ref().map_or(0, String::len)))
+        .try_fold(0usize, usize::checked_add)
 }
 
 fn same_value(a: &LensReconcileSideContract, b: &LensReconcileSideContract) -> bool {
     a.exists == b.exists && a.bytes == b.bytes
-}
-
-fn content(side: &LensReconcileSideContract) -> LensReconcileContent {
-    LensReconcileContent {
-        exists: side.exists,
-        bytes: side.bytes.clone(),
-    }
-}
-
-fn plan(
-    request: &LensReconcileRequest,
-    policy: FileMergePolicy,
-    result: LensReconcileResult,
-) -> FileMergePlan {
-    FileMergePlan {
-        request: request.clone(),
-        policy,
-        outcome: FileMergeOutcome::Semantic(result),
-    }
-}
-
-fn fallback(
-    request: &LensReconcileRequest,
-    policy: FileMergePolicy,
-    reason: FallbackReason,
-    action: FailureAction,
-) -> Result<FileMergePlan, FileMergeError> {
-    match action {
-        FailureAction::Reject => Err(FileMergeError::Rejected(reason)),
-        FailureAction::StructuralFallback => Ok(FileMergePlan {
-            request: request.clone(),
-            policy,
-            outcome: FileMergeOutcome::Structural(reason),
-        }),
-    }
 }
 
 #[cfg(test)]

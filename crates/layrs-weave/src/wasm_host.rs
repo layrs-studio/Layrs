@@ -571,21 +571,19 @@ impl WasmHost {
 /// process or a wrong pin tells nothing about the file.
 fn kept_whole(error: &WorkerError, policy: FileMergePolicy) -> Option<FallbackReason> {
     use FileMergeError::{InvalidOutput, Rejected};
-    let (reason, action) = match error {
+    let reason = match error {
         WorkerError::InputLimit
         | WorkerError::Reconciliation(Rejected(FallbackReason::InputLimit)) => {
-            (FallbackReason::InputLimit, policy.quota)
+            FallbackReason::InputLimit
         }
-        WorkerError::OutputLimit => (FallbackReason::OutputLimit, policy.quota),
-        WorkerError::FuelLimit | WorkerError::WasmGrowthLimit => {
-            (FallbackReason::ExecutionLimit, policy.quota)
-        }
+        WorkerError::OutputLimit => FallbackReason::OutputLimit,
+        WorkerError::FuelLimit | WorkerError::WasmGrowthLimit => FallbackReason::ExecutionLimit,
         WorkerError::LensFailure | WorkerError::Reconciliation(InvalidOutput(_)) => {
-            (FallbackReason::LensFailure, policy.unsupported)
+            FallbackReason::LensFailure
         }
         _ => return None,
     };
-    (action == FailureAction::StructuralFallback).then_some(reason)
+    (policy.action(reason) == FailureAction::StructuralFallback).then_some(reason)
 }
 
 #[derive(Serialize, Deserialize)]
