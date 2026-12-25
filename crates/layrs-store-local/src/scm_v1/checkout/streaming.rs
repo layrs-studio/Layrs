@@ -151,7 +151,7 @@ impl CheckoutReader {
     /// with no expectation meaningful; here every file read is itself checked
     /// stable (same inode, metadata and listing before/after), so a first pass
     /// exactly equal to `expected` proves the match and is accepted alone. Any
-    /// other result needs two equal passes as before.
+    /// other result needs two equal passes.
     pub fn capture_streaming_expecting(
         &self,
         limits: CheckoutLimits,
@@ -187,8 +187,8 @@ impl CheckoutReader {
 
     /// As `capture_streaming_expecting`, where `trust` may vouch for a regular
     /// file from its listing metadata alone (a change index, ADR 0025): such a
-    /// file is not opened. Every other file, listing and identity is checked
-    /// as before. Returns the listing metadata of each file actually hashed,
+    /// file is not opened. Every other file, listing and identity is checked.
+    /// Returns the listing metadata of each file actually hashed,
     /// observed before it was read, so the caller can record what it proved.
     pub fn capture_streaming_trusting(
         &self,

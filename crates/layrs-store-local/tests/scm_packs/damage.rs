@@ -62,7 +62,7 @@ fn a_corrupt_file_record_fails_its_chunk_but_not_its_metadata() {
     let (_lane, batch) = Lane::begin("record", &files);
     apply(&root.0, &batch);
     let pack = packs(&root.0).remove(0);
-    flip(&pack, 16 + 5 + 1);
+    flip(&pack, 12 + 5 + 1);
     let repository = NativeScmRepository::new(&root.0);
     let error = repository.get_chunk(files[0].chunks[0].id()).unwrap_err();
     assert!(matches!(error, StoreError::Corruption { .. }), "{error:?}");

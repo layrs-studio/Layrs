@@ -16,7 +16,7 @@
 //!
 //! The format, in order:
 //!
-//! 1. `LYRSPRJ1` and a format version.
+//! 1. `LYRSPRJ1`, which names this encoding.
 //! 2. The binding: the root Tree id, then the projection's own Tree id (as
 //!    `projection_tree_id` computes it; it differs from the root only when
 //!    the root holds what a checkout cannot represent, such as Tombstones).
@@ -44,14 +44,9 @@ use super::checkout::{CheckoutProjectionContent, CheckoutProjectionEntry};
 use super::derived_cache::{Access, Projections};
 use super::varint::{Reader, put_varint};
 use layrs_core::scm::{FileId, TreeId};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"LYRSPRJ1";
-const VERSION: u32 = 5;
-const DIRECTORY: &str = "projection-cache";
 /// Bound on what a corrupt file can make a reader allocate.
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ENTRIES: usize = layrs_core::scm::MAX_CHECKOUT_ENTRIES;
@@ -89,12 +84,6 @@ pub trait FileRefs: Sync {
 struct Decoding<'a> {
     refs: Option<&'a dyn FileRefs>,
     needs_refs: std::cell::Cell<bool>,
-}
-
-/// Where projections were kept as files before the derived cache database;
-/// removed when a projection is saved.
-fn legacy_directory(store_root: &Path) -> PathBuf {
-    store_root.join("metadata").join(DIRECTORY)
 }
 
 /// The cached projection of `root_tree`, if a value exists whose binding,
@@ -333,7 +322,7 @@ fn parse(
 ) -> Option<Parsed> {
     let _span = crate::perf::span("projection_cache.parse");
     let mut reader = Reader::new(body);
-    if reader.take(8)? != MAGIC || read_u32(&mut reader)? != VERSION {
+    if reader.take(8)? != MAGIC {
         return None;
     }
     if read_string(&mut reader)? != root_tree.as_str() {
@@ -714,7 +703,6 @@ fn record(
     }
     let mut body = Vec::with_capacity(96 + packs.len() * 32 + form.len());
     body.extend_from_slice(MAGIC);
-    body.extend_from_slice(&VERSION.to_le_bytes());
     put_string(&mut body, root_tree.as_str());
     put_string(&mut body, projection_tree.as_str());
     body.extend_from_slice(&(packs.len() as u32).to_le_bytes());
@@ -745,10 +733,6 @@ fn record(
     // within `KEPT` breaks neither rule.
     if complete || cache.count() > KEPT {
         prune(&cache, root_tree.as_str());
-    }
-    let legacy = legacy_directory(store_root);
-    if fs::symlink_metadata(&legacy).is_ok() {
-        let _ = fs::remove_dir_all(&legacy);
     }
     if quarantined_root {
         if let Ok(mut quarantined) = quarantine().lock() {
@@ -1032,6 +1016,7 @@ fn read_string<'a>(reader: &mut Reader<'a>) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn entries() -> Vec<CheckoutProjectionEntry> {
         let file = |path: &str, data: &[u8]| CheckoutProjectionEntry {
@@ -1469,7 +1454,7 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(load(&root, &tree(1), Some(&positions)), None);
         assert!(cache.get(tree(1).as_str(), MAX_BYTES).is_none());
-        // Values without positions read as before, with or without them.
+        // Values without positions are read with or without them.
         assert_eq!(
             load(&root, &tree(0), Some(&positions)),
             Some(projection.clone())

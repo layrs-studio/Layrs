@@ -534,7 +534,7 @@ pub(crate) fn finish_writer(connection: Connection, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Opens an existing database read-only. Missing files and foreign/legacy
+/// Opens an existing database read-only. Missing files and foreign
 /// databases are refused; this function never creates schema, directories, or
 /// WAL sidecars and never checkpoints. The caller must hold the store's read
 /// lock so no writer can appear between the WAL check and immutable open. A

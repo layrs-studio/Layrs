@@ -1,10 +1,10 @@
 //! The pack: one immutable image of many small records.
 //!
-//! A pack is a file `objects/packs/pack-<32 hex>.lp2`, written by one batch
+//! A pack is a file `objects/packs/pack-<32 hex>.pack`, written by one batch
 //! and published by one no-clobber rename, or, when small, the same image in
 //! a row of `cas_pack_inline`:
 //!
-//! 1. header: magic `LYRSPAK2`, version, reserved;
+//! 1. header: magic `LYRSPACK`, version;
 //! 2. blocks of records: at most 16 KiB of records each, a single record
 //!    larger than that has a block of its own. A block is `flags u8,
 //!    stored_len u32`, the stored bytes (a zstd frame, or the raw bytes when
@@ -41,9 +41,9 @@ use tree_delta::TreeDeltas;
 
 pub(super) mod tree_delta;
 
-pub(super) const PACK_SUFFIX: &str = ".lp2";
-const HEADER_MAGIC: &[u8; 8] = b"LYRSPAK2";
-const FOOTER_MAGIC: &[u8; 8] = b"LYRSP2EN";
+pub(super) const PACK_SUFFIX: &str = ".pack";
+const HEADER_MAGIC: &[u8; 8] = b"LYRSPACK";
+const FOOTER_MAGIC: &[u8; 8] = b"LYRSPEND";
 const VERSION: u32 = 4;
 /// Kind code of an Operation record.
 pub(crate) const OPERATION_KIND: u8 = 11;
@@ -111,7 +111,7 @@ pub(crate) fn is_history_code(code: u8) -> bool {
     code == OPERATION_KIND || code == OBSERVATION_KIND
 }
 
-pub(super) const HEADER_LEN: u64 = 16;
+pub(super) const HEADER_LEN: u64 = 8 + 4;
 /// index offset, index length, explicit count, file count, digest, magic.
 const FOOTER_LEN: u64 = 8 + 8 + 8 + 8 + 32 + 8;
 /// Records whose header and body fit in this many bytes share blocks.
@@ -2610,12 +2610,12 @@ mod tests {
     #[test]
     fn pack_names_are_strict() {
         assert!(valid_pack_name(OsStr::new(
-            "pack-0123456789abcdef0123456789abcdef.lp2"
+            "pack-0123456789abcdef0123456789abcdef.pack"
         )));
         assert!(!valid_pack_name(OsStr::new(
             "pack-0123456789abcdef0123456789abcdef.tmp"
         )));
-        assert!(!valid_pack_name(OsStr::new("pack-0123.lp2")));
+        assert!(!valid_pack_name(OsStr::new("pack-0123.pack")));
         assert!(valid_pack_name(&new_pack_name()));
     }
 }

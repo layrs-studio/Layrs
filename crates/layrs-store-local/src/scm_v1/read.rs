@@ -184,10 +184,10 @@ impl<'store> NativeScmReader<'store> {
     }
 
     /// A writer's reader: in a Store with an unreadable registered pack, its
-    /// answers are those of the readable packs, positive evidence only. "Not found" then means "not
-    /// proven", never "absent": a writer keeps or writes its own copy, and
-    /// a closure only the lost pack could prove fails its batch. A sound
-    /// catalog answers exactly as before.
+    /// answers are those of the readable packs, positive evidence only. "Not
+    /// found" then means "not proven", never "absent": a writer keeps or writes
+    /// its own copy, and a closure only the lost pack could prove fails its
+    /// batch. With every pack readable, it changes no answer.
     pub fn with_positive_evidence(mut self) -> Self {
         self.positive = true;
         self

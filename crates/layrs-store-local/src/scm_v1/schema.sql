@@ -62,7 +62,7 @@ CREATE TABLE layer_parents (
 -- objects/packs (0); a missing image is never read as a file.
 CREATE TABLE cas_packs (
     pack_seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE CHECK (length(name) = 41 AND name GLOB 'pack-*.lp2'),
+    name TEXT NOT NULL UNIQUE CHECK (length(name) = 42 AND name GLOB 'pack-*.pack'),
     index_digest BLOB NOT NULL CHECK (length(index_digest) = 32),
     entries INTEGER NOT NULL CHECK (entries >= 0),
     stored_inline INTEGER NOT NULL CHECK (stored_inline IN (0, 1))

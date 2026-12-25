@@ -54,7 +54,7 @@ pub fn read_pack(image: &[u8]) -> (Vec<PackBlock>, Vec<PackRecord>) {
     let metadata = &image[meta..meta + meta_len];
     let mut cursor = 0;
     let mut blocks = Vec::new();
-    let mut start = 16 + 5;
+    let mut start = 12 + 5;
     for _ in 0..varint(metadata, &mut cursor) {
         let flags = metadata[cursor];
         cursor += 1;

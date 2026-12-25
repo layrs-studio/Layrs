@@ -26,12 +26,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs, io,
-    path::{Path, PathBuf},
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const SCHEMA: &str = "layrs.change-index.v1";
-const DIRECTORY: &str = "change-index";
 /// Bound on what a corrupt or hostile file can make a capture allocate.
 const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
 /// NTFS and ReFS stamp times from the system clock (one tick is <= 16 ms).
@@ -309,26 +308,6 @@ impl<'a> ProjectionCursor<'a> {
 }
 
 impl ChangeIndex {
-    /// Where an index was kept before the derived cache database: still read
-    /// when the database has none, and removed once it is written there.
-    fn file(store_root: &Path, worktree_id: &WorktreeId) -> PathBuf {
-        let name: String = worktree_id
-            .as_str()
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        store_root
-            .join("metadata")
-            .join(DIRECTORY)
-            .join(format!("{name}.json"))
-    }
-
     /// Turns the mechanism on for a Worktree whose checkout is `checkout_root`
     /// (an empty index). Existing entries are kept.
     pub fn enable(
@@ -354,18 +333,12 @@ impl ChangeIndex {
     /// Whether an index exists for this Worktree (an unreadable cache
     /// database may hold one: it counts as existing, read as empty).
     pub fn is_enabled(store_root: &Path, worktree_id: &WorktreeId) -> bool {
-        match super::derived_cache::change_index_presence(store_root, worktree_id.as_str()) {
-            super::derived_cache::Presence::Present | super::derived_cache::Presence::Unknown => {
-                true
-            }
-            super::derived_cache::Presence::Missing => {
-                fs::symlink_metadata(Self::file(store_root, worktree_id)).is_ok_and(|m| m.is_file())
-            }
-        }
+        !matches!(
+            super::derived_cache::change_index_presence(store_root, worktree_id.as_str()),
+            super::derived_cache::Presence::Missing
+        )
     }
 
-    /// `None` when the mechanism is off for this Worktree. A damaged index is
-    /// returned empty, with the conservative margin: every file is read.
     /// Starts loading the index of `worktree_id` on a thread; the next
     /// `load` of that same index in this process takes it (waiting for it if
     /// needed) instead of reading it again. A `save` of it before then drops
@@ -381,6 +354,8 @@ impl ChangeIndex {
         }
     }
 
+    /// `None` when the mechanism is off for this Worktree. A damaged index is
+    /// returned empty, with the conservative margin: every file is read.
     pub fn load(store_root: &Path, worktree_id: &WorktreeId) -> Option<Self> {
         let early = prefetched().lock().ok().and_then(|mut slot| {
             slot.take_if(|(root, worktree, _)| root == store_root && worktree == worktree_id)
@@ -417,14 +392,7 @@ impl ChangeIndex {
             }
             // A damaged value: read as empty, and replaced by the next save.
             super::derived_cache::Stored::Malformed => None,
-            super::derived_cache::Stored::Missing => {
-                let path = Self::file(store_root, worktree_id);
-                let metadata = fs::symlink_metadata(&path).ok()?;
-                if !metadata.is_file() || metadata.len() > MAX_INDEX_BYTES {
-                    return Some(empty());
-                }
-                fs::read(&path).ok()
-            }
+            super::derived_cache::Stored::Missing => return None,
         };
         drop(read);
         let _decode = crate::perf::span("change_index.decode");
@@ -496,20 +464,12 @@ impl ChangeIndex {
                 &bytes,
             )?,
         }
-        let legacy = Self::file(store_root, &self.worktree_id);
-        if fs::symlink_metadata(&legacy).is_ok() {
-            let _ = fs::remove_file(&legacy);
-        }
         Ok(())
     }
 
-    pub fn remove(store_root: &Path, worktree_id: &WorktreeId) -> io::Result<()> {
+    pub fn remove(store_root: &Path, worktree_id: &WorktreeId) {
         super::derived_cache::change_index_delete(store_root, worktree_id.as_str());
         super::status_view::remove(store_root, worktree_id.as_str());
-        match fs::remove_file(Self::file(store_root, worktree_id)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        }
     }
 
     /// The stored bytes of an index (tests that damage them).
@@ -760,7 +720,7 @@ impl ChangeIndex {
         self.status_sections = None;
         self.entries.clear();
     }
-    /// An index read as empty (damaged, or in a former encoding) holds the
+    /// An index read as empty (damaged, or in another encoding) holds the
     /// conservative margin, which every later save would keep: a capture
     /// about to fill it asks the volume of `checkout_root` again.
     pub fn restore_margin(&mut self, checkout_root: &Path) {
@@ -786,9 +746,9 @@ impl ChangeIndex {
 /// entry's, the others from the entry's own). A flag (0x80) marks an entry
 /// written without its FileId, length and executable bit, which come from the
 /// bound projection; the flags byte precedes the FileId. A blake3 trailer
-/// covers it; a damaged file, or one in a former encoding, decodes to nothing
+/// covers it; a damaged index, or one in another encoding, decodes to nothing
 /// (read as empty).
-const BOUND_MAGIC: &[u8; 8] = b"LYRSIDX3";
+const BOUND_MAGIC: &[u8; 8] = b"LYRSIDX1";
 const FLAG_BOUND: u8 = 0x80;
 
 /// A decoded index file.
@@ -1167,7 +1127,7 @@ mod tests {
         }
     }
 
-    fn temp() -> PathBuf {
+    fn temp() -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!("layrs-change-index-{}", uuid_like()));
         fs::create_dir_all(path.join("metadata")).unwrap();
         path
@@ -1255,11 +1215,11 @@ mod tests {
             bytes.extend_from_slice(blake3::hash(damaged).as_bytes());
             assert!(decode_bound(&bytes).is_none());
         }
-        // So is an intact document in a former encoding.
-        let mut former = body.to_vec();
-        former[..BOUND_MAGIC.len()].copy_from_slice(b"LYRSIDX2");
-        former.extend_from_slice(blake3::hash(&former).as_bytes());
-        assert!(decode_bound(&former).is_none());
+        // So is an intact document in another encoding.
+        let mut other = body.to_vec();
+        other[..BOUND_MAGIC.len()].copy_from_slice(b"LYRSIDX0");
+        other.extend_from_slice(blake3::hash(&other).as_bytes());
+        assert!(decode_bound(&other).is_none());
         // A damaged binary index loads empty: every file is read.
         index.save(&store).unwrap();
         let mut bytes = ChangeIndex::stored_bytes(&store, &id);
@@ -1285,19 +1245,8 @@ mod tests {
         // Enabling again keeps the entries.
         ChangeIndex::enable(&store, &id, &store).unwrap();
         assert_eq!(ChangeIndex::load(&store, &id).unwrap().len(), 1);
-        ChangeIndex::remove(&store, &id).unwrap();
+        ChangeIndex::remove(&store, &id);
         assert!(ChangeIndex::load(&store, &id).is_none());
-        // An index kept as a file by an earlier version is still read, and
-        // moves to the database when saved again.
-        let legacy = ChangeIndex::file(&store, &id);
-        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        fs::write(&legacy, encode_bound(&index)).unwrap();
-        assert!(ChangeIndex::is_enabled(&store, &id));
-        let reloaded = ChangeIndex::load(&store, &id).unwrap();
-        assert_eq!(reloaded.entry("a.txt"), index.entry("a.txt"));
-        reloaded.save(&store).unwrap();
-        assert!(!legacy.exists());
-        assert_eq!(ChangeIndex::load(&store, &id).unwrap().len(), 1);
         let _ = fs::remove_dir_all(store);
     }
 

@@ -271,7 +271,7 @@ fn a_damaged_history_block_refuses_only_the_writes_that_need_it() {
         .find(|path| !known.contains(path))
         .unwrap();
     let mut image = fs::read(&pack).unwrap();
-    image[16 + 5 + 1] ^= 0x5a;
+    image[12 + 5 + 1] ^= 0x5a;
     fs::write(&pack, image).unwrap();
     forget_loaded_packs();
 

@@ -32,7 +32,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
-const MAGIC: &[u8; 8] = b"LYRSSV02";
+const MAGIC: &[u8; 8] = b"LYRSSV01";
 /// A view ends with the blake3 of every byte before it: the derived database is
 /// not synced, and a damaged view must be a miss, never a wrong proof.
 const CHECKSUM_LEN: usize = 32;

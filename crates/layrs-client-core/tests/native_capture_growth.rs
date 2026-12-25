@@ -19,16 +19,10 @@ fn payload(version: u64) -> Vec<u8> {
 fn tree_bytes(root: &Path) -> u64 {
     tree_bytes_except(root, &[])
 }
-/// Derived caches (ADR 0025 change index, projection cache), in their
-/// database (and the folders earlier versions used): rewritten when a racy
-/// entry gets a new proof time, so their size may change once; they are
-/// measured apart and must then stay stable.
-const DERIVED_CACHES: [&str; 4] = [
-    "change-index",
-    "projection-cache",
-    "derived.sqlite3",
-    "derived.sqlite3-journal",
-];
+/// The database of the derived caches (ADR 0025 change index, projection
+/// cache): rewritten when a racy entry gets a new proof time, so its size may
+/// change once; it is measured apart and must then stay stable.
+const DERIVED_CACHES: [&str; 2] = ["derived.sqlite3", "derived.sqlite3-journal"];
 fn tree_bytes_except(root: &Path, skipped: &[&str]) -> u64 {
     fs::read_dir(root)
         .unwrap()

@@ -20,7 +20,7 @@ a crash, and no byte is served without a check against its id.
 
 ```text
 FORMAT                     marker: magic, format, state, Store id
-objects/packs/pack-*.lp2   packs
+objects/packs/pack-*.pack  packs
 objects/<kind>/aa/bb/<id>  an object too large for a pack
 staging/                   files being written
 metadata/layrs.sqlite3     what changes, and the catalog of packs

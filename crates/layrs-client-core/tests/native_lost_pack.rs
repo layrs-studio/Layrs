@@ -69,7 +69,7 @@ fn lost_pack(loss: Loss) {
         fs::read_dir(store.join("objects").join("packs"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "lp2"))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "pack"))
             .collect()
     };
     fs::write(root.join("c.txt"), b"gamma\n").unwrap();

@@ -52,10 +52,7 @@ use std::{
 const FILE: &str = "derived.sqlite3";
 /// "LYRD": marks a database as this cache.
 const APPLICATION_ID: i64 = 0x4C59_5244;
-/// 2: values are zstd frames (one per value, with its content size). 3: a clock
-/// row gives projections their sequences; a database of version 2 is replaced,
-/// as any other cache's.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 1;
 const BUSY: Duration = Duration::from_secs(1);
 const CHANGE_INDEX_TABLE: &str =
     "CREATE TABLE change_index (worktree TEXT PRIMARY KEY NOT NULL, bytes BLOB NOT NULL)";

@@ -368,7 +368,7 @@ impl NativeWorkspace {
     /// Deletes a retired Room Worktree's change index (a cache).
     pub fn forget_change_index(&self, id: &str) -> Result<()> {
         let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;
-        layrs_store_local::scm_v1::change_index::ChangeIndex::remove(self.store_root(), &id)?;
+        layrs_store_local::scm_v1::change_index::ChangeIndex::remove(self.store_root(), &id);
         Ok(())
     }
 

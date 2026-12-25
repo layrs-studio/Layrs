@@ -13,12 +13,12 @@ pub const SCHEMA_VERSION: u32 = 4;
 
 /// BLAKE3 of [`SCHEMA_SQL`] exactly as embedded in the binary.
 pub const SCHEMA_CHECKSUM: &str =
-    "898d65929a76577b32cc9c8ecaa88f706a2b94eabb00ef080e781f72cc3fe798";
+    "1588717f0d7d621fdb7b8698925667ba89d6ee57c8f92d964bd1187481b50c8d";
 
 /// BLAKE3 fingerprint of ordered non-internal `sqlite_schema` rows produced
 /// by the baseline, including tables and explicit indexes.
 pub const SCHEMA_FINGERPRINT: &str =
-    "1682e937740578fbbb0bb7b08297801b43697242b4fbc0d15ebc749031dcec43";
+    "bd4dbb09a126513211633c9fcdb558656736b96dcfbafd675322605a6184c380";
 
 /// The statements that create a fresh database.
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
