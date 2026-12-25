@@ -64,14 +64,14 @@ impl PgPathPatchService {
                     total_bytes = total_bytes
                         .checked_add(descriptor.canonical_byte_len)
                         .ok_or_else(|| invalid("patch metadata size overflow"))?;
-                    if descriptor.kind != ObjectKind::Tree || total_bytes > 64 * 1024 * 1024 {
+                    if descriptor.kind != ObjectKind::Tree || total_bytes > MAX_OBJECT_BYTES {
                         return Err(invalid("invalid or oversized patch metadata"));
                     }
                     let tree: Tree = serde_json::from_slice(
                         &read_canonical_object(
                             self.repository.cas().as_ref(),
                             &descriptor,
-                            1024 * 1024,
+                            MAX_OBJECT_BYTES,
                         )
                         .await?,
                     )

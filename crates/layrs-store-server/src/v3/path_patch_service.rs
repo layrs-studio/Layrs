@@ -1,6 +1,7 @@
 //! Exact restricted publications use the ordinary atomic Sync commit/Gates.
 //! Internal preparation supplies all file bytes and reconstructs all changed
 //! Trees; clients can never nominate an arbitrary full Tree or privileged actor.
+use super::closure::MAX_OBJECT_BYTES;
 use super::*;
 use layrs_core::scm::{LayerHeadSet, ObjectId, RepositoryView, Step, Tree, TreeEntryTarget};
 use layrs_sync::v3::*;

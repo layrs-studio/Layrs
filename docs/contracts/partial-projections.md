@@ -111,7 +111,7 @@ All routes are under `/v3/spaces/:space`.
 
 | Route | Use |
 | --- | --- |
-| `POST /projection` | authorized Tree by pages (`layrs.projection-page.v1`), 100,000 entries and 64 MiB at most |
+| `POST /projection` | authorized Tree by pages (`layrs.projection-page.v1`), 100,000 entries at most and 64 MiB of folders read per page |
 | `POST /projection/access` | rights on 1 to 200 sorted paths (`layrs.projection-access.v1`): an observation, not a permission |
 | `POST /path-patches/scoped`, `GET …/:session`, `PUT …/files/:n/chunks/:n`, `POST …/finalize` | patch in blocks (`layrs.path-patch.v2`) |
 | `GET` and `POST /scoped-reviews`, `GET …/:review`, `POST …/actions`, `GET …/integration-status`, `POST …/integrate` | reviews limited to paths |

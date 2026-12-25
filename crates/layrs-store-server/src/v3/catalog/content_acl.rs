@@ -18,7 +18,7 @@ impl PgRootedFetchResolver {
         super::super::read_canonical_object(
             self.repository.cas().as_ref(),
             &descriptor,
-            1024 * 1024,
+            super::super::closure::MAX_OBJECT_BYTES,
         )
         .await
     }

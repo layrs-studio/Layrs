@@ -15,7 +15,7 @@ mod published_observations;
 mod webhook_drill;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
-use installation::{Account, Installation, api::Api, new_space};
+use installation::{Account, Installation, api::Api, new_space, rows_read};
 use layrs_core::scm::*;
 use layrs_server::v3::*;
 use layrs_store_server::v3::{
@@ -602,5 +602,80 @@ async fn a_short_path_history_page_over_large_trees_stays_within_its_limit() {
         assert_eq!(page.steps, [step.clone()]);
         cursor = page.next;
     }
+    server.close().await;
+}
+
+/// Listing goes on where the last page stopped, without the folders before it.
+#[tokio::test]
+#[ignore = "requires LAYRS_TEST_DATABASE_URL disposable PostgreSQL administrator endpoint"]
+async fn a_projection_page_reads_only_the_folders_it_lists_however_wide() {
+    let server = Installation::new("pages", &[]).await;
+    let repository = server.repository().await;
+    let facade = server.facade(&repository);
+    let alice = Account::new(&server.router(&repository), server.bootstrap().await);
+    let principal = facade.authenticate_bearer(alice.token()).await.unwrap();
+    let space = facade
+        .provision_space(&principal, new_space("team", "project", "Project"))
+        .await
+        .unwrap()
+        .space_id;
+    let bootstrap = facade.bootstrap(&principal, &space).await.unwrap();
+    let link = Symlink::new("target").unwrap();
+    let bytes = serde_jcs::to_vec(&link).unwrap();
+    let mut objects = vec![(ObjectKind::Symlink, link.id().to_string(), bytes)];
+    let mut tree = |entries: Vec<(String, TreeEntryTarget)>| {
+        let entries = entries.into_iter().map(|(name, target)| {
+            TreeEntry::new(RepoPathComponent::parse(name).unwrap(), target, false)
+        });
+        let tree = Tree::new(entries.collect()).unwrap();
+        let bytes = serde_jcs::to_vec(&tree).unwrap();
+        let length = bytes.len();
+        objects.push((ObjectKind::Tree, tree.id().to_string(), bytes));
+        (TreeEntryTarget::tree(tree.id().clone()), length)
+    };
+    let mut folders = vec![];
+    let mut paths = vec![];
+    for folder in ["first", "second", "third"] {
+        let name = |n| format!("{folder}-{n:04}-{}", "x".repeat(200));
+        let link = |n| (name(n), TreeEntryTarget::symlink(link.id().clone()));
+        let (target, length) = tree((0..3_400).map(link).collect());
+        assert!(length > 1024 * 1024);
+        folders.push((folder.to_owned(), target));
+        paths.push(folder.to_owned());
+        paths.extend((0..3_400).map(|n| format!("{folder}/{}", name(n))));
+    }
+    let (root, _) = tree(folders);
+    for (n, (kind, id, bytes)) in objects.into_iter().enumerate() {
+        let label = format!("page-{n}");
+        upload(&facade, &principal, &space, kind, &id, bytes, &label).await;
+    }
+    let head = Step::new(vec![], root.tree_id().unwrap().clone()).unwrap();
+    let publication = request(&bootstrap, &head, "pages", LayerMutationMode::Advance);
+    let published = facade.transact(&principal, publication).await.unwrap();
+    assert_eq!(published.receipt().status, ReceiptStatus::Applied);
+
+    let mut request = ProjectionPageRequest {
+        step_id: head.id().clone(),
+        expected_policy_set_id: bootstrap.current_policy_set_id.clone(),
+        expected_authorization_epoch: bootstrap.authorization_epoch,
+        cursor: None,
+        limit: 200,
+    };
+    let mut listed = vec![];
+    let mut read = vec![];
+    loop {
+        let before = rows_read(&server.pool, &["canonical_objects"]).await;
+        let page = facade.projection_page(&principal, &space, request.clone());
+        let page = page.await.unwrap();
+        read.push(rows_read(&server.pool, &["canonical_objects"]).await - before);
+        listed.extend(page.entries.iter().map(|entry| entry.path.to_string()));
+        request.cursor = page.next_cursor;
+        if request.cursor.is_none() {
+            break;
+        }
+    }
+    assert!(listed == paths, "{} entries listed", listed.len());
+    // The first page is in the first folder, the last one in the last folder.
+    assert_eq!(read.first(), read.last(), "{read:?}");
     server.close().await;
 }

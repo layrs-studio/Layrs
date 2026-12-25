@@ -56,20 +56,9 @@ impl PgV3Repository {
                 if let std::collections::btree_map::Entry::Vacant(slot) =
                     trees.entry(tree_id.clone())
                 {
-                    let tree: Tree = serde_json::from_slice(
-                        &self
-                            .projection_metadata(
-                                authority,
-                                tree_id.as_str(),
-                                ObjectKind::Tree,
-                                &mut bytes,
-                            )
-                            .await?,
-                    )
-                    .map_err(|_| V3StoreError::IdentityMismatch)?;
-                    if tree.id() != &tree_id {
-                        return Err(V3StoreError::IdentityMismatch);
-                    }
+                    let tree = self
+                        .projection_tree(authority, &tree_id, &mut bytes)
+                        .await?;
                     slot.insert(tree);
                 }
                 let entry = trees[&tree_id]

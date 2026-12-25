@@ -2,7 +2,7 @@
 //! subject cannot read any file. Pages are pinned to identity and policy epoch.
 use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use layrs_core::scm::{ObjectId, RepoPath, Step, StepId, Tree, TreeEntryTarget, TreeId};
+use layrs_core::scm::{ObjectId, RepoPath, Step, StepId, Tree, TreeEntry, TreeEntryTarget, TreeId};
 use layrs_sync::v3::{
     ObjectKind, ProjectionEntry, ProjectionPage, ProjectionPageRequest, ProjectionSchema,
 };
@@ -12,7 +12,8 @@ use sqlx::Row;
 mod access;
 
 const MAX_ENTRIES: u32 = 100_000;
-const MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Read for one page, as much as one Tree may take.
+const MAX_BYTES: u64 = super::closure::MAX_OBJECT_BYTES;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -25,6 +26,28 @@ struct Cursor {
     policy_set_id: ObjectId,
     authorization_epoch: u64,
     offset: u32,
+    /// The next entry of each open folder, from the root to the deepest one: a
+    /// page only reads the folders it lists from.
+    position: Vec<usize>,
+}
+
+/// A folder whose entries before `next` were sent, with all below them.
+struct OpenFolder {
+    path: String,
+    tree: Tree,
+    next: usize,
+}
+impl OpenFolder {
+    fn child(&self, entry: &TreeEntry) -> V3StoreResult<String> {
+        let path = match self.path.as_str() {
+            "" => entry.name().to_string(),
+            parent => format!("{parent}/{}", entry.name()),
+        };
+        if path.len() > 4096 || path.split('/').count() > 128 {
+            return Err(invalid());
+        }
+        Ok(path)
+    }
 }
 fn invalid() -> V3StoreError {
     V3StoreError::InvalidDescriptor("invalid projection page or cursor".into())
@@ -75,74 +98,48 @@ impl PgV3Repository {
         if step.id() != &request.step_id {
             return Err(V3StoreError::IdentityMismatch);
         }
-        let offset = decode_cursor(&request, principal, authority, step.root_tree_id())?;
-        let mut pending = vec![(
-            String::new(),
-            TreeEntryTarget::tree(step.root_tree_id().clone()),
-            false,
-        )];
-        let mut traversed = 0u32;
+        let (offset, position) = match decode_cursor(&request, principal, authority, &step)? {
+            Some(cursor) => (cursor.offset, cursor.position),
+            None => (0, vec![0]),
+        };
+        let mut open = self
+            .open_folders(authority, step.root_tree_id(), &position, &mut byte_count)
+            .await?;
         let mut entries: Vec<ProjectionEntry> = Vec::new();
-        let mut has_next = false;
-        while let Some((path, target, executable)) = pending.pop() {
-            if !path.is_empty() {
-                traversed = traversed.checked_add(1).ok_or_else(invalid)?;
-                if traversed > MAX_ENTRIES {
-                    return Err(V3StoreError::LimitExceeded {
-                        resource: "projection entries",
-                        limit: MAX_ENTRIES.into(),
-                    });
-                }
-                if traversed > offset {
-                    if entries.len() == usize::from(request.limit) {
-                        has_next = true;
-                        break;
-                    }
-                    entries.push(ProjectionEntry {
-                        path: RepoPath::parse(&path).map_err(|_| invalid())?,
-                        target: target.clone(),
-                        executable,
-                        content_readable: false,
-                        writable: false,
-                    });
-                }
+        while let Some(folder) = open.last_mut() {
+            let Some(entry) = folder.tree.entries().get(folder.next) else {
+                open.pop();
+                continue;
+            };
+            if entries.len() == usize::from(request.limit) {
+                break;
             }
+            if offset + entries.len() as u32 == MAX_ENTRIES {
+                return Err(V3StoreError::LimitExceeded {
+                    resource: "projection entries",
+                    limit: MAX_ENTRIES.into(),
+                });
+            }
+            let path = folder.child(entry)?;
+            let target = entry.target().clone();
+            entries.push(ProjectionEntry {
+                path: RepoPath::parse(&path).map_err(|_| invalid())?,
+                target: target.clone(),
+                executable: entry.executable(),
+                content_readable: false,
+                writable: false,
+            });
+            folder.next += 1;
             if let TreeEntryTarget::Tree { tree_id } = target {
-                if path.split('/').count() > 128 || path.len() > 4096 {
-                    return Err(invalid());
-                }
-                let tree: Tree = serde_json::from_slice(
-                    &self
-                        .projection_metadata(
-                            authority,
-                            tree_id.as_str(),
-                            ObjectKind::Tree,
-                            &mut byte_count,
-                        )
-                        .await?,
-                )
-                .map_err(|_| V3StoreError::IdentityMismatch)?;
-                if tree.id() != &tree_id {
-                    return Err(V3StoreError::IdentityMismatch);
-                }
-                for entry in tree.entries().iter().rev() {
-                    let child = if path.is_empty() {
-                        entry.name().to_string()
-                    } else {
-                        format!("{path}/{}", entry.name())
-                    };
-                    if child.len() > 4096 || child.split('/').count() > 128 {
-                        return Err(invalid());
-                    }
-                    pending.push((child, entry.target().clone(), entry.executable()));
-                    if pending.len() > MAX_ENTRIES as usize {
-                        return Err(invalid());
-                    }
-                }
+                let tree = self
+                    .projection_tree(authority, &tree_id, &mut byte_count)
+                    .await?;
+                open.push(OpenFolder {
+                    path,
+                    tree,
+                    next: 0,
+                });
             }
-        }
-        if traversed < offset {
-            return Err(invalid());
         }
         let paths = entries.iter().map(|entry| &entry.path);
         let grants = self.path_grants(principal, authority, &step, paths).await?;
@@ -167,7 +164,9 @@ impl PgV3Repository {
                 .authorize(&authority.check(principal, V3Action::ReadProjection))
                 .await?,
         )?;
-        let next_cursor = if has_next {
+        let next_cursor = if open.is_empty() {
+            None
+        } else {
             Some(
                 URL_SAFE_NO_PAD.encode(
                     serde_json::to_vec(&Cursor {
@@ -179,12 +178,11 @@ impl PgV3Repository {
                         policy_set_id: authority.policy_set_id.clone(),
                         authorization_epoch: authority.authorization_epoch,
                         offset: offset + entries.len() as u32,
+                        position: open.iter().map(|folder| folder.next).collect(),
                     })
                     .map_err(|_| invalid())?,
                 ),
             )
-        } else {
-            None
         };
         Ok(ProjectionPage {
             schema_version: ProjectionSchema::V1,
@@ -229,6 +227,48 @@ impl PgV3Repository {
             .collect())
     }
 
+    /// The folders at `position`, from the root to the deepest one.
+    async fn open_folders(
+        &self,
+        authority: &SpaceAuthority,
+        root: &TreeId,
+        position: &[usize],
+        bytes: &mut u64,
+    ) -> V3StoreResult<Vec<OpenFolder>> {
+        let mut open: Vec<OpenFolder> = Vec::with_capacity(position.len());
+        for &next in position {
+            let (path, tree_id) = match open.last() {
+                None => (String::new(), root.clone()),
+                // The entry before the next one is the folder open below.
+                Some(parent) => {
+                    let entry = parent.next.checked_sub(1);
+                    let entry = entry.and_then(|index| parent.tree.entries().get(index));
+                    let entry = entry.ok_or_else(invalid)?;
+                    let tree_id = entry.target().tree_id().ok_or_else(invalid)?;
+                    (parent.child(entry)?, tree_id.clone())
+                }
+            };
+            let tree = self.projection_tree(authority, &tree_id, bytes).await?;
+            open.push(OpenFolder { path, tree, next });
+        }
+        Ok(open)
+    }
+
+    async fn projection_tree(
+        &self,
+        authority: &SpaceAuthority,
+        id: &TreeId,
+        bytes: &mut u64,
+    ) -> V3StoreResult<Tree> {
+        let read = self.projection_metadata(authority, id.as_str(), ObjectKind::Tree, bytes);
+        let tree: Tree =
+            serde_json::from_slice(&read.await?).map_err(|_| V3StoreError::IdentityMismatch)?;
+        if tree.id() != id {
+            return Err(V3StoreError::IdentityMismatch);
+        }
+        Ok(tree)
+    }
+
     async fn projection_metadata(
         &self,
         authority: &SpaceAuthority,
@@ -250,7 +290,7 @@ impl PgV3Repository {
                 limit: MAX_BYTES,
             });
         }
-        read_canonical_object(self.cas().as_ref(), &descriptor, 1024 * 1024).await
+        read_canonical_object(self.cas().as_ref(), &descriptor, MAX_BYTES).await
     }
 }
 
@@ -258,10 +298,10 @@ fn decode_cursor(
     request: &ProjectionPageRequest,
     principal: &PrincipalContext,
     authority: &SpaceAuthority,
-    root: &TreeId,
-) -> V3StoreResult<u32> {
+    step: &Step,
+) -> V3StoreResult<Option<Cursor>> {
     let Some(encoded) = &request.cursor else {
-        return Ok(0);
+        return Ok(None);
     };
     if encoded.len() > 4096 {
         return Err(invalid());
@@ -272,13 +312,14 @@ fn decode_cursor(
     if cursor.principal_id != principal.principal_id
         || cursor.space_id != authority.space_id
         || cursor.step_id != request.step_id
-        || &cursor.root_tree_id != root
+        || &cursor.root_tree_id != step.root_tree_id()
         || cursor.policy_set_id != authority.policy_set_id
         || cursor.authorization_epoch != authority.authorization_epoch
         || cursor.offset == 0
         || cursor.offset > MAX_ENTRIES
+        || cursor.position.is_empty()
     {
         return Err(invalid());
     }
-    Ok(cursor.offset)
+    Ok(Some(cursor))
 }
