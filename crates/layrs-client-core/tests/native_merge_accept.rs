@@ -939,3 +939,27 @@ c
     );
     assert_eq!(repository.get_product(dangling.id()).unwrap(), None);
 }
+
+/// Every command that resolves a conflict finds it in this list.
+#[test]
+fn a_merge_with_many_conflicts_lists_them_all() {
+    const FILES: usize = 1_001;
+    let f = Fixture::new();
+    let w = f.workspace();
+    let write_all = |text: &str| {
+        for n in 0..FILES {
+            f.write(&format!("file-{n}"), format!("{text} {n}\n").as_bytes());
+        }
+        w.capture().unwrap();
+    };
+    write_all("base");
+    w.create_layer("topic").unwrap();
+    w.switch_layer("topic").unwrap();
+    write_all("topic");
+    w.switch_layer("main").unwrap();
+    write_all("main");
+    let preview = w.prepare_named_weave("topic", "main").unwrap();
+    let accepted = w.accept_merge(&preview).unwrap();
+    assert_eq!(accepted.conflict_ids.len(), FILES);
+    assert_eq!(w.layer_conflicts(&layer(&w)).unwrap().len(), FILES);
+}

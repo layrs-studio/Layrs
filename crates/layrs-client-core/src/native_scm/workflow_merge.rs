@@ -144,7 +144,7 @@ impl NativeWorkspace {
         self.named_weave(source, target, Some(false))
     }
     /// `capture`: Some(true) captures first, Some(false) requires a clean
-    /// folder, None trusts a capture the caller just made.
+    /// folder, None does neither.
     fn named_weave(
         &self,
         source: &str,
@@ -270,7 +270,8 @@ impl NativeWorkspace {
             ),
         }
     }
-    /// Bounded immutable conflict documents rooted in the selected Layer.
+    /// The conflict documents of the selected Layer, as many as one merge may
+    /// make: each is resolved by the ids found here.
     pub fn layer_conflicts(&self, layer: &LayerId) -> Result<Vec<serde_json::Value>> {
         let state = self.state()?;
         let heads = layer_heads(&state, layer)?;
@@ -288,6 +289,7 @@ impl NativeWorkspace {
         let mut result = vec![];
         let mut bytes = 0usize;
         let mut entries = 0usize;
+        let most = GraphMergeLimits::default();
         for head in heads {
             admitted(&StoreObjectId::Step(head.clone()))?;
             pending.push((
@@ -300,10 +302,7 @@ impl NativeWorkspace {
             ));
         }
         while let Some((id, depth)) = pending.pop() {
-            if depth > 128
-                || visited.len() > layrs_core::scm::MAX_CHECKOUT_ENTRIES
-                || entries > layrs_core::scm::MAX_CHECKOUT_ENTRIES
-            {
+            if depth > 128 || visited.len() > layrs_core::scm::MAX_CHECKOUT_ENTRIES {
                 return Err(NativeClientError::InvalidState("conflict traversal limit"));
             }
             if !visited.insert(id.clone()) {
@@ -328,8 +327,10 @@ impl NativeWorkspace {
                             .get_conflict(conflict_id)?
                             .ok_or(NativeClientError::Missing("Conflict"))?;
                         bytes = bytes.saturating_add(conflict.canonical_json().len());
-                        if bytes > 4 * 1024 * 1024 || conflicts.len() > 1000 {
-                            return Err(NativeClientError::InvalidState("conflict display limit"));
+                        if bytes > most.max_output_bytes || conflicts.len() > most.max_paths {
+                            return Err(NativeClientError::InvalidState(
+                                "this Layer holds more conflicts than one merge may make",
+                            ));
                         }
                         result.push(serde_json::json!({"conflictId":conflict_id,"document":serde_json::from_slice::<serde_json::Value>(conflict.canonical_json()).map_err(|_|NativeClientError::InvalidState("invalid Conflict JSON"))?}));
                     }
