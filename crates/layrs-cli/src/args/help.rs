@@ -8,7 +8,17 @@ Commands:
     Capture the folder as a Step. Unchanged files are recognised from their
     size and dates, like git; --full reads every file (after a tool that
     rewrites files keeping their size and dates).
-  layrs room list
+  layrs room new NAME [--dir PATH] [--virtual | --physical]
+    Create a Room (a working folder with a Layer of its own) at this folder's
+    current Step, captured first. NAME below may be omitted inside a Room.
+  layrs room list | path NAME | status [NAME]
+  layrs room step [NAME]
+    Capture the Room's files as a Step of its Layer.
+  layrs room merge [NAME] [--into LAYER] [--preview] [--capture]
+    Merge the Room's last captured Step into the Layer it came from, or LAYER;
+    --capture captures its files first.
+  layrs room drop [NAME] [--force] [--full] [--discard-ignored]
+    Capture the Room, then delete its folder; its Layer and history stay.
   layrs room location [set DIR | reset] [--global]
     Show or choose where new Rooms go: --dir wins, then this project's choice,
     then your choice for every project (--global, one subfolder per project),

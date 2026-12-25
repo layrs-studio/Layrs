@@ -1,5 +1,5 @@
 //! `layrs room` (ADR 0025). `loom` is an alias; `worktree` keeps the historical
-//! subcommands. Room-only subcommands: new, list, path.
+//! subcommands (list, create, open, resume), which a Room accepts too.
 use super::{
     CliCommand, CliParseError, take_bool_flag, take_required_positional, take_string_option,
     worktree,

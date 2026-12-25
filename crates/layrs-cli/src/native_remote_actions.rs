@@ -315,7 +315,7 @@ fn number<T: std::str::FromStr>(text: &str, refusal: &str) -> Result<T, CliError
 }
 
 fn json_file(path: &str) -> Result<serde_json::Value, CliError> {
-    let bytes = read_bounded(path, 256 * 1024, "review request exceeds 256 KiB")?;
+    let bytes = read_bounded(path, 256 * 1024, "request file exceeds 256 KiB")?;
     serde_json::from_slice(&bytes).map_err(error)
 }
 /// `action` with the fields of a `kind` request, which never names its action.

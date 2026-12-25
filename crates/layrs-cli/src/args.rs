@@ -316,7 +316,7 @@ where
             [action, id] if action == "show" => CliCommand::MarkerShow { id: id.clone() },
             _ => {
                 return Err(CliParseError::new(
-                    "usage: layrs marker create NAME | hide MARKER_ID",
+                    "usage: layrs marker create NAME | hide MARKER_ID | show MARKER_ID",
                 ));
             }
         },
