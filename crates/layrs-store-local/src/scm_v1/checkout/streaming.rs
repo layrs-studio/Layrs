@@ -214,7 +214,13 @@ impl CheckoutReader {
             progress,
             self.directory.try_clone()?,
             self.root.clone(),
-        )?;
+        )
+        .map_err(|error| match error.kind() {
+            // Listed, then gone before it was read: the next pass sees it gone,
+            // or finds the folder itself gone.
+            io::ErrorKind::NotFound => unstable(),
+            _ => error,
+        })?;
         let _validate_span = crate::perf::span("scan.validate");
         // A pass equal to the expected projection (read from an admitted Step,
         // where it was validated) is representable; any other is validated: its

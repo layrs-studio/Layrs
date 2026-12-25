@@ -68,6 +68,35 @@ fn streaming_scan_rejects_continuous_changes_and_checks_limits_before_content() 
             .is_err()
     );
 }
+
+/// What is deleted between its listing and its reading only costs another pass.
+#[cfg(unix)]
+#[test]
+fn a_link_deleted_during_a_capture_is_left_out_of_it() {
+    let root = TestRoot::created("deleted-link");
+    fs::write(root.0.join("a"), b"kept").unwrap();
+    std::os::unix::fs::symlink("a", root.0.join("link")).unwrap();
+    let mut calls = 0;
+    // Once before the pass, then before each listed entry.
+    let mut delete_link_once_listed = || {
+        calls += 1;
+        match calls {
+            2 => fs::remove_file(root.0.join("link")),
+            _ => Ok(()),
+        }
+    };
+    let (entries, _) = CheckoutReader::open(&root.0, None)
+        .unwrap()
+        .capture_streaming(
+            limits(),
+            &BTreeSet::new(),
+            &mut |_| Ok(()),
+            &mut delete_link_once_listed,
+        )
+        .unwrap();
+    assert_eq!(entries, projected(&root.0, &["a"]));
+}
+
 #[test]
 fn a_capture_names_each_file_by_its_content_and_keeps_tracked_ignored_paths() {
     let root = TestRoot::created("scan");
