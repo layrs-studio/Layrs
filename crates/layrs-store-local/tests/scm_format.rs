@@ -2,15 +2,16 @@ use std::fs;
 use std::path::Path;
 
 use layrs_core::scm::StoreId;
+use layrs_store_local::scm_v1::worktree_audit::audit_worktree_store;
 use layrs_store_local::scm_v1::{
     FormatMarker, FormatState, FsckOptions, NativeRecovery, NativeStoreInspection,
-    NativeStoreLayout, compaction::compact_metadata, fsck_existing, init, inspect,
-    maintain_explicit, open, open_audit, open_exclusive, other_format_message,
+    NativeStoreLayout, fsck_existing, init, inspect, maintain_explicit, open, open_audit,
+    open_exclusive, other_format_message,
 };
 use rusqlite::Connection;
 
 mod common;
-use common::{Snapshot, assert_snapshot_eq, cleanup, snapshot, unique_root};
+use common::{Snapshot, TestRoot, assert_snapshot_eq, cleanup, snapshot, unique_root};
 
 #[test]
 fn missing_inspection_and_open_are_strictly_read_only() {
@@ -225,7 +226,8 @@ fn initializing_resume_never_replaces_a_partial_final_database() {
 /// entry point before any change, with what it is and the way out.
 #[test]
 fn a_store_of_another_format_is_refused_everywhere_without_mutation() {
-    let root = unique_root("other-format");
+    let checkout = TestRoot::created("other-format");
+    let root = checkout.0.join(".layrs");
     drop(init(&root, store_id("other-format")).unwrap());
     let marker = fs::read_to_string(root.join("FORMAT")).unwrap();
     for version in [2, 7, 9] {
@@ -259,7 +261,10 @@ fn a_store_of_another_format_is_refused_everywhere_without_mutation() {
                 open_exclusive(&root).unwrap_err().to_string(),
             ),
             ("maintain", maintain_explicit(&root).unwrap_err()),
-            ("compact", compact_metadata(&root).unwrap_err().to_string()),
+            (
+                "worktree audit",
+                audit_worktree_store(&checkout.0).err().unwrap().to_string(),
+            ),
             ("fsck", fsck.findings[0].message.clone()),
         ] {
             assert!(
@@ -270,7 +275,6 @@ fn a_store_of_another_format_is_refused_everywhere_without_mutation() {
         assert!(other_format_message(version).contains(&format!("format {version}")));
         assert_snapshot_eq(&snapshot(&root), &before);
     }
-    cleanup(&root);
 }
 
 /// Files without a marker are never taken for a Store, whatever they are.

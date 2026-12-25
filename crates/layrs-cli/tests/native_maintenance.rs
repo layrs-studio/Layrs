@@ -74,7 +74,12 @@ fn secondary_compaction_and_resume_preserve_both_private_views_and_pending_edits
         CompactionFaultPoint::JournalDurable,
         CompactionFaultPoint::DatabasePublished,
     ] {
-        assert!(compact_metadata_with_faults(primary.store_root(), &InterruptAt(point)).is_err());
+        let audit = NativeWorkspace::audit_worktree_store(&primary_root).unwrap();
+        assert!(
+            audit
+                .compact_metadata_with_faults(&InterruptAt(point))
+                .is_err()
+        );
         run(&secondary_root, &["status"], false);
         let resumed = run(&nested, &["compact", "--resume"], true);
         assert_eq!(resumed["storeId"], before_primary["worktree"]["storeId"]);
@@ -155,7 +160,8 @@ fn cli_compacts_from_nested_checkout_and_resumes_a_fenced_store_without_losing_h
             .join("before.sqlite3")
             .is_file()
     );
-    assert!(compact_metadata_with_faults(workspace.store_root(), &Interrupt).is_err());
+    let audit = NativeWorkspace::audit_worktree_store(&fixture.0).unwrap();
+    assert!(audit.compact_metadata_with_faults(&Interrupt).is_err());
     run(&fixture.0, &["status"], false);
     run(&nested, &["compact", "--resume"], true);
     let reopened = NativeWorkspace::open(&fixture.0).unwrap();

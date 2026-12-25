@@ -1,7 +1,7 @@
 mod temp_dir;
 
 use layrs_client_core::native_scm::*;
-use layrs_store_local::scm_v1::{self, compaction::*, NativeScmReader};
+use layrs_store_local::scm_v1::{self, NativeScmReader};
 use std::fs;
 use temp_dir::TempDir;
 #[test]
@@ -26,7 +26,8 @@ fn compaction_retains_historical_targets_operations_views_dirty_state_and_observ
         .observation_projection(state.space.id(), None)
         .unwrap();
     drop(reader);
-    let report = compact_metadata(w.store_root()).unwrap();
+    let audit = NativeWorkspace::audit_worktree_store(&f.0).unwrap();
+    let report = audit.compact_metadata().unwrap();
     assert!(!report.history_deleted);
     let reopened = NativeWorkspace::open(&f.0).unwrap();
     assert_eq!(
@@ -97,7 +98,8 @@ fn unfinished_recovery_in_store_refuses_compaction_without_changing_metadata() {
         path
     };
     let before = fs::read(&path).unwrap();
-    let error = compact_metadata(w.store_root()).unwrap_err();
+    let audit = NativeWorkspace::audit_worktree_store(&f.0).unwrap();
+    let error = audit.compact_metadata().unwrap_err();
     assert!(error.to_string().contains("recovery"));
     assert_eq!(fs::read(path).unwrap(), before);
     assert!(!w

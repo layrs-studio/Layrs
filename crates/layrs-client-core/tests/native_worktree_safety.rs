@@ -673,13 +673,14 @@ fn secondary_audit_resolves_registered_identity_across_compaction_fence() {
         let primary = fixture.primary();
         let secondary = fixture.secondary(&primary);
         let root = secondary.checkout_root().unwrap();
-        assert!(
-            compact_metadata_with_faults(primary.store_root(), &StopCompaction(point)).is_err()
-        );
+        let audit = NativeWorkspace::audit_worktree_store(&root).unwrap();
+        assert!(audit
+            .compact_metadata_with_faults(&StopCompaction(point))
+            .is_err());
         assert!(NativeWorkspace::open(&root).is_err());
         let store_root = NativeWorkspace::resolve_store_for_audit(&root).unwrap();
         assert_eq!(store_root, primary.store_root());
-        resume_metadata_compaction(&store_root).unwrap();
+        audit.resume_metadata_compaction().unwrap();
         assert_eq!(
             NativeWorkspace::open(root).unwrap().worktree_id(),
             secondary.worktree_id()

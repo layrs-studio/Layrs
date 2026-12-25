@@ -4,6 +4,7 @@
 mod database;
 mod journal;
 
+use super::worktree_audit::AuditedWorktreeStore;
 use super::{NativeStoreInspection, inspect, sqlite};
 use crate::{
     layout::sync_directory,
@@ -45,42 +46,23 @@ pub enum CompactionFaultPoint {
 pub trait CompactionFaults {
     fn check(&self, point: CompactionFaultPoint) -> CompactionResult<()>;
 }
-struct NoFaults;
+pub(super) struct NoFaults;
 impl CompactionFaults for NoFaults {
     fn check(&self, _: CompactionFaultPoint) -> CompactionResult<()> {
         Ok(())
     }
 }
 
-pub fn compact_metadata(root: impl AsRef<Path>) -> CompactionResult<MetadataCompactionReport> {
-    compact_metadata_with_faults(root, &NoFaults)
-}
-
-/// Operator-triggered physical maintenance; refuses unfinished recovery in any
-/// Worktree. Backup files remain available and are never automatically deleted.
-pub fn compact_metadata_with_faults(
-    root: impl AsRef<Path>,
+/// Operator-triggered physical maintenance of the Store `audit` identified;
+/// refuses unfinished recovery in any Worktree. Backup files remain available
+/// and are never automatically deleted.
+pub(super) fn compact(
+    audit: &AuditedWorktreeStore,
     faults: &dyn CompactionFaults,
 ) -> CompactionResult<MetadataCompactionReport> {
-    compact_metadata_impl(root.as_ref(), faults, None)
-}
-
-pub(crate) fn compact_metadata_audited(
-    audit: &super::worktree_audit::AuditedWorktreeStore,
-) -> CompactionResult<MetadataCompactionReport> {
-    compact_metadata_impl(audit.store_root(), &NoFaults, Some(audit))
-}
-
-fn compact_metadata_impl(
-    root: &Path,
-    faults: &dyn CompactionFaults,
-    audit: Option<&super::worktree_audit::AuditedWorktreeStore>,
-) -> CompactionResult<MetadataCompactionReport> {
-    let store = super::open_exclusive(root)?;
+    let store = super::open_exclusive(audit.store_root())?;
     let layout = store.layout();
-    if let Some(audit) = audit {
-        audit.validate(layout, store.store_id())?;
-    }
+    audit.validate(layout, store.store_id())?;
     database::require_empty_sidecars(layout.sqlite_path())?;
     let before_hash = journal::file_hash(layout.sqlite_path())?;
     let source = sqlite::open_read_only(layout.sqlite_path(), Duration::from_secs(2))?;
@@ -122,9 +104,7 @@ fn compact_metadata_impl(
         restart_history_traversal: false,
     };
     faults.check(CompactionFaultPoint::CandidateReady)?;
-    if let Some(audit) = audit {
-        audit.validate(layout, store.store_id())?;
-    }
+    audit.validate(layout, store.store_id())?;
     let record = journal::Journal {
         report,
         before_hash,
@@ -137,23 +117,8 @@ fn compact_metadata_impl(
 
 /// Resumes a journaled physical replacement. An altered database, backup or
 /// candidate is refused; this API never guesses which logical state is correct.
-pub fn resume_metadata_compaction(
-    root: impl AsRef<Path>,
-) -> CompactionResult<MetadataCompactionReport> {
-    resume_metadata_compaction_impl(root.as_ref(), None)
-}
-
-pub(crate) fn resume_metadata_compaction_audited(
-    audit: &super::worktree_audit::AuditedWorktreeStore,
-) -> CompactionResult<MetadataCompactionReport> {
-    resume_metadata_compaction_impl(audit.store_root(), Some(audit))
-}
-
-fn resume_metadata_compaction_impl(
-    root: &Path,
-    audit: Option<&super::worktree_audit::AuditedWorktreeStore>,
-) -> CompactionResult<MetadataCompactionReport> {
-    let initial = inspect(root)?;
+pub(super) fn resume(audit: &AuditedWorktreeStore) -> CompactionResult<MetadataCompactionReport> {
+    let initial = inspect(audit.store_root())?;
     let (layout, id) = match initial {
         NativeStoreInspection::NativeReady { layout, marker } => {
             (layout, marker.store_id().clone())
@@ -161,9 +126,7 @@ fn resume_metadata_compaction_impl(
         _ => return Err("compaction requires a Ready native Store".into()),
     };
     let _lock = StoreLock::acquire_existing(layout.lock_path(), SessionMode::Exclusive)?;
-    if let Some(audit) = audit {
-        audit.validate(&layout, &id)?;
-    }
+    audit.validate(&layout, &id)?;
     match inspect(layout.root())? {
         NativeStoreInspection::NativeReady { marker, .. } if marker.store_id() == &id => (),
         _ => return Err("compaction Store identity changed".into()),
@@ -183,16 +146,14 @@ fn finish(
     layout: &super::NativeStoreLayout,
     record: &journal::Journal,
     faults: &dyn CompactionFaults,
-    audit: Option<&super::worktree_audit::AuditedWorktreeStore>,
+    audit: &AuditedWorktreeStore,
     checked: bool,
 ) -> CompactionResult<MetadataCompactionReport> {
     let verify_rows = |path: &Path| match checked {
         true => Ok(()),
         false => database::verify(path, &record.report),
     };
-    if let Some(audit) = audit {
-        audit.validate(layout, &record.report.store_id)?;
-    }
+    audit.validate(layout, &record.report.store_id)?;
     journal::validate(layout, record)?;
     let backup = record.report.backup_directory.join("before.sqlite3");
     verify_rows(&backup)?;
@@ -211,18 +172,14 @@ fn finish(
         return Err("compaction live database changed; preserve backup and journal".into());
     }
     faults.check(CompactionFaultPoint::DatabasePublished)?;
-    if let Some(audit) = audit {
-        audit.validate(layout, &record.report.store_id)?;
-    }
+    audit.validate(layout, &record.report.store_id)?;
     if journal::file_hash(layout.sqlite_path())? != record.after_hash {
         return Err("compaction published database differs".into());
     }
     verify_rows(layout.sqlite_path())?;
     journal::complete(layout, record)?;
     faults.check(CompactionFaultPoint::CompletionDurable)?;
-    if let Some(audit) = audit {
-        audit.validate(layout, &record.report.store_id)?;
-    }
+    audit.validate(layout, &record.report.store_id)?;
     fs::remove_file(layout.metadata_dir().join(ACTIVE))?;
     sync_directory(layout.metadata_dir())?;
     Ok(record.report.clone())

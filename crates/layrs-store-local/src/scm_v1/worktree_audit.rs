@@ -1,5 +1,6 @@
 //! Checkout-to-Store resolution that remains usable during physical maintenance
 //! or damaged selected Views. Identity records are still mandatory evidence.
+use super::compaction::{self, CompactionResult, MetadataCompactionReport};
 use super::{
     NativeStoreAudit, NativeStoreInspection, checkout::CheckoutReader, entity_tables::WORKTREES,
     inspect, sqlite, worktrees,
@@ -29,15 +30,19 @@ impl AuditedWorktreeStore {
     pub fn store_root(&self) -> &Path {
         &self.store_root
     }
-    pub fn compact_metadata(
-        &self,
-    ) -> super::compaction::CompactionResult<super::compaction::MetadataCompactionReport> {
-        super::compaction::compact_metadata_audited(self)
+    pub fn compact_metadata(&self) -> CompactionResult<MetadataCompactionReport> {
+        compaction::compact(self, &compaction::NoFaults)
     }
-    pub fn resume_metadata_compaction(
+    /// Test support: `compact_metadata`, stopped or altered at a fault point.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn compact_metadata_with_faults(
         &self,
-    ) -> super::compaction::CompactionResult<super::compaction::MetadataCompactionReport> {
-        super::compaction::resume_metadata_compaction_audited(self)
+        faults: &dyn compaction::CompactionFaults,
+    ) -> CompactionResult<MetadataCompactionReport> {
+        compaction::compact(self, faults)
+    }
+    pub fn resume_metadata_compaction(&self) -> CompactionResult<MetadataCompactionReport> {
+        compaction::resume(self)
     }
     pub(crate) fn validate(
         &self,

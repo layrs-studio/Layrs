@@ -165,7 +165,9 @@ fn a_plan_that_brings_nothing_in_is_the_last_one() {
 fn the_store_may_be_compacted_between_the_plans_of_a_publication() {
     let compact = |workspace: &NativeWorkspace, server: &Server, _: &Request| {
         if server.held.len() == 5 {
-            scm_v1::compaction::compact_metadata(workspace.store_root()).unwrap();
+            let root = workspace.checkout_root().unwrap();
+            let audit = NativeWorkspace::audit_worktree_store(root).unwrap();
+            audit.compact_metadata().unwrap();
             scm_v1::maintain_explicit(workspace.store_root()).unwrap();
         }
         None
