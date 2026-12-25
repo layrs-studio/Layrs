@@ -317,7 +317,10 @@ fn inspect_local(root: &Path) -> std::result::Result<Option<LocalInspection>, &'
         }
         Ok(_) => {}
     }
-    let workspace = NativeWorkspace::open(&root).map_err(|_| "invalidLayrsStore")?;
+    let workspace = NativeWorkspace::open(&root).map_err(|_| match checkout_kind(&root) {
+        Ok("projection") => "projection",
+        _ => "invalidLayrsStore",
+    })?;
     let state = workspace.state().map_err(|_| "invalidLayrsStore")?;
     if state.view.space_id() != state.space.id()
         || state
@@ -372,6 +375,8 @@ fn reparse(metadata: &std::fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use layrs_core::projection::ProjectionSelection;
+    use layrs_store_local::projection::ProjectionStore;
 
     #[test]
     fn inspect_secondary_worktree_uses_validated_locator_and_shared_binding() {
@@ -427,6 +432,29 @@ mod tests {
             Err("invalidLayrsStore")
         ));
         drop((inspected, secondary, primary));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn a_partial_checkout_is_not_an_invalid_store() {
+        let root = std::env::temp_dir().join(format!("layrs-destination-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let hash = |n: u8| format!("blake3:{n:064x}");
+        let identity = serde_json::from_value(serde_json::json!({
+            "storeId": "store:destination", "worktreeId": "worktree:destination",
+            "spaceId": "space:destination", "origin": "https://example.invalid",
+            "principalId": "principal:alice"
+        }))
+        .unwrap();
+        let snapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": "layrs.projection-snapshot.v1", "baseStepId": hash(1),
+            "baseRootTreeId": hash(2), "observedPolicySetId": hash(3),
+            "observedAuthorizationEpoch": 1, "pathSemantics": "portable_windows",
+            "entries": []
+        }))
+        .unwrap();
+        ProjectionStore::create_selected(&root, identity, snapshot, ProjectionSelection::All)
+            .unwrap();
+        assert!(matches!(inspect_local(&root), Err("projection")));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
