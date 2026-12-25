@@ -81,17 +81,13 @@ impl NativeRemote {
             ));
         }
         let (client, key) = binding(identity, &capture.digest, layer, intent)?;
+        let check = |identity: &ProjectionIdentity, receipt: &ScopedPathPatchReceipt| {
+            let digest = &capture.digest;
+            validate_receipt(identity, receipt, &client, &key, intent, digest, layer)
+        };
         if let Some((identity, done)) = completed {
-            let receipt: ScopedPathPatchReceipt = serde_json::from_slice(&done.receipt_bytes)?;
-            validate_receipt(
-                &identity,
-                &receipt,
-                &client,
-                &key,
-                intent,
-                &capture.digest,
-                layer,
-            )?;
+            let receipt = serde_json::from_slice(&done.receipt_bytes)?;
+            check(&identity, &receipt)?;
             return Ok(ScopedProjectionPublicationOutcome {
                 receipt,
                 projection: done.projection,
@@ -131,36 +127,18 @@ impl NativeRemote {
             Some(bytes) => serde_json::from_slice(bytes)?,
             None => {
                 self.require_owner(store)?;
-                let receipt = self.submit_scoped_projection(store, sequence, &request)?;
-                validate_receipt(
-                    store.identity(),
-                    &receipt,
-                    &client,
-                    &key,
-                    intent,
-                    &capture.digest,
-                    layer,
-                )?;
-                if receipt.request_digest != request.request_digest {
-                    return Err(NativeRemoteError::Invalid("scoped receipt digest mismatch"));
-                }
-                store
-                    .record_publication_receipt(sequence, &serde_jcs::to_vec(&receipt)?)
-                    .map_err(local)?;
-                receipt
+                self.submit_scoped_projection(store, sequence, &request)?
             }
         };
-        validate_receipt(
-            store.identity(),
-            &receipt,
-            &client,
-            &key,
-            intent,
-            &capture.digest,
-            layer,
-        )?;
+        check(store.identity(), &receipt)?;
         if receipt.request_digest != request.request_digest {
-            return Err(NativeRemoteError::Invalid("saved scoped receipt mismatch"));
+            return Err(NativeRemoteError::Invalid("scoped receipt digest mismatch"));
+        }
+        let receipt_bytes = serde_jcs::to_vec(&receipt)?;
+        if pending.receipt_bytes.is_none() {
+            store
+                .record_publication_receipt(sequence, &receipt_bytes)
+                .map_err(local)?;
         }
         let next = if receipt.receipt.status == ReceiptStatus::Rejected
             || intent == ScopedPathPatchIntent::Candidate
@@ -187,7 +165,7 @@ impl NativeRemote {
             }
         };
         let projection = store
-            .finish_publication(sequence, &serde_jcs::to_vec(&receipt)?, next.as_ref())
+            .finish_publication(sequence, &receipt_bytes, next.as_ref())
             .map_err(local)?;
         Ok(ScopedProjectionPublicationOutcome {
             receipt,

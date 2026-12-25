@@ -200,10 +200,6 @@ fn store_cache(workspace: &NativeWorkspace, cache: &ProjectLensCache) -> RemoteR
 impl NativeRemote {
     pub(super) fn sync_project_lenses(&self, workspace: &NativeWorkspace) -> RemoteResult<()> {
         let binding = self.binding(workspace)?;
-        if binding.origin != self.origin().trim_end_matches('/') && binding.origin != self.origin()
-        {
-            return Err(NativeRemoteError::Invalid("Lens cache origin mismatch"));
-        }
         let config: RemoteLensConfig = self
             .get(&format!("v3/spaces/{}/lenses", binding.space_id))
             .map_err(|error| match error {
@@ -213,121 +209,110 @@ impl NativeRemote {
                 ),
                 error => error,
             })?;
+        let mut cache = self.selected_lenses(&binding.space_id, config)?;
+        let previous = read_cache(workspace)?.filter(|old| old.origin == cache.origin);
+        cache.modules = previous.map_or_else(Vec::new, |previous| previous.modules);
+        cache.modules.retain(|module| {
+            cache.pins.contains(&module.pin)
+                && read_module(workspace.store_root(), &module.module_digest).is_ok()
+        });
+        // Before any packet transfer: a failed download must not leave a
+        // revoked module selected.
+        store_cache(workspace, &cache)?;
+        for pin in &cache.pins {
+            if cache.modules.iter().any(|module| &module.pin == pin) {
+                continue;
+            }
+            if let Some((module, bytes)) = self.download_lens(&binding.space_id, pin)? {
+                store_module(workspace.store_root(), &module.module_digest, &bytes)?;
+                cache.modules.push(module);
+            }
+        }
+        store_cache(workspace, &cache)
+    }
+
+    /// The Lenses of `config` that the server still offers, without their modules.
+    fn selected_lenses(
+        &self,
+        space: &SpaceId,
+        config: RemoteLensConfig,
+    ) -> RemoteResult<ProjectLensCache> {
         if config.pins.len() > MAX_LENSES || config.associations.len() > 64 {
             return Err(NativeRemoteError::Invalid(
                 "project Lens catalogue exceeds limit",
             ));
         }
-        let available: Vec<_> = config
-            .available_catalog
+        let mut available = config.available_catalog;
+        available.retain(|item| item.available && config.pins.contains(&item.pin));
+        let mut pins = config.pins;
+        pins.retain(|pin| available.iter().any(|item| &item.pin == pin));
+        for pin in &pins {
+            pin.validate()
+                .map_err(|_| NativeRemoteError::Invalid("invalid project Lens pin"))?;
+        }
+        let mut associations = config.associations;
+        associations.retain(|item| pins.iter().any(|pin| pin.lens_id == item.lens_id));
+        let catalogue = available
             .into_iter()
-            .filter(|item| item.available)
-            .collect();
-        let active_pins: Vec<_> = config
-            .pins
-            .into_iter()
-            .filter(|pin| available.iter().any(|item| &item.pin == pin))
-            .collect();
-        let catalogue: Vec<_> = available
-            .into_iter()
-            .filter(|item| active_pins.contains(&item.pin))
             .map(|item| {
                 verify_manifest_identity(&item.manifest, &item.pin)?;
                 Ok(item.manifest)
             })
             .collect::<RemoteResult<_>>()?;
-        let active_associations: Vec<_> = config
-            .associations
-            .into_iter()
-            .filter(|association| {
-                active_pins
-                    .iter()
-                    .any(|pin| pin.lens_id == association.lens_id)
-            })
-            .collect();
-        let mut cache = ProjectLensCache {
+        Ok(ProjectLensCache {
             origin: self.origin().into(),
-            space_id: binding.space_id.clone(),
+            space_id: space.clone(),
             revision: config.revision,
-            pins: active_pins,
-            associations: active_associations,
+            pins,
+            associations,
             catalogue,
             modules: Vec::new(),
+        })
+    }
+
+    /// The module of `pin`, if this Lens has one that reconciles, with its bytes.
+    fn download_lens(
+        &self,
+        space: &SpaceId,
+        pin: &LensPin,
+    ) -> RemoteResult<Option<(CachedModule, Vec<u8>)>> {
+        let packet: RemotePacket = self.get(&format!(
+            "v3/spaces/{space}/lenses/{}/{}/{}",
+            pin.lens_id, pin.version, pin.digest
+        ))?;
+        let bundle = packet.manifest.bundle.as_ref();
+        let Some(entrypoint) = bundle.and_then(|bundle| bundle.entrypoints.reconcile.as_ref())
+        else {
+            return Ok(None);
         };
-        let previous = read_cache(workspace)?.filter(|old| old.origin == cache.origin);
-        if let Some(previous) = &previous {
-            cache.modules = previous
-                .modules
-                .iter()
-                .filter(|module| {
-                    cache.pins.contains(&module.pin)
-                        && read_module(workspace.store_root(), &module.module_digest).is_ok()
-                })
-                .cloned()
-                .collect();
+        let module_digest = entrypoint.digest.clone();
+        verify_manifest(&packet.manifest, pin, &module_digest)?;
+        if packet.files.len() > 8 {
+            return Err(NativeRemoteError::Invalid(
+                "project Lens packet exceeds file limit",
+            ));
         }
-        // Publish the newly observed availability before any packet transfer.
-        // A failed download can no longer leave a revoked module selected.
-        store_cache(workspace, &cache)?;
-        for pin in &cache.pins {
-            pin.validate()
-                .map_err(|_| NativeRemoteError::Invalid("invalid project Lens pin"))?;
-            if cache.modules.iter().any(|module| &module.pin == pin) {
-                continue;
-            }
-            let packet: RemotePacket = self.get(&format!(
-                "v3/spaces/{}/lenses/{}/{}/{}",
-                binding.space_id, pin.lens_id, pin.version, pin.digest
-            ))?;
-            let Some(entrypoint) = packet
-                .manifest
-                .bundle
-                .as_ref()
-                .and_then(|bundle| bundle.entrypoints.reconcile.as_ref())
-            else {
-                continue;
-            };
-            let module_digest = entrypoint.digest.clone();
-            verify_manifest(&packet.manifest, pin, &module_digest)?;
-            if packet.files.len() > 8 {
-                return Err(NativeRemoteError::Invalid(
-                    "project Lens packet exceeds file limit",
-                ));
-            }
-            let file = packet
-                .files
-                .iter()
-                .find(|file| file.path == entrypoint.path)
-                .ok_or(NativeRemoteError::Invalid("project Lens module missing"))?;
-            let bytes = STANDARD
-                .decode(&file.bytes_base64)
-                .map_err(|_| NativeRemoteError::Invalid("invalid project Lens module encoding"))?;
-            if bytes.len() > MAX_MODULE || sha256_digest(&bytes) != module_digest {
-                return Err(NativeRemoteError::Invalid(
-                    "project Lens module digest mismatch",
-                ));
-            }
-            layrs_weave::wasm_host::validate_guest_module(&bytes, &module_digest)
-                .map_err(|_| NativeRemoteError::Invalid("invalid project Lens module"))?;
-            store_module(workspace.store_root(), &module_digest, &bytes)?;
-            cache.modules.push(CachedModule {
-                pin: pin.clone(),
-                manifest: packet.manifest,
-                module_digest,
-            });
+        let file = packet
+            .files
+            .iter()
+            .find(|file| file.path == entrypoint.path)
+            .ok_or(NativeRemoteError::Invalid("project Lens module missing"))?;
+        let bytes = STANDARD
+            .decode(&file.bytes_base64)
+            .map_err(|_| NativeRemoteError::Invalid("invalid project Lens module encoding"))?;
+        if bytes.len() > MAX_MODULE || sha256_digest(&bytes) != module_digest {
+            return Err(NativeRemoteError::Invalid(
+                "project Lens module digest mismatch",
+            ));
         }
-        for association in &cache.associations {
-            if !cache
-                .pins
-                .iter()
-                .any(|pin| pin.lens_id == association.lens_id)
-            {
-                return Err(NativeRemoteError::Invalid(
-                    "unmatched project Lens association",
-                ));
-            }
-        }
-        store_cache(workspace, &cache)
+        layrs_weave::wasm_host::validate_guest_module(&bytes, &module_digest)
+            .map_err(|_| NativeRemoteError::Invalid("invalid project Lens module"))?;
+        let module = CachedModule {
+            pin: pin.clone(),
+            manifest: packet.manifest,
+            module_digest,
+        };
+        Ok(Some((module, bytes)))
     }
 }
 
