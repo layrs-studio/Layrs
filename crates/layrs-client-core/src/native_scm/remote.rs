@@ -1,6 +1,50 @@
 //! Bounded native V3 HTTP synchronization. Bearer secrets never enter the Store.
 //! Network work holds no native Store capability; acceptance uses exact local CAS.
+
+mod accept;
+mod binding;
+mod catalog;
+mod chunk_spool;
+mod closure;
+mod control;
+mod destination;
+mod download;
+mod download_refresh;
+mod download_resume;
+mod file;
+mod graph;
+pub(crate) mod lenses;
+mod observations;
+mod overlap;
+mod policy;
+mod policy_journal;
+mod projection;
+mod projection_clone;
+mod projection_directory;
+mod projection_migrate;
+mod projection_namespace;
+mod projection_offline;
+mod projection_publish;
+mod projection_rebase;
+mod projection_receive;
+mod projection_restore;
+mod projection_stream;
+mod publication;
+mod publish;
+mod receive;
+mod rename_validation;
+mod scoped_review;
+mod source;
+#[cfg(test)]
+mod test_server;
+#[cfg(test)]
+mod tests;
+mod transaction;
+mod unchanged;
+
 use super::{prepare, *};
+use binding::*;
+use graph::GraphObjects;
 use layrs_core::scm::*;
 use layrs_store::scm::{
     CanonicalConflict, CanonicalObject, CanonicalProduct, EntityRecord, FileAvailability,
@@ -14,6 +58,7 @@ use reqwest::{
     Certificate, Url,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use source::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
@@ -22,12 +67,26 @@ use std::{
     time::Duration,
 };
 
-const MAX_OBJECT: u64 = 64 * 1024 * 1024;
-mod projection_rebase;
+pub use destination::CloneDestination;
+pub use policy::{
+    NativeInlinePolicyRules, NativePolicyPreview, NativePolicyReplacement, NativePolicyRulesEntry,
+    NativePolicyRulesSnapshot,
+};
+pub use projection_directory::NativeProjectionDirectoryPreview;
+pub use projection_migrate::ProjectionMigrationOutcome;
+pub use projection_namespace::{
+    NativeProjectionNamespaceMutation, NativeProjectionNamespacePreview,
+};
+pub use projection_publish::{ProjectionPublicationOutcome, ProjectionPublicationReceipt};
 pub use projection_rebase::{
     NativeProjectionRebasePreview, ProjectionHistoricalSelection, ProjectionMergeChoice,
     ProjectionMergeFile,
 };
+pub use projection_restore::NativeProjectionRestorePreview;
+pub use projection_stream::ScopedProjectionPublicationOutcome;
+pub use scoped_review::ScopedReviewCommand;
+
+const MAX_OBJECT: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL: usize = 256 * 1024 * 1024;
 /// Files stream one chunk at a time and are unbounded (ADR 0027); only their
 /// chunk count is bounded, like a manifest object's size.
@@ -627,43 +686,6 @@ fn decode(kind: ObjectKind, bytes: &[u8]) -> RemoteResult<CanonicalObject> {
     Ok(object)
 }
 
-mod accept;
-mod binding;
-mod catalog;
-mod closure;
-mod destination;
-pub use destination::CloneDestination;
-mod chunk_spool;
-mod file;
-mod graph;
-pub(crate) mod lenses;
-mod observations;
-mod overlap;
-mod projection;
-mod projection_namespace;
-pub use projection_namespace::{
-    NativeProjectionNamespaceMutation, NativeProjectionNamespacePreview,
-};
-mod projection_clone;
-mod projection_directory;
-mod projection_migrate;
-mod projection_offline;
-mod projection_publish;
-mod projection_stream;
-pub use projection_directory::NativeProjectionDirectoryPreview;
-mod scoped_review;
-mod source;
-pub use projection_stream::ScopedProjectionPublicationOutcome;
-pub use scoped_review::ScopedReviewCommand;
-mod projection_receive;
-mod projection_restore;
-use binding::*;
-use graph::GraphObjects;
-pub use projection_migrate::ProjectionMigrationOutcome;
-pub use projection_publish::{ProjectionPublicationOutcome, ProjectionPublicationReceipt};
-pub use projection_restore::NativeProjectionRestorePreview;
-use source::*;
-
 fn conflict_references(
     conflict: &CanonicalConflict,
 ) -> RemoteResult<(Vec<StepId>, Vec<TreeEntryTarget>)> {
@@ -722,33 +744,3 @@ fn conflict_references(
     }
     Ok((origins.into_iter().collect(), targets))
 }
-
-#[cfg(test)]
-mod test_server;
-#[cfg(test)]
-#[path = "remote/tests.rs"]
-mod tests;
-
-mod control;
-#[path = "remote/download.rs"]
-mod download;
-mod download_refresh;
-mod download_resume;
-#[path = "remote/publish.rs"]
-mod publish;
-#[path = "remote/receive.rs"]
-mod receive;
-#[path = "remote/rename_validation.rs"]
-mod rename_validation;
-mod unchanged;
-
-mod policy;
-mod policy_journal;
-#[path = "remote/publication.rs"]
-mod publication;
-
-mod transaction;
-pub use policy::{
-    NativeInlinePolicyRules, NativePolicyPreview, NativePolicyReplacement, NativePolicyRulesEntry,
-    NativePolicyRulesSnapshot,
-};
