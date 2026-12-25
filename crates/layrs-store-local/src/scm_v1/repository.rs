@@ -1,3 +1,6 @@
+//! The native repository: each batch is applied in one exclusive Store session
+//! and one transaction, and each read opens the Store for itself.
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,15 +31,26 @@ use super::write_batch::{
     ApplyBatchReceipt, RepositoryFaultInjector, RepositoryFaultPoint, no_faults,
 };
 use super::{
-    CompositeAdmissionResolver, NativeScmReader, NativeTransactionalScmReader, open, open_exclusive,
+    CompositeAdmissionResolver, InstallOutcome, NativeCas, NativeScmReader, NativeStoreExclusive,
+    NativeStoreOpen, NativeTransactionalScmReader, open, open_exclusive, write_batch,
 };
 
+mod entities;
+mod history;
+mod mutations;
 #[cfg(any(test, feature = "test-support"))]
 mod planting;
+mod publication;
+mod receipts;
 mod streaming;
+mod transaction;
+pub(super) use mutations::precheck as precheck_mutations;
 #[cfg(any(test, feature = "test-support"))]
 pub use planting::plant_records;
+pub(super) use publication::whole_external_chunks;
+pub(super) use receipts::read_receipt;
 pub(super) use streaming::preflight as streaming_preflight;
+use transaction::BatchTransaction;
 
 /// Path-owned native repository. Store capabilities are deliberately short lived:
 /// reads take a shared capability and each write takes one exclusive capability.
@@ -67,16 +81,17 @@ pub(crate) struct JournalPermit<'c> {
     pub clock: &'c dyn Fn() -> Result<i64>,
 }
 
-/// An exclusive Store session that validated a batch and committed its journal.
-/// The batch is applied in it without another validation: no other writer could
-/// run since.
-pub(crate) struct ValidatedSession {
+/// The exclusive Store session that applies a batch.
+pub(crate) struct BatchSession {
     // Dropped in this order: the writer checkpoints its WAL before the Store's
     // lock is released.
     pub writer: Connection,
-    pub store: super::NativeStoreExclusive,
+    pub store: NativeStoreExclusive,
     /// When the Store was taken, on the lease clock.
     pub locked_at_ms: i64,
+    /// Whether the batch was validated in this session, for its journal: it is
+    /// not validated again, since no other writer could run meanwhile.
+    pub validated: bool,
 }
 
 struct NoCasFaults;
@@ -182,7 +197,7 @@ impl NativeScmRepository {
     pub(crate) fn apply_journaled_batch(
         &mut self,
         permit: &JournalPermit<'_>,
-        session: Option<ValidatedSession>,
+        session: Option<BatchSession>,
         batch: &WriteBatch,
         chunks: &[(ChunkId, u64)],
         read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
@@ -199,16 +214,7 @@ impl NativeScmRepository {
         };
         Self::preflight_batch(batch, chunks)?;
         self.validate_store_id(session.store.store_id())?;
-        self.apply_on_store(
-            &session.store,
-            Some(session.writer),
-            session.locked_at_ms,
-            batch,
-            chunks,
-            read_chunk,
-            |_| Ok(()),
-            Some(permit),
-        )
+        self.apply_in_session(session, batch, chunks, read_chunk, |_| Ok(()), Some(permit))
     }
 
     /// `apply_batch_with_chunks`, running `before_commit` once with the
@@ -337,16 +343,16 @@ impl NativeScmRepository {
         };
         self.validate_store_id(store.store_id())?;
         guard(GuardPoint::BeforeInstall)?;
-        self.apply_on_store(
-            &store,
-            None,
-            locked_at_ms,
-            batch,
-            chunks,
-            read_chunk,
-            guard,
-            permit,
-        )
+        let session = {
+            let _span = crate::perf::span("batch.writer_open");
+            BatchSession {
+                writer: store.begin_session_writer().map_err(corruption)?,
+                store,
+                locked_at_ms,
+                validated: false,
+            }
+        };
+        self.apply_in_session(session, batch, chunks, read_chunk, guard, permit)
     }
 
     /// Checks a batch before any Store is taken: budgets and streaming chunk
@@ -358,535 +364,174 @@ impl NativeScmRepository {
         streaming::preflight(batch, chunks)
     }
 
-    /// The batch applied under the exclusive capability `store`, taken at
-    /// `locked_at_ms`. `held`: the writer of a held session, which already
-    /// validated the batch's admission and holds a committed journal; else a writer is opened here and the batch is
-    /// validated in its transaction.
-    #[allow(clippy::too_many_arguments)]
-    fn apply_on_store(
-        &mut self,
-        store: &super::NativeStoreExclusive,
-        held: Option<Connection>,
-        locked_at_ms: i64,
+    /// The batch applied in `session`: its objects are installed, then
+    /// everything else is written in one transaction, durable when this
+    /// returns.
+    fn apply_in_session(
+        &self,
+        session: BatchSession,
         batch: &WriteBatch,
         chunks: &[(ChunkId, u64)],
-        mut read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
+        read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
         mut guard: impl FnMut(GuardPoint) -> Result<()>,
         permit: Option<&JournalPermit<'_>>,
     ) -> Result<ApplyBatchOutcome> {
-        let validated = held.is_some();
-        let precheck = crate::perf::span("batch.precheck");
-        // Reject an already-stale new request before installing any bytes. The
-        // immutable reader uses this same exclusive capability, never another
-        // Store lock (a held session reads through its own writer: its WAL
-        // holds the journal). Any existing receipt preserves the original
-        // CAS-before-replay path, including digest collisions and corrupt
-        // receipts.
-        // The batch's own writer serves every read before its transaction
-        // (the precheck, the CAS catalog), as a held session's does: one
-        // SQLite connection per batch.
-        let held = match held {
-            Some(writer) => writer,
-            None => {
-                let _span = crate::perf::span("batch.writer_open");
-                store.begin_session_writer().map_err(schema_backend)?
+        let BatchSession {
+            store,
+            locked_at_ms,
+            validated,
+            writer,
+        } = session;
+        // A batch that is stale already installs nothing. A replay goes on
+        // whatever the current heads: its receipt decides.
+        let writer = Mutex::new(writer);
+        let replayed = {
+            let _span = crate::perf::span("batch.precheck");
+            let replayed = receipts::exists(&writer, batch)?;
+            if !replayed {
+                mutations::precheck(&writer, batch)?;
             }
+            store.verify_filesystem_identity().map_err(native_backend)?;
+            replayed
         };
-        let (held, has_receipt) = {
-            let writer = Mutex::new(held);
-            let has_receipt = Self::precheck_new(&writer, batch)?;
-            (writer.into_inner().map_err(|_| poisoned())?, has_receipt)
-        };
-        store.verify_filesystem_identity().map_err(native_backend)?;
-        drop(precheck);
-        let cas_span = crate::perf::span("batch.cas_writer");
-        let cas = NativeCasWriter::with_session_writer(store, Arc::clone(&self.cas_faults), &held)
-            .map_err(cas_backend)?;
-        // A chunk a `whole` manifest of the batch names, or whose registered
-        // record is whole, is checked in the file domain and planned as its
-        // File's record.
+        let writer = writer.into_inner().map_err(|_| poisoned())?;
+        let cas =
+            NativeCasWriter::with_session_writer(&store, Arc::clone(&self.cas_faults), &writer)
+                .map_err(cas_backend)?;
         let catalog = Arc::clone(cas.catalog().map_err(cas_backend)?);
-        let whole = whole_external_chunks(batch, chunks, &catalog);
-        plan_file_records(&cas, &catalog, batch, chunks, &whole)?;
-        // The batch's new history records join its pack, with their
-        // sequences. A replay places none: its receipt decides, whatever the
-        // history packs' state.
-        if !has_receipt {
-            let (records, clock) = plan_history(&held, &cas, &catalog, batch)?;
-            cas.plan_history(records, clock).map_err(cas_backend)?;
-        }
-        drop(cas_span);
-        let mut installed = Vec::with_capacity(batch.canonical_objects().len() + chunks.len());
-        // External chunks are read and checked here in order, then every
-        // object is installed, concurrently; outcomes and fault boundaries
-        // are consumed in the original order.
-        let mut external = chunks.iter();
-        let mut objects = batch.canonical_objects().iter();
-        let outcomes = cas.put_ordered(|| {
-            if let Some((id, length)) = external.next() {
-                let checked = (|| {
-                    let bytes = read_chunk(id)?;
-                    if bytes.len() as u64 != *length {
-                        return Err(StoreError::Corruption {
-                            message: "external chunk length differs from its descriptor".into(),
-                        });
-                    }
-                    let chunk =
-                        Chunk::verified(id, bytes, whole.contains(id)).map_err(|error| {
-                            StoreError::Corruption {
-                                message: format!("invalid external chunk: {error}"),
-                            }
-                        })?;
-                    Ok(PutItem::Owned(CanonicalObject::ChunkRaw(chunk)))
-                })();
-                return Some(checked);
+        let installed = {
+            let _span = crate::perf::span("batch.cas_writer");
+            let whole = whole_external_chunks(batch, chunks, &catalog);
+            publication::plan_file_records(&cas, &catalog, batch, chunks, &whole)?;
+            if !replayed {
+                let (records, clock) = history::plan_history(&writer, &cas, &catalog, batch)?;
+                cas.plan_history(records, clock).map_err(cas_backend)?;
             }
-            objects.next().map(|object| Ok(PutItem::Borrowed(object)))
-        })?;
-        for outcome in outcomes {
-            installed.push(outcome.map_err(cas_backend)?);
-            self.hit(RepositoryFaultPoint::AfterEachCas)?;
-        }
+            self.install(&cas, batch, chunks, &whole, read_chunk)?
+        };
         // The pack and loose objects just published and made durable; SQLite
         // registers them in the batch transaction below.
         let publication = cas.take_publication().map_err(cas_backend)?;
         self.hit(RepositoryFaultPoint::AfterAllCas)?;
-
-        // Ends with a checked checkpoint below (durable before the caller
-        // acts on the commit).
-        let connection = held;
         self.hit(RepositoryFaultPoint::AfterWriterOpen)?;
-        connection
+        writer
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(sql_backend)?;
         self.hit(RepositoryFaultPoint::AfterBeginImmediate)?;
-        let connection = Mutex::new(connection);
-
-        let result = self
-            .apply_inside_transaction(
-                &connection,
-                &cas,
-                batch,
-                &installed,
-                &publication,
-                permit,
-                locked_at_ms,
-                &super::admission::memo_scope_of(store.store_id(), store.layout().root()),
-                validated,
-            )
+        let writer = Mutex::new(writer);
+        let transaction = BatchTransaction {
+            repository: self,
+            connection: &writer,
+            cas: &cas,
+            batch,
+            permit,
+            locked_at_ms,
+        };
+        let memo_scope = super::admission::memo_scope_of(store.store_id(), store.layout().root());
+        let admission = (!validated).then_some(memo_scope);
+        let applied = transaction
+            .apply(&installed, &publication, admission)
             .and_then(|outcome| {
                 store.verify_filesystem_identity().map_err(native_backend)?;
                 guard(GuardPoint::BeforeCommit {
                     replay: matches!(outcome, ApplyBatchOutcome::AlreadyApplied { .. }),
                 })?;
+                store.verify_filesystem_identity().map_err(native_backend)?;
                 Ok(outcome)
             });
-        match result {
-            Ok(outcome) => {
-                store.verify_filesystem_identity().map_err(native_backend)?;
-                let guard = connection.lock().map_err(|_| poisoned())?;
-                guard.execute_batch("COMMIT").map_err(sql_backend)?;
-                drop(guard);
-                self.hit(RepositoryFaultPoint::AfterCommit)?;
-                // The commit is durable once this checked checkpoint
-                // returns, before the caller acts on it.
-                super::sqlite::finish_writer(
-                    connection.into_inner().map_err(|_| poisoned())?,
-                    store.layout().sqlite_path(),
-                )
-                .map_err(schema_backend)?;
-                // Best effort, still under the exclusive lock: a failed
-                // consolidation changes nothing. Due is decided from this
-                // batch's catalog (no reopening).
-                let added = publication
-                    .stats
-                    .map(|stats| (publication.inline.is_some(), stats));
-                let left = || super::consolidation::left_to_consolidate(store, &catalog, added);
-                let budget = cas.consolidation_budget();
-                let due = left().is_some_and(|left| !left.batch_group(budget).is_empty());
-                drop(cas);
-                let mut consolidated = 0;
-                if due {
-                    let after_commit = || {
-                        self.hit(RepositoryFaultPoint::AfterConsolidationCommit)
-                            .map_err(|error| error.to_string())
-                    };
-                    match super::consolidation::consolidate_if_due(
-                        store,
-                        Arc::clone(&self.cas_faults),
-                        &after_commit,
-                    ) {
-                        Ok(packs) => consolidated = packs,
-                        Err(_) => crate::perf::count("store.consolidation_failed", 1),
-                    }
-                }
-                // A group only maintenance may write, when this batch wrote
-                // none (none due, paused, failed or found nothing): started
-                // detached by the CLI once its command is done.
-                if consolidated == 0 && left().is_some_and(|left| left.maintenance_due()) {
-                    super::consolidation::note_maintenance_due(store.layout().root());
-                }
-                Ok(outcome)
-            }
+        let writer = writer.into_inner().map_err(|_| poisoned())?;
+        let outcome = match applied {
+            Ok(outcome) => outcome,
             Err(error) => {
-                if let Ok(guard) = connection.lock() {
-                    let _ = guard.execute_batch("ROLLBACK");
-                }
-                Err(error)
+                let _ = writer.execute_batch("ROLLBACK");
+                return Err(error);
             }
-        }
+        };
+        writer.execute_batch("COMMIT").map_err(sql_backend)?;
+        self.hit(RepositoryFaultPoint::AfterCommit)?;
+        // The commit is durable once this checked checkpoint returns, before
+        // the caller acts on it.
+        super::sqlite::finish_writer(writer, store.layout().sqlite_path()).map_err(corruption)?;
+        let budget = cas.consolidation_budget();
+        drop(cas);
+        self.consolidate(&store, &catalog, &publication, budget);
+        Ok(outcome)
     }
-}
 
-impl NativeScmRepository {
-    #[allow(clippy::too_many_arguments)]
-    fn apply_inside_transaction(
+    /// Installs the external chunks, read and checked in order, then every
+    /// object of the batch. The work is concurrent; outcomes and fault points
+    /// come in that order.
+    fn install(
         &self,
-        connection: &Mutex<Connection>,
         cas: &NativeCasWriter<'_>,
         batch: &WriteBatch,
-        installed: &[super::InstallOutcome],
+        chunks: &[(ChunkId, u64)],
+        whole: &HashSet<ChunkId>,
+        mut read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
+    ) -> Result<Vec<InstallOutcome>> {
+        let mut external = chunks.iter();
+        let mut objects = batch.canonical_objects().iter();
+        let mut read_external = |id: &ChunkId, length: u64| {
+            let bytes = read_chunk(id)?;
+            if bytes.len() as u64 != length {
+                return Err(corruption(
+                    "external chunk length differs from its descriptor",
+                ));
+            }
+            let chunk = Chunk::verified(id, bytes, whole.contains(id))
+                .map_err(|error| corruption(format!("invalid external chunk: {error}")))?;
+            Ok(PutItem::Owned(CanonicalObject::ChunkRaw(chunk)))
+        };
+        let outcomes = cas.put_ordered(|| match external.next() {
+            Some((id, length)) => Some(read_external(id, *length)),
+            None => objects.next().map(|object| Ok(PutItem::Borrowed(object))),
+        })?;
+        outcomes
+            .into_iter()
+            .map(|outcome| {
+                let outcome = outcome.map_err(cas_backend)?;
+                self.hit(RepositoryFaultPoint::AfterEachCas)?;
+                Ok(outcome)
+            })
+            .collect()
+    }
+
+    /// Merges small packs when enough of them wait, still under the exclusive
+    /// Store. Best effort: a failure changes nothing. Whether it is due is told
+    /// from this batch's catalog, without opening the Store again.
+    fn consolidate(
+        &self,
+        store: &NativeStoreExclusive,
+        catalog: &RegisteredCatalog,
         publication: &PackPublication,
-        permit: Option<&JournalPermit<'_>>,
-        locked_at_ms: i64,
-        memo_scope: &str,
-        validated: bool,
-    ) -> Result<ApplyBatchOutcome> {
-        // CAS publication intentionally precedes replay inspection. Therefore a
-        // transaction-ID/digest mismatch may leave verified, unreferenced CAS
-        // objects supplied by the losing request. This is safe by contract:
-        // no metadata points at them and normal reachability GC may remove them.
-        if let Some(outcome) = replay(connection, batch)? {
-            return Ok(outcome);
-        }
-        self.hit(RepositoryFaultPoint::AfterReplayCheck)?;
-
-        check_materializations(connection, batch, permit, locked_at_ms)?;
-
-        precheck_mutations(connection, batch)?;
-        // The batch's pack and loose objects are registered (present) before
-        // validation, visible only inside this transaction: the admission
-        // resolver reads and rehashes streamed chunks without retaining
-        // their bytes in WriteBatch, and any later failure rolls back all
-        // these rows. Admission bits come after it.
-        let horizon =
-            register_publication(&*connection.lock().map_err(|_| poisoned())?, publication)?;
-        let validation = crate::perf::span("batch.validate");
-        let immutables = crate::perf::span("batch.immutables");
-        // A writer's reads: positive evidence only; the batch's own records
-        // are told from durable ones by reading earlier registrations only.
-        let reader = NativeTransactionalScmReader::new(connection, cas)?
-            .with_positive_evidence()
-            .with_durable_horizon(horizon);
-        // Objects this batch just wrote (`existed == false`) had no
-        // registered copy to disagree with; rereading them from the new pack
-        // would only reread the batch.
-        let new: std::collections::HashSet<&StoreObjectId> = installed
-            .iter()
-            .filter(|outcome| !outcome.existed)
-            .map(|outcome| &outcome.object_id)
-            .collect();
-        ensure_immutables(&reader, batch, &new)?;
-        drop(immutables);
-        // A held session validated this batch under the same exclusive
-        // capability, before its journal.
-        if !validated {
-            let resolver = {
-                let _span = crate::perf::span("batch.resolver_new");
-                CompositeAdmissionResolver::bounded(&reader, batch)?
-                    .with_memo_scope(memo_scope.to_owned())
+        budget: super::cas::Budget,
+    ) {
+        use super::consolidation;
+        let added = publication
+            .stats
+            .map(|stats| (publication.inline.is_some(), stats));
+        let left = || consolidation::left_to_consolidate(store, catalog, added);
+        let mut consolidated = 0;
+        if left().is_some_and(|left| !left.batch_group(budget).is_empty()) {
+            let after_commit = || {
+                self.hit(RepositoryFaultPoint::AfterConsolidationCommit)
+                    .map_err(|error| error.to_string())
             };
-            resolver.validate_batch()?;
-        }
-        drop(reader);
-        drop(validation);
-        self.hit(RepositoryFaultPoint::AfterValidation)?;
-
-        let rows = crate::perf::span("batch.insert_rows");
-        let guard = connection.lock().map_err(|_| poisoned())?;
-        insert_products(&guard, batch)?;
-        self.hit(RepositoryFaultPoint::AfterObjects)?;
-        insert_entities(&guard, batch)?;
-        self.hit(RepositoryFaultPoint::AfterEntitiesAndProjections)?;
-        let catalog = RegisteredCatalog::load(&guard, cas.reader()).map_err(cas_backend)?;
-        insert_admissions(&guard, batch, &catalog)?;
-        self.hit(RepositoryFaultPoint::AfterAdmissions)?;
-        apply_mutations(&guard, batch, self)?;
-        super::references::check_batch(
-            &guard,
-            batch,
-            |id| catalog.contains(id).map_err(cas_backend),
-            |code, id| {
-                let key = super::cas::history_key(code, id);
-                // The record under the key, if it is that id's: keys keep 16
-                // bytes, two ids may share one.
-                Ok(catalog
-                    .history_record(cas.reader(), code, &key, None)
-                    .map_err(cas_backend)?
-                    .is_some_and(|(body, _)| history_body_id(code, &body).as_deref() == Some(id)))
-            },
-        )?;
-        drop(rows);
-        self.hit(RepositoryFaultPoint::BeforeReceipt)?;
-        let receipt = ApplyBatchReceipt::new(batch);
-        run(
-            &guard,
-            "INSERT INTO applied_transactions(transaction_key,request_digest,receipt) VALUES(?1,?2,?3)",
-            params![
-                super::write_batch::receipt_key(batch.transaction_id().as_str()),
-                &batch.request_digest().as_bytes()[..],
-                receipt.to_bytes()
-            ],
-        )?;
-        if let Some(JournalPermit { lease, clock }) = permit {
-            // Read now: a lease that expired while the batch was validated is
-            // refused.
-            recovery::complete(&guard, lease, clock()?)
-                .map_err(|error| native_backend(error.to_string()))?;
-        }
-        self.hit(RepositoryFaultPoint::AfterReceiptBeforeCommit)?;
-        Ok(ApplyBatchOutcome::Applied {
-            request_digest: batch.request_digest(),
-        })
-    }
-}
-
-impl NativeScmRepository {
-    /// Before any byte is installed: a batch with no receipt yet must still
-    /// match every compare-and-swap target (a stale request installs
-    /// nothing).
-    fn precheck_new(connection: &Mutex<Connection>, batch: &WriteBatch) -> Result<bool> {
-        let has_receipt: bool = connection
-            .lock()
-            .map_err(|_| poisoned())?
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM applied_transactions WHERE transaction_key=?1)",
-                [super::write_batch::receipt_key(
-                    batch.transaction_id().as_str(),
-                )],
-                |row| row.get(0),
-            )
-            .map_err(sql_backend)?;
-        if !has_receipt {
-            precheck_mutations(connection, batch)?;
-        }
-        Ok(has_receipt)
-    }
-}
-
-/// A Worktree with an unfinished journal moves only by that journal's own
-/// batch, whose lease was live when this one took the exclusive Store
-/// (`locked_at_ms`). Nothing could claim it since: it is extended from now,
-/// and the completion later in this transaction checks it at its own time.
-fn check_materializations(
-    connection: &Mutex<Connection>,
-    batch: &WriteBatch,
-    permit: Option<&JournalPermit<'_>>,
-    locked_at_ms: i64,
-) -> Result<()> {
-    let guard = connection.lock().map_err(|_| poisoned())?;
-    for mutation in batch.mutations() {
-        let StoreMutation::WorktreeActiveOperation(change) = mutation else {
-            continue;
-        };
-        let worktree = change.worktree_id();
-        if !recovery::is_unfinished(&guard, worktree).map_err(sql_backend)? {
-            continue;
-        }
-        let permitted = match permit {
-            Some(permit) => recovery::extend_for_batch(
-                &guard,
-                permit.lease,
-                worktree,
-                &batch.request_digest().to_string(),
-                locked_at_ms,
-                wall_time_ms(),
-            )
-            .map_err(sql_backend)?,
-            None => false,
-        };
-        if !permitted {
-            return Err(StoreError::Backend {
-                message: format!("worktree_needs_repair: unfinished checkout of {worktree}"),
-            });
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn precheck_mutations(connection: &Mutex<Connection>, batch: &WriteBatch) -> Result<()> {
-    let guard = connection.lock().map_err(|_| poisoned())?;
-    for mutation in batch.mutations() {
-        match mutation {
-            StoreMutation::RepositoryView(cas) => {
-                let current: Option<(u64, String)> = guard
-                    .query_row(
-                        "SELECT generation,repository_view_id FROM current_repository_views WHERE space_id=?1",
-                        [cas.space_id().as_str()],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(sql_backend)?;
-                let matches = current
-                    .as_ref()
-                    .map(|(generation, view_id)| {
-                        *generation == cas.expected_generation()
-                            && cas
-                                .expected_view_id()
-                                .is_some_and(|id| id.as_str() == view_id)
-                    })
-                    .unwrap_or(cas.expected_generation() == 0 && cas.expected_view_id().is_none());
-                if !matches {
-                    return Err(StoreError::CasMismatch {
-                        target: format!("repository_view:{}", cas.space_id()),
-                    });
-                }
-            }
-            StoreMutation::OperationHeads(cas) => {
-                let mut statement = guard
-                    .prepare("SELECT operation_id FROM operation_heads WHERE space_id=?1 ORDER BY ordinal")
-                    .map_err(sql_backend)?;
-                let actual = statement
-                    .query_map([cas.space_id().as_str()], |row| row.get::<_, String>(0))
-                    .map_err(sql_backend)?
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(sql_backend)?;
-                if actual
-                    != cas
-                        .expected_head_ids()
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                {
-                    return Err(StoreError::CasMismatch {
-                        target: format!("operation_heads:{}", cas.space_id()),
-                    });
-                }
-            }
-            StoreMutation::WorktreeActiveOperation(cas) => {
-                let actual: Option<String> = guard
-                    .query_row(
-                        "SELECT active_operation_id FROM worktrees WHERE worktree_id=?1",
-                        [cas.worktree_id().as_str()],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(sql_backend)?;
-                if actual.as_deref() != Some(cas.expected_operation_id().as_str()) {
-                    return Err(StoreError::CasMismatch {
-                        target: format!("worktree_active_operation:{}", cas.worktree_id()),
-                    });
-                }
+            match consolidation::consolidate_if_due(
+                store,
+                Arc::clone(&self.cas_faults),
+                &after_commit,
+            ) {
+                Ok(packs) => consolidated = packs,
+                Err(_) => crate::perf::count("store.consolidation_failed", 1),
             }
         }
-    }
-    Ok(())
-}
-
-fn replay(connection: &Mutex<Connection>, batch: &WriteBatch) -> Result<Option<ApplyBatchOutcome>> {
-    let guard = connection.lock().map_err(|_| poisoned())?;
-    let Some((digest, receipt)) =
-        read_receipt(&guard, batch.transaction_id().as_str()).map_err(sql_backend)?
-    else {
-        return Ok(None);
-    };
-    // The digest is compared before a decoding failure is reported.
-    if digest != batch.request_digest().to_string() {
-        return Err(StoreError::TransactionReplayMismatch {
-            transaction_id: batch.transaction_id().clone(),
-        });
-    }
-    let receipt = receipt.map_err(|message| StoreError::Corruption { message })?;
-    receipt.validate(batch.transaction_id(), batch.request_digest(), batch)?;
-    Ok(Some(ApplyBatchOutcome::AlreadyApplied {
-        request_digest: batch.request_digest(),
-    }))
-}
-
-/// A stored receipt: its request digest (`blake3:` hex) and the decoded
-/// receipt, or why it does not decode.
-pub(super) type StoredReceipt = (String, std::result::Result<ApplyBatchReceipt, String>);
-
-/// The receipt of `transaction_id`, kept under its key.
-pub(super) fn read_receipt(
-    connection: &Connection,
-    transaction_id: &str,
-) -> rusqlite::Result<Option<StoredReceipt>> {
-    let row: Option<(Vec<u8>, Vec<u8>)> = connection
-        .query_row(
-            "SELECT request_digest,receipt FROM applied_transactions WHERE transaction_key=?1",
-            [super::write_batch::receipt_key(transaction_id)],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((digest, bytes)) = row else {
-        return Ok(None);
-    };
-    let digest = super::write_batch::request_digest_text(&digest);
-    let receipt = ApplyBatchReceipt::from_bytes(transaction_id, &digest, &bytes);
-    Ok(Some((digest, receipt)))
-}
-
-/// A record the Store already holds under an id of `batch` is that very
-/// record; the objects in `new` were not held.
-fn ensure_immutables(
-    reader: &dyn ScmReader,
-    batch: &WriteBatch,
-    new: &std::collections::HashSet<&StoreObjectId>,
-) -> Result<()> {
-    for object in batch.canonical_objects() {
-        if new.contains(&object.object_id()) {
-            continue;
-        }
-        let differs = match object {
-            CanonicalObject::ChunkRaw(v) => reader.get_chunk(v.id())?.is_some_and(|x| x != *v),
-            CanonicalObject::FileManifest(v) => {
-                reader.get_file_manifest(v.id())?.is_some_and(|x| x != *v)
-            }
-            CanonicalObject::Tree(v) => reader.get_tree(v.id())?.is_some_and(|x| x != *v),
-            CanonicalObject::Symlink(v) => reader.get_symlink(v.id())?.is_some_and(|x| x != *v),
-            CanonicalObject::Tombstone(v) => reader.get_tombstone(v.id())?.is_some_and(|x| x != *v),
-            CanonicalObject::Step(v) => reader.get_step(v.id())?.is_some_and(|x| x != *v),
-            CanonicalObject::RepositoryView(v) => {
-                reader.get_repository_view(v.id())?.is_some_and(|x| x != *v)
-            }
-            CanonicalObject::Conflict(v) => reader.get_conflict(v.id())?.is_some_and(|x| x != *v),
-            CanonicalObject::Product(v) => reader.get_product(v.id())?.is_some_and(|x| x != *v),
-        };
-        if differs {
-            return Err(StoreError::Corruption {
-                message: format!(
-                    "immutable object {} has conflicting payload",
-                    object.object_id()
-                ),
-            });
+        // A group only maintenance may write, when this batch wrote none: the
+        // CLI starts it detached once its command is done.
+        if consolidated == 0 && left().is_some_and(|left| left.maintenance_due()) {
+            consolidation::note_maintenance_due(store.layout().root());
         }
     }
-    for entity in batch.entity_records() {
-        let differs = match entity {
-            EntityRecord::Space(v) => reader.get_space(v.id())?.is_some_and(|x| x != *v),
-            EntityRecord::Layer(v) => reader.get_layer(v.id())?.is_some_and(|x| x != *v),
-            EntityRecord::StepObservation(v) => reader
-                .get_step_observation(v.id())?
-                .is_some_and(|x| x != *v),
-            EntityRecord::Operation(v) => reader.get_operation(v.id())?.is_some_and(|x| x != *v),
-            EntityRecord::Worktree(v) => reader.get_worktree(v.id())?.is_some_and(|x| x != *v),
-            EntityRecord::Marker(v) => reader.get_marker(v.id())?.is_some_and(|x| x != *v),
-            EntityRecord::Release(v) => reader.get_release(v.id())?.is_some_and(|x| x != *v),
-            EntityRecord::ReleasePublication(v) => reader
-                .get_release_publication(v.id())?
-                .is_some_and(|x| x != *v),
-        };
-        if differs {
-            return Err(StoreError::Corruption {
-                message: format!(
-                    "immutable entity {} has conflicting payload",
-                    entity.id_str()
-                ),
-            });
-        }
-    }
-    Ok(())
 }
 
 /// Runs one row-writing statement, prepared once per connection.
@@ -894,629 +539,6 @@ pub(super) fn run(c: &Connection, sql: &str, params: impl rusqlite::Params) -> R
     c.prepare_cached(sql)
         .and_then(|mut statement| statement.execute(params))
         .map_err(sql_backend)
-}
-
-/// The logical id of each Product the batch carries.
-fn insert_products(connection: &Connection, batch: &WriteBatch) -> Result<()> {
-    for object in batch.canonical_objects() {
-        if let CanonicalObject::Product(value) = object {
-            run(
-                connection,
-                "INSERT OR IGNORE INTO products(product_object_id,product_id) VALUES(?1,?2)",
-                params![value.id().as_str(), value.envelope().logical_id()],
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn insert_entities(connection: &Connection, batch: &WriteBatch) -> Result<()> {
-    // A record after those it references.
-    let mut records: Vec<&EntityRecord> = batch.entity_records().iter().collect();
-    records.sort_by_key(|record| match record {
-        EntityRecord::Space(_) => 0,
-        EntityRecord::Layer(_) => 1,
-        EntityRecord::Operation(_) => 2,
-        EntityRecord::Worktree(_) => 3,
-        EntityRecord::Marker(_) => 4,
-        EntityRecord::Release(_) => 5,
-        EntityRecord::ReleasePublication(_) => 6,
-        EntityRecord::StepObservation(_) => 7,
-    });
-    for record in records {
-        insert_entity(connection, record)?;
-    }
-    Ok(())
-}
-
-/// What an Operation or a StepObservation keeps in SQLite (its record is in
-/// the batch's pack): its actor and device.
-fn insert_identities(
-    c: &Connection,
-    actor: Option<&ActorId>,
-    device: Option<&DeviceId>,
-) -> Result<()> {
-    for (kind, id) in [
-        ("actor", actor.map(|id| id.as_str())),
-        ("device", device.map(|id| id.as_str())),
-    ] {
-        if let Some(id) = id {
-            run(
-                c,
-                "INSERT OR IGNORE INTO history_identities(identity_kind,identity_id) VALUES(?1,?2)",
-                params![kind, id],
-            )?;
-        }
-    }
-    Ok(())
-}
-
-/// The one Initialize Operation of a Space.
-fn insert_initializer(c: &Connection, operation: &Operation) -> Result<()> {
-    run(
-        c,
-        "INSERT OR IGNORE INTO space_initializers(space_id,operation_id) VALUES(?1,?2)",
-        params![operation.space_id().as_str(), operation.id().as_str()],
-    )?;
-    let stored: String = c
-        .query_row(
-            "SELECT operation_id FROM space_initializers WHERE space_id=?1",
-            [operation.space_id().as_str()],
-            |row| row.get(0),
-        )
-        .map_err(sql_backend)?;
-    if stored != operation.id().as_str() {
-        return Err(StoreError::AdmissionRejected {
-            kind: "Initialize Operation",
-            id: operation.id().to_string(),
-        });
-    }
-    Ok(())
-}
-
-fn insert_entity(c: &Connection, e: &EntityRecord) -> Result<()> {
-    match e {
-        EntityRecord::Space(v) => {
-            run(
-                c,
-                "INSERT OR IGNORE INTO spaces(space_id,payload_json) VALUES(?1,?2)",
-                params![v.id().as_str(), json(v)?],
-            )?;
-        }
-        EntityRecord::Layer(v) => {
-            run(
-                c,
-                "INSERT OR IGNORE INTO layers(layer_id,space_id,payload_json) VALUES(?1,?2,?3)",
-                params![v.id().as_str(), v.space_id().as_str(), json(v)?],
-            )?;
-            for (i, p) in v.parent_layer_ids().iter().enumerate() {
-                run(
-                    c,
-                    "INSERT OR IGNORE INTO layer_parents(layer_id,parent_layer_id,ordinal) VALUES(?1,?2,?3)",
-                    params![v.id().as_str(), p.as_str(), i],
-                )?;
-            }
-        }
-        EntityRecord::Operation(v) => {
-            if v.kind() == layrs_core::scm::OperationKind::Initialize {
-                insert_initializer(c, v)?;
-            }
-            insert_identities(c, v.actor_id(), v.device_id())?;
-        }
-        EntityRecord::Worktree(v) => {
-            run(
-                c,
-                "INSERT OR IGNORE INTO worktrees(worktree_id,space_id,active_operation_id,filesystem_identity,payload_json) VALUES(?1,?2,?3,?4,?5)",
-                params![
-                    v.id().as_str(),
-                    v.space_id().as_str(),
-                    v.active_operation_id().as_str(),
-                    v.filesystem_identity(),
-                    json(v)?
-                ],
-            )?;
-        }
-        EntityRecord::Marker(v) => {
-            run(
-                c,
-                "INSERT OR IGNORE INTO markers(marker_id,space_id,target_step_id,payload_json) VALUES(?1,?2,?3,?4)",
-                params![
-                    v.id().as_str(),
-                    v.space_id().as_str(),
-                    v.target_step_id().as_str(),
-                    json(v)?
-                ],
-            )?;
-            for (i, p) in v.proof_ids().iter().enumerate() {
-                run(
-                    c,
-                    "INSERT OR IGNORE INTO marker_proofs(marker_id,proof_id,ordinal) VALUES(?1,?2,?3)",
-                    params![v.id().as_str(), p.as_str(), i],
-                )?;
-            }
-        }
-        EntityRecord::Release(v) => {
-            run(
-                c,
-                "INSERT OR IGNORE INTO releases(release_id,space_id,target_step_id,payload_json) VALUES(?1,?2,?3,?4)",
-                params![
-                    v.id().as_str(),
-                    v.space_id().as_str(),
-                    v.target_step_id().as_str(),
-                    json(v)?
-                ],
-            )?;
-            for (i, p) in v.proof_ids().iter().enumerate() {
-                run(
-                    c,
-                    "INSERT OR IGNORE INTO release_proofs(release_id,proof_id,ordinal) VALUES(?1,?2,?3)",
-                    params![v.id().as_str(), p.as_str(), i],
-                )?;
-            }
-        }
-        EntityRecord::ReleasePublication(v) => {
-            run(
-                c,
-                "INSERT OR IGNORE INTO release_publications(release_publication_id,release_id,space_id,payload_json) VALUES(?1,?2,?3,?4)",
-                params![
-                    v.id().as_str(),
-                    v.release_id().as_str(),
-                    v.space_id().as_str(),
-                    json(v)?
-                ],
-            )?;
-        }
-        EntityRecord::StepObservation(v) => insert_identities(c, v.actor_id(), v.device_id())?,
-    };
-    Ok(())
-}
-
-/// The external `chunks` of `batch` in the file domain: those its whole
-/// manifests name, and those no manifest of the batch names whose registered
-/// record is whole (the domain that record declares). Shared by every path
-/// that installs external chunks.
-pub(super) fn whole_external_chunks(
-    batch: &WriteBatch,
-    chunks: &[(ChunkId, u64)],
-    catalog: &RegisteredCatalog,
-) -> std::collections::HashSet<ChunkId> {
-    let mut whole = std::collections::HashSet::new();
-    let mut named = std::collections::HashSet::new();
-    for object in batch.canonical_objects() {
-        if let CanonicalObject::FileManifest(manifest) = object {
-            for chunk in manifest.chunks() {
-                named.insert(chunk.chunk_id());
-                if manifest.chunks_are_whole() {
-                    whole.insert(chunk.chunk_id().clone());
-                }
-            }
-        }
-    }
-    for (id, _) in chunks {
-        if !named.contains(id) && catalog.whole_record(id) {
-            whole.insert(id.clone());
-        }
-    }
-    whole
-}
-
-/// The history records a batch places, and the clock move they take.
-type PlannedHistory = (Vec<super::cas::HistoryPut>, Option<(u64, u64)>);
-
-/// The batch's new history records (Operations, then StepObservations, in
-/// batch order), with consecutive sequences from the clock and the clock
-/// move. Complete: a record the Store holds with other bytes, or that an
-/// unreadable pack may hold, refuses the batch; one it holds with equal
-/// bytes keeps its sequence and is not placed again.
-fn plan_history(
-    connection: &Connection,
-    cas: &NativeCasWriter<'_>,
-    catalog: &RegisteredCatalog,
-    batch: &WriteBatch,
-) -> Result<PlannedHistory> {
-    let mut records: Vec<(u8, &str, Vec<u8>, Option<String>)> = Vec::new();
-    for record in batch.entity_records() {
-        if let EntityRecord::Operation(value) = record {
-            records.push((
-                super::cas::OPERATION_KIND,
-                value.id().as_str(),
-                json(value)?.into_bytes(),
-                Some(value.space_id().as_str().to_owned()),
-            ));
-        }
-    }
-    for record in batch.entity_records() {
-        if let EntityRecord::StepObservation(value) = record {
-            records.push((
-                super::cas::OBSERVATION_KIND,
-                value.id().as_str(),
-                json(value)?.into_bytes(),
-                value.space_id().map(|space| space.as_str().to_owned()),
-            ));
-        }
-    }
-    let mut planned = Vec::new();
-    let mut planned_ids: std::collections::HashMap<(u8, [u8; 32]), &str> =
-        std::collections::HashMap::new();
-    for (code, id, body, space) in records {
-        let key = super::cas::history_key(code, id);
-        // Keys keep 16 bytes: an id whose key another id holds, stored or in
-        // this batch, is refused, never merged.
-        let collision = || StoreError::AdmissionRejected {
-            kind: "history key collision",
-            id: id.to_owned(),
-        };
-        match catalog
-            .history_record(cas.reader(), code, &key, None)
-            .map_err(cas_backend)?
-        {
-            Some((stored, _)) if stored == body => {}
-            Some((stored, _)) => match history_body_id(code, &stored) {
-                Some(other) if other != id => return Err(collision()),
-                Some(_) => {
-                    return Err(StoreError::Corruption {
-                        message: format!("immutable entity {id} has conflicting payload"),
-                    });
-                }
-                None => {
-                    return Err(StoreError::Corruption {
-                        message: format!("the history record filed for {id} does not decode"),
-                    });
-                }
-            },
-            None => {
-                if planned_ids
-                    .insert((code, key), id)
-                    .is_some_and(|other| other != id)
-                {
-                    return Err(collision());
-                }
-                planned.push((code, key, body, space));
-            }
-        }
-    }
-    if planned.is_empty() {
-        return Ok((Vec::new(), None));
-    }
-    let next: i64 = connection
-        .query_row(
-            "SELECT next_sequence FROM history_clock WHERE singleton=1",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sql_backend)?;
-    let from = u64::try_from(next)
-        .ok()
-        .filter(|next| *next >= 1 && *next > catalog.max_history_sequence())
-        .ok_or_else(|| StoreError::Corruption {
-            message: "the history clock is behind the registered history".into(),
-        })?;
-    let to = from
-        .checked_add(planned.len() as u64)
-        .filter(|to| *to <= i64::MAX as u64)
-        .ok_or_else(|| StoreError::Corruption {
-            message: "the history clock is exhausted".into(),
-        })?;
-    let records = planned
-        .into_iter()
-        .enumerate()
-        .map(
-            |(position, (code, key, body, space))| super::cas::HistoryPut {
-                code,
-                key,
-                body,
-                sequence: from + position as u64,
-                space,
-            },
-        )
-        .collect();
-    Ok((records, Some((from, to))))
-}
-
-/// Plans which objects of the batch become file records, from the writer's
-/// registered snapshot.
-fn plan_file_records(
-    cas: &NativeCasWriter<'_>,
-    catalog: &RegisteredCatalog,
-    batch: &WriteBatch,
-    chunks: &[(ChunkId, u64)],
-    whole_external: &std::collections::HashSet<ChunkId>,
-) -> Result<()> {
-    let mut supplied: std::collections::HashSet<ChunkId> =
-        chunks.iter().map(|(id, _)| id.clone()).collect();
-    let mut manifests = Vec::new();
-    // Files whose whole chunk the batch supplies: their file record is the
-    // whole one, even without its manifest, and also when the chunk is
-    // external and takes its domain from its registered record.
-    let mut whole_files: std::collections::HashSet<[u8; 32]> =
-        whole_external.iter().map(ChunkId::digest_bytes).collect();
-    for object in batch.canonical_objects() {
-        match object {
-            CanonicalObject::ChunkRaw(chunk) => {
-                supplied.insert(chunk.id().clone());
-                if chunk.is_whole() {
-                    whole_files.insert(chunk.id().digest_bytes());
-                }
-            }
-            CanonicalObject::FileManifest(manifest) => manifests.push(manifest),
-            _ => {}
-        }
-    }
-    let plan = super::cas::FileRecordPlan::new(catalog, manifests, &supplied, &whole_files)
-        .map_err(cas_backend)?;
-    cas.plan_file_records(plan).map_err(cas_backend)
-}
-
-/// Registers the batch's pack and loose objects. Their
-/// bytes were published and made durable by `put_ordered` before this
-/// transaction began (CAS before reference).
-///
-/// Safety rule of orphan collection (`NativeCas::collect_orphan_packs`):
-/// a pack is registered only here, by the exclusive session that published
-/// it, so a pack unregistered when an exclusive session starts never will
-/// be and is removed. Anything that would register a pack another session
-/// published (consolidation, receiving packs) must keep that rule, or give
-/// orphan collection a grace period first.
-fn register_publication(c: &Connection, publication: &PackPublication) -> Result<DurableHorizon> {
-    let mut horizon = DurableHorizon::default();
-    if let Some((name, digest, entries)) = &publication.pack {
-        let name = name
-            .to_str()
-            .ok_or_else(|| native_backend("pack name is not UTF-8"))?;
-        run(
-            c,
-            "INSERT INTO cas_packs(name,index_digest,entries,stored_inline) VALUES(?1,?2,?3,?4)",
-            params![
-                name,
-                &digest[..],
-                i64::try_from(*entries).map_err(native_backend)?,
-                i64::from(publication.inline.is_some())
-            ],
-        )?;
-        let seq = c.last_insert_rowid();
-        horizon.pack_seq = Some(seq);
-        // The clock moves with the pack holding the sequences it gave, by
-        // compare-and-set.
-        if let Some((from, to)) = publication.history_clock {
-            let from = i64::try_from(from).map_err(native_backend)?;
-            let to = i64::try_from(to).map_err(native_backend)?;
-            let moved = run(
-                c,
-                "UPDATE history_clock SET next_sequence=?2 WHERE singleton=1 AND next_sequence=?1",
-                params![from, to],
-            )?;
-            if moved != 1 {
-                return Err(StoreError::Corruption {
-                    message: "the history clock moved under the batch".into(),
-                });
-            }
-        }
-        // A small pack's image commits with its registration: durable with
-        // the batch, no file.
-        if let Some(image) = &publication.inline {
-            run(
-                c,
-                "INSERT INTO cas_pack_inline(pack_seq,image) VALUES(?1,?2)",
-                params![seq, image],
-            )?;
-        }
-        let keys = publication
-            .keys
-            .as_ref()
-            .ok_or_else(|| native_backend("a registered pack has no keys row"))?;
-        keys.insert(c, seq, digest).map_err(sql_backend)?;
-    }
-    for loose in &publication.loose {
-        let id = super::cas::raw_object_digest(&loose.object_id).map_err(cas_backend)?;
-        let kind = super::cas::content_kind_code(loose.object_id.kind());
-        let length = i64::try_from(loose.byte_length).map_err(native_backend)?;
-        let file = match &loose.file {
-            Some((file_id, file_length)) => Some((
-                super::cas::raw_file_digest(file_id)
-                    .ok_or_else(|| native_backend("invalid FileId"))?
-                    .to_vec(),
-                i64::try_from(*file_length).map_err(native_backend)?,
-            )),
-            None => None,
-        };
-        let (file_id, file_length) = file.unzip();
-        let inserted = run(
-            c,
-            "INSERT OR IGNORE INTO loose_objects(object_id,object_kind,byte_length,file_id,file_byte_length) VALUES(?1,?2,?3,?4,?5)",
-            params![&id[..], kind, length, file_id, file_length],
-        )?;
-        if inserted == 0 {
-            let same: bool = c
-                .query_row(
-                    "SELECT object_kind=?2 AND byte_length=?3 AND file_id IS ?4 AND file_byte_length IS ?5 FROM loose_objects WHERE object_id=?1",
-                    params![&id[..], kind, length, file_id, file_length],
-                    |row| row.get(0),
-                )
-                .map_err(sql_backend)?;
-            if !same {
-                return Err(StoreError::Corruption {
-                    message: format!(
-                        "loose_objects row for {} differs from the installed object",
-                        loose.object_id
-                    ),
-                });
-            }
-        } else {
-            horizon.loose.insert(loose.object_id.clone());
-        }
-    }
-    Ok(horizon)
-}
-
-/// Admissions set the bit of each registered copy in its (Space, pack)
-/// bitmap (or a loose admission row); bitmaps only grow.
-fn insert_admissions(c: &Connection, b: &WriteBatch, catalog: &RegisteredCatalog) -> Result<()> {
-    let entries: std::collections::HashMap<i64, u64> = catalog
-        .packs()
-        .iter()
-        .map(|pack| (pack.seq, pack.entries))
-        .collect();
-    let mut bitmaps: std::collections::BTreeMap<(String, i64), Vec<u8>> = Default::default();
-    for a in b.admissions() {
-        let object = a.object_id();
-        let (ordinals, loose) = catalog.logical_ordinals(object).map_err(cas_backend)?;
-        if ordinals.is_empty() && !loose {
-            return Err(StoreError::Corruption {
-                message: format!("admitted object {object} has no registered copy"),
-            });
-        }
-        for (seq, ordinal) in ordinals {
-            let key = (a.space_id().as_str().to_owned(), seq);
-            if !bitmaps.contains_key(&key) {
-                let pack_entries = *entries
-                    .get(&seq)
-                    .ok_or_else(|| native_backend("admitted copy in an unknown pack"))?;
-                let existing: Option<Vec<u8>> = c
-                    .query_row(
-                        "SELECT bitmap FROM space_pack_admissions WHERE space_id=?1 AND pack_seq=?2",
-                        params![key.0, seq],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(sql_backend)?;
-                let bitmap = match existing {
-                    Some(bitmap) => {
-                        super::cas::check_bitmap(&bitmap, pack_entries).map_err(|reason| {
-                            StoreError::Corruption {
-                                message: format!("space_pack_admissions: {reason}"),
-                            }
-                        })?;
-                        bitmap
-                    }
-                    None => vec![0; pack_entries.div_ceil(8) as usize],
-                };
-                bitmaps.insert(key.clone(), bitmap);
-            }
-            if let Some(bitmap) = bitmaps.get_mut(&key) {
-                super::cas::set_bit(bitmap, ordinal);
-            }
-        }
-        if loose {
-            let id = super::cas::raw_object_digest(object).map_err(cas_backend)?;
-            run(
-                c,
-                "INSERT OR IGNORE INTO space_loose_admissions(space_id,object_id) VALUES(?1,?2)",
-                params![a.space_id().as_str(), &id[..]],
-            )?;
-        }
-    }
-    for ((space, seq), bitmap) in bitmaps {
-        run(
-            c,
-            "INSERT INTO space_pack_admissions(space_id,pack_seq,bitmap) VALUES(?1,?2,?3) ON CONFLICT(space_id,pack_seq) DO UPDATE SET bitmap=excluded.bitmap",
-            params![space, seq, bitmap],
-        )?;
-    }
-    Ok(())
-}
-
-fn apply_mutations(c: &Connection, b: &WriteBatch, repo: &NativeScmRepository) -> Result<()> {
-    for m in b.mutations() {
-        match m {
-            StoreMutation::RepositoryView(v) => {
-                let current:Option<(u64,String)>=c.query_row("SELECT generation,repository_view_id FROM current_repository_views WHERE space_id=?1",[v.space_id().as_str()],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql_backend)?;
-                let matches = current
-                    .as_ref()
-                    .map(|(g, id)| {
-                        *g == v.expected_generation()
-                            && v.expected_view_id().is_some_and(|x| x.as_str() == id)
-                    })
-                    .unwrap_or(v.expected_generation() == 0 && v.expected_view_id().is_none());
-                if !matches {
-                    return Err(StoreError::CasMismatch {
-                        target: format!("repository_view:{}", v.space_id()),
-                    });
-                }
-                run(
-                    c,
-                    "INSERT INTO current_repository_views(space_id,generation,repository_view_id,updated_by_transaction_id) VALUES(?1,?2,?3,?4) ON CONFLICT(space_id) DO UPDATE SET generation=excluded.generation,repository_view_id=excluded.repository_view_id,updated_by_transaction_id=excluded.updated_by_transaction_id",
-                    params![
-                        v.space_id().as_str(),
-                        v.new_generation(),
-                        v.new_view_id().as_str(),
-                        b.transaction_id().as_str()
-                    ],
-                )?;
-                repo.hit(RepositoryFaultPoint::AfterRepositoryViewCas)?;
-            }
-            StoreMutation::OperationHeads(v) => {
-                let mut stmt=c.prepare("SELECT operation_id FROM operation_heads WHERE space_id=?1 ORDER BY ordinal").map_err(sql_backend)?;
-                let actual = stmt
-                    .query_map([v.space_id().as_str()], |r| r.get::<_, String>(0))
-                    .map_err(sql_backend)?
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(sql_backend)?;
-                if actual
-                    != v.expected_head_ids()
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                {
-                    return Err(StoreError::CasMismatch {
-                        target: format!("operation_heads:{}", v.space_id()),
-                    });
-                }
-                run(
-                    c,
-                    "DELETE FROM operation_heads WHERE space_id=?1",
-                    [v.space_id().as_str()],
-                )?;
-                for (i, h) in v.new_head_ids().iter().enumerate() {
-                    run(
-                        c,
-                        "INSERT INTO operation_heads(space_id,operation_id,ordinal,updated_by_transaction_id) VALUES(?1,?2,?3,?4)",
-                        params![
-                            v.space_id().as_str(),
-                            h.as_str(),
-                            i,
-                            b.transaction_id().as_str()
-                        ],
-                    )?;
-                }
-                repo.hit(RepositoryFaultPoint::AfterOperationHeadsCas)?;
-            }
-            StoreMutation::WorktreeActiveOperation(v) => {
-                let payload:String=c.query_row("SELECT payload_json FROM worktrees WHERE worktree_id=?1 AND active_operation_id=?2",params![v.worktree_id().as_str(),v.expected_operation_id().as_str()],|r|r.get(0)).optional().map_err(sql_backend)?.ok_or_else(||StoreError::CasMismatch{target:format!("worktree_active_operation:{}",v.worktree_id())})?;
-                let mut value: serde_json::Value =
-                    serde_json::from_str(&payload).map_err(|e| StoreError::Corruption {
-                        message: e.to_string(),
-                    })?;
-                value
-                    .as_object_mut()
-                    .ok_or_else(|| StoreError::Corruption {
-                        message: "Worktree payload is not an object".into(),
-                    })?
-                    .insert(
-                        "activeOperationId".into(),
-                        serde_json::Value::String(v.new_operation_id().to_string()),
-                    );
-                let payload = String::from_utf8(canonical_json(&value).map_err(|e| {
-                    StoreError::Serialization {
-                        message: e.to_string(),
-                    }
-                })?)
-                .map_err(|e| StoreError::Serialization {
-                    message: e.to_string(),
-                })?;
-                run(
-                    c,
-                    "UPDATE worktrees SET active_operation_id=?1,payload_json=?2 WHERE worktree_id=?3",
-                    params![
-                        v.new_operation_id().as_str(),
-                        payload,
-                        v.worktree_id().as_str()
-                    ],
-                )?;
-                repo.hit(RepositoryFaultPoint::AfterWorktreeCas)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn json<T: Serialize>(v: &T) -> Result<String> {
@@ -1532,11 +554,16 @@ fn native_backend(e: impl std::fmt::Display) -> StoreError {
         message: e.to_string(),
     }
 }
-pub(super) fn open_read_retry(root: &Path) -> Result<super::NativeStoreOpen> {
+fn corruption(e: impl std::fmt::Display) -> StoreError {
+    StoreError::Corruption {
+        message: e.to_string(),
+    }
+}
+pub(super) fn open_read_retry(root: &Path) -> Result<NativeStoreOpen> {
     acquire("short repository read", SHORT_WAIT, || open(root)).map_err(native_backend)
 }
 
-pub(super) fn open_exclusive_retry(root: &Path) -> Result<super::NativeStoreExclusive> {
+pub(super) fn open_exclusive_retry(root: &Path) -> Result<NativeStoreExclusive> {
     acquire("short repository write", SHORT_WAIT, || {
         open_exclusive(root)
     })
@@ -1549,11 +576,6 @@ fn cas_backend(e: super::CasError) -> StoreError {
             StoreError::Backend { message }
         }
         _ => StoreError::Corruption { message },
-    }
-}
-fn schema_backend(e: impl std::fmt::Display) -> StoreError {
-    StoreError::Corruption {
-        message: e.to_string(),
     }
 }
 pub(super) fn sql_backend(e: rusqlite::Error) -> StoreError {
@@ -1590,21 +612,6 @@ impl ScmReader for NativeScmRepository {
     }
     fn proof_in_space(&self, p: &ProofId, s: &SpaceId) -> Result<bool> {
         self.with_reader(|r| r.proof_in_space(p, s))
-    }
-}
-
-/// The id a history record's canonical `body` (kind `code`) names, `None`
-/// when it does not decode: its key keeps 16 bytes of a derivation, so
-/// another id's record may be filed under the same key.
-fn history_body_id(code: u8, body: &[u8]) -> Option<String> {
-    if code == super::cas::OPERATION_KIND {
-        serde_json::from_slice::<Operation>(body)
-            .ok()
-            .map(|value| value.id().as_str().to_owned())
-    } else {
-        serde_json::from_slice::<StepObservation>(body)
-            .ok()
-            .map(|value| value.id().as_str().to_owned())
     }
 }
 

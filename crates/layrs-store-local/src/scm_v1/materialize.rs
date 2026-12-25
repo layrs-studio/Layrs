@@ -8,7 +8,7 @@
 //! - `replace`: any other write moves the originals into a durable backup, and
 //!   keeps a journal from which `recover` puts them back.
 use super::repository::{
-    self, JournalPermit, ValidatedSession, open_exclusive_retry as open_exclusive,
+    self, BatchSession, JournalPermit, open_exclusive_retry as open_exclusive,
     open_read_retry as open,
 };
 use super::{
@@ -261,7 +261,7 @@ impl CheckoutWrite<'_> {
     fn commit(
         &self,
         lease: &RecoveryLease,
-        session: Option<ValidatedSession>,
+        session: Option<BatchSession>,
         sources: &mut CheckoutSources<'_>,
         record: impl FnOnce() + Send,
     ) -> io::Result<ApplyBatchOutcome> {

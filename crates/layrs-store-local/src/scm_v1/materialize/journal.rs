@@ -1,7 +1,7 @@
 //! The session that journals a checkout write. The batch is validated first,
 //! as its commit will validate it: a write that cannot be recorded never
 //! begins. The journal is durable before any checkout path moves.
-use super::repository::ValidatedSession;
+use super::repository::BatchSession;
 use super::staging::Staged;
 use super::*;
 use layrs_store::scm::StoreError;
@@ -39,7 +39,7 @@ pub(super) fn create_and_claim(
     staged: &Staged<'_>,
     held: bool,
     sources: &mut CheckoutSources<'_>,
-) -> io::Result<(RecoveryLease, ValidatedSession)> {
+) -> io::Result<(RecoveryLease, BatchSession)> {
     let _span = crate::perf::span("materialize.session_journal");
     let session = validate(write, sources)?;
     if held {
@@ -59,13 +59,13 @@ pub(super) fn create_and_claim(
 }
 
 /// Ends the session with a checked checkpoint: the journal is durable.
-pub(super) fn finish(session: ValidatedSession) -> io::Result<()> {
+pub(super) fn finish(session: BatchSession) -> io::Result<()> {
     let database = session.store.layout().sqlite_path();
     sqlite::finish_writer(session.writer, database).map_err(error)
 }
 
 /// The session goes on to the metadata commit, whose checkpoint ends it.
-pub(super) fn hold(session: ValidatedSession) -> io::Result<ValidatedSession> {
+pub(super) fn hold(session: BatchSession) -> io::Result<BatchSession> {
     synchronous(&session.writer, "NORMAL")?;
     Ok(session)
 }
@@ -77,23 +77,25 @@ fn synchronous(writer: &Connection, mode: &str) -> io::Result<()> {
 }
 
 fn commit<T>(
-    session: ValidatedSession,
+    session: BatchSession,
     work: impl FnOnce(&mut NativeRecovery<'_>) -> RecoveryResult<T>,
-) -> io::Result<(T, ValidatedSession)> {
-    let ValidatedSession {
+) -> io::Result<(T, BatchSession)> {
+    let BatchSession {
         store,
-        locked_at_ms,
         writer,
+        locked_at_ms,
+        validated,
     } = session;
     let mut journal = NativeRecovery::with_writer(&store, writer);
     let written = work(&mut journal).map_err(error)?;
     let writer = journal.into_writer();
     Ok((
         written,
-        ValidatedSession {
+        BatchSession {
             writer,
             store,
             locked_at_ms,
+            validated,
         },
     ))
 }
@@ -135,7 +137,7 @@ fn evidence(change: &Change<'_>, staged: &Staged<'_>) -> Vec<RecoveryPath> {
 fn validate(
     write: &CheckoutWrite<'_>,
     sources: &mut CheckoutSources<'_>,
-) -> io::Result<ValidatedSession> {
+) -> io::Result<BatchSession> {
     let store = write.store.open_exclusive()?;
     let locked_at_ms = write.faults.lease_time_ms()?;
     let writer = store.begin_session_writer().map_err(error)?;
@@ -144,10 +146,11 @@ fn validate(
     validate_batch(write, &store, &writer, sources)?;
     let writer = writer.into_inner().map_err(error)?;
     writer.execute_batch("ROLLBACK").map_err(error)?;
-    Ok(ValidatedSession {
+    Ok(BatchSession {
         writer,
         store,
         locked_at_ms,
+        validated: true,
     })
 }
 
