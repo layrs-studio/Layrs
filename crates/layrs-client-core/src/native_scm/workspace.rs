@@ -176,7 +176,13 @@ impl NativeWorkspace {
                 "Worktree locator Store identity changed",
             ));
         }
-        let candidates = scm_v1::worktrees::registered_worktrees(&store)?
+        let registered = scm_v1::worktrees::registered_worktrees(&store)?;
+        if locator.is_none() && registered.is_empty() {
+            return Err(NativeClientError::InvalidState(
+                scm_v1::INTERRUPTED_CREATION,
+            ));
+        }
+        let candidates = registered
             .into_iter()
             .filter(|w| w.filesystem_identity() == checkout.identity())
             .collect::<Vec<_>>();
@@ -429,7 +435,7 @@ impl NativeWorkspace {
 
 /// Creates the Store of a new project, which holds no Step until `first` is
 /// accepted: on any failure it is removed, so the folder is as it was. An
-/// existing `.layrs` is never touched, nor one that replaced this call's own
+/// existing `.layrs` is never removed, nor one that replaced this call's own
 /// meanwhile.
 fn create_store(
     store_path: &Path,
@@ -456,25 +462,18 @@ fn create_store(
     created
 }
 
-/// Removes the Store a refused `initialize` created, only while it is that
-/// Store, through pinned handles only (`remove_owned_folder`): the same
-/// folder, when its identity was read,
-/// whose marker names this call's StoreId; when creation stopped before the
-/// marker, only an empty folder. Its contents go through the pinned handle
-/// and the `.layrs` name only once empty: a replacement is never removed,
-/// and nothing is left under another name for a later capture to take.
+/// Removes the Store a refused `initialize` created, through pinned handles
+/// only (`remove_owned_folder`): the same folder, when its identity was read,
+/// once `withdraw` proved that it still holds nothing; when creation stopped
+/// before the marker, only an empty folder.
 fn remove_created_store(store_path: &Path, store_id: &StoreId, identity: Option<&str>) {
     let (Some(parent), Some(name)) = (store_path.parent(), store_path.file_name()) else {
         return;
     };
     let _ = scm_v1::remove_owned_folder(parent, name, identity, |folder| {
-        match scm_v1::inspect(folder) {
-            Ok(scm_v1::NativeStoreInspection::AbsentOrEmpty { .. }) => Some(false),
-            Ok(
-                scm_v1::NativeStoreInspection::NativeReady { marker, .. }
-                | scm_v1::NativeStoreInspection::NativeInitializing { marker, .. },
-            ) if marker.store_id() == store_id => Some(true),
-            _ => None,
+        match scm_v1::inspect(folder).ok()? {
+            scm_v1::NativeStoreInspection::AbsentOrEmpty { .. } => Some(false),
+            _ => scm_v1::withdraw(folder, store_id).ok()?.then_some(true),
         }
     });
 }

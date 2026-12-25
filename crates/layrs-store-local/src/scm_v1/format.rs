@@ -11,11 +11,13 @@ use serde::{Deserialize, Serialize};
 use super::layout::{NativeStoreAudit, NativeStoreExclusive, NativeStoreLayout, NativeStoreOpen};
 
 use super::sqlite::{self, ScmSchemaError};
+use super::vfs_recovery::remove_pinned_contents;
 use crate::StoreError;
 use crate::layout::{
     create_dir_all_durable, create_new_file_no_follow, open_read_no_follow, sync_directory,
 };
 use crate::lock::{SessionMode, StoreLock};
+use crate::secure_fs::PinnedDirectory;
 
 pub const FORMAT_MAGIC: &str = "LAYRS_NATIVE_STORE";
 pub const FORMAT_SCHEMA: &str = "layrs.store-format.v1";
@@ -23,6 +25,8 @@ pub const FORMAT_SCHEMA: &str = "layrs.store-format.v1";
 /// Stores of partial checkouts share the magic, with versions of their own.
 pub const FORMAT_VERSION: u32 = 8;
 pub const MAX_FORMAT_BYTES: u64 = 64 * 1024;
+const STAGED_MARKER_PREFIX: &str = ".FORMAT-";
+const STAGED_MARKER_SUFFIX: &str = ".tmp";
 
 /// What a Store of another complete format tells its user. Nothing converts
 /// one: its work leaves through the Layrs that created it.
@@ -33,6 +37,10 @@ pub fn other_format_message(found_version: u64) -> String {
          or run `layrs git export`, then clone or import that with this one"
     )
 }
+
+/// What a Store whose creation stopped before its first Space tells its user.
+pub const INTERRUPTED_CREATION: &str = "the creation of this Layrs Store was interrupted, and it \
+     holds nothing yet: run `layrs init` again (before a new clone, delete its `.layrs` folder)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -123,9 +131,7 @@ impl NativeStoreInspection {
         match self {
             Self::AbsentOrEmpty { .. } => "there is no Layrs Store here".into(),
             Self::NativeReady { .. } => "a Layrs Store already exists here".into(),
-            Self::NativeInitializing { .. } => {
-                "the creation of this Layrs Store was interrupted".into()
-            }
+            Self::NativeInitializing { .. } => INTERRUPTED_CREATION.into(),
             Self::OtherFormat { found_version, .. } => other_format_message(*found_version),
             Self::InvalidNative { reason, .. } => {
                 format!("the format marker of this Layrs Store is invalid: {reason}")
@@ -222,59 +228,67 @@ pub fn inspect(root: impl AsRef<Path>) -> Result<NativeStoreInspection, NativeSt
     if layout.format_path().exists() {
         return inspect_marker(layout);
     }
-    if directory_is_empty(layout.root())? {
-        return Ok(NativeStoreInspection::AbsentOrEmpty { layout });
+    // A creation stopped before it published its marker leaves only its stage.
+    for entry in fs::read_dir(layout.root())? {
+        if !is_staged_marker(&entry?.file_name()) {
+            return Ok(NativeStoreInspection::Unrecognized { layout });
+        }
     }
-    Ok(NativeStoreInspection::Unrecognized { layout })
+    Ok(NativeStoreInspection::AbsentOrEmpty { layout })
 }
 
-/// Initializes only an absent/empty root or resumes this format's own marker.
+/// Creates the Store `store_id` in an absent or empty root, resumes its own
+/// creation, or takes over one that stopped before its first Space. Of several
+/// creations at once, the last to hold the Store's lock goes on; the others
+/// find another Store id there and are refused.
 pub fn init(
     root: impl AsRef<Path>,
     store_id: StoreId,
 ) -> Result<NativeStoreOpen, NativeStoreError> {
-    let inspection = inspect(root)?;
-    let layout = inspection.layout().clone();
-    match inspection {
+    let refused = |inspection| NativeStoreError::UnsupportedFormat {
+        inspection: Box::new(inspection),
+    };
+    let found = inspect(root)?;
+    let layout = found.layout().clone();
+    let initializing = FormatMarker::new(store_id.clone(), FormatState::Initializing);
+    match found {
         NativeStoreInspection::AbsentOrEmpty { .. } => {
             create_dir_all_durable(layout.root())?;
-            publish_marker(
-                &layout,
-                &FormatMarker::new(store_id.clone(), FormatState::Initializing),
-            )?;
-        }
-        NativeStoreInspection::NativeInitializing { marker, .. } => {
-            if marker.store_id() != &store_id {
-                return Err(NativeStoreError::StoreIdMismatch {
-                    expected: marker.store_id().clone(),
-                    actual: store_id,
-                });
+            match publish_first_marker(&layout, &initializing) {
+                Err(NativeStoreError::Io(error))
+                    if error.kind() == io::ErrorKind::AlreadyExists =>
+                {
+                    return Err(refused(inspect(layout.root())?));
+                }
+                published => published?,
             }
         }
-        other => {
-            return Err(NativeStoreError::UnsupportedFormat {
-                inspection: Box::new(other),
-            });
-        }
+        NativeStoreInspection::NativeInitializing { .. }
+        | NativeStoreInspection::NativeReady { .. } => {}
+        _ => return Err(refused(found)),
     }
 
     layout.ensure_lock_boundary()?;
-    let store_lock = StoreLock::acquire_existing(layout.lock_path(), SessionMode::Exclusive)?;
+    let store_lock = match StoreLock::acquire_existing(layout.lock_path(), SessionMode::Exclusive) {
+        // A Store at work is a complete one.
+        Err(StoreError::LockBusy(_))
+            if matches!(found, NativeStoreInspection::NativeReady { .. }) =>
+        {
+            return Err(refused(found));
+        }
+        lock => lock?,
+    };
     match inspect(layout.root())? {
         NativeStoreInspection::NativeInitializing { marker, .. }
             if marker.store_id() == &store_id => {}
-        NativeStoreInspection::NativeInitializing { marker, .. } => {
-            return Err(NativeStoreError::StoreIdMismatch {
-                expected: marker.store_id().clone(),
-                actual: store_id,
-            });
+        NativeStoreInspection::NativeInitializing { .. } => take_over(&layout, &initializing)?,
+        NativeStoreInspection::NativeReady { .. } if !holds_a_space(&layout)? => {
+            take_over(&layout, &initializing)?;
         }
-        other => {
-            return Err(NativeStoreError::UnsupportedFormat {
-                inspection: Box::new(other),
-            });
-        }
+        other => return Err(refused(other)),
     }
+    // Left by a creation stopped before it published its marker.
+    remove_pinned_contents(&PinnedDirectory::open(layout.root())?, is_staged_marker)?;
     layout.ensure_bootstrap_directories()?;
     let connection = if layout.sqlite_path().exists() {
         sqlite::open_existing(layout.sqlite_path(), Duration::from_secs(5))?
@@ -293,6 +307,63 @@ pub fn init(
     open(layout.root())
 }
 
+/// Whether anything was ever recorded in this Ready Store: its first batch
+/// creates its Space. The caller holds the exclusive Store lock.
+fn holds_a_space(layout: &NativeStoreLayout) -> Result<bool, NativeStoreError> {
+    super::compaction::refuse_active(layout)?;
+    if sqlite::has_uncheckpointed_wal(layout.sqlite_path())? {
+        sqlite::checkpoint_orphaned_wal(layout.sqlite_path(), Duration::from_secs(5))?;
+    }
+    let connection = sqlite::open_read_only(layout.sqlite_path(), Duration::from_secs(5))?;
+    let held = connection.query_row("SELECT EXISTS(SELECT 1 FROM spaces)", [], |row| row.get(0));
+    Ok(held.map_err(ScmSchemaError::from)?)
+}
+
+/// Makes a Store that holds nothing the one `marker` names, and empties it.
+/// The marker goes first: from then on whoever was creating the Store is
+/// refused, and an emptying that stops is taken over in turn. The caller holds
+/// the exclusive Store lock, whose file stays.
+fn take_over(layout: &NativeStoreLayout, marker: &FormatMarker) -> Result<(), NativeStoreError> {
+    publish_marker(layout, marker)?;
+    let named = |path: &Path, name: &std::ffi::OsStr| path.file_name() == Some(name);
+    remove_pinned_contents(&PinnedDirectory::open(layout.root())?, |name| {
+        !named(layout.format_path(), name) && !named(layout.metadata_dir(), name)
+    })?;
+    remove_pinned_contents(&PinnedDirectory::open(layout.metadata_dir())?, |name| {
+        !named(layout.lock_path(), name)
+    })?;
+    Ok(())
+}
+
+/// Gives up the Store `store_id`, which its creator could not finish: without
+/// its marker, no other creation takes it over while its files are removed.
+/// `false`, and nothing changed, for another Store or one that holds a Space.
+pub fn withdraw(root: impl AsRef<Path>, store_id: &StoreId) -> Result<bool, NativeStoreError> {
+    let own = |found: &NativeStoreInspection| {
+        matches!(
+            found,
+            NativeStoreInspection::NativeInitializing { marker, .. }
+                | NativeStoreInspection::NativeReady { marker, .. }
+                if marker.store_id() == store_id
+        )
+    };
+    let found = inspect(root)?;
+    if !own(&found) {
+        return Ok(false);
+    }
+    let layout = found.layout();
+    layout.ensure_lock_boundary()?;
+    let _store_lock = StoreLock::acquire_existing(layout.lock_path(), SessionMode::Exclusive)?;
+    let found = inspect(layout.root())?;
+    let ready = matches!(found, NativeStoreInspection::NativeReady { .. });
+    if !own(&found) || (ready && holds_a_space(layout)?) {
+        return Ok(false);
+    }
+    fs::remove_file(layout.format_path())?;
+    sync_directory(layout.root())?;
+    Ok(true)
+}
+
 /// Removes the folder `parent/name`, which the caller created and gives up (a
 /// refused `init`), through pinned handles only. The folder is pinned and must
 /// have identity `identity` when one is given; `owned` then reads it at its
@@ -307,7 +378,7 @@ pub fn remove_owned_folder(
     identity: Option<&str>,
     owned: impl FnOnce(&Path) -> Option<bool>,
 ) -> io::Result<bool> {
-    let parent = crate::secure_fs::PinnedDirectory::open(parent)?;
+    let parent = PinnedDirectory::open(parent)?;
     let folder = parent.open_child(name)?;
     if identity.is_some_and(|identity| identity != folder.identity_token()) {
         return Ok(false);
@@ -317,7 +388,7 @@ pub fn remove_owned_folder(
     };
     folder.verify_path_identity()?;
     if contents {
-        super::vfs_recovery::remove_pinned_contents(&folder)?;
+        remove_pinned_contents(&folder, |_| true)?;
     }
     drop(folder);
     parent.remove_empty_child(name)?;
@@ -589,9 +660,30 @@ fn inspect_marker_uncached(
     }
 }
 
+/// The caller holds the exclusive Store lock.
 fn publish_marker(
     layout: &NativeStoreLayout,
     marker: &FormatMarker,
+) -> Result<(), NativeStoreError> {
+    publish_marker_with(layout, marker, atomic_replace)
+}
+
+/// The marker of a Store that has no lock yet: never in place of another one,
+/// which may name a Store finished since the folder was seen empty.
+fn publish_first_marker(
+    layout: &NativeStoreLayout,
+    marker: &FormatMarker,
+) -> Result<(), NativeStoreError> {
+    publish_marker_with(layout, marker, |staged, published| {
+        fs::hard_link(staged, published)?;
+        fs::remove_file(staged)
+    })
+}
+
+fn publish_marker_with(
+    layout: &NativeStoreLayout,
+    marker: &FormatMarker,
+    publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> Result<(), NativeStoreError> {
     let bytes = marker.canonical_bytes()?;
     let temporary_path = unique_marker_temp(layout.root());
@@ -600,7 +692,7 @@ fn publish_marker(
         temporary.write_all(&bytes)?;
         temporary.sync_all()?;
         sync_directory(layout.root())?;
-        atomic_replace(&temporary_path, layout.format_path())?;
+        publish(&temporary_path, layout.format_path())?;
         sync_directory(layout.root())
     })();
     if result.is_err() {
@@ -615,7 +707,16 @@ fn unique_marker_temp(root: &Path) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|value| value.as_nanos())
         .unwrap_or_default();
-    root.join(format!(".FORMAT-{}-{timestamp}.tmp", std::process::id()))
+    root.join(format!(
+        "{STAGED_MARKER_PREFIX}{}-{timestamp}{STAGED_MARKER_SUFFIX}",
+        std::process::id()
+    ))
+}
+
+fn is_staged_marker(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        name.starts_with(STAGED_MARKER_PREFIX) && name.ends_with(STAGED_MARKER_SUFFIX)
+    })
 }
 
 #[cfg(windows)]
@@ -648,10 +749,6 @@ pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()
 #[cfg(not(windows))]
 pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
     fs::rename(source, destination)
-}
-
-fn directory_is_empty(path: &Path) -> io::Result<bool> {
-    Ok(fs::read_dir(path)?.next().transpose()?.is_none())
 }
 
 fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
@@ -687,20 +784,46 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>>
 }
 
 #[cfg(test)]
-mod owned_folder_tests {
+mod tests {
     use super::*;
+
+    fn temporary(name: &str) -> PathBuf {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "layrs-{name}-{}-{}",
+            std::process::id(),
+            since.as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    /// An `init` that saw the folder empty, and is slower than another one,
+    /// must not take the place of the Store finished meanwhile.
+    #[test]
+    fn a_first_marker_never_replaces_another() {
+        let root = temporary("first-marker");
+        let finished = StoreId::parse("store:finished").unwrap();
+        drop(init(&root, finished.clone()).unwrap());
+        let layout = NativeStoreLayout::new(&root).unwrap();
+        let late = StoreId::parse("store:late").unwrap();
+        let late = FormatMarker::new(late, FormatState::Initializing);
+        assert!(publish_first_marker(&layout, &late).is_err());
+        assert_eq!(open(&root).unwrap().store_id(), &finished);
+        assert_eq!(
+            fs::read_dir(&root)
+                .unwrap()
+                .filter(|entry| { is_staged_marker(&entry.as_ref().unwrap().file_name()) })
+                .count(),
+            0
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     /// A refused `init` removes only its own Store, through pinned handles.
     #[test]
     fn only_an_owned_folder_is_removed() {
-        let parent = std::env::temp_dir().join(format!(
-            "layrs-owned-folder-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let parent = temporary("owned-folder");
         fs::create_dir_all(parent.join("a/sub")).unwrap();
         fs::write(parent.join("a/x"), b"x").unwrap();
         fs::write(parent.join("a/sub/y"), b"y").unwrap();
