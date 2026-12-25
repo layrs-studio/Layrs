@@ -568,166 +568,108 @@ fn convert(
 }
 
 impl PartialStoreFamily {
-    /// Abandon only an unready imported destination. Physical source, destination
-    /// checkout and private database survive; registry/claims cease blocking GC.
-    /// A ready destination or any accepted new local history cannot be abandoned.
+    /// Abandon only an unready member: a conversion or a creation interrupted at
+    /// any point. Its registration names it, since a missing `FORMAT` or checkout
+    /// cannot. Physical source, destination checkout and private database
+    /// survive; registry/claims cease blocking GC. A ready member, accepted new
+    /// local history and an unreadable private identity are never forgotten.
     pub fn abandon_conversion(&self, destination: impl AsRef<Path>) -> Result<()> {
         let root = std::path::absolute(destination)?;
-        let marker = format::read_marker(&root)?;
-        if marker.import_digest.is_none() {
-            return Err(invalid("destination is not a conversion"));
-        }
-        self.abandon_registered(&marker.identity.worktree_id, Some(&marker))
-    }
-    /// Abandon only a proven unready bootstrap/import, even if its checkout or
-    /// FORMAT is missing. Physical files survive. Ready owners, new captures,
-    /// and unreadable private identities are never forgotten.
-    pub fn abandon_initializing(&self, worktree_id: &WorktreeId) -> Result<()> {
-        self.abandon_registered(worktree_id, None)
-    }
-    fn abandon_registered(
-        &self,
-        worktree_id: &WorktreeId,
-        expected: Option<&format::Marker>,
-    ) -> Result<()> {
         let lease = self.lease(SessionMode::Exclusive)?;
-        let catalog = lease.catalog(false)?;
-        let (payload, state): (Vec<u8>, String) = catalog.connection.query_row(
-            "SELECT marker,state FROM worktrees WHERE id=?1 AND length(marker)<=65536",
-            [worktree_id.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        drop(catalog);
-        let marker: format::Marker = serde_json::from_slice(&payload).map_err(invalid)?;
-        marker.validate()?;
-        if marker.bytes()? != payload
-            || &marker.identity.worktree_id != worktree_id
-            || expected.is_some_and(|e| e != &marker)
-            || state != "initializing"
-        {
+        let interrupted = lease.initializing_at(&root)?;
+        if interrupted.is_empty() {
             return Err(invalid(
-                "accepted or mismatched destination cannot be abandoned",
+                "no interrupted conversion is registered for this destination",
             ));
         }
-        let binding = marker
-            .shared
-            .as_ref()
-            .ok_or_else(|| invalid("conversion has no shared binding"))?;
-        if binding != &self.binding(worktree_id, binding.database_identity.clone())
-            || marker.identity.store_id != self.identity().store_id
-            || marker.identity.space_id != self.identity().space_id
-            || marker.identity.origin != self.identity().origin
-            || marker.identity.principal_id != self.identity().principal_id
-        {
-            return Err(invalid("conversion does not belong to this family"));
+        interrupted
+            .into_iter()
+            .try_for_each(|marker| self.abandon(&lease, marker))
+    }
+    fn abandon(&self, lease: &shared::Lease, marker: format::Marker) -> Result<()> {
+        if !self.owns(&marker) || lease.registered_state(&marker)? != "initializing" {
+            return Err(invalid("interrupted member does not belong to this family"));
         }
-        if lease.registered_state(&marker)? != "initializing" {
-            return Err(invalid("accepted destination cannot be abandoned"));
-        }
-        let _lock = StoreLock::acquire_existing(
-            &binding.metadata_path.join("layrs.lock"),
-            SessionMode::Exclusive,
-        )
-        .map_err(invalid)?;
-        let metadata = PinnedDirectory::open(&binding.metadata_path)?;
-        let pin =
-            super::file::DatabasePin::open(&binding.metadata_path.join("projection.sqlite3"))?;
-        if pin.identity() != binding.database_identity {
-            return Err(invalid("conversion database replaced"));
-        }
-        if metadata.identity_token() != marker.metadata_identity {
-            return Err(invalid(
-                "private bootstrap directory replaced; restore backup before recovery",
-            ));
-        }
-        pin.verify(&binding.metadata_path.join("projection.sqlite3"))?;
         let target = ProjectionStore {
             root: PathBuf::from(&marker.checkout_root),
-            marker: marker.clone(),
+            marker,
         };
-        let read = database::connect(&binding.metadata_path.join("projection.sqlite3"), false)?;
-        database::validate(&read, &marker)?;
-        drop(read);
-        let mut c = database::connect(&binding.metadata_path.join("projection.sqlite3"), true)?;
-        database::validate(&c, &marker)?;
-        let imported: bool =
-            c.query_row("SELECT EXISTS(SELECT 1 FROM projection_imports)", [], |r| {
-                r.get(0)
-            })?;
-        let limit = if imported {
-            provenance(&c, &target)?
-                .ok_or_else(|| invalid("missing import proof"))?
-                .imported_capture_count
-        } else {
-            if database::current(&c)?.generation != 0 || c.query_row("SELECT EXISTS(SELECT 1 FROM projection_claims) OR EXISTS(SELECT 1 FROM projection_preparations) OR EXISTS(SELECT 1 FROM projection_budgets) OR EXISTS(SELECT 1 FROM projection_prejournal) OR EXISTS(SELECT 1 FROM projection_publications)",[],|r|r.get::<_,bool>(0))? {
-                return Err(invalid("bootstrap contains accepted dependencies; retained"));
-            }
-            0
-        };
-        let max: u64 = c.query_row(
-            "SELECT COALESCE(MAX(sequence),0) FROM projection_captures",
-            [],
-            |r| r.get(0),
-        )?;
-        if max > limit {
-            return Err(invalid("destination has new local captures; retained"));
+        let owner = &target.identity().worktree_id;
+        let path = target.marker.metadata_path(&target.root);
+        let database_path = path.join("projection.sqlite3");
+        let _lock = StoreLock::acquire_existing(&path.join("layrs.lock"), SessionMode::Exclusive)
+            .map_err(invalid)?;
+        let metadata = PinnedDirectory::open(&path)?;
+        let pin = super::file::DatabasePin::open(&database_path)?;
+        if !target.marker.binds(&metadata, &pin) {
+            return Err(invalid(
+                "private metadata of the member replaced; restore backup before recovery",
+            ));
         }
-        let ready: bool = c.query_row(
-            "SELECT COALESCE((SELECT ready FROM projection_conversion WHERE singleton=1),0)",
-            [],
-            |r| r.get(0),
-        )?;
-        if ready {
-            return Err(invalid("destination acceptance committed; resume instead"));
+        pin.verify(&database_path)?;
+        // A writer may recover a journal: the identity is read before one opens.
+        database::validate(&database::connect(&database_path, false)?, &target.marker)?;
+        let mut c = database::connect(&database_path, true)?;
+        database::validate(&c, &target.marker)?;
+        require_unaccepted(&c, &target)?;
+        for reservation in lease.reservations(owner)? {
+            lease.cancel_installations(&reservation, owner)?;
         }
-        database::require_mutable(&c)?;
-        let catalog = lease.catalog(false)?;
-        let mut q = catalog
-            .connection
-            .prepare("SELECT id FROM reservations WHERE owner=?1 ORDER BY id")?;
-        let reservations = q
-            .query_map([marker.identity.worktree_id.as_str()], |r| {
-                r.get::<_, String>(0)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(q);
-        drop(catalog);
-        for reservation in &reservations {
-            lease.cancel_installations(reservation, &marker.identity.worktree_id)?;
-        }
-        // Even DELETE on an empty table can advance SQLite's header counters.
-        // A fresh bootstrap has no private ownership to retire: preserve its
-        // database byte-for-byte and remove only the shared registry intent.
-        let private_ownership: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM projection_claims) OR EXISTS(SELECT 1 FROM projection_budgets)",
-            [],
-            |r| r.get(0),
-        )?;
-        if private_ownership {
-            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute("DELETE FROM projection_claims", [])?;
-            tx.execute("DELETE FROM projection_budgets", [])?;
-            tx.commit()?;
-        }
-        pin.verify(&binding.metadata_path.join("projection.sqlite3"))?;
+        retire_claims(&mut c)?;
+        pin.verify(&database_path)?;
         metadata.verify_path_identity()?;
-        let mut catalog = lease.catalog(true)?;
-        let tx = catalog
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute(
-            "DELETE FROM roots WHERE owner=?1",
-            [marker.identity.worktree_id.as_str()],
-        )?;
-        tx.execute(
-            "DELETE FROM reservations WHERE owner=?1",
-            [marker.identity.worktree_id.as_str()],
-        )?;
-        tx.execute(
-            "DELETE FROM worktrees WHERE id=?1 AND state='initializing'",
-            [marker.identity.worktree_id.as_str()],
-        )?;
-        tx.commit()?;
-        Ok(())
+        lease.unregister(owner)
     }
+}
+
+/// What the member holds is the copy of its source, or nothing.
+fn require_unaccepted(c: &Connection, target: &ProjectionStore) -> Result<()> {
+    let imported: bool =
+        c.query_row("SELECT EXISTS(SELECT 1 FROM projection_imports)", [], |r| {
+            r.get(0)
+        })?;
+    let copied = if imported {
+        provenance(c, target)?
+            .ok_or_else(|| invalid("missing import proof"))?
+            .imported_capture_count
+    } else {
+        if database::current(c)?.generation != 0 || c.query_row("SELECT EXISTS(SELECT 1 FROM projection_claims) OR EXISTS(SELECT 1 FROM projection_preparations) OR EXISTS(SELECT 1 FROM projection_budgets) OR EXISTS(SELECT 1 FROM projection_prejournal) OR EXISTS(SELECT 1 FROM projection_publications)",[],|r|r.get::<_,bool>(0))? {
+            return Err(invalid("bootstrap contains accepted dependencies; retained"));
+        }
+        0
+    };
+    let captures: u64 = c.query_row(
+        "SELECT COALESCE(MAX(sequence),0) FROM projection_captures",
+        [],
+        |r| r.get(0),
+    )?;
+    if captures > copied {
+        return Err(invalid("destination has new local captures; retained"));
+    }
+    let ready: bool = c.query_row(
+        "SELECT COALESCE((SELECT ready FROM projection_conversion WHERE singleton=1),0)",
+        [],
+        |r| r.get(0),
+    )?;
+    if ready {
+        return Err(invalid("destination acceptance committed; resume instead"));
+    }
+    database::require_mutable(c)
+}
+
+/// Even DELETE on an empty table can advance SQLite's header counters: a member
+/// that owns nothing keeps its database byte-for-byte.
+fn retire_claims(c: &mut Connection) -> Result<()> {
+    let owns: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projection_claims) OR EXISTS(SELECT 1 FROM projection_budgets)",
+        [],
+        |r| r.get(0),
+    )?;
+    if owns {
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM projection_claims", [])?;
+        tx.execute("DELETE FROM projection_budgets", [])?;
+        tx.commit()?;
+    }
+    Ok(())
 }

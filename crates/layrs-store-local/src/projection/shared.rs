@@ -320,6 +320,16 @@ impl PartialStoreFamily {
             database_identity,
         }
     }
+    /// Whether `marker` was made for a member of this very family.
+    pub(super) fn owns(&self, marker: &format::Marker) -> bool {
+        let (family, member) = (&self.marker.identity, &marker.identity);
+        marker.shared.as_ref().is_some_and(|binding| {
+            *binding == self.binding(&member.worktree_id, binding.database_identity.clone())
+        }) && member.store_id == family.store_id
+            && member.space_id == family.space_id
+            && member.origin == family.origin
+            && member.principal_id == family.principal_id
+    }
     pub(super) fn member_metadata(&self, id: &WorktreeId) -> PathBuf {
         // IDs are not filesystem components (':' is invalid on Windows).
         let key = blake3::hash(id.as_str().as_bytes()).to_hex().to_string();
@@ -338,15 +348,7 @@ pub(super) fn for_store_discovery(store: &ProjectionStore) -> Result<Option<Leas
         return Ok(None);
     };
     let family = PartialStoreFamily::read_bound(&binding.root)?;
-    let id = family.identity();
-    if id.store_id != store.identity().store_id
-        || id.space_id != store.identity().space_id
-        || id.origin != store.identity().origin
-        || id.principal_id != store.identity().principal_id
-        || family.marker.incarnation != binding.incarnation
-        || family.marker.root_identity != binding.root_identity
-        || family.member_metadata(&store.identity().worktree_id) != binding.metadata_path
-    {
+    if !family.owns(&store.marker) {
         return Err(invalid("shared Worktree binding mismatch"));
     }
     Ok(Some(family.lease(SessionMode::Shared)?))
@@ -467,6 +469,41 @@ impl Lease {
                 return Err(invalid("Worktree registration differs from locator"));
             }
             Ok(state)
+        })
+    }
+    /// The members whose creation in `root` was interrupted.
+    pub(super) fn initializing_at(&self, root: &Path) -> Result<Vec<format::Marker>> {
+        self.with_content_catalog(false, |c| {
+            let mut q = c.prepare("SELECT marker FROM worktrees WHERE state='initializing' AND length(marker)<=65536 ORDER BY id")?;
+            let mut found = Vec::new();
+            for bytes in q.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+                let marker = format::parse_marker_bytes(&bytes?)?;
+                if Path::new(&marker.checkout_root) == root {
+                    found.push(marker);
+                }
+            }
+            Ok(found)
+        })
+    }
+    /// Drops what an interrupted member had in the catalog, and the member.
+    pub(super) fn unregister(&self, owner: &WorktreeId) -> Result<()> {
+        self.with_content_catalog(true, |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for owned in [
+                "DELETE FROM roots WHERE owner=?1",
+                "DELETE FROM reservations WHERE owner=?1",
+                "DELETE FROM worktrees WHERE id=?1 AND state='initializing'",
+            ] {
+                tx.execute(owned, [owner.as_str()])?;
+            }
+            Ok(tx.commit()?)
+        })
+    }
+    pub(super) fn reservations(&self, owner: &WorktreeId) -> Result<Vec<String>> {
+        self.with_content_catalog(false, |c| {
+            let mut q = c.prepare("SELECT id FROM reservations WHERE owner=?1 ORDER BY id")?;
+            let ids = q.query_map([owner.as_str()], |r| r.get(0))?;
+            Ok(ids.collect::<rusqlite::Result<_>>()?)
         })
     }
     pub(super) fn reserve(

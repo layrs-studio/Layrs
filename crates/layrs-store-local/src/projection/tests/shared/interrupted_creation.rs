@@ -48,7 +48,7 @@ fn missing_marker_bootstrap_abandon_preserves_data_and_unblocks_other_worktree_g
         } else {
             fs::write(root.join("user.txt"), b"keep physical data").unwrap();
         }
-        family.abandon_initializing(&id).unwrap();
+        family.abandon_conversion(&root).unwrap();
         assert_unchanged_database(&fs::read(&db).unwrap(), &original);
         if !deleted {
             assert_eq!(
@@ -81,8 +81,8 @@ fn unreadable_initializing_private_identity_remains_registered() {
     let db = family.member_metadata(&id).join("projection.sqlite3");
     let backup = fs::read(&db).unwrap();
     fs::write(&db, b"damaged identity").unwrap();
-    assert!(family.abandon_initializing(&id).is_err());
+    assert!(family.abandon_conversion(&root).is_err());
     assert!(family.evict_unretained().is_err());
     fs::write(&db, backup).unwrap();
-    family.abandon_initializing(&id).unwrap();
+    family.abandon_conversion(&root).unwrap();
 }

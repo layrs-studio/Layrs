@@ -49,6 +49,18 @@ impl Marker {
             .map(|b| b.metadata_path.clone())
             .unwrap_or_else(|| root.join(".layrs/metadata"))
     }
+    /// Whether these are the private metadata and database the marker was made for.
+    pub(super) fn binds(
+        &self,
+        metadata: &PinnedDirectory,
+        database: &super::file::DatabasePin,
+    ) -> bool {
+        metadata.identity_token() == self.metadata_identity
+            && self
+                .shared
+                .as_ref()
+                .is_none_or(|binding| binding.database_identity == database.identity())
+    }
     pub(super) fn validate_initial_selection(
         &self,
         selection: &layrs_core::projection::ProjectionSelection,

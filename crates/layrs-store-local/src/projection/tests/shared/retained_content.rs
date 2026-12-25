@@ -259,11 +259,7 @@ fn ready_deleted_checkout_preserves_accepted_capture_without_blocking_family_gc(
     other.release_preparation(&p.id).unwrap();
     fs::remove_dir_all(store.checkout_root()).unwrap();
     assert!(family.evict_unretained().unwrap() > 0);
-    assert!(
-        family
-            .abandon_initializing(&store.identity().worktree_id)
-            .is_err()
-    );
+    assert!(family.abandon_conversion(store.checkout_root()).is_err());
     let lease = family.lease(SessionMode::Shared).unwrap();
     let m = lease
         .manifest_for(&capture.changes[0].replacement.as_ref().unwrap().file_id)
