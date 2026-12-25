@@ -247,7 +247,6 @@ impl CheckoutWrite<'_> {
         let checkout = self.open_checkout()?;
         let root = Path::new(self.worktree.checkout_root());
         if self.change.prior.is_empty() && fresh::is_fresh(&checkout, root)? {
-            checkout_paths::validate_paths(self.change.paths.iter().copied(), cfg!(windows))?;
             return Ok(true);
         }
         attempt::put_stopped_originals_back(self, &checkout)?;

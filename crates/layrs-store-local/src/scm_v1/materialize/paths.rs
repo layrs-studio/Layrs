@@ -102,6 +102,7 @@ pub(super) struct Change<'a> {
 }
 
 impl<'a> Change<'a> {
+    /// Refuses a path that this platform cannot hold, on either side.
     pub fn new(
         before: &'a [CheckoutProjectionEntry],
         after: &'a [CheckoutProjectionEntry],
@@ -164,16 +165,9 @@ impl<'a> Change<'a> {
         fits_held_session(&self.paths, &self.prior, &self.next)
     }
 
-    /// Refuses a path or a content that this platform cannot write exactly.
+    /// Refuses a content that this platform cannot write exactly.
     pub fn check_writable(&self) -> io::Result<()> {
         for path in &self.paths {
-            let parsed = layrs_core::scm::RepoPath::parse(*path).map_err(error)?;
-            let reserved = |part: &str| {
-                part.eq_ignore_ascii_case(".layrs") || part.eq_ignore_ascii_case(".git")
-            };
-            if parsed.as_str() != *path || path.split('/').any(reserved) {
-                return Err(error("invalid materialization path"));
-            }
             let contents = [self.prior.get(path), self.next.get(path)];
             for content in contents.into_iter().flatten() {
                 if let CheckoutProjectionContent::Symlink { target } = content {
