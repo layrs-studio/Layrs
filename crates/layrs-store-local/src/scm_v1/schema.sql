@@ -105,17 +105,12 @@ CREATE TABLE cas_pack_inline (
 ) STRICT;
 
 -- The keys of a registered pack, written in the transaction that registers
--- it and bound to its index digest: a filter of every key it answers for
--- (read only for a pack found unreadable: a key it excludes is absent from
--- that pack) and its logical content in ordinal order (`keys_digest`, one
--- digest per 256 ordinals), for exact repair.
+-- it: a filter of every key it answers for, read only for a pack found
+-- unreadable (a key it excludes is absent from that pack). The checksum binds
+-- the row to the pack's index_digest.
 CREATE TABLE cas_pack_keys (
     pack_seq INTEGER PRIMARY KEY REFERENCES cas_packs(pack_seq) ON DELETE RESTRICT,
-    layout_digest BLOB NOT NULL CHECK (length(layout_digest) = 32),
-    keys_digest BLOB NOT NULL CHECK (length(keys_digest) = 32),
     key_count INTEGER NOT NULL CHECK (key_count >= 0),
-    rice_bits INTEGER NOT NULL CHECK (rice_bits BETWEEN 1 AND 40),
-    group_digests BLOB NOT NULL CHECK (length(group_digests) % 32 = 0),
     filter BLOB NOT NULL,
     checksum BLOB NOT NULL CHECK (length(checksum) = 16)
 ) STRICT;

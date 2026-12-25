@@ -713,17 +713,11 @@ impl Context<'_> {
                 format!("{}: {error}", error.code()),
             );
         }
-        // Every readable pack's keys row, against its index: a wrong row
-        // would turn a lost pack into a false "absent". Rebuilding a row
-        // reads its history bodies, under the byte budget.
-        let connection = self.connection;
-        let checked = catalog.keys_row_problems(connection, &cas, &mut |bytes| {
-            let budget = self.byte_budget_remaining;
-            self.consume_cpu(1) && self.reserve_bytes(bytes, budget, "pack keys history")
-        });
-        match checked {
-            Ok(checked) => {
-                for (path, problem) in checked.problems {
+        // Every keys row, against its pack's index: a wrong row would turn a
+        // lost pack into a false "absent".
+        match catalog.keys_row_problems(self.connection, &cas) {
+            Ok(problems) => {
+                for (path, problem) in problems {
                     self.finding(
                         FsckFindingCode::CasPackKeysMismatch,
                         FsckSeverity::Error,
@@ -732,21 +726,6 @@ impl Context<'_> {
                         None,
                         problem,
                     );
-                }
-                for (path, error) in checked.corrupt {
-                    self.finding(
-                        FsckFindingCode::CasCorruption,
-                        FsckSeverity::Error,
-                        Some(path),
-                        None,
-                        None,
-                        format!("keys row history: {}: {error}", error.code()),
-                    );
-                }
-                if !checked.complete {
-                    // The budget ran out (`reserve_bytes` recorded it).
-                    self.work_truncated = true;
-                    return Ok(());
                 }
             }
             Err(error) => self.lookup_failed(&error),

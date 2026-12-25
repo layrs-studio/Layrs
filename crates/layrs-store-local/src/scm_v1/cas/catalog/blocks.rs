@@ -285,12 +285,12 @@ impl RegisteredCatalog {
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    pub(crate) static BLOCKS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BLOCKS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Test support: pack blocks the catalogs of this thread read and
-/// decompressed (a block served from a catalog's recent blocks is not
-/// counted), and those a keys row's rebuild read, since the thread started.
+/// decompressed since the thread started (a block served from a catalog's
+/// recent blocks is not counted).
 #[cfg(any(test, feature = "test-support"))]
 pub fn blocks_read_on_this_thread() -> usize {
     BLOCKS_READ.with(std::cell::Cell::get)

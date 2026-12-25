@@ -1,4 +1,5 @@
 //! Loads the registered catalog from one SQLite snapshot.
+use super::super::keys::{KeyFilter, PackKeys};
 use super::super::pack;
 use super::*;
 use rusqlite::Connection;
@@ -290,48 +291,16 @@ pub(crate) fn damaged_filters(
     connection: &Connection,
     damaged: &[(i64, CasError)],
     rows: &[RegisteredRow],
-) -> HashMap<i64, super::keys::KeyFilter> {
-    let mut filters = HashMap::new();
-    if damaged.is_empty() {
-        return filters;
-    }
-    let Ok(mut statement) = connection.prepare(
-        "SELECT layout_digest,keys_digest,key_count,rice_bits,group_digests,filter,checksum          FROM cas_pack_keys WHERE pack_seq=?1",
-    ) else {
-        return filters;
-    };
-    for (seq, _) in damaged {
-        let Some(row) = rows.iter().find(|row| row.seq == *seq) else {
-            continue;
-        };
-        let stored = statement.query_row([seq], |stored| {
-            Ok((
-                stored.get::<_, Vec<u8>>(0)?,
-                stored.get::<_, Vec<u8>>(1)?,
-                stored.get::<_, i64>(2)?,
-                stored.get::<_, i64>(3)?,
-                stored.get::<_, Vec<u8>>(4)?,
-                stored.get::<_, Vec<u8>>(5)?,
-                stored.get::<_, Vec<u8>>(6)?,
-            ))
-        });
-        let Ok((layout, keys_digest, count, bits, groups, filter, checksum)) = stored else {
-            continue;
-        };
-        if let Some(filter) = super::keys::PackKeys::filter_of_row(
-            &row.digest,
-            &layout,
-            &keys_digest,
-            count,
-            bits,
-            groups,
-            filter,
-            &checksum,
-        ) {
-            filters.insert(*seq, filter);
-        }
-    }
-    filters
+) -> HashMap<i64, KeyFilter> {
+    damaged
+        .iter()
+        .filter_map(|(seq, _)| {
+            let row = rows.iter().find(|row| row.seq == *seq)?;
+            let pack = <&[u8; 32]>::try_from(row.digest.as_slice()).ok()?;
+            let keys = PackKeys::read(connection, *seq, pack).ok()??.ok()?;
+            Some((*seq, keys.decode(pack).ok()?))
+        })
+        .collect()
 }
 
 pub(crate) fn sql_error(error: rusqlite::Error) -> CasError {

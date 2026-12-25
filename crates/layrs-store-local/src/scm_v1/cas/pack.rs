@@ -338,12 +338,6 @@ pub(crate) struct HistoryEntry {
     pub(crate) space: Option<u32>,
 }
 
-/// A history record's logical digest, what the keys digest commits to: the
-/// blake3 of its canonical JCS form.
-pub(crate) fn history_digest(body: &[u8]) -> [u8; 32] {
-    *blake3::hash(body).as_bytes()
-}
-
 /// Checks a decompressed block against its registered hash.
 pub(super) fn check_block_hash(
     index: &PackIndex,
@@ -1382,21 +1376,21 @@ pub(super) struct PackBuilder {
     explicit: Vec<(u8, [u8; 32], Location)>,
     files: Vec<(FileRecord, [u8; 32])>,
     fileid: Vec<([u8; 32], [u8; 32], u64)>,
-    /// History records: (kind code, key, sequence, Space, body digest).
-    history: Vec<HistoryRecord>,
-    /// Each history record's sequence, body digest and Space, by (code,
-    /// key): a second copy must equal the first (consolidation).
-    history_copies: HistoryCopies,
     /// The Trees written as deltas: (id, base's id).
     tree_deltas: Vec<([u8; 32], [u8; 32])>,
+    /// The history records, by (kind code, key): a second copy must equal the
+    /// first (consolidation).
+    history: std::collections::HashMap<(u8, [u8; 32]), HistoryRecord>,
 }
 
-/// A history record of a pack being built: (code, key, sequence, Space,
-/// body digest).
-type HistoryRecord = (u8, [u8; 32], u64, Option<String>, [u8; 32]);
-
-/// A pack's history copies by (code, key): (sequence, body digest, Space).
-type HistoryCopies = std::collections::HashMap<(u8, [u8; 32]), (u64, [u8; 32], Option<String>)>;
+/// A history record of a pack being built.
+#[derive(PartialEq, Eq)]
+struct HistoryRecord {
+    sequence: u64,
+    space: Option<String>,
+    /// The blake3 of its canonical form.
+    body: blake3::Hash,
+}
 
 /// What `PackBuilder::finish` wrote, for the reread check and registration.
 #[derive(Debug)]
@@ -1425,9 +1419,8 @@ impl PackBuilder {
             explicit: Vec::new(),
             files: Vec::new(),
             fileid: Vec::new(),
-            history: Vec::new(),
-            history_copies: std::collections::HashMap::new(),
             tree_deltas: Vec::new(),
+            history: std::collections::HashMap::new(),
         })
     }
 
@@ -1451,7 +1444,6 @@ impl PackBuilder {
         if sequence == 0 || sequence > i64::MAX as u64 {
             return Err(io::Error::other("a history sequence is positive"));
         }
-        let digest = history_digest(body);
         // Readers refuse a canonical form past the record limit: so does the
         // writer, before encoding.
         let limit = max_record_body(code);
@@ -1465,8 +1457,13 @@ impl PackBuilder {
         if decode_value_binary(&stored, None, limit as u64).as_deref() != Some(body) {
             return Err(io::Error::other("a history record does not decode back"));
         }
-        if let Some(copy) = self.history_copies.get(&(code, key)) {
-            if *copy == (sequence, digest, space.clone()) {
+        let record = HistoryRecord {
+            sequence,
+            space,
+            body: blake3::hash(body),
+        };
+        if let Some(copy) = self.history.get(&(code, key)) {
+            if *copy == record {
                 return Ok(false);
             }
             return Err(io::Error::new(
@@ -1476,10 +1473,7 @@ impl PackBuilder {
         }
         let location = self.place(out, code, record_codec(code), &stored, None)?;
         self.explicit.push((code, key, location));
-        self.history
-            .push((code, key, sequence, space.clone(), digest));
-        self.history_copies
-            .insert((code, key), (sequence, digest, space));
+        self.history.insert((code, key), record);
         Ok(true)
     }
 
@@ -1806,7 +1800,7 @@ impl PackBuilder {
             put_varint(&mut metadata, u64::from(*position));
             put_varint(&mut metadata, *length);
         }
-        let (history, spaces, digests) = self.history_entries()?;
+        let (history, spaces) = self.history_entries()?;
         put_varint(&mut metadata, spaces.len() as u64);
         for space in &spaces {
             put_varint(&mut metadata, space.len() as u64);
@@ -1822,12 +1816,17 @@ impl PackBuilder {
             );
         }
         self.tree_delta_section()?.write(&mut metadata);
-        let keys = self.keys(&section, &history, &spaces, &digests)?;
-
         let mut hasher = blake3::Hasher::new();
         hasher.update(&header_bytes());
         hasher.update(&metadata);
         let digest = *hasher.finalize().as_bytes();
+        let keys = super::keys::keys_of(
+            self.explicit.iter().map(|(code, id, _)| (*code, id)),
+            &spaces,
+            self.files.iter().map(|(file, manifest)| (file, manifest)),
+            section.iter().map(|(file_id, _, _)| file_id),
+        );
+        let keys = super::keys::PackKeys::build(keys, &digest)?;
         let mut footer = Vec::with_capacity(FOOTER_LEN as usize);
         footer.extend_from_slice(&self.written.to_le_bytes());
         footer.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
@@ -1870,34 +1869,26 @@ impl PackBuilder {
 
     /// The history section of the sealed pack (explicit records sorted):
     /// its entries sorted by (Space, sequence), and its Space table.
-    #[allow(clippy::type_complexity)]
-    fn history_entries(
-        &self,
-    ) -> io::Result<(
-        Vec<HistoryEntry>,
-        Vec<String>,
-        std::collections::HashMap<u32, [u8; 32]>,
-    )> {
+    fn history_entries(&self) -> io::Result<(Vec<HistoryEntry>, Vec<String>)> {
         let invalid = |reason: &str| io::Error::other(reason.to_owned());
         let mut spaces: Vec<String> = self
             .history
-            .iter()
-            .filter_map(|record| record.3.clone())
+            .values()
+            .filter_map(|record| record.space.clone())
             .collect();
         spaces.sort_unstable();
         spaces.dedup();
         let mut sequences = std::collections::HashSet::with_capacity(self.history.len());
         let mut entries = Vec::with_capacity(self.history.len());
-        let mut digests = std::collections::HashMap::with_capacity(self.history.len());
-        for (code, key, sequence, space, digest) in &self.history {
+        for (key, record) in &self.history {
             let ordinal = self
                 .explicit
-                .binary_search_by(|entry| (entry.0, entry.1).cmp(&(*code, *key)))
+                .binary_search_by(|entry| (entry.0, entry.1).cmp(key))
                 .map_err(|_| invalid("a history record is not in the pack"))?;
-            if !sequences.insert(*sequence) {
+            if !sequences.insert(record.sequence) {
                 return Err(invalid("two history records share a sequence"));
             }
-            let space = match space {
+            let space = match &record.space {
                 Some(space) => Some(
                     spaces
                         .binary_search(space)
@@ -1908,10 +1899,9 @@ impl PackBuilder {
             };
             entries.push(HistoryEntry {
                 ordinal: ordinal as u32,
-                sequence: *sequence,
+                sequence: record.sequence,
                 space,
             });
-            digests.insert(ordinal as u32, *digest);
         }
         entries.sort_unstable_by_key(|entry| {
             (
@@ -1919,82 +1909,7 @@ impl PackBuilder {
                 entry.sequence,
             )
         });
-        Ok((entries, spaces, digests))
-    }
-
-    /// The keys row of the sealed pack, from its records in index order:
-    /// explicit records sorted by kind and id, then file records by FileId,
-    /// each with its chunk and manifest aliases (the ordinals of the
-    /// admission bitmaps), the FileId section, and each history record's
-    /// sequence and Space, with one key per Space with history.
-    fn keys(
-        &self,
-        section: &[([u8; 32], u32, u64)],
-        history: &[HistoryEntry],
-        spaces: &[String],
-        digests: &std::collections::HashMap<u32, [u8; 32]>,
-    ) -> io::Result<super::keys::PackKeys> {
-        use super::keys::{self, Ordinal, SectionEntry};
-        let by_ordinal: std::collections::HashMap<u32, &HistoryEntry> =
-            history.iter().map(|entry| (entry.ordinal, entry)).collect();
-        let mut ordinals = Vec::with_capacity(self.explicit.len() + 2 * self.files.len());
-        let mut tagged =
-            Vec::with_capacity(self.explicit.len() + 3 * self.files.len() + section.len());
-        for (ordinal, (code, id, _)) in self.explicit.iter().enumerate() {
-            match by_ordinal.get(&(ordinal as u32)) {
-                Some(entry) => ordinals.push(Ordinal::History {
-                    kind_code: *code,
-                    id,
-                    sequence: entry.sequence,
-                    space: entry
-                        .space
-                        .and_then(|space| spaces.get(space as usize))
-                        .map(String::as_str),
-                    digest: digests
-                        .get(&(ordinal as u32))
-                        .ok_or_else(|| io::Error::other("a history record has no digest"))?,
-                }),
-                None => ordinals.push(Ordinal::Explicit {
-                    kind_code: *code,
-                    id,
-                }),
-            }
-            tagged.push(keys::explicit_key(*code, id));
-        }
-        for space in spaces {
-            tagged.push(keys::space_history_key(space));
-        }
-        for (file, manifest_id) in &self.files {
-            ordinals.push(Ordinal::ChunkAlias {
-                file_id: &file.file_id,
-                chunk_id: &file.chunk_id,
-                recipe: file.recipe.code(),
-                length: u64::from(file.location.length),
-            });
-            ordinals.push(Ordinal::ManifestAlias {
-                file_id: &file.file_id,
-                manifest_id,
-            });
-            tagged.push(keys::key(keys::FILE_RECORD_TAG, &file.file_id));
-            // A whole record's chunk is named by its FileId: the record key
-            // answers for it.
-            if file.recipe != Recipe::Whole {
-                tagged.push(keys::key(keys::CHUNK_ALIAS_TAG, &file.chunk_id));
-            }
-            tagged.push(keys::key(keys::MANIFEST_ALIAS_TAG, manifest_id));
-        }
-        let entries: Vec<SectionEntry<'_>> = section
-            .iter()
-            .map(|(file_id, position, length)| SectionEntry {
-                file_id,
-                manifest_position: *position,
-                length: *length,
-            })
-            .collect();
-        for (file_id, _, _) in section {
-            tagged.push(keys::key(keys::FILEID_SECTION_TAG, file_id));
-        }
-        keys::PackKeys::build(&ordinals, &entries, tagged, keys::RICE_BITS)
+        Ok((entries, spaces))
     }
 }
 

@@ -1,23 +1,19 @@
 //! The keys of a registered pack: what lets a Store with an unreadable pack
-//! still answer "absent" for the keys that pack never held, and what a later
-//! exact repair proves a rebuilt pack against.
+//! still answer "absent" for the keys that pack never held.
 //!
 //! Written once, in the transaction that registers the pack (a pack that is
-//! lost can no longer give them), from what the pack builder holds when it
-//! seals the pack:
+//! lost can no longer give them): a Golomb-Rice coded set of fingerprints of
+//! every key the pack answers for, tagged by form: explicit records (kind and
+//! id), file records' FileIds, their ChunkId and FileManifestId aliases, the
+//! FileIds of the explicit manifests' section, and the Spaces with history. A
+//! key it excludes is surely not in the pack; a key it may include stays an
+//! error while the pack is unreadable (never absent, never present).
 //!
-//! - a Golomb-Rice coded set of fingerprints of every key the pack answers
-//!   for, tagged by form: explicit records (kind and id), file records'
-//!   FileIds, their ChunkId and FileManifestId aliases, and the FileIds of
-//!   the explicit manifests' section. A key it excludes is surely not in the
-//!   pack; a key it may include stays an error while the pack is
-//!   unreadable (never absent, never present). One false "may include" per
-//!   key asked costs about 2^-rice_bits.
-//! - `keys_digest`: the pack's logical content in ordinal order (the order
-//!   of its admission bitmaps), independent of its layout, and a digest per
-//!   256 ordinals.
-//!
-//! The filter is decoded only for a pack the catalog found unreadable.
+//! The filter is decoded only for a pack the catalog found unreadable. Its
+//! fingerprints are keyed by the pack's index digest, which its row is thereby
+//! bound to.
+use super::pack::{FileRecord, Recipe};
+use rusqlite::{Connection, OptionalExtension};
 use std::io;
 
 /// Tags of the keys a pack answers for (one byte before the 32-byte id).
@@ -30,12 +26,9 @@ pub(crate) const FILE_RECORD_TAG: u8 = 0x04;
 /// pack that may hold one fails closed.
 pub(crate) const SPACE_HISTORY_TAG: u8 = 0x05;
 
-/// The parameter new rows use: about 21.5 bits per key, one false "may
-/// include" in about a million keys asked.
-pub(crate) const RICE_BITS: u8 = 20;
-const MAX_RICE_BITS: u8 = 40;
-/// Ordinals per group digest.
-pub(crate) const GROUP: usize = 256;
+/// The Rice parameter: about 21.5 bits per key, one false "may include" in
+/// about a million keys asked.
+const RICE_BITS: u32 = 20;
 
 pub(crate) type Key = [u8; 33];
 
@@ -59,161 +52,66 @@ pub(crate) fn explicit_key(kind_code: u8, id: &[u8; 32]) -> Key {
     key(EXPLICIT_TAG.wrapping_add(kind_code), id)
 }
 
-/// What one logical ordinal is, as `keys_digest` commits to it.
-pub(crate) enum Ordinal<'a> {
-    Explicit {
-        kind_code: u8,
-        id: &'a [u8; 32],
-    },
-    ChunkAlias {
-        file_id: &'a [u8; 32],
-        chunk_id: &'a [u8; 32],
-        recipe: u8,
-        length: u64,
-    },
-    ManifestAlias {
-        file_id: &'a [u8; 32],
-        manifest_id: &'a [u8; 32],
-    },
-    /// A history record: its key, sequence and Space.
-    History {
-        kind_code: u8,
-        id: &'a [u8; 32],
-        sequence: u64,
-        space: Option<&'a str>,
-        digest: &'a [u8; 32],
-    },
-}
-
-impl Ordinal<'_> {
-    fn encode(&self, out: &mut Vec<u8>) {
-        match self {
-            Self::Explicit { kind_code, id } => {
-                out.extend_from_slice(&[1, *kind_code]);
-                out.extend_from_slice(*id);
-            }
-            Self::ChunkAlias {
-                file_id,
-                chunk_id,
-                recipe,
-                length,
-            } => {
-                out.push(2);
-                out.extend_from_slice(*file_id);
-                out.extend_from_slice(*chunk_id);
-                out.push(*recipe);
-                out.extend_from_slice(&length.to_le_bytes());
-            }
-            Self::ManifestAlias {
-                file_id,
-                manifest_id,
-            } => {
-                out.push(3);
-                out.extend_from_slice(*file_id);
-                out.extend_from_slice(*manifest_id);
-            }
-            Self::History {
-                kind_code,
-                id,
-                sequence,
-                space,
-                digest,
-            } => {
-                out.extend_from_slice(&[4, *kind_code]);
-                out.extend_from_slice(*id);
-                out.extend_from_slice(&sequence.to_le_bytes());
-                out.extend_from_slice(*digest);
-                match space {
-                    Some(space) => {
-                        out.push(1);
-                        out.extend_from_slice(&(space.len() as u64).to_le_bytes());
-                        out.extend_from_slice(space.as_bytes());
-                    }
-                    None => out.push(0),
-                }
-            }
+/// Every key a pack answers for: its explicit records (kind code and id), the
+/// Spaces its history names, its file records with their manifests' ids, and
+/// the FileIds of its explicit manifests.
+pub(super) fn keys_of<'a>(
+    explicit: impl Iterator<Item = (u8, &'a [u8; 32])>,
+    spaces: &[String],
+    files: impl Iterator<Item = (&'a FileRecord, &'a [u8; 32])>,
+    section: impl Iterator<Item = &'a [u8; 32]>,
+) -> Vec<Key> {
+    let mut keys: Vec<Key> = explicit.map(|(code, id)| explicit_key(code, id)).collect();
+    keys.extend(spaces.iter().map(|space| space_history_key(space)));
+    for (file, manifest_id) in files {
+        keys.push(key(FILE_RECORD_TAG, &file.file_id));
+        // A whole record's chunk is named by its FileId: the record key
+        // answers for it.
+        if file.recipe != Recipe::Whole {
+            keys.push(key(CHUNK_ALIAS_TAG, &file.chunk_id));
         }
+        keys.push(key(MANIFEST_ALIAS_TAG, manifest_id));
     }
-}
-
-/// One entry of the explicit manifests' FileId section.
-pub(crate) struct SectionEntry<'a> {
-    pub(crate) file_id: &'a [u8; 32],
-    pub(crate) manifest_position: u32,
-    pub(crate) length: u64,
+    keys.extend(section.map(|file_id| key(FILEID_SECTION_TAG, file_id)));
+    keys
 }
 
 /// The keys row of one pack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PackKeys {
-    pub(crate) key_count: u64,
-    pub(crate) rice_bits: u8,
-    pub(crate) keys_digest: [u8; 32],
-    /// 32 bytes per `GROUP` ordinals, in order.
-    pub(crate) group_digests: Vec<u8>,
-    pub(crate) filter: Vec<u8>,
+    key_count: u64,
+    filter: Vec<u8>,
 }
 
 impl PackKeys {
-    /// From the pack's ordinals in order, its FileId section, and every key
-    /// it answers for (duplicates allowed).
-    pub(crate) fn build(
-        ordinals: &[Ordinal<'_>],
-        section: &[SectionEntry<'_>],
-        mut keys: Vec<Key>,
-        rice_bits: u8,
-    ) -> io::Result<Self> {
-        let mut digest = blake3::Hasher::new_derive_key("layrs pack keys v1");
-        digest.update(&(ordinals.len() as u64).to_le_bytes());
-        let mut group_digests = Vec::with_capacity(ordinals.len().div_ceil(GROUP) * 32);
-        let mut encoded = Vec::with_capacity(128);
-        for (number, group) in ordinals.chunks(GROUP).enumerate() {
-            let mut group_digest = blake3::Hasher::new_derive_key("layrs pack keys group v1");
-            group_digest.update(&(number as u64).to_le_bytes());
-            group_digest.update(&(group.len() as u64).to_le_bytes());
-            for ordinal in group {
-                encoded.clear();
-                ordinal.encode(&mut encoded);
-                digest.update(&encoded);
-                group_digest.update(&encoded);
-            }
-            group_digests.extend_from_slice(group_digest.finalize().as_bytes());
-        }
-        digest.update(&(section.len() as u64).to_le_bytes());
-        for entry in section {
-            digest.update(entry.file_id);
-            digest.update(&entry.manifest_position.to_le_bytes());
-            digest.update(&entry.length.to_le_bytes());
-        }
-        let keys_digest = *digest.finalize().as_bytes();
+    /// From every key the pack of index digest `pack` answers for (duplicates
+    /// allowed).
+    pub(super) fn build(mut keys: Vec<Key>, pack: &[u8; 32]) -> io::Result<Self> {
         keys.sort_unstable();
         keys.dedup();
-        let (filter, values) = encode(&keys_digest, &keys, rice_bits)?;
+        let range = range(keys.len() as u64)?;
+        let mut values: Vec<u64> = keys
+            .iter()
+            .map(|key| fingerprint(pack, key, range))
+            .collect();
+        values.sort_unstable();
         let built = Self {
             key_count: keys.len() as u64,
-            rice_bits,
-            keys_digest,
-            group_digests,
-            filter,
+            filter: encode(&values),
         };
         // Never a false "absent": the row decodes to every key's
         // fingerprint before it is written.
-        if built.decode()?.values != values {
+        if built.decode(pack)?.values != values {
             return Err(io::Error::other("pack keys filter misses a key"));
         }
         Ok(built)
     }
 
     /// The row's checksum, bound to the pack's registered index digest.
-    pub(crate) fn checksum(&self, layout_digest: &[u8; 32]) -> [u8; 16] {
+    fn checksum(&self, pack: &[u8; 32]) -> [u8; 16] {
         let mut hasher = blake3::Hasher::new_derive_key("layrs pack keys row v1");
-        hasher.update(layout_digest);
-        hasher.update(&self.keys_digest);
+        hasher.update(pack);
         hasher.update(&self.key_count.to_le_bytes());
-        hasher.update(&[self.rice_bits]);
-        hasher.update(&(self.group_digests.len() as u64).to_le_bytes());
-        hasher.update(&self.group_digests);
-        hasher.update(&(self.filter.len() as u64).to_le_bytes());
         hasher.update(&self.filter);
         let mut checksum = [0_u8; 16];
         checksum.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
@@ -221,69 +119,60 @@ impl PackKeys {
     }
 
     /// Inserts this pack's keys row in the transaction registering pack
-    /// `seq` under `layout_digest` (its registered index digest).
+    /// `seq` under the index digest `pack`.
     pub(crate) fn insert(
         &self,
-        connection: &rusqlite::Connection,
+        connection: &Connection,
         seq: i64,
-        layout_digest: &[u8; 32],
+        pack: &[u8; 32],
     ) -> rusqlite::Result<()> {
         connection.execute(
-            "INSERT INTO cas_pack_keys(pack_seq,layout_digest,keys_digest,key_count,rice_bits,group_digests,filter,checksum) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO cas_pack_keys(pack_seq,key_count,filter,checksum) VALUES(?1,?2,?3,?4)",
             rusqlite::params![
                 seq,
-                &layout_digest[..],
-                &self.keys_digest[..],
                 i64::try_from(self.key_count).unwrap_or(i64::MAX),
-                i64::from(self.rice_bits),
-                &self.group_digests,
                 &self.filter,
-                &self.checksum(layout_digest)[..],
+                &self.checksum(pack)[..],
             ],
         )?;
         Ok(())
     }
 
-    /// The filter of a stored row, when the row is sound and bound to
-    /// `registered` (its pack's registered index digest); `None` otherwise
-    /// (a missing or damaged row excludes nothing).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn filter_of_row(
-        registered: &[u8],
-        layout_digest: &[u8],
-        keys_digest: &[u8],
-        key_count: i64,
-        rice_bits: i64,
-        group_digests: Vec<u8>,
-        filter: Vec<u8>,
-        checksum: &[u8],
-    ) -> Option<KeyFilter> {
-        let layout: [u8; 32] = layout_digest.try_into().ok()?;
-        if registered != layout_digest {
-            return None;
-        }
-        let row = Self {
-            key_count: u64::try_from(key_count).ok()?,
-            rice_bits: u8::try_from(rice_bits).ok()?,
-            keys_digest: keys_digest.try_into().ok()?,
-            group_digests,
-            filter,
-        };
-        if row.checksum(&layout)[..] != *checksum {
-            return None;
-        }
-        row.decode().ok()
+    /// The keys row of pack `seq`, whose registered index digest is `pack`:
+    /// `None` when it is missing, an error when it is damaged or another
+    /// pack's.
+    pub(super) fn read(
+        connection: &Connection,
+        seq: i64,
+        pack: &[u8; 32],
+    ) -> rusqlite::Result<Option<io::Result<Self>>> {
+        let stored: Option<(i64, Vec<u8>, Vec<u8>)> = connection
+            .prepare_cached(
+                "SELECT key_count,filter,checksum FROM cas_pack_keys WHERE pack_seq=?1",
+            )?
+            .query_row([seq], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .optional()?;
+        Ok(stored.map(|(key_count, filter, checksum)| {
+            let row = Self {
+                key_count: u64::try_from(key_count).map_err(io::Error::other)?,
+                filter,
+            };
+            if row.checksum(pack)[..] != checksum {
+                return Err(io::Error::other("keys row checksum differs"));
+            }
+            Ok(row)
+        }))
     }
 
-    /// The filter, decoded for lookups.
-    pub(crate) fn decode(&self) -> io::Result<KeyFilter> {
-        let range = range(self.key_count, self.rice_bits)?;
-        let values = decode(&self.filter, self.key_count, self.rice_bits)?;
+    /// The filter, decoded for lookups in the pack of index digest `pack`.
+    pub(super) fn decode(&self, pack: &[u8; 32]) -> io::Result<KeyFilter> {
+        let range = range(self.key_count)?;
+        let values = decode(&self.filter, self.key_count)?;
         if values.last().is_some_and(|last| *last >= range) {
             return Err(io::Error::other("pack keys filter value out of range"));
         }
         Ok(KeyFilter {
-            keys_digest: self.keys_digest,
+            pack: *pack,
             range,
             values,
         })
@@ -293,7 +182,7 @@ impl PackKeys {
 /// A decoded filter: sorted fingerprints.
 #[derive(Debug, Clone)]
 pub(crate) struct KeyFilter {
-    keys_digest: [u8; 32],
+    pack: [u8; 32],
     range: u64,
     values: Vec<u64>,
 }
@@ -301,71 +190,50 @@ pub(crate) struct KeyFilter {
 impl KeyFilter {
     /// Whether the pack may hold `key`; `false` is exact.
     pub(crate) fn may_contain(&self, key: &Key) -> bool {
-        if self.values.is_empty() {
-            return false;
-        }
-        self.values
-            .binary_search(&fingerprint(&self.keys_digest, key, self.range))
-            .is_ok()
+        !self.values.is_empty()
+            && self
+                .values
+                .binary_search(&fingerprint(&self.pack, key, self.range))
+                .is_ok()
     }
 }
 
-fn range(count: u64, rice_bits: u8) -> io::Result<u64> {
-    if rice_bits == 0 || rice_bits > MAX_RICE_BITS {
-        return Err(io::Error::other("pack keys filter parameter out of bounds"));
-    }
+/// Fingerprints of `count` keys are below this.
+fn range(count: u64) -> io::Result<u64> {
     count
-        .checked_shl(u32::from(rice_bits))
-        .filter(|range| range >> rice_bits == count)
+        .checked_mul(1 << RICE_BITS)
         .ok_or_else(|| io::Error::other("pack keys filter range overflows"))
 }
 
-fn fingerprint(keys_digest: &[u8; 32], key: &Key, range: u64) -> u64 {
-    let hash = blake3::keyed_hash(keys_digest, key);
+fn fingerprint(pack: &[u8; 32], key: &Key, range: u64) -> u64 {
+    let hash = blake3::keyed_hash(pack, key);
     let mut word = [0_u8; 8];
     word.copy_from_slice(&hash.as_bytes()[..8]);
     ((u128::from(u64::from_le_bytes(word)) * u128::from(range)) >> 64) as u64
 }
 
-/// The coded set of `keys`, and the sorted fingerprints it codes.
-fn encode(keys_digest: &[u8; 32], keys: &[Key], rice_bits: u8) -> io::Result<(Vec<u8>, Vec<u64>)> {
-    if keys.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let range = range(keys.len() as u64, rice_bits)?;
-    let mut values: Vec<u64> = keys
-        .iter()
-        .map(|key| fingerprint(keys_digest, key, range))
-        .collect();
-    values.sort_unstable();
+/// The coded set of sorted fingerprints.
+fn encode(values: &[u64]) -> Vec<u8> {
     let mut bits = BitWriter::default();
     let mut previous = 0_u64;
-    for &value in &values {
+    for &value in values {
         let delta = value - previous;
         previous = value;
-        let quotient = delta >> rice_bits;
-        for _ in 0..quotient {
+        for _ in 0..delta >> RICE_BITS {
             bits.push(true);
         }
         bits.push(false);
-        for bit in (0..rice_bits).rev() {
+        for bit in (0..RICE_BITS).rev() {
             bits.push((delta >> bit) & 1 == 1);
         }
     }
-    Ok((bits.finish(), values))
+    bits.bytes
 }
 
-fn decode(bytes: &[u8], count: u64, rice_bits: u8) -> io::Result<Vec<u64>> {
+fn decode(bytes: &[u8], count: u64) -> io::Result<Vec<u64>> {
     let invalid = || io::Error::other("pack keys filter is malformed");
-    if count == 0 {
-        return if bytes.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(invalid())
-        };
-    }
-    // Each value takes at least `rice_bits + 1` bits.
-    if count > (bytes.len() as u64 * 8) / (u64::from(rice_bits) + 1) {
+    // Each value takes at least `RICE_BITS + 1` bits.
+    if count > (bytes.len() as u64 * 8) / u64::from(RICE_BITS + 1) {
         return Err(invalid());
     }
     let mut reader = BitReader { bytes, at: 0 };
@@ -375,16 +243,13 @@ fn decode(bytes: &[u8], count: u64, rice_bits: u8) -> io::Result<Vec<u64>> {
         let mut quotient = 0_u64;
         while reader.next().ok_or_else(invalid)? {
             quotient += 1;
-            if quotient > bytes.len() as u64 * 8 {
-                return Err(invalid());
-            }
         }
         let mut remainder = 0_u64;
-        for _ in 0..rice_bits {
+        for _ in 0..RICE_BITS {
             remainder = (remainder << 1) | u64::from(reader.next().ok_or_else(invalid)?);
         }
         let delta = quotient
-            .checked_shl(u32::from(rice_bits))
+            .checked_mul(1 << RICE_BITS)
             .and_then(|high| high.checked_add(remainder))
             .ok_or_else(invalid)?;
         previous = previous.checked_add(delta).ok_or_else(invalid)?;
@@ -418,10 +283,6 @@ impl BitWriter {
         }
         self.len += 1;
     }
-
-    fn finish(self) -> Vec<u8> {
-        self.bytes
-    }
 }
 
 struct BitReader<'a> {
@@ -444,25 +305,22 @@ impl BitReader<'_> {
 mod tests {
     use super::*;
 
+    const PACK: [u8; 32] = [7; 32];
+
     fn id(n: u32) -> [u8; 32] {
         *blake3::hash(&n.to_le_bytes()).as_bytes()
     }
 
     fn sample(n: u32) -> (Vec<[u8; 32]>, PackKeys) {
         let ids: Vec<[u8; 32]> = (0..n).map(id).collect();
-        let ordinals: Vec<Ordinal<'_>> = ids
-            .iter()
-            .map(|id| Ordinal::Explicit { kind_code: 1, id })
-            .collect();
         let keys = ids.iter().map(|id| explicit_key(1, id)).collect();
-        let built = PackKeys::build(&ordinals, &[], keys, RICE_BITS).unwrap();
-        (ids, built)
+        (ids, PackKeys::build(keys, &PACK).unwrap())
     }
 
     #[test]
     fn every_key_is_found_and_others_almost_never() {
         let (ids, built) = sample(20_000);
-        let filter = built.decode().unwrap();
+        let filter = built.decode(&PACK).unwrap();
         assert!(
             ids.iter()
                 .all(|id| filter.may_contain(&explicit_key(1, id)))
@@ -477,25 +335,21 @@ mod tests {
         // About 21.5 bits per key.
         let bits = built.filter.len() as f64 * 8.0 / 20_000.0;
         assert!((20.0..23.5).contains(&bits), "{bits} bits per key");
-        assert_eq!(built.group_digests.len(), 20_000_usize.div_ceil(GROUP) * 32);
     }
 
     #[test]
-    fn the_encoding_is_deterministic_and_bound_to_the_content() {
+    fn the_encoding_is_deterministic_and_bound_to_the_pack() {
         let (_, first) = sample(300);
         let (_, again) = sample(300);
         assert_eq!(first, again);
-        let (_, other) = sample(301);
-        assert_ne!(first.keys_digest, other.keys_digest);
-        let layout = [7_u8; 32];
-        assert_ne!(first.checksum(&layout), first.checksum(&[8; 32]));
+        assert_ne!(first.checksum(&PACK), first.checksum(&[8; 32]));
     }
 
     #[test]
     fn an_empty_pack_excludes_everything() {
-        let built = PackKeys::build(&[], &[], Vec::new(), RICE_BITS).unwrap();
+        let built = PackKeys::build(Vec::new(), &PACK).unwrap();
         assert!(built.filter.is_empty());
-        assert!(!built.decode().unwrap().may_contain(&key(1, &id(1))));
+        assert!(!built.decode(&PACK).unwrap().may_contain(&key(1, &id(1))));
     }
 
     #[test]
@@ -503,12 +357,9 @@ mod tests {
         let (_, built) = sample(1_000);
         let mut truncated = built.clone();
         truncated.filter.truncate(built.filter.len() / 2);
-        assert!(truncated.decode().is_err());
-        let mut padded = built.clone();
+        assert!(truncated.decode(&PACK).is_err());
+        let mut padded = built;
         padded.filter.push(0);
-        assert!(padded.decode().is_err());
-        let mut bounded = built;
-        bounded.rice_bits = 0;
-        assert!(bounded.decode().is_err());
+        assert!(padded.decode(&PACK).is_err());
     }
 }

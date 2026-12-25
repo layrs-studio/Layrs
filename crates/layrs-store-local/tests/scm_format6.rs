@@ -1635,9 +1635,8 @@ fn a_replaced_history_block_of_the_same_geometry_is_refused() {
             "scrub, inline {inline}: {messages:#?}"
         );
         drop(store);
-        // fsck: its history visit reports the Operation by its key; the keys
-        // row rebuild reports the pack's damaged history, never a row that
-        // differs.
+        // fsck: its audit reports the block, its history visit the Operation by
+        // its key; the pack's index, and so its keys row, are sound.
         let report = fsck_existing(&root.0, FsckOptions::default()).unwrap();
         assert!(
             report
@@ -1654,7 +1653,7 @@ fn a_replaced_history_block_of_the_same_geometry_is_refused() {
                 .iter()
                 .any(|finding| finding.code == FsckFindingCode::CasCorruption
                     && finding.path.is_some()
-                    && finding.message.starts_with("keys row history")),
+                    && finding.message.contains("registered hash")),
             "fsck, inline {inline}: {:#?}",
             report.findings
         );
@@ -2092,107 +2091,6 @@ fn a_whole_read_of_a_batch_pack_decompresses_each_block_once() {
         holding.len(),
         "{read} blocks read for {} holding",
         holding.len()
-    );
-}
-
-/// Rebuilding a pack's keys row reads its history bodies, under fsck's byte
-/// budget, charged for the history records only. A small budget (4 MiB with one
-/// finding) past which the history runs stops the check as incomplete, never as
-/// a row that differs from its pack.
-#[test]
-fn rebuilding_keys_rows_stops_at_the_fsck_budget() {
-    let root = TestRoot::new("keys-budget");
-    create(&root.0, "keys-budget");
-    set_consolidation_budget(&root.0, Some(1));
-    let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
-    let (mut lane, batch) = Lane::begin("keys-budget", &files);
-    let mut repository = NativeScmRepository::new(&root.0);
-    repository.apply_batch(&batch).unwrap();
-    let capture = lane.capture(&files, vec![]);
-    let step = capture
-        .canonical_objects()
-        .iter()
-        .find_map(|object| match object {
-            CanonicalObject::Step(step) => Some(step.id().clone()),
-            _ => None,
-        })
-        .unwrap();
-    repository.apply_batch(&capture).unwrap();
-    // About 8 MB of observations (twice the budget), in four batches.
-    for chunk in 0..4 {
-        let observations = (0..6000)
-            .map(|n| {
-                EntityRecord::StepObservation(StepObservation::new(
-                    ObservationId::parse(format!("observation:budget-{chunk}-{n}")).unwrap(),
-                    step.clone(),
-                    Some(lane.space.id().clone()),
-                    None,
-                    None,
-                    None,
-                    None,
-                    timestamp(),
-                    CaptureReason::Received,
-                    Metadata::empty(),
-                ))
-            })
-            .collect();
-        repository
-            .apply_batch(
-                &WriteBatch::new(
-                    TransactionId::new(format!("transaction:budget-{chunk}")).unwrap(),
-                    vec![],
-                    observations,
-                    vec![],
-                    vec![],
-                )
-                .unwrap(),
-            )
-            .unwrap();
-    }
-    drop(repository);
-    // In consolidated 256 KiB blocks, few blocks hold the history: the byte
-    // budget binds, not the CPU one.
-    let MaintenanceOutcome::Consolidated { .. } = maintain(&root.0).unwrap() else {
-        panic!("nothing consolidated");
-    };
-    forget_loaded_packs();
-    assert_fsck_clean(&root.0);
-    let history_blocks: usize = registered_packs(&root.0)
-        .iter()
-        .map(|name| {
-            let image = fs::read(root.0.join("objects/packs").join(name)).unwrap();
-            let needle = b"observation:budget-";
-            read_pack(&image)
-                .0
-                .iter()
-                .filter(|block| block.raw(&image).windows(needle.len()).any(|w| w == needle))
-                .count()
-        })
-        .sum();
-    let before = blocks_read_on_this_thread();
-    let report = fsck_existing(&root.0, FsckOptions { max_findings: 1 }).unwrap();
-    let read = blocks_read_on_this_thread() - before;
-    assert!(report.is_truncated(), "{:#?}", report.findings);
-    // The byte budget stopped the reads: not every history block was read.
-    assert!(
-        read < history_blocks,
-        "{read} of {history_blocks} blocks read"
-    );
-    assert!(
-        report
-            .findings
-            .iter()
-            .any(|finding| finding.message.contains("pack keys history")),
-        "{:#?}",
-        report.findings
-    );
-    assert!(
-        report.findings.iter().all(
-            |finding| finding.code != FsckFindingCode::CasPackKeysMismatch
-                && finding.code != FsckFindingCode::CasCorruption
-        ),
-        "{:#?}",
-        report.findings
     );
 }
 

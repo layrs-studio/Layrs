@@ -1,196 +1,31 @@
 //! Checks every registered copy at its own place, for scrub and fsck.
+use super::keys::{PackKeys, keys_of};
 use super::pack::{self, FILE_KIND};
 use super::*;
 use layrs_core::scm::FileId;
 use rusqlite::Connection;
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 impl LoadedPack {
     /// The keys row this pack's index gives: what its builder wrote when it
-    /// sealed it (`PackBuilder::keys`), rebuilt from the index (each file
-    /// record's alias manifest rebuilt and hashed) and, for history records,
-    /// from their bodies, read from blocks checked against their registered
-    /// hashes.
-    fn rebuild_keys(
-        &self,
-        cas: &NativeCas,
-        rice_bits: u8,
-        authorize: &mut dyn FnMut(u64) -> bool,
-    ) -> CasResult<RebuiltKeys> {
-        use super::keys::{self, Ordinal, SectionEntry};
+    /// sealed it, each file record's alias manifest rebuilt and hashed.
+    fn rebuild_keys(&self) -> CasResult<PackKeys> {
         let index = &self.index;
-        let vanished = || pack::pack_corruption(&self.path, "pack record vanished");
-        let explicit: Vec<(u8, [u8; 32])> = (0..index.explicit_count())
-            .map(|ordinal| {
-                index
-                    .explicit(ordinal)
-                    .map(|(code, id, _)| (code, *id))
-                    .ok_or_else(vanished)
-            })
-            .collect::<CasResult<_>>()?;
+        let explicit = (0..index.explicit_count())
+            .filter_map(|ordinal| index.explicit(ordinal).map(|(code, id, _)| (code, id)));
         let manifests: Vec<[u8; 32]> = (0..index.files.len())
             .map(|file| self.alias_manifest_digest(file))
             .collect::<CasResult<_>>()?;
-        let mut ordinals = Vec::with_capacity(explicit.len() + 2 * index.files.len());
-        let mut tagged = Vec::with_capacity(explicit.len() + 3 * index.files.len());
-        let history: std::collections::HashMap<u32, &pack::HistoryEntry> = index
-            .history
-            .iter()
-            .map(|entry| (entry.ordinal, entry))
-            .collect();
-        // The history records' logical digests, from their bodies: block by
-        // block (one held at a time), each block authorized for the bytes of
-        // its history records only (a block may hold content too, which the
-        // audit charges elsewhere) and checked against its registered hash.
-        let mut by_block: Vec<(u32, u32, u8, pack::Location)> = index
-            .history
-            .iter()
-            .map(|entry| {
-                let (code, _, location) = index
-                    .explicit(entry.ordinal as usize)
-                    .ok_or_else(vanished)?;
-                Ok((location.block, entry.ordinal, code, location))
-            })
-            .collect::<CasResult<_>>()?;
-        by_block.sort_unstable_by_key(|(block, ordinal, _, _)| (*block, *ordinal));
-        let file = if self.image.is_none() && !by_block.is_empty() {
-            match self.open(cas) {
-                Ok(file) => Some(file),
-                Err(error) => return Ok(RebuiltKeys::HistoryUnreadable(error)),
-            }
-        } else {
-            None
-        };
-        let mut digests: HashMap<u32, [u8; 32]> = HashMap::with_capacity(history.len());
-        for group in by_block.chunk_by(|left, right| left.0 == right.0) {
-            let block = group[0].0;
-            let bytes: u64 = group
-                .iter()
-                .map(|(_, _, _, location)| u64::from(location.length))
-                .sum();
-            if !authorize(bytes) {
-                return Ok(RebuiltKeys::Incomplete);
-            }
-            let read = match (&self.image, &file) {
-                (Some(image), _) => {
-                    pack::read_block_from(pack::PackSource::Image(image), &self.path, index, block)
-                }
-                (None, Some(file)) => pack::read_block(file.file(), &self.path, index, block),
-                (None, None) => Err(vanished()),
-            }
-            .and_then(|raw| pack::check_block_hash(index, block, &raw, &self.path).map(|()| raw));
-            #[cfg(any(test, feature = "test-support"))]
-            BLOCKS_READ.with(|count| count.set(count.get() + 1));
-            let raw = match read {
-                Ok(raw) => raw,
-                Err(error) => return Ok(RebuiltKeys::HistoryUnreadable(error)),
-            };
-            // The canonical forms are larger than the stored bodies: their
-            // growth is authorized before they are built.
-            let mut bodies = Vec::with_capacity(group.len());
-            let mut extra = 0_u64;
-            for (_, ordinal, code, location) in group {
-                // A sound block whose record disagrees with its index is
-                // damage, not a keys row problem.
-                let body = match pack::record_body(&raw, *location, *code, &self.path) {
-                    Ok(body) => body,
-                    Err(error) => return Ok(RebuiltKeys::HistoryUnreadable(error)),
-                };
-                let Some(expanded) = binary_expanded_len(*code, None, body) else {
-                    return Ok(RebuiltKeys::HistoryUnreadable(pack::pack_corruption(
-                        &self.path,
-                        "binary history record does not walk",
-                    )));
-                };
-                extra = extra.saturating_add(expanded.saturating_sub(body.len() as u64));
-                bodies.push((*ordinal, body));
-            }
-            if extra > 0 && !authorize(extra) {
-                return Ok(RebuiltKeys::Incomplete);
-            }
-            for (ordinal, body) in bodies {
-                let canonical = match history_canonical(body, &self.path) {
-                    Ok(canonical) => canonical,
-                    Err(error) => return Ok(RebuiltKeys::HistoryUnreadable(error)),
-                };
-                digests.insert(ordinal, pack::history_digest(&canonical));
-            }
-        }
-        for (ordinal, (code, id)) in explicit.iter().enumerate() {
-            match history.get(&(ordinal as u32)) {
-                Some(entry) => ordinals.push(Ordinal::History {
-                    kind_code: *code,
-                    id,
-                    sequence: entry.sequence,
-                    space: index.space_of(entry),
-                    digest: digests.get(&(ordinal as u32)).ok_or_else(vanished)?,
-                }),
-                None => ordinals.push(Ordinal::Explicit {
-                    kind_code: *code,
-                    id,
-                }),
-            }
-            tagged.push(keys::explicit_key(*code, id));
-        }
-        for space in &index.spaces {
-            tagged.push(keys::space_history_key(space));
-        }
-        for (record, manifest_id) in index.files.iter().zip(&manifests) {
-            ordinals.push(Ordinal::ChunkAlias {
-                file_id: &record.file_id,
-                chunk_id: &record.chunk_id,
-                recipe: record.recipe.code(),
-                length: u64::from(record.location.length),
-            });
-            ordinals.push(Ordinal::ManifestAlias {
-                file_id: &record.file_id,
-                manifest_id,
-            });
-            tagged.push(keys::key(keys::FILE_RECORD_TAG, &record.file_id));
-            if record.recipe != pack::Recipe::Whole {
-                tagged.push(keys::key(keys::CHUNK_ALIAS_TAG, &record.chunk_id));
-            }
-            tagged.push(keys::key(keys::MANIFEST_ALIAS_TAG, manifest_id));
-        }
-        let section: Vec<SectionEntry<'_>> = index
-            .fileid_section
-            .iter()
-            .map(|entry| SectionEntry {
-                file_id: &entry.file_id,
-                manifest_position: entry.manifest,
-                length: entry.byte_length,
-            })
-            .collect();
-        for entry in &index.fileid_section {
-            tagged.push(keys::key(keys::FILEID_SECTION_TAG, &entry.file_id));
-        }
-        keys::PackKeys::build(&ordinals, &section, tagged, rice_bits)
-            .map(RebuiltKeys::Keys)
+        let section = index.fileid_section.iter().map(|entry| &entry.file_id);
+        let keys = keys_of(
+            explicit,
+            &index.spaces,
+            index.files.iter().zip(&manifests),
+            section,
+        );
+        PackKeys::build(keys, &index.digest)
             .map_err(|error| pack::pack_corruption(&self.path, error.to_string()))
     }
-}
-
-/// What `keys_row_problems` found.
-pub(crate) struct KeysRowCheck {
-    /// Keys rows that differ from their pack.
-    pub(crate) problems: Vec<(PathBuf, String)>,
-    /// Packs whose history blocks or records could not be read, failed their
-    /// hash, or do not decode to rebuild their row: corruption, not a row
-    /// problem.
-    pub(crate) corrupt: Vec<(PathBuf, CasError)>,
-    /// Whether every row was checked within the budget.
-    pub(crate) complete: bool,
-}
-
-/// What rebuilding a keys row gave.
-pub(crate) enum RebuiltKeys {
-    Keys(super::keys::PackKeys),
-    /// The budget stopped it.
-    Incomplete,
-    /// A history block or record could not be read, failed its hash, or
-    /// does not decode.
-    HistoryUnreadable(CasError),
 }
 
 /// One physical copy an audit checked: a pack record or a loose object.
@@ -467,124 +302,43 @@ impl RegisteredCatalog {
         }
     }
 
-    /// Each readable registered pack whose keys row is missing, bound to
-    /// another index, fails its checksum, or differs from what its index gives,
-    /// with why. The rows of unreadable packs cannot be checked against
-    /// anything. Every readable pack's keys row is checked against its index
-    /// and its history bodies, read under `authorize` (fsck's budget): the row
-    /// problems, the packs whose history blocks are damaged (corruption, not a
-    /// row problem), and whether the budget stopped the check.
+    /// Each registered pack whose keys row is missing, damaged, another pack's
+    /// or not what its index gives, with why. The row of an unreadable pack
+    /// must check by itself: without it, every negative answer about the Store
+    /// is unknown.
     pub(crate) fn keys_row_problems(
         &self,
         connection: &Connection,
         cas: &NativeCas,
-        authorize: &mut dyn FnMut(u64) -> bool,
-    ) -> CasResult<KeysRowCheck> {
-        let mut statement = connection
-            .prepare(
-                "SELECT layout_digest,keys_digest,key_count,rice_bits,group_digests,filter,checksum \
-                 FROM cas_pack_keys WHERE pack_seq=?1",
-            )
-            .map_err(sql_error)?;
+    ) -> CasResult<Vec<(PathBuf, String)>> {
         let mut problems = Vec::new();
-        let mut corrupt = Vec::new();
         for registered in &self.packs {
-            let path = registered.pack.path.clone();
-            let Some(row) = self.rows.iter().find(|row| row.seq == registered.seq) else {
-                continue;
-            };
-            let stored = statement
-                .query_row([registered.seq], |stored| {
-                    Ok((
-                        stored.get::<_, Vec<u8>>(0)?,
-                        stored.get::<_, Vec<u8>>(1)?,
-                        stored.get::<_, i64>(2)?,
-                        stored.get::<_, i64>(3)?,
-                        stored.get::<_, Vec<u8>>(4)?,
-                        stored.get::<_, Vec<u8>>(5)?,
-                        stored.get::<_, Vec<u8>>(6)?,
-                    ))
-                })
-                .map(Some)
-                .or_else(|error| match error {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    error => Err(error),
-                })
+            let pack = &registered.pack;
+            let stored = PackKeys::read(connection, registered.seq, &pack.index.digest)
                 .map_err(sql_error)?;
-            let Some((layout, keys_digest, count, bits, groups, filter, checksum)) = stored else {
-                problems.push((path, "registered pack has no keys row".to_owned()));
-                continue;
+            let problem = match stored {
+                None => "registered pack has no keys row".to_owned(),
+                Some(Err(error)) => error.to_string(),
+                Some(Ok(stored)) => match pack.rebuild_keys() {
+                    Ok(rebuilt) if rebuilt == stored => continue,
+                    Ok(_) => "keys row differs from the pack's index".to_owned(),
+                    Err(error) => error.to_string(),
+                },
             };
-            if layout != row.digest {
-                problems.push((path, "keys row is bound to another index".to_owned()));
-                continue;
-            }
-            let (Ok(keys_digest), Ok(key_count), Ok(rice_bits)) = (
-                <[u8; 32]>::try_from(keys_digest.as_slice()),
-                u64::try_from(count),
-                u8::try_from(bits),
-            ) else {
-                problems.push((path, "keys row is malformed".to_owned()));
-                continue;
-            };
-            let stored = super::keys::PackKeys {
-                key_count,
-                rice_bits,
-                keys_digest,
-                group_digests: groups,
-                filter,
-            };
-            let layout: [u8; 32] = match layout.as_slice().try_into() {
-                Ok(layout) => layout,
-                Err(_) => {
-                    problems.push((path, "keys row is malformed".to_owned()));
-                    continue;
-                }
-            };
-            if stored.checksum(&layout)[..] != checksum[..] {
-                problems.push((path, "keys row checksum differs".to_owned()));
-                continue;
-            }
-            match registered.pack.rebuild_keys(cas, rice_bits, authorize) {
-                Ok(RebuiltKeys::Keys(rebuilt)) if rebuilt == stored => {}
-                Ok(RebuiltKeys::Keys(_)) => {
-                    problems.push((path, "keys row differs from the pack's index".to_owned()))
-                }
-                Ok(RebuiltKeys::Incomplete) => {
-                    return Ok(KeysRowCheck {
-                        problems,
-                        corrupt,
-                        complete: false,
-                    });
-                }
-                Ok(RebuiltKeys::HistoryUnreadable(error)) => corrupt.push((path, error)),
-                // Any other failure is a row problem.
-                Err(error) => problems.push((path, error.to_string())),
-            }
+            problems.push((pack.path.clone(), problem));
         }
-        // An unreadable pack's row cannot be checked against its index, but it
-        // must exist and check: without it, every negative answer about the
-        // Store is unknown.
-        for (seq, _) in &self.damaged {
-            if self.damaged_filters.contains_key(seq) {
-                continue;
-            }
-            let path = self
-                .rows
-                .iter()
-                .find(|row| row.seq == *seq)
-                .map_or_else(|| cas.objects_dir.join(PACKS_DIR), |row| row.location(cas));
+        let unfiltered = self
+            .damaged
+            .iter()
+            .filter(|(seq, _)| !self.damaged_filters.contains_key(seq));
+        for (seq, _) in unfiltered {
             problems.push((
-                path,
+                self.registered_path(cas, *seq),
                 "unreadable pack has no usable keys row: no absence can be proven beside it"
                     .to_owned(),
             ));
         }
-        Ok(KeysRowCheck {
-            problems,
-            corrupt,
-            complete: true,
-        })
+        Ok(problems)
     }
 
     /// Whether an unreadable registered pack may hold a manifest of `file`
@@ -600,18 +354,19 @@ impl RegisteredCatalog {
         Ok(self.unknown_to(|| object_keys(id))?.is_some())
     }
 
+    /// Where the registered pack `seq` is.
+    fn registered_path(&self, cas: &NativeCas, seq: i64) -> PathBuf {
+        self.rows
+            .iter()
+            .find(|row| row.seq == seq)
+            .map_or_else(|| cas.objects_dir.join(PACKS_DIR), |row| row.location(cas))
+    }
+
     /// The registered packs that cannot be read, with their paths.
     pub(crate) fn unreadable_packs(&self, cas: &NativeCas) -> Vec<(PathBuf, CasError)> {
         self.damaged
             .iter()
-            .map(|(seq, error)| {
-                let path = self
-                    .rows
-                    .iter()
-                    .find(|row| row.seq == *seq)
-                    .map_or_else(|| cas.objects_dir.join(PACKS_DIR), |row| row.location(cas));
-                (path, error.clone())
-            })
+            .map(|(seq, error)| (self.registered_path(cas, *seq), error.clone()))
             .collect()
     }
 }

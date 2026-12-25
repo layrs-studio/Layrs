@@ -14,12 +14,12 @@ pub const BASELINE_NAME: &str = "native_scm_v4_baseline";
 
 /// BLAKE3 of [`SCHEMA_SQL`] exactly as embedded in the binary.
 pub const SCHEMA_CHECKSUM: &str =
-    "8456deb68757969758f877ac0d8009c510eaf9164155f10c4d3bb898fde3469f";
+    "fd144e289812cbae13a1d045074f128b33ddedac24cb9cc2eb4b65c3d8315ebf";
 
 /// BLAKE3 fingerprint of ordered non-internal `sqlite_schema` rows produced
 /// by the baseline, including tables and explicit indexes.
 pub const SCHEMA_FINGERPRINT: &str =
-    "6776833566284e096eb78252f95dab16ad4ab1b68f7bab495c6c4f42da5b1eca";
+    "388ee4a986a8c576c96684e51c18bb0119d73445fb8b4a87eeff5844ef4cf82e";
 
 /// The statements that create a fresh database.
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
