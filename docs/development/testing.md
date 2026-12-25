@@ -71,8 +71,8 @@ pnpm test:tauri
 
 `test:rust` starts an isolated `postgres:16.14-alpine3.23` container when no
 database URL is supplied, then runs the whole Rust workspace and the ignored
-PostgreSQL tests that `scripts/test-native-postgres.mjs` lists. `test:postgres`
-runs only `layrs-server` and that list.
+PostgreSQL tests that `scripts/test-native-postgres.mjs` runs. `test:postgres`
+runs only `layrs-server` and those tests.
 
 On Linux, the test of the desktop keyring runs in a session of its own and never
 opens yours. It needs `dbus`, `gnome-keyring` and `libsecret-1-0`:
