@@ -63,7 +63,8 @@ pub(super) fn maintain(store_root: &Path) -> Result<Rendered, CliError> {
         data
     };
     if consolidated > 0 {
-        let mut human = format!("Consolidated {consolidated} packs.");
+        let packs = if consolidated == 1 { "pack" } else { "packs" };
+        let mut human = format!("Consolidated {consolidated} {packs}.");
         if let Some(failure) = &failure {
             human.push_str(&format!("\nA later pass failed: {failure}"));
         }

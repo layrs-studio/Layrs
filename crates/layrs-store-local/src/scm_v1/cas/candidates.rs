@@ -33,9 +33,9 @@ const IN_BATCH_BYTES: u64 = 64 * 1024 * 1024;
 /// disk.
 const IN_BATCH_RAW_BYTES: u64 = 256 * 1024 * 1024;
 
-/// An explicit maintenance takes a pack of any size once its wide Trees stored
-/// in full are more than one part in this many of it: they become deltas, which
-/// gives back most of their bytes. Its next pass leaves the pack it wrote.
+/// An explicit maintenance takes a pack of any size, even alone, when the wide
+/// Trees it may shorten are more than one part in this many of it: as deltas
+/// they give back most of their bytes.
 const WIDE_TREES_SHARE: u64 = 4;
 
 /// What one consolidation may write: its new pack's size on disk, its
@@ -84,7 +84,7 @@ pub(crate) struct PackStats {
     raw: u64,
     /// Bytes of the Trees rebuilt from its deltas.
     rebuilt: u64,
-    /// Decompressed bytes of its wide Trees stored in full.
+    /// Decompressed bytes of the Trees stored in full that may become deltas.
     wide_trees: u64,
 }
 
@@ -109,6 +109,19 @@ impl PackStats {
             rebuilt: self.rebuilt.saturating_add(other.rebuilt),
             wide_trees: self.wide_trees.saturating_add(other.wide_trees),
         }
+    }
+
+    /// Whether it holds Trees as deltas: only a consolidation writes them.
+    pub(super) fn has_deltas(self) -> bool {
+        self.rebuilt > 0
+    }
+
+    /// Whether its wide Trees are worth a pass of their own. A pack with deltas
+    /// had one. Without any, its folders may have nothing in common: each
+    /// explicit maintenance then copies it once more for nothing (0.8 s for
+    /// 90,000 files).
+    fn has_trees_to_shorten(self) -> bool {
+        !self.has_deltas() && self.wide_trees > self.raw / WIDE_TREES_SHARE
     }
 
     /// Whether one new pack of this may be written within `budget`, and within
@@ -240,16 +253,19 @@ impl Candidates {
     /// however many records they hold: a clone or an import is one pack of a
     /// whole history. A pack past it is left as it is, to the geometric groups,
     /// unless its wide Trees are worth it (`WIDE_TREES_SHARE`). Empty when fewer
-    /// than two: `init` writes a pack of its own, so a pack alone is one a
-    /// consolidation wrote.
+    /// than two, but for a Store of one pack whose Trees are.
     pub(crate) fn whole_group(&self) -> Vec<usize> {
         let mut all = [&self.files[..], &self.inline[..]].concat();
+        let fewest = match all[..] {
+            [(only, _)] if only.has_trees_to_shorten() => 1,
+            _ => 2,
+        };
         for (stats, _) in &mut all {
-            // Outside the Store lock, the Trees to rebuild need no bound.
-            stats.rebuilt = 0;
-            if stats.wide_trees > stats.raw / WIDE_TREES_SHARE {
+            if stats.has_trees_to_shorten() {
                 stats.raw = 0;
             }
+            // Outside the Store lock, the Trees to rebuild need no bound.
+            stats.rebuilt = 0;
         }
         all.sort_unstable();
         let budget = Budget {
@@ -257,7 +273,11 @@ impl Candidates {
             ..Budget::MAINTENANCE
         };
         let group = bounded_group(&all, false, budget);
-        if group.len() >= 2 { group } else { Vec::new() }
+        if group.len() >= fewest {
+            group
+        } else {
+            Vec::new()
+        }
     }
 }
 

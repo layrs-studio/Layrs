@@ -74,6 +74,13 @@ pub(crate) struct BuiltPack {
     consolidation: Consolidation,
 }
 
+impl BuiltPack {
+    /// Whether it holds Trees as deltas.
+    pub(crate) fn has_deltas(&self) -> bool {
+        self.consolidation.pack.stats.has_deltas()
+    }
+}
+
 /// Each candidate's logical keys with their identities, for the remap.
 type CandidateKeys = Vec<Vec<(LogicalKey, Identity)>>;
 

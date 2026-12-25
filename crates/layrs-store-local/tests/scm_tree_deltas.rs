@@ -30,6 +30,13 @@ struct Fixture {
 
 impl Fixture {
     fn new(label: &str) -> Self {
+        let (fixture, files) = Self::before_its_files(label);
+        fixture.put(files);
+        fixture
+    }
+
+    /// The Store without any pack, and the objects of its Files.
+    fn before_its_files(label: &str) -> (Self, Vec<CanonicalObject>) {
         let root = TestRoot::new(label);
         set_inline_pack_limit(&root.0, Some(0));
         init(&root.0, StoreId::parse(format!("store:{label}")).unwrap()).unwrap();
@@ -43,9 +50,7 @@ impl Fixture {
             objects.extend(chunks.map(CanonicalObject::ChunkRaw));
             objects.push(CanonicalObject::FileManifest(manifest));
         }
-        let fixture = Self { root, files };
-        fixture.put(objects);
-        fixture
+        (Self { root, files }, objects)
     }
 
     /// One batch, so one pack.
@@ -162,6 +167,44 @@ fn the_versions_of_a_large_folder_are_deltas_of_one() {
         fixture.assert_reads(&small);
         assert_fsck_clean(&fixture.root.0);
     }
+}
+
+/// A folder captured whole is one pack, which no consolidation wrote: the ones
+/// nearly identical in it become deltas. Without any, the pack stays as it is.
+#[test]
+fn a_lone_pack_is_consolidated_for_its_near_identical_folders() {
+    let lone = |label, folders: &dyn Fn(&Fixture) -> Vec<Tree>| {
+        let (fixture, mut objects) = Fixture::before_its_files(label);
+        let trees = folders(&fixture);
+        objects.extend(trees.iter().cloned().map(CanonicalObject::Tree));
+        fixture.put(objects);
+        assert_eq!(fixture.packs().len(), 1);
+        (fixture, trees)
+    };
+    let (alike, trees) = lone("alike", &|fixture| fixture.versions(folder_of(500), 8));
+    let outcomes = [(); 2].map(|()| maintain_explicit(&alike.root.0).unwrap());
+    let once = MaintenanceOutcome::Consolidated { packs: 1 };
+    assert_eq!(outcomes, [once, MaintenanceOutcome::NothingToDo]);
+    let deltas = trees.iter().filter(|tree| alike.stored_length(tree) < 1024);
+    assert_eq!(deltas.count(), trees.len() - 1);
+    alike.assert_reads(&trees);
+    assert_fsck_clean(&alike.root.0);
+
+    let (unrelated, trees) = lone("unrelated", &|fixture| {
+        let folder = |letter| {
+            (0..500)
+                .map(|n| (format!("{letter}{n:05}.txt"), n))
+                .collect()
+        };
+        ["a", "b", "c"]
+            .map(|letter| fixture.tree(&folder(letter)))
+            .to_vec()
+    });
+    let packs = unrelated.packs();
+    let outcome = maintain_explicit(&unrelated.root.0).unwrap();
+    assert_eq!(outcome, MaintenanceOutcome::NothingToDo);
+    assert_eq!(unrelated.packs(), packs);
+    unrelated.assert_reads(&trees);
 }
 
 /// A Tree one pack holds as a delta and another in full, with deltas of its

@@ -158,15 +158,20 @@ impl PackIndex {
             .sum()
     }
 
-    /// The bytes of the Trees stored in full but large enough for a delta.
+    /// The bytes of the Trees stored in full that may become deltas: the large
+    /// ones, but for the largest, which stands for their base.
     pub(super) fn wide_trees_len(&self) -> u64 {
         let length = |tree: usize| self.explicit.locations()[tree].length;
-        self.explicit
+        let wide = self
+            .explicit
             .range(kind_code(StoreObjectKind::Tree))
             .filter(|tree| tree_delta::is_wide(length(*tree) as usize))
             .filter(|tree| self.delta_base(*tree).is_none())
-            .map(|tree| u64::from(length(tree)))
-            .sum()
+            .map(|tree| u64::from(length(tree)));
+        let (total, largest) = wide.fold((0, 0), |(total, largest), length| {
+            (total + length, length.max(largest))
+        });
+        total - largest
     }
 
     /// Logical objects of this pack: the length of an admission bitmap.

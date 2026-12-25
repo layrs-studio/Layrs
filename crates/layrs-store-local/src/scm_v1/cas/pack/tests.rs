@@ -459,7 +459,7 @@ fn a_delta_is_against_a_full_tree_of_its_pack() {
         [0, 1, 2].map(|ordinal| index.delta_base(ordinal)),
         [None, Some(0), Some(0)]
     );
-    assert_eq!(index.wide_trees_len(), BLOCK_TARGET as u64);
+    assert_eq!(index.wide_trees_len(), 0);
     // The section ends the metadata: each delta's position, then its base's.
     let with_deltas = |deltas: [u8; 4]| {
         resealed(&written, |metadata| {

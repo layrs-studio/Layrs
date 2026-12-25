@@ -113,7 +113,7 @@ fn pass(
 ) -> Result<MaintenanceOutcome, String> {
     let group = Group::choose(&store, explicit)?;
     drop(store);
-    if group.positions.len() < 2 {
+    if group.positions.is_empty() {
         group.remember_damaged(root, SHORT_WAIT)?;
         return Ok(if group.unfinished {
             MaintenanceOutcome::Abandoned
@@ -128,6 +128,9 @@ fn pass(
         Ok(built) => built,
         Err(failure) => return group.not_built(root, failure),
     };
+    if group.positions.len() == 1 && !built.has_deltas() {
+        return Ok(MaintenanceOutcome::NothingToDo);
+    }
     between()?;
     group.publish(root, built)
 }
@@ -136,7 +139,7 @@ fn pass(
 struct Group {
     cas: NativeCas,
     catalog: Arc<RegisteredCatalog>,
-    /// In `catalog`; fewer than two when there is nothing to do.
+    /// In `catalog`; none when there is nothing to do.
     positions: Vec<usize>,
     /// Packs found damaged, not recorded yet.
     damaged: Vec<usize>,
