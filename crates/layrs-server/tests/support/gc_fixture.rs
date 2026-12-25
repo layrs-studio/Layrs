@@ -3,7 +3,7 @@ use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use layrs_core::scm::*;
 use layrs_server::{
-    backup::{self, LocalPgBackupTools},
+    backup,
     config::ServerConfig,
     identity::{BootstrapRequest, random_secret},
     installation,
@@ -17,7 +17,6 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 pub struct Clock(pub u64);
@@ -264,7 +263,7 @@ impl Fixture {
         let mut url = url::Url::parse(&config.database_url).unwrap();
         url.set_path(&database.name);
         config.database_url = url.to_string();
-        backup::restore_backup(&pool, &config, backup, Arc::new(LocalPgBackupTools))
+        backup::restore_backup(&pool, &config, backup)
             .await
             .unwrap();
         assert_eq!(&authorities(&pool).await, expected);

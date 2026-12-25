@@ -1,87 +1,18 @@
-//! Real pg_dump exported-snapshot/CAS/pg_restore exercise, using the fixture's Docker PG.
+//! Backup and restoration with `pg_dump` and `pg_restore`.
 use crate::installation::{Database, Installation, repository};
-use layrs_server::{
-    backup::{self, BackupResult, PgBackupTools},
-    config::ServerConfig,
-};
+use layrs_server::{backup, config::ServerConfig};
 use layrs_sync::v3::ObjectKind;
-use sqlx::{ConnectOptions, PgPool, postgres::PgConnectOptions};
-use std::{
-    fs::File,
-    path::Path,
-    process::{Command, Stdio},
-    str::FromStr,
-    sync::Arc,
-};
+use sqlx::PgPool;
 
-struct DockerPgTools;
-impl DockerPgTools {
-    fn command(&self, url: &str, program: &str) -> BackupResult<Command> {
-        let options = PgConnectOptions::from_str(url)?;
-        let mut command = Command::new("docker");
-        if let Ok(config) = std::env::var("LAYRS_TEST_DOCKER_CONFIG") {
-            command.args(["--config", &config]);
-        }
-        if let Ok(host) = std::env::var("LAYRS_TEST_DOCKER_HOST") {
-            command.args(["-H", &host]);
-        }
-        command.args([
-            "exec",
-            "-i",
-            "-e",
-            "PGUSER=postgres",
-            "-e",
-            &format!(
-                "PGDATABASE={}",
-                options.get_database().ok_or("missing test database")?
-            ),
-            &std::env::var("LAYRS_TEST_PG_CONTAINER")?,
-            program,
-        ]);
-        Ok(command)
-    }
-}
-impl PgBackupTools for DockerPgTools {
-    fn dump(&self, url: &str, snapshot: &str, path: &Path) -> BackupResult<()> {
-        let output = File::create_new(path)?;
-        let status = self
-            .command(url, "pg_dump")?
-            .args(["--format=custom", "--no-owner", "--snapshot", snapshot])
-            .stdin(Stdio::null())
-            .stdout(output)
-            .stderr(Stdio::inherit())
-            .status()?;
-        if !status.success() {
-            return Err("container pg_dump failed".into());
-        }
-        Ok(())
-    }
-    fn restore(&self, url: &str, path: &Path) -> BackupResult<()> {
-        let status = self
-            .command(url, "pg_restore")?
-            .args([
-                "--no-owner",
-                "--exit-on-error",
-                "--single-transaction",
-                "--dbname",
-                "",
-            ])
-            .stdin(File::open(path)?)
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .status()?;
-        if !status.success() {
-            return Err("container pg_restore failed".into());
-        }
-        Ok(())
-    }
-}
 /// The same installation, reached through the database of `pool`.
 fn config_for(original: &ServerConfig, pool: &PgPool, root: std::path::PathBuf) -> ServerConfig {
+    let mut database_url =
+        url::Url::parse(&std::env::var("LAYRS_TEST_DATABASE_URL").unwrap()).unwrap();
+    database_url.set_path(pool.connect_options().get_database().unwrap());
     ServerConfig {
         addr: original.addr,
         public_url: original.public_url.clone(),
-        database_url: pool.connect_options().to_url_lossy().to_string(),
+        database_url: database_url.into(),
         cas_root: root,
         deployment_id: original.deployment_id.clone(),
         store_id: original.store_id.clone(),
@@ -99,9 +30,8 @@ pub async fn run(server: &Installation) {
     let source_config = config_for(config, source, config.cas_root.clone());
     let archive =
         std::env::temp_dir().join(format!("layrs_backup_{}", uuid::Uuid::new_v4().simple()));
-    let tools: Arc<dyn PgBackupTools> = Arc::new(DockerPgTools);
     let backup_started = std::time::Instant::now();
-    let manifest = backup::create_backup(source, &source_config, &archive, tools.clone())
+    let manifest = backup::create_backup(source, &source_config, &archive)
         .await
         .unwrap();
     let backup_ms = backup_started.elapsed().as_millis();
@@ -166,7 +96,7 @@ pub async fn run(server: &Installation) {
     let target_root = std::env::temp_dir().join(&target_db.name);
     let target_config = config_for(config, &target, target_root.clone());
     let restore_started = std::time::Instant::now();
-    backup::restore_backup(&target, &target_config, &archive, tools)
+    backup::restore_backup(&target, &target_config, &archive)
         .await
         .unwrap();
     let restore_ms = restore_started.elapsed().as_millis();
@@ -316,7 +246,7 @@ pub async fn run(server: &Installation) {
     let restored_chunk = target_root.join("objects/chunk").join(&hex[..2]).join(hex);
     assert_eq!(std::fs::read(restored_chunk).unwrap(), original);
     assert!(
-        backup::restore_backup(&target, &target_config, &archive, Arc::new(DockerPgTools))
+        backup::restore_backup(&target, &target_config, &archive)
             .await
             .is_err(),
         "restoration refuses nonempty target"

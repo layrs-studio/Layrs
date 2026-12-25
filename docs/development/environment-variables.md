@@ -61,7 +61,6 @@ Database and containers:
 | `LAYRS_TEST_DATABASE_URL`, `LAYRS_TEST_DATABASE_ISOLATED=1` | A disposable database, and the statement that it is one |
 | `LAYRS_TEST_POSTGRES_IMAGE`, `LAYRS_TEST_RUNNER_IMAGE` | Other images |
 | `LAYRS_TEST_DOCKER_CONFIG`, `LAYRS_TEST_DOCKER_HOST` | Docker of the drills |
-| `LAYRS_TEST_PG_CONTAINER` | Container of the backup drill |
 | `LAYRS_TEST_NATIVE_PACKAGE` | Extracted package, for `test-postgres-disk-full.mjs` |
 | `LAYRS_TEST_HTTPS_PORT`, `LAYRS_UPGRADE_LINUX_IMAGE` | `test-selfhost.mjs`, `test-native-upgrade-linux.mjs` |
 | `LAYRS_LINUX_*` | Caches and toolchain of the Linux drills |

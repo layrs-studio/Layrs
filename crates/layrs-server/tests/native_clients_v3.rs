@@ -745,9 +745,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
             .is_err(),
         "runtime writer cannot erase release audit events"
     );
-    if std::env::var_os("LAYRS_TEST_PG_CONTAINER").is_some() {
-        backup_drill::run(&server).await;
-    }
+    backup_drill::run(&server).await;
     serving.abort();
     server.close().await;
     std::fs::remove_dir_all(clients).unwrap();

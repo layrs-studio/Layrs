@@ -486,9 +486,7 @@ async fn real_service_provision_upload_advance_replay_concurrency_fetch_and_revo
         &first,
     )
     .await;
-    if std::env::var_os("LAYRS_TEST_PG_CONTAINER").is_some() {
-        backup_drill::run(&server).await;
-    }
+    backup_drill::run(&server).await;
     client_observations::epoch_race(&facade, &principal, &initial.space_id, winner, maintenance)
         .await;
     sqlx::query("UPDATE workspace_memberships SET state='revoked' WHERE workspace_id=$1")

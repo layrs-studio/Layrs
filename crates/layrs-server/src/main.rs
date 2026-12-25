@@ -1,7 +1,7 @@
 use axum::{Json, Router, extract::State, http::StatusCode, middleware, routing::get};
 use layrs_core::scm::SpaceId;
 use layrs_server::{
-    backup::{self, LocalPgBackupTools},
+    backup,
     collaboration::{self, CollaborationHttpState},
     config::ServerConfig,
     identity::{PgIdentity, random_secret},
@@ -135,15 +135,13 @@ async fn initialize() -> Result<()> {
 
 async fn create_backup(directory: &str) -> Result<()> {
     let (config, pool) = connect().await?;
-    let tools = Arc::new(LocalPgBackupTools);
-    let manifest = backup::create_backup(&pool, &config, Path::new(directory), tools).await?;
+    let manifest = backup::create_backup(&pool, &config, Path::new(directory)).await?;
     print(&json!({"event":"backup_completed","objects":manifest.objects.len()}))
 }
 
 async fn restore_backup(directory: &str) -> Result<()> {
     let (config, pool) = connect().await?;
-    let tools = Arc::new(LocalPgBackupTools);
-    backup::restore_backup(&pool, &config, Path::new(directory), tools).await?;
+    backup::restore_backup(&pool, &config, Path::new(directory)).await?;
     grant_runtime_role(&pool).await?;
     println!("{{\"event\":\"restore_verified\"}}");
     Ok(())
