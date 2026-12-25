@@ -77,7 +77,7 @@ fn wide_tree_admission_is_independent_from_history_dag_budget_and_oversize_is_re
     assert!(matches!(
         NativeScmRepository::new(&root).apply_batch(&rejected),
         Err(StoreError::AdmissionBudgetExceeded {
-            resource: "object graph edges",
+            resource: "references of one object",
             limit: 262_144
         })
     ));
@@ -86,6 +86,45 @@ fn wide_tree_admission_is_independent_from_history_dag_budget_and_oversize_is_re
         before,
         "no CAS preparation, SQLite change or sidecar on budget refusal"
     );
+    cleanup(&root);
+}
+
+/// A clone or an import carries every Tree of a history at once, and each
+/// repeats most references of the one before.
+#[test]
+fn the_references_of_a_whole_batch_have_no_limit() {
+    let root = unique_root("many-wide-trees");
+    let fixture = fixture();
+    seed(&root, &fixture);
+    let file = chunk_file_id(&fixture);
+    let trees: Vec<_> = (0..11)
+        .map(|index| repeated_file_tree(file, 96_000 + index))
+        .collect();
+    let admissions = trees
+        .iter()
+        .map(|tree| {
+            SpaceObjectAdmission::new(
+                fixture.space.id().clone(),
+                StoreObjectId::Tree(tree.id().clone()),
+            )
+        })
+        .collect();
+    let batch = WriteBatch::new(
+        transaction("many-wide-trees"),
+        trees.into_iter().map(CanonicalObject::Tree).collect(),
+        vec![],
+        admissions,
+        vec![],
+    )
+    .unwrap();
+    let store = open(&root).unwrap();
+    let reader = NativeScmReader::new(&store).unwrap();
+    CompositeAdmissionResolver::bounded(&reader, &batch)
+        .unwrap()
+        .validate_batch()
+        .unwrap();
+    drop(reader);
+    drop(store);
     cleanup(&root);
 }
 

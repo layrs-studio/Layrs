@@ -108,15 +108,6 @@ fn new_batch_steps(
         }
         new_steps.insert(id.clone(), (*step).clone());
     }
-    // Bounds on what the batch adds, not history.
-    require_budget("Step graph nodes", new_steps.len(), MAX_GRAPH_NODES)?;
-    let edges = new_steps
-        .values()
-        .try_fold(0_usize, |sum, step| {
-            sum.checked_add(step.parent_step_ids().len())
-        })
-        .unwrap_or(usize::MAX);
-    require_budget("Step graph edges", edges, MAX_GRAPH_EDGES)?;
     let mut indegrees: BTreeMap<&StepId, usize> = BTreeMap::new();
     let mut children: BTreeMap<&StepId, Vec<&StepId>> = BTreeMap::new();
     for (id, step) in &new_steps {
@@ -159,18 +150,6 @@ fn validate_new_operations(
     reader: &dyn ScmReader,
     new_operations: &BTreeMap<OperationId, Operation>,
 ) -> Result<()> {
-    require_budget(
-        "Operation graph nodes",
-        new_operations.len(),
-        MAX_GRAPH_NODES,
-    )?;
-    let edges = new_operations
-        .values()
-        .try_fold(0_usize, |sum, operation| {
-            sum.checked_add(operation.parent_operation_ids().len())
-        })
-        .unwrap_or(usize::MAX);
-    require_budget("Operation graph edges", edges, MAX_GRAPH_EDGES)?;
     let mut initializers = BTreeMap::<&SpaceId, &OperationId>::new();
     let mut indegrees = BTreeMap::<&OperationId, usize>::new();
     let mut children = BTreeMap::<&OperationId, Vec<&OperationId>>::new();

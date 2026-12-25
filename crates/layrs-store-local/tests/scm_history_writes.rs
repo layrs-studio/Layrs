@@ -312,16 +312,17 @@ fn a_damaged_history_block_refuses_only_the_writes_that_need_it() {
     );
 }
 
-/// A clone brings a whole history in one batch: each Step is checked against
-/// its parents, which must not cost the bounded ancestry questions.
+/// A clone brings a whole history in one batch, however long: each Step is
+/// checked against its parents, which must not cost the bounded ancestry
+/// questions.
 #[test]
-fn a_batch_brings_a_history_of_5000_steps() {
+fn a_batch_brings_a_history_of_17000_steps() {
     let root = store("long-history");
     let lane = begin(root.path(), "long-history");
     let tree = Tree::new(vec![]).unwrap();
     let mut history: Vec<CanonicalObject> = Vec::new();
     let mut head = lane.step.clone();
-    for _ in 0..5_000 {
+    for _ in 0..17_000 {
         let step = Step::new(vec![head], tree.id().clone()).unwrap();
         head = step.id().clone();
         history.push(CanonicalObject::Step(step));

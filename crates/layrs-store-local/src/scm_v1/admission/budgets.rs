@@ -9,17 +9,20 @@ const MAX_BATCH_ENTITIES: usize = 16_384;
 // One admission per new object (spooled chunks included): same bound.
 const MAX_BATCH_ADMISSIONS: usize = MAX_BATCH_OBJECTS;
 const MAX_BATCH_MUTATIONS: usize = 4_096;
+// The history the complete resolver loads.
 pub(super) const MAX_GRAPH_NODES: usize = 16_384;
 pub(super) const MAX_GRAPH_EDGES: usize = 16_384;
-// Object references scale with file paths/chunks, independently from history
-// parent edges. Keep this bounded by the existing closure traversal budget.
-pub(super) const MAX_OBJECT_DEPENDENCIES: usize = 262_144;
+// What one object may name. The references of a whole batch have no bound:
+// they are part of its objects, already in memory, and validating them looks
+// each up without keeping it.
+const MAX_OBJECT_DEPENDENCIES: usize = 262_144;
 pub(super) const MAX_ANCESTOR_QUERIES: usize = 4_096;
 pub(super) const MAX_ANCESTOR_RELATIONS: usize = 1_000_000;
 // New objects only: durably admitted dependencies end the walk. Sized for an
 // initial capture at MAX_BATCH_OBJECTS (each object visited once, file and
 // chunk references counted as edges).
 pub(super) const MAX_ADMISSION_VISITS: usize = 524_288;
+// References of the objects a walk reads from the Store and keeps in memory.
 pub(super) const MAX_ADMISSION_EDGE_VISITS: usize = 1_048_576;
 
 /// Pure static preflight, before CAS preparation as well as inside admission.
@@ -45,21 +48,17 @@ pub fn preflight_batch_budgets(batch: &WriteBatch) -> Result<()> {
         batch.mutations().len(),
         MAX_BATCH_MUTATIONS,
     )?;
-    let object_edges = batch
-        .canonical_objects()
-        .iter()
-        .try_fold(0_usize, |count, object| {
-            count.checked_add(admission_dependency_count(object)).ok_or(
-                StoreError::AdmissionBudgetExceeded {
-                    resource: "object graph edges",
-                    limit: MAX_OBJECT_DEPENDENCIES,
-                },
-            )
-        })?;
-    require_budget("object graph edges", object_edges, MAX_OBJECT_DEPENDENCIES)
+    batch.canonical_objects().iter().try_for_each(|object| {
+        let references = admission_dependency_count(object);
+        require_budget(
+            "references of one object",
+            references,
+            MAX_OBJECT_DEPENDENCIES,
+        )
+    })
 }
 
-fn admission_dependency_count(object: &CanonicalObject) -> usize {
+pub(super) fn admission_dependency_count(object: &CanonicalObject) -> usize {
     match object {
         CanonicalObject::Product(value) => value.direct_dependencies().len(),
         CanonicalObject::ChunkRaw(_)

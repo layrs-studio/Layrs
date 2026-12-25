@@ -73,9 +73,12 @@ impl CompositeAdmissionResolver<'_> {
             if !self.object_admitted_result(&object_id, space)? {
                 return Err(admission_rejected(&object_id));
             }
-            let dependencies = admission_dependencies(&object);
-            self.admission_edge_visits.charge(dependencies.len())?;
-            pending.extend(dependencies);
+            // An object the batch carries is in memory already.
+            if matches!(object, Cow::Owned(_)) {
+                self.admission_edge_visits
+                    .charge(admission_dependency_count(&object))?;
+            }
+            pending.extend(admission_dependencies(&object));
             if let CanonicalObject::Tree(tree) = &*object {
                 for file_id in self.files_to_close(space, tree, &mut visited_files)? {
                     let manifest = self
@@ -110,7 +113,6 @@ impl CompositeAdmissionResolver<'_> {
             .iter()
             .filter_map(|entry| entry.target().file_id())
             .collect();
-        self.admission_edge_visits.charge(files.len())?;
         // Each lock once per Tree, not once per File.
         let closed = self.durably_closed_files.lock().ok();
         let closed = closed.as_ref().and_then(|closed| closed.get(space));
