@@ -7,9 +7,9 @@ use std::collections::BTreeSet;
 /// The references that the next Operation of a Worktree moves, as they were
 /// read. The Store refuses the batch that moves them if one has changed since.
 pub(super) struct Frontier<'s> {
-    source: &'s WorkspaceState,
-    current: CurrentRepositoryView,
-    heads: Vec<OperationId>,
+    pub(super) worktree: &'s Worktree,
+    pub(super) current: CurrentRepositoryView,
+    pub(super) heads: Vec<OperationId>,
 }
 
 impl<'s> Frontier<'s> {
@@ -19,12 +19,17 @@ impl<'s> Frontier<'s> {
         if active.as_ref() != Some(source.operation.id()) {
             return Err(NativeClientError::StaleCapture);
         }
+        Self::of(reader, &source.worktree)
+    }
+
+    /// For a `worktree` read by `reader` itself.
+    pub(super) fn of(reader: &impl ScmReader, worktree: &'s Worktree) -> Result<Self> {
         Ok(Self {
-            source,
+            worktree,
             current: reader
-                .current_repository_view(source.space.id())?
+                .current_repository_view(worktree.space_id())?
                 .ok_or(NativeClientError::Missing("current View"))?,
-            heads: reader.operation_heads(source.space.id())?,
+            heads: reader.operation_heads(worktree.space_id())?,
         })
     }
 
@@ -34,7 +39,8 @@ impl<'s> Frontier<'s> {
         view: &RepositoryView,
         operation: &OperationId,
     ) -> Result<Vec<StoreMutation>> {
-        let (space, parent) = (self.source.space.id(), self.source.operation.id());
+        let space = self.worktree.space_id();
+        let parent = self.worktree.active_operation_id();
         Ok(vec![
             StoreMutation::RepositoryView(RepositoryViewCas::new(
                 space.clone(),
@@ -49,7 +55,7 @@ impl<'s> Frontier<'s> {
                 advance_heads(&self.heads, parent, operation),
             )?),
             StoreMutation::WorktreeActiveOperation(WorktreeActiveOperationCas::new(
-                self.source.worktree.id().clone(),
+                self.worktree.id().clone(),
                 parent.clone(),
                 operation.clone(),
             )?),
@@ -105,14 +111,23 @@ pub(super) fn next_view(
     layers: Vec<LayerHeadSet>,
     worktree: WorktreeViewState,
 ) -> Result<RepositoryView> {
-    let mut worktrees = source.view.worktrees().to_vec();
+    moved_view(&source.view, layers, worktree)
+}
+
+/// `view` with those `layers`, and that state for its Worktree.
+pub(super) fn moved_view(
+    view: &RepositoryView,
+    layers: Vec<LayerHeadSet>,
+    worktree: WorktreeViewState,
+) -> Result<RepositoryView> {
+    let mut worktrees = view.worktrees().to_vec();
     worktrees.retain(|state| state.worktree_id() != worktree.worktree_id());
     worktrees.push(worktree);
     Ok(RepositoryView::new(
-        source.space.id().clone(),
+        view.space_id().clone(),
         layers,
-        source.view.marker_ids().to_vec(),
-        source.view.release_ids().to_vec(),
+        view.marker_ids().to_vec(),
+        view.release_ids().to_vec(),
         worktrees,
     )?)
 }

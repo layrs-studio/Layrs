@@ -1,13 +1,13 @@
+use super::worktree_operations::{capture_layer_heads, moved_view, Frontier};
 use super::{NativeClientError, PreparedSnapshot, Result};
 use layrs_core::scm::{
-    CaptureReason, Layer, LayerHeadSet, Metadata, ObservationId, Operation, OperationId,
-    OperationKind, RepositoryView, Space, Step, StepId, StepObservation, Timestamp, Worktree,
-    WorktreeId, WorktreeStatus, WorktreeViewState,
+    CaptureReason, Layer, LayerHeadSet, LayerId, Metadata, ObservationId, Operation, OperationId,
+    OperationKind, RepositoryView, Space, Step, StepId, StepObservation, StoreId, Timestamp,
+    Worktree, WorktreeId, WorktreeStatus, WorktreeViewState,
 };
 use layrs_store::scm::{
     ApplyBatchOutcome, CanonicalObject, EntityRecord, OperationHeadsCas, RepositoryViewCas,
-    ScmReader, ScmRepository, SpaceObjectAdmission, StoreMutation, TransactionId,
-    WorktreeActiveOperationCas, WriteBatch,
+    ScmReader, ScmRepository, SpaceObjectAdmission, StoreMutation, TransactionId, WriteBatch,
 };
 use layrs_store_local::scm_v1::{NativeScmReader, NativeScmRepository};
 use std::path::{Path, PathBuf};
@@ -68,6 +68,17 @@ pub struct CaptureBase {
 }
 
 impl CaptureBase {
+    fn of(store: &StoreId, active: &Operation, frontier: &Frontier<'_>) -> Self {
+        Self {
+            store_id: store.clone(),
+            worktree_id: frontier.worktree.id().clone(),
+            operation_id: active.id().clone(),
+            view_id: active.resulting_view_id().clone(),
+            generation: frontier.current.generation(),
+            heads: frontier.heads.clone(),
+        }
+    }
+
     #[cfg(windows)]
     pub(super) fn operation_id(&self) -> &OperationId {
         &self.operation_id
@@ -304,17 +315,8 @@ impl NativeClient {
         let operation = reader
             .get_operation(worktree.active_operation_id())?
             .ok_or(NativeClientError::Missing("Operation"))?;
-        let current = reader
-            .current_repository_view(worktree.space_id())?
-            .ok_or(NativeClientError::Missing("current View"))?;
-        Ok(CaptureBase {
-            store_id: store.store_id().clone(),
-            worktree_id: worktree_id.clone(),
-            operation_id: operation.id().clone(),
-            view_id: operation.resulting_view_id().clone(),
-            generation: current.generation(),
-            heads: reader.operation_heads(worktree.space_id())?,
-        })
+        let frontier = Frontier::of(&reader, &worktree)?;
+        Ok(CaptureBase::of(store.store_id(), &operation, &frontier))
     }
 
     pub fn prepare_capture(
@@ -350,75 +352,37 @@ impl NativeClient {
         reason: CaptureReason,
         recovery_required: bool,
     ) -> Result<CapturePlan> {
-        let worktree_id = &expected.worktree_id;
         let store = match session {
             Some(store) => store,
             None => self.open_store()?,
         };
         let reader = NativeScmReader::new(&store)?.with_positive_evidence();
         let worktree = reader
-            .get_worktree(worktree_id)?
+            .get_worktree(&expected.worktree_id)?
             .ok_or(NativeClientError::Missing("Worktree"))?;
         let active = reader
             .get_operation(worktree.active_operation_id())?
             .ok_or(NativeClientError::Missing("Operation"))?;
+        let frontier = Frontier::of(&reader, &worktree)?;
+        if &CaptureBase::of(store.store_id(), &active, &frontier) != expected {
+            return Err(NativeClientError::StaleCapture);
+        }
         let view = reader
             .get_repository_view(active.resulting_view_id())?
             .ok_or(NativeClientError::Missing("RepositoryView"))?;
-        let current = reader
-            .current_repository_view(worktree.space_id())?
-            .ok_or(NativeClientError::Missing("current View"))?;
-        let heads = reader.operation_heads(worktree.space_id())?;
-        if store.store_id() != &expected.store_id
-            || active.id() != &expected.operation_id
-            || view.id() != &expected.view_id
-            || current.generation() != expected.generation
-            || heads != expected.heads
-        {
-            return Err(NativeClientError::StaleCapture);
-        }
-        let state = view
-            .worktrees()
-            .iter()
-            .find(|w| w.worktree_id() == worktree_id)
-            .ok_or(NativeClientError::Missing("Worktree View state"))?;
-        if state.status() != WorktreeStatus::Ready {
-            return Err(NativeClientError::InvalidState(
-                "capture requires a ready Worktree",
-            ));
-        }
-        let layer_id = state
-            .active_layer_id()
-            .ok_or(NativeClientError::Missing("active Layer"))?;
-        let base_id = state
-            .base_step_id()
-            .ok_or(NativeClientError::Missing("base Step"))?;
-        view.layer_heads()
-            .iter()
-            .find(|h| h.layer_id() == layer_id)
-            .ok_or(NativeClientError::Missing("Layer heads"))?;
-        let base = reader
-            .get_step(base_id)?
-            .ok_or(NativeClientError::Missing("base Step"))?;
+        let (layer, base) = captured_layer(&reader, &view, &worktree)?;
         if snapshot.root_tree_id() == base.root_tree_id() {
             // Beside an unreadable pack, what this capture read and the Store
             // cannot prove goes back in, so a full capture (`step --full`)
             // restores lost content from the folder. A snapshot that carries
             // no object recovers nothing: it does not load the catalog.
             if !snapshot.objects().is_empty() && reader.catalog_damaged()? {
-                let space = worktree.space_id().clone();
-                let recovery = recovery_batch(&reader, &space, snapshot, &stamp)?;
+                let recovery =
+                    recovery_batch(&reader, &base, worktree.space_id(), snapshot, &stamp)?;
                 drop(reader);
                 drop(store);
-                if let Some((batch, chunks)) = recovery {
-                    self.accept_recovery(
-                        &PreparedMutation {
-                            batch,
-                            step_id: base.id().clone(),
-                            chunks,
-                        },
-                        recovery_required,
-                    )?;
+                if let Some(recovery) = recovery {
+                    self.accept_recovery(&recovery, recovery_required)?;
                 }
             }
             return Ok(CapturePlan::Unchanged {
@@ -426,48 +390,7 @@ impl NativeClient {
             });
         }
         let step = Step::new(vec![base.id().clone()], snapshot.root_tree_id().clone())?;
-        let new_heads = view
-            .layer_heads()
-            .iter()
-            .map(|h| {
-                if h.layer_id() == layer_id {
-                    super::worktree_operations::capture_layer_heads(
-                        &reader,
-                        &view,
-                        &heads,
-                        layer_id,
-                        base_id,
-                        step.id(),
-                    )
-                } else {
-                    Ok(h.clone())
-                }
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let states = view
-            .worktrees()
-            .iter()
-            .map(|w| {
-                if w.worktree_id() == worktree_id {
-                    WorktreeViewState::new(
-                        worktree_id.clone(),
-                        Some(layer_id.clone()),
-                        Some(step.id().clone()),
-                        Some(snapshot.root_tree_id().clone()),
-                        WorktreeStatus::Ready,
-                    )
-                } else {
-                    w.clone()
-                }
-            })
-            .collect();
-        let next = RepositoryView::new(
-            worktree.space_id().clone(),
-            new_heads,
-            view.marker_ids().to_vec(),
-            view.release_ids().to_vec(),
-            states,
-        )?;
+        let next = view_on_capture(&reader, &view, &frontier, &layer, &step)?;
         let identity = layrs_store_local::scm_v1::local_identity(&store)?;
         let operation = operation_with_identity(
             &stamp,
@@ -480,37 +403,19 @@ impl NativeClient {
         )?;
         let observation =
             observation_with_identity(&stamp, &step, &worktree, reason, identity.as_ref());
-        let space = worktree.space_id().clone();
-        let (objects, chunks) = new_content(&reader, &space, snapshot, &step, &next)?;
+        let (objects, chunks) = new_content(&reader, worktree.space_id(), snapshot, &step, &next)?;
         let _batch_span = layrs_store_local::perf::span("prepare.write_batch");
         let admissions = admissions_with_chunks(worktree.space_id(), &objects, chunks.as_deref());
+        let mutations = frontier.advance(&next, operation.id())?;
         let batch = WriteBatch::new(
             stamp.transaction_id,
             objects,
             vec![
-                EntityRecord::Operation(operation.clone()),
+                EntityRecord::Operation(operation),
                 EntityRecord::StepObservation(observation),
             ],
             admissions,
-            vec![
-                StoreMutation::RepositoryView(RepositoryViewCas::new(
-                    worktree.space_id().clone(),
-                    current.generation(),
-                    current.view_id().cloned(),
-                    next.id().clone(),
-                )?),
-                StoreMutation::OperationHeads(OperationHeadsCas::new(
-                    worktree.space_id().clone(),
-                    heads.clone(),
-                    operation.id().clone(),
-                    super::worktree_operations::advance_heads(&heads, active.id(), operation.id()),
-                )?),
-                StoreMutation::WorktreeActiveOperation(WorktreeActiveOperationCas::new(
-                    worktree_id.clone(),
-                    active.id().clone(),
-                    operation.id().clone(),
-                )?),
-            ],
+            mutations,
         )?;
         Ok(CapturePlan::Change(PreparedMutation {
             batch,
@@ -531,6 +436,63 @@ impl NativeClient {
         }
         Ok(())
     }
+}
+
+/// The Layer a capture of `worktree` moves, and the Step it starts from.
+fn captured_layer(
+    reader: &NativeScmReader<'_>,
+    view: &RepositoryView,
+    worktree: &Worktree,
+) -> Result<(LayerId, Step)> {
+    let state = view
+        .worktrees()
+        .iter()
+        .find(|state| state.worktree_id() == worktree.id())
+        .ok_or(NativeClientError::Missing("Worktree View state"))?;
+    if state.status() != WorktreeStatus::Ready {
+        return Err(NativeClientError::InvalidState(
+            "capture requires a ready Worktree",
+        ));
+    }
+    let layer = state
+        .active_layer_id()
+        .ok_or(NativeClientError::Missing("active Layer"))?;
+    let base = state
+        .base_step_id()
+        .ok_or(NativeClientError::Missing("base Step"))?;
+    if !view.layer_heads().iter().any(|h| h.layer_id() == layer) {
+        return Err(NativeClientError::Missing("Layer heads"));
+    }
+    let base = reader
+        .get_step(base)?
+        .ok_or(NativeClientError::Missing("base Step"))?;
+    Ok((layer.clone(), base))
+}
+
+/// `view` once the Worktree of `frontier` captured `step` on `layer`.
+fn view_on_capture(
+    reader: &NativeScmReader<'_>,
+    view: &RepositoryView,
+    frontier: &Frontier<'_>,
+    layer: &LayerId,
+    step: &Step,
+) -> Result<RepositoryView> {
+    let base = &step.parent_step_ids()[0];
+    let layers = view.layer_heads().iter().map(|held| {
+        if held.layer_id() == layer {
+            capture_layer_heads(reader, view, &frontier.heads, layer, base, step.id())
+        } else {
+            Ok(held.clone())
+        }
+    });
+    let captured = WorktreeViewState::new(
+        frontier.worktree.id().clone(),
+        Some(layer.clone()),
+        Some(step.id().clone()),
+        Some(step.root_tree_id().clone()),
+        WorktreeStatus::Ready,
+    );
+    moved_view(view, layers.collect::<Result<_>>()?, captured)
 }
 
 /// The objects and the spooled chunks of `snapshot`, `step` and `view` that a
@@ -647,18 +609,13 @@ fn observation_with_identity(
 /// prove, as a batch of content and admissions without a Step or a View: its
 /// objects without a readable admitted copy, and the spooled chunks likewise.
 /// `None` when the Store proves everything.
-#[allow(clippy::type_complexity)]
 fn recovery_batch(
     reader: &NativeScmReader<'_>,
+    base: &Step,
     space: &layrs_core::scm::SpaceId,
     mut snapshot: PreparedSnapshot,
     stamp: &MutationStamp,
-) -> Result<
-    Option<(
-        WriteBatch,
-        Option<std::sync::Arc<super::snapshot::SnapshotChunkSpool>>,
-    )>,
-> {
+) -> Result<Option<PreparedMutation>> {
     let proven = |id: &layrs_store::scm::StoreObjectId| -> Result<bool> {
         Ok(reader.stored_copy_proven(id)? && reader.object_admitted_metadata(id, space)?)
     };
@@ -687,7 +644,11 @@ fn recovery_batch(
         admissions,
         vec![],
     )?;
-    Ok(Some((batch, chunks)))
+    Ok(Some(PreparedMutation {
+        batch,
+        step_id: base.id().clone(),
+        chunks,
+    }))
 }
 
 fn admissions_with_chunks(
