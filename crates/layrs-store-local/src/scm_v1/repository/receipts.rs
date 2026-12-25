@@ -20,7 +20,14 @@ pub(super) fn replay(
         });
     }
     let receipt = receipt.map_err(|message| StoreError::Corruption { message })?;
-    receipt.validate(batch.transaction_id(), batch.request_digest(), batch)?;
+    if receipt != ApplyBatchReceipt::new(batch) {
+        return Err(StoreError::Corruption {
+            message: format!(
+                "applied transaction receipt for {} is inconsistent",
+                batch.transaction_id()
+            ),
+        });
+    }
     Ok(Some(ApplyBatchOutcome::AlreadyApplied {
         request_digest: batch.request_digest(),
     }))

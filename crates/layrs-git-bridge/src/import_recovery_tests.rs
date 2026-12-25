@@ -38,7 +38,6 @@ fn import_faults_preserve_source_checkout_and_atomic_owned_receipt() {
     for point in [
         AfterEachCas,
         AfterAllCas,
-        AfterWriterOpen,
         AfterBeginImmediate,
         AfterReplayCheck,
         AfterValidation,

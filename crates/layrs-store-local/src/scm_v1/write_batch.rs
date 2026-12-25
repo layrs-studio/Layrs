@@ -4,14 +4,13 @@ use serde::{Deserialize, Serialize};
 
 use super::cas::hex;
 use super::varint::{Reader, put_varint};
-use layrs_store::scm::{RequestDigest, StoreError, TransactionId, WriteBatch};
+use layrs_store::scm::{TransactionId, WriteBatch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RepositoryFaultPoint {
     AfterEachCas,
     AfterAllCas,
-    AfterWriterOpen,
     AfterBeginImmediate,
     AfterReplayCheck,
     AfterValidation,
@@ -45,13 +44,9 @@ pub(crate) fn no_faults() -> Arc<dyn RepositoryFaultInjector> {
     Arc::new(NoRepositoryFaults)
 }
 
-/// The receipt schema; a receipt's version byte 1 stands for it.
-const RECEIPT_SCHEMA: &str = "layrs.apply-batch-receipt.v1";
-/// The one outcome a receipt records; the compact outcome byte 1.
-const RECEIPT_APPLIED: &str = "applied";
-/// Receipt version and outcome bytes.
-const RECEIPT_VERSION: u8 = 1;
-const OUTCOME_APPLIED: u8 = 1;
+/// What a stored receipt starts with: its version, and the one outcome a
+/// receipt records (applied).
+const RECEIPT_HEAD: [u8; 2] = [1, 1];
 /// Bytes of the tag binding a receipt to its row.
 const TAG_LEN: usize = 8;
 /// Receipt keys: a tag byte, then the 16 bytes of the UUID of `transaction:`
@@ -130,8 +125,6 @@ pub(crate) fn request_digest_text(digest: &[u8]) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ApplyBatchReceipt {
-    schema_version: String,
-    outcome: String,
     transaction_id: String,
     request_digest: String,
     object_count: usize,
@@ -143,8 +136,6 @@ pub(crate) struct ApplyBatchReceipt {
 impl ApplyBatchReceipt {
     pub(crate) fn new(batch: &WriteBatch) -> Self {
         Self {
-            schema_version: RECEIPT_SCHEMA.into(),
-            outcome: RECEIPT_APPLIED.into(),
             transaction_id: batch.transaction_id().to_string(),
             request_digest: batch.request_digest().to_string(),
             object_count: batch.canonical_objects().len(),
@@ -161,7 +152,7 @@ impl ApplyBatchReceipt {
     /// reports a damaged digest as a replay mismatch; a damaged key or receipt
     /// is corruption.
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = vec![RECEIPT_VERSION, OUTCOME_APPLIED];
+        let mut bytes = RECEIPT_HEAD.to_vec();
         for count in [
             self.object_count,
             self.entity_count,
@@ -202,10 +193,10 @@ impl ApplyBatchReceipt {
             .checked_sub(TAG_LEN)
             .map(|at| &bytes[..at])
             .ok_or("receipt is truncated")?;
-        let [RECEIPT_VERSION, OUTCOME_APPLIED, rest @ ..] = head else {
-            return Err("unknown receipt version or outcome".into());
-        };
-        let mut reader = Reader::new(rest);
+        let counted = head
+            .strip_prefix(&RECEIPT_HEAD)
+            .ok_or("unknown receipt version or outcome")?;
+        let mut reader = Reader::new(counted);
         let mut counts = [0_usize; 4];
         for count in &mut counts {
             *count = reader
@@ -217,8 +208,6 @@ impl ApplyBatchReceipt {
             return Err("receipt has trailing bytes".into());
         }
         let receipt = Self {
-            schema_version: RECEIPT_SCHEMA.into(),
-            outcome: RECEIPT_APPLIED.into(),
             transaction_id: transaction_id.to_owned(),
             request_digest: request_digest.to_owned(),
             object_count: counts[0],
@@ -233,37 +222,11 @@ impl ApplyBatchReceipt {
         }
         Ok(receipt)
     }
-
-    pub(crate) fn validate(
-        &self,
-        transaction_id: &TransactionId,
-        digest: RequestDigest,
-        batch: &WriteBatch,
-    ) -> Result<(), StoreError> {
-        if self.schema_version != RECEIPT_SCHEMA
-            || self.outcome != RECEIPT_APPLIED
-            || self.transaction_id != transaction_id.as_str()
-            || self.request_digest != digest.to_string()
-            || self.object_count != batch.canonical_objects().len()
-            || self.entity_count != batch.entity_records().len()
-            || self.admission_count != batch.admissions().len()
-            || self.mutation_count != batch.mutations().len()
-        {
-            return Err(StoreError::Corruption {
-                message: format!(
-                    "applied transaction receipt for {transaction_id} is inconsistent"
-                ),
-            });
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ApplyBatchReceipt, RECEIPT_APPLIED, RECEIPT_SCHEMA, receipt_key, receipt_transaction,
-    };
+    use super::{ApplyBatchReceipt, receipt_key, receipt_transaction};
 
     /// A receipt key is 17 bytes for `transaction:` plus a canonical lowercase
     /// UUID, the tagged text otherwise; each id has one key, and a key stands
@@ -316,8 +279,6 @@ mod tests {
 
     fn receipt(counts: [usize; 4]) -> ApplyBatchReceipt {
         ApplyBatchReceipt {
-            schema_version: RECEIPT_SCHEMA.into(),
-            outcome: RECEIPT_APPLIED.into(),
             transaction_id: "transaction:compact".into(),
             request_digest: format!("blake3:{}", "ab".repeat(32)),
             object_count: counts[0],

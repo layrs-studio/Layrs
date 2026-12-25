@@ -389,7 +389,6 @@ impl NativeScmRepository {
         // registers them in the batch transaction below.
         let publication = cas.take_publication().map_err(cas_backend)?;
         self.hit(RepositoryFaultPoint::AfterAllCas)?;
-        self.hit(RepositoryFaultPoint::AfterWriterOpen)?;
         writer
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(sql_backend)?;

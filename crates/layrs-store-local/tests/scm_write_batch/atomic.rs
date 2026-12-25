@@ -307,7 +307,6 @@ fn every_reachable_precommit_fault_boundary_leaves_no_logical_metadata() {
     let points = [
         RepositoryFaultPoint::AfterEachCas,
         RepositoryFaultPoint::AfterAllCas,
-        RepositoryFaultPoint::AfterWriterOpen,
         RepositoryFaultPoint::AfterBeginImmediate,
         RepositoryFaultPoint::AfterReplayCheck,
         RepositoryFaultPoint::AfterValidation,
