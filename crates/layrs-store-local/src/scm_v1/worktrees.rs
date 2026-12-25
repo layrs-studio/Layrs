@@ -53,27 +53,30 @@ pub struct WorktreeCreation {
     pub step_id: StepId,
 }
 
-/// Bounded listing from durable rows; every payload and scalar projection is
-/// verified by the normal typed reader. No path or ID is inferred from a name.
+/// Bounded listing from durable rows, without the retired ones; every payload
+/// and scalar projection is verified by the normal typed reader. No path or ID
+/// is inferred from a name.
 pub fn registered_worktrees(store: &NativeStoreOpen) -> layrs_store::scm::Result<Vec<Worktree>> {
+    const MAX_LISTED: usize = 16_384;
+    let retired = retired_worktrees(store.layout().metadata_dir()).map_err(backend)?;
     let ids = {
         let connection = store.connection().map_err(backend)?;
         let mut query = connection
-            .prepare("SELECT worktree_id FROM worktrees ORDER BY worktree_id LIMIT 16385")
+            .prepare("SELECT worktree_id FROM worktrees ORDER BY worktree_id")
             .map_err(backend)?;
         let ids = query
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(backend)?;
-        ids.collect::<std::result::Result<Vec<_>, _>>()
+        ids.filter(|id| !matches!(id, Ok(id) if retired.contains(id)))
+            .take(MAX_LISTED + 1)
+            .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(backend)?
     };
-    if ids.len() > 16384 {
+    if ids.len() > MAX_LISTED {
         return Err(backend("Worktree listing limit exceeded"));
     }
-    let retired = retired_worktrees(store.layout().metadata_dir()).map_err(backend)?;
     let reader = NativeScmReader::new(store)?;
     ids.into_iter()
-        .filter(|id| !retired.contains(id))
         .map(|id| {
             let id = WorktreeId::parse(id).map_err(backend)?;
             reader
@@ -84,7 +87,6 @@ pub fn registered_worktrees(store: &NativeStoreOpen) -> layrs_store::scm::Result
 }
 
 const RETIRED: &str = "retired-worktrees.json";
-const MAX_RETIRED: usize = 16_384;
 
 /// Worktrees retired from use (a dropped Room): their rows, Operations and
 /// history stay, but they are no longer listed, discovered or protected as a
@@ -97,9 +99,6 @@ pub fn retired_worktrees(metadata_dir: &Path) -> io::Result<std::collections::BT
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(e),
     };
-    if bytes.len() > MAX_RETIRED * 64 {
-        return Err(invalid("retired Worktree registry exceeds its bound"));
-    }
     let ids: Vec<String> = serde_json::from_slice(&bytes)
         .map_err(|_| invalid("retired Worktree registry is invalid"))?;
     for id in &ids {
@@ -127,9 +126,6 @@ pub fn retire_worktree(
     if !retired.insert(id.as_str().to_owned()) {
         PinnedDirectory::open(&metadata)?.sync()?;
         return Ok(());
-    }
-    if retired.len() > MAX_RETIRED {
-        return Err(invalid("too many retired Worktrees"));
     }
     let bytes =
         serde_json::to_vec(&retired.into_iter().collect::<Vec<_>>()).map_err(io::Error::other)?;

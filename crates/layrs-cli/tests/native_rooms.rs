@@ -590,12 +590,10 @@ fn room_merge_conflict_hint_weaves_the_rooms_own_step() {
     );
 }
 
-/// A drop is undone until its Worktree is retired, and an interrupted drop
-/// finishes when run again: a refused retirement (a full retired registry)
-/// puts the folder back and keeps the Room; a drop stopped with the folder
-/// set aside, or with only the record left, completes.
+/// An interrupted drop finishes when run again: stopped with the folder set
+/// aside, or with only the record left, it completes.
 #[test]
-fn an_interrupted_room_drop_keeps_the_room_or_finishes_again() {
+fn an_interrupted_room_drop_finishes_again() {
     let fixture = Fixture::new();
     let project = init(&fixture);
     let dir = fixture.room_dir("agent");
@@ -611,20 +609,6 @@ fn an_interrupted_room_drop_keeps_the_room_or_finishes_again() {
     };
     let room = new();
     let registry = project.join(".layrs/metadata/retired-worktrees.json");
-    let full: Vec<String> = (0..16_384).map(|n| format!("worktree:full-{n}")).collect();
-    fs::write(&registry, serde_json::to_vec(&full).unwrap()).unwrap();
-    let refused = run(&project, &["room", "drop", "agent"], false);
-    assert!(
-        refused["message"]
-            .as_str()
-            .unwrap()
-            .contains("too many retired"),
-        "{refused}"
-    );
-    assert_eq!(fs::read(room.join("src/a.txt")).unwrap(), b"a\n");
-    assert_eq!(listed(), 1);
-    fs::remove_file(&registry).unwrap();
-
     let aside = room.with_file_name(".agent.dropped-1");
     fs::rename(&room, &aside).unwrap();
     // The detached deletion acts only on the folder of the identity it is
@@ -677,6 +661,31 @@ fn an_interrupted_room_drop_keeps_the_room_or_finishes_again() {
         true
     );
     assert_eq!(listed(), 0);
+}
+
+/// Scripts make and drop Rooms by the thousand: however many Worktrees were
+/// retired, the project opens and drops the next one.
+#[test]
+fn any_number_of_retired_worktrees_leaves_rooms_usable() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let dir = fixture.room_dir("agent");
+    run(&project, &["room", "new", "agent", "--dir", &dir], true);
+    let metadata = project.join(".layrs/metadata");
+    rusqlite::Connection::open(metadata.join("layrs.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<16384)
+             INSERT INTO worktrees SELECT printf('worktree:gone-%d', i), space_id,
+                 active_operation_id, filesystem_identity, payload_json
+             FROM n, (SELECT * FROM worktrees LIMIT 1);",
+        )
+        .unwrap();
+    let gone: Vec<String> = (1..=16_384).map(|n| format!("worktree:gone-{n}")).collect();
+    let registry = metadata.join("retired-worktrees.json");
+    fs::write(registry, serde_json::to_vec(&gone).unwrap()).unwrap();
+    run(&project, &["room", "drop", "agent"], true);
+    assert!(!Path::new(&dir).exists());
 }
 
 /// A drop deletes the whole folder, but its capture keeps out what
