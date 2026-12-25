@@ -15,6 +15,9 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+/// S3 refuses parts under 5 MiB, the last one apart.
+const PART_BYTES: u64 = 8 * 1024 * 1024;
+
 static S3_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 /// Minimal streaming boundary implemented by an AWS S3-compatible adapter.
@@ -66,7 +69,6 @@ pub struct S3ServerCas {
     prefix: String,
     staging: PathBuf,
     limits: CasLimits,
-    part_bytes: usize,
 }
 
 impl S3ServerCas {
@@ -83,18 +85,7 @@ impl S3ServerCas {
             prefix: prefix.into().trim_matches('/').to_owned(),
             staging,
             limits,
-            part_bytes: 8 * 1024 * 1024,
         })
-    }
-
-    pub fn with_part_bytes(mut self, part_bytes: usize) -> V3StoreResult<Self> {
-        if part_bytes == 0 {
-            return Err(V3StoreError::InvalidDescriptor(
-                "multipart size is zero".into(),
-            ));
-        }
-        self.part_bytes = part_bytes;
-        Ok(self)
     }
 
     fn key(&self, descriptor: &ObjectDescriptor) -> String {
@@ -237,12 +228,12 @@ impl ServerCas for S3ServerCas {
             let mut parts = Vec::new();
             let mut part_number = 1_u32;
             loop {
-                let mut bytes = vec![0_u8; self.part_bytes];
-                let read = source.read(&mut bytes).await?;
-                if read == 0 {
+                // One read of a file may return less than was asked for.
+                let mut bytes = Vec::new();
+                let mut part = (&mut source).take(PART_BYTES);
+                if part.read_to_end(&mut bytes).await? == 0 {
                     break;
                 }
-                bytes.truncate(read);
                 parts.push(
                     self.client
                         .upload_part(&upload, part_number, Bytes::from(bytes))

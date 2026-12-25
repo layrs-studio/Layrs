@@ -126,10 +126,11 @@ impl S3CompatibleClient for MockS3 {
         if state.objects.contains_key(&key) {
             return Ok(PutOutcome::AlreadyPresent);
         }
-        let mut bytes = Vec::new();
-        for part in parts {
-            bytes.extend_from_slice(uploaded.get(&part.part_number).unwrap());
-        }
+        // S3 refuses a part under 5 MiB unless it is the last one.
+        let whole = parts.len() - 1;
+        let mut parts = parts.iter().map(|part| &uploaded[&part.part_number]);
+        assert!(parts.clone().take(whole).all(|part| part.len() >= 5 << 20));
+        let bytes = parts.by_ref().flatten().copied().collect();
         state.objects.insert(key, bytes);
         Ok(PutOutcome::Installed)
     }
@@ -162,7 +163,7 @@ fn descriptor(bytes: &[u8]) -> ObjectDescriptor {
 fn body(bytes: &[u8]) -> CasByteStream {
     Box::pin(stream::iter(
         bytes
-            .chunks(2)
+            .chunks((bytes.len() / 8).max(2))
             .map(|v| Ok(Bytes::copy_from_slice(v)))
             .collect::<Vec<_>>(),
     ))
@@ -181,17 +182,15 @@ async fn s3_adapter_streams_multipart_and_conditionally_installs() {
     let client = Arc::new(MockS3::default());
     let cas = S3ServerCas::open(client, "tenant", &staging.0, CasLimits::default())
         .await
-        .unwrap()
-        .with_part_bytes(3)
         .unwrap();
-    let bytes = b"multipart-object";
-    let descriptor = descriptor(bytes);
+    let bytes = b"multipart-object".repeat(1 << 20);
+    let descriptor = descriptor(&bytes);
     assert_eq!(
-        cas.put_if_absent(&descriptor, body(bytes)).await.unwrap(),
+        cas.put_if_absent(&descriptor, body(&bytes)).await.unwrap(),
         PutOutcome::Installed
     );
     assert_eq!(
-        cas.put_if_absent(&descriptor, body(bytes)).await.unwrap(),
+        cas.put_if_absent(&descriptor, body(&bytes)).await.unwrap(),
         PutOutcome::AlreadyPresent
     );
     assert_eq!(
@@ -254,8 +253,6 @@ async fn cataloged_s3_uses_backend_key_and_etag_for_generated_and_empty_objects(
     let client = Arc::new(MockS3::default());
     let inner = S3ServerCas::open(client.clone(), "tenant", &staging.0, CasLimits::default())
         .await
-        .unwrap()
-        .with_part_bytes(3)
         .unwrap();
     let cas = CatalogedS3Cas::new(StoreId::parse("store:s3-main").unwrap(), inner);
 
