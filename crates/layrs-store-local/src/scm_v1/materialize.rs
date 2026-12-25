@@ -3,8 +3,7 @@
 use super::repository::{open_exclusive_retry as open_exclusive, open_read_retry as open};
 use super::{
     checkout::{
-        CheckoutContent, CheckoutEntry, CheckoutLimits, CheckoutProjectionContent,
-        CheckoutProjectionEntry, CheckoutReader,
+        CheckoutLimits, CheckoutProjectionContent, CheckoutProjectionEntry, CheckoutReader,
     },
     *,
 };
@@ -222,61 +221,6 @@ impl MaterializationFaults for FastForwardContract {
 
 pub fn recovery_pending(store: &NativeStoreOpen, worktree: &WorktreeId) -> io::Result<bool> {
     store.connection().map_err(error)?.query_row("SELECT EXISTS(SELECT 1 FROM recovery_operations WHERE worktree_id=?1 AND recovery_type IN ('materialize','restore') AND state <> 'completed')",[worktree.as_str()],|r|r.get(0)).map_err(error)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn apply_checkout_bound_metadata(
-    store_root: &Path,
-    store_identity: &str,
-    metadata_identity: &str,
-    worktree_id: &WorktreeId,
-    before: &[CheckoutEntry],
-    after: &[CheckoutEntry],
-    batch: &WriteBatch,
-    faults: &dyn MaterializationFaults,
-) -> io::Result<ApplyBatchOutcome> {
-    // Keep the original in-memory API's existing limits and exact projection.
-    super::checkout::entries_tree_id(before)?;
-    super::checkout::entries_tree_id(after)?;
-    let before_projection: Vec<_> = before.iter().map(CheckoutProjectionEntry::from).collect();
-    let after_projection: Vec<_> = after.iter().map(CheckoutProjectionEntry::from).collect();
-    let files: BTreeMap<_, _> = after
-        .iter()
-        .filter_map(|e| match &e.content {
-            CheckoutContent::File { bytes, .. } => Some((e.path.as_str(), bytes)),
-            _ => None,
-        })
-        .collect();
-    let mut write_file = |path: &str, out: &mut dyn Write| {
-        out.write_all(
-            files
-                .get(path)
-                .ok_or_else(|| error("prepared file absent"))?,
-        )
-    };
-    let mut read_chunk = |_: &layrs_core::scm::ChunkId| {
-        Err(layrs_store::scm::StoreError::Corruption {
-            message: "unexpected external chunk".into(),
-        })
-    };
-    apply_checkout_with_sources_bound_metadata(
-        store_root,
-        store_identity,
-        metadata_identity,
-        worktree_id,
-        &before_projection,
-        &after_projection,
-        batch,
-        faults,
-        &mut CheckoutSources {
-            chunks: &[],
-            read_chunk: &mut read_chunk,
-            write_file: &mut write_file,
-            end_staging: None,
-            write_file_shared: None,
-            session: None,
-        },
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
