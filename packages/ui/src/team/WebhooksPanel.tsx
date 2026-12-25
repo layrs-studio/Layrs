@@ -50,34 +50,29 @@ export function WebhooksPanel({
   const [deliveriesFor, setDeliveriesFor] = useState<Webhook | null>(null);
   const clearSecret = useCallback(() => setSecret(null), []);
 
-  const load = useCallback(
-    () =>
-      task.run("load", async (live) => {
-        try {
-          const value = await administration<{ webhooks: Webhook[] }>({ action: "listWebhooks" });
-          if (live()) setHooks(value.webhooks);
-        } catch (cause) {
-          const status = (cause as { status?: unknown })?.status;
-          if (status === 403 && live()) {
-            setForbidden(true);
-            return;
-          }
-          throw cause;
+  const load = () =>
+    task.run("load", async (live) => {
+      try {
+        const value = await administration<{ webhooks: Webhook[] }>({ action: "listWebhooks" });
+        if (live()) setHooks(value.webhooks);
+      } catch (cause) {
+        const status = (cause as { status?: unknown })?.status;
+        if (status === 403 && live()) {
+          setForbidden(true);
+          return;
         }
-      }, "Les webhooks n’ont pas pu être lus."),
-    [administration, task],
-  );
+        throw cause;
+      }
+    }, "Les webhooks n’ont pas pu être lus.");
 
   // Secrets never survive a change of project or account.
   useEffect(() => setSecret(null), [scope]);
-  const initialLoad = useRef(load);
-  initialLoad.current = load;
   useEffect(() => {
     if (canManage === false) {
       setForbidden(true);
       return;
     }
-    void initialLoad.current();
+    void load();
   }, [scope, canManage]);
 
   if (forbidden)

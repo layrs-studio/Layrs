@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { KeyRound } from "lucide-react";
 import { Button } from "../components/Button";
 import { Badge, Banner, EmptyState, Loading } from "../components/Feedback";
@@ -30,18 +30,13 @@ export function TokensPanel({
   const toast = useToast();
   const [tokens, setTokens] = useState<Token[] | null>(null);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
-  const load = useCallback(
-    () =>
-      task.run("load", async (live) => {
-        const value = await administration<{ tokens: Token[] } | Token[]>({ action: "listTokens" });
-        if (live()) setTokens(Array.isArray(value) ? value : value.tokens);
-      }, "Vos sessions n’ont pas pu être lues."),
-    [administration, task],
-  );
-  const loader = useRef(load);
-  loader.current = load;
+  const load = () =>
+    task.run("load", async (live) => {
+      const value = await administration<{ tokens: Token[] } | Token[]>({ action: "listTokens" });
+      if (live()) setTokens(Array.isArray(value) ? value : value.tokens);
+    }, "Vos sessions n’ont pas pu être lues.");
   useEffect(() => {
-    void loader.current();
+    void load();
   }, [scope]);
 
   const active = (tokens ?? []).filter((token) => !token.revoked && timeOf(token.expiresAt) > Date.now());

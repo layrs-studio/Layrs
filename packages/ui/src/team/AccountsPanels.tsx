@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Bot, KeyRound, Plus, UserPlus, Users } from "lucide-react";
 import { Button } from "../components/Button";
 import { Avatar, Badge, Banner, EmptyState, Loading } from "../components/Feedback";
@@ -18,20 +18,15 @@ function useAccounts(scope: string, administration: TeamTransport) {
   const task = useTask(scope);
   const [accounts, setAccounts] = useState<Account[] | null>(null);
   const [more, setMore] = useState(false);
-  const load = useCallback(
-    () =>
-      task.run("load", async (live) => {
-        const value = await administration<{ accounts: Account[]; hasMore?: boolean }>({ action: "listAccounts" });
-        if (!live()) return;
-        setAccounts(value.accounts);
-        setMore(Boolean(value.hasMore));
-      }, "Les comptes n’ont pas pu être lus."),
-    [administration, task],
-  );
-  const loader = useRef(load);
-  loader.current = load;
+  const load = () =>
+    task.run("load", async (live) => {
+      const value = await administration<{ accounts: Account[]; hasMore?: boolean }>({ action: "listAccounts" });
+      if (!live()) return;
+      setAccounts(value.accounts);
+      setMore(Boolean(value.hasMore));
+    }, "Les comptes n’ont pas pu être lus.");
   useEffect(() => {
-    void loader.current();
+    void load();
   }, [scope]);
   return { task, accounts, more, load };
 }

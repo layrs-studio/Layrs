@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Activity, Check, ExternalLink, Mail } from "lucide-react";
 import { Button } from "../components/Button";
 import { Badge, Banner, EmptyState, Loading } from "../components/Feedback";
@@ -31,20 +31,15 @@ export function InvitationInbox({
   const [next, setNext] = useState<number | null>(null);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
 
-  const load = useCallback(
-    (after: number | null = null) =>
-      task.run("load", async (live) => {
-        const page = await administration<InvitationPage>({ action: "invitationInbox", after: after ?? 0 });
-        if (!live()) return;
-        setItems((current) => (after ? [...(current ?? []), ...page.invitations] : page.invitations));
-        setNext(page.nextAfter);
-      }, "Vos invitations n’ont pas pu être lues."),
-    [administration, task],
-  );
-  const loader = useRef(load);
-  loader.current = load;
+  const load = (after: number | null = null) =>
+    task.run("load", async (live) => {
+      const page = await administration<InvitationPage>({ action: "invitationInbox", after: after ?? 0 });
+      if (!live()) return;
+      setItems((current) => (after ? [...(current ?? []), ...page.invitations] : page.invitations));
+      setNext(page.nextAfter);
+    }, "Vos invitations n’ont pas pu être lues.");
   useEffect(() => {
-    void loader.current();
+    void load();
   }, [scope]);
 
   const name = (item: Invitation) => projectName(item.spaceId) ?? `Projet ${item.spaceId.replace(/^space:/, "").slice(0, 8)}…`;
@@ -189,23 +184,18 @@ export function ProjectActivity({
   const [more, setMore] = useState(false);
   const [lastRead, setLastRead] = useState(0);
 
-  const load = useCallback(
-    (after = 0) =>
-      task.run("load", async (live) => {
-        const page = await administration<NoticePage>({ action: "notifications", after });
-        if (!live()) return;
-        setItems((current) => (after ? [...(current ?? []), ...page.notifications.filter((item) => !(current ?? []).some((known) => known.sequence === item.sequence))] : page.notifications));
-        setNext(page.nextAfter);
-        setMore(page.hasMore);
-        setLastRead(page.lastReadSequence);
-      }, "L’activité du projet n’a pas pu être lue."),
-    [administration, task],
-  );
-  const loader = useRef(load);
-  loader.current = load;
+  const load = (after = 0) =>
+    task.run("load", async (live) => {
+      const page = await administration<NoticePage>({ action: "notifications", after });
+      if (!live()) return;
+      setItems((current) => (after ? [...(current ?? []), ...page.notifications.filter((item) => !(current ?? []).some((known) => known.sequence === item.sequence))] : page.notifications));
+      setNext(page.nextAfter);
+      setMore(page.hasMore);
+      setLastRead(page.lastReadSequence);
+    }, "L’activité du projet n’a pas pu être lue.");
   useEffect(() => {
     setItems(null);
-    void loader.current();
+    void load();
   }, [scope]);
 
   const unread = (items ?? []).filter((item) => item.sequence > lastRead).length;

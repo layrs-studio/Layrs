@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Mail, UserPlus } from "lucide-react";
 import { Button } from "../components/Button";
 import { Avatar, Badge, Banner, EmptyState, Loading } from "../components/Feedback";
@@ -49,21 +49,16 @@ export function InvitationsPanel({
   const toast = useToast();
   const { canManage, canAdminister, management } = directory;
 
-  const load = useCallback(
-    (more = false) =>
-      task.run("load", async (live) => {
-        const page = await administration<InvitationPage>({ action: "listInvitations", after: more ? (next ?? 0) : 0 });
-        if (!live()) return;
-        setItems((current) => (more && current ? [...current, ...page.invitations.filter((item) => !current.some((known) => known.invitationId === item.invitationId))] : page.invitations));
-        setNext(page.nextAfter);
-      }, "Les invitations n’ont pas pu être lues."),
-    [administration, next, task],
-  );
+  const load = (more = false) =>
+    task.run("load", async (live) => {
+      const page = await administration<InvitationPage>({ action: "listInvitations", after: more ? (next ?? 0) : 0 });
+      if (!live()) return;
+      setItems((current) => (more && current ? [...current, ...page.invitations.filter((item) => !current.some((known) => known.invitationId === item.invitationId))] : page.invitations));
+      setNext(page.nextAfter);
+    }, "Les invitations n’ont pas pu être lues.");
 
-  const loader = useRef(load);
-  loader.current = load;
   useEffect(() => {
-    if (canAdminister) void loader.current();
+    if (canAdminister) void load();
   }, [scope, canAdminister]);
 
   useEffect(() => {
