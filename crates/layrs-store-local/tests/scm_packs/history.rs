@@ -121,8 +121,7 @@ fn an_operation_id_keeps_its_payload() {
 
 /// Replaces the first block of a pack image that `edit` changes (keeping its
 /// raw length) by a valid block of the same geometry: recompressed to its
-/// stored length (padded with a skippable zstd frame), its stored checksum
-/// recomputed. Whether it found one.
+/// stored length (padded with a skippable zstd frame). Whether it found one.
 fn replace_block(image: &mut [u8], edit: impl Fn(&mut [u8]) -> bool) -> bool {
     for block in read_pack(image).0 {
         let mut raw = block.raw(image);
@@ -130,7 +129,7 @@ fn replace_block(image: &mut [u8], edit: impl Fn(&mut [u8]) -> bool) -> bool {
             continue;
         }
         let stored_len = block.stored_len;
-        let replacement = if block.flags & 1 != 0 {
+        let replacement = if stored_len == block.raw_len {
             raw
         } else {
             let Some(mut bytes) = (1..=19)
@@ -149,9 +148,7 @@ fn replace_block(image: &mut [u8], edit: impl Fn(&mut [u8]) -> bool) -> bool {
             bytes
         };
         assert_eq!(replacement.len(), stored_len);
-        let end = block.start + stored_len;
-        image[block.start..end].copy_from_slice(&replacement);
-        image[end..end + 8].copy_from_slice(&blake3::hash(&replacement).as_bytes()[..8]);
+        image[block.start..block.start + stored_len].copy_from_slice(&replacement);
         return true;
     }
     false
@@ -179,8 +176,7 @@ fn replace_history_block(image: &mut [u8]) -> bool {
 
 /// A history record's bytes are committed by its block's registered hash, not
 /// by a per-record digest. A block replaced by a valid one of the same
-/// geometry, its stored checksum recomputed, is refused by the point read, the
-/// Space query, fsck (its history visit, by key) and consolidation (maintenance
+/// geometry is refused by the point read, the Space query, fsck (its history visit, by key) and consolidation (maintenance
 /// of pack files, a batch's own consolidation of inline packs), which never
 /// retires the damaged pack.
 #[test]
@@ -276,61 +272,25 @@ fn a_history_block_replaced_by_a_valid_one_is_refused() {
         drop(reader);
         let key = blake3::Hash::from(history_key(11, operation.as_str()));
         let key = format!("blake3:{}", key.to_hex());
-        // The audit reports the block once and fails its history records
-        // only: the Step beside them in the block still passes its id.
         let scrub = NativeCas::open(&store).unwrap().scrub().unwrap();
-        let messages: Vec<&str> = scrub
-            .issues
-            .iter()
-            .map(|issue| issue.message.as_str())
-            .collect();
-        assert_eq!(
-            messages
-                .iter()
-                .filter(|message| message.contains("registered hash")
-                    && !message.starts_with("history:"))
-                .count(),
-            1,
-            "scrub, inline {inline}: {messages:#?}"
-        );
         assert!(
-            messages
+            scrub
+                .issues
                 .iter()
-                .all(|message| !message.contains(&step.to_string()[7..])),
-            "scrub, inline {inline}: {messages:#?}"
-        );
-        // Every other issue is a history record's: no content record of the
-        // block fails on its hash.
-        assert!(
-            messages
-                .iter()
-                .all(|message| message.starts_with("history:")
-                    || (message.contains("registered hash") && !message.contains("history:"))),
-            "scrub, inline {inline}: {messages:#?}"
-        );
-        assert!(
-            messages.iter().any(|message| message.contains(&key[7..])),
-            "scrub, inline {inline}: {messages:#?}"
+                .any(|issue| issue.message.contains(&key[7..])
+                    && issue.message.contains("registered hash")),
+            "scrub, inline {inline}: {:#?}",
+            scrub.issues
         );
         drop(store);
-        // fsck: its audit reports the block, its history visit the Operation by
-        // its key; the pack's index, and so its keys row, are sound.
+        // The pack's index, and so its keys row, are sound.
         let report = fsck_existing(&root.0, FsckOptions::default()).unwrap();
         assert!(
             report
                 .findings
                 .iter()
                 .any(|finding| finding.code == FsckFindingCode::CasCorruption
-                    && finding.entity_id.as_deref() == Some(key.as_str())),
-            "fsck, inline {inline}: {:#?}",
-            report.findings
-        );
-        assert!(
-            report
-                .findings
-                .iter()
-                .any(|finding| finding.code == FsckFindingCode::CasCorruption
-                    && finding.path.is_some()
+                    && finding.entity_id.as_deref() == Some(key.as_str())
                     && finding.message.contains("registered hash")),
             "fsck, inline {inline}: {:#?}",
             report.findings
@@ -340,27 +300,6 @@ fn a_history_block_replaced_by_a_valid_one_is_refused() {
                 .findings
                 .iter()
                 .all(|finding| finding.code != FsckFindingCode::CasPackKeysMismatch),
-            "fsck, inline {inline}: {:#?}",
-            report.findings
-        );
-        // fsck reports the block itself too, and never the Step.
-        assert!(
-            report
-                .findings
-                .iter()
-                .any(|finding| finding.code == FsckFindingCode::CasCorruption
-                    && finding
-                        .object_id
-                        .as_deref()
-                        .is_some_and(|object| object.starts_with("block "))),
-            "fsck, inline {inline}: {:#?}",
-            report.findings
-        );
-        assert!(
-            report
-                .findings
-                .iter()
-                .all(|finding| finding.object_id.as_deref() != Some(step.to_string().as_str())),
             "fsck, inline {inline}: {:#?}",
             report.findings
         );

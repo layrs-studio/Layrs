@@ -1042,7 +1042,7 @@ fn malformed_bitmaps(
             catalog
                 .packs()
                 .get(*position)
-                .map(|pack| (pack.seq, (*position, pack.entries)))
+                .map(|pack| (pack.seq, (*position, pack.entries())))
         })
         .collect();
     if entries.is_empty() {
@@ -1090,21 +1090,13 @@ fn register(store: &NativeStoreExclusive, consolidation: &Consolidation) -> Resu
     let transaction = connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(sql)?;
-    let (name, digest, entries) = &consolidation.pack;
+    let (name, digest) = &consolidation.pack;
     let name = name.to_str().ok_or("pack name is not UTF-8")?;
-    let entries_sql = i64::try_from(*entries).map_err(|error| error.to_string())?;
-    if consolidation.identities.len() as u64 != *entries {
-        return Err("consolidated pack identities differ from its entries".into());
-    }
+    let entries = consolidation.identities.len();
     transaction
         .execute(
-            "INSERT INTO cas_packs(name,index_digest,entries,stored_inline) VALUES(?1,?2,?3,?4)",
-            params![
-                name,
-                &digest[..],
-                entries_sql,
-                i64::from(consolidation.inline.is_some())
-            ],
+            "INSERT INTO cas_packs(name,index_digest) VALUES(?1,?2)",
+            params![name, &digest[..]],
         )
         .map_err(sql)?;
     let new_seq = transaction.last_insert_rowid();
@@ -1145,7 +1137,6 @@ fn register(store: &NativeStoreExclusive, consolidation: &Consolidation) -> Resu
     // each admitted old ordinal maps to a new one naming the same identity (the
     // old index against the new), the new bitmap is written, then read back by
     // its key and compared byte for byte.
-    let length = usize::try_from(entries.div_ceil(8)).map_err(|error| error.to_string())?;
     let mut old_count = 0_usize;
     for space in &spaces {
         let rows: Vec<(i64, Vec<u8>)> = {
@@ -1165,7 +1156,7 @@ fn register(store: &NativeStoreExclusive, consolidation: &Consolidation) -> Resu
             rows.collect::<Result<_, _>>().map_err(sql)?
         };
         old_count += rows.len();
-        let mut expected = vec![0_u8; length.max(1)];
+        let mut expected = vec![0_u8; entries.div_ceil(8).max(1)];
         for (seq, bitmap) in &rows {
             let pack = by_seq[seq];
             // A malformed bitmap is corruption: never remapped into a narrower
@@ -1204,7 +1195,7 @@ fn register(store: &NativeStoreExclusive, consolidation: &Consolidation) -> Resu
                 |row| row.get(0),
             )
             .map_err(sql)?;
-        super::cas::check_bitmap(&written, *entries)?;
+        super::cas::check_bitmap(&written, entries as u64)?;
         if written != expected {
             return Err(format!("consolidation changed what {space} admits"));
         }

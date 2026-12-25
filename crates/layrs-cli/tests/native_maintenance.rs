@@ -322,7 +322,7 @@ fn explicit_maintenance_packs_all_into_one_and_trims_projections() {
     let packs: (i64, i64) = rusqlite::Connection::open(metadata.join("layrs.sqlite3"))
         .unwrap()
         .query_row(
-            "SELECT count(*), coalesce(sum(stored_inline), 0) FROM cas_packs",
+            "SELECT (SELECT count(*) FROM cas_packs), (SELECT count(*) FROM cas_pack_inline)",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )

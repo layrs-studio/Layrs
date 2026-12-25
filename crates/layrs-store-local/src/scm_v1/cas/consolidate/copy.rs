@@ -149,9 +149,8 @@ impl<'a> Source<'a> {
         ConsolidationFailure { pack, error }
     }
 
-    /// A block, checked against its registered hash.
     fn block(&self, block: u32) -> CasResult<Arc<Vec<u8>>> {
-        self.catalog.checked_block(self.cas, self.position, block)
+        self.catalog.block(self.cas, self.position, block)
     }
 
     /// The place of every record, for the source at `source` among those
@@ -207,7 +206,7 @@ impl<'a> Source<'a> {
         let mut firsts = HashMap::with_capacity(files.len());
         for (file, location) in files {
             let raw = self.block(location.block)?;
-            let body = pack::record_body(&raw, location, FILE_KIND, &loaded.path)?;
+            let body = pack::record_body(&raw, location, &loaded.path)?;
             let start = body[..body.len().min(FILE_START)].to_vec();
             let written = Written::at(source, location);
             firsts.insert(file, *starts.entry(start).or_insert(written));
@@ -230,7 +229,7 @@ impl<'a> Source<'a> {
         let mut names = HashMap::with_capacity(trees.len());
         for (ordinal, location) in trees {
             let raw = self.block(location.block)?;
-            let body = pack::record_body(&raw, location, code, &loaded.path)?;
+            let body = pack::record_body(&raw, location, &loaded.path)?;
             // Names only place the Tree: a body without any is refused when it
             // is copied.
             let bounds = tree_binary_bounds(body).unwrap_or_default();
@@ -390,7 +389,7 @@ impl<'a> Copier<'a> {
             .history_entry(ordinal)
             .ok_or_else(|| refused("history record has no entry".to_owned()))?;
         let space = loaded.index.space_of(entry);
-        let stored = pack::record_body(raw, location, code, &loaded.path)?;
+        let stored = pack::record_body(raw, location, &loaded.path)?;
         let body = history_canonical(stored, &loaded.path)?;
         decode_history_record(code, key, &body, space).map_err(refused)?;
         let OpenPack {
@@ -427,7 +426,7 @@ impl<'a> Copier<'a> {
         }
         let kind = pack::kind_of_code(code)
             .ok_or_else(|| pack::pack_corruption(&loaded.path, "unknown record kind"))?;
-        let body = pack::record_body(raw, location, code, &loaded.path)?;
+        let body = pack::record_body(raw, location, &loaded.path)?;
         let object = validate_pack_record(&pack::object_id_of(kind, id)?, body)?;
         self.write(|builder, sink| builder.add_record(sink, kind, *id, body, None))?;
         if let CanonicalObject::FileManifest(manifest) = &object {
@@ -454,7 +453,7 @@ impl<'a> Copier<'a> {
             return Ok(());
         }
         if let Some(base) = self.written_base(loaded, ordinal) {
-            let delta = pack::tree_delta_body(raw, location, &loaded.path)?;
+            let delta = pack::record_body(raw, location, &loaded.path)?;
             return self.write(|builder, sink| builder.add_tree_delta(sink, *id, base, delta));
         }
         let kind = StoreObjectKind::Tree;
@@ -509,7 +508,7 @@ impl<'a> Copier<'a> {
             _ => {}
         }
         let (_, chunk_id) = loaded.alias_ids(file)?;
-        let body = pack::record_body(raw, record.location, FILE_KIND, &loaded.path)?;
+        let body = pack::record_body(raw, record.location, &loaded.path)?;
         validate_file_record_chunk(chunk_id, body, record.recipe)?;
         if split {
             return self.copy_split_file(loaded, file, identity, body);

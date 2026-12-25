@@ -10,12 +10,11 @@
 //! registered pack whose metadata digest differs from the registered one is
 //! corruption, never absence: a lookup that does not find an object while a
 //! registered pack is unreadable fails instead of answering "absent".
-use super::pack::{self, FILE_KIND, Location, Recipe};
+use super::pack::{self, Location, Recipe};
 use super::*;
 use layrs_core::scm::FileId;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsString;
 use std::sync::Mutex;
 
 mod admissions;
@@ -64,11 +63,15 @@ pub(crate) enum Placement {
 #[derive(Debug)]
 pub(crate) struct RegisteredPack {
     pub(crate) seq: i64,
-    pub(crate) entries: u64,
     pub(super) pack: Arc<LoadedPack>,
 }
 
 impl RegisteredPack {
+    /// Its logical objects: the length of an admission bitmap.
+    pub(crate) fn entries(&self) -> u64 {
+        self.pack.index.logical_count()
+    }
+
     /// Its registered metadata digest.
     pub(crate) fn digest(&self) -> [u8; 32] {
         self.pack.index.digest
@@ -112,7 +115,7 @@ pub(crate) struct RegisteredCatalog {
     /// (`hold_pack_files`), by pack position, at most `HELD_PACKS_MAX`; closed
     /// when the last hold ends. Opened for reading only, with every sharing
     /// mode, so a pack retired meanwhile can still be deleted; its bytes do not
-    /// change (each block is checked against its checksum, each record against
+    /// change (each block is checked against its hash, each record against
     /// its id).
     open_packs: Mutex<HashMap<usize, Arc<PinnedFile>>>,
     /// Bulk reads holding this catalog's pack files.
@@ -134,7 +137,7 @@ impl RegisteredCatalog {
         let loaded = &self.packs[pack].pack;
         let location = loaded.index.files[file].location;
         let block = self.block(cas, pack, location.block)?;
-        Ok(pack::record_body(&block, location, FILE_KIND, &loaded.path)?.to_vec())
+        Ok(pack::record_body(&block, location, &loaded.path)?.to_vec())
     }
 
     pub(crate) fn packs(&self) -> &[RegisteredPack] {
@@ -164,49 +167,19 @@ impl RegisteredCatalog {
         let _span = crate::perf::span("cas.read_recent");
         let raw = pack::raw_digest(id).ok()?;
         let code = pack::kind_code(id.kind());
-        let mut rows = connection
+        let rows = connection
             .prepare_cached(
-                "SELECT pack_seq, name, index_digest, entries, stored_inline FROM cas_packs \
-                 ORDER BY pack_seq DESC LIMIT ?1",
+                "SELECT pack_seq, name, index_digest FROM cas_packs ORDER BY pack_seq DESC LIMIT ?1",
             )
-            .ok()?;
-        let rows: Vec<(i64, String, Vec<u8>, i64, i64)> = rows
-            .query_map([i64::try_from(limit).ok()?], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            })
             .ok()?
-            .collect::<rusqlite::Result<_>>()
+            .query_map([i64::try_from(limit).ok()?], registration)
+            .ok()?
+            .collect::<rusqlite::Result<Vec<_>>>()
             .ok()?;
         let packs = PacksDirectory::default();
-        for (seq, name, digest, entries, form) in rows {
-            let image = if form == 1 {
-                let image: Vec<u8> = connection
-                    .query_row(
-                        "SELECT image FROM cas_pack_inline WHERE pack_seq=?1",
-                        [seq],
-                        |row| row.get(0),
-                    )
-                    .ok()?;
-                ImageRow::Present(Arc::from(image))
-            } else {
-                ImageRow::Absent
-            };
-            let row = RegisteredRow {
-                seq,
-                name: OsString::from(name),
-                digest,
-                entries,
-                form,
-                image,
-            };
+        for registration in rows {
+            let row = RegisteredRow::read(connection, registration).ok()?;
             let loaded = row.load(cas, &packs, false).ok()?;
-            check_registration(&loaded, &row.name, &row.digest, row.entries).ok()?;
             let Some(ordinal) = loaded.index.find(code, &raw) else {
                 continue;
             };
@@ -574,13 +547,13 @@ impl RegisteredCatalog {
         let packed = |pack: usize, location: Location| {
             let registered = &self.packs[pack];
             let loaded = &registered.pack;
-            // A pack v2 record has no bytes of its own on disk: its location
-            // is the stored (compressed) bytes of the block that holds it.
+            // A record has no bytes of its own on disk: its location is the
+            // stored (compressed) bytes of the block that holds it.
             let offset = loaded
                 .index
                 .blocks
                 .get(location.block as usize)
-                .map_or(0, |block| block.offset + 5);
+                .map_or(0, |block| block.offset);
             if loaded.is_inline() {
                 return CasLocation::Inline {
                     pack: loaded.path.clone(),

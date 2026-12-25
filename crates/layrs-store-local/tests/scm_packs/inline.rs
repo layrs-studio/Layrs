@@ -15,7 +15,7 @@ fn one_inline_pack(label: &str) -> (TestRoot, Vec<File>, Lane, i64, PathBuf) {
     apply(&root.0, &batch);
     let (seq, name): (i64, String) = sql(&root.0)
         .query_row(
-            "SELECT pack_seq, name FROM cas_packs WHERE stored_inline=1",
+            "SELECT pack_seq, name FROM cas_packs NATURAL JOIN cas_pack_inline",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -135,12 +135,19 @@ fn inline_packs_consolidate_inline() {
     assert_fsck_clean(&root.0);
 }
 
-/// Pack-level damage of an inline pack (its metadata, a missing image) is
-/// corruption named at its database row, never a file.
+/// Pack-level damage of an inline pack is corruption, never absence: its
+/// metadata, named at its database row, or a missing image, whose pack is then
+/// a missing file.
 #[test]
-fn a_damaged_or_missing_inline_image_is_named_at_its_row() {
+fn a_damaged_or_missing_inline_image_is_corruption() {
     for missing in [false, true] {
         let (root, files, lane, seq, label) = one_inline_pack(&format!("inline-row-{missing}"));
+        let named = if missing {
+            let name = &registered_packs(&root.0)[0];
+            root.0.join("objects/packs").join(name)
+        } else {
+            label
+        };
         let connection = sql(&root.0);
         if missing {
             connection
@@ -154,8 +161,8 @@ fn a_damaged_or_missing_inline_image_is_named_at_its_row() {
                     |row| row.get(0),
                 )
                 .unwrap();
-            // A byte of its metadata, before the footer.
-            let at = image.len() - 72 - 3;
+            // A byte of its metadata, before its length.
+            let at = image.len() - 8 - 3;
             image[at] ^= 0x5a;
             connection
                 .execute(
@@ -178,16 +185,8 @@ fn a_damaged_or_missing_inline_image_is_named_at_its_row() {
         assert!(
             report.findings.iter().any(|finding| {
                 finding.code == FsckFindingCode::CasCorruption
-                    && finding.path.as_deref() == Some(label.as_path())
+                    && finding.path.as_deref() == Some(named.as_path())
             }),
-            "{missing}: {:#?}",
-            report.findings
-        );
-        assert!(
-            report.findings.iter().all(|finding| finding
-                .path
-                .as_deref()
-                .is_none_or(|path| !path.starts_with(root.0.join("objects")))),
             "{missing}: {:#?}",
             report.findings
         );
@@ -234,10 +233,7 @@ fn inline_packs_that_outgrow_the_limit_merge_into_a_file() {
     assert_eq!(packs(&root.0).len(), 1);
     assert!(inline_rows(&root.0) < 8);
     assert_eq!(
-        count(
-            &root.0,
-            "SELECT count(*) FROM cas_packs WHERE stored_inline=0"
-        ),
+        registered_packs(&root.0).len() as i64 - inline_rows(&root.0),
         1
     );
     assert_answers(&root.0, &files, lane.space.id());
@@ -299,62 +295,6 @@ fn an_inline_pack_committed_before_a_stop_is_recovered() {
     assert_eq!(inline_rows(&root.0), 1);
     assert!(packs(&root.0).is_empty());
     assert_fsck_clean(&root.0);
-}
-
-/// An invalid declared form is an invalid registration, even when the pack file
-/// it names is sound.
-#[test]
-fn an_invalid_declared_form_is_never_read_as_a_file() {
-    let root = TestRoot::new("invalid-form");
-    create(&root.0, "invalid-form");
-    let files = vec![file("a.txt", b"alpha bytes", Recipe::Fixed)];
-    let (lane, batch) = Lane::begin("alpha", &files);
-    apply(&root.0, &batch);
-    let connection = sql(&root.0);
-    connection
-        .execute_batch("PRAGMA ignore_check_constraints=ON; UPDATE cas_packs SET stored_inline=2;")
-        .unwrap();
-    drop(connection);
-    let repository = NativeScmRepository::new(&root.0);
-    assert!(repository.get_chunk(files[0].chunks[0].id()).is_err());
-    assert!(
-        repository
-            .object_admitted_metadata(
-                &StoreObjectId::ChunkRaw(files[0].chunks[0].id().clone()),
-                lane.space.id()
-            )
-            .is_err()
-    );
-    drop(repository);
-    let report = fsck_existing(&root.0, FsckOptions::default()).unwrap();
-    assert!(!report.is_clean());
-}
-
-/// A pack file whose row is damaged to declare it inline keeps its file: orphan
-/// collection keeps every registered name.
-#[test]
-fn a_file_pack_declared_inline_by_damage_keeps_its_file() {
-    let root = TestRoot::new("form-flip");
-    create(&root.0, "form-flip");
-    let mut files = vec![file("a.txt", b"alpha bytes", Recipe::Fixed)];
-    let (mut lane, batch) = Lane::begin("alpha", &files);
-    apply(&root.0, &batch);
-    let pack = packs(&root.0).remove(0);
-    sql(&root.0)
-        .execute("UPDATE cas_packs SET stored_inline=1", [])
-        .unwrap();
-    // The next write opens the CAS writer (orphan collection runs), whether
-    // or not the damaged pack lets the batch through.
-    let added = file("b.txt", b"beta bytes", Recipe::Fixed);
-    let carried = file_objects(std::slice::from_ref(&added));
-    files.push(added);
-    let _ = NativeScmRepository::new(&root.0).apply_batch(&lane.capture(&files, carried));
-    assert!(pack.is_file(), "{pack:?} was removed");
-    assert!(
-        NativeScmRepository::new(&root.0)
-            .get_chunk(files[0].chunks[0].id())
-            .is_err()
-    );
 }
 
 /// An inline image past the limit (its CHECK bypassed) is damage to its pack,

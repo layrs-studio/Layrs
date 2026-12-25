@@ -1,6 +1,6 @@
 //! A registered pack as this process reads it: its validated metadata, from its
 //! file or its inline image, cached by Store and name.
-use super::pack::{self, PackIndex, tree_delta};
+use super::pack::{self, PackIndex, PackSource, tree_delta};
 use super::*;
 use layrs_core::scm::FileId;
 use std::borrow::Cow;
@@ -88,7 +88,7 @@ fn pack_load_gate(key: &(String, OsString)) -> Option<Arc<Mutex<()>>> {
 impl LoadedPack {
     /// The pack file, opened through `cas`'s pinned directories; it must
     /// still have the length its metadata was validated against (blocks are
-    /// then checked against their checksums and records against their ids).
+    /// then checked against their hashes and records against their ids).
     pub(super) fn open(&self, cas: &NativeCas) -> CasResult<PinnedFile> {
         let directory = cas.objects_dir.join(PACKS_DIR);
         let packs = cas
@@ -117,16 +117,11 @@ impl LoadedPack {
     }
 
     pub(super) fn read_block(&self, cas: &NativeCas, block: u32) -> CasResult<Vec<u8>> {
-        if let Some(image) = &self.image {
-            return pack::read_block_from(
-                pack::PackSource::Image(image),
-                &self.path,
-                &self.index,
-                block,
-            );
+        let read = |source| pack::read_block(source, &self.path, &self.index, block);
+        match &self.image {
+            Some(image) => read(PackSource::Image(image)),
+            None => read(PackSource::File(self.open(cas)?.file())),
         }
-        let file = self.open(cas)?;
-        pack::read_block(file.file(), &self.path, &self.index, block)
     }
 
     /// The body of explicit record `ordinal`, unverified, from its decompressed
@@ -138,11 +133,11 @@ impl LoadedPack {
         ordinal: usize,
         read: impl FnOnce(u32) -> CasResult<Arc<Vec<u8>>>,
     ) -> CasResult<Cow<'a, [u8]>> {
-        let (kind, _, location) = self.explicit(ordinal)?;
+        let (_, _, location) = self.explicit(ordinal)?;
         let Some(base) = self.index.delta_base(ordinal) else {
-            return pack::record_body(block, location, kind, &self.path).map(Cow::Borrowed);
+            return pack::record_body(block, location, &self.path).map(Cow::Borrowed);
         };
-        let delta = pack::tree_delta_body(block, location, &self.path)?;
+        let delta = pack::record_body(block, location, &self.path)?;
         let (_, _, base) = self.explicit(base)?;
         let other;
         let base_block = if base.block == location.block {
@@ -151,7 +146,7 @@ impl LoadedPack {
             other = read(base.block)?;
             other.as_slice()
         };
-        let base = pack::record_body(base_block, base, kind, &self.path)?;
+        let base = pack::record_body(base_block, base, &self.path)?;
         tree_delta::apply(base, delta)
             .map(Cow::Owned)
             .ok_or_else(|| pack::pack_corruption(&self.path, "a Tree delta does not fit its base"))
@@ -272,7 +267,7 @@ impl NativeCas {
             }
         }
         let path = self.inline_label(name);
-        let index = pack::load_from(pack::PackSource::Image(&image), &path)?;
+        let index = pack::load(PackSource::Image(&image), &path)?;
         let pack = Arc::new(LoadedPack {
             name: name.to_os_string(),
             path,
@@ -388,7 +383,7 @@ impl NativeCas {
         // Taken before the index is read: a write meanwhile changes it.
         let stamp = file.file().metadata().ok().map(|m| FileStamp::of(&m));
         let parse = crate::perf::span("cas.pack_index");
-        let index = pack::load(file.file(), &path)?;
+        let index = pack::load(PackSource::File(file.file()), &path)?;
         drop(parse);
         drop(file);
         Ok(LoadedPack {
@@ -456,6 +451,16 @@ impl NativeCas {
         }
         crate::perf::count("cas.orphan_packs_removed", removed as u64);
         removed
+    }
+
+    /// Keeps, of this Store, only its registered packs in the process cache: one
+    /// a consolidation retired (here or in another process) is forgotten.
+    pub(super) fn keep_cached_packs(&self, registered: &[RegisteredRow]) {
+        let store = self.cache_key();
+        let names: HashSet<&OsStr> = registered.iter().map(|row| row.name.as_os_str()).collect();
+        if let Ok(mut cache) = pack_cache().lock() {
+            cache.retain(|(key, name), _| key != &store || names.contains(name.as_os_str()));
+        }
     }
 
     /// Forgets the process cache of packs that are no longer registered.

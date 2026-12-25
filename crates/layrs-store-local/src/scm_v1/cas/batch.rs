@@ -1,10 +1,9 @@
 //! The objects of one `put_ordered` batch: which copies are reused, which go
 //! into its pack, which are loose files.
-use super::pack::{self, FILE_KIND, FileIdentity, Recipe};
+use super::pack::{self, FileIdentity, Recipe};
 use super::*;
 use layrs_core::scm::FileId;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
 
 /// A File the batch stores as one file record: a single-chunk manifest whose
 /// chunk and manifest are both new in the batch.
@@ -95,8 +94,8 @@ pub(crate) struct LooseInstall {
 /// What a batch published, for its SQLite registration.
 #[derive(Debug, Default)]
 pub(crate) struct PackPublication {
-    /// The batch's pack: name, metadata digest, logical entries.
-    pub(crate) pack: Option<(OsString, [u8; 32], u64)>,
+    /// The batch's pack.
+    pub(crate) pack: Option<PackRegistration>,
     /// Its image when it is registered inline.
     pub(crate) inline: Option<Vec<u8>>,
     /// Its sizes, as the consolidation budgets count them.
@@ -265,19 +264,17 @@ impl NativeCas {
                 new,
             });
         }
-        let record_kind = if planned.is_some() { FILE_KIND } else { code };
         // A large record is compressed before taking the batch lock, so
         // workers compress in parallel.
-        let encoded = if pack::is_large(body.len()) {
-            let _span = crate::perf::span("cas.encode_large");
-            Some(
-                pack::EncodedBlock::single_record(record_kind, body).map_err(|error| {
+        let encoded =
+            if pack::is_large(body.len()) {
+                let _span = crate::perf::span("cas.encode_large");
+                Some(pack::EncodedBlock::encode(body).map_err(|error| {
                     io_error("compress CAS pack block", &self.staging_dir, error)
-                })?,
-            )
-        } else {
-            None
-        };
+                })?)
+            } else {
+                None
+            };
         let (new, full) = self.batch_state(|batch| {
             if !batch.members.insert((code, raw)) {
                 return Ok((false, Vec::new()));

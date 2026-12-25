@@ -47,8 +47,8 @@ pub(crate) struct ConsolidatedPack {
 /// registered yet.
 #[derive(Debug)]
 pub(crate) struct Consolidation {
-    /// The new pack: name, metadata digest, logical entries.
-    pub(crate) pack: (OsString, [u8; 32], u64),
+    /// The new pack.
+    pub(crate) pack: PackRegistration,
     /// Its keys row.
     pub(crate) keys: super::keys::PackKeys,
     /// Its image when it is registered inline.
@@ -278,7 +278,8 @@ impl NativeCas {
         }
         {
             let _span = crate::perf::span("cas.maintenance_verify");
-            pack::verify_written(open.file().map_err(general)?.file(), &open.path, &sealed)
+            let file = open.file().map_err(general)?.file();
+            pack::verify_written(pack::PackSource::File(file), &open.path, &sealed)
                 .map_err(general)?;
         }
         // The remap too, from the verified file under its temporary name and
@@ -303,7 +304,7 @@ impl NativeCas {
         let _span = crate::perf::span("cas.maintenance_remap");
         let consolidation = Self::remap_consolidation(
             &new,
-            (pack::new_pack_name(), sealed.digest, sealed.logical),
+            (pack::new_pack_name(), sealed.digest),
             None,
             sealed.keys,
             packs,
@@ -366,7 +367,8 @@ impl NativeCas {
         }
         self.cleanup_published_staging(open.file().map_err(general)?, &path, false)
             .map_err(general)?;
-        crate::perf::count("cas.maintenance_published", consolidation.pack.2);
+        let published = consolidation.identities.len() as u64;
+        crate::perf::count("cas.maintenance_published", published);
         Ok(consolidation)
     }
 

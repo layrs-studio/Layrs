@@ -33,9 +33,6 @@ impl LoadedPack {
 pub(crate) enum Audited {
     /// A registered pack that cannot be read: its records are unnamed.
     Pack(CasError),
-    /// A block that fails its registered hash. Its history records fail with
-    /// it; its content records are judged by their ids.
-    Block(u32, CasError),
     /// A copy of an object: the object, or none for a chunk, which is hashed
     /// and dropped.
     Object {
@@ -66,7 +63,7 @@ impl Audited {
     pub(crate) fn failure(&self) -> Option<(String, &CasError)> {
         let digest = pack::digest_text;
         match self {
-            Self::Pack(error) | Self::Block(_, error) => Some((String::new(), error)),
+            Self::Pack(error) => Some((String::new(), error)),
             Self::Object {
                 digest: id, result, ..
             } => result
@@ -94,9 +91,7 @@ impl NativeCas {
         report: &mut CasScrubReport,
     ) {
         catalog.audit_packs(self, |path, audited| {
-            if !matches!(audited, Audited::Block(..)) {
-                report.checked_objects += 1;
-            }
+            report.checked_objects += 1;
             if let Some((name, error)) = audited.failure() {
                 report.issues.push(CasScrubIssue {
                     path: path.to_path_buf(),
@@ -112,7 +107,7 @@ impl RegisteredCatalog {
     /// Verifies every copy of the registered packs at its own place, never
     /// through the lookup by id (a sound copy elsewhere cannot hide a damaged
     /// one), from the metadata on disk now (never the process cache): each
-    /// pack's index against its registered digest and entry count, then every
+    /// pack's index against its registered digest, then every
     /// block decompressed and every record verified, one block held at a time.
     /// Unreadable packs come first, so that a report cut short names them.
     /// Unregistered pack files are not present and are not checked.
@@ -133,9 +128,7 @@ impl RegisteredCatalog {
     /// unreadable); any other catalog is reread now.
     fn audited_pack(&self, cas: &NativeCas, row: &RegisteredRow) -> CasResult<Arc<LoadedPack>> {
         if !self.fresh {
-            let loaded = row.load(cas, &PacksDirectory::default(), true)?;
-            check_registration(&loaded, &row.name, &row.digest, row.entries)?;
-            return Ok(loaded);
+            return row.load(cas, &PacksDirectory::default(), true);
         }
         if let Some(registered) = self.packs.iter().find(|pack| pack.seq == row.seq) {
             return Ok(Arc::clone(&registered.pack));
@@ -256,35 +249,24 @@ fn read_loose_copy(
 }
 
 fn audit_pack(cas: &NativeCas, loaded: &LoadedPack, visit: &mut impl FnMut(&Path, Audited)) {
-    let path = &loaded.path;
     let mut blocks = AuditedBlocks::open(cas, loaded);
     for (block, records) in loaded.index.records_by_block().into_iter().enumerate() {
-        let block = block as u32;
-        let raw = blocks.read(block);
-        let hash = match &raw {
-            Ok(raw) => pack::check_block_hash(&loaded.index, block, raw, path),
-            Err(_) => Ok(()),
-        };
-        if let Err(error) = &hash {
-            visit(path, Audited::Block(block, error.clone()));
-        }
+        let raw = blocks.read(block as u32);
         for record in records {
             let body = raw
                 .as_ref()
                 .map_err(Clone::clone)
                 .and_then(|raw| blocks.body(raw, record));
-            visit(path, audit_record(loaded, record, body, &hash));
+            visit(&loaded.path, audit_record(loaded, record, body));
         }
     }
 }
 
-/// One pack record verified, from its body and whether its block has its
-/// registered `hash`.
+/// One pack record verified, from its body.
 fn audit_record(
     loaded: &LoadedPack,
     record: pack::RecordRef,
     body: CasResult<Cow<'_, [u8]>>,
-    hash: &CasResult<()>,
 ) -> Audited {
     let ordinal = match record {
         pack::RecordRef::Explicit(ordinal) => ordinal,
@@ -300,10 +282,7 @@ fn audit_record(
             key: digest,
             sequence: entry.sequence,
             space: loaded.index.space_of(entry).map(str::to_owned),
-            result: hash
-                .clone()
-                .and(body)
-                .and_then(|body| history_canonical(&body, &loaded.path)),
+            result: body.and_then(|body| history_canonical(&body, &loaded.path)),
         };
     }
     let result = body.and_then(|body| {
@@ -369,7 +348,7 @@ impl<'a> AuditedBlocks<'a> {
             (None, Some(image)) => pack::PackSource::Image(image),
             (None, None) => return Err(pack::pack_corruption(path, "pack not opened")),
         };
-        pack::read_block_from(source, path, index, block)
+        pack::read_block(source, path, index, block)
     }
 
     fn read_base(&mut self, block: u32) -> CasResult<Arc<Vec<u8>>> {
@@ -390,7 +369,7 @@ impl<'a> AuditedBlocks<'a> {
             }
             pack::RecordRef::File(file) => {
                 let location = loaded.index.files[file].location;
-                pack::record_body(raw, location, FILE_KIND, &loaded.path).map(Cow::Borrowed)
+                pack::record_body(raw, location, &loaded.path).map(Cow::Borrowed)
             }
         }
     }

@@ -6,28 +6,22 @@
 //!
 //! 1. header: magic `LYRSPACK`, version;
 //! 2. blocks of records: at most 16 KiB of records each, a single record
-//!    larger than that has a block of its own. A block is `flags u8,
-//!    stored_len u32`, the stored bytes (a zstd frame, or the raw bytes when
-//!    zstd does not shrink them, flag bit 0) and an 8-byte checksum (blake3 of
-//!    the stored bytes, truncated). A record never spans blocks;
-//! 3. metadata: the block table, the explicit records sorted by (kind, id),
-//!    the file records with their ChunkId and manifest aliases, the FileId
-//!    section of the explicit manifests, the history section (each
-//!    Operation's and StepObservation's ordinal, sequence and Space), and the
-//!    Trees stored as deltas, each with its base (`tree_delta`);
-//! 4. footer: offset and size of the metadata, counts, blake3 of header and
-//!    metadata, end magic.
+//!    larger than that has a block of its own. A block is a zstd frame, or the
+//!    raw bytes when zstd does not shrink them. A record never spans blocks;
+//! 3. metadata: the block table (each block's raw and stored length and the
+//!    blake3 of its raw bytes), the explicit records sorted by (kind, id), the
+//!    file records with their ChunkId and manifest aliases, the FileId section
+//!    of the explicit manifests, the history section (each Operation's and
+//!    StepObservation's ordinal, sequence and Space), and the Trees stored as
+//!    deltas, each with its base (`tree_delta`);
+//! 4. the length of the metadata, a little-endian u64.
 //!
-//! A record is `kind u8, codec u8, varint length, body`, without its id: ids
-//! live only in the metadata, whose blake3 SQLite registers (`cas_packs`).
-//! The metadata is still decoded as untrusted input (bounds, order,
-//! uniqueness, ranges within blocks) and every read verifies its content
+//! A record is its body alone: its id, kind and length live only in the
+//! metadata, whose blake3 SQLite registers (`cas_packs`). That digest commits
+//! to every byte of the pack, through the hash of each block, which every read
+//! checks. The metadata is still decoded as untrusted input (bounds, order,
+//! uniqueness, ranges within blocks), and every read verifies its content
 //! against the requested id (the caller does that).
-//!
-//! The block table holds the blake3 of each block's raw bytes, record headers
-//! included: the registered metadata digest commits to every record's bytes,
-//! and a history record (whose id is not a content address) is served only
-//! from a block checked against it.
 //!
 //! A `whole` file record's chunk is named by its FileId: it stores no ChunkId
 //! and is left out of the ChunkId order (its FileId order is that order).
@@ -43,7 +37,6 @@ pub(super) mod tree_delta;
 
 pub(super) const PACK_SUFFIX: &str = ".pack";
 const HEADER_MAGIC: &[u8; 8] = b"LYRSPACK";
-const FOOTER_MAGIC: &[u8; 8] = b"LYRSPEND";
 const VERSION: u32 = 4;
 /// Kind code of an Operation record.
 pub(crate) const OPERATION_KIND: u8 = 11;
@@ -111,19 +104,16 @@ pub(crate) fn is_history_code(code: u8) -> bool {
     code == OPERATION_KIND || code == OBSERVATION_KIND
 }
 
-pub(super) const HEADER_LEN: u64 = 8 + 4;
-/// index offset, index length, explicit count, file count, digest, magic.
-const FOOTER_LEN: u64 = 8 + 8 + 8 + 8 + 32 + 8;
-/// Records whose header and body fit in this many bytes share blocks.
+const HEADER_LEN: u64 = 8 + 4;
+/// The length of the metadata, which ends the pack.
+const TRAILER_LEN: u64 = 8;
+/// Records up to this many bytes share blocks.
 pub(super) const BLOCK_TARGET: usize = 16 * 1024;
 /// Largest body of a content record; larger objects stay loose files.
 pub(super) const MAX_RECORD_BYTES: usize = 1024 * 1024;
 /// Largest body of a Tree (a folder of about 400,000 entries) or history
 /// record.
 pub(super) const MAX_TREE_RECORD_BYTES: usize = 64 * 1024 * 1024;
-/// Kind, codec and a varint length.
-const MAX_RECORD_HEADER: usize = 1 + 1 + 10;
-const MAX_RAW_BLOCK: usize = MAX_TREE_RECORD_BYTES + MAX_RECORD_HEADER;
 
 /// The largest body of a record of kind `code`.
 pub(super) fn max_record_body(code: u8) -> usize {
@@ -134,10 +124,8 @@ pub(super) fn max_record_body(code: u8) -> usize {
     }
 }
 
-const BLOCK_HEADER_LEN: u64 = 1 + 4;
-const BLOCK_CHECKSUM_LEN: usize = 8;
 /// Explicit records plus file records of one pack (a batch holds at most
-/// 262,144 objects; this leaves room without trusting a footer blindly).
+/// 262,144 objects; this leaves room without trusting a count blindly).
 pub(super) const MAX_PACK_ENTRIES: u64 = 4_000_000;
 pub(super) const MAX_PACK_BLOCKS: u64 = 4_000_000;
 const MAX_METADATA_BYTES: u64 = 512 * 1024 * 1024;
@@ -146,29 +134,17 @@ const MAX_METADATA_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_KINDS: u64 = 11;
 /// Kind code of a file record (codes 1..=9 are `StoreObjectKind`s).
 pub(crate) const FILE_KIND: u8 = 10;
-const CODEC_CANONICAL: u8 = 0;
-/// A record in its binary form (`codec::encode_tree_binary` for Trees,
-/// `value_codec` for Steps, Views and history records).
-pub(super) const CODEC_BINARY: u8 = 1;
-/// A Tree as a delta against another of its pack (`tree_delta`).
-const CODEC_TREE_DELTA: u8 = 2;
 
-/// The one codec a record of kind `code` stored in full has: binary for Trees,
-/// Steps, RepositoryViews, Operations and StepObservations; canonical JCS (or
-/// raw bytes) for everything else.
-pub(super) fn record_codec(code: u8) -> u8 {
-    let binary = code == kind_code(StoreObjectKind::Tree)
+/// Whether a record of kind `code` stored in full is in binary form
+/// (`codec::encode_tree_binary` for Trees, `value_codec` for Steps, Views and
+/// history records); every other is canonical JCS, or a chunk's raw bytes.
+pub(super) fn is_binary(code: u8) -> bool {
+    code == kind_code(StoreObjectKind::Tree)
         || code == kind_code(StoreObjectKind::Step)
         || code == kind_code(StoreObjectKind::RepositoryView)
-        || is_history_code(code);
-    if binary {
-        CODEC_BINARY
-    } else {
-        CODEC_CANONICAL
-    }
+        || is_history_code(code)
 }
 
-const FLAG_RAW: u8 = 1;
 const ZSTD_LEVEL: i32 = 3;
 
 pub(super) fn pack_corruption(path: &Path, reason: impl Into<String>) -> CasError {
@@ -178,8 +154,7 @@ pub(super) fn pack_corruption(path: &Path, reason: impl Into<String>) -> CasErro
     }
 }
 
-/// Where a record is: its block, the offset of its record header inside the
-/// decompressed block, and the length of its body.
+/// Where a record is: its block, and its place in the decompressed block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Location {
     pub(super) block: u32,
@@ -189,15 +164,15 @@ pub(super) struct Location {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BlockInfo {
-    /// File offset of the block header.
+    /// Where its stored bytes start in the pack.
     pub(super) offset: u64,
-    pub(super) flags: u8,
-    pub(super) stored_len: u32,
+    /// Below `raw_len`: a zstd frame; equal to it: the raw bytes.
+    stored_len: u32,
     pub(super) raw_len: u32,
-    /// The blake3 of the block's raw bytes (record headers included),
-    /// committed by the index digest. A history record is served only from a
-    /// block whose hash was checked.
-    pub(super) raw_hash: [u8; 32],
+    /// The blake3 of its raw bytes, committed by the index digest.
+    raw_hash: [u8; 32],
+    /// Whether one of its records is a Tree.
+    pub(super) holds_trees: bool,
 }
 
 /// The manifest recipes a file record can carry. Any other recipe is stored
@@ -336,26 +311,6 @@ pub(crate) struct HistoryEntry {
     pub(crate) ordinal: u32,
     pub(crate) sequence: u64,
     pub(crate) space: Option<u32>,
-}
-
-/// Checks a decompressed block against its registered hash.
-pub(super) fn check_block_hash(
-    index: &PackIndex,
-    block: u32,
-    raw: &[u8],
-    path: &Path,
-) -> CasResult<()> {
-    let info = index
-        .blocks
-        .get(block as usize)
-        .ok_or_else(|| pack_corruption(path, "pack block does not exist"))?;
-    if *blake3::hash(raw).as_bytes() != info.raw_hash {
-        return Err(pack_corruption(
-            path,
-            format!("pack block {block} differs from its registered hash"),
-        ));
-    }
-    Ok(())
 }
 
 fn fanout_of<'a>(ids: impl Iterator<Item = &'a [u8; 32]>) -> Box<[u32; 257]> {
@@ -624,18 +579,6 @@ pub(super) fn object_id_of(kind: StoreObjectKind, digest: &[u8; 32]) -> CasResul
     parse_object_id(kind, &digest_text(digest))
 }
 
-fn varint_len(value: u64) -> u64 {
-    u64::from(value.checked_ilog2().unwrap_or(0) / 7 + 1)
-}
-
-fn record_header(kind: u8, codec: u8, length: usize) -> Vec<u8> {
-    let mut header = Vec::with_capacity(MAX_RECORD_HEADER);
-    header.push(kind);
-    header.push(codec);
-    put_varint(&mut header, length as u64);
-    header
-}
-
 /// Reader over a pack's untrusted metadata.
 struct MetadataReader<'a> {
     reader: Reader<'a>,
@@ -684,23 +627,17 @@ fn read_location(
     let info = blocks
         .get(block as usize)
         .ok_or_else(|| pack_corruption(reader.path, "pack index entry names no block"))?;
-    let header = 2 + varint_len(u64::from(length));
-    let end = u64::from(offset) + header + u64::from(length);
-    if end > u64::from(info.raw_len) {
+    if u64::from(offset) + u64::from(length) > u64::from(info.raw_len) {
         return Err(pack_corruption(
             reader.path,
             "pack index entry is outside its block",
         ));
     }
-    Ok(location_of(block, offset, length))
-}
-
-fn location_of(block: u32, offset: u32, length: u32) -> Location {
-    Location {
+    Ok(Location {
         block,
         offset,
         length,
-    }
+    })
 }
 
 fn write_location(out: &mut Vec<u8>, location: Location) {
@@ -716,73 +653,31 @@ fn header_bytes() -> [u8; HEADER_LEN as usize] {
     header
 }
 
-fn le_u64(bytes: &[u8]) -> u64 {
-    let mut value = [0_u8; 8];
-    value.copy_from_slice(&bytes[..8]);
-    u64::from_le_bytes(value)
-}
+/// From this many bytes the metadata is hashed on a thread of its own while it
+/// is decoded.
+const HASHED_BESIDE: usize = 256 * 1024;
 
-/// Decodes and validates the metadata of a pack whose whole length is
-/// `file_len`, given its header, footer and metadata bytes.
-fn decode(
-    path: &Path,
-    file_len: u64,
-    header: &[u8],
-    footer: &[u8],
-    metadata: &[u8],
-) -> CasResult<PackIndex> {
-    if header != header_bytes() {
-        return Err(pack_corruption(path, "unknown pack header or version"));
-    }
-    if &footer[64..72] != FOOTER_MAGIC {
-        return Err(pack_corruption(path, "pack footer magic is missing"));
-    }
-    // The checksum is computed while the metadata is decoded (a large
-    // pack's index is megabytes); a mismatch wins over whatever the decoding
-    // found, as when it was checked first.
-    let (digest, decoded) = std::thread::scope(|scope| {
-        let hashing = (metadata.len() >= 256 * 1024).then(|| {
-            scope.spawn(|| {
-                let mut hasher = blake3::Hasher::new();
-                hasher.update(header);
-                hasher.update(metadata);
-                *hasher.finalize().as_bytes()
-            })
-        });
-        let decoded = (hashing.is_some()).then(|| decode_checked(path, file_len, footer, metadata));
-        let digest = match hashing {
-            Some(hashing) => hashing.join().unwrap_or([0; 32]),
-            None => {
-                let mut hasher = blake3::Hasher::new();
-                hasher.update(header);
-                hasher.update(metadata);
-                *hasher.finalize().as_bytes()
-            }
+/// Decodes and validates the metadata of a pack of `file_len` bytes.
+fn decode(path: &Path, file_len: u64, metadata: &[u8]) -> CasResult<PackIndex> {
+    std::thread::scope(|scope| {
+        let hashing =
+            (metadata.len() >= HASHED_BESIDE).then(|| scope.spawn(|| blake3::hash(metadata)));
+        let digest = || match hashing {
+            Some(hashing) => hashing
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            None => blake3::hash(metadata),
         };
-        (digest, decoded)
-    });
-    if digest[..] != footer[32..64] {
-        return Err(pack_corruption(path, "pack metadata checksum differs"));
-    }
-    match decoded {
-        Some(decoded) => decoded,
-        None => decode_checked(path, file_len, footer, metadata),
-    }
+        decode_sections(path, file_len, metadata, digest)
+    })
 }
 
-/// `decode` after the header, footer magic and (by the caller) checksum.
-fn decode_checked(
+fn decode_sections(
     path: &Path,
     file_len: u64,
-    footer: &[u8],
     metadata: &[u8],
+    digest: impl FnOnce() -> blake3::Hash,
 ) -> CasResult<PackIndex> {
-    let index_offset = le_u64(&footer[0..8]);
-    let explicit_count = le_u64(&footer[16..24]);
-    let file_count = le_u64(&footer[24..32]);
-    let digest: [u8; 32] = footer[32..64]
-        .try_into()
-        .map_err(|_| pack_corruption(path, "pack footer is out of bounds"))?;
     let mut reader = MetadataReader {
         reader: Reader::new(metadata),
         path,
@@ -791,28 +686,21 @@ fn decode_checked(
     let mut blocks = Vec::with_capacity(block_count.min(1 << 16));
     let mut offset = HEADER_LEN;
     for _ in 0..block_count {
-        let flags = reader.u8()?;
-        let raw_len = reader.varint(MAX_RAW_BLOCK as u64)? as u32;
-        let stored_len = reader.varint(zstd_bound(MAX_RAW_BLOCK) as u64)? as u32;
-        let valid = match flags {
-            0 => raw_len > 0 && stored_len as usize <= zstd_bound(raw_len as usize),
-            FLAG_RAW => raw_len > 0 && stored_len == raw_len,
-            _ => false,
-        };
-        if !valid {
-            return Err(pack_corruption(path, "pack block table entry is invalid"));
+        let raw_len = reader.varint(MAX_TREE_RECORD_BYTES as u64)? as u32;
+        let stored_len = reader.varint(u64::from(raw_len))? as u32;
+        if stored_len == 0 {
+            return Err(pack_corruption(path, "pack block is empty"));
         }
-        let raw_hash = reader.id()?;
         blocks.push(BlockInfo {
             offset,
-            flags,
             stored_len,
             raw_len,
-            raw_hash,
+            raw_hash: reader.id()?,
+            holds_trees: false,
         });
-        offset += BLOCK_HEADER_LEN + u64::from(stored_len) + BLOCK_CHECKSUM_LEN as u64;
+        offset += u64::from(stored_len);
     }
-    if offset != index_offset {
+    if offset + metadata.len() as u64 + TRAILER_LEN != file_len {
         return Err(pack_corruption(
             path,
             "pack blocks do not end where the metadata starts",
@@ -847,7 +735,9 @@ fn decode_checked(
         }
         locations.reserve(count);
         for _ in 0..count {
-            locations.push(read_location(&mut reader, &blocks, max_record_body(kind))?);
+            let location = read_location(&mut reader, &blocks, max_record_body(kind))?;
+            blocks[location.block as usize].holds_trees |= kind == kind_code(StoreObjectKind::Tree);
+            locations.push(location);
         }
         let fanout = fanout_of(ids[start..].iter());
         runs.push(KindRun {
@@ -858,14 +748,8 @@ fn decode_checked(
         });
     }
     let files_len = reader.count(MAX_PACK_ENTRIES)?;
-    if (ids.len() + files_len) as u64 > MAX_PACK_ENTRIES
-        || ids.len() as u64 != explicit_count
-        || files_len as u64 != file_count
-    {
-        return Err(pack_corruption(
-            path,
-            "pack index counts differ from the footer",
-        ));
+    if (ids.len() + files_len) as u64 > MAX_PACK_ENTRIES {
+        return Err(pack_corruption(path, "pack index has too many entries"));
     }
     let mut files: Vec<FileRecord> = Vec::with_capacity(files_len);
     for _ in 0..files_len {
@@ -988,7 +872,7 @@ fn decode_checked(
     let file_fanout = fanout_of(files.iter().map(|file| &file.file_id));
     Ok(PackIndex {
         file_len,
-        digest,
+        digest: digest().into(),
         blocks,
         runs,
         ids,
@@ -1122,10 +1006,6 @@ fn read_permutation(reader: &mut MetadataReader<'_>, length: usize) -> CasResult
     Ok(order)
 }
 
-fn zstd_bound(raw_len: usize) -> usize {
-    zstd::zstd_safe::compress_bound(raw_len)
-}
-
 /// Positional exact read; a short read is corruption of a registered pack.
 pub(super) fn read_at(
     file: &fs::File,
@@ -1188,140 +1068,68 @@ impl PackSource<'_> {
     }
 }
 
-/// Reads and validates the metadata of the pack open in `file`. The caller
-/// compares `digest` with the digest SQLite registered.
-pub(super) fn load(file: &fs::File, path: &Path) -> CasResult<PackIndex> {
-    load_from(PackSource::File(file), path)
-}
-
-/// `load` from either source.
-pub(super) fn load_from(source: PackSource<'_>, path: &Path) -> CasResult<PackIndex> {
-    let file_len = source.len(path)?;
-    if file_len < HEADER_LEN + FOOTER_LEN {
-        return Err(pack_corruption(
-            path,
-            "pack is shorter than its header and footer",
-        ));
-    }
+/// Reads and validates the metadata of a pack. The caller compares its digest
+/// with the one SQLite registered.
+pub(super) fn load(source: PackSource<'_>, path: &Path) -> CasResult<PackIndex> {
     let mut header = [0_u8; HEADER_LEN as usize];
     source.read_at(path, 0, &mut header)?;
-    let mut footer = [0_u8; FOOTER_LEN as usize];
-    source.read_at(path, file_len - FOOTER_LEN, &mut footer)?;
-    let index_offset = le_u64(&footer[0..8]);
-    let index_len = le_u64(&footer[8..16]);
-    if index_len > MAX_METADATA_BYTES
-        || index_offset < HEADER_LEN
-        || index_offset.checked_add(index_len) != Some(file_len - FOOTER_LEN)
-    {
-        return Err(pack_corruption(path, "pack footer is out of bounds"));
+    if header != header_bytes() {
+        return Err(pack_corruption(path, "unknown pack header or version"));
     }
-    let mut metadata = vec![0_u8; index_len as usize];
-    source.read_at(path, index_offset, &mut metadata)?;
-    decode(path, file_len, &header, &footer, &metadata)
+    let file_len = source.len(path)?;
+    let end = file_len.saturating_sub(TRAILER_LEN);
+    let mut trailer = [0_u8; TRAILER_LEN as usize];
+    source.read_at(path, end, &mut trailer)?;
+    let length = u64::from_le_bytes(trailer);
+    let start = end
+        .checked_sub(length)
+        .filter(|start| *start >= HEADER_LEN && length <= MAX_METADATA_BYTES)
+        .ok_or_else(|| pack_corruption(path, "pack metadata is out of bounds"))?;
+    let mut metadata = vec![0_u8; length as usize];
+    source.read_at(path, start, &mut metadata)?;
+    decode(path, file_len, &metadata)
 }
 
-/// Reads one block, checks its header against the table and its checksum,
-/// and decompresses it into exactly its registered raw length.
+/// Reads one block, decompressed and checked against its registered hash.
 pub(super) fn read_block(
-    file: &fs::File,
-    path: &Path,
-    index: &PackIndex,
-    block: u32,
-) -> CasResult<Vec<u8>> {
-    read_block_from(PackSource::File(file), path, index, block)
-}
-
-/// `read_block` from either source.
-pub(super) fn read_block_from(
     source: PackSource<'_>,
     path: &Path,
     index: &PackIndex,
     block: u32,
 ) -> CasResult<Vec<u8>> {
+    let damaged = |reason: &str| pack_corruption(path, format!("pack block {block} {reason}"));
     let info = index
         .blocks
         .get(block as usize)
-        .ok_or_else(|| pack_corruption(path, "pack block does not exist"))?;
-    let stored_len = info.stored_len as usize;
-    let mut bytes = vec![0_u8; BLOCK_HEADER_LEN as usize + stored_len + BLOCK_CHECKSUM_LEN];
-    source.read_at(path, info.offset, &mut bytes)?;
-    if bytes[0] != info.flags || bytes[1..5] != info.stored_len.to_le_bytes() {
-        return Err(pack_corruption(
-            path,
-            format!("pack block {block} header differs from the block table"),
-        ));
-    }
-    let stored = &bytes[BLOCK_HEADER_LEN as usize..BLOCK_HEADER_LEN as usize + stored_len];
-    let checksum = &bytes[BLOCK_HEADER_LEN as usize + stored_len..];
-    if blake3::hash(stored).as_bytes()[..BLOCK_CHECKSUM_LEN] != *checksum {
-        return Err(pack_corruption(
-            path,
-            format!("pack block {block} checksum differs"),
-        ));
-    }
-    let raw = if info.flags & FLAG_RAW != 0 {
-        stored.to_vec()
+        .ok_or_else(|| damaged("does not exist"))?;
+    let mut stored = vec![0_u8; info.stored_len as usize];
+    source.read_at(path, info.offset, &mut stored)?;
+    let raw = if info.stored_len < info.raw_len {
+        zstd::bulk::decompress(&stored, info.raw_len as usize)
+            .map_err(|error| damaged(&format!("does not decompress: {error}")))?
     } else {
-        zstd::bulk::decompress(stored, info.raw_len as usize).map_err(|error| {
-            pack_corruption(
-                path,
-                format!("pack block {block} does not decompress: {error}"),
-            )
-        })?
+        stored
     };
-    if raw.len() != info.raw_len as usize {
-        return Err(pack_corruption(
-            path,
-            format!("pack block {block} has another length than registered"),
-        ));
+    if *blake3::hash(&raw).as_bytes() != info.raw_hash {
+        return Err(damaged("differs from its registered hash"));
     }
     Ok(raw)
 }
 
-/// The body of the record at `location` in decompressed `block`, stored in
-/// full, after checking its header against the index (kind, its codec, length).
+/// The body of the record at `location` in decompressed `block`.
 pub(super) fn record_body<'a>(
     block: &'a [u8],
     location: Location,
-    kind: u8,
     path: &Path,
 ) -> CasResult<&'a [u8]> {
-    stored_body(block, location, kind, record_codec(kind), path)
-}
-
-/// `record_body`, for a Tree stored as a delta: the delta.
-pub(super) fn tree_delta_body<'a>(
-    block: &'a [u8],
-    location: Location,
-    path: &Path,
-) -> CasResult<&'a [u8]> {
-    let tree = kind_code(StoreObjectKind::Tree);
-    stored_body(block, location, tree, CODEC_TREE_DELTA, path)
-}
-
-fn stored_body<'a>(
-    block: &'a [u8],
-    location: Location,
-    kind: u8,
-    codec: u8,
-    path: &Path,
-) -> CasResult<&'a [u8]> {
-    let expected = record_header(kind, codec, location.length as usize);
     let start = location.offset as usize;
-    let body_start = start + expected.len();
-    let end = body_start + location.length as usize;
-    if block.get(start..body_start) != Some(&expected[..]) || end > block.len() {
-        return Err(pack_corruption(
-            path,
-            "pack record header differs from its index entry",
-        ));
-    }
-    Ok(&block[body_start..end])
+    block
+        .get(start..start + location.length as usize)
+        .ok_or_else(|| pack_corruption(path, "pack record is outside its block"))
 }
 
 /// One block compressed (or kept raw), ready to append.
 pub(super) struct EncodedBlock {
-    flags: u8,
     stored: Vec<u8>,
     raw_len: u32,
     raw_hash: blake3::Hash,
@@ -1330,29 +1138,22 @@ pub(super) struct EncodedBlock {
 impl EncodedBlock {
     pub(super) fn encode(raw: &[u8]) -> io::Result<Self> {
         let compressed = zstd::bulk::compress(raw, ZSTD_LEVEL)?;
-        let (flags, stored) = if compressed.len() < raw.len() {
-            (0, compressed)
+        let stored = if compressed.len() < raw.len() {
+            compressed
         } else {
-            (FLAG_RAW, raw.to_vec())
+            raw.to_vec()
         };
         Ok(Self {
-            flags,
             stored,
             raw_len: u32::try_from(raw.len()).map_err(io::Error::other)?,
             raw_hash: blake3::hash(raw),
         })
     }
-
-    /// One record alone in its block (bodies larger than a shared block),
-    /// stored in full.
-    pub(super) fn single_record(kind: u8, body: &[u8]) -> io::Result<Self> {
-        Self::encode(&[&record_header(kind, record_codec(kind), body.len()), body].concat())
-    }
 }
 
 /// Whether a record body gets a block of its own.
 pub(super) fn is_large(body_len: usize) -> bool {
-    record_header(0, CODEC_CANONICAL, body_len).len() + body_len > BLOCK_TARGET
+    body_len > BLOCK_TARGET
 }
 
 /// The identities a file record stands for (raw digests).
@@ -1364,7 +1165,7 @@ pub(super) struct FileIdentity {
     pub(super) manifest_id: [u8; 32],
 }
 
-/// Streams a pack: records into blocks, then metadata and footer.
+/// Streams a pack: records into blocks, then the metadata.
 pub(super) struct PackBuilder {
     /// Raw bytes records share a block up to (`BLOCK_TARGET`, or more for a
     /// consolidated pack: `set_block_target`).
@@ -1372,7 +1173,6 @@ pub(super) struct PackBuilder {
     block: Vec<u8>,
     /// Records of the open block: (explicit index or file index, offset).
     blocks: Vec<BlockInfo>,
-    block_hashes: Vec<blake3::Hash>,
     written: u64,
     /// The index of the open block.
     open_index: u32,
@@ -1404,10 +1204,6 @@ struct HistoryRecord {
 #[derive(Debug)]
 pub(super) struct SealedPack {
     pub(super) digest: [u8; 32],
-    pub(super) logical: u64,
-    pub(super) explicit: u64,
-    pub(super) files: u64,
-    pub(super) block_hashes: Vec<blake3::Hash>,
     /// Its keys row, registered with it.
     pub(super) keys: super::keys::PackKeys,
 }
@@ -1419,7 +1215,6 @@ impl PackBuilder {
             block_target: BLOCK_TARGET,
             block: Vec::with_capacity(BLOCK_TARGET),
             blocks: Vec::new(),
-            block_hashes: Vec::new(),
             written: HEADER_LEN,
             open_index: 0,
             handed: None,
@@ -1479,7 +1274,7 @@ impl PackBuilder {
                 "two copies of a history record differ",
             ));
         }
-        let location = self.place(out, code, record_codec(code), &stored, None)?;
+        let location = self.place(out, code, &stored, None)?;
         self.explicit.push((code, key, location));
         self.history.insert((code, key), record);
         Ok(true)
@@ -1520,19 +1315,15 @@ impl PackBuilder {
 
     fn append_block(&mut self, out: &mut impl Write, block: EncodedBlock) -> io::Result<()> {
         let stored_len = u32::try_from(block.stored.len()).map_err(io::Error::other)?;
-        out.write_all(&[block.flags])?;
-        out.write_all(&stored_len.to_le_bytes())?;
         out.write_all(&block.stored)?;
-        out.write_all(&blake3::hash(&block.stored).as_bytes()[..BLOCK_CHECKSUM_LEN])?;
         self.blocks.push(BlockInfo {
             offset: self.written,
-            flags: block.flags,
             stored_len,
             raw_len: block.raw_len,
-            raw_hash: *block.raw_hash.as_bytes(),
+            raw_hash: block.raw_hash.into(),
+            holds_trees: false,
         });
-        self.block_hashes.push(block.raw_hash);
-        self.written += BLOCK_HEADER_LEN + u64::from(stored_len) + BLOCK_CHECKSUM_LEN as u64;
+        self.written += u64::from(stored_len);
         Ok(())
     }
 
@@ -1562,44 +1353,46 @@ impl PackBuilder {
         self.flush(out)
     }
 
-    /// Whether a record of `body_len` bytes gets a block of its own here.
-    fn alone(&self, body_len: usize) -> bool {
-        record_header(0, CODEC_CANONICAL, body_len).len() + body_len > self.block_target
-    }
-
     /// Appends one record and returns where it is. A large body is encoded
     /// here unless the caller already did (`encoded`, outside any lock).
     fn place(
         &mut self,
         out: &mut impl Write,
         kind: u8,
-        codec: u8,
         body: &[u8],
         encoded: Option<EncodedBlock>,
     ) -> io::Result<Location> {
-        if body.len() > max_record_body(kind) {
-            return Err(io::Error::other("record exceeds the pack record limit"));
+        if body.is_empty() || body.len() > max_record_body(kind) {
+            return Err(io::Error::other(
+                "a record is empty or exceeds the pack record limit",
+            ));
         }
         let length = body.len() as u32;
-        let header = record_header(kind, codec, body.len());
-        if self.alone(body.len()) {
+        if body.len() > self.block_target {
             // Flushing first keeps every block index final once assigned.
             self.flush(out)?;
             let block = match encoded {
                 Some(block) => block,
-                None => EncodedBlock::encode(&[&header, body].concat())?,
+                None => EncodedBlock::encode(body)?,
             };
             let index = self.close_index()?;
             self.append_encoded(out, index, block)?;
-            return Ok(location_of(index, 0, length));
+            return Ok(Location {
+                block: index,
+                offset: 0,
+                length,
+            });
         }
-        if self.block.len() + header.len() + body.len() > self.block_target {
+        if self.block.len() + body.len() > self.block_target {
             self.flush(out)?;
         }
         let offset = self.block.len() as u32;
-        self.block.extend_from_slice(&header);
         self.block.extend_from_slice(body);
-        Ok(location_of(self.open_index, offset, length))
+        Ok(Location {
+            block: self.open_index,
+            offset,
+            length,
+        })
     }
 
     pub(super) fn add_record(
@@ -1611,7 +1404,7 @@ impl PackBuilder {
         encoded: Option<EncodedBlock>,
     ) -> io::Result<()> {
         let code = kind_code(kind);
-        let location = self.place(out, code, record_codec(code), body, encoded)?;
+        let location = self.place(out, code, body, encoded)?;
         self.explicit.push((code, id, location));
         Ok(())
     }
@@ -1626,7 +1419,7 @@ impl PackBuilder {
         delta: &[u8],
     ) -> io::Result<()> {
         let code = kind_code(StoreObjectKind::Tree);
-        let location = self.place(out, code, CODEC_TREE_DELTA, delta, None)?;
+        let location = self.place(out, code, delta, None)?;
         self.explicit.push((code, id, location));
         self.tree_deltas.push((id, base));
         Ok(())
@@ -1651,15 +1444,12 @@ impl PackBuilder {
         body: &[u8],
         encoded: Option<EncodedBlock>,
     ) -> io::Result<()> {
-        if body.is_empty() {
-            return Err(io::Error::other("a file record holds at least one byte"));
-        }
         if identity.recipe == Recipe::Whole && identity.chunk_id != identity.file_id {
             return Err(io::Error::other(
                 "a whole file record is named by its FileId",
             ));
         }
-        let location = self.place(out, FILE_KIND, record_codec(FILE_KIND), body, encoded)?;
+        let location = self.place(out, FILE_KIND, body, encoded)?;
         let manifest_id = identity.manifest_id;
         self.files.push((
             FileRecord {
@@ -1679,7 +1469,7 @@ impl PackBuilder {
         Ok(())
     }
 
-    /// Flushes the last block, writes metadata and footer.
+    /// Flushes the last block, writes the metadata and its length.
     pub(super) fn finish(mut self, out: &mut impl Write) -> io::Result<SealedPack> {
         self.flush(out)?;
         let invalid = |reason: &str| io::Error::other(reason.to_owned());
@@ -1729,7 +1519,6 @@ impl PackBuilder {
         let mut metadata = Vec::new();
         put_varint(&mut metadata, self.blocks.len() as u64);
         for block in &self.blocks {
-            metadata.push(block.flags);
             put_varint(&mut metadata, u64::from(block.raw_len));
             put_varint(&mut metadata, u64::from(block.stored_len));
             metadata.extend_from_slice(&block.raw_hash);
@@ -1824,10 +1613,7 @@ impl PackBuilder {
             );
         }
         self.tree_delta_section()?.write(&mut metadata);
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&header_bytes());
-        hasher.update(&metadata);
-        let digest = *hasher.finalize().as_bytes();
+        let digest = *blake3::hash(&metadata).as_bytes();
         let keys = super::keys::keys_of(
             self.explicit.iter().map(|(code, id, _)| (*code, id)),
             &spaces,
@@ -1835,23 +1621,9 @@ impl PackBuilder {
             section.iter().map(|(file_id, _, _)| file_id),
         );
         let keys = super::keys::PackKeys::build(keys, &digest)?;
-        let mut footer = Vec::with_capacity(FOOTER_LEN as usize);
-        footer.extend_from_slice(&self.written.to_le_bytes());
-        footer.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
-        footer.extend_from_slice(&(self.explicit.len() as u64).to_le_bytes());
-        footer.extend_from_slice(&(self.files.len() as u64).to_le_bytes());
-        footer.extend_from_slice(&digest);
-        footer.extend_from_slice(FOOTER_MAGIC);
         out.write_all(&metadata)?;
-        out.write_all(&footer)?;
-        Ok(SealedPack {
-            digest,
-            logical: self.explicit.len() as u64 + 2 * self.files.len() as u64,
-            explicit: self.explicit.len() as u64,
-            files: self.files.len() as u64,
-            block_hashes: self.block_hashes,
-            keys,
-        })
+        out.write_all(&(metadata.len() as u64).to_le_bytes())?;
+        Ok(SealedPack { digest, keys })
     }
 
     /// The delta section of the sealed pack (explicit records sorted).
@@ -1921,41 +1693,22 @@ impl PackBuilder {
     }
 }
 
-/// Rereads a sealed pack: its metadata must decode to the written digest and
-/// every block must decompress to the raw bytes written.
+/// Rereads a sealed pack: its metadata must have the digest written, and every
+/// block the hash that metadata gives it.
 pub(super) fn verify_written(
-    file: &fs::File,
-    path: &Path,
-    sealed: &SealedPack,
-) -> CasResult<PackIndex> {
-    verify_written_from(PackSource::File(file), path, sealed)
-}
-
-/// `verify_written` from either source: an inline image is validated as
-/// untrusted input exactly as a reread file.
-pub(super) fn verify_written_from(
     source: PackSource<'_>,
     path: &Path,
     sealed: &SealedPack,
 ) -> CasResult<PackIndex> {
-    let index = load_from(source, path)?;
-    if index.digest != sealed.digest
-        || index.explicit_count() as u64 != sealed.explicit
-        || index.files.len() as u64 != sealed.files
-        || index.blocks.len() != sealed.block_hashes.len()
-    {
+    let index = load(source, path)?;
+    if index.digest != sealed.digest {
         return Err(pack_corruption(
             path,
             "pack reread differs from the written one",
         ));
     }
-    for (block, hash) in sealed.block_hashes.iter().enumerate() {
-        if blake3::hash(&read_block_from(source, path, &index, block as u32)?) != *hash {
-            return Err(pack_corruption(
-                path,
-                "pack block reread differs from the written one",
-            ));
-        }
+    for block in 0..index.blocks.len() {
+        read_block(source, path, &index, block as u32)?;
     }
     Ok(index)
 }
@@ -1997,6 +1750,12 @@ mod tests {
         sealed: SealedPack,
     }
 
+    impl Written {
+        fn source(&self) -> PackSource<'_> {
+            PackSource::File(&self.file)
+        }
+    }
+
     impl Drop for Written {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.path);
@@ -2016,6 +1775,13 @@ mod tests {
         let sealed = builder.finish(&mut file).unwrap();
         file.sync_all().unwrap();
         Written { path, file, sealed }
+    }
+
+    /// The metadata of a pack image, whose length ends it.
+    fn metadata_of(image: &[u8]) -> &[u8] {
+        let (image, length) = image.split_at(image.len() - TRAILER_LEN as usize);
+        let length = u64::from_le_bytes(length.try_into().unwrap()) as usize;
+        &image[image.len() - length..]
     }
 
     fn chunk(text: &str) -> Chunk {
@@ -2066,7 +1832,7 @@ mod tests {
         }
         builder.finish(&mut file).unwrap();
         file.sync_all().unwrap();
-        let index = load(&file, &path).unwrap();
+        let index = load(PackSource::File(&file), &path).unwrap();
         assert_eq!(index.spaces, ["space:a", "space:b"]);
         let listed: Vec<(u8, [u8; 32], u64, Option<&str>)> = index
             .history
@@ -2085,20 +1851,15 @@ mod tests {
                 (OPERATION_KIND, short(7), 5, Some("space:b")),
             ]
         );
-        // Every block's raw bytes are committed by the index: a record's bytes changed in its block fail the check.
         for entry in &index.history {
-            let (code, _, location) = index.explicit(entry.ordinal as usize).unwrap();
-            let mut block = read_block(&file, &path, &index, location.block).unwrap();
-            check_block_hash(&index, location.block, &block, &path).unwrap();
-            let body = record_body(&block, location, code, &path).unwrap();
+            let (_, _, location) = index.explicit(entry.ordinal as usize).unwrap();
+            let block = read_block(PackSource::File(&file), &path, &index, location.block).unwrap();
+            let body = record_body(&block, location, &path).unwrap();
             // Stored binary, its canonical bytes as written.
             assert_eq!(
                 history_canonical(body, &path).unwrap(),
                 format!("{{\"n\":{}}}", entry.sequence).as_bytes()
             );
-            let last = block.len() - 1;
-            block[last] ^= 1;
-            assert!(check_block_hash(&index, location.block, &block, &path).is_err());
         }
         let _ = fs::remove_file(&path);
 
@@ -2120,14 +1881,9 @@ mod tests {
             builder
                 .add_history_record(&mut sink, OPERATION_KIND, key, b"{\"x\":1}", 1, None)
                 .unwrap();
-            builder.finish(&mut sink).map(|_| {
-                let footer = sink.len() - FOOTER_LEN as usize;
-                let at = |from: usize| {
-                    u64::from_le_bytes(sink[footer + from..footer + from + 8].try_into().unwrap())
-                        as usize
-                };
-                sink[at(0)..at(0) + at(8)].to_vec()
-            })
+            builder
+                .finish(&mut sink)
+                .map(|_| metadata_of(&sink).to_vec())
         };
         let stored = metadata(short(5)).unwrap();
         assert!(
@@ -2152,39 +1908,13 @@ mod tests {
         raw_digest(object).unwrap()
     }
 
-    /// Each record's header carries its kind's one codec; the other spelling
-    /// is refused.
-    #[test]
-    fn record_headers_carry_the_codec_of_their_kind() {
-        let path = Path::new("pack");
-        let location = location_of(0, 0, 3);
-        let block = |kind: u8, codec: u8| [vec![kind, codec, 3], b"abc".to_vec()].concat();
-        for (kind, codec, other) in [
-            (
-                kind_code(StoreObjectKind::Tree),
-                CODEC_BINARY,
-                CODEC_CANONICAL,
-            ),
-            (
-                kind_code(StoreObjectKind::Step),
-                CODEC_BINARY,
-                CODEC_CANONICAL,
-            ),
-            (OPERATION_KIND, CODEC_BINARY, CODEC_CANONICAL),
-            (
-                kind_code(StoreObjectKind::FileManifest),
-                CODEC_CANONICAL,
-                CODEC_BINARY,
-            ),
-        ] {
-            assert!(record_body(&block(kind, codec), location, kind, path).is_ok());
-            assert!(record_body(&block(kind, other), location, kind, path).is_err());
-        }
+    fn verified(written: &Written) -> PackIndex {
+        verify_written(written.source(), &written.path, &written.sealed).unwrap()
     }
 
-    fn read(written: &Written, index: &PackIndex, kind: u8, location: Location) -> Vec<u8> {
-        let block = read_block(&written.file, &written.path, index, location.block).unwrap();
-        record_body(&block, location, kind, &written.path)
+    fn read(written: &Written, index: &PackIndex, location: Location) -> Vec<u8> {
+        let block = read_block(written.source(), &written.path, index, location.block).unwrap();
+        record_body(&block, location, &written.path)
             .unwrap()
             .to_vec()
     }
@@ -2205,7 +1935,7 @@ mod tests {
                     .unwrap();
             }
             let id = id_of(&StoreObjectId::ChunkRaw(large.id().clone()));
-            let encoded = EncodedBlock::single_record(1, large.bytes()).unwrap();
+            let encoded = EncodedBlock::encode(large.bytes()).unwrap();
             builder
                 .add_record(
                     file,
@@ -2219,14 +1949,14 @@ mod tests {
                 .add_record(file, StoreObjectKind::Tree, [3; 32], b"{\"tree\":1}", None)
                 .unwrap();
         });
-        let index = verify_written(&written.file, &written.path, &written.sealed).unwrap();
+        let index = verified(&written);
         assert!(index.blocks.len() >= 3, "{} blocks", index.blocks.len());
         assert!(
             index
                 .blocks
                 .iter()
                 .all(|block| block.raw_len as usize <= BLOCK_TARGET
-                    || block.raw_len as usize > 20 * 1024)
+                    || block.raw_len as usize == 20 * 1024)
         );
         assert_eq!(index.logical_count(), 302);
         for value in chunks.iter().chain([&large]) {
@@ -2234,7 +1964,7 @@ mod tests {
             let ordinal = index.find(1, &id).unwrap();
             let (kind, found, location) = index.explicit(ordinal).unwrap();
             assert_eq!((kind, found), (1, &id));
-            assert_eq!(read(&written, &index, 1, location), value.bytes());
+            assert_eq!(read(&written, &index, location), value.bytes());
         }
         let tree = index.find(3, &[3; 32]).unwrap();
         assert_eq!(
@@ -2258,10 +1988,10 @@ mod tests {
                 .add_record(file, StoreObjectKind::ChunkRaw, [1; 32], &noise, None)
                 .unwrap();
         });
-        let index = verify_written(&written.file, &written.path, &written.sealed).unwrap();
-        assert_eq!(index.blocks[0].flags, FLAG_RAW);
+        let index = verified(&written);
+        assert_eq!(index.blocks[0].stored_len, index.blocks[0].raw_len);
         let location = index.explicit(0).unwrap().2;
-        assert_eq!(read(&written, &index, 1, location), noise);
+        assert_eq!(read(&written, &index, location), noise);
     }
 
     #[test]
@@ -2313,13 +2043,13 @@ mod tests {
                 other_manifest.byte_length(),
             );
         });
-        let index = verify_written(&written.file, &written.path, &written.sealed).unwrap();
+        let index = verified(&written);
         assert_eq!(index.logical_count(), 3);
         let file = index.find_file(&id_of_file(&file_id)).unwrap();
         assert_eq!(index.chunk_alias_ordinal(file), 1);
         assert_eq!(index.manifest_alias_ordinal(file), 2);
         let record = index.files[file];
-        assert_eq!(read(&written, &index, FILE_KIND, record.location), bytes);
+        assert_eq!(read(&written, &index, record.location), bytes);
         assert_eq!(
             index.find_chunk_alias(&id_of(&StoreObjectId::ChunkRaw(value.id().clone()))),
             Some(file)
@@ -2354,12 +2084,15 @@ mod tests {
                     .unwrap();
             }
         });
-        let index = verify_written(&written.file, &written.path, &written.sealed).unwrap();
+        let index = verified(&written);
         assert!(index.blocks.len() >= 2);
         // Flip a stored byte of block 0.
-        let at = index.blocks[0].offset + BLOCK_HEADER_LEN + 3;
+        let at = index.blocks[0].offset + 3;
         let mut byte = [0_u8; 1];
-        read_at(&written.file, &written.path, at, &mut byte).unwrap();
+        written
+            .source()
+            .read_at(&written.path, at, &mut byte)
+            .unwrap();
         let mut file = fs::OpenOptions::new()
             .write(true)
             .open(&written.path)
@@ -2367,13 +2100,13 @@ mod tests {
         file.seek(SeekFrom::Start(at)).unwrap();
         file.write_all(&[byte[0] ^ 0x40]).unwrap();
         drop(file);
-        let error = read_block(&written.file, &written.path, &index, 0).unwrap_err();
+        let error = read_block(written.source(), &written.path, &index, 0).unwrap_err();
         assert!(matches!(error, CasError::PackCorruption { .. }), "{error}");
-        assert!(read_block(&written.file, &written.path, &index, 1).is_ok());
+        assert!(read_block(written.source(), &written.path, &index, 1).is_ok());
         let by_block = index.records_by_block();
         assert!(!by_block[0].is_empty() && !by_block[1].is_empty());
         // The metadata is untouched: it still loads.
-        assert!(load(&written.file, &written.path).is_ok());
+        assert!(load(written.source(), &written.path).is_ok());
     }
 
     #[test]
@@ -2383,87 +2116,59 @@ mod tests {
                 .add_record(file, StoreObjectKind::Tree, [5; 32], b"tree", None)
                 .unwrap();
         });
+        let refused = || {
+            let error = verify_written(written.source(), &written.path, &written.sealed);
+            assert!(matches!(error, Err(CasError::PackCorruption { .. })));
+        };
         let length = written.file.metadata().unwrap().len();
         let mut file = fs::OpenOptions::new()
             .write(true)
             .open(&written.path)
             .unwrap();
-        // One flipped metadata byte breaks the checksum.
-        file.seek(SeekFrom::Start(length - FOOTER_LEN - 3)).unwrap();
+        // A changed byte of an id still decodes, to another digest.
+        file.seek(SeekFrom::Start(length - TRAILER_LEN - 20))
+            .unwrap();
         file.write_all(&[0xee]).unwrap();
-        let error = load(&written.file, &written.path).unwrap_err();
-        assert!(matches!(error, CasError::PackCorruption { .. }), "{error}");
-        file.set_len(length - 5).unwrap();
-        drop(file);
-        let error = load(&written.file, &written.path).unwrap_err();
-        assert!(matches!(error, CasError::PackCorruption { .. }), "{error}");
+        assert!(load(written.source(), &written.path).is_ok());
+        refused();
+        for cut in [5, length - HEADER_LEN, length] {
+            file.set_len(length - cut).unwrap();
+            refused();
+        }
     }
 
     #[test]
     fn untrusted_metadata_is_bounded_and_ordered() {
-        let path = Path::new("pack");
-        let header = header_bytes();
-        let footer = |metadata: &[u8], explicit: u64, files: u64| {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(&header);
-            hasher.update(metadata);
-            let mut footer = Vec::new();
-            footer.extend_from_slice(&HEADER_LEN.to_le_bytes());
-            footer.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
-            footer.extend_from_slice(&explicit.to_le_bytes());
-            footer.extend_from_slice(&files.to_le_bytes());
-            footer.extend_from_slice(hasher.finalize().as_bytes());
-            footer.extend_from_slice(FOOTER_MAGIC);
-            footer
-        };
-        let decode_with = |metadata: Vec<u8>, explicit: u64| {
-            decode(
-                path,
-                HEADER_LEN + metadata.len() as u64 + FOOTER_LEN,
-                &header,
-                &footer(&metadata, explicit, 0),
-                &metadata,
-            )
+        let decoded = |metadata: Vec<u8>| {
+            let file_len = HEADER_LEN + metadata.len() as u64 + TRAILER_LEN;
+            decode(Path::new("pack"), file_len, &metadata)
         };
         // No blocks, one tree kind with two unsorted ids.
         let mut unsorted = vec![0, 1, 3, 2];
         unsorted.extend_from_slice(&[2; 32]);
         unsorted.extend_from_slice(&[1; 32]);
-        assert!(decode_with(unsorted, 2).is_err());
+        assert!(decoded(unsorted).is_err());
         // An entry naming a missing block.
         let mut missing = vec![0, 1, 3, 1];
         missing.extend_from_slice(&[1; 32]);
         missing.extend_from_slice(&[0, 0, 1, 0, 0, 0, 0]);
-        assert!(decode_with(missing, 1).is_err());
+        assert!(decoded(missing).is_err());
         // A non-minimal varint.
-        assert!(decode_with(vec![0x80, 0x00, 0, 0, 0, 0, 0], 0).is_err());
+        assert!(decoded(vec![0x80, 0x00, 0, 0, 0, 0, 0]).is_err());
         // Empty but well formed: no block, kind, file, FileId, Space, history
         // record or Tree delta.
-        assert!(decode_with(vec![0; 7], 0).is_ok());
+        assert!(decoded(vec![0; 7]).is_ok());
         // Trailing bytes.
-        assert!(decode_with(vec![0; 8], 0).is_err());
+        assert!(decoded(vec![0; 8]).is_err());
     }
 
-    /// `written`'s metadata decoded after `patch`, with a checksum that
-    /// matches: only the structural refusals can catch it.
+    /// `written`'s metadata decoded after `patch`: only the structural refusals
+    /// can catch it.
     fn resealed(written: &Written, patch: impl FnOnce(&mut Vec<u8>)) -> CasResult<PackIndex> {
-        let bytes = fs::read(&written.path).unwrap();
-        let end = bytes.len() - FOOTER_LEN as usize;
-        let mut footer = bytes[end..].to_vec();
-        let mut metadata = bytes[le_u64(&footer[0..8]) as usize..end].to_vec();
+        let image = fs::read(&written.path).unwrap();
+        let mut metadata = metadata_of(&image).to_vec();
         patch(&mut metadata);
-        let header = header_bytes();
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&header);
-        hasher.update(&metadata);
-        footer[32..64].copy_from_slice(hasher.finalize().as_bytes());
-        decode(
-            Path::new("resealed"),
-            bytes.len() as u64,
-            &header,
-            &footer,
-            &metadata,
-        )
+        decode(Path::new("resealed"), image.len() as u64, &metadata)
     }
 
     fn replace_id(metadata: &mut [u8], from: [u8; 32], to: [u8; 32]) -> usize {
@@ -2500,7 +2205,7 @@ mod tests {
             }
         };
         let written = write("deltas", |builder, file| build(builder, file, 1));
-        let index = verify_written(&written.file, &written.path, &written.sealed).unwrap();
+        let index = verified(&written);
         assert_eq!(
             [0, 1, 2].map(|ordinal| index.delta_base(ordinal)),
             [None, Some(0), Some(0)]
@@ -2575,7 +2280,7 @@ mod tests {
                 .add_record(file, StoreObjectKind::ChunkRaw, explicit, b"explicit", None)
                 .unwrap();
         });
-        let index = verify_written(&written.file, &written.path, &written.sealed).unwrap();
+        let index = verified(&written);
         let whole_file = index.find_file(&whole).unwrap();
         assert_eq!(index.files[whole_file].recipe, Recipe::Whole);
         assert_eq!(index.find_chunk_alias(&whole), Some(whole_file));

@@ -267,23 +267,13 @@ fn a_damaged_base_fails_every_delta_on_it() {
 }
 
 /// A consolidation copies a delta without rebuilding its Tree, on the word of
-/// its block's registered hash: a delta replaced along with the block's own
-/// checksum is still refused.
+/// its block's registered hash: one of a block that fails it is never copied.
 #[test]
-fn a_replaced_delta_is_never_copied() {
-    let (fixture, versions) = wide_folder("replaced-delta");
-    let last = &versions[2];
-    let (pack, block) = fixture.block_of(last);
-    let mut bytes = fs::read(&pack).unwrap();
-    let header: [u8; 5] = bytes[block - 5..block].try_into().unwrap();
-    let [raw, length @ ..] = header;
-    assert_eq!(raw, 1, "the block is stored compressed");
-    let end = block + u32::from_le_bytes(length) as usize;
-    bytes[end - 1] ^= 1;
-    let checksum = blake3::hash(&bytes[block..end]);
-    bytes[end..end + 8].copy_from_slice(&checksum.as_bytes()[..8]);
-    fs::write(&pack, bytes).unwrap();
+fn a_damaged_delta_is_never_copied() {
+    let (fixture, versions) = wide_folder("damaged-delta");
+    let (pack, block) = fixture.block_of(&versions[1]);
+    flip(&pack, block);
     forget_loaded_packs();
-    assert_eq!(damaged_in(&pack, &fixture, &versions), [last.clone()]);
+    assert_eq!(damaged_in(&pack, &fixture, &versions), versions[1..]);
     assert_left_out(&fixture, &pack);
 }

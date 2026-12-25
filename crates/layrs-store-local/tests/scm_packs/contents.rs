@@ -122,8 +122,9 @@ fn a_later_batch_reusing_content_keeps_every_answer() {
     assert_fsck_clean(&root.0);
 }
 
-/// Tree records are binary (codec 1). A Tree put again is the copy already
-/// stored (compared in its binary form), not a second record.
+/// Tree records are binary: they start with their count of entries, not as
+/// canonical JSON does. A Tree put again is the copy already stored (compared in
+/// its binary form), not a second record.
 #[test]
 fn trees_are_stored_binary_and_reused() {
     let root = TestRoot::new("tree-codec");
@@ -132,9 +133,8 @@ fn trees_are_stored_binary_and_reused() {
     let (_lane, batch) = Lane::begin("tree-codec", &files);
     let mut repository = NativeScmRepository::new(&root.0);
     repository.apply_batch(&batch).unwrap();
-    let codecs = tree_codecs_of(&root.0);
-    assert!(!codecs.is_empty());
-    assert!(codecs.iter().all(|found| *found == 1), "{codecs:?}");
+    let stored = first_bytes_of_trees(&root.0);
+    assert_eq!(stored, [files.len() as u8]);
     let tree = batch
         .canonical_objects()
         .iter()
@@ -149,7 +149,7 @@ fn trees_are_stored_binary_and_reused() {
             vec![CanonicalObject::Tree(tree.clone())],
         ))
         .unwrap();
-    assert_eq!(tree_codecs_of(&root.0).len(), codecs.len());
+    assert_eq!(first_bytes_of_trees(&root.0), stored);
     assert_eq!(repository.get_tree(tree.id()).unwrap(), Some(tree));
     drop(repository);
     assert_fsck_clean(&root.0);
@@ -161,20 +161,18 @@ fn file_records(pack: &Path) -> usize {
     records.iter().filter(|record| record.kind == 10).count()
 }
 
-/// The codec byte of every Tree record in the registered packs.
-fn tree_codecs_of(root: &Path) -> Vec<u8> {
-    let mut codecs = Vec::new();
+/// The first byte of every Tree record in the registered packs.
+fn first_bytes_of_trees(root: &Path) -> Vec<u8> {
+    let mut found = Vec::new();
     for name in registered_packs(root) {
         let image = fs::read(root.join("objects/packs").join(name)).unwrap();
         let (blocks, records) = read_pack(&image);
         let blocks: Vec<_> = blocks.iter().map(|block| block.raw(&image)).collect();
         for record in records.iter().filter(|record| record.kind == 3) {
-            let bytes = &blocks[record.block][record.offset..];
-            assert_eq!(bytes[0], 3);
-            codecs.push(bytes[1]);
+            found.push(blocks[record.block][record.offset]);
         }
     }
-    codecs
+    found
 }
 
 /// A Tree larger than a record of 1 MiB (a folder of about 8,000 entries)

@@ -17,24 +17,16 @@ const RECENT_BLOCKS: usize = 1024;
 /// Raw bytes the recent blocks of a catalog may hold together.
 const RECENT_BYTES: usize = 16 * 1024 * 1024;
 
-/// The largest block kept, but for a block of Trees: a shared block is at
-/// most `CLUSTER_BLOCK` raw bytes (the margin is slack); a larger one holds
-/// a single large record, rarely read again.
-const RECENT_BLOCK_MAX: usize = CLUSTER_BLOCK + 64;
-
-/// The largest block of Trees kept.
-const RECENT_TREE_BLOCK_MAX: usize = TREE_CLUSTER_BLOCK + 64;
-
-/// Whether a decompressed block joins the recent blocks. A block of Trees
-/// is known by its first record: a group starts a block, so it holds Trees
-/// only.
-fn kept_in_recent(raw: &[u8]) -> bool {
-    let limit = if raw.first() == Some(&pack::kind_code(StoreObjectKind::Tree)) {
-        RECENT_TREE_BLOCK_MAX
+/// Whether a decompressed block joins the recent blocks. Records share blocks
+/// of up to `CLUSTER_BLOCK` bytes, Trees of up to `TREE_CLUSTER_BLOCK`; a larger
+/// block holds one large record, rarely read again.
+fn kept_in_recent(raw_len: usize, holds_trees: bool) -> bool {
+    let shared = if holds_trees {
+        TREE_CLUSTER_BLOCK
     } else {
-        RECENT_BLOCK_MAX
+        CLUSTER_BLOCK
     };
-    raw.len() <= limit
+    raw_len <= shared
 }
 
 /// Most pack files a held catalog keeps open (`hold_pack_files`): two
@@ -52,15 +44,11 @@ fn held_packs() -> &'static std::sync::atomic::AtomicUsize {
     &HELD
 }
 
-/// A kept block's raw bytes and its registered hash check.
-type RecentBlock = (Arc<Vec<u8>>, Option<bool>);
-
-/// The decompressed blocks a catalog keeps, by (pack, block): the raw
-/// bytes and their registered hash check (not yet, passed, or failed); the
-/// newest first in `order`, within `RECENT_BLOCKS` and `RECENT_BYTES`.
+/// The decompressed blocks a catalog keeps, by (pack, block), the newest first
+/// in `order`, within `RECENT_BLOCKS` and `RECENT_BYTES`.
 #[derive(Default)]
 pub(super) struct RecentBlocks {
-    entries: HashMap<(usize, u32), RecentBlock>,
+    entries: HashMap<(usize, u32), Arc<Vec<u8>>>,
     order: VecDeque<(usize, u32)>,
     bytes: usize,
 }
@@ -76,39 +64,26 @@ impl fmt::Debug for RecentBlocks {
 }
 
 impl RecentBlocks {
-    fn get(&self, key: (usize, u32)) -> Option<RecentBlock> {
-        self.entries
-            .get(&key)
-            .map(|(raw, checked)| (Arc::clone(raw), *checked))
+    fn get(&self, key: (usize, u32)) -> Option<Arc<Vec<u8>>> {
+        self.entries.get(&key).map(Arc::clone)
     }
 
     /// Keeps a block read cold, unless another reader kept it meanwhile, then
     /// drops the oldest past the bounds (the newest always stays).
-    fn insert(&mut self, key: (usize, u32), raw: Arc<Vec<u8>>, checked: Option<bool>) {
+    fn insert(&mut self, key: (usize, u32), raw: Arc<Vec<u8>>) {
         if self.entries.contains_key(&key) {
             return;
         }
         self.bytes += raw.len();
-        self.entries.insert(key, (raw, checked));
+        self.entries.insert(key, raw);
         self.order.push_front(key);
         while self.order.len() > 1
             && (self.order.len() > RECENT_BLOCKS || self.bytes > RECENT_BYTES)
         {
             if let Some(old) = self.order.pop_back() {
-                if let Some((raw, _)) = self.entries.remove(&old) {
+                if let Some(raw) = self.entries.remove(&old) {
                     self.bytes -= raw.len();
                 }
-            }
-        }
-    }
-
-    /// Records the hash check of `raw` on its entry, only if that entry still
-    /// holds the very buffer that was hashed: meanwhile the block may have been
-    /// evicted and read again, other bytes under the same key.
-    fn mark_checked(&mut self, key: (usize, u32), raw: &Arc<Vec<u8>>, passed: bool) {
-        if let Some(entry) = self.entries.get_mut(&key) {
-            if Arc::ptr_eq(&entry.0, raw) {
-                entry.1 = Some(passed);
             }
         }
     }
@@ -146,78 +121,27 @@ impl Drop for CatalogHold {
 }
 
 impl RegisteredCatalog {
-    /// Block `block` of pack `pack`, decompressed. Content records are
-    /// verified against their ids by their readers; its registered hash is
-    /// not checked here (`checked_block` does).
-    pub(super) fn block(
+    /// Block `block` of pack `pack`, decompressed and checked against its
+    /// registered hash.
+    pub(in crate::scm_v1::cas) fn block(
         &self,
         cas: &NativeCas,
         pack: usize,
         block: u32,
     ) -> CasResult<Arc<Vec<u8>>> {
-        self.cached_block(cas, pack, block, false)
-    }
-
-    /// `block`, checked against its registered hash before it is served: every
-    /// history read and every consolidation copy reads through this.
-    pub(crate) fn checked_block(
-        &self,
-        cas: &NativeCas,
-        pack: usize,
-        block: u32,
-    ) -> CasResult<Arc<Vec<u8>>> {
-        self.cached_block(cas, pack, block, true)
-    }
-
-    fn cached_block(
-        &self,
-        cas: &NativeCas,
-        pack: usize,
-        block: u32,
-        check: bool,
-    ) -> CasResult<Arc<Vec<u8>>> {
-        let loaded = &self.packs[pack].pack;
-        let failed = || {
-            pack::pack_corruption(
-                &loaded.path,
-                format!("pack block {block} differs from its registered hash"),
-            )
-        };
-        let cached = self
-            .recent
-            .lock()
-            .ok()
-            .and_then(|recent| recent.get((pack, block)));
-        if let Some((raw, checked)) = cached {
-            match (check, checked) {
-                (false, _) | (true, Some(true)) => return Ok(raw),
-                (true, Some(false)) => return Err(failed()),
-                (true, None) => {
-                    // Hashed outside the lock: other readers keep using it.
-                    let passed =
-                        pack::check_block_hash(&loaded.index, block, &raw, &loaded.path).is_ok();
-                    if let Ok(mut recent) = self.recent.lock() {
-                        recent.mark_checked((pack, block), &raw, passed);
-                    }
-                    return if passed { Ok(raw) } else { Err(failed()) };
-                }
-            }
+        let key = (pack, block);
+        if let Some(raw) = self.recent.lock().ok().and_then(|recent| recent.get(key)) {
+            return Ok(raw);
         }
         let raw = Arc::new(self.read_pack_block(cas, pack, block)?);
         crate::perf::count("cas.block_decompressed", 1);
         #[cfg(any(test, feature = "test-support"))]
         BLOCKS_READ.with(|count| count.set(count.get() + 1));
-        // A failed check is kept too, so a damaged block is not decompressed
-        // again for each of its records.
-        let checked =
-            check.then(|| pack::check_block_hash(&loaded.index, block, &raw, &loaded.path).is_ok());
-        if kept_in_recent(&raw) {
+        let holds_trees = self.packs[pack].pack.index.blocks[block as usize].holds_trees;
+        if kept_in_recent(raw.len(), holds_trees) {
             if let Ok(mut recent) = self.recent.lock() {
-                recent.insert((pack, block), Arc::clone(&raw), checked);
+                recent.insert(key, Arc::clone(&raw));
             }
-        }
-        if checked == Some(false) {
-            return Err(failed());
         }
         Ok(raw)
     }
@@ -279,7 +203,12 @@ impl RegisteredCatalog {
                 file
             }
         };
-        pack::read_block(file.file(), &loaded.path, &loaded.index, block)
+        pack::read_block(
+            pack::PackSource::File(file.file()),
+            &loaded.path,
+            &loaded.index,
+            block,
+        )
     }
 }
 
@@ -301,23 +230,6 @@ mod recent_block_tests {
     use super::{RECENT_BLOCKS, RECENT_BYTES, RecentBlocks};
     use std::sync::Arc;
 
-    /// A check is recorded only on the buffer that was hashed, not on other
-    /// bytes cached under the same key meanwhile.
-    #[test]
-    fn a_check_marks_only_the_buffer_it_hashed() {
-        let hashed = Arc::new(vec![1_u8; 8]);
-        let replaced = Arc::new(vec![1_u8; 8]);
-        let mut recent = RecentBlocks::default();
-        recent.insert((0, 7), Arc::clone(&replaced), None);
-        recent.mark_checked((0, 7), &hashed, true);
-        assert_eq!(recent.get((0, 7)).unwrap().1, None);
-        recent.mark_checked((0, 7), &replaced, false);
-        assert_eq!(recent.get((0, 7)).unwrap().1, Some(false));
-        recent.insert((0, 8), Arc::clone(&hashed), None);
-        recent.mark_checked((0, 8), &hashed, true);
-        assert_eq!(recent.get((0, 8)).unwrap().1, Some(true));
-    }
-
     /// Up to `RECENT_BLOCKS` small blocks stay (a whole checkout of 16 KiB
     /// blocks in random order), the bytes stay within `RECENT_BYTES`, the
     /// oldest leave first, the newest always stays, and a block kept already is
@@ -326,22 +238,22 @@ mod recent_block_tests {
     fn recent_blocks_keep_many_small_blocks_within_their_bytes() {
         let mut recent = RecentBlocks::default();
         for block in 0..RECENT_BLOCKS as u32 {
-            recent.insert((0, block), Arc::new(vec![0; 16 * 1024]), None);
+            recent.insert((0, block), Arc::new(vec![0; 16 * 1024]));
         }
         assert!((0..RECENT_BLOCKS as u32).all(|block| recent.get((0, block)).is_some()));
-        recent.insert((0, 0), Arc::new(vec![1; 16 * 1024]), Some(true));
-        assert_eq!(recent.get((0, 0)).unwrap().1, None);
-        recent.insert((1, 0), Arc::new(vec![0; 16 * 1024]), None);
+        recent.insert((0, 0), Arc::new(vec![1; 16 * 1024]));
+        assert_eq!(recent.get((0, 0)).unwrap()[0], 0);
+        recent.insert((1, 0), Arc::new(vec![0; 16 * 1024]));
         assert!(recent.get((0, 0)).is_none());
         assert!(recent.get((0, 1)).is_some());
         assert_eq!(recent.order.len(), RECENT_BLOCKS);
         let large = RECENT_BYTES / 4 + 1;
         for block in 0..4 {
-            recent.insert((2, block), Arc::new(vec![0; large]), None);
+            recent.insert((2, block), Arc::new(vec![0; large]));
         }
         assert!(recent.bytes <= RECENT_BYTES);
         assert!(recent.get((2, 3)).is_some() && recent.get((2, 0)).is_none());
-        recent.insert((3, 0), Arc::new(vec![0; RECENT_BYTES + 1]), None);
+        recent.insert((3, 0), Arc::new(vec![0; RECENT_BYTES + 1]));
         assert!(recent.get((3, 0)).is_some());
         assert_eq!(recent.order.len(), 1);
     }
@@ -350,17 +262,10 @@ mod recent_block_tests {
     /// of Trees.
     #[test]
     fn only_tree_blocks_are_kept_past_the_shared_bound() {
-        use super::{RECENT_BLOCK_MAX, RECENT_TREE_BLOCK_MAX, kept_in_recent, pack};
-        use layrs_store::scm::StoreObjectKind;
-        let block = |kind: StoreObjectKind, len: usize| {
-            let mut raw = vec![0_u8; len];
-            raw[0] = pack::kind_code(kind);
-            raw
-        };
-        let (tree, chunk) = (StoreObjectKind::Tree, StoreObjectKind::ChunkRaw);
-        assert!(kept_in_recent(&block(chunk, RECENT_BLOCK_MAX)));
-        assert!(!kept_in_recent(&block(chunk, RECENT_BLOCK_MAX + 1)));
-        assert!(kept_in_recent(&block(tree, RECENT_TREE_BLOCK_MAX)));
-        assert!(!kept_in_recent(&block(tree, RECENT_TREE_BLOCK_MAX + 1)));
+        use super::{CLUSTER_BLOCK, TREE_CLUSTER_BLOCK, kept_in_recent};
+        assert!(kept_in_recent(CLUSTER_BLOCK, false));
+        assert!(!kept_in_recent(CLUSTER_BLOCK + 1, false));
+        assert!(kept_in_recent(TREE_CLUSTER_BLOCK, true));
+        assert!(!kept_in_recent(TREE_CLUSTER_BLOCK + 1, true));
     }
 }

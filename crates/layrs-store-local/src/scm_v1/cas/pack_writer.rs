@@ -5,8 +5,8 @@ use super::*;
 use crate::scm_v1::forced::forced;
 use std::ffi::OsString;
 
-/// A pack's registration: name, metadata digest, logical entries.
-pub(super) type PackRegistration = (OsString, [u8; 32], u64);
+/// A pack's registration: its name and metadata digest.
+pub(crate) type PackRegistration = (OsString, [u8; 32]);
 
 /// Where a pack being written goes: memory while it may still be registered
 /// inline, else its staging file.
@@ -166,13 +166,11 @@ impl NativeCas {
                 });
                 let name = pack::new_pack_name();
                 let path = self.inline_label(&name);
-                let index =
-                    pack::verify_written_from(pack::PackSource::Image(&image), &path, &sealed)?;
+                let index = pack::verify_written(pack::PackSource::Image(&image), &path, &sealed)?;
                 self.hit(CasFaultPoint::BeforePackPublication)?;
                 self.hit(CasFaultPoint::AfterPackPublication)?;
-                crate::perf::count("cas.pack_objects", sealed.logical);
                 return Ok((
-                    (name, sealed.digest, sealed.logical),
+                    (name, sealed.digest),
                     Some(image),
                     PackStats::of(&index),
                     sealed.keys,
@@ -203,7 +201,8 @@ impl NativeCas {
         }
         let stats = {
             let _span = crate::perf::span("cas.pack_verify");
-            PackStats::of(&pack::verify_written(open.file()?.file(), &path, sealed)?)
+            let source = pack::PackSource::File(open.file()?.file());
+            PackStats::of(&pack::verify_written(source, &path, sealed)?)
         };
         self.hit(CasFaultPoint::BeforePackPublication)?;
         let objects = self.pinned_objects()?;
@@ -243,8 +242,7 @@ impl NativeCas {
             }
         }
         self.cleanup_published_staging(open.file()?, &path, false)?;
-        crate::perf::count("cas.pack_objects", sealed.logical);
-        Ok(((name, sealed.digest, sealed.logical), stats))
+        Ok(((name, sealed.digest), stats))
     }
 }
 

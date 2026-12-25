@@ -4,32 +4,12 @@ use super::*;
 use std::collections::{BTreeMap, HashMap};
 
 impl RegisteredCatalog {
-    /// A history record's body, from a block checked against its registered
-    /// hash: a history id is not a content address.
-    fn history_body(
-        &self,
-        cas: &NativeCas,
-        pack: usize,
-        kind: u8,
-        location: Location,
-    ) -> CasResult<Vec<u8>> {
-        let raw = self.history_raw_body(cas, pack, kind, location)?;
-        let loaded = &self.packs[pack].pack;
-        history_canonical(&raw, &loaded.path)
-    }
-
     /// A history record's stored body, from a block checked against its
-    /// registered hash.
-    fn history_raw_body(
-        &self,
-        cas: &NativeCas,
-        pack: usize,
-        kind: u8,
-        location: Location,
-    ) -> CasResult<Vec<u8>> {
-        let block = self.checked_block(cas, pack, location.block)?;
-        let loaded = &self.packs[pack].pack;
-        Ok(pack::record_body(&block, location, kind, &loaded.path)?.to_vec())
+    /// registered hash: a history id is not a content address.
+    fn history_body(&self, cas: &NativeCas, pack: usize, location: Location) -> CasResult<Vec<u8>> {
+        let block = self.block(cas, pack, location.block)?;
+        let path = &self.packs[pack].pack.path;
+        Ok(pack::record_body(&block, location, path)?.to_vec())
     }
 
     /// The history record of `code` and `key` with its sequence, from the packs
@@ -59,7 +39,8 @@ impl RegisteredCatalog {
             let entry = index.history_entry(ordinal).ok_or_else(vanished)?;
             let sequence = entry.sequence;
             let (_, _, location) = index.explicit(ordinal).ok_or_else(vanished)?;
-            let body = self.history_body(cas, position, code, location)?;
+            let stored = self.history_body(cas, position, location)?;
+            let body = history_canonical(&stored, &registered.pack.path)?;
             match &found {
                 None => found = Some((body, sequence)),
                 Some((other, other_sequence)) => {
@@ -138,7 +119,7 @@ impl RegisteredCatalog {
             // The canonical bytes it will hold are bounded before the record
             // is decoded.
             let path = &self.packs[position].pack.path;
-            let raw = self.history_raw_body(cas, position, code, location)?;
+            let raw = self.history_body(cas, position, location)?;
             let expanded = binary_expanded_len(code, None, &raw).ok_or_else(|| {
                 pack::pack_corruption(path, "binary history record does not walk")
             })?;

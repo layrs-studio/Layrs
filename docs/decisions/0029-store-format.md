@@ -34,8 +34,9 @@ network. Losing a note costs work, never content.
 
 ## Packs
 
-A pack is one immutable file: header, blocks of records, index, footer. A batch
-or a consolidation writes it and publishes it with one rename that replaces
+A pack is one immutable file: header, blocks of records, index, and the length of
+the index. It says nothing twice: a record is its bytes alone. A batch or a
+consolidation writes it and publishes it with one rename that replaces
 nothing. A small one is an image in SQLite instead, committed with its
 registration, which saves the durable creation of a file.
 
@@ -45,11 +46,11 @@ registration, which saves the durable creation of a file.
   absence.
 - **Blocks.** Records share a zstd block: up to 16 KiB as a batch writes them;
   after consolidation 256 KiB, and 1 MiB for Trees, similar records side by
-  side. The index holds the blake3 of each block's raw bytes, so its registered
-  digest covers every byte. A damaged byte loses its whole block, as a damaged
-  base loses its deltas in git.
+  side. The index holds the blake3 of each block's raw bytes, which every read
+  checks, so its registered digest covers every byte. A damaged byte loses its
+  whole block, as a damaged base loses its deltas in git.
 - **Index.** Untrusted input: its bounds, order, uniqueness and ranges are
-  checked before use. Ids live only there.
+  checked before use. The id, kind and length of a record live only there.
 - **Size.** A record holds up to 1 MiB, a Tree or a history record up to 64 MiB.
   A larger object is a file of its own, registered in `loose_objects`.
 - **Files.** A file of 1 byte to 1 MiB is one record, and its only chunk is named

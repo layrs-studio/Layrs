@@ -55,22 +55,17 @@ CREATE TABLE layer_parents (
 
 -- One row per pack, written by the transaction of the batch that published
 -- it. A pack file without a row is never present to any reader; a registered
--- pack whose metadata blake3 differs from index_digest is corruption.
--- entries: logical objects of the pack (bitmap length in bits). A sequence
--- number is never reused (bitmaps and caches key by it). stored_inline: the
--- pack's bytes are its cas_pack_inline row (1), or its file under
--- objects/packs (0); a missing image is never read as a file.
+-- pack whose metadata blake3 differs from index_digest is corruption. A
+-- sequence number is never reused (bitmaps and caches key by it).
 CREATE TABLE cas_packs (
     pack_seq INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE CHECK (length(name) = 42 AND name GLOB 'pack-*.pack'),
-    index_digest BLOB NOT NULL CHECK (length(index_digest) = 32),
-    entries INTEGER NOT NULL CHECK (entries >= 0),
-    stored_inline INTEGER NOT NULL CHECK (stored_inline IN (0, 1))
+    index_digest BLOB NOT NULL CHECK (length(index_digest) = 32)
 ) STRICT;
 
 -- A small pack registered inline: its whole image, byte for byte what its
--- file would hold, committed with its registration. A cas_packs row with an
--- inline row has no file.
+-- file would hold, committed with its registration. A pack without a row here
+-- is its file under objects/packs.
 CREATE TABLE cas_pack_inline (
     pack_seq INTEGER PRIMARY KEY REFERENCES cas_packs(pack_seq) ON DELETE RESTRICT,
     image BLOB NOT NULL CHECK (length(image) BETWEEN 1 AND 1048576)

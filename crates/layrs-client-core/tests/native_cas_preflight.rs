@@ -237,7 +237,8 @@ fn stale_independent_capture_installs_nothing_then_fresh_capture_preserves_both_
     .unwrap();
     let registered: BTreeSet<String> = connection
         .prepare(
-            "SELECT 'packs/' || name FROM cas_packs WHERE stored_inline=0
+            "SELECT 'packs/' || name FROM cas_packs
+             WHERE pack_seq NOT IN (SELECT pack_seq FROM cas_pack_inline)
              UNION ALL SELECT 'loose:' || hex(object_id) FROM loose_objects",
         )
         .unwrap()

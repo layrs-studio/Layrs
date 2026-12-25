@@ -208,7 +208,7 @@ fn audits_reread_pack_metadata_damaged_after_this_process_cached_it() {
     // Damage the metadata without changing the pack's length.
     let pack = packs(&root.0).remove(0);
     let length = fs::metadata(&pack).unwrap().len();
-    flip(&pack, length - 72 - 3);
+    flip(&pack, length - 8 - 3);
     assert_eq!(fs::metadata(&pack).unwrap().len(), length);
     let report = fsck_existing(&root.0, FsckOptions::default()).unwrap();
     assert!(
@@ -242,13 +242,12 @@ fn fsck_reports_an_admitted_history_record() {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        let entries: i64 = connection
-            .query_row(
-                "SELECT entries FROM cas_packs WHERE pack_seq=?1",
-                [seq],
-                |row| row.get(0),
-            )
-            .unwrap();
+        // A file record is two logical objects: its chunk and its manifest.
+        let entries: usize = read_pack(&fs::read(&packs(&root.0)[0]).unwrap())
+            .1
+            .iter()
+            .map(|record| if record.kind == 10 { 2 } else { 1 })
+            .sum();
         // Every in-range bit: the pack's history records among them.
         let mut full = vec![0xff_u8; bitmap.len()];
         if entries % 8 != 0 {

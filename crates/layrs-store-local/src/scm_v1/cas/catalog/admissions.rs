@@ -61,7 +61,7 @@ impl RegisteredCatalog {
             let space: String = row.get(0).map_err(sql_error)?;
             let bitmap: Vec<u8> = row.get(2).map_err(sql_error)?;
             match self.admitting_pack(row.get(1).map_err(sql_error)?, &bitmap) {
-                Ok(Some(registered)) => (0..registered.entries)
+                Ok(Some(registered)) => (0..registered.entries())
                     .filter(|ordinal| bit(&bitmap, *ordinal))
                     .for_each(|ordinal| visit(&space, registered.pack.identity(ordinal))),
                 Ok(None) => {}
@@ -92,7 +92,7 @@ impl RegisteredCatalog {
     /// cannot be read.
     fn admitting_pack(&self, seq: i64, bitmap: &[u8]) -> CasResult<Option<&RegisteredPack>> {
         if let Some(registered) = self.packs.iter().find(|pack| pack.seq == seq) {
-            check_bitmap(bitmap, registered.entries)
+            check_bitmap(bitmap, registered.entries())
                 .map_err(|reason| pack::pack_corruption(&registered.pack.path, reason))?;
             return Ok(Some(registered));
         }

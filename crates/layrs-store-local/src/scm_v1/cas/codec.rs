@@ -332,7 +332,7 @@ pub(super) fn history_canonical(body: &[u8], path: &Path) -> CasResult<Vec<u8>> 
 }
 
 /// A pack record's object, decoded from its body as its kind's codec
-/// (`pack::record_codec`) gives it.
+/// (`pack::is_binary`) gives it.
 pub(super) fn validate_pack_record(
     expected: &StoreObjectId,
     body: &[u8],
@@ -341,7 +341,7 @@ pub(super) fn validate_pack_record(
     if let StoreObjectId::Tree(_) = expected {
         return decode_tree_binary(expected, body);
     }
-    if pack::record_codec(code) != pack::CODEC_BINARY {
+    if !pack::is_binary(code) {
         return validate_stored_bytes(expected, body);
     }
     let limit = pack::max_record_body(code) as u64;

@@ -96,11 +96,11 @@ impl<'c, 'a> RecordCheck<'c, 'a> {
 
     fn visit(&mut self, path: &Path, audited: Audited) -> Checked {
         self.report_damage(path, &audited);
-        if !matches!(audited, Audited::Pack(_) | Audited::Block(..)) {
+        if !matches!(audited, Audited::Pack(_)) {
             self.context.report.checked_objects += 1;
         }
         match audited {
-            Audited::Pack(_) | Audited::Block(..) => {}
+            Audited::Pack(_) => {}
             Audited::Object {
                 code,
                 digest,
@@ -136,7 +136,6 @@ impl<'c, 'a> RecordCheck<'c, 'a> {
             FsckFinding::new(CasCorruption, format!("{name}{}: {error}", error.code())).at(path);
         self.finding(match audited {
             Audited::Pack(_) => finding,
-            Audited::Block(block, _) => finding.object(format!("block {block}")),
             Audited::Object { digest, .. } => finding.object(digest_text(digest)),
             Audited::File { chunk, .. } => finding.object(digest_text(chunk)),
             Audited::History { key, .. } => finding.entity(digest_text(key)),

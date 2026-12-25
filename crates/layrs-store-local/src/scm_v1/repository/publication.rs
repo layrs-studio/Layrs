@@ -93,7 +93,7 @@ pub(super) fn register(
 }
 
 fn register_pack(connection: &Connection, publication: &PackPublication) -> Result<i64> {
-    let (Some((name, digest, entries)), Some(keys)) = (&publication.pack, &publication.keys) else {
+    let (Some((name, digest)), Some(keys)) = (&publication.pack, &publication.keys) else {
         return Err(native_backend("a registered pack has no keys row"));
     };
     let name = name
@@ -101,8 +101,8 @@ fn register_pack(connection: &Connection, publication: &PackPublication) -> Resu
         .ok_or_else(|| native_backend("pack name is not UTF-8"))?;
     run(
         connection,
-        "INSERT INTO cas_packs(name,index_digest,entries,stored_inline) VALUES(?1,?2,?3,?4)",
-        params![name, &digest[..], entries, publication.inline.is_some()],
+        "INSERT INTO cas_packs(name,index_digest) VALUES(?1,?2)",
+        params![name, &digest[..]],
     )?;
     let seq = connection.last_insert_rowid();
     // The clock moves with the pack holding the sequences it gave, by
@@ -187,7 +187,7 @@ pub(super) fn admit(
     let entries: HashMap<i64, u64> = catalog
         .packs()
         .iter()
-        .map(|pack| (pack.seq, pack.entries))
+        .map(|pack| (pack.seq, pack.entries()))
         .collect();
     let mut bitmaps: BTreeMap<(&str, i64), Vec<u8>> = BTreeMap::new();
     for admission in batch.admissions() {

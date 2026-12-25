@@ -5,7 +5,6 @@ use super::*;
 /// One block of a pack image: where its stored bytes start and how long they
 /// are, stored and raw.
 pub struct PackBlock {
-    pub flags: u8,
     pub raw_len: usize,
     pub start: usize,
     pub stored_len: usize,
@@ -14,10 +13,10 @@ pub struct PackBlock {
 impl PackBlock {
     pub fn raw(&self, image: &[u8]) -> Vec<u8> {
         let stored = &image[self.start..self.start + self.stored_len];
-        if self.flags & 1 != 0 {
-            stored.to_vec()
-        } else {
+        if self.stored_len < self.raw_len {
             zstd::bulk::decompress(stored, self.raw_len).unwrap()
+        } else {
+            stored.to_vec()
         }
     }
 }
@@ -44,14 +43,11 @@ pub fn varint(bytes: &[u8], cursor: &mut usize) -> usize {
     }
 }
 
-/// The metadata of a pack image, which its footer locates.
+/// The metadata of a pack image, whose length ends it.
 pub fn metadata(image: &[u8]) -> &[u8] {
-    let footer = image.len() - 72;
-    let at = |range: std::ops::Range<usize>| {
-        u64::from_le_bytes(image[range].try_into().unwrap()) as usize
-    };
-    let (start, length) = (at(footer..footer + 8), at(footer + 8..footer + 16));
-    &image[start..start + length]
+    let (image, length) = image.split_at(image.len() - 8);
+    let length = u64::from_le_bytes(length.try_into().unwrap()) as usize;
+    &image[image.len() - length..]
 }
 
 /// The blocks and the records (file records as kind 10) of a pack image.
@@ -59,21 +55,17 @@ pub fn read_pack(image: &[u8]) -> (Vec<PackBlock>, Vec<PackRecord>) {
     let metadata = metadata(image);
     let mut cursor = 0;
     let mut blocks = Vec::new();
-    let mut start = 12 + 5;
+    let mut start = 12;
     for _ in 0..varint(metadata, &mut cursor) {
-        let flags = metadata[cursor];
-        cursor += 1;
         let raw_len = varint(metadata, &mut cursor);
         let stored_len = varint(metadata, &mut cursor);
         cursor += 32; // the raw hash
         blocks.push(PackBlock {
-            flags,
             raw_len,
             start,
             stored_len,
         });
-        // The stored checksum, then the next block's header.
-        start += stored_len + 8 + 5;
+        start += stored_len;
     }
     let mut records = Vec::new();
     for _ in 0..varint(metadata, &mut cursor) {
