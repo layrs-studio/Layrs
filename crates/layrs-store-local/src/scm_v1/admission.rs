@@ -27,6 +27,7 @@ mod closure;
 mod complete;
 mod errors;
 mod files;
+mod graph;
 mod objects;
 #[cfg(debug_assertions)]
 mod oracle;
@@ -44,6 +45,7 @@ use bounded::BoundedHistory;
 use budgets::*;
 use complete::CompleteHistory;
 use errors::*;
+use graph::*;
 
 type PreparedChunkSource<'a> = dyn Fn(&ChunkId) -> Result<Option<layrs_core::scm::Chunk>> + 'a;
 

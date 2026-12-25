@@ -53,7 +53,7 @@ impl BoundedHistory {
         durable_heads: &BTreeMap<SpaceId, Vec<OperationId>>,
     ) -> Result<Self> {
         let (steps, step_ranks) = new_batch_steps(reader, batch)?;
-        validate_new_operations(reader, new_operations)?;
+        validate_operations(reader, new_operations)?;
         Ok(Self {
             steps,
             step_ranks,
@@ -65,10 +65,9 @@ impl BoundedHistory {
     }
 }
 
-/// The batch's Steps that are not durable yet, after the checks the Step
-/// DAG made on them: no duplicate or self parent, every parent in the batch
-/// or durable, no cycle among them (Kahn's order, whose positions are
-/// returned: parents first).
+/// The batch's Steps that are not durable yet, and their positions in an order
+/// that puts parents first. Each has no duplicate or self parent, and every
+/// parent in the batch or durable; none lies on a cycle.
 fn new_batch_steps(
     reader: &dyn ScmReader,
     batch: &WriteBatch,
@@ -108,135 +107,17 @@ fn new_batch_steps(
         }
         new_steps.insert(id.clone(), (*step).clone());
     }
-    let mut indegrees: BTreeMap<&StepId, usize> = BTreeMap::new();
-    let mut children: BTreeMap<&StepId, Vec<&StepId>> = BTreeMap::new();
-    for (id, step) in &new_steps {
-        let mut degree = 0;
-        for parent in step.parent_step_ids() {
-            if new_steps.contains_key(parent) {
-                degree += 1;
-                children.entry(parent).or_default().push(id);
-            }
-        }
-        indegrees.insert(id, degree);
-    }
-    let mut ready: Vec<&StepId> = indegrees
-        .iter()
-        .filter(|(_, degree)| **degree == 0)
-        .map(|(id, _)| *id)
-        .collect();
-    let mut ranks = HashMap::with_capacity(new_steps.len());
-    while let Some(id) = ready.pop() {
-        ranks.insert(id.clone(), ranks.len());
-        for child in children.get(id).into_iter().flatten() {
-            let degree = indegrees.get_mut(child).expect("a new Step");
-            *degree -= 1;
-            if *degree == 0 {
-                ready.push(child);
-            }
-        }
-    }
-    if ranks.len() != new_steps.len() {
-        return Err(graph_corruption("new Steps form a cycle"));
-    }
+    let parents = new_steps.iter().map(|(id, step)| {
+        let parents = step.parent_step_ids().iter();
+        (
+            id,
+            parents.filter(|id| new_steps.contains_key(id)).collect(),
+        )
+    });
+    let order = parents_first(parents.collect())
+        .ok_or_else(|| graph_corruption("new Steps form a cycle"))?;
+    let ranks = order.into_iter().cloned().zip(0..).collect();
     Ok((new_steps, ranks))
-}
-
-/// The checks `validate_global_operation_history` made, on the batch's new
-/// Operations only: parent counts and duplicates, parents in the same Space
-/// (in the batch or durable), one Initialize per Space, and no cycle among
-/// them (a cycle cannot reach durable history, which never names them).
-fn validate_new_operations(
-    reader: &dyn ScmReader,
-    new_operations: &BTreeMap<OperationId, Operation>,
-) -> Result<()> {
-    let mut initializers = BTreeMap::<&SpaceId, &OperationId>::new();
-    let mut indegrees = BTreeMap::<&OperationId, usize>::new();
-    let mut children = BTreeMap::<&OperationId, Vec<&OperationId>>::new();
-    for (id, operation) in new_operations {
-        let parents: BTreeSet<_> = operation.parent_operation_ids().iter().collect();
-        if parents.len() != operation.parent_operation_ids().len() {
-            return Err(candidate_graph_rejected(format!(
-                "Operation {id} has duplicate parents"
-            )));
-        }
-        match operation.kind() {
-            OperationKind::Initialize => {
-                if !parents.is_empty() {
-                    return Err(candidate_graph_rejected(format!(
-                        "Initialize Operation {id} has parents"
-                    )));
-                }
-                if let Some(first) = initializers.insert(operation.space_id(), id) {
-                    return Err(candidate_graph_rejected(format!(
-                        "Space {} has multiple Initialize Operations: {first} and {id}",
-                        operation.space_id()
-                    )));
-                }
-            }
-            OperationKind::IntegrateOperations if parents.len() < 2 => {
-                return Err(candidate_graph_rejected(format!(
-                    "IntegrateOperations {id} requires at least two parents"
-                )));
-            }
-            _ if parents.is_empty() => {
-                return Err(candidate_graph_rejected(format!(
-                    "non-Initialize Operation {id} requires a parent"
-                )));
-            }
-            _ => {}
-        }
-        let mut new_parents = 0;
-        for parent in parents {
-            if parent == id {
-                return Err(candidate_graph_rejected(format!(
-                    "Operation {id} is its own parent"
-                )));
-            }
-            let space = match new_operations.get(parent) {
-                Some(value) => {
-                    new_parents += 1;
-                    children.entry(parent).or_default().push(id);
-                    value.space_id().clone()
-                }
-                None => reader
-                    .get_operation(parent)?
-                    .ok_or_else(|| StoreError::NotFound {
-                        kind: "Operation parent",
-                        id: parent.to_string(),
-                    })?
-                    .space_id()
-                    .clone(),
-            };
-            if &space != operation.space_id() {
-                return Err(candidate_graph_rejected(format!(
-                    "Operation {id} has parent {parent} in another Space"
-                )));
-            }
-        }
-        indegrees.insert(id, new_parents);
-    }
-    // Kahn's order over the new Operations: what is left lies on a cycle.
-    let mut ready: Vec<_> = indegrees
-        .iter()
-        .filter(|(_, degree)| **degree == 0)
-        .map(|(id, _)| *id)
-        .collect();
-    let mut ordered = 0;
-    while let Some(id) = ready.pop() {
-        ordered += 1;
-        for child in children.get(id).into_iter().flatten() {
-            let degree = indegrees.get_mut(child).expect("a new Operation");
-            *degree -= 1;
-            if *degree == 0 {
-                ready.push(child);
-            }
-        }
-    }
-    if ordered != new_operations.len() {
-        return Err(candidate_graph_rejected("new Operations form a cycle"));
-    }
-    Ok(())
 }
 
 /// The durable publication frontier of each Space, answered without loading

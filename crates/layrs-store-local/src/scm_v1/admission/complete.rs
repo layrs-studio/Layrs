@@ -31,7 +31,7 @@ impl CompleteHistory {
         let steps = StepDag::from_steps(steps.values()).map_err(graph_corruption)?;
         let order = steps.topological().map_err(graph_corruption)?;
         let published = OperationDag::from_history(published.values()).map_err(graph_corruption)?;
-        validate_global_operation_history(&operations)?;
+        validate_operations(reader, &operations)?;
         Ok(Self {
             steps,
             step_ranks: (0..).zip(order).map(|(rank, id)| (id, rank)).collect(),
@@ -188,12 +188,31 @@ fn load_operation_closure(
             })?;
         operations.insert(id.clone(), value);
     }
-    require_budget("Operation graph nodes", operations.len(), history_nodes())?;
-    let mut edge_count: usize = operations
-        .values()
-        .map(|value| value.parent_operation_ids().len())
-        .sum();
-    require_budget("Operation graph edges", edge_count, history_edges())?;
+    load_ancestors(
+        reader,
+        &mut operations,
+        ["Operation graph nodes", "Operation graph edges"],
+        |_, parent| StoreError::NotFound {
+            kind: "Operation parent",
+            id: parent.to_string(),
+        },
+    )?;
+    Ok(operations)
+}
+
+/// Adds the ancestors of `operations` they lack, within the bounds on history:
+/// `resources` names its nodes and edges, `missing` is the error of a parent
+/// that is not there.
+fn load_ancestors(
+    reader: &dyn ScmReader,
+    operations: &mut BTreeMap<OperationId, Operation>,
+    [nodes, edges]: [&'static str; 2],
+    missing: impl Fn(&Operation, &OperationId) -> StoreError,
+) -> Result<()> {
+    require_budget(nodes, operations.len(), history_nodes())?;
+    let parents_of = |operation: &Operation| operation.parent_operation_ids().len();
+    let mut edge_count = operations.values().map(parents_of).sum::<usize>();
+    require_budget(edges, edge_count, history_edges())?;
     let mut pending: Vec<_> = operations.values().cloned().collect();
     while let Some(operation) = pending.pop() {
         for parent in operation.parent_operation_ids() {
@@ -202,27 +221,15 @@ fn load_operation_closure(
             }
             let value = reader
                 .get_operation(parent)?
-                .ok_or_else(|| StoreError::NotFound {
-                    kind: "Operation parent",
-                    id: parent.to_string(),
-                })?;
-            require_budget(
-                "Operation graph nodes",
-                operations.len() + 1,
-                history_nodes(),
-            )?;
-            edge_count = edge_count
-                .checked_add(value.parent_operation_ids().len())
-                .ok_or(StoreError::AdmissionBudgetExceeded {
-                    resource: "Operation graph edges",
-                    limit: history_edges(),
-                })?;
-            require_budget("Operation graph edges", edge_count, history_edges())?;
+                .ok_or_else(|| missing(&operation, parent))?;
+            require_budget(nodes, operations.len() + 1, history_nodes())?;
+            edge_count = edge_count.saturating_add(parents_of(&value));
+            require_budget(edges, edge_count, history_edges())?;
             pending.push(value.clone());
             operations.insert(parent.clone(), value);
         }
     }
-    Ok(operations)
+    Ok(())
 }
 
 /// Loads exactly the durable ancestry rooted at the persisted current heads.
@@ -234,7 +241,6 @@ fn load_durable_frontier_closure(
     durable_heads: &BTreeMap<SpaceId, Vec<OperationId>>,
 ) -> Result<BTreeMap<OperationId, Operation>> {
     let mut operations = BTreeMap::new();
-    let mut pending = Vec::new();
     for (space_id, heads) in durable_heads {
         for id in heads {
             let operation = reader
@@ -250,161 +256,22 @@ fn load_durable_frontier_closure(
                     ),
                 });
             }
-            if let Some(existing) = operations.insert(id.clone(), operation.clone()) {
-                if existing != operation {
-                    return Err(StoreError::Corruption {
-                        message: format!("durable Operation {id} has conflicting payloads"),
-                    });
-                }
-            } else {
-                pending.push(operation);
-            }
+            operations.insert(id.clone(), operation);
         }
     }
-    require_budget(
-        "durable frontier Operation graph nodes",
-        operations.len(),
-        history_nodes(),
+    load_ancestors(
+        reader,
+        &mut operations,
+        [
+            "durable frontier Operation graph nodes",
+            "durable frontier Operation graph edges",
+        ],
+        |operation, parent| StoreError::Corruption {
+            message: format!(
+                "durable Operation {} has missing parent {parent}",
+                operation.id()
+            ),
+        },
     )?;
-    let mut edge_count: usize = operations
-        .values()
-        .map(|operation| operation.parent_operation_ids().len())
-        .sum();
-    require_budget(
-        "durable frontier Operation graph edges",
-        edge_count,
-        history_edges(),
-    )?;
-    while let Some(operation) = pending.pop() {
-        for parent in operation.parent_operation_ids() {
-            if operations.contains_key(parent) {
-                continue;
-            }
-            let value = reader
-                .get_operation(parent)?
-                .ok_or_else(|| StoreError::Corruption {
-                    message: format!(
-                        "durable Operation {} has missing parent {parent}",
-                        operation.id()
-                    ),
-                })?;
-            require_budget(
-                "durable frontier Operation graph nodes",
-                operations.len() + 1,
-                history_nodes(),
-            )?;
-            edge_count = edge_count
-                .checked_add(value.parent_operation_ids().len())
-                .ok_or(StoreError::AdmissionBudgetExceeded {
-                    resource: "durable frontier Operation graph edges",
-                    limit: history_edges(),
-                })?;
-            require_budget(
-                "durable frontier Operation graph edges",
-                edge_count,
-                history_edges(),
-            )?;
-            pending.push(value.clone());
-            operations.insert(parent.clone(), value);
-        }
-    }
     Ok(operations)
-}
-
-/// Validates the combined immutable history without assigning current-head
-/// meaning to its graph tips. Integrations are structural multi-parent nodes
-/// here; their exact frontier semantics belong exclusively to publication.
-fn validate_global_operation_history(operations: &BTreeMap<OperationId, Operation>) -> Result<()> {
-    let mut initializers = BTreeMap::<SpaceId, OperationId>::new();
-    let mut indegrees = BTreeMap::<OperationId, usize>::new();
-    let mut children = BTreeMap::<OperationId, BTreeSet<OperationId>>::new();
-
-    for (id, operation) in operations {
-        let parents: BTreeSet<_> = operation.parent_operation_ids().iter().cloned().collect();
-        if parents.len() != operation.parent_operation_ids().len() {
-            return Err(candidate_graph_rejected(format!(
-                "Operation {id} has duplicate parents"
-            )));
-        }
-        match operation.kind() {
-            OperationKind::Initialize => {
-                if !parents.is_empty() {
-                    return Err(candidate_graph_rejected(format!(
-                        "Initialize Operation {id} has parents"
-                    )));
-                }
-                if let Some(first) = initializers.insert(operation.space_id().clone(), id.clone()) {
-                    return Err(candidate_graph_rejected(format!(
-                        "Space {} has multiple Initialize Operations: {first} and {id}",
-                        operation.space_id()
-                    )));
-                }
-            }
-            OperationKind::IntegrateOperations if parents.len() < 2 => {
-                return Err(candidate_graph_rejected(format!(
-                    "IntegrateOperations {id} requires at least two parents"
-                )));
-            }
-            _ if parents.is_empty() => {
-                return Err(candidate_graph_rejected(format!(
-                    "non-Initialize Operation {id} requires a parent"
-                )));
-            }
-            _ => {}
-        }
-        indegrees.insert(id.clone(), parents.len());
-        children.entry(id.clone()).or_default();
-        for parent in parents {
-            if parent == *id {
-                return Err(candidate_graph_rejected(format!(
-                    "Operation {id} is its own parent"
-                )));
-            }
-            let parent_operation = operations.get(&parent).ok_or_else(|| {
-                candidate_graph_rejected(format!("Operation {id} has missing parent {parent}"))
-            })?;
-            if parent_operation.space_id() != operation.space_id() {
-                return Err(candidate_graph_rejected(format!(
-                    "Operation {id} and parent {parent} belong to different Spaces"
-                )));
-            }
-            children.entry(parent).or_default().insert(id.clone());
-        }
-    }
-
-    let mut ready: BTreeSet<_> = indegrees
-        .iter()
-        .filter_map(|(id, degree)| (*degree == 0).then_some(id.clone()))
-        .collect();
-    let mut visited = 0_usize;
-    while let Some(id) = ready.pop_first() {
-        visited += 1;
-        for child in children.get(&id).into_iter().flatten() {
-            let degree = indegrees
-                .get_mut(child)
-                .ok_or_else(|| StoreError::Corruption {
-                    message: format!("candidate Operation child {child} lost its indegree"),
-                })?;
-            *degree = degree
-                .checked_sub(1)
-                .ok_or_else(|| StoreError::Corruption {
-                    message: format!("candidate Operation indegree underflow for {child}"),
-                })?;
-            if *degree == 0 {
-                ready.insert(child.clone());
-            }
-        }
-    }
-    if visited != operations.len() {
-        let witness = indegrees
-            .into_iter()
-            .find_map(|(id, degree)| (degree != 0).then_some(id))
-            .ok_or_else(|| StoreError::Corruption {
-                message: "candidate Operation cycle has no witness".into(),
-            })?;
-        return Err(candidate_graph_rejected(format!(
-            "Operation history contains a cycle at {witness}"
-        )));
-    }
-    Ok(())
 }
