@@ -173,40 +173,32 @@ fn interrupted_shared_checkout_is_classified_without_replay_then_explicitly_resu
 }
 
 #[test]
-fn conversion_inspection_refuses_legacy_schema_without_migrating_source_bytes() {
+fn every_route_refuses_an_earlier_schema_without_changing_a_byte() {
     let f = TempDir::new("routing");
-    let root = f.directory("legacy");
+    let root = f.directory("earlier");
     drop(ProjectionStore::create(&root, identity(), snapshot()).unwrap());
     let inspected =
         execute_projection_offline(&root, ProjectionOfflineAction::InspectRecovery {}).unwrap();
-    let db = root.join(".layrs/metadata/projection.sqlite3");
-    let connection = rusqlite::Connection::open(&db).unwrap();
-    connection
-        .execute_batch("DROP TABLE projection_selections; PRAGMA user_version=5;")
+    rusqlite::Connection::open(root.join(".layrs/metadata/projection.sqlite3"))
+        .unwrap()
+        .execute_batch("PRAGMA user_version=6;")
         .unwrap();
-    drop(connection);
     let before = files(&root);
     assert_eq!(checkout_kind(&root).unwrap(), "projection");
-    assert!(
-        execute_projection_offline(&root, ProjectionOfflineAction::InspectConversionSource {})
-            .is_err()
-    );
-    assert!(execute_projection(&root, ProjectionAction::Fsck).is_err());
+    for refusal in [
+        execute_projection_offline(&root, ProjectionOfflineAction::InspectConversionSource {}),
+        execute_projection(&root, ProjectionAction::Status),
+        execute_projection(&root, ProjectionAction::Fsck),
+    ] {
+        let message = refusal.unwrap_err();
+        assert!(message.contains("earlier Layrs"), "{message}");
+    }
     binding::assert_all_recovery_refused(&root, &binding(&inspected), &f.0, "schema");
     assert_eq!(files(&root), before);
-    let connection =
-        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
-    assert_eq!(
-        connection
-            .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
-            .unwrap(),
-        5
-    );
 }
 
 #[test]
-fn conversion_inspection_marks_pending_legacy_source_ineligible_without_writes() {
+fn conversion_inspection_marks_a_pending_source_ineligible_without_writes() {
     let f = TempDir::new("routing");
     let root = f.directory("pending-source");
     let store = ProjectionStore::create(&root, identity(), snapshot()).unwrap();

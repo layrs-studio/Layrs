@@ -293,7 +293,7 @@ fn rebase_recovery_refuses_collision_and_corrupt_staging() {
 }
 
 #[test]
-fn rebase_refuses_protected_collision_and_migrates_schema_four_history() {
+fn rebase_refuses_a_protected_collision_and_records_its_history() {
     let (fixture, store, preview) = plan();
     fs::write(fixture.0.join("private.txt"), b"external protected bytes").unwrap();
     assert!(store.apply_rebase(&preview, &mut provide).is_err());
@@ -308,28 +308,6 @@ fn rebase_refuses_protected_collision_and_migrates_schema_four_history() {
     assert_eq!(
         store.completed_rebase(&preview.operation_id).unwrap(),
         Some(captured)
-    );
-
-    let (fixture, store) = ready(false);
-    fs::write(fixture.0.join("a.txt"), b"schema four local").unwrap();
-    let captured = store.capture_patch(1).unwrap();
-    drop(store);
-    let db =
-        rusqlite::Connection::open(fixture.0.join(".layrs/metadata/projection.sqlite3")).unwrap();
-    db.execute_batch("DROP TABLE projection_selections; DROP TABLE projection_rebase_pending; DROP TABLE projection_rebase_history; DROP TABLE projection_rebase_previews; PRAGMA user_version=4;").unwrap();
-    drop(db);
-    let reopened = ProjectionStore::open(&fixture.0).unwrap();
-    assert_eq!(
-        reopened.captured_patch(captured.sequence).unwrap(),
-        captured
-    );
-    assert_eq!(reopened.fsck().unwrap().rebase_operations, 0);
-    let db =
-        rusqlite::Connection::open(fixture.0.join(".layrs/metadata/projection.sqlite3")).unwrap();
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-            .unwrap(),
-        6
     );
 }
 

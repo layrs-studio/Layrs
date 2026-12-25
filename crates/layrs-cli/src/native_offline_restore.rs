@@ -2,7 +2,7 @@
 use super::{absolute, error};
 use crate::{error::CliError, input::read_bounded, render::Rendered};
 use layrs_core::scm::ObjectId;
-use layrs_store_local::projection::{CapturedFile, RestoreDestination, RestorePreview};
+use layrs_store_local::projection::{CapturedFile, RestorePreview};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, io::Write, path::Path};
 
@@ -28,7 +28,6 @@ pub(super) fn read_preview(
     )?;
     // The artifact is the exact typed preview, not a request or an error envelope.
     let preview: RestorePreview = serde_json::from_slice(&bytes).map_err(error)?;
-    require_destination(&preview)?;
     if preview.digest != expected_digest.as_str() {
         return Err(CliError::usage(
             "restore preview does not match --expected-digest; review the intended artifact before applying",
@@ -40,7 +39,6 @@ pub(super) fn read_preview(
 
 pub(super) fn save_preview(mut data: Value, output: &Path) -> Result<Rendered, CliError> {
     let preview: RestorePreview = serde_json::from_value(data["preview"].clone()).map_err(error)?;
-    let destination = require_destination(&preview)?;
     let digest = ObjectId::parse(&preview.digest).map_err(error)?;
     let bytes = serde_json::to_vec_pretty(&preview).map_err(error)?;
     if bytes.len() > MAX_PREVIEW_BYTES {
@@ -49,7 +47,7 @@ pub(super) fn save_preview(mut data: Value, output: &Path) -> Result<Rendered, C
         ));
     }
     let output = absolute(output)?;
-    let human = describe(&preview, destination, &output, &digest);
+    let human = describe(&preview, &output, &digest);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -62,29 +60,17 @@ pub(super) fn save_preview(mut data: Value, output: &Path) -> Result<Rendered, C
     Ok(Rendered { human, data })
 }
 
-fn require_destination(preview: &RestorePreview) -> Result<&RestoreDestination, CliError> {
-    preview.destination.as_ref().ok_or_else(|| CliError::usage(
-        "restore preview has no bound destination; generate and review a new preview for this checkout",
-    ))
-}
-
-fn describe(
-    preview: &RestorePreview,
-    destination: &RestoreDestination,
-    output: &Path,
-    digest: &ObjectId,
-) -> String {
+fn describe(preview: &RestorePreview, output: &Path, digest: &ObjectId) -> String {
+    let identity = &preview.destination.identity;
     let mut lines = vec![
         "Read-only local restore preview. No restore was applied or recorded in history.".into(),
         format!(
             "Destination Store: {}. Worktree: {}.",
-            destination.identity.store_id, destination.identity.worktree_id
+            identity.store_id, identity.worktree_id
         ),
         format!(
             "Destination Space: {}. Origin: {}. Principal: {}.",
-            destination.identity.space_id,
-            destination.identity.origin,
-            destination.identity.principal_id
+            identity.space_id, identity.origin, identity.principal_id
         ),
         format!(
             "Generation: {}. Operation: {}.",

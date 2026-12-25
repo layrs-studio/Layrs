@@ -105,32 +105,8 @@ impl ProjectionStore {
                 completed_publications += 1;
             }
         }
-        let mut statement = c.prepare(
-            "SELECT file_id,length(bytes) FROM projection_capture_files ORDER BY file_id",
-        )?;
-        let mut rows = statement.query([])?;
         let mut captured_files = 0;
         let mut captured_bytes = 0u64;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let len: u64 = row.get(1)?;
-            if len > MAX_PATCH_BYTES as u64 {
-                return Err(invalid("oversized captured file"));
-            }
-            capture::storage::file_manifest(
-                c,
-                self,
-                &CapturedFile {
-                    file_id: FileId::parse(id).map_err(invalid)?,
-                    executable: false,
-                    bytes: len,
-                },
-            )?;
-            captured_files += 1;
-            captured_bytes = captured_bytes
-                .checked_add(len)
-                .ok_or_else(|| invalid("capture size overflow"))?;
-        }
         let mut statement = c.prepare(
             "SELECT file_id,SUM(length(bytes)) FROM projection_capture_chunks GROUP BY file_id ORDER BY file_id",
         )?;
@@ -144,17 +120,10 @@ impl ProjectionStore {
                 bytes: len,
             };
             capture::storage::file_manifest(c, self, &file)?;
-            let legacy: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM projection_capture_files WHERE file_id=?1)",
-                [file.file_id.as_str()],
-                |r| r.get(0),
-            )?;
-            if !legacy {
-                captured_files += 1;
-                captured_bytes = captured_bytes
-                    .checked_add(len)
-                    .ok_or_else(|| invalid("capture size overflow"))?;
-            }
+            captured_files += 1;
+            captured_bytes = captured_bytes
+                .checked_add(len)
+                .ok_or_else(|| invalid("capture size overflow"))?;
         }
         if self.is_shared() {
             captured_files = shared_captured.len() as u64;

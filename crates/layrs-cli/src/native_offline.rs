@@ -112,7 +112,7 @@ pub fn run(cli: &Cli, command: &OfflineCommand) -> Result<Rendered, CliError> {
         OfflineCommand::Preparations => Action::Preparations {},
         OfflineCommand::Release { id } => Action::ReleasePreparation { id: id.clone() },
         OfflineCommand::CancelReservation => {
-            unreachable!("handled through nonmigrating recovery inspection")
+            unreachable!("handled through recovery inspection")
         }
         OfflineCommand::ReleaseGeneration { generation } => Action::ReleaseGenerationRetention {
             generation: *generation,

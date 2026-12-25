@@ -1,18 +1,18 @@
 use super::*;
 use rusqlite::{Connection, OpenFlags, params};
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
-// Keep the exact v5 fingerprint for non-destructive legacy validation. Current
-// databases append selection::SQL and set user_version=6 in one transaction.
+/// The one private schema this Layrs creates and reads. A member of a family
+/// has the tables of `retention::SQL` besides those of a checkout alone.
+/// Development versions of Layrs used the numbers up to 11.
+pub(super) const SCHEMA_VERSION: u32 = 12;
 pub(super) const SQL: &str = r#"
-PRAGMA user_version=5;
 CREATE TABLE projection_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1),identity BLOB NOT NULL) STRICT;
 CREATE TABLE projection_snapshots(generation INTEGER PRIMARY KEY CHECK(generation>=0),digest TEXT NOT NULL UNIQUE,parent_digest TEXT,payload BLOB NOT NULL CHECK(length(payload)<=67108864),FOREIGN KEY(parent_digest) REFERENCES projection_snapshots(digest) ON DELETE RESTRICT) STRICT;
 CREATE TABLE projection_head(singleton INTEGER PRIMARY KEY CHECK(singleton=1),generation INTEGER NOT NULL REFERENCES projection_snapshots(generation) ON DELETE RESTRICT) STRICT;
 CREATE TABLE projection_install(singleton INTEGER PRIMARY KEY CHECK(singleton=1),payload BLOB NOT NULL CHECK(length(payload)<=67108864)) STRICT;
 CREATE TABLE projection_refresh_pending(singleton INTEGER PRIMARY KEY CHECK(singleton=1),payload BLOB NOT NULL CHECK(length(payload)<=67108864)) STRICT;
 CREATE TABLE projection_refresh_history(generation INTEGER PRIMARY KEY REFERENCES projection_snapshots(generation) ON DELETE RESTRICT,payload BLOB NOT NULL CHECK(length(payload)<=67108864)) STRICT;
-CREATE TABLE projection_capture_files(file_id TEXT PRIMARY KEY CHECK(length(file_id)=71),bytes BLOB NOT NULL CHECK(length(bytes)<=16777216)) STRICT;
-CREATE TABLE projection_capture_chunks(file_id TEXT NOT NULL CHECK(length(file_id)=71),ordinal INTEGER NOT NULL CHECK(ordinal>=0 AND ordinal<1024),chunk_id TEXT NOT NULL CHECK(length(chunk_id)=71),bytes BLOB NOT NULL CHECK(length(bytes)>0 AND length(bytes)<=1048576),PRIMARY KEY(file_id,ordinal)) STRICT;
+CREATE TABLE projection_capture_chunks(file_id TEXT NOT NULL CHECK(length(file_id)=71),ordinal INTEGER NOT NULL CHECK(ordinal>=0 AND ordinal<1024),chunk_id TEXT NOT NULL CHECK(length(chunk_id)=71),bytes BLOB NOT NULL CHECK(length(bytes)<=1048576),PRIMARY KEY(file_id,ordinal)) STRICT;
 CREATE TABLE projection_captures(sequence INTEGER PRIMARY KEY CHECK(sequence>0),digest TEXT NOT NULL UNIQUE CHECK(length(digest)=71),projection_generation INTEGER NOT NULL REFERENCES projection_snapshots(generation) ON DELETE RESTRICT,payload BLOB NOT NULL CHECK(length(payload)<=8388608)) STRICT;
 CREATE TABLE projection_publication_pending(singleton INTEGER PRIMARY KEY CHECK(singleton=1),sequence INTEGER NOT NULL UNIQUE REFERENCES projection_captures(sequence) ON DELETE RESTRICT,projection_generation INTEGER NOT NULL REFERENCES projection_snapshots(generation) ON DELETE RESTRICT,projection_digest TEXT NOT NULL CHECK(length(projection_digest)=64),capture_digest TEXT NOT NULL CHECK(length(capture_digest)=71),request_digest TEXT NOT NULL CHECK(length(request_digest)=71),request_bytes BLOB NOT NULL CHECK(length(request_bytes)<=25165824),receipt_digest TEXT CHECK(length(receipt_digest)=71),receipt_bytes BLOB CHECK(length(receipt_bytes)<=25165824),CHECK((receipt_digest IS NULL)=(receipt_bytes IS NULL))) STRICT;
 CREATE TABLE projection_publications(sequence INTEGER PRIMARY KEY REFERENCES projection_captures(sequence) ON DELETE RESTRICT,request_digest TEXT NOT NULL CHECK(length(request_digest)=71),receipt_digest TEXT NOT NULL CHECK(length(receipt_digest)=71),receipt_bytes BLOB NOT NULL CHECK(length(receipt_bytes)<=25165824),next_snapshot BLOB CHECK(length(next_snapshot)<=67108864),projection_generation INTEGER NOT NULL REFERENCES projection_snapshots(generation) ON DELETE RESTRICT,projection_digest TEXT NOT NULL CHECK(length(projection_digest)=64),after_state BLOB NOT NULL CHECK(length(after_state)<=68157440)) STRICT;
@@ -24,83 +24,13 @@ CREATE TABLE projection_rebase_pending(singleton INTEGER PRIMARY KEY CHECK(singl
 CREATE TABLE projection_rebase_history(operation_id TEXT PRIMARY KEY,generation INTEGER NOT NULL UNIQUE REFERENCES projection_snapshots(generation) ON DELETE RESTRICT,capture_sequence INTEGER NOT NULL REFERENCES projection_captures(sequence) ON DELETE RESTRICT,payload BLOB NOT NULL CHECK(length(payload)<=67108864)) STRICT;
 CREATE TABLE projection_rebase_previews(singleton INTEGER PRIMARY KEY CHECK(singleton=1),payload BLOB NOT NULL CHECK(length(payload)<=8388608)) STRICT;
 "#;
-const CHUNK_TABLE: &str = "CREATE TABLE projection_capture_chunks(file_id TEXT NOT NULL CHECK(length(file_id)=71),ordinal INTEGER NOT NULL CHECK(ordinal>=0 AND ordinal<1024),chunk_id TEXT NOT NULL CHECK(length(chunk_id)=71),bytes BLOB NOT NULL CHECK(length(bytes)>0 AND length(bytes)<=1048576),PRIMARY KEY(file_id,ordinal)) STRICT;";
-pub(super) fn migrate(c: &mut Connection) -> Result<()> {
-    let version: u32 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version == 6 || schema(c)?.is_empty() {
-        return Ok(());
+fn create_schema(c: &Connection, shared: bool) -> Result<()> {
+    c.execute_batch(SQL)?;
+    c.execute_batch(selection::SQL)?;
+    if shared {
+        c.execute_batch(retention::SQL)?;
     }
-    // Refuse unknown versions before any DDL. The preceding binary similarly
-    // refuses6 (it supports3..5), including an already-open mutation handle.
-    if !(3..=5).contains(&version) {
-        return Err(invalid("unsupported projection schema migration"));
-    }
-    migrate_legacy(c)?;
-    let reference = Connection::open_in_memory()?;
-    reference.execute_batch(SQL)?;
-    if schema(c)? != schema(&reference)? {
-        return Err(invalid(
-            "projection schema mismatch before selection migration",
-        ));
-    }
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute_batch(selection::SQL)?;
-    let initial: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projection_snapshots WHERE generation=0)",
-        [],
-        |r| r.get(0),
-    )?;
-    if initial {
-        selection::insert(&tx, 0, &layrs_core::projection::ProjectionSelection::All)?;
-    }
-    tx.execute_batch("PRAGMA user_version=6;")?;
-    tx.commit()?;
-    Ok(())
-}
-pub(super) fn migrate_legacy(c: &mut Connection) -> Result<()> {
-    let version: u32 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version == 5 || schema(c)?.is_empty() {
-        return Ok(());
-    }
-    if version != 3 && version != 4 {
-        return Err(invalid("unsupported projection schema migration"));
-    }
-    let v4_sql = SQL
-        .replace("PRAGMA user_version=5;", "PRAGMA user_version=4;")
-        .replace("CREATE TABLE projection_rebase_pending(singleton INTEGER PRIMARY KEY CHECK(singleton=1),payload BLOB NOT NULL CHECK(length(payload)<=67108864)) STRICT;\n", "")
-        .replace("CREATE TABLE projection_rebase_history(operation_id TEXT PRIMARY KEY,generation INTEGER NOT NULL UNIQUE REFERENCES projection_snapshots(generation) ON DELETE RESTRICT,capture_sequence INTEGER NOT NULL REFERENCES projection_captures(sequence) ON DELETE RESTRICT,payload BLOB NOT NULL CHECK(length(payload)<=67108864)) STRICT;\n", "")
-        .replace("CREATE TABLE projection_rebase_previews(singleton INTEGER PRIMARY KEY CHECK(singleton=1),payload BLOB NOT NULL CHECK(length(payload)<=8388608)) STRICT;\n", "");
-    let old_sql = if version == 3 {
-        v4_sql
-        .replace("PRAGMA user_version=4;", "PRAGMA user_version=3;")
-        .replace(&format!("{CHUNK_TABLE}\n"), "")
-        .replace("projection_namespace_pending(singleton INTEGER PRIMARY KEY CHECK(singleton=1),payload BLOB NOT NULL CHECK(length(payload)<=8388608))", "projection_namespace_pending(singleton INTEGER PRIMARY KEY CHECK(singleton=1),payload BLOB NOT NULL CHECK(length(payload)<=65536))")
-        .replace("projection_namespace_operations(preview_digest TEXT PRIMARY KEY CHECK(length(preview_digest)=71),capture_sequence INTEGER NOT NULL REFERENCES projection_captures(sequence) ON DELETE RESTRICT,payload BLOB NOT NULL CHECK(length(payload)<=8388608))", "projection_namespace_operations(preview_digest TEXT PRIMARY KEY CHECK(length(preview_digest)=71),capture_sequence INTEGER NOT NULL REFERENCES projection_captures(sequence) ON DELETE RESTRICT,payload BLOB NOT NULL CHECK(length(payload)<=65536))")
-    } else {
-        v4_sql
-    };
-    let reference = Connection::open_in_memory()?;
-    reference.execute_batch(&old_sql)?;
-    if schema(c)? != schema(&reference)? {
-        return Err(invalid("projection schema mismatch before migration"));
-    }
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if version == 3 {
-        tx.execute_batch(CHUNK_TABLE)?;
-        tx.execute_batch("ALTER TABLE projection_namespace_pending RENAME TO projection_namespace_pending_old;
-        CREATE TABLE projection_namespace_pending(singleton INTEGER PRIMARY KEY CHECK(singleton=1),payload BLOB NOT NULL CHECK(length(payload)<=8388608)) STRICT;
-        INSERT INTO projection_namespace_pending SELECT * FROM projection_namespace_pending_old;
-        DROP TABLE projection_namespace_pending_old;
-        ALTER TABLE projection_namespace_operations RENAME TO projection_namespace_operations_old;
-        CREATE TABLE projection_namespace_operations(preview_digest TEXT PRIMARY KEY CHECK(length(preview_digest)=71),capture_sequence INTEGER NOT NULL REFERENCES projection_captures(sequence) ON DELETE RESTRICT,payload BLOB NOT NULL CHECK(length(payload)<=8388608)) STRICT;
-        INSERT INTO projection_namespace_operations SELECT * FROM projection_namespace_operations_old;
-        DROP TABLE projection_namespace_operations_old;")?;
-    }
-    tx.execute_batch("CREATE TABLE projection_rebase_pending(singleton INTEGER PRIMARY KEY CHECK(singleton=1),payload BLOB NOT NULL CHECK(length(payload)<=67108864)) STRICT;
-        CREATE TABLE projection_rebase_history(operation_id TEXT PRIMARY KEY,generation INTEGER NOT NULL UNIQUE REFERENCES projection_snapshots(generation) ON DELETE RESTRICT,capture_sequence INTEGER NOT NULL REFERENCES projection_captures(sequence) ON DELETE RESTRICT,payload BLOB NOT NULL CHECK(length(payload)<=67108864)) STRICT;
-        CREATE TABLE projection_rebase_previews(singleton INTEGER PRIMARY KEY CHECK(singleton=1),payload BLOB NOT NULL CHECK(length(payload)<=8388608)) STRICT;
-        PRAGMA user_version=5;")?;
-    tx.commit()?;
+    c.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
 pub(super) fn connect(path: &Path, write: bool) -> Result<Connection> {
@@ -171,18 +101,21 @@ pub(super) fn schema(c: &Connection) -> Result<Vec<(String, String, String)>> {
     Ok(s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
-/// Newest private schema this build reads: 6 for a lone checkout, 7 for a member
-/// of a shared family.
-const NEWEST_SCHEMA: u32 = 7;
-
-/// Refuse a private schema written by a newer Layrs. Operations repeat this
-/// fence on every access. Reclamation validates each owner's exact schema, so an
-/// owner this build cannot interpret never looks unreferenced.
+/// Refuse the private schema of another Layrs. Operations repeat this fence on
+/// every access. Reclamation validates each owner's exact schema, so an owner
+/// this build cannot interpret never looks unreferenced.
 pub(super) fn require_known_schema(c: &Connection) -> Result<()> {
     let version: u32 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version > NEWEST_SCHEMA {
+    if version > SCHEMA_VERSION {
         return Err(invalid(
             "projection schema is newer than this Layrs; ordinary access refused",
+        ));
+    }
+    if version != 0 && version < SCHEMA_VERSION {
+        return Err(invalid(
+            "projection schema is of an earlier Layrs, and nothing was changed: publish the work \
+             of this partial checkout with the Layrs that made it, then make a new one with this \
+             Layrs",
         ));
     }
     Ok(())
@@ -192,17 +125,12 @@ pub(super) fn require_known_schema(c: &Connection) -> Result<()> {
 /// Success does not validate bootstrap/history, selection, foreign keys, or
 /// readiness; every caller still needs its complete validator.
 pub(super) fn validate_schema_identity(c: &Connection, marker: &format::Marker) -> Result<()> {
-    let version: u32 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    require_known_schema(c)?;
     let reference = Connection::open_in_memory()?;
-    reference.execute_batch(SQL)?;
-    reference.execute_batch(selection::SQL)?;
-    if marker.shared.is_some() {
-        reference.execute_batch(retention::SQL)?;
-    }
-    let expected = if marker.shared.is_some() { 7 } else { 6 };
-    if version != expected || schema(c)? != schema(&reference)? {
+    create_schema(&reference, marker.shared.is_some())?;
+    if schema(c)? != schema(&reference)? {
         return Err(invalid(
-            "projection schema mismatch; explicit migration required",
+            "projection schema mismatch: the private database is incomplete or altered",
         ));
     }
     let length: u64 = c.query_row(
@@ -252,31 +180,9 @@ pub(super) fn initialize(
     if digest(0, None, &initial_bytes) != marker.initial_snapshot_digest {
         return Err(invalid("bootstrap initial snapshot differs from FORMAT"));
     }
-    if !schema(c)?.is_empty() {
-        if marker.shared.is_none() {
-            migrate(c)?;
-        }
-        validate(c, marker)?;
-        let state = current(c)?;
-        if state.generation != 0 || state.snapshot != *initial {
-            return Err(invalid(
-                "bootstrap already has a different projection state",
-            ));
-        }
-        if selection::current(c)? != *selection {
-            return Err(invalid("bootstrap selection differs"));
-        }
-        return Ok(());
-    }
     c.execute_batch("PRAGMA journal_mode=DELETE;")?;
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute_batch(SQL)?;
-    tx.execute_batch(selection::SQL)?;
-    tx.execute_batch("PRAGMA user_version=6;")?;
-    if marker.shared.is_some() {
-        tx.execute_batch(retention::SQL)?;
-        tx.execute_batch("PRAGMA user_version=7;")?;
-    }
+    create_schema(&tx, marker.shared.is_some())?;
     tx.execute(
         "INSERT INTO projection_meta VALUES(1,?1)",
         [marker.bytes()?],

@@ -276,60 +276,6 @@ fn selective_rebase_preserves_excluded_entries_and_never_requires_their_bytes() 
 }
 
 #[test]
-fn schema_five_migration_preserves_pending_request_captures_and_snapshot_bytes() {
-    let (f, store) = super::capture::ready(false);
-    fs::write(f.0.join("a.txt"), b"pending durable").unwrap();
-    let capture = store.capture_patch(1).unwrap();
-    let pending = store
-        .begin_publication(capture.sequence, 1, br#"{"request":"keep-exact"}"#)
-        .unwrap();
-    let state = store.state().unwrap();
-    drop(store);
-    let path = f.0.join(".layrs/metadata/projection.sqlite3");
-    let db = rusqlite::Connection::open(&path).unwrap();
-    let snapshot_bytes: Vec<u8> = db
-        .query_row(
-            "SELECT payload FROM projection_snapshots WHERE generation=1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    db.execute_batch("DROP TABLE projection_selections; PRAGMA user_version=5;")
-        .unwrap();
-    drop(db);
-    let reopened = ProjectionStore::open(&f.0).unwrap();
-    assert_eq!(reopened.state().unwrap(), state);
-    assert_eq!(reopened.selection().unwrap(), ProjectionSelection::All);
-    assert_eq!(reopened.pending_publication().unwrap(), Some(pending));
-    assert_eq!(reopened.captured_patch(capture.sequence).unwrap(), capture);
-    let mut db = rusqlite::Connection::open(&path).unwrap();
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-            .unwrap(),
-        6
-    );
-    assert!(database::migrate_legacy(&mut db).is_err());
-    assert_eq!(
-        db.query_row(
-            "SELECT payload FROM projection_snapshots WHERE generation=1",
-            [],
-            |r| r.get::<_, Vec<u8>>(0)
-        )
-        .unwrap(),
-        snapshot_bytes
-    );
-    // Exact old schema fingerprint differs; every old open/mutation rejects6.
-    let old = rusqlite::Connection::open_in_memory().unwrap();
-    old.execute_batch(database::SQL).unwrap();
-    assert_eq!(
-        old.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-            .unwrap(),
-        5
-    );
-    reopened.fsck().unwrap();
-}
-
-#[test]
 fn metadata_only_expansion_is_generation_bound_and_does_not_fabricate_absence() {
     let (_f, store) = ready();
     let before = store.state().unwrap();
@@ -356,37 +302,6 @@ fn metadata_only_expansion_is_generation_bound_and_does_not_fabricate_absence() 
                 "stale selection-only request"
             ))
             .is_err()
-    );
-}
-
-#[test]
-fn failed_selection_migration_rolls_back_schema_and_retries() {
-    let mut db = rusqlite::Connection::open_in_memory().unwrap();
-    db.execute_batch(database::SQL).unwrap();
-    let pages: u64 = db.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
-    db.pragma_update(None, "max_page_count", pages).unwrap();
-    assert!(database::migrate(&mut db).is_err());
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-            .unwrap(),
-        5
-    );
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name='projection_selections'",
-            [],
-            |r| r.get::<_, u32>(0)
-        )
-        .unwrap(),
-        0
-    );
-    db.pragma_update(None, "max_page_count", pages + 100)
-        .unwrap();
-    database::migrate(&mut db).unwrap();
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-            .unwrap(),
-        6
     );
 }
 

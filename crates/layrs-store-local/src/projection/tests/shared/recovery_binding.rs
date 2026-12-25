@@ -1,15 +1,5 @@
+//! A recovery acts only on the exact checkout, database and family inspected.
 use super::*;
-
-struct MarkerStop;
-impl CreationFaults for MarkerStop {
-    fn check(&self, point: CreationPoint) -> io::Result<()> {
-        if point == CreationPoint::MarkerDurable {
-            Err(io::Error::other("marker durable"))
-        } else {
-            Ok(())
-        }
-    }
-}
 
 fn reject_all(handle: &ProjectionRecovery) {
     assert!(handle.recover_databases().is_err());
@@ -61,7 +51,7 @@ fn inspected_binding_refuses_independently_valid_replacement_even_with_same_logi
                     id.clone(),
                     hydration().0,
                     ProjectionSelection::All,
-                    &MarkerStop
+                    &StopAtMarker
                 )
                 .is_err()
         );
@@ -70,18 +60,18 @@ fn inspected_binding_refuses_independently_valid_replacement_even_with_same_logi
         assert_eq!(a_binding.identity == b.binding.identity, same_ids);
         assert_ne!(a_binding.checkout_identity, b.binding.checkout_identity);
         let db = b_family.member_metadata(&id).join("projection.sqlite3");
-        r2::kill_spilled_writer(&db, "owner", &f.0.join("ready"));
+        hot_journal::kill_spilled_writer(&db, "owner", &f.0.join("ready"));
         let before = fs::read(&db).unwrap();
         assert!(ProjectionStore::open_bound_recovery(&root, &a_binding).is_err());
         assert!(ProjectionStore::recover_databases(&root, &a_binding).is_err());
         assert!(ProjectionStore::resume_initialization(&root, &a_binding).is_err());
-        r2::assert_unchanged_database(&fs::read(&db).unwrap(), &before);
+        assert_unchanged_database(&fs::read(&db).unwrap(), &before);
         // Even the correct identity cannot prove an ordinary backend through
         // a hot shared private database. Preserve the interrupted replacement.
         let journal = PathBuf::from(format!("{}-journal", db.display()));
         let journal_before = fs::read(&journal).unwrap();
         assert!(ProjectionStore::recover_databases(&root, &b.binding).is_err());
-        r2::assert_unchanged_database(&fs::read(&db).unwrap(), &before);
+        assert_unchanged_database(&fs::read(&db).unwrap(), &before);
         assert_eq!(fs::read(&journal).unwrap(), journal_before);
         assert_eq!(
             fs::read(retained.join("user-data")).unwrap(),
@@ -91,26 +81,7 @@ fn inspected_binding_refuses_independently_valid_replacement_even_with_same_logi
 }
 
 #[test]
-fn nonshared_ordinary_hot_private_retains_explicit_recovery() {
-    let f = Fixture::new();
-    let store = ProjectionStore::create(&f.0, identity(), snapshot()).unwrap();
-    let db = f.0.join(".layrs/metadata/projection.sqlite3");
-    r2::kill_spilled_writer(&db, "nonshared-owner", &f.0.join("ready"));
-    let before = fs::read(&db).unwrap();
-    let inspection = ProjectionStore::inspect_recovery(&f.0).unwrap();
-    assert!(!inspection.shared);
-    assert_eq!(
-        inspection.recovery,
-        vec![ProjectionRecoveryReason::WorktreeRollback]
-    );
-    r2::assert_unchanged_database(&fs::read(&db).unwrap(), &before);
-    let recovered = ProjectionStore::recover_databases(&f.0, &inspection.binding).unwrap();
-    assert!(recovered.recovery.is_empty());
-    store.fsck().unwrap();
-}
-
-#[test]
-fn retained_handle_refuses_legacy_database_replacement_with_identical_sql_bytes() {
+fn retained_handle_refuses_a_replaced_database_with_identical_sql_bytes() {
     let f = Fixture::new();
     let store = ProjectionStore::create(&f.0, identity(), snapshot()).unwrap();
     let inspected = ProjectionStore::inspect_recovery(&f.0).unwrap();
@@ -131,7 +102,7 @@ fn retained_handle_refuses_legacy_database_replacement_with_identical_sql_bytes(
     let before = fs::read(&db).unwrap();
     reject_all(&handle);
     assert!(ProjectionStore::recover_databases(store.checkout_root(), &inspected.binding).is_err());
-    r2::assert_unchanged_database(&fs::read(&db).unwrap(), &before);
+    assert_unchanged_database(&fs::read(&db).unwrap(), &before);
 }
 
 #[test]
@@ -173,134 +144,17 @@ fn retained_handle_refuses_valid_family_marker_drift_before_hot_catalog_rollback
         before.binding.family_marker_digest,
         replacement.binding.family_marker_digest
     );
-    r2::kill_spilled_writer(&catalog, "catalog", &f.0.join("ready"));
+    hot_journal::kill_spilled_writer(&catalog, "catalog", &f.0.join("ready"));
     let spilled = fs::read(&catalog).unwrap();
     reject_all(&handle);
     assert!(ProjectionStore::recover_databases(store.checkout_root(), &before.binding).is_err());
-    r2::assert_unchanged_database(&fs::read(&catalog).unwrap(), &spilled);
-    // Since b52b95a no binding grants hot family-catalog rollback: an unreadable
-    // catalog cannot establish its recovery contract. The valid replacement
-    // binding is refused too, and the spilled catalog stays byte-identical.
+    assert_unchanged_database(&fs::read(&catalog).unwrap(), &spilled);
+    // No binding grants the rollback of a hot family catalog: an unreadable
+    // catalog cannot establish its recovery contract.
     let error = ProjectionStore::recover_databases(store.checkout_root(), &replacement.binding)
         .unwrap_err();
     assert!(database::readonly_rollback(&error), "{error}");
-    r2::assert_unchanged_database(&fs::read(&catalog).unwrap(), &spilled);
-}
-
-fn assert_schema5_fixture(db: &Path) {
-    let c = database::connect(db, false).unwrap();
-    let version: u32 = c
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(version, 5);
-    let selections: bool = c
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='projection_selections')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(!selections, "recovery must not create the selection table");
-    let reference = rusqlite::Connection::open_in_memory().unwrap();
-    reference.execute_batch(database::SQL).unwrap();
-    assert!(
-        database::schema(&c).unwrap() == database::schema(&reference).unwrap(),
-        "fixture must have the exact historical schema-5 fingerprint"
-    );
-}
-
-fn make_schema5_fixture(db: &Path, shared: bool) {
-    let mut c = database::connect(db, true).unwrap();
-    let tx = c.transaction().unwrap();
-    tx.execute_batch("DROP TABLE projection_selections;")
-        .unwrap();
-    if shared {
-        // Also exercise refusal of an unsupported legacy private schema behind
-        // a format-4 locator. Remove the empty draft-7 tables, so this really
-        // is schema 5 rather than just an inconsistent user_version label.
-        tx.execute_batch(
-            "DROP TABLE projection_content;
-            DROP TABLE projection_claims;
-            DROP TABLE projection_budgets;
-            DROP TABLE projection_prejournal;
-            DROP TABLE projection_preparations;
-            DROP TABLE projection_observations;
-            DROP TABLE projection_imports;
-            DROP TABLE projection_conversion;",
-        )
-        .unwrap();
-    }
-    tx.execute_batch("PRAGMA user_version=5;").unwrap();
-    tx.commit().unwrap();
-    drop(c);
-    assert_schema5_fixture(db);
-}
-
-#[test]
-fn every_recovery_entry_refuses_schema5_without_writes_or_migration() {
-    for shared in [false, true] {
-        let f = Fixture::new();
-        let store = if shared {
-            let family = family(&f);
-            member(&f, &family, "a", false)
-        } else {
-            ProjectionStore::create(&f.0, identity(), snapshot()).unwrap()
-        };
-        let root = store.checkout_root();
-        let inspected = ProjectionStore::inspect_recovery(root).unwrap();
-        let handle = ProjectionStore::open_bound_recovery(root, &inspected.binding).unwrap();
-        let db = store.marker.metadata_path(root).join("projection.sqlite3");
-        make_schema5_fixture(&db, shared);
-        let before = fs::read(&db).unwrap();
-        reject_all(&handle);
-        assert!(ProjectionStore::inspect_recovery(root).is_err());
-        assert!(ProjectionStore::open_for_recovery(root).is_err());
-        assert!(ProjectionStore::open_bound_recovery(root, &inspected.binding).is_err());
-        assert!(ProjectionStore::recover_databases(root, &inspected.binding).is_err());
-        assert!(ProjectionStore::resume_initialization(root, &inspected.binding).is_err());
-        assert!(ProjectionStore::resume_installation(root).is_err());
-        assert!(ProjectionStore::resume_namespace(root).is_err());
-        assert!(ProjectionStore::resume_refresh(root).is_err());
-        assert!(ProjectionStore::resume_restore(root).is_err());
-        assert!(ProjectionStore::resume_rebase(root).is_err());
-        assert!(store.cancel_shared_reservation().is_err());
-        assert_schema5_fixture(&db);
-        r2::assert_unchanged_database(&fs::read(&db).unwrap(), &before);
-    }
-
-    // Discriminating positive control: ordinary open would migrate this exact
-    // historical schema. Create its own correctly bound root, never copy a DB
-    // or FORMAT from the negative fixtures to manufacture another identity.
-    let control = Fixture::new();
-    let store = ProjectionStore::create(&control.0, identity(), snapshot()).unwrap();
-    let db = store
-        .marker
-        .metadata_path(&control.0)
-        .join("projection.sqlite3");
-    make_schema5_fixture(&db, false);
-    let before = fs::read(&db).unwrap();
-    let migrated = ProjectionStore::open(&control.0).unwrap();
-    assert_eq!(migrated.identity(), store.identity());
-    assert_eq!(migrated.state().unwrap().snapshot, snapshot());
-    let c = database::connect(&db, false).unwrap();
-    assert_eq!(
-        c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-            .unwrap(),
-        6
-    );
-    assert!(
-        c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='projection_selections')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap()
-    );
-    drop(c);
-    assert!(
-        fs::read(&db).unwrap() != before,
-        "positive control must actually migrate"
-    );
+    assert_unchanged_database(&fs::read(&catalog).unwrap(), &spilled);
 }
 
 #[test]
@@ -351,4 +205,74 @@ fn recovery_binding_has_strict_canonical_digest_and_native_identity_bounds() {
     let mut json = serde_json::to_value(&expected).unwrap();
     json["unexpected"] = serde_json::Value::Bool(true);
     assert!(serde_json::from_value::<RecoveryBinding>(json).is_err());
+}
+
+#[test]
+fn conversion_eligibility_reports_pending_filesystem_and_publication_without_mutation() {
+    let (f, store) = super::super::capture::ready(false);
+    let clean = ProjectionStore::inspect_recovery(&f.0).unwrap();
+    assert!(clean.conversion_eligible);
+    fs::write(f.0.join("a.txt"), b"accepted").unwrap();
+    let capture = store.capture_patch(1).unwrap();
+    store
+        .begin_publication(capture.sequence, 1, br#"{"request":"pending"}"#)
+        .unwrap();
+    let db = f.0.join(".layrs/metadata/projection.sqlite3");
+    let before = fs::read(&db).unwrap();
+    let inspection = ProjectionStore::inspect_recovery(&f.0).unwrap();
+    assert_eq!(
+        inspection.recovery,
+        vec![ProjectionRecoveryReason::Publication]
+    );
+    assert_eq!(
+        inspection.conversion_blocker.as_deref(),
+        Some("pending_publication")
+    );
+    assert!(!inspection.conversion_eligible);
+    assert_unchanged_database(&fs::read(&db).unwrap(), &before);
+
+    let (g, second) = super::super::capture::ready(false);
+    fs::write(g.0.join("a.txt"), b"capture").unwrap();
+    let capture = second.capture_patch(1).unwrap();
+    fs::write(g.0.join("a.txt"), b"preimage").unwrap();
+    let preview = second
+        .preview_restore(
+            1,
+            &RestoreSource::Capture {
+                sequence: capture.sequence,
+                paths: vec![RepoPath::parse("a.txt").unwrap()],
+            },
+        )
+        .unwrap();
+    assert!(
+        second
+            .apply_restore_with_faults(&preview, &StopRestore)
+            .is_err()
+    );
+    let db = g.0.join(".layrs/metadata/projection.sqlite3");
+    let before = fs::read(&db).unwrap();
+    let inspection = ProjectionStore::inspect_recovery(&g.0).unwrap();
+    assert_eq!(
+        inspection.recovery,
+        vec![ProjectionRecoveryReason::FilesystemOperation]
+    );
+    assert_eq!(
+        inspection.conversion_blocker.as_deref(),
+        Some("pending_filesystem_operation")
+    );
+    assert!(!inspection.conversion_eligible);
+    assert_unchanged_database(&fs::read(&db).unwrap(), &before);
+}
+
+#[cfg(windows)]
+#[test]
+fn discovery_accepts_case_alias_only_for_the_same_pinned_checkout() {
+    let f = Fixture::new();
+    let family = family(&f);
+    let store = member(&f, &family, "case-root", false);
+    let alias = store.checkout_root().to_string_lossy().to_uppercase();
+    assert_eq!(
+        ProjectionStore::inspect_recovery(&alias).unwrap(),
+        ProjectionStore::inspect_recovery(store.checkout_root()).unwrap()
+    );
 }

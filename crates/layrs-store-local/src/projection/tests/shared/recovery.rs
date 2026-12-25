@@ -308,22 +308,8 @@ fn abandoning_unready_conversion_keeps_physical_data_and_unblocks_other_family_g
 }
 
 #[test]
-fn conversion_reader_refuses_old_schema_without_sql_write_and_bootstrap_can_resume() {
+fn an_unregistered_bootstrap_can_resume() {
     let f = Fixture::new();
-    let root = f.0.join("legacy");
-    fs::create_dir(&root).unwrap();
-    let store = ProjectionStore::create(&root, identity(), snapshot()).unwrap();
-    let c = database::connect(&root.join(".layrs/metadata/projection.sqlite3"), true).unwrap();
-    c.execute_batch("PRAGMA user_version=5;").unwrap();
-    drop(c);
-    let before = fs::read(root.join(".layrs/metadata/projection.sqlite3")).unwrap();
-    assert!(ProjectionStore::open_conversion_source(&root).is_err());
-    assert!(ProjectionStore::open_for_recovery(&root).is_err());
-    assert_eq!(
-        fs::read(root.join(".layrs/metadata/projection.sqlite3")).unwrap(),
-        before
-    );
-    drop(store);
     let family = family(&f);
     let store = member(&f, &family, "bootstrap", false);
     {

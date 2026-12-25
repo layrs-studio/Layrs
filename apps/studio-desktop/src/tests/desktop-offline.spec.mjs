@@ -11,6 +11,8 @@ async function open(page, view = "files", scenario = {}) {
 }
 async function paths(page, value = "chosen.txt") { await page.getByLabel("Chemins à vérifier", { exact: true }).fill(value); }
 
+const refusal = "projection schema is of an earlier Layrs, and nothing was changed: publish the work of this partial checkout with the Layrs that made it, then make a new one with this Layrs";
+
 test("opening surfaces only reads; local availability preserves independent states", async ({ page }) => {
   await open(page);
   expect(await localCalls(page)).toEqual([]);
@@ -167,7 +169,6 @@ test("already shared copy does not offer the unqualified new Worktree backend", 
 });
 
 test("unsupported conversion source never invokes ordinary status, including explicit reinspection", async ({ page }) => {
-  const refusal = "source-preserving conversion supports private schema6 only; no automatic source migration";
   await open(page, "worktrees", { shared: false, inspectionError: refusal, forbidOrdinaryStatus: true });
   await expect(page.getByText(refusal, { exact: true })).toBeVisible();
   await page.getByLabel("Dossier du stockage partagé", { exact: true }).fill("C:/family");
@@ -190,7 +191,6 @@ test("malformed conversion inspection fails closed without opening ordinary stat
 });
 
 test("following a conversion refusal into Diagnostic stays read-only across reinspection, reload and sidebar navigation", async ({ page }) => {
-  const refusal = "source-preserving conversion supports private schema6 only; no automatic source migration";
   await open(page, "worktrees", { shared: false, inspectionError: refusal, forbidOrdinaryStatus: true });
   await expect(page.getByText(refusal, { exact: true })).toBeVisible();
   await page.getByRole("link", { name: "Consulter le diagnostic et les reprises", exact: true }).click();
@@ -484,8 +484,8 @@ for (const destination of ["worktreeId", "storeId", "missing"]) test(`Remote Res
   expect(await networkCalls(page)).toEqual(networkBefore);
 });
 
-for (const invalid of ["legacy", "failed", "malformed", "binding"]) test(`refused inspection blocks actual clicks on all current-dossier recovery buttons (${invalid})`, async ({ page }) => {
-  const inspectionError = invalid === "legacy" ? "schema5 source cannot open without migration" : "inspection I/O failure";
+for (const invalid of ["schema", "failed", "malformed", "binding"]) test(`refused inspection blocks actual clicks on all current-dossier recovery buttons (${invalid})`, async ({ page }) => {
+  const inspectionError = invalid === "schema" ? refusal : "inspection I/O failure";
   await installDesktop(page, { projection: true, offline: { ...(invalid === "malformed" ? { invalidInspection: true } : invalid === "binding" ? { invalidBinding: true } : { inspectionError }), forbidOrdinaryStatus: true } });
   await page.goto(route(first, "health"));
   await expect(page.getByText(["malformed", "binding"].includes(invalid) ? "Inspection locale invalide. Le dossier reste fermé." : inspectionError, { exact: true })).toBeVisible();

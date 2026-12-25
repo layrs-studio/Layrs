@@ -131,7 +131,7 @@ pub(in crate::projection::format) fn verify_binding(
     Ok(())
 }
 
-/// No migration, implicit SQLite rollback, or claim settlement. Validate SQL
+/// No implicit SQLite rollback or claim settlement. Validate SQL
 /// readonly under the SAME exclusive owner lock before obtaining a writer.
 pub(in crate::projection) fn access(
     store: &ProjectionStore,

@@ -12,7 +12,7 @@ The formats, bounds and rules are in the
 | Ordinary native Worktrees | Shared immutable Store, separate checkout roots and private active Operations and Views. |
 | Partial selection and format-4 offline storage | Format-3 conversion is explicit and keeps the source. |
 | Complete-Store VFS Worktrees | Windows, local NTFS. Recovery of a file both changed and not fully present is not qualified, nor is a power loss. |
-| Partial checkout through placeholders | Does not exist. The command `layrs partial provider status` is retired, and a private database written by a newer schema is refused. |
+| Partial checkout through placeholders | Does not exist. The command `layrs partial provider status` is retired, and a private database it wrote is refused. |
 
 ## Example inputs and credential entry
 
@@ -282,8 +282,9 @@ SQLite rollback journal is reported separately from a pending application
 operation. Its explicit database recovery action repairs only that database
 condition; any remaining installation, restore or publication still needs its
 own action. An interrupted ordinary shared bootstrap can be resumed explicitly
-from its recorded initial snapshot and selection. Unsupported legacy schemas
-are refused without automatic migration by this diagnostic path.
+from its recorded initial snapshot and selection. The private
+schema of another Layrs is refused, here as everywhere, and nothing is changed:
+publish the work with the Layrs that made the checkout, then make a new one.
 
 Recovery requests carry the inspected checkout, database and marker bindings.
 If the path now names another valid checkout, native recovery refuses before
@@ -291,8 +292,7 @@ changing it; inspect the intended checkout again before choosing an action.
 The dedicated database rollback and ordinary-bootstrap actions currently exist
 in Desktop only. CLI application-resume commands inspect read-only immediately
 before their explicit action; they do not offer separate database/bootstrap
-recovery commands. Ordinary Files browsing still uses the ordinary Store opener
-and its supported migration behavior.
+recovery commands. Ordinary Files browsing still uses the ordinary Store opener.
 
 For an interrupted conversion, retain both roots and choose one of these paths:
 

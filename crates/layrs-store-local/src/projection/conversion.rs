@@ -63,9 +63,7 @@ fn receipt(
     access: &format::Access,
     destination: ProjectionIdentity,
 ) -> Result<ConversionReceipt> {
-    if source.marker.shared.is_some() {
-        return Err(invalid("conversion currently accepts format3 sources only"));
-    }
+    require_unshared(source)?;
     database::require_mutable(&access.connection)?;
     let state = database::current(&access.connection)?;
     let scan = capture::scan::scan(source, &access.connection, &state.snapshot, false)?;
@@ -179,21 +177,10 @@ pub(super) fn provenance(
     Ok(Some(value))
 }
 
-fn require_conversion_source_schema(store: &ProjectionStore) -> Result<()> {
+fn require_unshared(store: &ProjectionStore) -> Result<()> {
     if store.marker.shared.is_some() {
-        return Err(invalid("conversion requires format3 source"));
-    }
-    let c = database::connect(
-        &store
-            .marker
-            .metadata_path(&store.root)
-            .join("projection.sqlite3"),
-        false,
-    )?;
-    let version: u32 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != 6 {
         return Err(invalid(
-            "source-preserving conversion supports private schema6 only; no automatic source migration",
+            "conversion requires a partial checkout outside any family",
         ));
     }
     Ok(())
@@ -240,13 +227,13 @@ pub(super) fn imported_publication_record(
 }
 
 impl ProjectionStore {
-    /// Read-only conversion entry point. Ordinary `open` may migrate older
-    /// format3 databases; conversion must explicitly refuse those sources first.
+    /// Read-only: a checkout that a conversion accepts is outside any family and
+    /// has nothing pending.
     pub fn open_conversion_source(checkout_root: impl AsRef<Path>) -> Result<Self> {
         let root = std::path::absolute(checkout_root)?;
         let marker = format::read_marker(&root)?;
         let store = Self { root, marker };
-        require_conversion_source_schema(&store)?;
+        require_unshared(&store)?;
         let access = format::access(&store, SessionMode::Shared)?;
         access.run(|access: &mut format::Access| -> Result<()> {
             database::require_mutable(&access.connection)?;
@@ -293,7 +280,6 @@ impl ProjectionStore {
         worktree_id: WorktreeId,
         faults: &dyn ConversionFaults,
     ) -> Result<(ProjectionStore, ConversionReceipt)> {
-        require_conversion_source_schema(self)?;
         let destination = std::path::absolute(destination)?;
         if destination.starts_with(&self.root)
             || self.root.starts_with(&destination)
@@ -338,7 +324,6 @@ impl ProjectionStore {
         &self,
         destination: impl AsRef<Path>,
     ) -> Result<(ProjectionStore, ConversionReceipt)> {
-        require_conversion_source_schema(self)?;
         let root = std::path::absolute(destination)?;
         let marker = format::read_marker(&root)?;
         if marker.shared.is_none() || marker.import_digest.is_none() {
@@ -382,12 +367,16 @@ fn convert(
     let pin = super::file::DatabasePin::open(&metadata_path.join("projection.sqlite3"))?;
     let boundaries = format::preliminary_pins(&target.root, &target.marker, &metadata, &pin)?;
     let read = database::connect(&metadata_path.join("projection.sqlite3"), false)?;
-    let read_version: u32 = read.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    // SQLite backup may have completed before the private identity/import
-    // transaction. That exact source schema6 remains a recoverable copy.
+    // An interruption between the SQLite backup and the transaction that gives
+    // the copy its own identity leaves an exact copy of the source: resumable.
+    let source_copy: bool = read.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projection_meta WHERE identity=?1)",
+        [source.marker.bytes()?],
+        |r| r.get(0),
+    )?;
     database::validate(
         &read,
-        if read_version == 6 {
+        if source_copy {
             &source.marker
         } else {
             &target.marker
@@ -396,12 +385,11 @@ fn convert(
     drop(read);
     boundaries.verify(&target.root, &target.marker)?;
     let mut c = database::connect(&metadata_path.join("projection.sqlite3"), true)?;
-    let version: u32 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let copied = version == 7
+    let imported = !source_copy
         && c.query_row("SELECT EXISTS(SELECT 1 FROM projection_imports)", [], |r| {
             r.get::<_, bool>(0)
         })?;
-    if !copied {
+    if !imported {
         rusqlite::backup::Backup::new(&source_access.connection, &mut c)?.run_to_completion(
             128,
             Duration::from_millis(1),
@@ -409,7 +397,6 @@ fn convert(
         )?;
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(retention::SQL)?;
-        tx.execute_batch("PRAGMA user_version=7;")?;
         tx.execute(
             "UPDATE projection_meta SET identity=?1 WHERE singleton=1",
             [target.marker.bytes()?],
@@ -444,7 +431,7 @@ fn convert(
         return Ok((ProjectionStore::open(&target.root)?, proof));
     }
     faults.check(ConversionPoint::DatabaseCopied)?;
-    let mut q=source_access.connection.prepare("SELECT file_id,length(bytes) FROM projection_capture_files UNION ALL SELECT file_id,SUM(length(bytes)) FROM projection_capture_chunks GROUP BY file_id ORDER BY file_id")?;
+    let mut q=source_access.connection.prepare("SELECT file_id,SUM(length(bytes)) FROM projection_capture_chunks GROUP BY file_id ORDER BY file_id")?;
     let stored = q
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -574,7 +561,6 @@ fn convert(
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // Destination-only temporary duplicate bytes; original source is untouched.
     tx.execute("DELETE FROM projection_capture_chunks", [])?;
-    tx.execute("DELETE FROM projection_capture_files", [])?;
     tx.execute(
         "UPDATE projection_conversion SET ready=1 WHERE singleton=1",
         [],
@@ -673,45 +659,38 @@ impl PartialStoreFamily {
         database::validate(&read, &marker)?;
         drop(read);
         let mut c = database::connect(&binding.metadata_path.join("projection.sqlite3"), true)?;
-        let version: u32 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if matches!(version, 7 | 8) {
-            database::validate(&c, &marker)?;
-            let imported: bool =
-                c.query_row("SELECT EXISTS(SELECT 1 FROM projection_imports)", [], |r| {
-                    r.get(0)
-                })?;
-            let limit = if imported {
-                provenance(&c, &target)?
-                    .ok_or_else(|| invalid("missing import proof"))?
-                    .imported_capture_count
-            } else {
-                if database::current(&c)?.generation != 0 || c.query_row("SELECT EXISTS(SELECT 1 FROM projection_claims) OR EXISTS(SELECT 1 FROM projection_preparations) OR EXISTS(SELECT 1 FROM projection_budgets) OR EXISTS(SELECT 1 FROM projection_prejournal) OR EXISTS(SELECT 1 FROM projection_publications)",[],|r|r.get::<_,bool>(0))? {
-                    return Err(invalid("bootstrap contains accepted dependencies; retained"));
-                }
-                0
-            };
-            let max: u64 = c.query_row(
-                "SELECT COALESCE(MAX(sequence),0) FROM projection_captures",
-                [],
-                |r| r.get(0),
-            )?;
-            if max > limit {
-                return Err(invalid("destination has new local captures; retained"));
-            }
-            let ready: bool = c.query_row(
-                "SELECT COALESCE((SELECT ready FROM projection_conversion WHERE singleton=1),0)",
-                [],
-                |r| r.get(0),
-            )?;
-            if ready {
-                return Err(invalid("destination acceptance committed; resume instead"));
-            }
-            database::require_mutable(&c)?;
+        database::validate(&c, &marker)?;
+        let imported: bool =
+            c.query_row("SELECT EXISTS(SELECT 1 FROM projection_imports)", [], |r| {
+                r.get(0)
+            })?;
+        let limit = if imported {
+            provenance(&c, &target)?
+                .ok_or_else(|| invalid("missing import proof"))?
+                .imported_capture_count
         } else {
-            return Err(invalid(
-                "unverified interrupted private database; retention preserved, restore its backup before recovery",
-            ));
+            if database::current(&c)?.generation != 0 || c.query_row("SELECT EXISTS(SELECT 1 FROM projection_claims) OR EXISTS(SELECT 1 FROM projection_preparations) OR EXISTS(SELECT 1 FROM projection_budgets) OR EXISTS(SELECT 1 FROM projection_prejournal) OR EXISTS(SELECT 1 FROM projection_publications)",[],|r|r.get::<_,bool>(0))? {
+                return Err(invalid("bootstrap contains accepted dependencies; retained"));
+            }
+            0
+        };
+        let max: u64 = c.query_row(
+            "SELECT COALESCE(MAX(sequence),0) FROM projection_captures",
+            [],
+            |r| r.get(0),
+        )?;
+        if max > limit {
+            return Err(invalid("destination has new local captures; retained"));
         }
+        let ready: bool = c.query_row(
+            "SELECT COALESCE((SELECT ready FROM projection_conversion WHERE singleton=1),0)",
+            [],
+            |r| r.get(0),
+        )?;
+        if ready {
+            return Err(invalid("destination acceptance committed; resume instead"));
+        }
+        database::require_mutable(&c)?;
         let catalog = lease.catalog(false)?;
         let mut q = catalog
             .connection

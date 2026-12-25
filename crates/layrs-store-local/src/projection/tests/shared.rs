@@ -1,15 +1,48 @@
 use super::*;
-mod newer_schema;
-mod r2;
-mod r3;
-mod r4;
+mod hot_journal;
+mod interrupted_creation;
+mod other_schema;
 mod recovery;
+mod recovery_binding;
+mod reservations;
+mod restore_destination;
+mod retained_content;
 mod validation_seams;
 use layrs_core::projection::{
     AvailabilityRequest, OfflineOperation, ProjectionSelection, ProjectionVersion,
 };
 use std::io::Write;
 
+fn assert_unchanged_database(actual: &[u8], expected: &[u8]) {
+    assert!(
+        actual == expected,
+        "database bytes changed: expected {} bytes / {}, actual {} bytes / {}",
+        expected.len(),
+        blake3::hash(expected),
+        actual.len(),
+        blake3::hash(actual)
+    );
+}
+struct StopAtMarker;
+impl CreationFaults for StopAtMarker {
+    fn check(&self, point: CreationPoint) -> io::Result<()> {
+        if point == CreationPoint::MarkerDurable {
+            Err(io::Error::other("marker durable"))
+        } else {
+            Ok(())
+        }
+    }
+}
+struct StopRestore;
+impl RestoreFaults for StopRestore {
+    fn check(&self, p: RestorePoint) -> io::Result<()> {
+        if p == RestorePoint::JournalDurable {
+            Err(io::Error::other("journal durable"))
+        } else {
+            Ok(())
+        }
+    }
+}
 fn family(f: &Fixture) -> PartialStoreFamily {
     let root = f.0.join("family");
     fs::create_dir(&root).unwrap();
@@ -285,6 +318,7 @@ fn conversion_preserves_source_and_exact_import_boundary_with_fresh_first_captur
         let source = ProjectionStore::create(&source_root, identity(), before).unwrap();
         source.install_projection(0, &after, &mut provide).unwrap();
         fs::write(source_root.join("a.txt"), b"unpublished original").unwrap();
+        fs::write(source_root.join("nested/b.txt"), b"").unwrap();
         let original = source.capture_patch(1).unwrap();
         let source_db = fs::read(source_root.join(".layrs/metadata/projection.sqlite3")).unwrap();
         let source_marker = fs::read(source_root.join(".layrs/FORMAT")).unwrap();
@@ -329,6 +363,11 @@ fn conversion_preserves_source_and_exact_import_boundary_with_fresh_first_captur
             })
             .unwrap();
         assert_eq!(converted.captured_patch(1).unwrap(), original);
+        let mut emptied = Vec::new();
+        converted
+            .write_captured_file(1, &RepoPath::parse("nested/b.txt").unwrap(), &mut emptied)
+            .unwrap();
+        assert!(emptied.is_empty());
         assert!(converted.is_imported_capture(1).unwrap());
         assert!(
             converted
@@ -346,6 +385,34 @@ fn conversion_preserves_source_and_exact_import_boundary_with_fresh_first_captur
             source_db
         );
     }
+}
+#[test]
+fn conversion_resumes_from_an_exact_copy_that_has_not_its_own_identity_yet() {
+    let f = Fixture::new();
+    let family = family(&f);
+    let (source_root, destination) = (f.0.join("source"), f.0.join("destination"));
+    fs::create_dir(&source_root).unwrap();
+    fs::create_dir(&destination).unwrap();
+    let (before, after) = hydration();
+    let source = ProjectionStore::create(&source_root, identity(), before).unwrap();
+    source.install_projection(0, &after, &mut provide).unwrap();
+    let id = WorktreeId::parse("worktree:converted").unwrap();
+    let stop = ConversionStop(ConversionPoint::DestinationCreated);
+    assert!(
+        source
+            .convert_into_family_with_faults(&family, &destination, id.clone(), &stop)
+            .is_err()
+    );
+    // What a crash leaves between the copy and the transaction that adopts it.
+    fs::write(
+        family.member_metadata(&id).join("projection.sqlite3"),
+        fs::read(source_root.join(".layrs/metadata/projection.sqlite3")).unwrap(),
+    )
+    .unwrap();
+    assert!(ProjectionStore::open(&destination).is_err());
+    let (converted, _) = source.resume_conversion_into(&destination).unwrap();
+    assert_eq!(converted.identity().worktree_id, id);
+    converted.fsck().unwrap();
 }
 #[test]
 fn imported_terminal_receipt_retains_original_publication_identity() {
@@ -395,7 +462,7 @@ fn imported_terminal_receipt_retains_original_publication_identity() {
     );
 }
 #[test]
-fn legacy_marker_does_not_adopt_schema7_or_shared_locator() {
+fn a_checkout_alone_and_a_member_never_open_as_one_another() {
     let f = Fixture::new();
     let family = family(&f);
     let store = member(&f, &family, "a", true);
@@ -403,17 +470,20 @@ fn legacy_marker_does_not_adopt_schema7_or_shared_locator() {
     let marker: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(marker["formatVersion"], 4);
     assert_eq!(marker["minReaderVersion"], 4);
-    let legacy = f.0.join("legacy");
-    fs::create_dir(&legacy).unwrap();
-    let legacy = ProjectionStore::create(&legacy, identity(), snapshot()).unwrap();
-    let c = database::connect(
-        &legacy.root.join(".layrs/metadata/projection.sqlite3"),
-        true,
-    )
-    .unwrap();
-    c.execute_batch("PRAGMA user_version=7;").unwrap();
+    let alone = f.0.join("alone");
+    fs::create_dir(&alone).unwrap();
+    let alone = ProjectionStore::create(&alone, identity(), snapshot()).unwrap();
+    let c =
+        database::connect(&alone.root.join(".layrs/metadata/projection.sqlite3"), true).unwrap();
+    c.execute_batch(retention::SQL).unwrap();
     drop(c);
-    assert!(ProjectionStore::open(legacy.checkout_root()).is_err());
+    assert!(
+        ProjectionStore::open(alone.checkout_root())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("projection schema mismatch")
+    );
     assert!(!family.usage().unwrap().windows_power_loss_qualified);
 }
 
@@ -459,11 +529,11 @@ fn exact_metadata_resolver_preserves_versions_and_validates_family_binding() {
         *digest = "wrong".into();
     }
     assert!(store.version_metadata(&wrong).is_err());
-    let legacy = f.0.join("legacy");
-    fs::create_dir(&legacy).unwrap();
-    let legacy = ProjectionStore::create(&legacy, identity(), snapshot()).unwrap();
-    assert!(!legacy.is_shared());
-    assert!(legacy.shared_family().unwrap().is_none());
+    let alone = f.0.join("alone");
+    fs::create_dir(&alone).unwrap();
+    let alone = ProjectionStore::create(&alone, identity(), snapshot()).unwrap();
+    assert!(!alone.is_shared());
+    assert!(alone.shared_family().unwrap().is_none());
 }
 
 #[test]

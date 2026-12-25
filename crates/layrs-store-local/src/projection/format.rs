@@ -268,9 +268,10 @@ pub(super) fn open(root: &Path) -> Result<ProjectionStore> {
     let root = std::path::absolute(root)?;
     let marker = read_marker(&root)?;
     let result = ProjectionStore { root, marker };
-    // Upgrade the exact legacy schema under the store's exclusive lock before
-    // any shared reader validates the new schema.
-    access(&result, SessionMode::Exclusive)?.run(|_| Ok(()))?;
+    if result.marker.shared.is_some() {
+        // Exclusive access settles what an interrupted operation left reserved.
+        access(&result, SessionMode::Exclusive)?.run(|_| Ok(()))?;
+    }
     let current = result.state()?;
     validate_platform(&current.snapshot)?;
     Ok(result)
@@ -279,8 +280,7 @@ pub(super) fn open_for_recovery(root: &Path) -> Result<ProjectionStore> {
     let root = std::path::absolute(root)?;
     let marker = read_marker(&root)?;
     let result = ProjectionStore { root, marker };
-    // Discovery must not migrate, settle claims, or replay a SQLite/filesystem
-    // journal. In particular a hot rollback journal remains an explicit error.
+    // Discovery must not settle claims or replay a SQLite/filesystem journal. In particular a hot rollback journal remains an explicit error.
     let family = shared::for_store_discovery(&result)?;
     let path = result.marker.metadata_path(&result.root);
     let _lock = StoreLock::acquire_existing(&path.join("layrs.lock"), SessionMode::Shared)
@@ -421,20 +421,14 @@ pub(super) fn access(store: &ProjectionStore, mode: SessionMode) -> Result<Acces
         }
     }
     let read = database::connect(&metadata_path.join(DATABASE), false)?;
-    let version: u32 = read.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if marker.shared.is_some() || !(3..=5).contains(&version) {
-        database::validate(&read, &marker)?;
-    }
+    database::validate(&read, &marker)?;
     drop(read);
     boundaries.verify(&store.root, &marker)?;
     verify_boundaries(&store.root, &marker, &metadata, &database)?;
-    let mut connection = database::connect(
+    let connection = database::connect(
         &metadata_path.join(DATABASE),
         mode == SessionMode::Exclusive,
     )?;
-    if mode == SessionMode::Exclusive && marker.shared.is_none() {
-        database::migrate(&mut connection)?;
-    }
     database::validate(&connection, &marker)?;
     if marker.import_digest.is_some() {
         let ready: bool = connection.query_row(

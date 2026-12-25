@@ -717,7 +717,7 @@ fn partial_command(cli: &Cli, args: &[String]) -> Result<Rendered, CliError> {
     use layrs_store_local::projection::ProjectionStore;
     let root = cli.root()?;
     // Only explicit recovery commands inspect this binding. No normal opener
-    // may migrate or recover the checkout before the shared action receives it.
+    // may settle or recover the checkout before the shared action receives it.
     let recovery_binding = || {
         ProjectionStore::inspect_recovery(&root)
             .map(|inspection| inspection.binding)

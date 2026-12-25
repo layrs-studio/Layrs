@@ -1,5 +1,5 @@
-//! Format3 partial-checkout metadata. No incomplete object is admitted into the
-//! format2 SCM catalog. Selective hydration and local patches never authorize
+//! Partial-checkout metadata. No incomplete object is admitted into the catalog
+//! of a complete Store. Selective hydration and local patches never authorize
 //! network access or synthesize incomplete SCM Operations.
 mod capture;
 pub use capture::{
@@ -154,8 +154,7 @@ impl ProjectionStore {
         let marker = format::read_marker(&root)?;
         install::resume(&Self { root, marker })
     }
-    /// Fresh `.layrs` only. Existing complete stores require a separate explicit
-    /// migration; this method never converts or overwrites them.
+    /// Fresh `.layrs` only: never converts or overwrites an existing Store.
     pub fn create(
         checkout_root: impl AsRef<Path>,
         identity: ProjectionIdentity,
@@ -175,8 +174,8 @@ impl ProjectionStore {
         format::open(checkout_root.as_ref())
     }
     /// Read-only identity/schema inspection that permits pending operations.
-    /// Does not migrate, replay journals, settle retention, or recover SQLite.
-    /// Unsupported legacy schemas and unready conversions remain explicit errors.
+    /// Does not replay journals, settle retention, or recover SQLite. The schema
+    /// of another Layrs and an unready conversion are explicit errors.
     pub fn open_for_recovery(checkout_root: impl AsRef<Path>) -> Result<Self> {
         format::open_for_recovery(checkout_root.as_ref())
     }

@@ -40,17 +40,19 @@ fn history_is_paginated_and_fsck_checks_old_snapshots_and_captured_bytes() {
 }
 
 #[test]
-fn fsck_detects_unreferenced_corrupt_capture_blobs() {
+fn fsck_detects_unreferenced_corrupt_capture_chunks() {
     let fixture = Fixture::new();
     let store = ProjectionStore::create(&fixture.0, identity(), snapshot()).unwrap();
+    let chunk = layrs_core::scm::Chunk::new(b"different".to_vec()).unwrap();
     let access = format::access(&store, SessionMode::Exclusive).unwrap();
     access
         .connection
         .execute(
-            "INSERT INTO projection_capture_files VALUES(?1,?2)",
+            "INSERT INTO projection_capture_chunks VALUES(?1,0,?2,?3)",
             rusqlite::params![
                 FileId::from_bytes(b"expected").as_str(),
-                b"different".as_slice()
+                chunk.id().as_str(),
+                chunk.bytes()
             ],
         )
         .unwrap();

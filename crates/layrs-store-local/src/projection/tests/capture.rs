@@ -88,10 +88,9 @@ fn capture_atomic_commit_and_retry_keep_history_and_byte_references_together() {
         let db =
             rusqlite::Connection::open(f.0.join(".layrs/metadata/projection.sqlite3")).unwrap();
         assert_eq!(
-            db.query_row("SELECT COUNT(*) FROM projection_capture_files", [], |r| r
-                .get::<_, u64>(
-                0
-            ))
+            db.query_row("SELECT COUNT(*) FROM projection_capture_chunks", [], |r| {
+                r.get::<_, u64>(0)
+            })
             .unwrap(),
             0
         );

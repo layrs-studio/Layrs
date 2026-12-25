@@ -223,7 +223,7 @@ pub(super) fn retain_pinned_with_scope(
     let family = format::content_family(c, store, scope)?;
     let lease = family
         .as_ref()
-        .ok_or_else(|| invalid("shared content requires format4"))?;
+        .ok_or_else(|| invalid("shared content requires a member of a shared family"))?;
     let mut input = pinned.file();
     input.seek(SeekFrom::Start(0))?;
     if input.metadata()?.len() != file.bytes
@@ -250,7 +250,7 @@ pub(super) fn manifest_with_scope(
     let family = format::content_family(c, store, scope)?;
     let lease = family
         .as_ref()
-        .ok_or_else(|| invalid("shared representation requires format4"))?;
+        .ok_or_else(|| invalid("shared representation requires a member of a shared family"))?;
     let id: String = c.query_row(
         "SELECT manifest_id FROM projection_content WHERE file_id=?1 AND bytes=?2",
         params![file.file_id.as_str(), file.bytes],
@@ -526,7 +526,9 @@ impl ProjectionStore {
     /// capture, preimage, operation-history and preparation claims are untouched.
     pub fn release_generation_retention(&self, generation: u64) -> Result<u64> {
         if !self.is_shared() {
-            return Err(invalid("generation retention requires format4"));
+            return Err(invalid(
+                "generation retention requires a member of a shared family",
+            ));
         }
         let access = format::access(self, SessionMode::Exclusive)?;
         access.run(|access| {
@@ -629,7 +631,9 @@ impl ProjectionStore {
     /// Accepted roots and user checkout files are never removed by cancellation.
     pub fn cancel_shared_reservation(&self) -> Result<()> {
         if self.marker.shared.is_none() {
-            return Err(invalid("reservation recovery requires format4"));
+            return Err(invalid(
+                "reservation recovery requires a member of a shared family",
+            ));
         }
         cancel_with_access(self, format::recovery_access(self, None, false)?)
     }
@@ -639,7 +643,9 @@ pub(super) fn cancel_with_access(store: &ProjectionStore, access: format::Access
     access.run(|access| {
         database::require_mutable(&access.connection)?;
         if store.marker.shared.is_none() {
-            return Err(invalid("reservation recovery requires format4"));
+            return Err(invalid(
+                "reservation recovery requires a member of a shared family",
+            ));
         }
         staging::cancel(&access.connection, store)?;
         let active: Option<(String, String)> = access

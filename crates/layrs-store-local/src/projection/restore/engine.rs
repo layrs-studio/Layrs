@@ -274,14 +274,7 @@ fn finish(
     let state = database::current(&access.connection)?;
     let expected = &journal.preview;
     decode(&encode(journal)?)?;
-    // Only finish() may recover an old unbound journal: its payload came from
-    // this exclusively locked, FORMAT/inode-bound private database, and the
-    // quarantine plus every old/new inode is checked below. apply() rejects
-    // unbound caller artifacts before it can reach here. Preserve the original
-    // digest and historical payload; do not manufacture a new approval.
-    if expected.destination.is_some() {
-        validate_destination(store, expected)?;
-    }
+    validate_destination(store, expected)?;
     if state.generation != expected.projection_generation
         || state.digest != expected.projection_digest
         || access.with_content(|c, scope| targets(c, store, &expected.source, Some(scope)))?
@@ -444,24 +437,23 @@ pub(super) fn history_with_scope(
     )?;
     let journal = decode(&bytes)?;
     let capture = capture::storage::load_with_scope(c, store, sequence, scope)?;
-    if let Some(bound) = &journal.preview.destination {
-        // Legacy imports retain their original destination. Application still
-        // requires a newly reviewed preview bound to the current checkout.
-        let marker = if capture.identity == *store.identity() {
-            store.marker.clone()
-        } else {
-            let import = conversion::provenance(c, store)?
-                .ok_or_else(|| invalid("restore history has no import provenance"))?;
-            serde_json::from_slice::<format::Marker>(&import.source_marker).map_err(invalid)?
-        };
-        if bound.identity != capture.identity
-            || bound.identity != marker.identity
-            || bound.checkout_identity != marker.checkout_identity()
-        {
-            return Err(invalid(
-                "restore history destination differs from capture provenance",
-            ));
-        }
+    // An imported operation keeps the destination it was reviewed for, the
+    // source checkout. Applying it again needs a new preview.
+    let marker = if capture.identity == *store.identity() {
+        store.marker.clone()
+    } else {
+        let import = conversion::provenance(c, store)?
+            .ok_or_else(|| invalid("restore history has no import provenance"))?;
+        serde_json::from_slice::<format::Marker>(&import.source_marker).map_err(invalid)?
+    };
+    let bound = &journal.preview.destination;
+    if bound.identity != capture.identity
+        || bound.identity != marker.identity
+        || bound.checkout_identity != marker.checkout_identity()
+    {
+        return Err(invalid(
+            "restore history destination differs from capture provenance",
+        ));
     }
     let bytes: Vec<u8> = c.query_row(
         "SELECT payload FROM projection_snapshots WHERE generation=?1",

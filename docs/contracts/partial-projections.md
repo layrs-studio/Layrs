@@ -37,12 +37,13 @@ builds the published Trees.
 | --- | --- | --- |
 | Holds | one checkout alone | one member of a shared family |
 | Marker | `layrs.projection-store-format.v1` | the same, naming its family |
-| Private database | `.layrs/metadata/projection.sqlite3`, schema 6 | schema 7, in the family |
+| Private database | `.layrs/metadata/projection.sqlite3` | the same tables and those of its claims, in the family |
 | Content | in the checkout | shared by the family |
 
-- Schemas 3 to 5 migrate to 6 in one exclusive transaction.
-- **A newer private schema is refused before any effect**
-  (`projection schema is newer than this Layrs`), at every access.
+- The private database has one schema, number 12. Nothing converts another.
+- **A private schema of another number is refused before any effect**, at every
+  access. A newer one needs a newer Layrs. For an earlier one, publish the work
+  with the Layrs that made it, then make a new partial checkout.
 - A hot rollback journal is refused by ordinary access. Its recovery is an
   explicit action.
 
@@ -69,7 +70,7 @@ worktrees/<blake3 of the Worktree id>/metadata/
 - Content is durable first, then the private transaction, then the catalog; a
   release goes the other way. A crash may keep too much, and never leaves a
   reference to missing content.
-- An owner that cannot be read, or whose schema is newer, blocks every
+- An owner that cannot be read, or that another Layrs made, blocks every
   reclamation of the family. A claim never expires with time.
 - The quota counts unique content and reservations. A Worktree holds at most
   1,024 active preparations.
@@ -187,6 +188,6 @@ VFS Worktrees (`layrs vfs`). A partial checkout never uses it.
 A provider that would have served partial checkouts through placeholders was
 written in stages and removed in December 2026. No product path ever created
 its mounts. Its only command, `layrs partial provider status --ticket FILE` on
-Windows, is retired. A database it may have written has a newer private schema,
+Windows, is retired. A database it may have written has another private schema,
 and is refused as said above. Its design is reachable through the
 [archive](../archive.md).

@@ -48,10 +48,7 @@ pub struct RestoreDestination {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RestorePreview {
     pub operation_id: String,
-    /// Absent only when reading historical, unbound receipts. Such previews
-    /// cannot authorize an apply or a pending-journal replay.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub destination: Option<RestoreDestination>,
+    pub destination: RestoreDestination,
     pub source: RestoreSource,
     pub projection_generation: u64,
     pub projection_digest: String,
@@ -148,8 +145,8 @@ fn destination(store: &ProjectionStore) -> RestoreDestination {
     }
 }
 fn validate_destination(store: &ProjectionStore, preview: &RestorePreview) -> Result<()> {
-    if preview.destination.as_ref() != Some(&destination(store)) {
-        return Err(invalid("restore preview destination differs or is unbound"));
+    if preview.destination != destination(store) {
+        return Err(invalid("restore preview destination differs"));
     }
     Ok(())
 }
@@ -287,7 +284,7 @@ fn preview(
         return Err(invalid("restore would exceed capture budget"));
     }
     let mut value = RestorePreview {
-        destination: Some(destination(store)),
+        destination: destination(store),
         operation_id: format!(
             "{}-{}",
             std::time::SystemTime::now()

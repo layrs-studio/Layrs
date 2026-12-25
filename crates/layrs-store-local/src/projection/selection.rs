@@ -1,5 +1,4 @@
-//! Selection history is local metadata. Schema6 makes every older mutation
-//! reader fail closed, including readers holding an already-open store handle.
+//! The history of what a checkout selects. It is local metadata.
 use super::*;
 use layrs_core::projection::ProjectionSelection;
 use rusqlite::{Connection, params};

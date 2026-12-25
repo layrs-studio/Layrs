@@ -170,6 +170,7 @@ rédigés sous des droits plus larges peuvent être masqués. Les logs CI bruts 
 sont pas exposés aux membres restreints. Les protections de Layer restent actives.
 La CLI `remote scoped-review COMMANDE.json` expose les mêmes actions.
 
-Le serveur doit avoir appliqué les migrations17–19. L'ouverture en écriture migre
-atomiquement le schéma SQLite3/4 vers5 ; les anciens lecteurs refusent ce schéma.
+Le serveur doit avoir appliqué les migrations 17 à 19. Un checkout partiel d'une
+version antérieure de Layrs est refusé sans aucune modification : publier son
+travail avec le Layrs qui l'a créé, puis créer un nouveau checkout partiel.
 Les formats de Store complet et partiel restent distincts.

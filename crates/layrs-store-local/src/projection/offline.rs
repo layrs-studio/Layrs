@@ -43,10 +43,9 @@ fn preparation_record(c: &Connection, id: &str) -> Result<Option<(OfflinePrepara
 }
 
 fn prune_released(c: &Connection, store: &ProjectionStore, lease: &shared::Lease) -> Result<()> {
-    // Bounded maintenance also drains histories written by the earlier draft.
     // Cleanup precedes deletion: a crash keeps the exact reservation owner
     // available for retry, rather than turning it into an untracked attempt.
-    let mut q = c.prepare("SELECT id FROM projection_preparations WHERE status='released' ORDER BY rowid DESC LIMIT ?1 OFFSET ?1")?;
+    let mut q = c.prepare("SELECT id FROM projection_preparations WHERE status='released' ORDER BY rowid DESC LIMIT -1 OFFSET ?1")?;
     let ids = q
         .query_map([RETAINED_RELEASED_PREPARATIONS], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -168,14 +167,6 @@ pub(super) fn snapshot_at(
         snapshot,
     })
 }
-#[allow(dead_code)]
-pub(super) fn resolve(
-    c: &Connection,
-    store: &ProjectionStore,
-    version: &ProjectionVersion,
-) -> Result<VersionState> {
-    resolve_with_scope(c, store, version, None)
-}
 pub(super) fn resolve_with_scope(
     c: &Connection,
     store: &ProjectionStore,
@@ -291,7 +282,7 @@ pub(super) fn resolve_with_scope(
 fn require_shared(store: &ProjectionStore) -> Result<()> {
     if store.marker.shared.is_none() {
         Err(invalid(
-            "offline version API requires explicit format4 Store",
+            "offline version API requires a member of a shared family",
         ))
     } else {
         Ok(())
@@ -1025,25 +1016,20 @@ impl ProjectionStore {
             Ok(result)
         })
     }
-    /// At most 1024 active entries plus the last 64 created released entries.
-    /// Oversized histories from earlier drafts cannot block exact lookup.
+    /// The active entries, then the last released ones; newest first in each.
     pub fn preparations(&self) -> Result<Vec<OfflinePreparation>> {
         require_shared(self)?;
         let access = format::access(self, SessionMode::Shared)?;
         access.run(|access: &mut format::Access| -> Result<_> {
         let mut out = Vec::new();
-        for (released, limit) in [
-            (false, MAX_ACTIVE_PREPARATIONS),
-            (true, RETAINED_RELEASED_PREPARATIONS),
-        ] {
-            let mut q = access.connection.prepare("SELECT id FROM projection_preparations WHERE (status='released')=?1 ORDER BY rowid DESC LIMIT ?2")?;
-            for id in q.query_map(params![released, limit], |r| r.get::<_, String>(0))? {
-                out.push(
-                    preparation_record(&access.connection, &id?)?
-                        .ok_or_else(|| invalid("listed preparation disappeared"))?
-                        .0,
-                );
-            }
+        let mut q = access.connection.prepare("SELECT id FROM projection_preparations ORDER BY status='released',rowid DESC LIMIT ?1")?;
+        let limit = MAX_ACTIVE_PREPARATIONS + RETAINED_RELEASED_PREPARATIONS;
+        for id in q.query_map([limit], |r| r.get::<_, String>(0))? {
+            out.push(
+                preparation_record(&access.connection, &id?)?
+                    .ok_or_else(|| invalid("listed preparation disappeared"))?
+                    .0,
+            );
         }
         access.verify()?;
         Ok(out)

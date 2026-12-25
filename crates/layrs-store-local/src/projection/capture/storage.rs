@@ -7,7 +7,7 @@ use layrs_core::{
         TreeEntryTarget,
     },
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
@@ -389,22 +389,19 @@ pub(in crate::projection) fn persist_pinned_file_with_scope(
     {
         return Err(invalid("capture file changed before storage"));
     }
-    let legacy: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projection_capture_files WHERE file_id=?1)",
+    let stored: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projection_capture_chunks WHERE file_id=?1)",
         [file.file_id.as_str()],
         |r| r.get(0),
     )?;
-    let chunks: u64 = c.query_row(
-        "SELECT COUNT(*) FROM projection_capture_chunks WHERE file_id=?1",
-        [file.file_id.as_str()],
-        |r| r.get(0),
-    )?;
-    let insert = !legacy && chunks == 0;
-    if insert && file.bytes == 0 {
-        c.execute(
-            "INSERT INTO projection_capture_files(file_id,bytes) VALUES(?1,?2)",
-            params![file.file_id.as_str(), Vec::<u8>::new()],
-        )?;
+    let store_chunk = |ordinal: u64, id: &str, bytes: &[u8]| -> Result<()> {
+        if !stored {
+            c.execute("INSERT INTO projection_capture_chunks(file_id,ordinal,chunk_id,bytes) VALUES(?1,?2,?3,?4)", params![file.file_id.as_str(), ordinal, id, bytes])?;
+        }
+        Ok(())
+    };
+    if file.bytes == 0 {
+        store_chunk(0, &chunk_digest(&[]), &[])?;
     }
     let mut builder = FileManifestBuilder::new(
         ChunkingDescriptor::deterministic_fixed(CAPTURE_CHUNK_BYTES as u64).map_err(invalid)?,
@@ -420,9 +417,7 @@ pub(in crate::projection) fn persist_pinned_file_with_scope(
         input.read_exact(&mut bytes)?;
         let chunk = Chunk::new(bytes).map_err(invalid)?;
         builder.push_chunk(&chunk).map_err(invalid)?;
-        if insert {
-            c.execute("INSERT INTO projection_capture_chunks(file_id,ordinal,chunk_id,bytes) VALUES(?1,?2,?3,?4)", params![file.file_id.as_str(), ordinal, chunk.id().as_str(), chunk.bytes()])?;
-        }
+        store_chunk(ordinal, chunk.id().as_str(), chunk.bytes())?;
         ordinal += 1;
         left -= size as u64;
     }
@@ -437,55 +432,29 @@ pub(in crate::projection) fn persist_pinned_file_with_scope(
     file_manifest_with_scope(c, store, file, scope)?;
     Ok(())
 }
+fn chunk_digest(bytes: &[u8]) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"layrs-chunk-v1\0");
+    hash.update(bytes);
+    format!("blake3:{}", hash.finalize())
+}
+/// Visit the verified chunks of a stored file in order. An empty file has no
+/// chunk: one empty row says that it is stored.
 fn for_each_chunk(
     c: &Connection,
     file: &CapturedFile,
-    mut visit: impl FnMut(usize, &[u8]) -> Result<()>,
+    mut visit: impl FnMut(ChunkId, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    let legacy: Option<u64> = c
-        .query_row(
-            "SELECT length(bytes) FROM projection_capture_files WHERE file_id=?1",
-            [file.file_id.as_str()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let chunk_count: u64 = c.query_row(
+    let stored: u64 = c.query_row(
         "SELECT COUNT(*) FROM projection_capture_chunks WHERE file_id=?1",
         [file.file_id.as_str()],
         |r| r.get(0),
     )?;
-    if legacy.is_some() && chunk_count != 0 {
-        return Err(invalid(
-            "captured file has conflicting storage representations",
-        ));
-    }
-    if let Some(length) = legacy.filter(|_| chunk_count == 0) {
-        if length != file.bytes || length > MAX_PATCH_BYTES as u64 {
-            return Err(invalid("legacy capture length mismatch"));
-        }
-        let mut offset = 0u64;
-        let mut ordinal = 0;
-        while offset < length {
-            let size = (length - offset).min(CAPTURE_CHUNK_BYTES as u64);
-            let bytes: Vec<u8> = c.query_row(
-                "SELECT substr(bytes,?2,?3) FROM projection_capture_files WHERE file_id=?1",
-                params![file.file_id.as_str(), offset + 1, size],
-                |r| r.get(0),
-            )?;
-            if bytes.len() as u64 != size {
-                return Err(invalid("legacy capture chunk length changed"));
-            }
-            visit(ordinal, &bytes)?;
-            offset += size;
-            ordinal += 1;
-        }
-        return Ok(());
-    }
     let mut statement = c.prepare("SELECT ordinal,chunk_id,length(bytes),bytes FROM projection_capture_chunks WHERE file_id=?1 AND length(bytes)<=1048576 AND length(chunk_id)=71 ORDER BY ordinal")?;
     let mut rows = statement.query([file.file_id.as_str()])?;
-    let mut count = 0usize;
+    let mut count = 0u64;
     while let Some(row) = rows.next()? {
-        let ordinal: usize = row.get(0)?;
+        let ordinal: u64 = row.get(0)?;
         let claimed: String = row.get(1)?;
         let length: u64 = row.get(2)?;
         if length > CAPTURE_CHUNK_BYTES as u64 {
@@ -494,25 +463,21 @@ fn for_each_chunk(
         let bytes: Vec<u8> = row.get(3)?;
         let expected = file
             .bytes
-            .saturating_sub((count as u64) * CAPTURE_CHUNK_BYTES as u64)
+            .saturating_sub(count * CAPTURE_CHUNK_BYTES as u64)
             .min(CAPTURE_CHUNK_BYTES as u64);
-        if ordinal != count || expected == 0 || length != expected || bytes.len() as u64 != expected
-        {
+        if ordinal != count || length != expected || bytes.len() as u64 != expected {
             return Err(invalid("capture chunks are not bounded and contiguous"));
         }
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"layrs-chunk-v1\0");
-        hash.update(&bytes);
-        if claimed != format!("blake3:{}", hash.finalize()) {
+        if claimed != chunk_digest(&bytes) {
             return Err(invalid("capture chunk digest mismatch"));
         }
-        visit(ordinal, &bytes)?;
+        if !bytes.is_empty() {
+            visit(ChunkId::parse(claimed).map_err(invalid)?, &bytes)?;
+        }
         count += 1;
     }
-    if count == 0
-        || count as u64 != chunk_count
-        || count != file.bytes.div_ceil(CAPTURE_CHUNK_BYTES as u64) as usize
-    {
+    let expected = file.bytes.div_ceil(CAPTURE_CHUNK_BYTES as u64).max(1);
+    if count != stored || count != expected {
         return Err(invalid("capture chunks do not cover file"));
     }
     Ok(())
@@ -542,18 +507,8 @@ pub(in crate::projection) fn file_manifest_with_scope(
     hash.update(b"layrs-file-v1\0");
     let mut chunks = Vec::new();
     let mut offset = 0u64;
-    for_each_chunk(c, file, |_, bytes| {
-        let mut chunk_hash = blake3::Hasher::new();
-        chunk_hash.update(b"layrs-chunk-v1\0");
-        chunk_hash.update(bytes);
-        chunks.push(
-            FileChunk::new(
-                ChunkId::parse(format!("blake3:{}", chunk_hash.finalize())).map_err(invalid)?,
-                offset,
-                bytes.len() as u64,
-            )
-            .map_err(invalid)?,
-        );
+    for_each_chunk(c, file, |id, bytes| {
+        chunks.push(FileChunk::new(id, offset, bytes.len() as u64).map_err(invalid)?);
         hash.update(bytes);
         offset += bytes.len() as u64;
         Ok(())
@@ -624,57 +579,16 @@ pub(in crate::projection) fn read_chunk_with_scope(
         .filter(|n| *n < file.bytes)
         .ok_or_else(|| invalid("capture chunk ordinal out of range"))?;
     let size = (file.bytes - offset).min(CAPTURE_CHUNK_BYTES as u64);
-    let legacy: Option<u64> = c
-        .query_row(
-            "SELECT length(bytes) FROM projection_capture_files WHERE file_id=?1",
-            [file.file_id.as_str()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let chunk_count: u64 = c.query_row(
-        "SELECT COUNT(*) FROM projection_capture_chunks WHERE file_id=?1",
-        [file.file_id.as_str()],
-        |r| r.get(0),
+    let (claimed, length, bytes): (String, u64, Vec<u8>) = c.query_row(
+        "SELECT chunk_id,length(bytes),bytes FROM projection_capture_chunks WHERE file_id=?1 AND ordinal=?2 AND length(bytes)<=1048576 AND length(chunk_id)=71",
+        params![file.file_id.as_str(), ordinal],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let (claimed, bytes): (Option<String>, Vec<u8>) = if let Some(length) =
-        legacy.filter(|_| chunk_count == 0)
-    {
-        if length != file.bytes || length > MAX_PATCH_BYTES as u64 {
-            return Err(invalid("legacy capture length mismatch"));
-        }
-        // Legacy blobs did not persist per-chunk digests, so verify the file.
-        file_manifest_with_scope(c, store, file, scope)?;
-        (
-            None,
-            c.query_row(
-                "SELECT substr(bytes,?2,?3) FROM projection_capture_files WHERE file_id=?1",
-                params![file.file_id.as_str(), offset + 1, size],
-                |r| r.get(0),
-            )?,
-        )
-    } else {
-        let value: (String, u64, Vec<u8>) = c.query_row(
-            "SELECT chunk_id,length(bytes),bytes FROM projection_capture_chunks WHERE file_id=?1 AND ordinal=?2 AND length(bytes)<=1048576 AND length(chunk_id)=71",
-            params![file.file_id.as_str(), ordinal], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        if value.1 != size {
-            return Err(invalid("stored capture chunk length mismatch"));
-        }
-        (Some(value.0), value.2)
-    };
-    if bytes.len() as u64 != size {
-        return Err(invalid("capture chunk length mismatch"));
+    if length != size || bytes.len() as u64 != size {
+        return Err(invalid("stored capture chunk length mismatch"));
     }
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"layrs-chunk-v1\0");
-    hash.update(&bytes);
-    let computed = format!("blake3:{}", hash.finalize());
-    if legacy.is_some() && chunk_count != 0 {
-        return Err(invalid(
-            "captured file has conflicting storage representations",
-        ));
-    }
-    if claimed.is_some_and(|id| id != computed)
-        || expected_chunk.chunk_id().as_str() != computed
+    if claimed != chunk_digest(&bytes)
+        || expected_chunk.chunk_id().as_str() != claimed
         || expected_chunk.byte_length() != size
         || expected_chunk.offset() != offset
     {

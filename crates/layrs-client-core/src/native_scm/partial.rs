@@ -171,8 +171,8 @@ pub fn execute_projection(
         return result;
     }
     if let ProjectionAction::Fsck = action {
-        // An integrity check must not migrate an unsupported source merely
-        // because it was reached from the read-only recovery screen.
+        // An integrity check settles nothing: the read-only recovery screen
+        // reaches it too.
         return ProjectionStore::open_for_recovery(root)
             .and_then(|store| store.fsck())
             .map(|report| json!(report))

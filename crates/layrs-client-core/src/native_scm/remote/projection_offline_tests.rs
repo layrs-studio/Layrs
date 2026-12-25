@@ -195,7 +195,7 @@ fn final_authority_and_generation_checks_leave_resumable_intent_without_private_
 }
 
 #[test]
-fn resume_uses_exact_stored_request_outside_bounded_history_and_reauthorizes() {
+fn resume_uses_the_exact_stored_request_and_reauthorizes() {
     let f = Fixture::with_excluded_bytes(b"cold exact resume bytes\n");
     let store = f.store();
     let req = request(&store, "excluded.txt");
@@ -205,51 +205,19 @@ fn resume_uses_exact_stored_request_outside_bounded_history_and_reauthorizes() {
     let unrelated = request(&store, "allowed.txt");
     assert_ne!(unrelated.version, req.version);
 
-    // A draft writer could exceed today's active bound. Seed only this private
-    // fixture's unrelated history; the requested preparation and reservation
-    // were created through the real Store API above.
-    {
-        let marker: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(store.checkout_root().join(".layrs/FORMAT")).unwrap(),
-        )
+    let kept = store
+        .begin_preparation_at_generation(1, &unrelated)
         .unwrap();
-        let database = std::path::PathBuf::from(marker["shared"]["metadataPath"].as_str().unwrap())
-            .join("projection.sqlite3");
-        assert!(database.starts_with(&f.root));
-        let mut connection = rusqlite::Connection::open_with_flags(
-            database,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )
+    let released = store
+        .begin_preparation_at_generation(1, &unrelated)
         .unwrap();
-        let tx = connection.transaction().unwrap();
-        for (status, count) in [("acquiring", 1024), ("released", 65)] {
-            for n in 0..count {
-                let p = OfflinePreparation {
-                    id: format!("legacy-{status}-{n:04}"),
-                    request: unrelated.clone(),
-                    status: status.into(),
-                };
-                tx.execute(
-                    "INSERT INTO projection_preparations(id,payload,status,root_id,reservation) VALUES(?1,?2,?3,NULL,?4)",
-                    rusqlite::params![p.id, canonical_json(&p).unwrap(), status, format!("legacy-reservation-{}", p.id)],
-                ).unwrap();
-            }
-        }
-        tx.commit().unwrap();
-    }
-    let listed = store.preparations().unwrap();
-    assert_eq!(
-        listed.iter().filter(|p| p.status != "released").count(),
-        1024
-    );
-    assert_eq!(listed.iter().filter(|p| p.status == "released").count(), 64);
-    assert!(!listed.iter().any(|p| p.id == wanted.id));
+    store.release_preparation(&released.id).unwrap();
     assert_eq!(store.preparation(&wanted.id).unwrap(), Some(wanted.clone()));
     assert!(f
         .remote
         .resume_projection_offline(&store, 0, &wanted.id)
         .is_err());
-    for id in ["unknown-preparation", "legacy-released-0064"] {
+    for id in ["unknown-preparation", released.id.as_str()] {
         assert!(f.remote.resume_projection_offline(&store, 1, id).is_err());
     }
     assert!(f.server.lock().unwrap().events.is_empty());
@@ -274,22 +242,7 @@ fn resume_uses_exact_stored_request_outside_bounded_history_and_reauthorizes() {
     assert_eq!(ready.request, req);
     assert_eq!(ready.status, "ready");
     assert_eq!(store.state().unwrap().generation, 1);
-    assert_eq!(
-        store
-            .preparation("legacy-acquiring-0000")
-            .unwrap()
-            .unwrap()
-            .request,
-        unrelated
-    );
-    assert_eq!(
-        store
-            .preparation("legacy-acquiring-0000")
-            .unwrap()
-            .unwrap()
-            .status,
-        "acquiring"
-    );
+    assert_eq!(store.preparation(&kept.id).unwrap(), Some(kept));
     assert!(f.file_gets() > 0);
     let events = {
         let server = f.server.lock().unwrap();

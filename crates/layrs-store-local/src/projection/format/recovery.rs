@@ -41,8 +41,8 @@ impl ProjectionStore {
     ) -> Result<ProjectionRecovery> {
         ProjectionRecovery::open(root.as_ref(), expected)
     }
-    /// Legacy unshared worktrees retain explicit private database recovery.
-    /// Shared private or family hot journals cannot prove their backend and
+    /// A checkout alone can roll back its private database explicitly. Shared
+    /// private or family hot journals cannot prove their backend and
     /// staged content state without rollback, so this entry refuses them.
     pub fn recover_databases(
         root: impl AsRef<Path>,
@@ -126,8 +126,8 @@ fn inspect(
         // connection, while the bound owner/lifecycle locks and both filesystem
         // pins are held. A hot journal hides the schema version and staged
         // content, privately and in the family catalog, so both refuse before
-        // any writable fallback. Only nonshared legacy worktrees retain an
-        // explicit rollback path.
+        // any writable fallback. Only a checkout alone has an explicit
+        // rollback path.
         drop(database::read_owner_readonly(
             &path.join(DATABASE),
             &store.marker,

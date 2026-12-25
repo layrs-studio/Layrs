@@ -144,14 +144,14 @@ fn marker_reader_keeps_existing_size_and_canonical_errors() {
     );
 }
 
-fn valid_readonly_prefix(store: &ProjectionStore, version: u32) {
+fn valid_readonly_prefix(store: &ProjectionStore) {
     let path = db_path(store);
     let before = fs::read(&path).unwrap();
     let c = database::connect(&path, false).unwrap();
     assert_eq!(
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        version
+        database::SCHEMA_VERSION
     );
     database::validate_schema_identity(&c, &store.marker).unwrap();
     database::validate(&c, &store.marker).unwrap();
@@ -164,26 +164,25 @@ fn valid_readonly_prefix(store: &ProjectionStore, version: u32) {
 }
 
 #[test]
-fn schema_identity_prefix_preserves_exact_six_and_seven_without_migration() {
-    let legacy_fixture = Fixture::new();
-    let legacy = ProjectionStore::create(&legacy_fixture.0, identity(), snapshot()).unwrap();
-    valid_readonly_prefix(&legacy, 6);
+fn schema_identity_prefix_accepts_a_checkout_alone_and_a_member_without_writes() {
+    let alone_fixture = Fixture::new();
+    let alone = ProjectionStore::create(&alone_fixture.0, identity(), snapshot()).unwrap();
+    valid_readonly_prefix(&alone);
     let f = Fixture::new();
     let family = family(&f);
     let store = member(&f, &family, "schema-prefix", false);
-    valid_readonly_prefix(&store, 7);
+    valid_readonly_prefix(&store);
 }
 
 #[test]
-fn schema_identity_prefix_preserves_fingerprint_version_and_schema_budgets() {
+fn schema_identity_prefix_preserves_fingerprint_and_schema_budgets() {
     let f = Fixture::new();
     let family = family(&f);
     let store = member(&f, &family, "schema-refusals", false);
     let mut c = database::connect(&db_path(&store), true).unwrap();
-    for mutation in ["version", "fingerprint", "schema-count", "schema-bytes"] {
+    for mutation in ["fingerprint", "schema-count", "schema-bytes"] {
         let tx = c.transaction().unwrap();
         match mutation {
-            "version" => tx.execute_batch("PRAGMA user_version=99;").unwrap(),
             "fingerprint" => tx
                 .execute_batch("CREATE TABLE unexpected(value BLOB) STRICT;")
                 .unwrap(),
@@ -204,7 +203,7 @@ fn schema_identity_prefix_preserves_fingerprint_version_and_schema_budgets() {
         let expected = if mutation.starts_with("schema-") {
             "projection schema exceeds validation budget"
         } else {
-            "projection schema mismatch; explicit migration required"
+            "projection schema mismatch: the private database is incomplete or altered"
         };
         let changes: u64 = tx
             .query_row("SELECT total_changes()", [], |r| r.get(0))

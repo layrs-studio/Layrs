@@ -251,7 +251,7 @@ pub(in crate::projection) fn resume(
 }
 
 /// The bound recovery handle already holds the exact marker/private database,
-/// an exclusive owner lock, and a nonmigrating validated writer. No root reopen
+/// an exclusive owner lock, and a validated writer. No root reopen
 /// or caller-supplied snapshot may substitute a different member at acceptance.
 pub(in crate::projection) fn finish_initialization(
     store: &ProjectionStore,

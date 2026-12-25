@@ -88,8 +88,8 @@ pub fn execute_projection_offline(
     root: impl AsRef<Path>,
     action: ProjectionOfflineAction,
 ) -> Result<Value, String> {
-    // Discovery and conversion previews must not migrate a legacy database or
-    // resume an interrupted operation just to render the Desktop surface.
+    // Discovery and conversion previews must not resume an interrupted operation
+    // just to render the Desktop surface.
     let inspection = match &action {
         ProjectionOfflineAction::InspectConversionSource {}
         | ProjectionOfflineAction::InspectRecovery {} => {
