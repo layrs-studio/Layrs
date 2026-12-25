@@ -183,7 +183,7 @@ pub fn read(layout: &NativeStoreLayout) -> CompactionResult<Journal> {
     validate(layout, &record)?;
     Ok(record)
 }
-pub fn complete(_layout: &NativeStoreLayout, record: &Journal) -> CompactionResult<()> {
+pub fn complete(record: &Journal) -> CompactionResult<()> {
     write_new(
         &record.report.backup_directory.join("completed.json"),
         &serde_jcs::to_vec(record)?,

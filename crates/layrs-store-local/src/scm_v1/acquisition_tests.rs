@@ -184,7 +184,7 @@ fn timeout_preserves_stage_budget_elapsed_attempts_and_exact_contention() {
 #[test]
 fn exact_contention_retries_the_acquisition_then_returns_its_success() {
     let mut calls = 0;
-    let value = acquire("transient test read", Duration::from_millis(200), || {
+    let value = acquire("transient test read", SHORT_WAIT, || {
         calls += 1;
         match calls {
             1 => Err(NativeStoreError::Lock(crate::StoreError::LockBusy(

@@ -526,9 +526,8 @@ impl NativeStoreExclusive {
         self.open_writer(sqlite::WriterDurability::EachCommit)
     }
 
-    /// A writer whose every successful path ends with `sqlite::finish_writer`
-    /// (or `NativeRecovery::finish`): its commits are durable at that checked
-    /// checkpoint, not at each COMMIT.
+    /// A writer whose every successful path ends with `sqlite::finish_writer`:
+    /// its commits are durable at that checked checkpoint, not at each COMMIT.
     pub(crate) fn begin_session_writer(&self) -> Result<Connection, ScmSchemaError> {
         self.open_writer(sqlite::WriterDurability::CheckedFinish)
     }

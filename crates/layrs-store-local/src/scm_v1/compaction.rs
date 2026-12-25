@@ -177,7 +177,7 @@ fn finish(
         return Err("compaction published database differs".into());
     }
     verify_rows(layout.sqlite_path())?;
-    journal::complete(layout, record)?;
+    journal::complete(record)?;
     faults.check(CompactionFaultPoint::CompletionDurable)?;
     audit.validate(layout, &record.report.store_id)?;
     fs::remove_file(layout.metadata_dir().join(ACTIVE))?;

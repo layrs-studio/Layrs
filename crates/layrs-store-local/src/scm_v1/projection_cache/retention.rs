@@ -56,8 +56,8 @@ pub(super) fn prune(cache: &Projections, kept: &str) {
     }
 }
 
-/// The sequence of the most recently written or touched projection of the
-/// Store at `store_root` (0 when none); `None` without a readable cache.
+/// The last sequence the projection cache of the Store at `store_root` gave;
+/// `None` without a cache to write to.
 pub(crate) fn newest_seq(store_root: &Path) -> Option<i64> {
     Projections::open(store_root, Access::Write)?.newest_seq()
 }
