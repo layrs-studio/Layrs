@@ -29,6 +29,43 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod audit;
+mod batch;
+mod candidates;
+mod catalog;
+mod codec;
+mod consolidate;
+pub(crate) mod keys;
+mod loaded_pack;
+mod location;
+mod pack;
+mod pack_writer;
+mod paths;
+mod value_codec;
+
+use batch::*;
+use candidates::*;
+use catalog::*;
+use codec::*;
+use consolidate::*;
+use loaded_pack::*;
+use pack_writer::*;
+use value_codec::*;
+
+pub(crate) use audit::AuditEvent;
+pub(crate) use batch::{FileRecordPlan, HistoryPut, PackPublication};
+pub(crate) use candidates::PackStats;
+pub(crate) use catalog::{
+    DurableHorizon, HistoryBounds, HistoryStep, Placement, RegisteredCatalog, RegisteredPack,
+    SpaceAdmissions, bit, check_bitmap, decode_history_record, set_bit,
+};
+pub(crate) use consolidate::{ConsolidatedPack, Consolidation};
+pub use location::CasLocation;
+pub(crate) use pack::{
+    OBSERVATION_KIND, OPERATION_KIND, digest_text, history_key, is_history_code,
+};
+pub(crate) use paths::{kind_name, parse_kind, valid_object_id};
+
 const OBJECTS_DIR: &str = "objects";
 const STAGING_DIR: &str = "staging";
 const PACKS_DIR: &str = "packs";
@@ -303,7 +340,7 @@ pub struct NativeCas {
     /// which refuses every content operation of its own.
     catalog: Option<Arc<RegisteredCatalog>>,
     /// The pack and loose objects of the running batch.
-    pack_batch: Arc<std::sync::Mutex<Option<catalog::PackBatch>>>,
+    pack_batch: Arc<std::sync::Mutex<Option<PackBatch>>>,
 }
 
 /// How a `put_ordered` batch becomes durable before it returns (and so
@@ -1778,13 +1815,9 @@ impl<'store> NativeCasWriter<'store> {
     }
 }
 
-pub(crate) mod catalog;
-mod codec;
-pub(crate) mod keys;
-
 /// A bulk read's hold on a catalog's pack files
 /// (`NativeCas::hold_pack_files`): they stay open until it is dropped.
-pub struct PackFileHold(catalog::CatalogHold);
+pub struct PackFileHold(CatalogHold);
 
 impl PackFileHold {
     /// Whether this hold is on `cas`'s catalog.
@@ -1794,22 +1827,6 @@ impl PackFileHold {
             .is_some_and(|catalog| self.0.holds(catalog))
     }
 }
-
-mod pack;
-pub(crate) use pack::digest_text;
-pub(crate) use pack::{OBSERVATION_KIND, OPERATION_KIND, history_key, is_history_code};
-mod location;
-pub use location::CasLocation;
-mod paths;
-pub(crate) use paths::{kind_name, parse_kind, valid_object_id};
-mod value_codec;
-pub(crate) use catalog::{
-    AuditEvent, DurableHorizon, FileRecordPlan, HistoryBounds, HistoryPut, HistoryStep,
-    PackPublication, Placement, RegisteredCatalog, SpaceAdmissions, check_bitmap,
-    decode_history_record, set_bit,
-};
-use codec::*;
-use value_codec::*;
 
 /// The kinds that hold file content.
 pub(crate) fn is_content(kind: StoreObjectKind) -> bool {
@@ -1835,7 +1852,9 @@ pub(crate) fn content_kind_code(kind: StoreObjectKind) -> u8 {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub use catalog::{blocks_read_on_this_thread, forget_loaded_packs};
+pub use catalog::blocks_read_on_this_thread;
+#[cfg(any(test, feature = "test-support"))]
+pub use loaded_pack::forget_loaded_packs;
 #[cfg(any(test, feature = "test-support"))]
 pub use pack::set_history_key_bytes;
 
