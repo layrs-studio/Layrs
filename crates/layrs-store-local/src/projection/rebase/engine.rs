@@ -1,7 +1,6 @@
 use super::*;
 use crate::secure_fs::{PinnedDirectory, PinnedFile};
 use rusqlite::{OptionalExtension, params};
-use std::io::Read;
 
 fn encode(journal: &Journal) -> Result<Vec<u8>> {
     let bytes = canonical_json(journal).map_err(invalid)?;
@@ -566,25 +565,7 @@ fn verify_pin(pin: &PinnedFile, record: &FileRecord) -> Result<()> {
     {
         return Err(invalid("rebase file identity, mode or length changed"));
     }
-    let mut input = pin.file();
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"layrs-file-v1\0");
-    let mut count = 0u64;
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let n = input.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        count += n as u64;
-        if count > record.file.bytes {
-            return Err(invalid("rebase file grew during verification"));
-        }
-        hash.update(&buffer[..n]);
-    }
-    if count != record.file.bytes
-        || format!("blake3:{}", hash.finalize()) != record.file.file_id.as_str()
-    {
+    if file::hash(pin.file(), record.file.bytes)? != record.file.file_id {
         return Err(invalid("rebase file bytes changed"));
     }
     pin.verify_parent()?;

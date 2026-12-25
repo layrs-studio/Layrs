@@ -10,7 +10,7 @@ use FsckFindingCode::{
     CasCorruption, CasPackKeysMismatch, CrossSpaceReference, ForeignKeyViolation,
     ManifestReconstructionFailure,
 };
-use layrs_core::scm::{FileManifest, Tree};
+use layrs_core::scm::{FileIdHasher, FileManifest, Tree};
 use layrs_store::scm::{CanonicalObject, CanonicalProduct, StoreObjectKind};
 
 /// The inspection of the records.
@@ -293,8 +293,7 @@ impl<'c, 'a> RecordCheck<'c, 'a> {
 
     /// Streams the chunks of `manifest`, each verified, through its File's hash.
     fn rebuild(&self, manifest: &FileManifest) -> Result<(), String> {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"layrs-file-v1\0");
+        let mut hasher = FileIdHasher::new();
         let mut length = 0_u64;
         for entry in manifest.chunks() {
             let chunk = entry.chunk_id();
@@ -307,9 +306,7 @@ impl<'c, 'a> RecordCheck<'c, 'a> {
             }
             let streamed = self
                 .cas
-                .stream_verified_chunk(chunk, |part| {
-                    hasher.update(part);
-                })
+                .stream_verified_chunk(chunk, |part| hasher.update(part))
                 .map_err(|error| error.to_string())?;
             if streamed != entry.byte_length() {
                 return Err(format!(
@@ -325,8 +322,8 @@ impl<'c, 'a> RecordCheck<'c, 'a> {
                 manifest.byte_length()
             ));
         }
-        let actual = digest_text(hasher.finalize().as_bytes());
-        if actual != manifest.file_id().as_str() {
+        let actual = hasher.finish();
+        if &actual != manifest.file_id() {
             return Err(format!(
                 "reconstructed FileId is {actual}, expected {}",
                 manifest.file_id()

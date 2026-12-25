@@ -3,8 +3,8 @@ use crate::secure_fs::{PinnedDirectory, PinnedFile};
 use layrs_core::{
     projection::EntryState,
     scm::{
-        Chunk, ChunkId, ChunkingDescriptor, FileChunk, FileManifest, FileManifestBuilder,
-        TreeEntryTarget,
+        Chunk, ChunkId, ChunkingDescriptor, FileChunk, FileIdHasher, FileManifest,
+        FileManifestBuilder, TreeEntryTarget,
     },
 };
 use rusqlite::{Connection, params};
@@ -401,7 +401,7 @@ pub(in crate::projection) fn persist_pinned_file_with_scope(
         Ok(())
     };
     if file.bytes == 0 {
-        store_chunk(0, &chunk_digest(&[]), &[])?;
+        store_chunk(0, ChunkId::from_bytes(&[]).as_str(), &[])?;
     }
     let mut builder = FileManifestBuilder::new(
         ChunkingDescriptor::deterministic_fixed(CAPTURE_CHUNK_BYTES as u64).map_err(invalid)?,
@@ -431,12 +431,6 @@ pub(in crate::projection) fn persist_pinned_file_with_scope(
     pinned.verify_parent()?;
     file_manifest_with_scope(c, store, file, scope)?;
     Ok(())
-}
-fn chunk_digest(bytes: &[u8]) -> String {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"layrs-chunk-v1\0");
-    hash.update(bytes);
-    format!("blake3:{}", hash.finalize())
 }
 /// Visit the verified chunks of a stored file in order. An empty file has no
 /// chunk: one empty row says that it is stored.
@@ -468,7 +462,7 @@ fn for_each_chunk(
         if ordinal != count || length != expected || bytes.len() as u64 != expected {
             return Err(invalid("capture chunks are not bounded and contiguous"));
         }
-        if claimed != chunk_digest(&bytes) {
+        if claimed != ChunkId::from_bytes(&bytes).as_str() {
             return Err(invalid("capture chunk digest mismatch"));
         }
         if !bytes.is_empty() {
@@ -503,8 +497,7 @@ pub(in crate::projection) fn file_manifest_with_scope(
     if file.bytes > MAX_CAPTURE_FILE_BYTES {
         return Err(invalid("capture file exceeds1GiB"));
     }
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"layrs-file-v1\0");
+    let mut hash = FileIdHasher::new();
     let mut chunks = Vec::new();
     let mut offset = 0u64;
     for_each_chunk(c, file, |id, bytes| {
@@ -513,7 +506,7 @@ pub(in crate::projection) fn file_manifest_with_scope(
         offset += bytes.len() as u64;
         Ok(())
     })?;
-    if format!("blake3:{}", hash.finalize()) != file.file_id.as_str() || offset != file.bytes {
+    if hash.finish() != file.file_id || offset != file.bytes {
         return Err(invalid("captured file hash or length mismatch"));
     }
     FileManifest::new(
@@ -587,8 +580,9 @@ pub(in crate::projection) fn read_chunk_with_scope(
     if length != size || bytes.len() as u64 != size {
         return Err(invalid("stored capture chunk length mismatch"));
     }
-    if claimed != chunk_digest(&bytes)
-        || expected_chunk.chunk_id().as_str() != claimed
+    let computed = ChunkId::from_bytes(&bytes);
+    if claimed != computed.as_str()
+        || expected_chunk.chunk_id() != &computed
         || expected_chunk.byte_length() != size
         || expected_chunk.offset() != offset
     {

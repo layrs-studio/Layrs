@@ -4,7 +4,7 @@ use super::{
     NativeClientError, PreparedSnapshot, Result, SnapshotBuilder, SnapshotLimits,
     VerifiedVfsSnapshot,
 };
-use layrs_core::scm::{FileId, RepoPath};
+use layrs_core::scm::{FileId, FileIdHasher, RepoPath};
 use layrs_vfs::{CaptureEvidence, SnapshotSource};
 use serde::Serialize;
 use std::io::{self, Write};
@@ -400,17 +400,15 @@ pub(super) fn assemble_export_snapshot<'a>(
 }
 
 struct ExportHash {
-    hash: blake3::Hasher,
+    hash: FileIdHasher,
     expected: u64,
     written: u64,
     failed: bool,
 }
 impl ExportHash {
     fn new(expected: u64) -> Self {
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"layrs-file-v1\0");
         Self {
-            hash,
+            hash: FileIdHasher::new(),
             expected,
             written: 0,
             failed: false,
@@ -422,10 +420,7 @@ impl ExportHash {
                 "VFS export file length changed under checkpoint",
             ));
         }
-        Ok(FileId::parse(format!(
-            "blake3:{}",
-            self.hash.finalize().to_hex()
-        ))?)
+        Ok(self.hash.finish())
     }
 }
 impl Write for ExportHash {
@@ -462,15 +457,14 @@ mod export_tests {
             })
             .collect();
         let block = [b'x'; 8192];
-        let mut expected = blake3::Hasher::new();
-        expected.update(b"layrs-file-v1\0");
+        let mut expected = FileIdHasher::new();
         let mut left = size;
         while left != 0 {
             let count = left.min(block.len() as u64) as usize;
             expected.update(&block[..count]);
             left -= count as u64;
         }
-        let expected = FileId::parse(format!("blake3:{}", expected.finalize().to_hex())).unwrap();
+        let expected = expected.finish();
         let result = assemble_export_snapshot(
             &catalog,
             entries.iter().map(|(path, evidence)| (path, evidence)),

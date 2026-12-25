@@ -387,7 +387,8 @@ fn read_back(file: &fs::File, job: &sources::StageJob<'_>) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
     let _span = crate::perf::span("fresh.read_back");
     let mut sink = io::sink();
-    let mut verified = sources::VerifiedWriter::new(&mut sink, job.file_id, job.length);
+    let mut verified =
+        crate::verified_writer::VerifiedWriter::new(&mut sink, job.file_id, job.length);
     let mut buffer = vec![0; job.length.min(256 * 1024) as usize];
     let mut offset = 0;
     while offset < job.length {

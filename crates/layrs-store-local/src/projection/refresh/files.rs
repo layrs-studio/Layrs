@@ -1,6 +1,5 @@
 use super::*;
 use crate::secure_fs::PinnedFile;
-use std::io::Read;
 
 pub(super) fn inspect(
     root: &PinnedDirectory,
@@ -33,23 +32,7 @@ pub(super) fn verify(pinned: &PinnedFile, record: &Record) -> Result<()> {
     {
         return Err(invalid("refresh file identity or length changed"));
     }
-    let mut input = pinned.file();
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"layrs-file-v1\0");
-    let mut buffer = [0u8; 64 * 1024];
-    let mut count = 0u64;
-    loop {
-        let n = input.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        count += n as u64;
-        if count > record.bytes {
-            return Err(invalid("refresh file grew"));
-        }
-        hash.update(&buffer[..n]);
-    }
-    if count != record.bytes || format!("blake3:{}", hash.finalize()) != record.file_id.as_str() {
+    if file::hash(pinned.file(), record.bytes)? != record.file_id {
         return Err(invalid("local edits prevent projection refresh"));
     }
     #[cfg(unix)]

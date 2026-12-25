@@ -6,6 +6,7 @@
 //! It never reconstructs an unaccepted capture from a later filesystem state.
 use super::write_batch::ApplyBatchReceipt;
 use crate::secure_fs::{PinnedDirectory, PinnedFile};
+use crate::verified_writer::VerifiedWriter;
 use layrs_core::scm::{OperationId, StepId, StoreId, WorktreeId};
 use layrs_store::scm::{StoreMutation, WriteBatch};
 use serde::{Deserialize, Serialize};
@@ -1316,7 +1317,7 @@ impl VfsExportWriter {
         self.container.verify_path_identity()?;
         let (parent, name) = self.tree.components_to_parent(Path::new(path.as_str()))?;
         let mut file = parent.create_file(&name)?;
-        let mut writer = ExportHasher::new(file.file_mut(), expected, length);
+        let mut writer = VerifiedWriter::new(file.file_mut(), expected, length);
         produce(&mut writer)?;
         writer.finish()?;
         file.file().sync_all()?;
@@ -1328,7 +1329,7 @@ impl VfsExportWriter {
             return Err(invalid("export file replaced"));
         }
         let mut sink = io::sink();
-        let mut verifier = ExportHasher::new(&mut sink, expected, length);
+        let mut verifier = VerifiedWriter::new(&mut sink, expected, length);
         copy_export_checked(&mut checked.file(), &mut verifier, check)?;
         verifier.finish()?;
         self.files.insert(path.clone(), (expected.clone(), length));
@@ -1386,7 +1387,7 @@ impl VfsExportWriter {
                         .ok_or_else(|| invalid("unexpected export file"))?;
                     let file = directory.open_file(name.as_ref())?;
                     let mut sink = io::sink();
-                    let mut verifier = ExportHasher::new(&mut sink, expected, *length);
+                    let mut verifier = VerifiedWriter::new(&mut sink, expected, *length);
                     copy_export_checked(&mut file.file(), &mut verifier, check)?;
                     verifier.finish()?;
                     found.insert(path);
@@ -1424,62 +1425,6 @@ fn copy_export_checked(
             return Ok(());
         }
         output.write_all(&buffer[..count])?;
-    }
-}
-
-struct ExportHasher<'a> {
-    output: &'a mut dyn Write,
-    hash: blake3::Hasher,
-    expected: &'a layrs_core::scm::FileId,
-    length: u64,
-    written: u64,
-    failed: bool,
-}
-impl<'a> ExportHasher<'a> {
-    fn new(output: &'a mut dyn Write, expected: &'a layrs_core::scm::FileId, length: u64) -> Self {
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"layrs-file-v1\0");
-        Self {
-            output,
-            hash,
-            expected,
-            length,
-            written: 0,
-            failed: false,
-        }
-    }
-    fn finish(self) -> io::Result<()> {
-        if self.failed
-            || self.written != self.length
-            || self.expected.as_str() != format!("blake3:{}", self.hash.finalize().to_hex())
-        {
-            return Err(invalid(
-                "export file does not match complete FileId and length",
-            ));
-        }
-        Ok(())
-    }
-}
-impl Write for ExportHasher<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.failed || bytes.len() as u64 > self.length.saturating_sub(self.written) {
-            self.failed = true;
-            return Err(invalid("export file exceeds expected length"));
-        }
-        match self.output.write(bytes) {
-            Ok(n) => {
-                self.hash.update(&bytes[..n]);
-                self.written += n as u64;
-                Ok(n)
-            }
-            Err(error) => {
-                self.failed = true;
-                Err(error)
-            }
-        }
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.output.flush().inspect_err(|_| self.failed = true)
     }
 }
 

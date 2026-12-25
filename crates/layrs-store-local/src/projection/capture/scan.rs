@@ -7,7 +7,6 @@ use layrs_core::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Read,
 };
 
 #[cfg(test)]
@@ -81,7 +80,7 @@ pub(in crate::projection) fn scan_with_scope(
                 .filter(|n| *n <= MAX_CAPTURE_BYTES)
                 .ok_or_else(|| invalid("partial capture exceeds4GiB"))?;
             let executable = executable(&meta);
-            let file_id = hash_file(&mut input, meta.len())?;
+            let file_id = file::hash(&mut input, meta.len())?;
             let descriptor = CapturedFile {
                 file_id,
                 executable,
@@ -126,28 +125,6 @@ pub(in crate::projection) fn scan_with_scope(
     }
     root.verify_path_identity()?;
     Ok(result)
-}
-
-fn hash_file(input: &mut dyn Read, size: u64) -> Result<FileId> {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"layrs-file-v1\0");
-    let mut buffer = [0u8; 64 * 1024];
-    let mut count = 0u64;
-    loop {
-        let n = input.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        count += n as u64;
-        if count > size {
-            return Err(invalid("file changed during capture"));
-        }
-        hash.update(&buffer[..n]);
-    }
-    if count != size {
-        return Err(invalid("file changed during capture"));
-    }
-    FileId::parse(format!("blake3:{}", hash.finalize())).map_err(invalid)
 }
 
 fn namespace(

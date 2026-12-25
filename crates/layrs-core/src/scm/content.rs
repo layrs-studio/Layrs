@@ -10,6 +10,7 @@ const CHUNK_DOMAIN: &str = "layrs-chunk-v1";
 const FILE_DOMAIN: &str = "layrs-file-v1";
 const FILE_MANIFEST_DOMAIN: &str = "layrs-file-manifest-v1";
 mod stream;
+use stream::hasher;
 pub use stream::{FileManifestBuilder, FileManifestVerifier};
 
 /// Chunk size of every capture's fixed chunking (ADR 0027): 1 MiB up to
@@ -71,7 +72,7 @@ impl Chunk {
                 "chunks must contain at least one byte".into(),
             ));
         }
-        let id = ChunkId::from_digest(domain_hash(CHUNK_DOMAIN, &bytes));
+        let id = ChunkId::from_bytes(&bytes);
         Ok(Self {
             id,
             bytes: Arc::new(bytes),
@@ -143,6 +144,10 @@ impl Chunk {
 }
 
 impl ChunkId {
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self::from_digest(domain_hash(CHUNK_DOMAIN, bytes))
+    }
+
     /// The chunk of the `whole` file `file_id`: the same digest.
     pub fn of_whole_file(file_id: &FileId) -> Self {
         Self::from_digest_bytes(&file_id.digest_bytes())
@@ -152,6 +157,24 @@ impl ChunkId {
 impl FileId {
     pub fn from_bytes(bytes: &[u8]) -> Self {
         Self::from_digest(domain_hash(FILE_DOMAIN, bytes))
+    }
+}
+
+/// The FileId of a file whose bytes come in pieces, in order.
+pub struct FileIdHasher(blake3::Hasher);
+
+impl FileIdHasher {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self(hasher(FILE_DOMAIN))
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn finish(self) -> FileId {
+        FileId::from_digest(self.0.finalize())
     }
 }
 

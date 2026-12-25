@@ -1737,8 +1737,7 @@ fn matches_content(
         return Ok(false);
     }
     source.seek(SeekFrom::Start(0))?;
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"layrs-file-v1\0");
+    let mut hash = layrs_core::scm::FileIdHasher::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
         progress()?;
@@ -1748,7 +1747,7 @@ fn matches_content(
         }
         hash.update(&buffer[..read]);
     }
-    Ok(file_id.as_str() == format!("blake3:{}", hash.finalize().to_hex()))
+    Ok(&hash.finish() == file_id)
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use layrs_core::{
     scm::{RepoPath, canonical_json},
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use std::{collections::BTreeMap, io::Read};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(

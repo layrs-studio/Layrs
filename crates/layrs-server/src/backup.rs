@@ -2,7 +2,8 @@
 //! A completed manifest is written last. Incomplete uploads fail closed.
 use crate::{config::ServerConfig, installation};
 use layrs_core::scm::{
-    FileManifest, ObjectId, RepositoryView, Step, StoreId, Tombstone, Tree, TreeEntryTarget,
+    FileIdHasher, FileManifest, ObjectId, RepositoryView, Step, StoreId, Tombstone, Tree,
+    TreeEntryTarget,
 };
 use layrs_store_server::v3::{
     CasLimits, CatalogedFsCas, FsServerCas, ServerCas, conflict_object_references,
@@ -325,8 +326,7 @@ async fn verify_inventory(directory: &Path, manifest: &BackupManifest) -> Backup
         match object.kind {
             ObjectKind::FileManifest => {
                 let file: FileManifest = serde_json::from_slice(&bytes)?;
-                let mut hash = blake3::Hasher::new();
-                hash.update(b"layrs-file-v1\0");
+                let mut hash = FileIdHasher::new();
                 for chunk in file.chunks() {
                     let descriptor = objects
                         .get(chunk.chunk_id().as_str())
@@ -338,7 +338,7 @@ async fn verify_inventory(directory: &Path, manifest: &BackupManifest) -> Backup
                     }
                     hash.update(&read_canonical_object(&cas, descriptor, 64 * 1024 * 1024).await?);
                 }
-                if format!("blake3:{}", hash.finalize()) != file.file_id().as_str() {
+                if &hash.finish() != file.file_id() {
                     return Err("backup FileManifest reconstructs the wrong FileId".into());
                 }
                 files.insert(file.file_id().as_str().to_owned());

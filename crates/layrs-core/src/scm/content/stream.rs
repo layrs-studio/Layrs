@@ -5,7 +5,7 @@ use super::*;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::{Builder, JoinHandle};
 
-fn hasher(domain: &str) -> blake3::Hasher {
+pub(super) fn hasher(domain: &str) -> blake3::Hasher {
     let mut value = blake3::Hasher::new();
     value.update(domain.as_bytes());
     value.update(&[0]);

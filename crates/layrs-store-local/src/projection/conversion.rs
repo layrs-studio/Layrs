@@ -499,18 +499,7 @@ fn convert(
         let destination_path = target.root.join(path);
         if destination_path.exists() {
             let pin = parent.open_file(&name)?;
-            let mut reader = pin.file();
-            let mut hash = blake3::Hasher::new();
-            hash.update(b"layrs-file-v1\0");
-            let mut buffer = [0u8; 65536];
-            loop {
-                let n = reader.read(&mut buffer)?;
-                if n == 0 {
-                    break;
-                }
-                hash.update(&buffer[..n]);
-            }
-            if format!("blake3:{}", hash.finalize()) != actual.file_id.as_str() {
+            if file::hash(pin.file(), actual.bytes)? != actual.file_id {
                 return Err(invalid(
                     "conversion destination differs; no overwrite performed",
                 ));

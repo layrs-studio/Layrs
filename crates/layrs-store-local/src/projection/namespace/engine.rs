@@ -2,7 +2,7 @@ use super::*;
 use layrs_core::scm::FileId;
 use std::{
     fs,
-    io::{Read, Write},
+    io::Write,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -409,25 +409,7 @@ fn verify_file(
     {
         return Err(invalid("namespace file replaced or resized"));
     }
-    let mut input = pin.file();
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"layrs-file-v1\0");
-    let mut count = 0u64;
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let n = input.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        count += n as u64;
-        if count > journal.file.bytes {
-            return Err(invalid("namespace file grew"));
-        }
-        hash.update(&buffer[..n]);
-    }
-    if count != journal.file.bytes
-        || format!("blake3:{}", hash.finalize()) != journal.file.file_id.as_str()
-    {
+    if file::hash(pin.file(), journal.file.bytes)? != journal.file.file_id {
         return Err(invalid("namespace file content changed"));
     }
     #[cfg(unix)]

@@ -1,5 +1,6 @@
 use super::*;
-use std::fs::File;
+use layrs_core::scm::{FileId, FileIdHasher};
+use std::{fs::File, io::Read};
 
 /// A read handle without DELETE access, compatible with SQLite's Windows share
 /// flags. Existing CAS PinnedFile deliberately requests DELETE and cannot be
@@ -53,4 +54,22 @@ pub(in crate::projection) fn identity(_: &File) -> io::Result<String> {
         io::ErrorKind::Unsupported,
         "projection requires stable file identities",
     ))
+}
+
+/// The FileId of `input`, which holds exactly `size` bytes.
+pub(in crate::projection) fn hash(mut input: impl Read, size: u64) -> Result<FileId> {
+    let mut hash = FileIdHasher::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut count = 0u64;
+    loop {
+        let read = input.read(&mut buffer)?;
+        count += read as u64;
+        if count > size || read == 0 && count < size {
+            return Err(invalid("a file's length changed while it was read"));
+        }
+        if read == 0 {
+            return Ok(hash.finish());
+        }
+        hash.update(&buffer[..read]);
+    }
 }
