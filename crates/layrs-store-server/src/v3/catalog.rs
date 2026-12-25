@@ -124,18 +124,15 @@ async fn install_objects(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     objects: &[&PreparedCasObject],
 ) -> V3StoreResult<()> {
-    let lengths = |length: fn(&ObjectDescriptor) -> u64, of: &[&PreparedCasObject]| {
-        of.iter()
-            .map(|object| i64_from_u64(length(&object.descriptor)))
-            .collect::<V3StoreResult<Vec<_>>>()
-    };
-    let ids = |of: &[&PreparedCasObject]| -> Vec<String> {
-        of.iter()
-            .map(|object| object.descriptor.object_id.to_string())
-            .collect()
-    };
-    let mut exact = 0;
-    for sql in [
+    let texts = |of: fn(&PreparedCasObject) -> &str| Vec::from_iter(objects.iter().map(|o| of(o)));
+    let ids = texts(|o| o.descriptor.object_id.as_str());
+    let stores = texts(|o| o.store_id.as_str());
+    let kinds = texts(|o| object_kind(o.descriptor.kind));
+    let canonical = lengths(objects, |d| d.canonical_byte_len)?;
+    let encoded = lengths(objects, |d| d.encoded_byte_len)?;
+    let compressions = texts(|o| compression(o.descriptor.compression));
+    let keys = texts(|o| o.storage_key.as_str());
+    sqlx::query(
         r#"
         INSERT INTO canonical_objects (
             object_id, store_id, object_kind, canonical_byte_length,
@@ -146,95 +143,104 @@ async fn install_objects(
         FROM UNNEST($1::TEXT[],$2::TEXT[],$3::TEXT[],$4::BIGINT[],$5::BIGINT[],$6::TEXT[],$7::TEXT[])
         ON CONFLICT (object_id) DO NOTHING
         "#,
+    )
+    .bind(&ids)
+    .bind(&stores)
+    .bind(&kinds)
+    .bind(&canonical)
+    .bind(&encoded)
+    .bind(&compressions)
+    .bind(&keys)
+    .execute(&mut **tx)
+    .await?;
+    let exact: i64 = sqlx::query_scalar(
         r#"
-        SELECT COUNT(*) FILTER (WHERE (
+        SELECT COUNT(*)
+        FROM UNNEST($1::TEXT[],$2::TEXT[],$3::TEXT[],$4::BIGINT[],$5::BIGINT[],$6::TEXT[],$7::TEXT[])
+            AS i(object_id,store_id,object_kind,canonical_len,encoded_len,compression,storage_key)
+        WHERE (
             SELECT store_id=i.store_id AND object_kind=i.object_kind
                AND canonical_byte_length=i.canonical_len AND encoded_byte_length=i.encoded_len
                AND compression=i.compression AND storage_key=i.storage_key AND verification_state='verified'
             FROM canonical_objects WHERE object_id=i.object_id
-        ))
-        FROM UNNEST($1::TEXT[],$2::TEXT[],$3::TEXT[],$4::BIGINT[],$5::BIGINT[],$6::TEXT[],$7::TEXT[])
-            AS i(object_id,store_id,object_kind,canonical_len,encoded_len,compression,storage_key)
+        )
         "#,
-    ] {
-        exact = sqlx::query_scalar(sql)
-            .bind(ids(objects))
-            .bind(
-                objects
-                    .iter()
-                    .map(|o| o.store_id.as_str())
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                objects
-                    .iter()
-                    .map(|o| object_kind(o.descriptor.kind))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(lengths(|d| d.canonical_byte_len, objects)?)
-            .bind(lengths(|d| d.encoded_byte_len, objects)?)
-            .bind(
-                objects
-                    .iter()
-                    .map(|o| compression(o.descriptor.compression))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                objects
-                    .iter()
-                    .map(|o| o.storage_key.as_str())
-                    .collect::<Vec<_>>(),
-            )
-            .fetch_optional(&mut **tx)
-            .await?
-            .unwrap_or(0);
-    }
+    )
+    .bind(ids)
+    .bind(stores)
+    .bind(kinds)
+    .bind(canonical)
+    .bind(encoded)
+    .bind(compressions)
+    .bind(keys)
+    .fetch_one(&mut **tx)
+    .await?;
     if exact != objects.len() as i64 {
         return Err(V3StoreError::CorruptObject(
             "ObjectId is already catalogued with different metadata".into(),
         ));
     }
-    let chunks: Vec<_> = objects
-        .iter()
-        .copied()
-        .filter(|object| object.descriptor.kind == ObjectKind::Chunk)
+    let chunks = objects.iter().copied();
+    let chunks: Vec<_> = chunks
+        .filter(|o| o.descriptor.kind == ObjectKind::Chunk)
         .collect();
-    if chunks.is_empty() {
-        return Ok(());
+    match chunks.is_empty() {
+        true => Ok(()),
+        false => install_chunks(tx, &chunks).await,
     }
-    for sql in [
+}
+
+async fn install_chunks(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    chunks: &[&PreparedCasObject],
+) -> V3StoreResult<()> {
+    let ids: Vec<_> = chunks
+        .iter()
+        .map(|o| o.descriptor.object_id.as_str())
+        .collect();
+    let lengths = lengths(chunks, |d| d.canonical_byte_len)?;
+    let etags: Vec<_> = chunks.iter().map(|o| o.backend_etag.as_deref()).collect();
+    sqlx::query(
         r#"
         INSERT INTO chunks (chunk_id, raw_byte_length, backend_etag)
         SELECT * FROM UNNEST($1::TEXT[],$2::BIGINT[],$3::TEXT[])
         ON CONFLICT (chunk_id) DO NOTHING
         "#,
+    )
+    .bind(&ids)
+    .bind(&lengths)
+    .bind(&etags)
+    .execute(&mut **tx)
+    .await?;
+    let exact: i64 = sqlx::query_scalar(
         r#"
-        SELECT COUNT(*) FILTER (WHERE (
+        SELECT COUNT(*)
+        FROM UNNEST($1::TEXT[],$2::BIGINT[],$3::TEXT[]) AS i(chunk_id,byte_length,etag)
+        WHERE (
             SELECT raw_byte_length=i.byte_length AND backend_etag IS NOT DISTINCT FROM i.etag
             FROM chunks WHERE chunk_id=i.chunk_id
-        ))
-        FROM UNNEST($1::TEXT[],$2::BIGINT[],$3::TEXT[]) AS i(chunk_id,byte_length,etag)
+        )
         "#,
-    ] {
-        exact = sqlx::query_scalar(sql)
-            .bind(ids(&chunks))
-            .bind(lengths(|d| d.canonical_byte_len, &chunks)?)
-            .bind(
-                chunks
-                    .iter()
-                    .map(|o| o.backend_etag.as_deref())
-                    .collect::<Vec<_>>(),
-            )
-            .fetch_optional(&mut **tx)
-            .await?
-            .unwrap_or(0);
-    }
+    )
+    .bind(ids)
+    .bind(lengths)
+    .bind(etags)
+    .fetch_one(&mut **tx)
+    .await?;
     if exact != chunks.len() as i64 {
         return Err(V3StoreError::CorruptObject(
             "Chunk is already catalogued with different metadata".into(),
         ));
     }
     Ok(())
+}
+
+fn lengths(
+    objects: &[&PreparedCasObject],
+    length: fn(&ObjectDescriptor) -> u64,
+) -> V3StoreResult<Vec<i64>> {
+    let lengths = objects.iter().map(|o| i64_from_u64(length(&o.descriptor)));
+    lengths.collect()
 }
 
 #[derive(Clone)]
