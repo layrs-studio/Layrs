@@ -1,9 +1,9 @@
 //! The desktop's Secret Service, or a private file in a session without one.
 //!
-//! A token stored by the service removes the file, so a file that exists is
-//! newer than what the service holds: it is read first. A service that refuses
-//! (locked, prompt dismissed) is an error, never a reason to write the token
-//! in clear.
+//! A change made through the service removes the file, so a file that exists is
+//! newer than what the service holds: it is read first, and an empty one tells
+//! that the user signed out. A service that refuses (locked, prompt dismissed)
+//! is an error, never a reason to write the token in clear.
 #[path = "linux/private_file.rs"]
 mod private_file;
 #[path = "linux/secret_service.rs"]
@@ -23,7 +23,9 @@ pub fn status(target_name: &str) -> SecretStoreStatus {
 
 fn location(target_name: &str) -> Result<SecretStoreStatus, SecretStoreError> {
     let files = PrivateFiles::of_user();
-    let in_file = files.as_ref().is_ok_and(|files| files.holds(target_name));
+    let in_file = files
+        .as_ref()
+        .is_ok_and(|files| files.holds_token(target_name));
     if !in_file && SecretService::of_session()?.is_some() {
         return Ok(SecretStoreStatus {
             available: true,
@@ -55,7 +57,7 @@ pub fn set_secret(target_name: &str, secret: &str) -> Result<(), SecretStoreErro
 pub fn get_secret(target_name: &str) -> Result<Option<String>, SecretStoreError> {
     if let Ok(files) = PrivateFiles::of_user() {
         if let Some(secret) = files.read(target_name)? {
-            return Ok(Some(secret));
+            return Ok(Some(secret).filter(|secret| !secret.is_empty()));
         }
     }
     match SecretService::of_session()? {
@@ -65,10 +67,12 @@ pub fn get_secret(target_name: &str) -> Result<Option<String>, SecretStoreError>
 }
 
 pub fn delete_secret(target_name: &str) -> Result<(), SecretStoreError> {
-    delete_file(target_name)?;
     match SecretService::of_session()? {
-        Some(service) => service.clear(target_name),
-        None => Ok(()),
+        Some(service) => {
+            service.clear(target_name)?;
+            delete_file(target_name)
+        }
+        None => PrivateFiles::of_user()?.write(target_name, ""),
     }
 }
 

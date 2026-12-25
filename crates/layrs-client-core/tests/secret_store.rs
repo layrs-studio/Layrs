@@ -19,9 +19,11 @@ const DEVICE: &str = "fixture";
 const TOKEN: &str = "fixture-token";
 /// Set in the private session, to the folder of the test.
 const SESSION: &str = "LAYRS_TEST_SECRET_SESSION";
+/// What the private session does, when the test has several.
+const STEP: &str = "LAYRS_TEST_SECRET_STEP";
 
 /// Runs the test `name` again in a session of its own, which writes in `home`.
-fn run_in(home: &TempDir, name: &str, mut session: Command) {
+fn run_in(home: &TempDir, name: &str, step: &str, mut session: Command) {
     fs::set_permissions(&home.0, fs::Permissions::from_mode(0o700)).unwrap();
     let status = session
         .arg(std::env::current_exe().unwrap())
@@ -31,6 +33,7 @@ fn run_in(home: &TempDir, name: &str, mut session: Command) {
         .env("HOME", &home.0)
         .env("XDG_RUNTIME_DIR", &home.0)
         .env(SESSION, &home.0)
+        .env(STEP, step)
         .status()
         .expect("start a private session");
     assert!(status.success(), "{name} failed in its private session");
@@ -48,6 +51,7 @@ fn a_session_without_a_keyring_keeps_the_token_in_a_private_file() {
         return run_in(
             &TempDir::new("secret-store"),
             "a_session_without_a_keyring_keeps_the_token_in_a_private_file",
+            "",
             Command::new("env"),
         );
     };
@@ -65,7 +69,7 @@ fn a_session_without_a_keyring_keeps_the_token_in_a_private_file() {
 
     store.delete_token(DEVICE).unwrap();
     assert_eq!(store.get_token(DEVICE).unwrap(), None);
-    assert!(token_files(&home).is_empty());
+    assert_eq!(fs::read(&files[0]).unwrap(), b"");
 }
 
 #[test]
@@ -73,24 +77,11 @@ fn a_session_without_a_keyring_keeps_the_token_in_a_private_file() {
 fn a_keyring_takes_the_token_over_and_never_leaves_it_in_clear() {
     let Some(home) = std::env::var_os(SESSION).map(PathBuf::from) else {
         let home = TempDir::new("secret-store");
-        let bus = home.0.join("bus.conf");
-        // A bus that starts no service: the keyring appears when the test says.
-        fs::write(
-            &bus,
-            format!(
-                "<busconfig><type>session</type><listen>unix:dir={}</listen>\
-                 <policy context=\"default\"><allow send_destination=\"*\"/>\
-                 <allow receive_sender=\"*\"/><allow own=\"*\"/></policy></busconfig>",
-                home.0.display()
-            ),
-        )
-        .unwrap();
-        let mut session = Command::new("dbus-run-session");
-        session.arg("--config-file").arg(bus).arg("--");
         return run_in(
             &home,
             "a_keyring_takes_the_token_over_and_never_leaves_it_in_clear",
-            session,
+            "",
+            bus_session(&home),
         );
     };
     let store = OsSecretStore::new();
@@ -99,8 +90,7 @@ fn a_keyring_takes_the_token_over_and_never_leaves_it_in_clear() {
         .unwrap();
     assert_eq!(token_files(&home).len(), 1);
 
-    let mut keyring = unlocked_keyring();
-    wait_for_keyring(&store);
+    let keyring = unlocked_keyring(&store);
     assert_eq!(
         store.get_token(DEVICE).unwrap().as_deref(),
         Some("signed in without a keyring")
@@ -117,11 +107,64 @@ fn a_keyring_takes_the_token_over_and_never_leaves_it_in_clear() {
     assert!(!error.contains("another token"), "{error}");
     assert!(token_files(&home).is_empty());
 
+    stop(keyring);
+}
+
+#[test]
+#[ignore = "needs dbus-run-session, gnome-keyring-daemon and libsecret"]
+fn a_sign_out_without_the_keyring_holds_in_the_next_desktop_session() {
+    let store = OsSecretStore::new();
+    let Ok(step) = std::env::var(STEP) else {
+        let home = TempDir::new("secret-store");
+        for (step, session) in [
+            ("sign in", bus_session(&home)),
+            ("sign out", Command::new("env")),
+            ("come back", bus_session(&home)),
+        ] {
+            let name = "a_sign_out_without_the_keyring_holds_in_the_next_desktop_session";
+            run_in(&home, name, step, session);
+        }
+        return;
+    };
+    if step == "sign out" {
+        return store.delete_token(DEVICE).unwrap();
+    }
+    let keyring = unlocked_keyring(&store);
+    if step == "sign in" {
+        store.set_token(DEVICE, TOKEN).unwrap();
+    } else {
+        assert_eq!(store.get_token(DEVICE).unwrap(), None);
+        assert_eq!(store.status(DEVICE).provider, "secret-service");
+    }
+    stop(keyring);
+}
+
+/// A session on a bus that starts no service: the keyring appears when the
+/// test says.
+fn bus_session(home: &TempDir) -> Command {
+    let bus = home.0.join("bus.conf");
+    fs::write(
+        &bus,
+        format!(
+            "<busconfig><type>session</type><listen>unix:dir={}</listen>\
+             <policy context=\"default\"><allow send_destination=\"*\"/>\
+             <allow receive_sender=\"*\"/><allow own=\"*\"/></policy></busconfig>",
+            home.0.display()
+        ),
+    )
+    .unwrap();
+    let mut session = Command::new("dbus-run-session");
+    session.arg("--config-file").arg(bus).arg("--");
+    session
+}
+
+fn stop(mut keyring: Child) {
     keyring.kill().unwrap();
     keyring.wait().unwrap();
 }
 
-fn unlocked_keyring() -> Child {
+/// A keyring that answers on the bus of this session.
+fn unlocked_keyring(store: &OsSecretStore) -> Child {
     let mut keyring = Command::new("gnome-keyring-daemon")
         .args(["--foreground", "--unlock", "--components=secrets"])
         .stdin(Stdio::piped())
@@ -129,18 +172,15 @@ fn unlocked_keyring() -> Child {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let mut password = keyring.stdin.take().unwrap();
-    password.write_all(b"fixture").unwrap();
-    keyring
-}
-
-/// Waits on another device, so that nothing asks for the tested token.
-fn wait_for_keyring(store: &OsSecretStore) {
+    let password = keyring.stdin.take();
+    password.unwrap().write_all(b"fixture").unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
+    // Asks about another device, so that nothing asks for the tested token.
     while store.status("no token").provider != "secret-service" {
         assert!(Instant::now() < deadline, "the keyring did not start");
         std::thread::sleep(Duration::from_millis(20));
     }
+    keyring
 }
 
 fn lock_keyring() {

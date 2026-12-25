@@ -32,8 +32,9 @@ impl PrivateFiles {
             .join(blake3::hash(target_name.as_bytes()).to_hex().as_str())
     }
 
-    pub(super) fn holds(&self, target_name: &str) -> bool {
-        self.path(target_name).symlink_metadata().is_ok()
+    pub(super) fn holds_token(&self, target_name: &str) -> bool {
+        let file = self.path(target_name).symlink_metadata();
+        file.is_ok_and(|file| file.len() > 0)
     }
 
     pub(super) fn read(&self, target_name: &str) -> Result<Option<String>, SecretStoreError> {
@@ -78,12 +79,14 @@ impl PrivateFiles {
     pub(super) fn delete(&self, target_name: &str) -> Result<(), SecretStoreError> {
         let path = self.path(target_name);
         let delete = || {
+            let folder = match open_private(&self.folder, libc::O_DIRECTORY) {
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+                folder => folder?,
+            };
+            folder.lock_exclusive()?;
             remove(&path)?;
             remove(&path.with_extension("new"))?;
-            match open_private(&self.folder, libc::O_DIRECTORY) {
-                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-                folder => folder?.sync_all(),
-            }
+            folder.sync_all()
         };
         delete().map_err(|error| failed("delete", &path, error))
     }
@@ -208,6 +211,8 @@ mod tests {
         open_to_others(&files.folder, 0o750);
         assert!(files.read(TARGET).is_err());
         assert!(files.write(TARGET, "never written").is_err());
+        assert!(files.delete(TARGET).is_err());
+        assert!(files.holds_token(TARGET));
     }
 
     #[test]
