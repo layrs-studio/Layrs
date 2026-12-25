@@ -203,10 +203,15 @@ fn the_same_object_several_times_in_a_batch_is_written_once() {
     drop(init_handle(&root));
     let exclusive = open_exclusive(root.path()).unwrap();
     let cas = NativeCas::open_exclusive(&exclusive).unwrap();
-    let small = CanonicalObject::ChunkRaw(Chunk::new(b"repeated".to_vec()).unwrap());
-    let outcomes = put_all(&cas, &vec![small; 16]).unwrap();
-    let written = outcomes.iter().filter(|outcome| !outcome.existed).count();
-    assert_eq!(written, 1);
+    for small in [
+        Chunk::new(b"repeated".to_vec()),
+        Chunk::whole(b"a repeated File".to_vec()),
+    ] {
+        let small = CanonicalObject::ChunkRaw(small.unwrap());
+        let outcomes = put_all(&cas, &vec![small; 16]).unwrap();
+        let written = outcomes.iter().filter(|outcome| !outcome.existed).count();
+        assert_eq!(written, 1);
+    }
     // Concurrent installs of one loose file: the first publishes it, the
     // others take it.
     let CanonicalObject::ChunkRaw(chunk) = loose_chunk(42) else {

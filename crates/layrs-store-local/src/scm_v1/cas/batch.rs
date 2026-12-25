@@ -3,7 +3,8 @@
 use super::pack::{self, FileIdentity, Recipe};
 use super::*;
 use layrs_core::scm::FileId;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::collections::hash_map::{Entry, HashMap};
 
 /// A File the batch stores as one file record: a single-chunk manifest whose
 /// chunk and manifest are both new in the batch.
@@ -17,6 +18,8 @@ pub(crate) struct PlannedFile {
 #[derive(Debug, Default)]
 pub(crate) struct FileRecordPlan {
     by_chunk: HashMap<[u8; 32], PlannedFile>,
+    /// The Files of these records: a batch keeps one for each.
+    files: HashSet<[u8; 32]>,
     covered_manifests: HashSet<[u8; 32]>,
 }
 
@@ -32,11 +35,9 @@ impl FileRecordPlan {
         whole_files: &HashSet<[u8; 32]>,
     ) -> CasResult<Self> {
         let mut plan = Self::default();
-        // Whole manifests first: their chunk can only be a file record, and a
-        // batch keeps one record per FileId.
+        // Whole manifests first: their chunk can only be a file record.
         let mut manifests: Vec<&FileManifest> = manifests.into_iter().collect();
         manifests.sort_by_key(|manifest| !manifest.chunks_are_whole());
-        let mut planned_files: HashSet<[u8; 32]> = HashSet::new();
         for manifest in manifests {
             let Some(recipe) = Recipe::of(manifest) else {
                 continue;
@@ -44,9 +45,7 @@ impl FileRecordPlan {
             let file = manifest.file_id().digest_bytes();
             // A File whose whole chunk the batch supplies keeps its v1 form
             // explicit: its file record is the whole one.
-            if planned_files.contains(&file)
-                || (!manifest.chunks_are_whole() && whole_files.contains(&file))
-            {
+            if !manifest.chunks_are_whole() && whole_files.contains(&file) {
                 continue;
             }
             let chunk = &manifest.chunks()[0];
@@ -56,29 +55,42 @@ impl FileRecordPlan {
             let chunk_object = StoreObjectId::ChunkRaw(chunk.chunk_id().clone());
             let manifest_object = StoreObjectId::FileManifest(manifest.id().clone());
             let chunk_raw = pack::raw_digest(&chunk_object)?;
-            if plan.by_chunk.contains_key(&chunk_raw)
-                || !catalog.placements(&chunk_object)?.is_empty()
+            if !catalog.placements(&chunk_object)?.is_empty()
                 || !catalog.placements(&manifest_object)?.is_empty()
             {
                 continue;
             }
             let manifest_raw = pack::raw_digest(&manifest_object)?;
-            planned_files.insert(file);
-            plan.covered_manifests.insert(manifest_raw);
-            plan.by_chunk.insert(
-                chunk_raw,
-                PlannedFile {
-                    identity: FileIdentity {
-                        file_id: file,
-                        chunk_id: chunk_raw,
-                        recipe,
-                        manifest_id: manifest_raw,
-                    },
-                    byte_length: manifest.byte_length(),
+            let planned = plan.add(PlannedFile {
+                identity: FileIdentity {
+                    file_id: file,
+                    chunk_id: chunk_raw,
+                    recipe,
+                    manifest_id: manifest_raw,
                 },
-            );
+                byte_length: manifest.byte_length(),
+            });
+            if planned {
+                plan.covered_manifests.insert(manifest_raw);
+            }
         }
         Ok(plan)
+    }
+
+    /// Plans the record of a File, and returns whether it is the batch's one
+    /// for this File and this chunk.
+    fn add(&mut self, planned: PlannedFile) -> bool {
+        let identity = planned.identity;
+        match self.by_chunk.entry(identity.chunk_id) {
+            Entry::Occupied(known) => *known.get() == planned,
+            Entry::Vacant(free) => {
+                let first = self.files.insert(identity.file_id);
+                if first {
+                    free.insert(planned);
+                }
+                first
+            }
+        }
     }
 }
 
@@ -295,22 +307,16 @@ impl NativeCas {
             recipe: Recipe::Whole,
             manifest_id: manifest.id().digest_bytes(),
         };
-        self.batch_state(|batch| {
-            let planned = &mut batch.plan.by_chunk;
-            if planned.values().any(|file| file.identity.file_id == raw) {
-                return Err(failed(
-                    "a batch keeps one file record per FileId".to_owned(),
-                ));
-            }
-            planned.insert(
-                raw,
-                PlannedFile {
-                    identity,
-                    byte_length: chunk.byte_length(),
-                },
-            );
-            Ok(identity)
-        })
+        let planned = PlannedFile {
+            identity,
+            byte_length: chunk.byte_length(),
+        };
+        if !self.batch_state(|batch| Ok(batch.plan.add(planned)))? {
+            return Err(failed(
+                "a batch keeps one file record per FileId".to_owned(),
+            ));
+        }
+        Ok(identity)
     }
 
     /// Whether some registered copy of `object_id` is this object: `body`
