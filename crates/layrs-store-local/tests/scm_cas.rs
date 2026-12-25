@@ -136,73 +136,63 @@ fn cas_open_requires_a_ready_handle_and_never_bootstraps_paths() {
     assert!(!handle.layout().objects_dir().exists());
 }
 
-/// A batch is durable at its end (journal-ordered on NTFS, coalesced
-/// directory syncs elsewhere or when forced): every object reads back
-/// exactly, from its pack or, too large for one, from its shard path; the
-/// Store scrubs clean, nothing stays staged, and a second batch writes none
-/// of them again.
+/// Every object of a batch reads back exactly, from its pack (a file, or an image
+/// in the database) or, too large for one, from its shard path; the Store scrubs
+/// clean, nothing stays staged, and a second batch writes none of them again.
 #[test]
-fn a_batch_of_every_kind_reads_back_in_each_durability_mode() {
-    for mode in [None, Some("coalesced"), Some("per-object")] {
-        for pack_file in [false, true] {
-            let root = TestRoot::new("batch");
-            drop(init_handle(&root));
-            if pack_file {
-                set_inline_pack_limit(root.path(), Some(0));
-            }
-            let mut objects = fixture_objects();
-            for index in 0..300_u32 {
-                objects.push(CanonicalObject::ChunkRaw(
-                    Chunk::new(format!("batch chunk {index}").into_bytes()).unwrap(),
-                ));
-            }
-            let packed = objects.len();
-            objects.extend([loose_chunk(1), loose_chunk(2)]);
-            match mode {
-                // Process-wide, but every mode is correct for concurrent tests.
-                Some(value) => unsafe { std::env::set_var("LAYRS_CAS_BATCH_DURABILITY", value) },
-                None => unsafe { std::env::remove_var("LAYRS_CAS_BATCH_DURABILITY") },
-            }
-            let first = plant(&root, "first", &objects);
-            let second = plant(&root, "second", &objects);
-            unsafe { std::env::remove_var("LAYRS_CAS_BATCH_DURABILITY") };
-            assert_eq!(first.len(), objects.len());
-            assert!(first.iter().all(|outcome| !outcome.existed), "{mode:?}");
-            assert!(second.iter().all(|outcome| outcome.existed), "{mode:?}");
-
-            let store = open_store(root.path()).unwrap();
-            let cas = NativeCas::open(&store).unwrap();
-            for (index, object) in objects.iter().enumerate() {
-                let id = object.object_id();
-                assert!(cas.contains(&id).unwrap());
-                cas.verify(&id).unwrap();
-                assert_eq!(cas.read(&id).unwrap(), *object);
-                let location = cas.locate(&id).unwrap().unwrap();
-                if index < packed {
-                    assert_eq!(
-                        matches!(location, CasLocation::Packed { .. }),
-                        pack_file,
-                        "{location:?}"
-                    );
-                } else {
-                    let digest = id.as_str().strip_prefix("blake3:").unwrap();
-                    let shard = Path::new("chunk_raw")
-                        .join(&digest[0..2])
-                        .join(&digest[2..4])
-                        .join(digest);
-                    assert_eq!(location.path(), cas.objects_dir().join(shard));
-                    let CanonicalObject::ChunkRaw(chunk) = object else {
-                        unreachable!()
-                    };
-                    assert_eq!(fs::read(location.path()).unwrap(), chunk.bytes());
-                }
-            }
-            let report = cas.scrub().unwrap();
-            assert!(report.is_clean(), "{mode:?}: {:?}", report.issues);
-            // The fixture's manifest is kept with its chunk, as one record.
-            assert_eq!(report.checked_objects, objects.len() as u64 - 1);
-            assert_eq!(fs::read_dir(cas.staging_dir()).unwrap().count(), 0);
+fn a_batch_of_every_kind_reads_back() {
+    for pack_file in [false, true] {
+        let root = TestRoot::new("batch");
+        drop(init_handle(&root));
+        if pack_file {
+            set_inline_pack_limit(root.path(), Some(0));
         }
+        let mut objects = fixture_objects();
+        for index in 0..300_u32 {
+            objects.push(CanonicalObject::ChunkRaw(
+                Chunk::new(format!("batch chunk {index}").into_bytes()).unwrap(),
+            ));
+        }
+        let packed = objects.len();
+        objects.extend([loose_chunk(1), loose_chunk(2)]);
+        let first = plant(&root, "first", &objects);
+        let second = plant(&root, "second", &objects);
+        assert_eq!(first.len(), objects.len());
+        assert!(first.iter().all(|outcome| !outcome.existed));
+        assert!(second.iter().all(|outcome| outcome.existed));
+
+        let store = open_store(root.path()).unwrap();
+        let cas = NativeCas::open(&store).unwrap();
+        for (index, object) in objects.iter().enumerate() {
+            let id = object.object_id();
+            assert!(cas.contains(&id).unwrap());
+            cas.verify(&id).unwrap();
+            assert_eq!(cas.read(&id).unwrap(), *object);
+            let location = cas.locate(&id).unwrap().unwrap();
+            if index < packed {
+                assert_eq!(
+                    matches!(location, CasLocation::Packed { .. }),
+                    pack_file,
+                    "{location:?}"
+                );
+            } else {
+                let digest = id.as_str().strip_prefix("blake3:").unwrap();
+                let shard = Path::new("chunk_raw")
+                    .join(&digest[0..2])
+                    .join(&digest[2..4])
+                    .join(digest);
+                assert_eq!(location.path(), cas.objects_dir().join(shard));
+                let CanonicalObject::ChunkRaw(chunk) = object else {
+                    unreachable!()
+                };
+                assert_eq!(fs::read(location.path()).unwrap(), chunk.bytes());
+            }
+        }
+        let report = cas.scrub().unwrap();
+        assert!(report.is_clean(), "{:?}", report.issues);
+        // The fixture's manifest is kept with its chunk, as one record.
+        assert_eq!(report.checked_objects, objects.len() as u64 - 1);
+        assert_eq!(fs::read_dir(cas.staging_dir()).unwrap().count(), 0);
     }
 }
 

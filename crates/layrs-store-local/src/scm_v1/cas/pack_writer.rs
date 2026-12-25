@@ -4,7 +4,6 @@ use super::pack::{self, PackBuilder};
 use super::*;
 use crate::scm_v1::forced::forced;
 use std::ffi::OsString;
-use std::sync::OnceLock;
 
 /// A pack's registration: name, metadata digest, logical entries.
 pub(super) type PackRegistration = (OsString, [u8; 32], u64);
@@ -75,25 +74,14 @@ impl Drop for OpenPack {
 /// The largest image `cas_pack_inline` accepts (its CHECK).
 pub(super) const MAX_INLINE_IMAGE_BYTES: usize = 1024 * 1024;
 
-/// Bytes up to which a batch's pack is kept in memory and registered inline, by
-/// default: `LAYRS_CAS_INLINE_MAX` (bytes; 0 never inlines; at most
-/// `MAX_INLINE_IMAGE_BYTES`), else 256 KiB.
-fn default_inline_pack_limit() -> usize {
-    static FROM_ENV: OnceLock<usize> = OnceLock::new();
-    *FROM_ENV.get_or_init(|| {
-        std::env::var("LAYRS_CAS_INLINE_MAX")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(256 * 1024)
-            .min(MAX_INLINE_IMAGE_BYTES)
-    })
-}
+/// Bytes up to which a batch's pack is kept in memory and registered inline.
+const INLINE_IMAGE_BYTES: usize = 256 * 1024;
 
 impl NativeCas {
     pub(super) fn inline_pack_limit(&self) -> usize {
         forced(&self.root)
             .inline_pack_limit
-            .map_or_else(default_inline_pack_limit, |limit| {
+            .map_or(INLINE_IMAGE_BYTES, |limit| {
                 limit.min(MAX_INLINE_IMAGE_BYTES)
             })
     }

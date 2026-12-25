@@ -1168,11 +1168,7 @@ impl NativeCas {
     }
 
     fn begin_batch(&self) -> CasResult<()> {
-        let mode = match std::env::var("LAYRS_CAS_BATCH_DURABILITY").as_deref() {
-            Ok("per-object") => return Ok(()),
-            Ok("coalesced") => BatchDurability::Coalesced,
-            _ => batch_durability_for(&self.root),
-        };
+        let mode = batch_durability_for(&self.root);
         let root = self.pinned_root()?;
         let staging = root
             .open_child(OsStr::new(STAGING_DIR))
