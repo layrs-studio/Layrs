@@ -109,9 +109,7 @@ impl PgTransactionStore {
                 return Ok(stored);
             }
             let mut prepared = self.prepare(submission).await?;
-            let _budget_writer = self.repository.cas_budget_writer().await;
-            let mut tx = self.repository.pool().begin().await?;
-            self.repository.lock_cas_budget(&mut tx).await?;
+            let (_writer, mut tx) = self.repository.begin_writer().await?;
             let reviewers =
                 collaboration::gates::lock_reviewers(&mut tx, &request.space_id).await?;
             let current = lock_authority(&mut tx, principal, &request.space_id).await?;

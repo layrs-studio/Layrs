@@ -9,7 +9,7 @@ impl PgCollaborationStore {
         run: &str,
     ) -> V3StoreResult<serde_json::Value> {
         let authority = self.authority(principal, space, V3Action::RunProof).await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let row = sqlx::query("SELECT policy_set_id,authorization_epoch,execution_requested,execution_started_at IS NOT NULL AS started,to_char(execution_started_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS started_at,proof_object_id,expires_at>clock_timestamp() AS current FROM layrs_collaboration.runs WHERE run_id=$1 AND space_id=$2 AND runner_principal_id=$3 FOR UPDATE")
             .bind(run).bind(space.as_str()).bind(principal.principal_id.as_str())
             .fetch_optional(&mut *tx).await?.ok_or(V3StoreError::NotFound)?;

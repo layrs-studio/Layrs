@@ -36,6 +36,9 @@ impl CasQuotas {
     }
 }
 
+/// The turn of one writer of this process.
+pub(crate) type BudgetWriter = tokio::sync::OwnedMutexGuard<()>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CasBudgetUsage {
@@ -56,11 +59,22 @@ pub async fn read_cas_budget(
 }
 
 impl PgV3Repository {
+    /// A transaction that holds the budget lock, and this process's writer
+    /// gate, which the caller keeps as long as the transaction: writers then
+    /// wait without a connection, and the one that runs always finds one more
+    /// for its authorizer and its reads.
+    pub(crate) async fn begin_writer(
+        &self,
+    ) -> V3StoreResult<(BudgetWriter, Transaction<'static, Postgres>)> {
+        let writer = self.cas_budget_writer().await;
+        let mut tx = self.pool().begin().await?;
+        self.lock_cas_budget(&mut tx).await?;
+        Ok((writer, tx))
+    }
+
     /// Must precede identity, Space and catalogue row locks in writer paths.
     /// A transaction-scoped advisory lock works across processes and releases
     /// automatically on crash/rollback. All serving replicas need equal limits.
-    /// Writers acquire the repository's local gate before opening a SQL
-    /// transaction, so waiters cannot exhaust the pool needed by authorization.
     pub(crate) async fn lock_cas_budget(
         &self,
         tx: &mut Transaction<'_, Postgres>,

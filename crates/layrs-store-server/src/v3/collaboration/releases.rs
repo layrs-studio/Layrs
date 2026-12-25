@@ -222,7 +222,7 @@ impl PgCollaborationStore {
         let (manifest, record) = self
             .release_manifest(principal, &authority, release, V3Action::ReadReleases)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let history = self
             .release_history_locked(&mut tx, space, release, &manifest, record.target_step_id())
             .await?;
@@ -262,7 +262,7 @@ impl PgCollaborationStore {
             bindings.push((object.clone(), record.target_step_id().clone()));
             releases.push(serde_json::json!({"productObjectId":object,"record":record}));
         }
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         for (manifest, step) in bindings {
             self.pin_release_objects(&mut tx, space, &manifest, &step)
                 .await?;
@@ -335,7 +335,7 @@ impl PgCollaborationStore {
         let (manifest, record) = self
             .release_manifest(principal, &authority, release, action)
             .await?;
-        let (mut tx, reviewers) = self
+        let (_writer, mut tx, reviewers) = self
             .lock(principal, &authority, revocation.is_none())
             .await?;
         let history = self

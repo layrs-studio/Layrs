@@ -235,7 +235,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::AdministerPolicy)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let workspace = self
             .organisation_scope(&mut tx, principal, space, false)
             .await?;
@@ -282,9 +282,7 @@ impl PgCollaborationStore {
         if existing.is_none() != (request.expected_version == 0) {
             return Err(invalid("organisation_team_version_conflict"));
         }
-        let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await?;
-        self.repository.lock_cas_budget(&mut tx).await?;
+        let (_writer, mut tx) = self.repository.begin_writer().await?;
         super::super::transaction_store::lock_identity(&mut tx, principal, space).await?;
         let workspace = self
             .organisation_scope(&mut tx, principal, space, true)
@@ -374,9 +372,7 @@ impl PgCollaborationStore {
         {
             return Err(invalid("invalid_organisation_team_archive"));
         }
-        let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await?;
-        self.repository.lock_cas_budget(&mut tx).await?;
+        let (_writer, mut tx) = self.repository.begin_writer().await?;
         super::super::transaction_store::lock_identity(&mut tx, principal, space).await?;
         let workspace = self
             .organisation_scope(&mut tx, principal, space, true)
@@ -432,9 +428,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::AdministerPolicy)
             .await?;
-        let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await?;
-        self.repository.lock_cas_budget(&mut tx).await?;
+        let (_writer, mut tx) = self.repository.begin_writer().await?;
         super::super::transaction_store::lock_identity(&mut tx, principal, space).await?;
         let workspace = self
             .organisation_scope(&mut tx, principal, space, false)

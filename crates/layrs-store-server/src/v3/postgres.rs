@@ -127,7 +127,7 @@ impl PgV3Repository {
         self.quotas
     }
 
-    pub(crate) async fn cas_budget_writer(&self) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn cas_budget_writer(&self) -> super::quota::BudgetWriter {
         self.budget_writer.clone().lock_owned().await
     }
 

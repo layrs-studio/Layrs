@@ -17,7 +17,7 @@ impl PgCollaborationStore {
         request: GrantMemberRequest,
     ) -> V3StoreResult<serde_json::Value> {
         let prepared = self.prepare_member_grant(principal, space, request).await?;
-        let mut tx = self.lock_member_grant(principal, space, &prepared).await?;
+        let (_writer, mut tx) = self.lock_member_grant(principal, space, &prepared).await?;
         let result = self
             .install_member_grant(&mut tx, principal, space, &prepared)
             .await?;
@@ -94,14 +94,12 @@ impl PgCollaborationStore {
         principal: &PrincipalContext,
         space: &SpaceId,
         prepared: &PreparedMemberGrant,
-    ) -> V3StoreResult<Transaction<'a, Postgres>> {
+    ) -> V3StoreResult<(BudgetWriter, Transaction<'a, Postgres>)> {
         let PreparedMemberGrant {
             authority, request, ..
         } = prepared;
         // Match transaction lock order: Principal/membership before Space.
-        let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await?;
-        self.repository.lock_cas_budget(&mut tx).await?;
+        let (writer, mut tx) = self.repository.begin_writer().await?;
         let kind:Option<String>=sqlx::query_scalar("SELECT principal_kind FROM principals WHERE principal_id=$1 AND deployment_id=$2 AND status='active' FOR SHARE").bind(request.principal_id.as_str()).bind(&principal.deployment_id).fetch_optional(&mut *tx).await?;
         let kind = kind.ok_or(V3StoreError::NotFound)?;
         if matches!(request.role, MemberRole::Automation) && kind != "service"
@@ -148,7 +146,7 @@ impl PgCollaborationStore {
         if membership.is_none() && !matches!(request.role, MemberRole::Revoked) {
             sqlx::query("INSERT INTO workspace_memberships(workspace_id,principal_id,role,state) VALUES($1,$2,'member','active')").bind(&workspace).bind(request.principal_id.as_str()).execute(&mut *tx).await?;
         }
-        Ok(tx)
+        Ok((writer, tx))
     }
     pub(super) async fn install_member_grant(
         &self,

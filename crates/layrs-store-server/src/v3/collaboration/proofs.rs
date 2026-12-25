@@ -17,7 +17,7 @@ impl PgCollaborationStore {
             .authority(principal, space, V3Action::ReadReviews)
             .await?;
         let policies = self.policy_products(&authority).await?;
-        let (mut tx, locked) = self.locked_with_reviewers(principal, &authority).await?;
+        let (_writer, mut tx, locked) = self.locked_with_reviewers(principal, &authority).await?;
         let raw:Option<String>=sqlx::query_scalar("SELECT canonical_document_jcs FROM layrs_collaboration.layer_protections WHERE space_id=$1 AND layer_id=$2").bind(space.as_str()).bind(layer.as_str()).fetch_optional(&mut *tx).await?;
         let protection: LayerProtection =
             serde_json::from_str(&raw.ok_or(V3StoreError::NotFound)?).map_err(bad)?;
@@ -112,7 +112,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::Bootstrap)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let row=sqlx::query("SELECT r.run_id,r.step_id,r.recipe_object_id,r.runner_principal_id,r.proof_object_id,r.outcome,to_char(r.expires_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS expires_at,to_char(r.completed_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS completed_at,p.canonical_envelope_jcs,c.evidence_object_id AS cancellation_object_id,c.canonical_document_jcs AS cancellation_document,CASE WHEN c.run_id IS NOT NULL THEN 'cancelled' WHEN r.proof_object_id IS NOT NULL THEN 'completed' WHEN r.expires_at<=clock_timestamp() THEN 'expired' WHEN r.execution_requested AND r.execution_started_at IS NULL THEN 'queued' ELSE 'running' END AS status FROM layrs_collaboration.runs r LEFT JOIN products p ON p.product_object_id=r.proof_object_id LEFT JOIN layrs_collaboration.run_cancellations c ON c.run_id=r.run_id AND c.space_id=r.space_id WHERE r.space_id=$1 AND r.run_id=$2").bind(space.as_str()).bind(run).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::NotFound)?;
         let cancellation = super::run_cancellation::cancellation_from_row(&row)?;
         let raw: Option<String> = row.get("canonical_envelope_jcs");
@@ -268,7 +268,7 @@ impl PgCollaborationStore {
             configured_at: timestamp,
         };
         let evidence = self.evidence(&protection).await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         for runner in &protection.trusted_runner_principal_ids {
             let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM spaces s JOIN workspace_memberships m USING(workspace_id) JOIN principals p USING(principal_id) WHERE s.space_id=$1 AND p.principal_id=$2 AND p.principal_kind='service' AND p.status='active' AND m.state='active')").bind(space.as_str()).bind(runner.as_str()).fetch_one(&mut *tx).await?;
             if !active {
@@ -307,7 +307,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::Bootstrap)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let raw:Option<String>=sqlx::query_scalar("SELECT canonical_document_jcs FROM layrs_collaboration.layer_protections WHERE space_id=$1 AND layer_id=$2").bind(space.as_str()).bind(layer.as_str()).fetch_optional(&mut *tx).await?;
         match raw {
             Some(raw) => serde_json::from_str(&raw).map_err(bad),
@@ -345,7 +345,7 @@ impl PgCollaborationStore {
         } else {
             digest(&request)?
         };
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         if !super::super::space_access::service_principal(&mut *tx, principal).await? {
             return Err(invalid("proof_requires_service_identity"));
         }
@@ -394,7 +394,7 @@ impl PgCollaborationStore {
         let authority = self.authority(principal, space, V3Action::RunProof).await?;
         let completion_digest = digest(&request)?;
         let policies = self.policy_products(&authority).await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let row=sqlx::query("SELECT step_id,recipe_object_id,policy_set_id,authorization_epoch,completion_digest,proof_object_id,execution_requested AND execution_started_at IS NULL AS awaiting_execution,expires_at>clock_timestamp() AS current FROM layrs_collaboration.runs WHERE run_id=$1 AND space_id=$2 AND runner_principal_id=$3 FOR UPDATE").bind(run).bind(space.as_str()).bind(principal.principal_id.as_str()).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::NotFound)?;
         let cancelled:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM layrs_collaboration.run_cancellations WHERE space_id=$1 AND run_id=$2)").bind(space.as_str()).bind(run).fetch_one(&mut *tx).await?;
         if cancelled {

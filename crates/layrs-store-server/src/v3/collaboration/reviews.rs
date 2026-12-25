@@ -105,7 +105,7 @@ impl PgCollaborationStore {
             created_at: now()?,
         };
         let object = self.evidence(&document).await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         if let Some(row)=sqlx::query("SELECT request_digest,canonical_document_jcs FROM layrs_collaboration.review_versions v JOIN layrs_collaboration.reviews r USING(review_id) WHERE r.space_id=$1 AND r.author_principal_id=$2 AND v.review_id=$3 AND v.version=$4").bind(space.as_str()).bind(principal.principal_id.as_str()).bind(&review_id).bind(version as i32).fetch_optional(&mut *tx).await?{
             if row.get::<String,_>("request_digest")!=request_digest{return Err(invalid("idempotency_digest_mismatch"))}
             return serde_json::from_str(&row.get::<String,_>("canonical_document_jcs")).map_err(bad)
@@ -165,7 +165,7 @@ impl PgCollaborationStore {
         let action_id = key_id("review-action", principal, space, &request.idempotency_key);
         let request_digest = digest(&(review_id, &request))?;
         // Space lock serializes new versions and decisions; Evidence CAS is immutable.
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         if let Some(row)=sqlx::query("SELECT request_digest,canonical_document_jcs FROM layrs_collaboration.review_actions WHERE action_id=$1").bind(&action_id).fetch_optional(&mut *tx).await?{if row.get::<String,_>("request_digest")!=request_digest{return Err(invalid("idempotency_digest_mismatch"))}return serde_json::from_str(&row.get::<String,_>("canonical_document_jcs")).map_err(bad)}
         let row=sqlx::query("SELECT r.author_principal_id,r.lifecycle,v.proposal_object_id,v.proposed_step_id,v.policy_set_id,v.authorization_epoch FROM layrs_collaboration.reviews r JOIN layrs_collaboration.review_versions v ON v.review_id=r.review_id AND v.version=r.latest_version WHERE r.review_id=$1 AND r.space_id=$2 AND r.latest_version=$3").bind(review_id).bind(space.as_str()).bind(request.version as i32).fetch_optional(&mut *tx).await?.ok_or(invalid("stale_review_version"))?;
         if let Some(anchor) = &request.anchor {
@@ -257,7 +257,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::ReadReviews)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let lifecycle: Option<String> = sqlx::query_scalar(
             "SELECT lifecycle FROM layrs_collaboration.reviews WHERE space_id=$1 AND review_id=$2",
         )

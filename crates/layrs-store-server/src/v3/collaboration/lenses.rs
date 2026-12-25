@@ -694,7 +694,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::AdministerPolicy)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         if !super::super::space_access::workspace_administrator(&mut *tx, principal, space).await? {
             return Err(V3StoreError::InvalidCapability);
         }

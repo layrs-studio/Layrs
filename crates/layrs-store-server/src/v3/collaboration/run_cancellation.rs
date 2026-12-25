@@ -56,7 +56,7 @@ impl PgCollaborationStore {
             Err(error) => return Err(error),
         };
         let request_digest = digest(&(&principal.principal_id, &request))?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let row=sqlx::query("SELECT step_id,recipe_object_id,runner_principal_id,policy_set_id,authorization_epoch,proof_object_id FROM layrs_collaboration.runs WHERE space_id=$1 AND run_id=$2 FOR UPDATE")
             .bind(space.as_str()).bind(run).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::NotFound)?;
         let producer: String = row.get("runner_principal_id");

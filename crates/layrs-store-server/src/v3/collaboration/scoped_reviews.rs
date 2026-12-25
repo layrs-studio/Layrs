@@ -148,7 +148,7 @@ impl PgCollaborationStore {
         let fingerprint = self
             .scoped_fingerprint(principal, &authority, V3Action::ScopedReviewWrite)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         if let Some(row) = sqlx::query("SELECT candidate_id,request_digest FROM layrs_collaboration.scoped_reviews WHERE review_id=$1 AND space_id=$2")
             .bind(&review_id).bind(space.as_str()).fetch_optional(&mut *tx).await? {
             if row.get::<String,_>("candidate_id") != request.candidate_id
@@ -200,7 +200,7 @@ impl PgCollaborationStore {
             V3Action::ScopedReviewWrite
         };
         let authority = self.scoped_authority(principal, space, grant).await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let review = sqlx::query("SELECT candidate_id,author_principal_id,lifecycle FROM layrs_collaboration.scoped_reviews WHERE space_id=$1 AND review_id=$2")
             .bind(space.as_str()).bind(review_id).fetch_optional(&mut *tx).await?
             .ok_or(V3StoreError::NotFound)?;
@@ -328,7 +328,7 @@ impl PgCollaborationStore {
                 Ok(value)
             })
             .transpose()?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let anchor = if let Some(cursor) = &cursor {
             cursor.anchor.clone()
         } else {
@@ -408,7 +408,7 @@ impl PgCollaborationStore {
         let authority = self
             .scoped_authority(principal, space, V3Action::ScopedReviewRead)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let row = sqlx::query("SELECT review_id,candidate_id,author_principal_id,title,lifecycle,to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at,author_content_restricted,author_visibility_fingerprint FROM layrs_collaboration.scoped_reviews WHERE space_id=$1 AND review_id=$2")
             .bind(space.as_str()).bind(review_id).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::NotFound)?;
         let candidate = self
@@ -478,7 +478,7 @@ impl PgCollaborationStore {
         let authority = self
             .scoped_authority(principal, space, V3Action::ScopedReviewRead)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let candidate_id: String = sqlx::query_scalar("SELECT candidate_id FROM layrs_collaboration.scoped_reviews WHERE space_id=$1 AND review_id=$2")
             .bind(space.as_str()).bind(review_id).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::NotFound)?;
         let candidate = self
@@ -498,7 +498,7 @@ impl PgCollaborationStore {
         let authority = self
             .scoped_authority(principal, space, V3Action::ScopedReviewWrite)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let row = sqlx::query("SELECT candidate_id,lifecycle FROM layrs_collaboration.scoped_reviews WHERE space_id=$1 AND review_id=$2")
             .bind(space.as_str()).bind(review_id).fetch_optional(&mut *tx).await?
             .ok_or(V3StoreError::NotFound)?;

@@ -61,7 +61,7 @@ impl PgCollaborationStore {
         {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let anchor = match &cursor {
             Some(c)=>c.anchor,
             None=>sqlx::query_scalar("SELECT coalesce(max(sequence),0) FROM layrs_collaboration.notifications WHERE space_id=$1 AND event_kind='review.proposed'").bind(space.as_str()).fetch_one(&mut *tx).await?,

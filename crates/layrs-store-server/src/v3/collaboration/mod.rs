@@ -68,7 +68,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::AdministerPolicy)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         if !super::transaction_choose::administrator(&mut tx, principal, space).await? {
             return Err(V3StoreError::InvalidCapability);
         }
@@ -114,15 +114,16 @@ impl PgCollaborationStore {
         &self,
         principal: &PrincipalContext,
         authority: &SpaceAuthority,
-    ) -> V3StoreResult<Transaction<'_, Postgres>> {
-        Ok(self.lock(principal, authority, false).await?.0)
+    ) -> V3StoreResult<(BudgetWriter, Transaction<'_, Postgres>)> {
+        let (writer, tx, _) = self.lock(principal, authority, false).await?;
+        Ok((writer, tx))
     }
     /// As `locked`, and the reviewers of the Space stay what they are too.
     async fn locked_with_reviewers(
         &self,
         principal: &PrincipalContext,
         authority: &SpaceAuthority,
-    ) -> V3StoreResult<(Transaction<'_, Postgres>, BTreeSet<String>)> {
+    ) -> V3StoreResult<(BudgetWriter, Transaction<'_, Postgres>, BTreeSet<String>)> {
         self.lock(principal, authority, true).await
     }
     async fn lock(
@@ -130,10 +131,8 @@ impl PgCollaborationStore {
         principal: &PrincipalContext,
         authority: &SpaceAuthority,
         reviewers: bool,
-    ) -> V3StoreResult<(Transaction<'_, Postgres>, BTreeSet<String>)> {
-        let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await?;
-        self.repository.lock_cas_budget(&mut tx).await?;
+    ) -> V3StoreResult<(BudgetWriter, Transaction<'_, Postgres>, BTreeSet<String>)> {
+        let (writer, mut tx) = self.repository.begin_writer().await?;
         let reviewers = if reviewers {
             gates::lock_reviewers(&mut tx, &authority.space_id).await?
         } else {
@@ -143,7 +142,7 @@ impl PgCollaborationStore {
         if !current.is_still(authority) {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
-        Ok((tx, reviewers))
+        Ok((writer, tx, reviewers))
     }
     async fn evidence<T: Serialize>(&self, value: &T) -> V3StoreResult<PreparedCasObject> {
         let bytes = serde_jcs::to_vec(value).map_err(bad)?;

@@ -2,11 +2,12 @@
 #[path = "support/installation.rs"]
 mod installation;
 use axum::http::StatusCode;
-use installation::{Account, Installation, new_space};
+use installation::{Account, Installation, new_space, repository};
 use layrs_store_server::v3::*;
 use layrs_sync::v3::PrincipalId;
 use serde_json::json;
-use sqlx::Executor;
+use sqlx::{Executor, postgres::PgPoolOptions};
+use std::time::Duration;
 
 #[tokio::test]
 #[ignore = "requires explicit isolated LAYRS_TEST_DATABASE_URL"]
@@ -119,6 +120,18 @@ async fn invitations_are_nominative_atomic_expiring_and_never_regrant_on_replay(
             .await
             .is_ok()
     );
+    // Who holds the Space may need a second connection: those who wait for it
+    // must not have taken them all.
+    let connections = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with((*server.pool.connect_options()).clone());
+    let connections = connections.await.unwrap();
+    let busy = PgCollaborationStore::new(repository(&connections, &server.config).await);
+    let lists = (0..6).map(|_| busy.list_scoped_reviews(&context, &space, Default::default()));
+    for list in futures_util::future::join_all(lists).await {
+        assert!(list.unwrap().reviews.is_empty());
+    }
     collaboration
         .grant_member(
             &alice_context,

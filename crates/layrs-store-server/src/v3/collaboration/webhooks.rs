@@ -12,7 +12,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::AdministerPolicy)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM layrs_collaboration.webhooks WHERE space_id=$1",
         )
@@ -38,7 +38,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::AdministerPolicy)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let old:Option<i64>=sqlx::query_scalar("SELECT secret_generation FROM layrs_collaboration.webhooks WHERE webhook_id=$1 AND space_id=$2 FOR UPDATE").bind(id).bind(space.as_str()).fetch_optional(&mut *tx).await?;
         let mut generation = old.ok_or(V3StoreError::NotFound)?;
         match action {
@@ -74,7 +74,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::AdministerPolicy)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let rows=sqlx::query("SELECT webhook_id,url,event_kinds,secret_generation,enabled,created_at::text FROM layrs_collaboration.webhooks WHERE space_id=$1 ORDER BY created_at").bind(space.as_str()).fetch_all(&mut *tx).await?;
         Ok(
             serde_json::json!({"webhooks":rows.iter().map(|r|serde_json::json!({"webhookId":r.get::<String,_>("webhook_id"),"url":r.get::<String,_>("url"),"eventKinds":r.get::<Vec<String>,_>("event_kinds"),"secretGeneration":r.get::<i64,_>("secret_generation"),"enabled":r.get::<bool,_>("enabled"),"createdAt":r.get::<String,_>("created_at")})).collect::<Vec<_>>()}),
@@ -89,7 +89,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::AdministerPolicy)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let rows=sqlx::query("SELECT d.delivery_id,d.notification_sequence,d.state,d.attempts,d.last_status,d.last_error,d.next_attempt_at::text FROM layrs_collaboration.webhook_deliveries d JOIN layrs_collaboration.webhooks h USING(webhook_id) WHERE h.space_id=$1 AND h.webhook_id=$2 ORDER BY d.notification_sequence DESC LIMIT 100").bind(space.as_str()).bind(id).fetch_all(&mut *tx).await?;
         Ok(
             serde_json::json!({"deliveries":rows.iter().map(|r|serde_json::json!({"deliveryId":r.get::<String,_>("delivery_id"),"sequence":r.get::<i64,_>("notification_sequence"),"state":r.get::<String,_>("state"),"attempts":r.get::<i32,_>("attempts"),"lastStatus":r.get::<Option<i32>,_>("last_status"),"lastError":r.get::<Option<String>,_>("last_error"),"nextAttemptAt":r.get::<String,_>("next_attempt_at")})).collect::<Vec<_>>()}),

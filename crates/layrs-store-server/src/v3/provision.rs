@@ -205,9 +205,7 @@ impl PgV3Repository {
         let first = self
             .first_records(principal, request.initial_layer.as_ref(), &seed)
             .await?;
-        let _budget_writer = self.cas_budget_writer().await;
-        let mut tx = self.pool().begin().await?;
-        self.lock_cas_budget(&mut tx).await?;
+        let (_writer, mut tx) = self.begin_writer().await?;
         if lock_account(&mut tx, principal).await? != first.layer.object.store_id {
             return Err(V3StoreError::InvalidCapability);
         }

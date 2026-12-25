@@ -45,7 +45,7 @@ impl PgCollaborationStore {
             &request.idempotency_key,
         );
         let request_digest = digest(&(review, action, &request))?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let original=sqlx::query("SELECT a.actor_principal_id,a.action_kind,a.evidence_object_id,a.canonical_document_jcs FROM layrs_collaboration.review_actions a JOIN layrs_collaboration.reviews r ON r.review_id=a.review_id WHERE r.space_id=$1 AND a.review_id=$2 AND a.action_id=$3 AND a.version=$4")
             .bind(space.as_str()).bind(review).bind(action).bind(request.version as i32).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::NotFound)?;
         // Even policy administrators cannot impersonate another comment author.

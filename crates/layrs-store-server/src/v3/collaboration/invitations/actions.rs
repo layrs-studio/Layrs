@@ -59,7 +59,8 @@ impl PgCollaborationStore {
         } else {
             None
         };
-        let mut tx = if let (Some(inviter), Some(grant)) = (&inviter_context, &prepared) {
+        let (_writer, mut tx) = if let (Some(inviter), Some(grant)) = (&inviter_context, &prepared)
+        {
             self.lock_member_grant(inviter, &space, grant).await?
         } else if action == InvitationAction::Revoke {
             let authority = self
@@ -67,8 +68,7 @@ impl PgCollaborationStore {
                 .await?;
             self.locked(principal, &authority).await?
         } else {
-            let mut tx = self.repository.pool().begin().await?;
-            self.repository.lock_cas_budget(&mut tx).await?;
+            let (writer, mut tx) = self.repository.begin_writer().await?;
             super::super::super::contexts::require_visible_space(&mut tx, principal, &space)
                 .await?;
             self.lock_invitation_principal(&mut tx, principal).await?;
@@ -76,7 +76,7 @@ impl PgCollaborationStore {
                 .bind(space.as_str())
                 .fetch_one(&mut *tx)
                 .await?;
-            tx
+            (writer, tx)
         };
         super::super::super::contexts::require_visible_space(&mut tx, principal, &space).await?;
         self.lock_invitation_principal(&mut tx, principal).await?;

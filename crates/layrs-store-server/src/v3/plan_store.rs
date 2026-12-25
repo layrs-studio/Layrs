@@ -55,9 +55,7 @@ impl PgPlanStore {
             ObjectPlanBuilder::new(&self.catalog, self.repository.capabilities(), self.limits)
                 .build(context, requested)
                 .await?;
-        let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await?;
-        self.repository.lock_cas_budget(&mut tx).await?;
+        let (_writer, mut tx) = self.repository.begin_writer().await?;
         let lock_key = format!(
             "object-plan/{}/{}/{}",
             context.actor.space_id, context.actor.client_id, context.actor.request_id

@@ -61,7 +61,7 @@ impl PgCollaborationStore {
         }
         // Run creation and this snapshot use the same Space lock: no later
         // commit can insert a sequence below this anchor. Completion stays live.
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let anchor = match &cursor {
             Some(c) => c.anchor,
             None => sqlx::query_scalar("SELECT coalesce(max(list_sequence),0) FROM layrs_collaboration.runs WHERE space_id=$1")

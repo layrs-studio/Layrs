@@ -79,9 +79,7 @@ impl PgCollaborationStore {
             .authority(principal, space, V3Action::AdministerPolicy)
             .await?;
         self.require_shared_team_context(space).await?;
-        let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await?;
-        self.repository.lock_cas_budget(&mut tx).await?;
+        let (_writer, mut tx) = self.repository.begin_writer().await?;
         if let TeamChange::Set(request) = &change {
             lock_members(&mut tx, principal, space, &request.member_principal_ids).await?;
         }

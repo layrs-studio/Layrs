@@ -206,9 +206,7 @@ impl PgPathPatchService {
                 }
             }
         }
-        let _writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await?;
-        self.repository.lock_cas_budget(&mut tx).await?;
+        let (_writer, mut tx) = self.repository.begin_writer().await?;
         let current = lock_authority(&mut tx, principal, &request.space_id).await?;
         let stale_locked = is_stale(request, &current);
         if let Some(row) = sqlx::query("SELECT session_id,principal_id,request_digest,request_jcs FROM layrs_collaboration.scoped_patch_sessions WHERE space_id=$1 AND client_id=$2 AND idempotency_key=$3")
@@ -336,9 +334,7 @@ impl PgPathPatchService {
             .cas()
             .store_canonical(ObjectKind::Chunk, descriptor.object_id.clone(), bytes)
             .await?;
-        let _writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await?;
-        self.repository.lock_cas_budget(&mut tx).await?;
+        let (_writer, mut tx) = self.repository.begin_writer().await?;
         let current = lock_authority(&mut tx, principal, space).await?;
         if is_stale(&request, &current) {
             return Err(V3StoreError::AuthorizationEpochChanged);
@@ -514,9 +510,7 @@ impl PgPathPatchService {
             .collect();
         // Reserve generated Trees before their CAS writes. Manifests were reserved at session start.
         {
-            let _writer = self.repository.cas_budget_writer().await;
-            let mut tx = self.repository.pool().begin().await?;
-            self.repository.lock_cas_budget(&mut tx).await?;
+            let (_writer, mut tx) = self.repository.begin_writer().await?;
             transaction_store::lock_identity(&mut tx, principal, &source.space_id).await?;
             self.repository
                 .check_cas_budget(&mut tx, None, &descriptors)
@@ -539,9 +533,7 @@ impl PgPathPatchService {
                     .await?,
             );
         }
-        let _writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await?;
-        self.repository.lock_cas_budget(&mut tx).await?;
+        let (_writer, mut tx) = self.repository.begin_writer().await?;
         transaction_store::lock_identity(&mut tx, principal, &source.space_id).await?;
         let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR UPDATE")
             .bind(source.space_id.as_str()).fetch_one(&mut *tx).await?;
