@@ -252,16 +252,14 @@ impl Candidates {
     /// bounds what the user waits for, the memory and the second copy on disk,
     /// however many records they hold: a clone or an import is one pack of a
     /// whole history. A pack past it is left as it is, to the geometric groups,
-    /// unless its wide Trees are worth it (`WIDE_TREES_SHARE`). Empty when fewer
-    /// than two, but for a Store of one pack whose Trees are.
+    /// unless its wide Trees are worth it (`WIDE_TREES_SHARE`). A pack with no
+    /// other to join is taken for such Trees only.
     pub(crate) fn whole_group(&self) -> Vec<usize> {
         let mut all = [&self.files[..], &self.inline[..]].concat();
-        let fewest = match all[..] {
-            [(only, _)] if only.has_trees_to_shorten() => 1,
-            _ => 2,
-        };
-        for (stats, _) in &mut all {
+        let mut to_shorten = Vec::new();
+        for (stats, position) in &mut all {
             if stats.has_trees_to_shorten() {
+                to_shorten.push(*position);
                 stats.raw = 0;
             }
             // Outside the Store lock, the Trees to rebuild need no bound.
@@ -273,10 +271,9 @@ impl Candidates {
             ..Budget::MAINTENANCE
         };
         let group = bounded_group(&all, false, budget);
-        if group.len() >= fewest {
-            group
-        } else {
-            Vec::new()
+        match group[..] {
+            [only] if !to_shorten.contains(&only) => Vec::new(),
+            _ => group,
         }
     }
 }
@@ -568,5 +565,26 @@ mod tests {
         };
         assert!(whole_group(5 * mib).is_empty());
         assert_eq!(whole_group(60 * mib), vec![0, 1]);
+    }
+
+    /// Beside a large pack that holds its deltas, a new pack is taken alone for
+    /// its wide Trees, and for nothing else.
+    #[test]
+    fn an_explicit_pass_takes_one_pack_among_others_for_its_wide_trees() {
+        let mib = 1024 * 1024;
+        let whole_group = |wide_trees| {
+            let (mut history, first) = pack(60 * mib, 25_000, 100 * mib, 0);
+            history.wide_trees = 60 * mib;
+            history.rebuilt = 500 * mib;
+            let (mut new, second) = pack(mib, 40, 8 * mib, 1);
+            new.wide_trees = wide_trees;
+            let candidates = Candidates {
+                inline: vec![],
+                files: vec![(new, second), (history, first)],
+            };
+            candidates.whole_group()
+        };
+        assert_eq!(whole_group(7 * mib), vec![1]);
+        assert!(whole_group(mib).is_empty());
     }
 }

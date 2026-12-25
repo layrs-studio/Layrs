@@ -175,12 +175,13 @@ impl Group {
         };
         for _ in 0..MAX_ATTEMPTS {
             let candidates = group.catalog.candidates(&excluded, None);
-            let mut positions = Vec::new();
+            let mut positions = candidates.maintenance_group();
             if explicit {
-                positions = candidates.whole_group();
-            }
-            if positions.is_empty() {
-                positions = candidates.maintenance_group();
+                let whole = candidates.whole_group();
+                // One pack alone may be built for nothing: after the others.
+                if whole.len() > 1 || positions.is_empty() {
+                    positions = whole;
+                }
             }
             let sqlite_path = store.layout().sqlite_path();
             let malformed = left_out::malformed(sqlite_path, &group.catalog, &positions)?;
