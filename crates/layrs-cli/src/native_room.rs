@@ -684,38 +684,38 @@ fn merge(
         layrs_core::scm::StepId::parse(step.to_owned())
             .map_err(|e| CliError::runtime(e.to_string()))
     };
-    // Nothing to merge: the Room captured nothing, or the target already
-    // holds its Step. The Room's last merge is only a hint (it may have gone
-    // to another Layer): the target's own head decides.
-    let nothing_new = head == room.base_step_id || {
-        let step = parse(&head)?;
-        let at_head = project_state
-            .view
-            .layer_heads()
-            .iter()
-            .any(|h| h.layer_id() == &target_id && h.step_ids() == [step.clone()]);
-        (at_head || room.merged_step_id.as_deref() == Some(&head))
-            && project
-                .layer_contains_step(&target_id, &step)
-                .map_err(error)?
+    let holds_room_step = || -> Result<bool, CliError> {
+        project
+            .layer_contains_step(&target_id, &parse(&head)?)
+            .map_err(error)
     };
-    if nothing_new {
-        // The target holds the Room's Step: a merge recorded nowhere (an
-        // interrupted one, or a Weave by hand) is recorded now, so that a
-        // drop sees the work merged. A preview changes nothing.
+    let nothing_new = |room: &mut RoomRecord| -> Result<Rendered, CliError> {
+        // A merge recorded nowhere (an interrupted one, or a Weave by hand) is
+        // recorded now, so that a drop sees the work merged. A preview changes
+        // nothing.
         if !preview && head != room.base_step_id && room.merged_step_id.as_deref() != Some(&head) {
             room.merged_step_id = Some(head.clone());
             project
                 .update_room(room)
                 .map_err(|e| error(format!("recording the merge in Room {}: {e}", room.name)))?;
         }
-        return Ok(Rendered {
+        Ok(Rendered {
             human: with_note(format!(
                 "Room {}: no new captured Step to merge into {target}",
                 room.name
             )),
             data: json!({ "room": room, "target": target, "merged": false, "conflicts": [], "stepId": head, "captured": capture }),
-        });
+        })
+    };
+    // Nothing to merge: the Room captured nothing, or the target already
+    // holds its Step. The Room's last merge is only a hint (it may have gone
+    // to another Layer): the target's own head decides.
+    let at_head = project_state.view.layer_heads().iter().any(|h| {
+        h.layer_id() == &target_id && matches!(h.step_ids(), [step] if step.as_str() == head)
+    });
+    let likely_merged = at_head || room.merged_step_id.as_deref() == Some(&head);
+    if head == room.base_step_id || (likely_merged && holds_room_step()?) {
+        return nothing_new(room);
     }
     // Fast path: the target has not moved since the Room forked (or since its
     // last merge), so the target simply advances to the Room's Step and only
@@ -770,6 +770,11 @@ fn merge(
             Err(layrs_client_core::native_scm::NativeClientError::NeedsIntegration) => {}
             Err(e) => return Err(error(format!("fast-forwarding {target}: {e}"))),
         }
+    }
+    // Asked only here, where no fast-forward pays for it: the target may hold
+    // the Room's Step below its head without the Room knowing.
+    if holds_room_step()? {
+        return nothing_new(room);
     }
     // Each folder sees Layer heads through its own last Operation: name the
     // Room's exact captured Step as the source, not its Layer. The project
