@@ -44,7 +44,7 @@ enum Target<'a> {
 /// The files a target names, and what the digest of its plan says of it.
 struct Selection {
     step: StepId,
-    path: Option<String>,
+    path: Option<RepoPath>,
     scope: serde_json::Value,
 }
 struct Checked {
@@ -99,14 +99,20 @@ impl NativeWorkspace {
         let selection = match target {
             Target::Step(step, path) => {
                 let path = path.map(RepoPath::parse).transpose()?;
-                let path = path.map(|path| path.as_str().to_owned());
                 Selection {
                     step: step.clone(),
                     scope: serde_json::json!({"step":step,"path":path}),
                     path,
                 }
             }
-            Target::View(operation) => self.selected_view(&state, operation)?,
+            Target::View(operation) => {
+                let (view, step) = self.view_after(&state, operation)?;
+                Selection {
+                    step,
+                    path: None,
+                    scope: serde_json::json!({"operation":operation,"view":view.id()}),
+                }
+            }
         };
         let checkout = CheckoutReader::open(
             state.worktree.checkout_root(),
@@ -114,7 +120,9 @@ impl NativeWorkspace {
         )?;
         let snapshot = self.capture_projection_streaming(&state, SnapshotLimits::streaming())?;
         let before = restore_projection::captured(&snapshot)?;
-        let after = self.selected_projection(&selection, &before)?;
+        let target = self.read_step_projection(&selection.step)?;
+        let after = restore_projection::selected(&before, target, selection.path.as_ref())?;
+        scm_v1::checkout::validate_streaming_projection(&after)?;
         // Refuse a damaged target, or a damaged Store copy of a displaced base
         // file, before any automatic capture. Only files the Store does not
         // hold yet are supplied by that capture instead.
@@ -151,7 +159,7 @@ impl NativeWorkspace {
         Ok(Checked {
             preview: NativeRestorePreview {
                 step_id: selection.step,
-                path: selection.path,
+                path: selection.path.map(|path| path.to_string()),
                 changes: restore_projection::preview_changes(self, &snapshot, &before, &after)?,
                 collisions,
                 expected,
@@ -160,64 +168,6 @@ impl NativeWorkspace {
             base,
             snapshot,
         })
-    }
-
-    /// The Step this Worktree was on after `operation`, whose View must leave
-    /// every other Worktree where it is.
-    fn selected_view(&self, state: &WorkspaceState, operation: &OperationId) -> Result<Selection> {
-        let store = self.open_store()?;
-        let reader = NativeScmReader::new(&store)?;
-        let target = reader
-            .get_operation(operation)?
-            .ok_or(NativeClientError::Missing("target Operation"))?;
-        if target.space_id() != state.space.id() {
-            return Err(NativeClientError::InvalidState(
-                "target Operation belongs to another Space",
-            ));
-        }
-        let view = reader
-            .get_repository_view(target.resulting_view_id())?
-            .ok_or(NativeClientError::Missing("target View"))?;
-        let own = |worktree: &&WorktreeViewState| worktree.worktree_id() == self.worktree_id();
-        let current = state.view.worktrees();
-        if view.worktrees().len() != current.len()
-            || !current
-                .iter()
-                .all(|worktree| own(&worktree) || view.worktrees().contains(worktree))
-        {
-            return Err(NativeClientError::InvalidState(
-                "restore would affect another Worktree; acquire all leases first",
-            ));
-        }
-        let step = view
-            .worktrees()
-            .iter()
-            .find(own)
-            .and_then(|worktree| worktree.base_step_id())
-            .ok_or(NativeClientError::Missing("historical base Step"))?;
-        Ok(Selection {
-            step: step.clone(),
-            path: None,
-            scope: serde_json::json!({"operation":operation,"view":view.id()}),
-        })
-    }
-
-    /// The whole folder once `selection` is restored over `before`.
-    fn selected_projection(
-        &self,
-        selection: &Selection,
-        before: &[CheckoutProjectionEntry],
-    ) -> Result<Vec<CheckoutProjectionEntry>> {
-        let mut after = self.read_step_projection(&selection.step)?;
-        if let Some(path) = &selection.path {
-            let prefix = format!("{path}/");
-            let selected = |p: &str| p == path || p.starts_with(&prefix);
-            after.retain(|e| selected(&e.path));
-            after.extend(before.iter().filter(|e| !selected(&e.path)).cloned());
-            after.sort_by(|a, b| a.path.cmp(&b.path));
-        }
-        scm_v1::checkout::validate_streaming_projection(&after)?;
-        Ok(after)
     }
 
     /// The Files of `snapshot` that the Store does not hold yet.

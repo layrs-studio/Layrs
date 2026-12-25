@@ -23,6 +23,32 @@ pub(super) fn snapshot(entries: &[CheckoutProjectionEntry]) -> Result<PreparedSn
     builder.finish()
 }
 
+/// `target`, or with a `path` only what it holds there, over the rest of
+/// `before`.
+pub(super) fn selected(
+    before: &[CheckoutProjectionEntry],
+    mut target: Vec<CheckoutProjectionEntry>,
+    path: Option<&RepoPath>,
+) -> Result<Vec<CheckoutProjectionEntry>> {
+    let Some(path) = path else {
+        return Ok(target);
+    };
+    let inside = format!("{path}/");
+    let at_path = |entry: &CheckoutProjectionEntry| {
+        entry.path == path.as_str() || entry.path.starts_with(&inside)
+    };
+    let kept: Vec<_> = before.iter().filter(|e| !at_path(e)).cloned().collect();
+    target.retain(at_path);
+    if target.is_empty() && kept.len() == before.len() {
+        return Err(NativeClientError::InvalidState(
+            "neither that Step nor the folder holds a file at this path",
+        ));
+    }
+    target.extend(kept);
+    target.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(target)
+}
+
 pub(super) fn captured(snapshot: &PreparedSnapshot) -> Result<Vec<CheckoutProjectionEntry>> {
     let objects: BTreeMap<_, _> = snapshot
         .objects()

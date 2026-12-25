@@ -131,6 +131,16 @@ fn preview_is_read_only_respects_ignored_tracked_paths_and_matches_partial_resto
 }
 
 #[test]
+fn a_path_nobody_holds_is_refused_and_records_nothing() {
+    let fixture = Fixture::new();
+    let (workspace, step) = fixture.init();
+    let before = workspace.state().unwrap().operation.id().clone();
+    assert!(workspace.preview_restore_step(&step, Some("typo")).is_err());
+    assert!(workspace.restore_step(&step, Some("typo")).is_err());
+    assert_eq!(workspace.state().unwrap().operation.id(), &before);
+}
+
+#[test]
 fn changed_projection_or_operation_refuses_before_automatic_capture() {
     let fixture = Fixture::new();
     let (workspace, step) = fixture.init();

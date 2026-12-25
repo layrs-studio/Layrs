@@ -114,51 +114,7 @@ impl NativeWorkspace {
         target: &OperationId,
         kind: OperationKind,
     ) -> Result<OperationId> {
-        let store = self.open_store()?;
-        let reader = NativeScmReader::new(&store)?;
-        let operation = reader
-            .get_operation(target)?
-            .ok_or(NativeClientError::Missing("target Operation"))?;
-        if operation.space_id() != source.space.id() {
-            return Err(NativeClientError::InvalidState(
-                "target Operation belongs to another Space",
-            ));
-        }
-        let view = reader
-            .get_repository_view(operation.resulting_view_id())?
-            .ok_or(NativeClientError::Missing("target View"))?;
-        for current in source
-            .view
-            .worktrees()
-            .iter()
-            .filter(|w| w.worktree_id() != self.worktree_id())
-        {
-            if view
-                .worktrees()
-                .iter()
-                .find(|w| w.worktree_id() == current.worktree_id())
-                != Some(current)
-            {
-                return Err(NativeClientError::InvalidState(
-                    "restore would affect another Worktree; acquire all leases first",
-                ));
-            }
-        }
-        if view.worktrees().len() != source.view.worktrees().len() {
-            return Err(NativeClientError::InvalidState(
-                "restore would add or remove Worktrees",
-            ));
-        }
-        let step = view
-            .worktrees()
-            .iter()
-            .find(|w| w.worktree_id() == self.worktree_id())
-            .ok_or(NativeClientError::Missing("historical Worktree state"))?
-            .base_step_id()
-            .ok_or(NativeClientError::Missing("historical base Step"))?
-            .clone();
-        drop(reader);
-        drop(store);
+        let (view, step) = self.view_after(source, target)?;
         let (before, after) =
             self.read_projections(source.space.id(), &base_step(source)?, &step)?;
         self.apply_transition(
@@ -176,6 +132,48 @@ impl NativeWorkspace {
         )?;
         Ok(self.state()?.operation.id().clone())
     }
+
+    /// The View after `operation`, which must leave every other Worktree where
+    /// it is, and the Step this one was on.
+    pub(super) fn view_after(
+        &self,
+        state: &WorkspaceState,
+        operation: &OperationId,
+    ) -> Result<(RepositoryView, StepId)> {
+        let store = self.open_store()?;
+        let reader = NativeScmReader::new(&store)?;
+        let operation = reader
+            .get_operation(operation)?
+            .ok_or(NativeClientError::Missing("target Operation"))?;
+        if operation.space_id() != state.space.id() {
+            return Err(NativeClientError::InvalidState(
+                "target Operation belongs to another Space",
+            ));
+        }
+        let view = reader
+            .get_repository_view(operation.resulting_view_id())?
+            .ok_or(NativeClientError::Missing("target View"))?;
+        let own = |worktree: &&WorktreeViewState| worktree.worktree_id() == self.worktree_id();
+        let current = state.view.worktrees();
+        if view.worktrees().len() != current.len()
+            || !current
+                .iter()
+                .all(|worktree| own(&worktree) || view.worktrees().contains(worktree))
+        {
+            return Err(NativeClientError::InvalidState(
+                "that View moves another Worktree too; restore the files of its Step instead",
+            ));
+        }
+        let step = view
+            .worktrees()
+            .iter()
+            .find(own)
+            .and_then(|worktree| worktree.base_step_id())
+            .ok_or(NativeClientError::Missing("historical base Step"))?
+            .clone();
+        Ok((view, step))
+    }
+
     pub fn switch_layer(&self, name_or_id: &str) -> Result<StepId> {
         let _total = layrs_store_local::perf::span("switch.total");
         {
@@ -376,19 +374,10 @@ impl NativeWorkspace {
         path: Option<&str>,
         faults: &dyn MaterializationFaults,
     ) -> Result<StepId> {
-        let (before, mut target) =
+        let path = path.map(RepoPath::parse).transpose()?;
+        let (before, target) =
             self.read_projections(source.space.id(), &base_step(source)?, step)?;
-        if let Some(path) = path {
-            let selected = RepoPath::parse(path)?;
-            let prefix = format!("{}/", selected.as_str());
-            let matches = |p: &str| p == selected.as_str() || p.starts_with(&prefix);
-            target.retain(|e| matches(&e.path));
-            let mut current = before.clone();
-            current.retain(|e| !matches(&e.path));
-            current.extend(target);
-            target = current;
-            target.sort_by(|a, b| a.path.cmp(&b.path));
-        }
+        let target = restore_projection::selected(&before, target, path.as_ref())?;
         let snapshot = restore_projection::snapshot(&target)?;
         let step = Step::new(vec![base_step(source)?], snapshot.root_tree_id().clone())?;
         let mut created = snapshot.objects().to_vec();
