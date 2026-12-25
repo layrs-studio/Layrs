@@ -212,6 +212,14 @@ test("filesystem and reservation recovery require valid inspection, appropriate 
   assert.ok(m.recoveryActionBlocker({ ...shared, shared: false, conversion: { allowed: true, reason: null } }, "reservation"));
 });
 
+test("every recovery reason of the engine is known, and a reservation alone can be cancelled", () => {
+  const engine = fs.readFileSync(new URL("../../../../crates/layrs-store-local/src/projection/format/recovery.rs", import.meta.url), "utf8");
+  const reasons = /pub enum ProjectionRecoveryReason \{([^}]+)\}/.exec(engine)[1].match(/\w+/g).map(name => name[0].toLowerCase() + name.slice(1));
+  assert.deepEqual(Object.keys(m.recoveryReasons), reasons);
+  const interrupted = { identity: status.identity, binding: binding(), shared: true, recovery: ["reservation"], conversion: { allowed: false, reason: "pending_reservation" } };
+  assert.equal(m.recoveryActionBlocker(interrupted, "reservation"), undefined);
+});
+
 test("every recovery request retains the entire native binding and refuses missing or malformed bindings", () => {
   const base = { identity: status.identity, binding: binding(), shared: true, recovery: [], conversion: { allowed: false, reason: "already_shared" } };
   const cases = [
