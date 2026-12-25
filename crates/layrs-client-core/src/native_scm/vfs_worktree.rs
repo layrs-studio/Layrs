@@ -2,9 +2,11 @@
 //! from NativeWorkspace: ordinary scanners/materializers must never receive a
 //! virtual checkout. The locator has a distinct schema rejected by old readers.
 use super::{
-    prepare, vfs_capture::VfsCaptureCounts, worktree_operations, CapturePlan, MutationStamp,
-    NativeClient, NativeClientError, NativeWorkspace, PreparedMutation, Result,
-    VerifiedVfsSnapshot, VerifiedVfsSnapshotBinding,
+    prepare,
+    vfs_capture::VfsCaptureCounts,
+    worktree_operations::{advance_heads, moved_view, Frontier},
+    CapturePlan, MutationStamp, NativeClient, NativeClientError, NativeWorkspace, PreparedMutation,
+    Result, VerifiedVfsSnapshot, VerifiedVfsSnapshotBinding,
 };
 use layrs_core::scm::*;
 use layrs_store::scm::*;
@@ -23,137 +25,12 @@ use std::{
     sync::Arc,
 };
 
-/// The root `.layrsignore` rules, as an ordinary capture applies them: an
-/// ignored path is neither read nor captured unless it is already tracked
-/// (in the provider catalog, checked by the provider, or in the accepted
-/// Step, read by `accepted` only when there are rules). Never the change
-/// index: an unsynced cache, it can miss a path an interrupted capture had
-/// accepted. `None` without rules.
-fn capture_filter(
-    root: &Path,
-    source: &VerifiedVfsSnapshot,
-    accepted: &mut dyn FnMut() -> Result<Vec<scm_v1::checkout::CheckoutProjectionEntry>>,
-) -> Result<Option<layrs_vfs::CaptureFilter>> {
-    const ERROR_CLOUD_FILE_ACCESS_DENIED: i32 = 395;
-    let bytes = match std::fs::read(root.join(".layrsignore")) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        // The provider cannot hydrate its own placeholder: one not yet
-        // hydrated was never written, so it holds its verified base bytes.
-        Err(error) if error.raw_os_error() == Some(ERROR_CLOUD_FILE_ACCESS_DENIED) => {
-            let path = RepoPath::parse(".layrsignore")?;
-            let entry = source
-                .catalog()
-                .entry(&path)
-                .ok_or(NativeClientError::Missing("base .layrsignore"))?;
-            if entry.size > 64 * 1024 {
-                return Err(NativeClientError::InvalidState(
-                    ".layrsignore exceeds 64 KiB",
-                ));
-            }
-            let mut bytes = vec![0; entry.size as usize];
-            source
-                .read_exact_at(&entry.file_id, 0, &mut bytes, &Cancellation::default())
-                .map_err(|error| provider_stage("read base .layrsignore", error))?;
-            bytes
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let rules = scm_v1::checkout_ignore::IgnoreRules::parse_bytes(&bytes)?;
-    if rules.is_empty() {
-        return Ok(None);
-    }
-    let captured: std::collections::BTreeSet<String> =
-        accepted()?.into_iter().map(|entry| entry.path).collect();
-    Ok(Some(std::sync::Arc::new(
-        move |path: &str, directory: bool| {
-            if !rules.ignores(path, directory) || (directory && rules.has_exceptions) {
-                return false;
-            }
-            if directory {
-                let prefix = format!("{path}/");
-                !captured
-                    .range(prefix.clone()..)
-                    .next()
-                    .is_some_and(|tracked| tracked.starts_with(&prefix))
-            } else {
-                !captured.contains(path)
-            }
-        },
-    )))
-}
-
-/// The change index proven by one accepted capture (ADR 0025): placeholders
-/// admitted as their base keep their native number, vouched files keep their
-/// entry, hashed files get a fresh entry from the listing observed before
-/// they were read, and everything else is forgotten.
-fn next_change_index(
-    index: &scm_v1::change_index::ChangeIndex,
-    checkpoint: &layrs_vfs::Checkpoint<'_>,
-    captured: &super::vfs_capture::VfsCapturedSnapshot,
-    verified_at: i64,
-) -> scm_v1::change_index::ChangeIndex {
-    use layrs_vfs::CaptureEvidence;
-    use scm_v1::change_index::{IndexEntry, StatKey};
-    let hashed: std::collections::BTreeMap<&RepoPath, &super::vfs_capture::VfsFileRecord> =
-        captured
-            .files
-            .iter()
-            .filter(|file| !file.immutable_source)
-            .map(|file| (&file.path, file))
-            .collect();
-    let mut next = index.clone();
-    next.clear();
-    for inspection in checkpoint.entries() {
-        let path = &inspection.path;
-        let Some(listed) = checkpoint.listed(path) else {
-            continue;
-        };
-        let Some(stat) = StatKey::from_listing(
-            listed.size,
-            listed.last_write,
-            listed.creation,
-            listed.attributes,
-        ) else {
-            continue;
-        };
-        let entry = match &inspection.evidence {
-            CaptureEvidence::Immutable { file_id, size, .. } => IndexEntry {
-                file_id: file_id.clone(),
-                length: *size,
-                executable: false,
-                stat,
-                verified_at: index
-                    .entry(path.as_str())
-                    .filter(|old| old.native == Some(listed.native_index))
-                    .map_or(verified_at, |old| old.verified_at),
-                native: Some(listed.native_index),
-            },
-            CaptureEvidence::Vouched { .. } => match index.entry(path.as_str()) {
-                Some(old) => old.clone(),
-                None => continue,
-            },
-            CaptureEvidence::NeedsHash { .. } => match hashed.get(path) {
-                Some(file) => IndexEntry {
-                    file_id: file.file_id.clone(),
-                    length: file.byte_length,
-                    executable: false,
-                    stat,
-                    verified_at,
-                    native: None,
-                },
-                None => continue,
-            },
-            CaptureEvidence::Deleted { .. } => continue,
-        };
-        next.insert(path.as_str().to_owned(), entry);
-    }
-    next
-}
-
 pub const VFS_BACKEND_KEY: &str = "layrs.worktree.backend";
 pub const VFS_BACKEND: &str = "windows-cfapi-v1";
 const LOCATOR_SCHEMA: &str = "layrs.vfs-worktree-locator.v1";
+
+mod capture;
+use capture::QuietCapture;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -337,30 +214,6 @@ pub struct VfsWorktree {
     /// The last capture's outcome, with the change sentinel armed before it
     /// listed the folder.
     quiet: Option<QuietCapture>,
-}
-
-/// While its sentinel stays quiet, no change was reported below the root
-/// since before that capture listed it: the folder is still what it
-/// captured, as git's fsmonitor reasons. Valid only while the Worktree's
-/// Operation and accepted Step are still the ones it produced.
-struct QuietCapture {
-    sentinel: layrs_vfs::ChangeSentinel,
-    operation: OperationId,
-    step: StepId,
-    counts: VfsCaptureCounts,
-}
-
-impl QuietCapture {
-    /// What capturing the same folder again reports: the files it hashed are
-    /// now proven, so reused.
-    fn repeat(counts: VfsCaptureCounts) -> VfsCaptureCounts {
-        VfsCaptureCounts {
-            reused_files: counts.reused_files + counts.hashed_files,
-            hashed_files: 0,
-            hashed_bytes: 0,
-            deleted_files: counts.deleted_files,
-        }
-    }
 }
 
 impl VfsWorktree {
@@ -566,22 +419,7 @@ impl VfsWorktree {
         faults: &dyn VfsWorktreeFaults,
         creation_lease: &scm_v1::worktrees::WorktreeCreationLease,
     ) -> Result<Self> {
-        let journal_faults = JournalFaults(faults);
-        for intent in journal
-            .state()
-            .activation
-            .iter()
-            .chain(journal.state().pending_activation.iter())
-        {
-            if intent.expected_registration_operation_id
-                != *locator.creation.worktree.active_operation_id()
-                || intent.step_id != locator.creation.step_id
-            {
-                return Err(NativeClientError::InvalidState(
-                    "VFS activation intent differs from its original registration",
-                ));
-            }
-        }
+        locator.check_activation(&journal)?;
         if journal.state().phase == VfsPhase::Reserved {
             // No provider mutation preceded this phase: ordinary root identity
             // validation is still applicable and mandatory here.
@@ -591,144 +429,10 @@ impl VfsWorktree {
             )?;
             let _span = layrs_store_local::perf::span("vfs.register_worktree");
             locator.register(&client, creation_lease)?;
-            journal.append(VfsEvent::Registered, &journal_faults)?;
+            journal.append(VfsEvent::Registered, &JournalFaults(faults))?;
         }
-        let mut session = if journal.state().phase == VfsPhase::Registered {
-            let _span = layrs_store_local::perf::span("vfs.session_create_populate");
-            let session = Session::create_hybrid_with_registration_hook(
-                locator.checkout_root(),
-                locator.root_id,
-                source.clone(),
-                warm_budget(),
-                |ticket| {
-                    validate_ticket(&locator, source.as_ref(), ticket)
-                        .map_err(|e| layrs_vfs::Error::Io(io::Error::other(e)))?;
-                    journal
-                        .append(
-                            VfsEvent::ProviderPrepared {
-                                ticket: ticket.encode(),
-                            },
-                            &journal_faults,
-                        )
-                        .map_err(layrs_vfs::Error::Io)
-                },
-            )
-            .map_err(|error| provider_stage("register and populate provider", error))?;
-            let timings = session.population_timings();
-            layrs_store_local::perf::count("vfs.warm_files", timings.warm_files as u64);
-            for (name, took) in [
-                ("vfs.warm_write_ms", timings.warm_write),
-                ("vfs.warm_read_total_ms", timings.warm_read_total),
-                ("vfs.warm_create_total_ms", timings.warm_create_total),
-                ("vfs.placeholders_ms", timings.placeholders),
-                ("vfs.warm_convert_ms", timings.warm_convert),
-            ] {
-                layrs_store_local::perf::count(name, took.as_millis() as u64);
-            }
-            journal.append(VfsEvent::ProviderPopulated, &journal_faults)?;
-            session
-        } else {
-            let ticket = Registration::decode(
-                journal
-                    .state()
-                    .ticket
-                    .as_ref()
-                    .ok_or(NativeClientError::Missing("VFS provider ticket"))?,
-            )
-            .map_err(|error| provider_stage("decode durable registration", error))?;
-            validate_ticket(&locator, source.as_ref(), &ticket)?;
-            if journal.state().phase == VfsPhase::ProviderPrepared {
-                // A durable hook may have run before registration. Trying fresh
-                // create is safe only because its native preflight rejects every
-                // already-registered/nonempty/foreign root before mutation.
-                let session = match ticket.verify(source.catalog()) {
-                    Ok(()) => Session::reconnect(ticket.clone(), source.clone())
-                        .map_err(|error| provider_stage("reconnect prepared provider", error))?,
-                    Err(original) => {
-                        let expected_ticket = ticket.encode();
-                        match Session::create_hybrid_with_registration_hook(
-                            locator.checkout_root(),
-                            locator.root_id,
-                            source.clone(),
-                            warm_budget(),
-                            |candidate| {
-                                if candidate.encode() != expected_ticket {
-                                    return Err(layrs_vfs::Error::IdentityMismatch);
-                                }
-                                Ok(())
-                            },
-                        ) {
-                            Ok(session) => session,
-                            Err(_) => {
-                                return Err(provider_stage(
-                                    "verify prepared registration",
-                                    original,
-                                ))
-                            }
-                        }
-                    }
-                };
-                journal.append(VfsEvent::ProviderPopulated, &journal_faults)?;
-                session
-            } else {
-                ticket
-                    .verify(source.catalog())
-                    .map_err(|error| provider_stage("verify populated registration", error))?;
-                Session::reconnect(ticket, source.clone())
-                    .map_err(|error| provider_stage("reconnect populated provider", error))?
-            }
-        };
-        if matches!(
-            journal.state().phase,
-            VfsPhase::ProviderPopulated | VfsPhase::ControlPrepared
-        ) {
-            let bytes = locator.encode()?;
-            let expected = journal
-                .state()
-                .control
-                .as_ref()
-                .map(|bytes| ControlFileIdentity::decode(bytes))
-                .transpose()
-                .map_err(|error| provider_stage("decode prepared locator identity", error))?;
-            let _span = layrs_store_local::perf::span("vfs.publish_locator");
-            let staging_root = journal.staging_root()?;
-            let control = session
-                .publish_control_file_recoverable(
-                    &bytes,
-                    &staging_root,
-                    expected.as_ref(),
-                    |identity| {
-                        journal
-                            .append(
-                                VfsEvent::ControlPrepared {
-                                    control: identity.encode(),
-                                },
-                                &journal_faults,
-                            )
-                            .map_err(layrs_vfs::Error::Io)
-                    },
-                    &layrs_vfs::NoControlPublishFaults,
-                )
-                .map_err(|error| provider_stage("publish recoverable locator", error))?;
-            journal.append(
-                VfsEvent::LocatorPublished {
-                    control: control.encode(),
-                },
-                &journal_faults,
-            )?;
-        } else {
-            let control = ControlFileIdentity::decode(
-                journal
-                    .state()
-                    .control
-                    .as_ref()
-                    .ok_or(NativeClientError::Missing("VFS control identity"))?,
-            )
-            .map_err(|error| provider_stage("decode durable control identity", error))?;
-            session
-                .attach_control_file(&control)
-                .map_err(|error| provider_stage("attach durable locator", error))?;
-        }
+        let mut session = locator.provider_session(&source, &mut journal, faults)?;
+        locator.publish(&mut session, &mut journal, faults)?;
         if matches!(
             journal.state().phase,
             VfsPhase::LocatorPublished | VfsPhase::ActivationPrepared
@@ -739,7 +443,7 @@ impl VfsWorktree {
         if journal.state().phase != VfsPhase::Ready {
             return Err(NativeClientError::NeedsRepair);
         }
-        journal.resolve_capture(&journal_faults)?;
+        journal.resolve_capture(&JournalFaults(faults))?;
         let result = Self {
             session,
             source,
@@ -757,325 +461,6 @@ impl VfsWorktree {
         drop(reader);
         drop(store);
         Ok(result)
-    }
-
-    /// Requires the application to stop its writers until return. Effective
-    /// file handles reject busy existing writers; namespace checks detect races.
-    /// This does not promise an atomic transaction across unrelated applications.
-    pub fn capture_quiesced(&mut self) -> Result<VfsCaptureReport> {
-        self.capture_quiesced_with_faults(&NoVfsWorktreeFaults)
-    }
-
-    /// As `capture_quiesced`, reading every local byte: the full content
-    /// verification required before deleting a Room (ADR 0025).
-    pub fn capture_quiesced_verifying(&mut self) -> Result<VfsCaptureReport> {
-        self.capture_inner(&NoVfsWorktreeFaults, true)
-    }
-
-    pub fn capture_quiesced_with_faults(
-        &mut self,
-        faults: &dyn VfsWorktreeFaults,
-    ) -> Result<VfsCaptureReport> {
-        self.capture_inner(faults, false)
-    }
-
-    /// `verify_all` ignores the change index: every local byte is read.
-    fn capture_inner(
-        &mut self,
-        faults: &dyn VfsWorktreeFaults,
-        verify_all: bool,
-    ) -> Result<VfsCaptureReport> {
-        use scm_v1::change_index::{ChangeIndex, StatKey};
-        let _total = layrs_store_local::perf::span("vfs.capture");
-        let journal_faults = JournalFaults(faults);
-        let span = layrs_store_local::perf::span("vfs.capture.journal_status");
-        self.journal.resolve_capture(&journal_faults)?;
-        self.journal.ensure_capture_capacity()?;
-        let original = self.status()?;
-        drop(span);
-        if let Some(reason) = original.capture_blocked_reason {
-            return Err(reason.error());
-        }
-        let original_operation = original.active_operation_id;
-        let original_step = original.accepted_step_id;
-        // Armed first: before the previous sentinel is settled (so the two
-        // leave no gap) and before the folder is listed. Without one (it
-        // could not be armed), every capture lists.
-        let mut sentinel = self.session.arm_change_sentinel().ok();
-        if let Some(previous) = self.quiet.take() {
-            let same = !verify_all
-                && sentinel.is_some()
-                && previous.operation == original_operation
-                && previous.step == original_step;
-            // Settled in every case (it ends there); quiet only counts when
-            // the rest matches.
-            if previous.sentinel.settle() && same {
-                // The listing is skipped, never the provider checks.
-                self.session
-                    .verify_root()
-                    .map_err(|error| provider_stage("verify quiet capture root", error))?;
-                layrs_store_local::perf::count("vfs.capture_quiet", 1);
-                let report = VfsCaptureReport {
-                    step_id: previous.step.clone(),
-                    active_operation_id: previous.operation.clone(),
-                    changed: false,
-                    counts: previous.counts,
-                    ignored: None,
-                };
-                self.quiet = sentinel.take().map(|sentinel| QuietCapture {
-                    sentinel,
-                    ..previous
-                });
-                return Ok(report);
-            }
-        }
-        // ADR 0025: the change index lets the checkpoint admit, from the
-        // directory listing alone, each in-sync placeholder created for its
-        // path and each file whose proven content kept the same stat key.
-        if !ChangeIndex::is_enabled(self.store_root(), self.worktree_id()) {
-            ChangeIndex::enable(self.store_root(), self.worktree_id(), self.checkout_root())?;
-        }
-        let mut index = ChangeIndex::load(self.store_root(), self.worktree_id())
-            .ok_or(NativeClientError::Missing("change index"))?;
-        index.restore_margin(self.checkout_root());
-        let verified_at = scm_v1::change_index::now();
-        let mut trust = |path: &RepoPath, listed: &layrs_vfs::ListedFile| {
-            let entry = index.entry(path.as_str())?;
-            match (entry.native, listed.placeholder) {
-                (Some(native), Some(placeholder)) => (placeholder.in_sync
-                    && native == listed.native_index
-                    && entry.length == listed.size)
-                    .then_some(layrs_vfs::Vouch::Base),
-                (Some(_), None) => None,
-                (None, _) => {
-                    let stat = StatKey::from_listing(
-                        listed.size,
-                        listed.last_write,
-                        listed.creation,
-                        listed.attributes,
-                    )?;
-                    index
-                        .trusted(path.as_str(), &stat)
-                        .map(|entry| layrs_vfs::Vouch::Content(entry.file_id.clone()))
-                }
-            }
-        };
-        let filter = {
-            let _span = layrs_store_local::perf::span("vfs.capture.filter");
-            capture_filter(self.checkout_root(), self.source.as_ref(), &mut || {
-                let store = self.client.open_store()?;
-                let reader = NativeScmReader::new(&store)?;
-                super::projection::read_admitted_step_projection(
-                    &reader,
-                    self.locator.creation.worktree.space_id(),
-                    &original_step,
-                    Some(store.layout().root()),
-                )
-            })?
-        };
-        // Before a deletion, what the filter keeps out is listed as the
-        // checkpoint meets it (its own metadata-only walk, the attached
-        // control entry excepted): deleting the folder would lose it.
-        let kept_out = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
-        let filter = filter.map(|filter| -> layrs_vfs::CaptureFilter {
-            if !verify_all {
-                return filter;
-            }
-            let kept_out = kept_out.clone();
-            Arc::new(move |path: &str, directory: bool| {
-                let skipped = filter(path, directory);
-                if skipped {
-                    kept_out
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .insert(path.to_owned());
-                }
-                skipped
-            })
-        });
-        let mut checkpoint = {
-            let _span = layrs_store_local::perf::span("vfs.capture_checkpoint");
-            if verify_all {
-                self.session.checkpoint_verifying(filter)
-            } else {
-                self.session.checkpoint_trusting(&mut trust, filter)
-            }
-        }
-        .map_err(|error| provider_stage("acquire capture checkpoint", error))?;
-        let entries: Vec<_> = checkpoint
-            .entries()
-            .iter()
-            .map(|entry| (entry.path.clone(), entry.evidence.clone()))
-            .collect();
-        // What the filter named but the checkpoint walked anyway (tracked
-        // content) is captured, hence not lost. Deletion evidence is not
-        // content: a tracked file replaced by an ignored folder stays listed.
-        let ignored = || {
-            verify_all.then(|| {
-                kept_out
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .iter()
-                    .filter(|ignored| {
-                        !entries.iter().any(|(path, evidence)| {
-                            if matches!(evidence, layrs_vfs::CaptureEvidence::Deleted { .. }) {
-                                return false;
-                            }
-                            let path = path.as_str();
-                            path == ignored.as_str()
-                                || path
-                                    .strip_prefix(ignored.as_str())
-                                    .is_some_and(|rest| rest.starts_with('/'))
-                        })
-                    })
-                    .cloned()
-                    .collect()
-            })
-        };
-        let assemble = layrs_store_local::perf::span("vfs.capture.assemble");
-        let captured = super::vfs_capture::assemble_snapshot(
-            &self.source,
-            entries.iter().map(|(path, evidence)| (path, evidence)),
-            &mut |path, output| {
-                checkpoint
-                    .with_reader(path, |reader| {
-                        io::copy(reader, output)?;
-                        Ok(())
-                    })
-                    .map_err(|error| provider_stage("read capture checkpoint file", error))
-            },
-        )?;
-        drop(assemble);
-        // Each revalidation skips the folder listing while the sentinel
-        // armed before the checkpoint's listing saw nothing (it is chained,
-        // never left with a gap). After any reported change the folder is
-        // listed, and the last sentinel no longer stands for this capture:
-        // the next capture lists (as when the first sentinel saw the change).
-        let mut quiet_chain = true;
-        let mut revalidate = |checkpoint: &layrs_vfs::Checkpoint<'_>,
-                              sentinel: &mut Option<layrs_vfs::ChangeSentinel>,
-                              stage: &'static str|
-         -> Result<()> {
-            let _span = layrs_store_local::perf::span("vfs.capture.revalidate");
-            let quiet = checkpoint
-                .revalidate_namespace_watched(sentinel)
-                .map_err(|error| provider_stage(stage, error))?;
-            if quiet {
-                layrs_store_local::perf::count("vfs.capture.revalidate_quiet", 1);
-            }
-            quiet_chain &= quiet;
-            Ok(())
-        };
-        revalidate(&checkpoint, &mut sentinel, "revalidate captured namespace")?;
-        let span = layrs_store_local::perf::span("vfs.capture.next_index");
-        let next_index = next_change_index(&index, &checkpoint, &captured, verified_at);
-        let index_unchanged = next_index.same_entries(&index);
-        drop(span);
-        let save_index = |store_root: &Path| {
-            if !index_unchanged && next_index.save(store_root).is_err() {
-                layrs_store_local::perf::count("vfs.change_index_unsaved", 1);
-            }
-        };
-        for _ in 0..8 {
-            let span = layrs_store_local::perf::span("vfs.capture.base");
-            let store = self.client.open_store()?;
-            let reader = NativeScmReader::new(&store)?;
-            let (current, _, current_state) = self.locator.current(&reader)?;
-            if current.active_operation_id() != &original_operation
-                || current_state.base_step_id() != Some(&original_step)
-            {
-                return Err(NativeClientError::StaleCapture);
-            }
-            drop(reader);
-            drop(store);
-            faults.before_capture_base()?;
-            let expected = self.client.capture_base(self.locator.worktree_id())?;
-            // Refreshing global heads/generation is allowed only while the
-            // Worktree still has the exact Operation observed before scanning.
-            // The earlier independent read cannot establish this CAS binding.
-            if expected.operation_id() != &original_operation {
-                return Err(NativeClientError::StaleCapture);
-            }
-            drop(span);
-            let span = layrs_store_local::perf::span("vfs.capture.prepare");
-            let plan = match self.client.prepare_capture(
-                &expected,
-                captured.snapshot.clone(),
-                MutationStamp::fresh()?,
-            ) {
-                Err(NativeClientError::StaleCapture) => continue,
-                other => other?,
-            };
-            drop(span);
-            match plan {
-                // Nothing is committed for an unchanged capture: the listing
-                // checked after assembly is enough (the change index it saves
-                // is re-checked against fresh metadata at every use).
-                CapturePlan::Unchanged { step_id } => {
-                    save_index(self.locator.source.store_root.as_path());
-                    let sentinel = sentinel.take().filter(|_| quiet_chain);
-                    self.quiet = sentinel.map(|sentinel| QuietCapture {
-                        sentinel,
-                        operation: original_operation.clone(),
-                        step: step_id.clone(),
-                        counts: QuietCapture::repeat(captured.counts),
-                    });
-                    return Ok(VfsCaptureReport {
-                        step_id,
-                        active_operation_id: original_operation,
-                        changed: false,
-                        counts: captured.counts,
-                        ignored: ignored(),
-                    });
-                }
-                CapturePlan::Change(change) => {
-                    revalidate(&checkpoint, &mut sentinel, "revalidate prepared capture")?;
-                    let intent = self.journal.prepare_capture(
-                        change.batch(),
-                        change.step_id(),
-                        &journal_faults,
-                    )?;
-                    revalidate(&checkpoint, &mut sentinel, "revalidate before acceptance")?;
-                    let accepted = self.client.accept(&change);
-                    if accepted.is_ok() {
-                        faults.after_capture_accept()?;
-                    }
-                    let committed = self.journal.resolve_capture(&journal_faults)? == Some(true);
-                    if committed {
-                        revalidate(
-                            &checkpoint,
-                            &mut sentinel,
-                            "revalidate acknowledged capture",
-                        )?;
-                        save_index(self.locator.source.store_root.as_path());
-                        let sentinel = sentinel.take().filter(|_| quiet_chain);
-                        self.quiet = sentinel.map(|sentinel| QuietCapture {
-                            sentinel,
-                            operation: intent.operation_id.clone(),
-                            step: intent.step_id.clone(),
-                            counts: QuietCapture::repeat(captured.counts),
-                        });
-                        return Ok(VfsCaptureReport {
-                            step_id: intent.step_id,
-                            active_operation_id: intent.operation_id,
-                            changed: true,
-                            counts: captured.counts,
-                            ignored: ignored(),
-                        });
-                    }
-                    match accepted {
-                        Err(NativeClientError::Store(StoreError::CasMismatch { .. })) => continue,
-                        Err(error) => return Err(error),
-                        Ok(_) => {
-                            return Err(NativeClientError::InvalidState(
-                                "capture acceptance has no durable receipt",
-                            ))
-                        }
-                    }
-                }
-            }
-        }
-        Err(NativeClientError::StaleCapture)
     }
 
     pub fn export_quiesced(&mut self, parent: &Path) -> Result<VfsExportReport> {
@@ -1491,7 +876,7 @@ impl VfsWorktreeLocator {
                             self.source.space_id.clone(),
                             heads.clone(),
                             operation.id().clone(),
-                            worktree_operations::advance_heads(&heads, parent.id(), operation.id()),
+                            advance_heads(&heads, parent.id(), operation.id()),
                         )?
                         .with_worktree_registration_source(
                             self.creation.source_worktree_id.clone(),
@@ -1539,6 +924,169 @@ impl VfsWorktreeLocator {
         Err(NativeClientError::StaleCapture)
     }
 
+    /// An activation in the journal must be the one of this registration.
+    fn check_activation(&self, journal: &VfsRecovery) -> Result<()> {
+        let state = journal.state();
+        let registered = self.creation.worktree.active_operation_id();
+        let mut intents = state.activation.iter().chain(&state.pending_activation);
+        if intents.any(|intent| {
+            intent.expected_registration_operation_id != *registered
+                || intent.step_id != self.creation.step_id
+        }) {
+            return Err(NativeClientError::InvalidState(
+                "VFS activation intent differs from its original registration",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The provider's session on the folder: created with its files the first
+    /// time, reconnected to its durable registration afterwards.
+    fn provider_session(
+        &self,
+        source: &Arc<VerifiedVfsSnapshot>,
+        journal: &mut VfsRecovery,
+        faults: &dyn VfsWorktreeFaults,
+    ) -> Result<Session> {
+        let session = if journal.state().phase == VfsPhase::Registered {
+            self.populated_session(source, journal, faults)?
+        } else {
+            let ticket = journal.state().ticket.as_ref();
+            let ticket = ticket.ok_or(NativeClientError::Missing("VFS provider ticket"))?;
+            let ticket = Registration::decode(ticket)
+                .map_err(|error| provider_stage("decode durable registration", error))?;
+            validate_ticket(self, source, &ticket)?;
+            if journal.state().phase != VfsPhase::ProviderPrepared {
+                ticket
+                    .verify(source.catalog())
+                    .map_err(|error| provider_stage("verify populated registration", error))?;
+                return Session::reconnect(ticket, source.clone())
+                    .map_err(|error| provider_stage("reconnect populated provider", error));
+            }
+            self.prepared_session(source, ticket)?
+        };
+        journal.append(VfsEvent::ProviderPopulated, &JournalFaults(faults))?;
+        Ok(session)
+    }
+
+    /// Its ticket is durable before the provider registers anything.
+    fn populated_session(
+        &self,
+        source: &Arc<VerifiedVfsSnapshot>,
+        journal: &mut VfsRecovery,
+        faults: &dyn VfsWorktreeFaults,
+    ) -> Result<Session> {
+        let _span = layrs_store_local::perf::span("vfs.session_create_populate");
+        let session = self
+            .create_session(source, |ticket| {
+                validate_ticket(self, source, ticket)
+                    .map_err(|error| layrs_vfs::Error::Io(io::Error::other(error)))?;
+                let ticket = ticket.encode();
+                journal
+                    .append(
+                        VfsEvent::ProviderPrepared { ticket },
+                        &JournalFaults(faults),
+                    )
+                    .map_err(layrs_vfs::Error::Io)
+            })
+            .map_err(|error| provider_stage("register and populate provider", error))?;
+        let timings = session.population_timings();
+        layrs_store_local::perf::count("vfs.warm_files", timings.warm_files as u64);
+        for (name, took) in [
+            ("vfs.warm_write_ms", timings.warm_write),
+            ("vfs.warm_read_total_ms", timings.warm_read_total),
+            ("vfs.warm_create_total_ms", timings.warm_create_total),
+            ("vfs.placeholders_ms", timings.placeholders),
+            ("vfs.warm_convert_ms", timings.warm_convert),
+        ] {
+            layrs_store_local::perf::count(name, took.as_millis() as u64);
+        }
+        Ok(session)
+    }
+
+    /// The ticket may have become durable before any registration. Trying a
+    /// fresh create is safe only because its native preflight rejects every
+    /// already-registered/nonempty/foreign root before mutation.
+    fn prepared_session(
+        &self,
+        source: &Arc<VerifiedVfsSnapshot>,
+        ticket: Registration,
+    ) -> Result<Session> {
+        let Err(unverified) = ticket.verify(source.catalog()) else {
+            return Session::reconnect(ticket, source.clone())
+                .map_err(|error| provider_stage("reconnect prepared provider", error));
+        };
+        self.create_session(source, |candidate| {
+            if candidate.encode() != ticket.encode() {
+                return Err(layrs_vfs::Error::IdentityMismatch);
+            }
+            Ok(())
+        })
+        .map_err(|_| provider_stage("verify prepared registration", unverified))
+    }
+
+    fn create_session(
+        &self,
+        source: &Arc<VerifiedVfsSnapshot>,
+        persist: impl FnOnce(&Registration) -> layrs_vfs::Result<()>,
+    ) -> layrs_vfs::Result<Session> {
+        Session::create_hybrid_with_registration_hook(
+            self.checkout_root(),
+            self.root_id,
+            source.clone(),
+            warm_budget(),
+            persist,
+        )
+    }
+
+    /// Publishes this locator in the folder, or attaches the published one.
+    fn publish(
+        &self,
+        session: &mut Session,
+        journal: &mut VfsRecovery,
+        faults: &dyn VfsWorktreeFaults,
+    ) -> Result<()> {
+        let control = journal.state().control.as_ref();
+        let control = control
+            .map(|bytes| ControlFileIdentity::decode(bytes))
+            .transpose()
+            .map_err(|error| provider_stage("decode durable control identity", error))?;
+        if !matches!(
+            journal.state().phase,
+            VfsPhase::ProviderPopulated | VfsPhase::ControlPrepared
+        ) {
+            let control = control.ok_or(NativeClientError::Missing("VFS control identity"))?;
+            return session
+                .attach_control_file(&control)
+                .map_err(|error| provider_stage("attach durable locator", error));
+        }
+        let _span = layrs_store_local::perf::span("vfs.publish_locator");
+        let staging_root = journal.staging_root()?;
+        let published = session
+            .publish_control_file_recoverable(
+                &self.encode()?,
+                &staging_root,
+                control.as_ref(),
+                |identity| {
+                    let control = identity.encode();
+                    journal
+                        .append(
+                            VfsEvent::ControlPrepared { control },
+                            &JournalFaults(faults),
+                        )
+                        .map_err(layrs_vfs::Error::Io)
+                },
+                &layrs_vfs::NoControlPublishFaults,
+            )
+            .map_err(|error| provider_stage("publish recoverable locator", error))?;
+        let control = published.encode();
+        journal.append(
+            VfsEvent::LocatorPublished { control },
+            &JournalFaults(faults),
+        )?;
+        Ok(())
+    }
+
     fn mark_ready(
         &self,
         client: &NativeClient,
@@ -1555,91 +1103,10 @@ impl VfsWorktreeLocator {
                     "VFS activation lacks a published locator",
                 ));
             }
-            let store = client.open_store()?;
-            let reader = NativeScmReader::new(&store)?;
-            let (worktree, old_view, state) = self.current(&reader)?;
-            let step = reader
-                .get_step(&self.creation.step_id)?
-                .ok_or(NativeClientError::Missing("VFS base Step"))?;
-            if state.base_step_id() != Some(step.id()) {
-                return Err(NativeClientError::InvalidState("pending VFS base changed"));
-            }
-            if state.status() != WorktreeStatus::Stale
-                || worktree.active_operation_id() != self.creation.worktree.active_operation_id()
-            {
-                return Err(NativeClientError::InvalidState(
-                    "VFS Worktree is not pending creation",
-                ));
-            }
-            let states = old_view
-                .worktrees()
-                .iter()
-                .map(|old| {
-                    if old.worktree_id() == worktree.id() {
-                        WorktreeViewState::new(
-                            worktree.id().clone(),
-                            Some(self.creation.layer_id.clone()),
-                            Some(step.id().clone()),
-                            Some(step.root_tree_id().clone()),
-                            WorktreeStatus::Ready,
-                        )
-                    } else {
-                        old.clone()
-                    }
-                })
-                .collect();
-            let view = RepositoryView::new(
-                worktree.space_id().clone(),
-                old_view.layer_heads().to_vec(),
-                old_view.marker_ids().to_vec(),
-                old_view.release_ids().to_vec(),
-                states,
-            )?;
-            let stamp = MutationStamp::fresh()?;
-            let operation = prepare::operation(
-                &stamp,
-                worktree.space_id().clone(),
-                vec![worktree.active_operation_id().clone()],
-                &view,
-                OperationKind::Restore,
-                "Activate populated VFS Worktree",
-            )?;
-            let current = reader
-                .current_repository_view(worktree.space_id())?
-                .ok_or(NativeClientError::Missing("current View"))?;
-            let heads = reader.operation_heads(worktree.space_id())?;
-            let objects = vec![CanonicalObject::RepositoryView(view.clone())];
-            let batch = WriteBatch::new(
-                stamp.transaction_id,
-                objects.clone(),
-                vec![EntityRecord::Operation(operation.clone())],
-                prepare::admissions(worktree.space_id(), &objects),
-                vec![
-                    StoreMutation::RepositoryView(RepositoryViewCas::new(
-                        worktree.space_id().clone(),
-                        current.generation(),
-                        current.view_id().cloned(),
-                        view.id().clone(),
-                    )?),
-                    StoreMutation::OperationHeads(OperationHeadsCas::new(
-                        worktree.space_id().clone(),
-                        heads.clone(),
-                        operation.id().clone(),
-                        worktree_operations::advance_heads(
-                            &heads,
-                            worktree.active_operation_id(),
-                            operation.id(),
-                        ),
-                    )?),
-                    StoreMutation::WorktreeActiveOperation(WorktreeActiveOperationCas::new(
-                        worktree.id().clone(),
-                        worktree.active_operation_id().clone(),
-                        operation.id().clone(),
-                    )?),
-                ],
-            )?;
-            drop(reader);
-            drop(store);
+            let batch = {
+                let store = client.open_store()?;
+                self.activation(&NativeScmReader::new(&store)?)?
+            };
             journal.prepare_activation(
                 &batch,
                 &self.creation.step_id,
@@ -1668,6 +1135,50 @@ impl VfsWorktreeLocator {
             }
         }
         Err(NativeClientError::StaleCapture)
+    }
+
+    /// The batch that makes the pending Worktree ready on its Step.
+    fn activation(&self, reader: &impl ScmReader) -> Result<WriteBatch> {
+        let (worktree, view, state) = self.current(reader)?;
+        let step = reader
+            .get_step(&self.creation.step_id)?
+            .ok_or(NativeClientError::Missing("VFS base Step"))?;
+        if state.base_step_id() != Some(step.id()) {
+            return Err(NativeClientError::InvalidState("pending VFS base changed"));
+        }
+        if state.status() != WorktreeStatus::Stale
+            || worktree.active_operation_id() != self.creation.worktree.active_operation_id()
+        {
+            return Err(NativeClientError::InvalidState(
+                "VFS Worktree is not pending creation",
+            ));
+        }
+        let ready = WorktreeViewState::new(
+            worktree.id().clone(),
+            Some(self.creation.layer_id.clone()),
+            Some(step.id().clone()),
+            Some(step.root_tree_id().clone()),
+            WorktreeStatus::Ready,
+        );
+        let view = moved_view(&view, view.layer_heads().to_vec(), ready)?;
+        let stamp = MutationStamp::fresh()?;
+        let operation = prepare::operation(
+            &stamp,
+            worktree.space_id().clone(),
+            vec![worktree.active_operation_id().clone()],
+            &view,
+            OperationKind::Restore,
+            "Activate populated VFS Worktree",
+        )?;
+        let moves = Frontier::of(reader, &worktree)?.advance(&view, operation.id())?;
+        let objects = vec![CanonicalObject::RepositoryView(view)];
+        Ok(WriteBatch::new(
+            stamp.transaction_id,
+            objects.clone(),
+            vec![EntityRecord::Operation(operation)],
+            prepare::admissions(worktree.space_id(), &objects),
+            moves,
+        )?)
     }
 }
 

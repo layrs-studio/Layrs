@@ -89,7 +89,7 @@ fn accept_test_image(
                     worktree.space_id().clone(),
                     heads.clone(),
                     operation.id().clone(),
-                    worktree_operations::advance_heads(&heads, active.id(), operation.id()),
+                    advance_heads(&heads, active.id(), operation.id()),
                 )
                 .unwrap(),
             ),
