@@ -193,14 +193,10 @@ impl Replacing<'_> {
         if original.rename_to(&self.attempt.folder, backup.as_ref())? {
             return Err(error("backup already exists"));
         }
-        let moved = self.attempt.folder.open_leaf(backup.as_ref())?;
-        if !matches_content(Some(&moved), Some(content), &mut tick)? {
+        if !self.attempt.seal(backup, content, &mut tick)? {
             return Err(error(
                 "checkout leaf changed during backup; moved entry retained",
             ));
-        }
-        if let Some(seal) = LeafStamp::of(&moved) {
-            self.attempt.sealed.push((backup, seal));
         }
         Ok(())
     }

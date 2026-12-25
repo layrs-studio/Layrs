@@ -126,7 +126,7 @@ fn evidence(change: &Change<'_>, staged: &Staged<'_>) -> Vec<RecoveryPath> {
             evidence: PathEvidence {
                 before: change.prior.get(path).cloned(),
                 after: change.next.get(path).cloned(),
-                staged: staged.get(path).map(|leaf| leaf.written.clone()),
+                staged: staged.get(path).and_then(|leaf| leaf.written.clone()),
             },
         })
         .collect()

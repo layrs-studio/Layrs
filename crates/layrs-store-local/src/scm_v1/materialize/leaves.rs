@@ -81,7 +81,7 @@ pub(super) fn read_file_id(
 }
 
 impl LeafStamp {
-    /// None when the volume does not tell.
+    /// None when it could not tell a later write to the file.
     pub(super) fn of(leaf: &PinnedLeaf) -> Option<Self> {
         let Some(file) = leaf.regular_file() else {
             // A symlink never changes in place: its identity and the length of
@@ -96,7 +96,7 @@ impl LeafStamp {
         Some(Self {
             identity: file.identity_token(),
             length: metadata.len(),
-            modified: modified_nanos(&metadata),
+            modified: Some(modified_nanos(&metadata)?),
         })
     }
 }

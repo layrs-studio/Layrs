@@ -71,8 +71,8 @@ pub(super) struct AttemptFolder {
     pub folder: PinnedDirectory,
     pub backups: PinnedDirectory,
     name: String,
-    /// The originals moved there, each as it was once proven equal to its
-    /// tracked content.
+    /// The originals that `purge` may remove, each as it was when its bytes
+    /// were proven.
     pub sealed: Vec<(String, LeafStamp)>,
 }
 
@@ -108,6 +108,27 @@ impl AttemptFolder {
             name,
             sealed: Vec::new(),
         })
+    }
+
+    /// Whether the original just moved here as `name` holds `content`; it is
+    /// then sealed for `purge`. An editor that had it open can still write to
+    /// it: stamped before it is read, and the same after, a seal never vouches
+    /// for bytes that were not proven. A file whose stamp tells nothing gets no
+    /// seal: it is kept.
+    pub fn seal(
+        &mut self,
+        name: String,
+        content: &CheckoutProjectionContent,
+        progress: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let original = self.folder.open_leaf(name.as_ref())?;
+        let stamp = LeafStamp::of(&original);
+        let proven = matches_content(Some(&original), Some(content), progress)?
+            && LeafStamp::of(&original) == stamp;
+        if proven {
+            self.sealed.extend(stamp.map(|stamp| (name, stamp)));
+        }
+        Ok(proven)
     }
 
     /// Ends an attempt that has no journal. Best effort: what stays is swept by
@@ -271,4 +292,60 @@ pub fn sweep_retired_attempts(target: &CheckoutTarget<'_>) -> io::Result<()> {
     let _checkout_lock = lock_checkout(&store.open()?, target.worktree_id)?;
     sweep_worktree(&store, target.worktree_id);
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// An editor that had the original open writes, during the proof, to a block
+    /// that was already read: the only copy of that edit is never sealed.
+    #[test]
+    fn an_original_written_to_while_it_is_proven_gets_no_seal() {
+        let root = std::env::temp_dir().join(format!(
+            "layrs-seal-{}-{}",
+            std::process::id(),
+            UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        fs::create_dir_all(root.join("attempt")).unwrap();
+        let bytes = vec![7; 200 * 1024];
+        fs::write(root.join("attempt/old-0"), &bytes).unwrap();
+        let editor = fs::File::options()
+            .write(true)
+            .open(root.join("attempt/old-0"))
+            .unwrap();
+        editor
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let backups = PinnedDirectory::open(&root).unwrap();
+        let mut attempt = AttemptFolder {
+            folder: backups.open_child("attempt".as_ref()).unwrap(),
+            backups,
+            name: "attempt".into(),
+            sealed: Vec::new(),
+        };
+        let content = CheckoutProjectionContent::File {
+            file_id: FileId::from_bytes(&bytes),
+            byte_length: bytes.len() as u64,
+            executable: false,
+        };
+        let mut reads = 0;
+        let proven = attempt.seal("old-0".into(), &content, &mut || {
+            reads += 1;
+            if reads == 3 {
+                editor.write_all_at(b"edit", 0)?;
+            }
+            Ok(())
+        });
+        assert!(!proven.unwrap());
+        attempt.purge(false);
+        assert!(
+            fs::read(root.join("attempt/old-0"))
+                .unwrap()
+                .starts_with(b"edit")
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

@@ -17,8 +17,8 @@ pub(super) type Staged<'a> = BTreeMap<&'a str, StagedLeaf>;
 /// open its file meanwhile.
 pub(super) struct StagedLeaf {
     pub leaf: PinnedLeaf,
-    /// The leaf right after its bytes were proven.
-    pub written: LeafStamp,
+    /// The leaf right after its bytes were proven, if that can be told.
+    pub written: Option<LeafStamp>,
 }
 
 pub(super) fn stage_all<'a>(
@@ -51,8 +51,7 @@ pub(super) fn stage_all<'a>(
             }
             None => continue,
         };
-        let written =
-            LeafStamp::of(&leaf).ok_or_else(|| error("staged file has no usable metadata"))?;
+        let written = LeafStamp::of(&leaf);
         staged.insert(*path, StagedLeaf { leaf, written });
     }
     Ok(staged)
@@ -113,9 +112,8 @@ impl StagedLeaf {
         else {
             return None;
         };
-        let untouched = self.written.modified.is_some()
-            && self.written.length == *byte_length
-            && LeafStamp::of(&self.leaf).as_ref() == Some(&self.written);
+        let untouched = self.written.as_ref()?.length == *byte_length
+            && LeafStamp::of(&self.leaf) == self.written;
         let file = self.leaf.regular_file()?;
         if !untouched || !file.is_at(at) {
             return None;

@@ -225,7 +225,5 @@ fn written_by_us(leaf: &PinnedLeaf, evidence: &PathEvidence) -> bool {
         let metadata = leaf.regular_file()?.file().metadata().ok()?;
         Some(has_mode(&metadata, *executable))
     };
-    staged.modified.is_some()
-        && LeafStamp::of(leaf).as_ref() == Some(staged)
-        && keeps_mode() == Some(true)
+    LeafStamp::of(leaf).as_ref() == Some(staged) && keeps_mode() == Some(true)
 }

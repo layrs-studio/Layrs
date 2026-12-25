@@ -135,20 +135,10 @@ impl<'w> DirectWrite<'w> {
         }
         drop(original);
         self.moved.push((aside.clone(), path));
-        let file = self.attempt.folder.open_leaf(aside.as_ref())?;
-        // Sealed before it is hashed and unchanged after: a write during the
-        // hash changes the stamp, so a seal never vouches for bytes that were
-        // not proven.
-        let seal = LeafStamp::of(&file);
-        let proven = matches_content(Some(&file), Some(content), &mut || Ok(()))?
-            && LeafStamp::of(&file) == seal;
-        match seal {
-            Some(seal) if proven => self.attempt.sealed.push((aside, seal)),
-            _ => {
-                return Err(error(format!(
-                    "{path} changed while this operation replaced it. {KEEP_THEM}"
-                )));
-            }
+        if !self.attempt.seal(aside, content, &mut || Ok(()))? {
+            return Err(error(format!(
+                "{path} changed while this operation replaced it. {KEEP_THEM}"
+            )));
         }
         Ok(())
     }
@@ -158,10 +148,11 @@ impl<'w> DirectWrite<'w> {
     /// original that is not back at its own path; one that could not go back at
     /// all stays in the attempt folder.
     fn put_originals_back(&mut self, failure: io::Error) -> io::Error {
+        // What stays aside is then the only copy.
+        self.attempt.sealed.clear();
         let mut beside = Vec::new();
         let mut kept = Vec::new();
         for (aside, path) in self.moved.iter().rev() {
-            self.attempt.sealed.retain(|(name, _)| name != aside);
             match self.put_back(aside, path) {
                 Ok(None) => {}
                 Ok(Some(name)) => beside.push(format!("{path} as {name}")),
