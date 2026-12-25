@@ -259,9 +259,9 @@ function CloneWizard({ root, folderField }: { root: string; folderField: JSX.Ele
   function start() {
     if (reason) return;
     if (projection) {
-      rememberProject({ root, name: currentProject?.name ?? "", kind: "projection" });
+      const remember = () => rememberProject({ root, name: currentProject?.name ?? "", kind: "projection" });
       void remote.operate(
-        { kind: "clone", label: `Récupération des fichiers autorisés de ${currentProject?.name ?? "ce projet"}`, busy: "Récupération…", context: "clone" },
+        { kind: "clone", label: `Récupération des fichiers autorisés de ${currentProject?.name ?? "ce projet"}`, busy: "Récupération…", context: "clone", remember },
         selectedRequest ?? { action: "cloneProjection", space, step: step.trim() },
       ).then((result) => { if (result && currentProject && contexts.selected && remote.session.state === "connected") rememberRecentContext(root, remote.origin, remote.session.principalId, contexts.selected.id, currentProject.spaceId); });
     } else {

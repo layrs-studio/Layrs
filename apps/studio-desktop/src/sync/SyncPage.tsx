@@ -136,12 +136,13 @@ function AdvancedServerOperations({ hidePublication }: { hidePublication: boolea
   async function migrate() {
     const target = destination.trim();
     const chosen = layers.find((item) => item.layerId === layer);
-    // Non-secret preferences of the new folder, written before it opens.
-    rememberTarget(target, { layerId: layer, name: chosen?.name });
-    rememberOrigin(target, remote.origin);
-    rememberProject({ root: target, name: "", kind: "projection" });
+    const remember = () => {
+      rememberTarget(target, { layerId: layer, name: chosen?.name });
+      rememberOrigin(target, remote.origin);
+      rememberProject({ root: target, name: "", kind: "projection" });
+    };
     const result = await remote.operate(
-      { kind: "migrate", label: "Création d’un accès limité", busy: "Création de l’accès limité…", context: "clone" },
+      { kind: "migrate", label: "Création d’un accès limité", busy: "Création de l’accès limité…", context: "clone", remember },
       { action: "migrateProjection", destination: target, layerId: layer },
     );
     if (result) {

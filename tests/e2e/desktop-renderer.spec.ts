@@ -432,6 +432,25 @@ test("a publication goes on, and can be cancelled, once its project was left and
   await expect(transfer).toHaveCount(0);
 });
 
+test("a limited copy that could not be made leaves the memory of its folder alone", async ({ page }) => {
+  await installWorkStub(page, { origin: "https://layrs.example.test", signedIn: true, target: { layerId: "layer:team" } });
+  await page.goto(projectPath("sync"));
+  await expect(page.getByRole("main").getByText("Connecté", { exact: true })).toBeVisible();
+  const kept = () => page.evaluate(() => {
+    const { targets, projects } = JSON.parse(localStorage.getItem("layrs.desktop.servers.v1")!);
+    const recents = JSON.parse(localStorage.getItem("layrs.desktop.recents.v1") ?? "[]") as { root: string; kind: string }[];
+    return { targets, projects, recents: recents.map(({ root, kind }) => ({ root, kind })) };
+  });
+  const before = await kept();
+  await page.getByText("Passer en accès limité").click();
+  await page.getByRole("button", { name: "Préparer l’accès limité…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Passer en accès limité" });
+  await dialog.getByLabel("Dossier vide de destination").fill(root);
+  await dialog.getByRole("button", { name: "Créer l’accès limité et conserver ce dossier" }).click();
+  await expect(dialog.getByText("La réception n’a pas abouti.")).toBeVisible();
+  expect(await kept()).toEqual(before);
+});
+
 test("resolves a conflict in the merge workspace through a preview bound to the engine state", async ({ page }) => {
   await installWorkStub(page, { conflicted: true });
   await page.goto(projectPath("changes"));

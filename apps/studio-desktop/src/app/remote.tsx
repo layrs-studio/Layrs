@@ -53,6 +53,8 @@ type OperateSpec = {
   busy: string;
   context: ErrorContext;
   cancellable?: boolean;
+  /** Keeps the preferences of the folder it made, before that folder opens. */
+  remember?: () => void;
 };
 
 const connectedAs = (reply: Reply): Session => ({
@@ -87,7 +89,7 @@ type RemoteApi = {
   /** Server operation under the foreground lock, recorded in the activity log. */
   operate: <T extends Reply>(spec: OperateSpec, action: RemoteAction) => Promise<T | null>;
   /** Records an operation driven by another lock owner (limited access). Rethrows failures. */
-  track: <T>(spec: Omit<OperateSpec, "busy">, work: () => Promise<T>, describe: (result: T) => Pick<Notice, "tone" | "title" | "body"> & { unconfirmed?: boolean }) => Promise<T>;
+  track: <T>(spec: Pick<OperateSpec, "kind" | "label" | "context">, work: () => Promise<T>, describe: (result: T) => Pick<Notice, "tone" | "title" | "body"> & { unconfirmed?: boolean }) => Promise<T>;
   cancelTransfer: () => Promise<void>;
   /** Raw authenticated call for embedded team surfaces. */
   transport: <T>(action: RemoteAction, identity?: RemoteIdentity) => Promise<T>;
@@ -387,6 +389,7 @@ export function RemoteProvider({
         const notice = describeSuccess(action.action, reply);
         finish("success", notice.title, "Terminé");
         setNotice(notice);
+        spec.remember?.();
         result = reply;
       } catch (cause) {
         const failure = describeFailure(cause, spec.context);
