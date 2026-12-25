@@ -8,13 +8,18 @@ use super::{
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
 use layrs_core::scm::{SpaceId, Tree, TreeEntryTarget};
-use layrs_graph::scm::FEW_STEPS;
+use layrs_graph::scm::READS_PER_STEP;
 use layrs_sync::v3::{
-    ClosureWriter, MAX_CLOSURE_FILE_BYTES, ObjectDescriptor, ObjectKind, StepClosureRequest,
+    ClosureWriter, MAX_CLOSURE_FILE_BYTES, ObjectDescriptor, ObjectKind, PrincipalId,
+    StepClosureRequest,
 };
 use sqlx::Row;
-use std::collections::{BTreeMap, BTreeSet};
-use tokio::sync::mpsc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, PoisonError, Weak},
+    time::Duration,
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 /// Steps an answer may carry.
 const MAX_STEPS: usize = 100_000;
@@ -27,10 +32,40 @@ const MAX_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 const PIECE_BYTES: usize = 64 * 1024;
 /// Pieces that wait for the client before the server stops reading.
 const WAITING_PIECES: usize = 4;
+/// A client that takes nothing for so long is gone.
+const CLIENT_SILENCE: Duration = Duration::from_secs(120);
+/// Answers a principal gets side by side. Its other requests wait.
+const ANSWERS: usize = 8;
+
+/// The answers in progress of each principal.
+#[derive(Clone, Default)]
+pub(super) struct AnswerTurns(Arc<Mutex<BTreeMap<PrincipalId, Weak<Semaphore>>>>);
+impl AnswerTurns {
+    async fn take(&self, principal: &PrincipalId) -> OwnedSemaphorePermit {
+        let turns = {
+            let mut principals = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            principals.retain(|_, turns| turns.strong_count() > 0);
+            let current = principals.get(principal).and_then(Weak::upgrade);
+            current.unwrap_or_else(|| {
+                let turns = Arc::new(Semaphore::new(ANSWERS));
+                principals.insert(principal.clone(), Arc::downgrade(&turns));
+                turns
+            })
+        };
+        turns.acquire_owned().await.expect("never closed")
+    }
+}
 
 struct MissingStep {
     root_tree: String,
     parents: Vec<String>,
+}
+
+/// The held Steps that the missing ones stand on.
+fn below(steps: &BTreeMap<String, MissingStep>) -> BTreeSet<&str> {
+    let parents = steps.values().flat_map(|step| &step.parents);
+    let held = parents.filter(|id| !steps.contains_key(*id));
+    held.map(String::as_str).collect()
 }
 
 impl PgV3Repository {
@@ -59,6 +94,7 @@ impl PgV3Repository {
                 request.received_objects,
             ),
             pieces,
+            _turn: self.answer_turns().take(&principal.principal_id).await,
         };
         closure.require_access().await?;
         let wanted: Vec<_> = request
@@ -72,7 +108,7 @@ impl PgV3Repository {
             let pieces = closure.pieces.clone();
             if let Err(error) = closure.send(&wanted_first(&request, &steps), &steps).await {
                 // Nobody listens any more when the client is gone.
-                let _ = pieces.send(Err(error)).await;
+                let _ = pieces.send_timeout(Err(error), CLIENT_SILENCE).await;
             }
         });
         Ok(stream::poll_fn(move |context| answer.poll_recv(context)))
@@ -142,6 +178,7 @@ struct Closure {
     objects: u64,
     records: ClosureWriter<zstd::stream::write::Encoder<'static, Vec<u8>>>,
     pieces: mpsc::Sender<V3StoreResult<Bytes>>,
+    _turn: OwnedSemaphorePermit,
 }
 
 impl Closure {
@@ -207,10 +244,12 @@ impl Closure {
                 (row.get::<String, _>("step_id"), step)
             })
             .collect();
-        // As in `layrs_graph::scm::steps_beyond`: the client drops the few
-        // Steps it is sent again.
-        let met_no_held_step = steps.values().any(|step| step.parents.is_empty());
-        if !held.is_empty() && (met_no_held_step || steps.len() > FEW_STEPS) {
+        // As in `layrs_graph::scm::steps_beyond`.
+        let stops = below(&steps);
+        let reached_first_step = steps.values().any(|step| step.parents.is_empty());
+        let below_all = |id: &str| !reached_first_step && stops.len() == 1 && stops.contains(id);
+        let unread: Vec<_> = held.iter().filter(|id| !below_all(id)).collect();
+        if !unread.is_empty() && !steps.is_empty() {
             let included: Vec<String> = sqlx::query_scalar(
                 r#"
                 WITH RECURSIVE held(step_id) AS (
@@ -220,10 +259,11 @@ impl Closure {
                         SELECT parent_step_id FROM step_parents WHERE step_id=held.step_id OFFSET 0
                     ) parent(id)
                 )
-                SELECT step_id FROM held
+                SELECT step_id FROM held LIMIT $2
                 "#,
             )
-            .bind(&held)
+            .bind(unread)
+            .bind((steps.len() * READS_PER_STEP) as i64)
             .fetch_all(pool)
             .await?;
             for id in included {
@@ -241,15 +281,9 @@ impl Closure {
         self.add(order.iter().cloned()).await?;
         // The Trees of the held Steps the missing ones stand on are compared
         // with theirs, one depth at a time: what both name is held.
-        let below: BTreeSet<&str> = steps
-            .values()
-            .flat_map(|step| &step.parents)
-            .filter(|id| !steps.contains_key(*id))
-            .map(String::as_str)
-            .collect();
         let mut held: BTreeSet<String> =
             sqlx::query_scalar("SELECT root_tree_id FROM steps WHERE step_id=ANY($1)")
-                .bind(below.into_iter().collect::<Vec<_>>())
+                .bind(Vec::from_iter(below(steps)))
                 .fetch_all(self.repository.pool())
                 .await?
                 .into_iter()
@@ -273,14 +307,14 @@ impl Closure {
             objects = named.objects;
         }
         let end = self.records.end()?.finish()?;
-        let _ = self.pieces.send(Ok(end.into())).await;
-        Ok(())
+        let sent = self.pieces.send_timeout(Ok(end.into()), CLIENT_SILENCE);
+        sent.await.map_err(|_| client_gone())
     }
 
     async fn named_by_held(&self, trees: BTreeSet<String>) -> V3StoreResult<Named> {
         let mut named = Named::default();
         for lot in trees.into_iter().collect::<Vec<_>>().chunks(LOT) {
-            let mut objects = self.read(lot).await?;
+            let mut objects = self.read(lot, lot.len()).await?;
             while let Some(object) = objects.next().await {
                 let (descriptor, bytes) = object?;
                 if descriptor.kind == ObjectKind::Tree {
@@ -300,7 +334,11 @@ impl Closure {
         let mut named = Named::default();
         for lot in new.chunks(LOT) {
             self.require_access().await?;
-            let mut objects = self.read(lot).await?;
+            if self.pieces.is_closed() {
+                return Err(client_gone());
+            }
+            let received = self.received.saturating_sub(self.objects) as usize;
+            let mut objects = self.read(lot, received).await?;
             while let Some(object) = objects.next().await {
                 let (descriptor, bytes) = object?;
                 match descriptor.kind {
@@ -355,10 +393,13 @@ impl Closure {
     }
 
     /// The objects `ids` available in this Space, in their order. The others
-    /// are left out: the client asks for them by name, and is told why.
+    /// are left out: the client asks for them by name, and is told why. The
+    /// client has the `known` first ones: they come without their bytes, but
+    /// for the Trees, which name the next ones.
     async fn read(
         &self,
         ids: &[String],
+        known: usize,
     ) -> V3StoreResult<impl Stream<Item = V3StoreResult<(ObjectDescriptor, Vec<u8>)>> + Unpin + use<>>
     {
         let wanted: Vec<_> = ids.iter().map(String::as_str).collect();
@@ -366,11 +407,15 @@ impl Closure {
             load_space_descriptors(self.repository.pool(), &self.space, &wanted).await?;
         let found: Vec<_> = ids.iter().filter_map(|id| descriptors.remove(id)).collect();
         let cas = self.repository.cas().clone();
-        let reads = stream::iter(found).map(move |descriptor| {
+        let reads = stream::iter(found.into_iter().enumerate()).map(move |(place, descriptor)| {
             let cas = cas.clone();
             async move {
-                let bytes = read_canonical_object(cas.as_ref(), &descriptor, MAX_OBJECT_BYTES);
-                let bytes = bytes.await?;
+                let bytes = match place < known && descriptor.kind != ObjectKind::Tree {
+                    true => Vec::new(),
+                    false => {
+                        read_canonical_object(cas.as_ref(), &descriptor, MAX_OBJECT_BYTES).await?
+                    }
+                };
                 Ok((descriptor, bytes))
             }
         });
@@ -386,13 +431,38 @@ impl Closure {
         let compressed = self.records.get_mut().get_mut();
         if compressed.len() >= PIECE_BYTES {
             let piece = std::mem::take(compressed).into();
-            let gone = |_| V3StoreError::Backend("the client is gone".into());
-            self.pieces.send(Ok(piece)).await.map_err(gone)?;
+            let sent = self.pieces.send_timeout(Ok(piece), CLIENT_SILENCE).await;
+            sent.map_err(|_| client_gone())?;
         }
         Ok(())
     }
 }
 
+fn client_gone() -> V3StoreError {
+    V3StoreError::Backend("the client is gone".into())
+}
+
 fn parsed_tree(bytes: &[u8]) -> V3StoreResult<Tree> {
     serde_json::from_slice(bytes).map_err(|error| V3StoreError::CorruptObject(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn a_principal_waits_for_its_own_answers_only() {
+        let turns = AnswerTurns::default();
+        let one = PrincipalId::parse("principal:one").unwrap();
+        let other = PrincipalId::parse("principal:other").unwrap();
+        let mut taken = Vec::new();
+        for _ in 0..ANSWERS {
+            taken.push(turns.take(&one).await);
+        }
+        assert!(turns.take(&one).now_or_never().is_none());
+        assert!(turns.take(&other).now_or_never().is_some());
+        taken.pop();
+        assert!(turns.take(&one).now_or_never().is_some());
+    }
 }

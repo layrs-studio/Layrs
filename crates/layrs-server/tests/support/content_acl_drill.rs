@@ -2,7 +2,7 @@
 use crate::endpoint::{Endpoint, applied, ok};
 use layrs_client_core::native_scm::{NativeRemote, NativeTransferControl, NativeWorkspace};
 use layrs_core::scm::{
-    FileId, ObjectId, RepoPath, SpaceId, Step, StepId, Timestamp, Tree, TreeEntryTarget,
+    Chunk, FileId, ObjectId, RepoPath, SpaceId, Step, StepId, Timestamp, Tree, TreeEntryTarget,
 };
 use layrs_sync::v3::*;
 use reqwest::blocking::Response;
@@ -221,7 +221,7 @@ fn denied(plan: FetchPlanResponse) {
 
 /// The answer goes on after what was received, and leaves out what the client
 /// holds. `step` is a merge.
-fn closures_carry_what_is_not_held(read: &Http, epoch: u64, step: &StepId) {
+fn closures_carry_what_is_not_held(read: &Http, epoch: u64, step: &StepId, objects: &Path) {
     let whole = read.closure(epoch, &[], 0, step);
     let merge: Step = serde_json::from_slice(&whole[0].1).unwrap();
     assert_eq!(merge.id(), step);
@@ -231,6 +231,18 @@ fn closures_carry_what_is_not_held(read: &Http, epoch: u64, step: &StepId) {
             whole[received..]
         );
     }
+    // Nothing is read again but the Trees, which name what comes next.
+    let chunk = whole.iter().find(|(kind, _)| *kind == ObjectKind::Chunk);
+    let chunk = Chunk::new(chunk.unwrap().1.clone()).unwrap();
+    let hex = &chunk.id().as_str()["blake3:".len()..];
+    let stored = objects.join("chunk").join(&hex[..2]).join(hex);
+    let away = stored.with_extension("away");
+    std::fs::rename(&stored, &away).unwrap();
+    assert!(
+        read.closure(epoch, &[], whole.len() as u64, step)
+            .is_empty()
+    );
+    std::fs::rename(&away, &stored).unwrap();
     let new = read.closure(epoch, merge.parent_step_ids(), 0, step);
     let steps = |objects: &[(ObjectKind, Vec<u8>)]| {
         let steps = objects.iter().filter(|(kind, _)| *kind == ObjectKind::Step);
@@ -339,7 +351,8 @@ pub fn run(
     let old = read.plan(file_claim(&step, &file, "private.txt"));
     assert!(old.denied_claims.is_empty());
     let epoch = bootstrap.authorization_epoch;
-    closures_carry_what_is_not_held(&read, epoch, &step);
+    let objects = root.with_extension("").join("objects");
+    closures_carry_what_is_not_held(&read, epoch, &step, &objects);
     let (set, product, receipt) = admin.activate(&bootstrap, &principal, false);
     let restricted = reader.bootstrap(&provision.space_id).unwrap();
     assert!(restricted.content_access.is_some());

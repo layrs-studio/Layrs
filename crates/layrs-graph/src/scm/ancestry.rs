@@ -96,15 +96,15 @@ impl Ancestry {
     }
 }
 
-/// Steps that may be given again rather than read a whole history to know that
-/// they are held.
-pub const FEW_STEPS: usize = 256;
+/// Held Steps read for each Step found: reading one costs much less than giving
+/// one again with all that it names.
+pub const READS_PER_STEP: usize = 256;
 
 /// The Steps from `heads` up that are not in `held` nor above one of them, each
-/// after its parents. The walk stops at the held Steps and does not read what
-/// is above them, so a few Steps that lie between two of them, on a branch
-/// that left there, may be returned too. Their history is read when there are
-/// more than `FEW_STEPS`, or when a branch met none of them.
+/// after its parents. The walk stops at the held Steps, so it also finds those
+/// that lie between two of them, on a branch that left there. The history of
+/// the held Steps tells which; when it is longer than `READS_PER_STEP` allows,
+/// some of them may be returned.
 pub fn steps_beyond<E>(
     heads: Vec<StepId>,
     held: &BTreeSet<StepId>,
@@ -112,11 +112,13 @@ pub fn steps_beyond<E>(
 ) -> Result<Vec<StepId>, E> {
     let mut beyond = Vec::new();
     let mut met = BTreeSet::new();
+    let mut stops = BTreeSet::new();
     let mut reached_first_step = false;
     let mut open = vec![(None, heads.into_iter())];
     while let Some((_, parents)) = open.last_mut() {
         match parents.next() {
-            Some(id) if held.contains(&id) || !met.insert(id.clone()) => (),
+            Some(id) if held.contains(&id) => drop(stops.insert(id)),
+            Some(id) if !met.insert(id.clone()) => (),
             Some(id) => {
                 let parents = parents_of(&id)?;
                 reached_first_step |= parents.is_empty();
@@ -125,18 +127,21 @@ pub fn steps_beyond<E>(
             None => beyond.extend(open.pop().and_then(|(id, _)| id)),
         }
     }
-    if (reached_first_step || beyond.len() > FEW_STEPS) && !held.is_empty() {
-        let mut included = held.clone();
-        let mut unread = Vec::from_iter(held.iter().cloned());
-        while let Some(id) = unread.pop() {
-            for parent in parents_of(&id)? {
-                if included.insert(parent.clone()) {
-                    unread.push(parent);
-                }
+    // Where every branch stopped, nothing that was found is above.
+    let below_all = |id: &&StepId| !reached_first_step && stops.len() == 1 && stops.contains(*id);
+    let mut unread: VecDeque<_> = held.iter().filter(|id| !below_all(id)).cloned().collect();
+    let mut included = held.clone();
+    for _ in 0..beyond.len() * READS_PER_STEP {
+        let Some(id) = unread.pop_front() else {
+            break;
+        };
+        for parent in parents_of(&id)? {
+            if included.insert(parent.clone()) {
+                unread.push_back(parent);
             }
         }
-        beyond.retain(|id| !included.contains(id));
     }
+    beyond.retain(|id| !included.contains(id));
     Ok(beyond)
 }
 
@@ -209,16 +214,23 @@ mod tests {
         }
         let mut history = History::new(&steps);
         let ids: Vec<_> = steps.iter().map(|step| step.id().clone()).collect();
-        let held = BTreeSet::from([ids[1_989].clone()]);
+        let held = BTreeSet::from([ids[999].clone()]);
         let Ok(new) = steps_beyond(ids[1_999..].to_vec(), &held, |id| history.parents_of(id));
-        assert_eq!(new, ids[1_990..]);
-        assert_eq!(history.reads, 10);
+        assert_eq!(new, ids[1_000..]);
+        assert_eq!(history.reads, 1_000);
 
-        // A branch between two held Steps, far above the older one.
+        // With an older one too, a new Step is worth a bounded reading.
+        history.reads = 0;
+        let held = BTreeSet::from([ids[0].clone(), ids[1_998].clone()]);
+        let Ok(new) = steps_beyond(ids[1_999..].to_vec(), &held, |id| history.parents_of(id));
+        assert_eq!(new, ids[1_999..]);
+        assert!(history.reads <= 1 + READS_PER_STEP);
+
+        // A branch between two held Steps, near the older one.
         let branch = step(&[&steps[1_000]], 5_000);
         steps.push(branch.clone());
         let mut history = History::new(&steps);
-        let held = BTreeSet::from([ids[10].clone(), ids[1_999].clone()]);
+        let held = BTreeSet::from([ids[990].clone(), ids[1_999].clone()]);
         let head = [branch.id().clone()];
         let Ok(new) = steps_beyond(head.to_vec(), &held, |id| history.parents_of(id));
         assert_eq!(new, head);
@@ -275,13 +287,8 @@ mod tests {
                 let mut parents = history.parents[id].iter();
                 assert!(parents.all(|p| !expected.contains(p) || new[..position].contains(p)));
             }
-            let found = BTreeSet::from_iter(new.iter().cloned());
-            assert_eq!(new.len(), found.len());
-            assert!(found.is_superset(&expected));
-            // The others lie between two held Steps.
-            for id in found.difference(&expected) {
-                assert!(!held.contains(id) && held.iter().any(|older| includes(id, older)));
-            }
+            assert_eq!(new.len(), expected.len());
+            assert_eq!(BTreeSet::from_iter(new), expected);
         }
     }
 

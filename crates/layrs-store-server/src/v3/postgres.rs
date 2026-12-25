@@ -42,6 +42,7 @@ pub struct PgV3Repository {
     quotas: super::CasQuotas,
     budget_writer: Arc<tokio::sync::Mutex<()>>,
     uploads: super::catalog::UploadQueue,
+    answer_turns: super::step_closure::AnswerTurns,
 }
 
 impl PgV3Repository {
@@ -59,6 +60,7 @@ impl PgV3Repository {
             quotas: super::CasQuotas::default(),
             budget_writer: Arc::new(tokio::sync::Mutex::new(())),
             uploads: Default::default(),
+            answer_turns: Default::default(),
         }
     }
 
@@ -81,6 +83,10 @@ impl PgV3Repository {
 
     pub(super) fn uploads(&self) -> &super::catalog::UploadQueue {
         &self.uploads
+    }
+
+    pub(super) fn answer_turns(&self) -> &super::step_closure::AnswerTurns {
+        &self.answer_turns
     }
 
     pub fn cas(&self) -> &Arc<dyn CatalogedCas> {
