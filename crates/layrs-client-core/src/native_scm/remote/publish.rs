@@ -23,21 +23,34 @@ impl NativeRemote {
         if let Some(id) = context_id {
             super::catalog::validate_context_id(id)?;
         }
-        let state = workspace.state()?;
-        let bases: Vec<_> = state
-            .layers
-            .iter()
-            .filter(|p| p.kind() == LayerKind::Base && p.parent_layer_ids().is_empty())
-            .collect();
-        if bases.len() != 1 {
+        self.provision_state(&workspace.state()?, workspace_slug, space_slug, context_id)
+    }
+    /// Creates on the server the Space that `state` holds, or finds it there.
+    pub(super) fn provision_state(
+        &self,
+        state: &WorkspaceState,
+        workspace_slug: &str,
+        space_slug: &str,
+        context_id: Option<&str>,
+    ) -> RemoteResult<RemoteProvisionedSpace> {
+        let root = |l: &&Layer| l.kind() == LayerKind::Base && l.parent_layer_ids().is_empty();
+        let bases: Vec<_> = state.layers.iter().filter(root).collect();
+        let [base] = bases[..] else {
             return Err(NativeRemoteError::Invalid(
                 "initial publication requires one base Layer",
             ));
-        }
-        let response:RemoteProvisionedSpace=self.post("v3/workspaces/provision",&serde_json::json!({
-            "workspaceSlug":workspace_slug,"spaceSlug":space_slug,"name":state.space.name(),"initialLayer":bases[0],"contextId":context_id
-        }))?;
-        if response.space_id != *state.space.id() || response.layer_id != *bases[0].id() {
+        };
+        let response: RemoteProvisionedSpace = self.post(
+            "v3/workspaces/provision",
+            &serde_json::json!({
+                "workspaceSlug": workspace_slug,
+                "spaceSlug": space_slug,
+                "name": state.space.name(),
+                "initialLayer": base,
+                "contextId": context_id,
+            }),
+        )?;
+        if response.space_id != *state.space.id() || response.layer_id != *base.id() {
             return Err(NativeRemoteError::Invalid(
                 "provisioned identities differ from native identities",
             ));

@@ -79,9 +79,6 @@ impl NativeRemote {
                  carries: `layrs squash` makes one Step of a linear range",
             ));
         }
-        for objects in graph.uploads()? {
-            self.upload_missing(binding, workspace, &mut graph, &objects)?;
-        }
         let view_mutation = match mode {
             Some(mode) => moved_references(state, &remote, mode)?,
             None => None,
@@ -110,8 +107,12 @@ impl NativeRemote {
         // it does not for a body it does not read.
         if serde_json::to_vec(&request)?.len() > MAX_TRANSACTION_BYTES {
             return Err(NativeRemoteError::Invalid(
-                "this publication is over 16 MiB, the most a server reads at once",
+                "the unpublished Steps take more than 16 MiB, the most a server reads at once: \
+                 `layrs squash` makes one Step of a linear range",
             ));
+        }
+        for objects in graph.uploads()? {
+            self.upload_missing(binding, workspace, &mut graph, &objects)?;
         }
         Ok((remote, request))
     }

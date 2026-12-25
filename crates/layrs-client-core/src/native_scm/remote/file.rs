@@ -20,9 +20,15 @@ impl NativeRemote {
             .write(true)
             .create_new(true)
             .open(output)?;
-        let length = graph.write_file(&file_id, &mut file)?;
-        file.sync_all()?;
-        Ok((file_id, length))
+        let written = graph
+            .write_file(&file_id, &mut file)
+            .and_then(|length| Ok(file.sync_all().map(|()| length)?));
+        if written.is_err() {
+            // A part of the file under its name would refuse the next attempt.
+            drop(file);
+            let _ = std::fs::remove_file(output);
+        }
+        Ok((file_id, written?))
     }
 
     pub(super) fn fetch_authorized_file(

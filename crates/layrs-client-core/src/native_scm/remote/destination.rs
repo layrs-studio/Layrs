@@ -82,32 +82,7 @@ impl NativeRemote {
             Err(error) => return Err(error),
         }
         let (_, current, _) = unchanged_project(root, &before)?;
-        let bases: Vec<_> = current
-            .layers
-            .iter()
-            .filter(|layer| layer.kind() == LayerKind::Base && layer.parent_layer_ids().is_empty())
-            .collect();
-        if bases.len() != 1 {
-            return Err(NativeRemoteError::Invalid(
-                "initial publication requires one base Layer",
-            ));
-        }
-        let response: RemoteProvisionedSpace = self.post(
-            "v3/workspaces/provision",
-            &serde_json::json!({
-                "workspaceSlug":workspace_slug,
-                "spaceSlug":space_slug,
-                "name":current.space.name(),
-                "initialLayer":bases[0],
-                "contextId":context_id,
-            }),
-        )?;
-        if response.space_id != *expected || response.layer_id != *bases[0].id() {
-            return Err(NativeRemoteError::Invalid(
-                "provisioned identities differ from native identities",
-            ));
-        }
-        Ok(response)
+        self.provision_state(&current, workspace_slug, space_slug, Some(context_id))
     }
 
     pub fn inspect_clone_destination(
