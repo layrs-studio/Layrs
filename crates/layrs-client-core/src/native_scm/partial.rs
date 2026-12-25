@@ -25,10 +25,6 @@ pub enum ProjectionAction {
     Capture {
         expected_generation: u64,
     },
-    PreviewNamespace {
-        expected_generation: u64,
-        mutation: NamespaceMutation,
-    },
     ResumeInstallation {
         expected: RecoveryBinding,
     },
@@ -45,21 +41,6 @@ pub enum ProjectionAction {
         expected: RecoveryBinding,
     },
     RebaseDraft,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct NamespaceMutation {
-    pub kind: NamespaceMutationKind,
-    pub source: Option<String>,
-    pub path: String,
-}
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum NamespaceMutationKind {
-    Create,
-    Rename,
-    Move,
 }
 
 pub fn checkout_kind(root: impl AsRef<Path>) -> Result<&'static str, String> {
@@ -230,41 +211,6 @@ pub fn execute_projection(
             .capture_patch(expected_generation)
             .map(|patch| json!(patch))
             .map_err(|error| format!("projection_capture_refused: {error}")),
-        ProjectionAction::PreviewNamespace {
-            expected_generation,
-            mutation,
-        } => {
-            if current.generation != expected_generation {
-                return Err("projection_stale: refresh the project before previewing".into());
-            }
-            let fences = current
-                .snapshot
-                .reserved_paths()
-                .map_err(|error| error.to_string())?;
-            match mutation.kind {
-                NamespaceMutationKind::Create => {
-                    if mutation.source.is_some() {
-                        return Err("invalid_projection_mutation: creation has no source".into());
-                    }
-                    fences
-                        .check_path(&mutation.path)
-                        .map_err(|error| format!("reserved_projection_path: {error}"))?;
-                }
-                NamespaceMutationKind::Rename | NamespaceMutationKind::Move => {
-                    let source = mutation
-                        .source
-                        .as_deref()
-                        .ok_or("invalid_projection_mutation: source required")?;
-                    fences
-                        .check_move(source, &mutation.path)
-                        .map_err(|error| format!("reserved_projection_path: {error}"))?;
-                }
-            }
-            // A clean reservation check is necessary but not a write grant for
-            // a previously unknown destination. The online mutation flow must
-            // classify it under the current authority before returning a plan.
-            Err("projection_path_authorization_required: refresh destination permissions before creating or moving a file".into())
-        }
         ProjectionAction::ResumeInstallation { .. }
         | ProjectionAction::Offline { .. }
         | ProjectionAction::ResumeNamespace { .. }

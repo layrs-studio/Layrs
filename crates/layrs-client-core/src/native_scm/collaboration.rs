@@ -121,7 +121,6 @@ pub enum CollaborationCommand {
         comment: String,
         request: CorrectCommentRequest,
     },
-    ListReviews,
     ListReviewsPage {
         cursor: Option<String>,
         limit: u16,
@@ -137,7 +136,6 @@ pub enum CollaborationCommand {
         review: String,
         request: ReviewAction,
     },
-    ListRuns,
     ListRunsPage {
         cursor: Option<String>,
         limit: u16,
@@ -217,12 +215,10 @@ impl NativeRemote {
                 check_text(&request.reason, REASON, "invalid cancellation reason")?;
                 self.post(&format!("{base}/runs/{}/cancel", segment(&run)?), &request)
             }
-            ListRuns => self.get(&format!("{base}/runs")),
             ListRunsPage { cursor, limit } => {
                 let page = page(cursor, limit).ok_or(invalid("invalid run page"))?;
                 self.get(&format!("{base}/runs?{page}"))
             }
-            ListReviews => self.get(&format!("{base}/reviews")),
             ListReviewsPage { cursor, limit } => {
                 let page = page(cursor, limit).ok_or(invalid("invalid review page"))?;
                 self.get(&format!("{base}/reviews?{page}"))
