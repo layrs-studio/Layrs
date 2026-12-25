@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -8,7 +8,10 @@ use futures_util::stream;
 use layrs_core::scm::ObjectId;
 use layrs_sync::v3::{ObjectDescriptor, ObjectKind};
 
-use super::{CapabilityCodec, PolicyAuthorizer, ServerCas, V3StoreError, V3StoreResult, schema};
+use super::{
+    CapabilityCodec, PolicyAuthorizer, PrincipalContext, ServerCas, SpaceAuthority, V3StoreError,
+    V3StoreResult, schema,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedCasObject {
@@ -81,6 +84,25 @@ impl PgV3Repository {
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// A transaction during which neither the account of `principal` nor what
+    /// `authority` says can change. It locks in the order the writers do.
+    pub(crate) async fn begin_current(
+        &self,
+        principal: &PrincipalContext,
+        authority: &SpaceAuthority,
+    ) -> V3StoreResult<Transaction<'_, Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        super::transaction_store::lock_identity(&mut tx, principal, &authority.space_id).await?;
+        let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR SHARE")
+            .bind(authority.space_id.as_str()).fetch_one(&mut *tx).await?;
+        if row.get::<&str, _>("current_policy_set_id") != authority.policy_set_id.as_str()
+            || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
+        {
+            return Err(V3StoreError::AuthorizationEpochChanged);
+        }
+        Ok(tx)
     }
 
     pub fn with_quotas(mut self, quotas: super::CasQuotas) -> V3StoreResult<Self> {

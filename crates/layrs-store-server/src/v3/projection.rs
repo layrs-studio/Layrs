@@ -30,6 +30,12 @@ struct Cursor {
     /// page only reads the folders it lists from.
     position: Vec<usize>,
 }
+impl Cursor {
+    fn encode(&self) -> V3StoreResult<String> {
+        let bytes = serde_json::to_vec(self).map_err(|_| invalid())?;
+        Ok(URL_SAFE_NO_PAD.encode(bytes))
+    }
+}
 
 /// A folder whose entries before `next` were sent, with all below them.
 struct OpenFolder {
@@ -73,31 +79,10 @@ impl PgV3Repository {
                 .authorize(&authority.check(principal, V3Action::ReadProjection))
                 .await?,
         )?;
-        let admitted: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM space_steps WHERE space_id=$1 AND step_id=$2)",
-        )
-        .bind(authority.space_id.as_str())
-        .bind(request.step_id.as_str())
-        .fetch_one(self.pool())
-        .await?;
-        if !admitted {
-            return Err(V3StoreError::NotFound);
-        }
         let mut byte_count = 0;
-        let step: Step = serde_json::from_slice(
-            &self
-                .projection_metadata(
-                    authority,
-                    request.step_id.as_str(),
-                    ObjectKind::Step,
-                    &mut byte_count,
-                )
-                .await?,
-        )
-        .map_err(|_| V3StoreError::IdentityMismatch)?;
-        if step.id() != &request.step_id {
-            return Err(V3StoreError::IdentityMismatch);
-        }
+        let step = self
+            .admitted_step(authority, &request.step_id, &mut byte_count)
+            .await?;
         let (offset, position) = match decode_cursor(&request, principal, authority, &step)? {
             Some(cursor) => (cursor.offset, cursor.position),
             None => (0, vec![0]),
@@ -105,16 +90,94 @@ impl PgV3Repository {
         let mut open = self
             .open_folders(authority, step.root_tree_id(), &position, &mut byte_count)
             .await?;
-        let mut entries: Vec<ProjectionEntry> = Vec::new();
+        let room = (MAX_ENTRIES - offset) as usize;
+        let limit = request.limit.into();
+        let mut entries = self
+            .list(authority, &mut open, limit, room, &mut byte_count)
+            .await?;
+        let paths = entries.iter().map(|entry| &entry.path);
+        let grants = self.path_grants(principal, authority, &step, paths).await?;
+        for (entry, [read, write]) in entries.iter_mut().zip(grants) {
+            // Directory metadata is structural; this is never a claim
+            // that all descendants are readable or writable.
+            entry.content_readable = read;
+            entry.writable = read && write;
+        }
+        self.check_readable(principal, authority).await?;
+        let next = Cursor {
+            schema_version: ProjectionSchema::V1,
+            principal_id: principal.principal_id.clone(),
+            space_id: authority.space_id.clone(),
+            step_id: step.id().clone(),
+            root_tree_id: step.root_tree_id().clone(),
+            policy_set_id: authority.policy_set_id.clone(),
+            authorization_epoch: authority.authorization_epoch,
+            offset: offset + entries.len() as u32,
+            position: open.iter().map(|folder| folder.next).collect(),
+        };
+        let next_cursor = (!open.is_empty()).then(|| next.encode()).transpose()?;
+        Ok(ProjectionPage {
+            schema_version: ProjectionSchema::V1,
+            principal_id: principal.principal_id.clone(),
+            space_id: authority.space_id.clone(),
+            step_id: step.id().clone(),
+            root_tree_id: step.root_tree_id().clone(),
+            policy_set_id: authority.policy_set_id.clone(),
+            authorization_epoch: authority.authorization_epoch,
+            offset,
+            entries,
+            next_cursor,
+        })
+    }
+
+    async fn admitted_step(
+        &self,
+        authority: &SpaceAuthority,
+        id: &StepId,
+        byte_count: &mut u64,
+    ) -> V3StoreResult<Step> {
+        let admitted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM space_steps WHERE space_id=$1 AND step_id=$2)",
+        )
+        .bind(authority.space_id.as_str())
+        .bind(id.as_str())
+        .fetch_one(self.pool())
+        .await?;
+        if !admitted {
+            return Err(V3StoreError::NotFound);
+        }
+        let bytes = self
+            .projection_metadata(authority, id.as_str(), ObjectKind::Step, byte_count)
+            .await?;
+        let step: Step =
+            serde_json::from_slice(&bytes).map_err(|_| V3StoreError::IdentityMismatch)?;
+        if step.id() != id {
+            return Err(V3StoreError::IdentityMismatch);
+        }
+        Ok(step)
+    }
+
+    /// The next entries from the deepest of the `open` folders on, `limit` at
+    /// most and not yet with what the principal may do. There must be no more
+    /// than `room` in all.
+    async fn list(
+        &self,
+        authority: &SpaceAuthority,
+        open: &mut Vec<OpenFolder>,
+        limit: usize,
+        room: usize,
+        byte_count: &mut u64,
+    ) -> V3StoreResult<Vec<ProjectionEntry>> {
+        let mut entries = Vec::new();
         while let Some(folder) = open.last_mut() {
             let Some(entry) = folder.tree.entries().get(folder.next) else {
                 open.pop();
                 continue;
             };
-            if entries.len() == usize::from(request.limit) {
+            if entries.len() == limit {
                 break;
             }
-            if offset + entries.len() as u32 == MAX_ENTRIES {
+            if entries.len() == room {
                 return Err(V3StoreError::LimitExceeded {
                     resource: "projection entries",
                     limit: MAX_ENTRIES.into(),
@@ -132,7 +195,7 @@ impl PgV3Repository {
             folder.next += 1;
             if let TreeEntryTarget::Tree { tree_id } = target {
                 let tree = self
-                    .projection_tree(authority, &tree_id, &mut byte_count)
+                    .projection_tree(authority, &tree_id, byte_count)
                     .await?;
                 open.push(OpenFolder {
                     path,
@@ -141,61 +204,7 @@ impl PgV3Repository {
                 });
             }
         }
-        let paths = entries.iter().map(|entry| &entry.path);
-        let grants = self.path_grants(principal, authority, &step, paths).await?;
-        for (entry, [read, write]) in entries.iter_mut().zip(grants) {
-            // Directory metadata is structural; this is never a claim
-            // that all descendants are readable or writable.
-            entry.content_readable = read;
-            entry.writable = read && write;
-        }
-        // A policy or membership change during traversal invalidates the page.
-        let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready'")
-            .bind(authority.space_id.as_str()).fetch_optional(self.pool()).await?
-            .ok_or(V3StoreError::NotFound)?;
-        if row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch")
-                != i64_from_u64(authority.authorization_epoch)?
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-        require_allowed(
-            self.authorizer()
-                .authorize(&authority.check(principal, V3Action::ReadProjection))
-                .await?,
-        )?;
-        let next_cursor = if open.is_empty() {
-            None
-        } else {
-            Some(
-                URL_SAFE_NO_PAD.encode(
-                    serde_json::to_vec(&Cursor {
-                        schema_version: ProjectionSchema::V1,
-                        principal_id: principal.principal_id.clone(),
-                        space_id: authority.space_id.clone(),
-                        step_id: step.id().clone(),
-                        root_tree_id: step.root_tree_id().clone(),
-                        policy_set_id: authority.policy_set_id.clone(),
-                        authorization_epoch: authority.authorization_epoch,
-                        offset: offset + entries.len() as u32,
-                        position: open.iter().map(|folder| folder.next).collect(),
-                    })
-                    .map_err(|_| invalid())?,
-                ),
-            )
-        };
-        Ok(ProjectionPage {
-            schema_version: ProjectionSchema::V1,
-            principal_id: principal.principal_id.clone(),
-            space_id: authority.space_id.clone(),
-            step_id: step.id().clone(),
-            root_tree_id: step.root_tree_id().clone(),
-            policy_set_id: authority.policy_set_id.clone(),
-            authorization_epoch: authority.authorization_epoch,
-            offset,
-            entries,
-            next_cursor,
-        })
+        Ok(entries)
     }
 
     /// Whether each path of `step` may be read, and written.

@@ -22,6 +22,14 @@ pub struct ScopedPatchCandidate {
     pub changed_paths: Vec<RepoPath>,
     pub transaction_id: TransactionId,
 }
+impl ScopedPatchCandidate {
+    /// Whether the Space still is as the candidate expects it.
+    pub fn is_current(&self, authority: &SpaceAuthority) -> bool {
+        self.expected_view_id == authority.repository_view_id
+            && self.expected_policy_set_id == authority.policy_set_id
+            && self.expected_authorization_epoch == authority.authorization_epoch
+    }
+}
 
 pub async fn load_candidate(
     repo: &PgV3Repository,

@@ -148,10 +148,7 @@ impl PgCollaborationStore {
         let candidate = self
             .scoped_candidate(principal, &authority, &request.candidate_id, true)
             .await?;
-        if candidate.expected_view_id != authority.repository_view_id
-            || candidate.expected_policy_set_id != authority.policy_set_id
-            || candidate.expected_authorization_epoch != authority.authorization_epoch
-        {
+        if !candidate.is_current(&authority) {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
         let review_id = key_id("scoped-review", principal, space, &request.idempotency_key);
@@ -222,10 +219,7 @@ impl PgCollaborationStore {
         let candidate = self
             .scoped_candidate(principal, &authority, &candidate_id, false)
             .await?;
-        if candidate.expected_view_id != authority.repository_view_id
-            || candidate.expected_policy_set_id != authority.policy_set_id
-            || candidate.expected_authorization_epoch != authority.authorization_epoch
-        {
+        if !candidate.is_current(&authority) {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
         let action_id = key_id(
@@ -530,10 +524,7 @@ impl PgCollaborationStore {
                 true,
             )
             .await?;
-        if candidate.expected_view_id != authority.repository_view_id
-            || candidate.expected_policy_set_id != authority.policy_set_id
-            || candidate.expected_authorization_epoch != authority.authorization_epoch
-        {
+        if !candidate.is_current(&authority) {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
         let status = scoped_status(self, &mut tx, &authority, &candidate, review_id).await?;
@@ -575,9 +566,7 @@ impl PgCollaborationStore {
         };
         if &candidate.candidate_step_id != step_id
             || &candidate.layer_id != layer_id
-            || candidate.expected_view_id != authority.repository_view_id
-            || candidate.expected_policy_set_id != authority.policy_set_id
-            || candidate.expected_authorization_epoch != authority.authorization_epoch
+            || !candidate.is_current(&authority)
         {
             return Err(gates::closed(
                 "scoped candidate root, view or policy changed",
@@ -809,9 +798,7 @@ async fn scoped_status_with_locked(
     }
     let integrated: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM layrs_collaboration.scoped_review_integrations WHERE review_id=$1 AND space_id=$2 AND candidate_id=$3)")
         .bind(review_id).bind(authority.space_id.as_str()).bind(&candidate.candidate_id).fetch_one(&mut **tx).await?;
-    let stale = candidate.expected_view_id != authority.repository_view_id
-        || candidate.expected_policy_set_id != authority.policy_set_id
-        || candidate.expected_authorization_epoch != authority.authorization_epoch;
+    let stale = !candidate.is_current(authority);
     let proof_status = if let Some(protection) = &protection {
         if let Some(recipe) = &protection.recipe_object_id {
             if scoped_proof_passed(

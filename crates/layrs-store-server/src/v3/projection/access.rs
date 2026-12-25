@@ -19,7 +19,7 @@ impl PgV3Repository {
         {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
-        self.access_envelope(principal, authority).await?;
+        self.check_readable(principal, authority).await?;
         let admitted: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM space_steps WHERE space_id=$1 AND step_id=$2)",
         )
@@ -100,7 +100,7 @@ impl PgV3Repository {
                 });
         }
         // Re-read current authority and identity after traversal; no stale grants.
-        self.access_envelope(principal, authority).await?;
+        self.check_readable(principal, authority).await?;
         Ok(ProjectionAccess {
             schema_version: ProjectionAccessSchema::V1,
             principal_id: principal.principal_id.clone(),
@@ -113,7 +113,8 @@ impl PgV3Repository {
         })
     }
 
-    async fn access_envelope(
+    /// Refuses once the Policy or the membership has changed.
+    pub(super) async fn check_readable(
         &self,
         principal: &PrincipalContext,
         authority: &SpaceAuthority,

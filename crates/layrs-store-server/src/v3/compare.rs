@@ -6,7 +6,6 @@ use layrs_core::scm::{
 };
 use layrs_sync::v3::{ObjectDescriptor, ObjectKind};
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
 use std::{collections::BTreeMap, sync::Arc};
 mod reuse;
 mod source;
@@ -224,16 +223,7 @@ impl PgV3Repository {
         let before = reader.step(&request.before).await?;
         let after = reader.step(&request.after).await?;
         let changes = diff_entries(&entries(&before), &entries(&after));
-        // Recheck active identity/membership and policy epoch under the same lock order as writes.
-        let mut tx = self.pool().begin().await?;
-        super::transaction_store::lock_identity(&mut tx, principal, &authority.space_id).await?;
-        let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR SHARE")
-            .bind(authority.space_id.as_str()).fetch_one(&mut *tx).await?;
-        if row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
+        let tx = self.begin_current(principal, authority).await?;
         reader
             .allowed(AuthorizationTarget::Space(authority.space_id.clone()))
             .await?;
