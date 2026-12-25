@@ -296,10 +296,7 @@ impl ChangeIndex {
         let entry = self.entries.get(path)?.known()?;
         (entry.stat == *stat
             && entry.length == stat.length
-            && stat
-                .modified
-                .checked_add(self.margin_nanos)
-                .is_some_and(|limit| limit < entry.verified_at))
+            && stat.settled(self.margin_nanos, entry.verified_at))
         .then_some(entry)
     }
 

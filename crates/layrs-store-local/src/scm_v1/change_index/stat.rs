@@ -71,6 +71,14 @@ impl StatKey {
             mode: Some(attributes & 1),
         })
     }
+
+    /// Whether the file's last write was old enough, when its content was read
+    /// at `verified_at`, for a later write to show in this key.
+    pub(in crate::scm_v1) fn settled(&self, margin_nanos: i64, verified_at: i64) -> bool {
+        self.modified
+            .checked_add(margin_nanos)
+            .is_some_and(|limit| limit < verified_at)
+    }
 }
 
 /// FILETIME (100 ns since 1601) to nanoseconds since the Unix epoch.

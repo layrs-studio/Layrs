@@ -1,5 +1,6 @@
 //! Read-only acquisition of checkout bytes through pinned directory handles.
 //! No content is read through symlinks; a link is captured as its target text.
+use crate::layout::has_reparse_point;
 use crate::secure_fs::PinnedDirectory;
 mod projection;
 mod streaming;
@@ -145,7 +146,7 @@ impl CheckoutReader {
                         let Ok(metadata) = fs::symlink_metadata(&ancestor) else {
                             break;
                         };
-                        if metadata.file_type().is_symlink() || reparse(&metadata) {
+                        if metadata.file_type().is_symlink() || has_reparse_point(&metadata) {
                             return Err(invalid("checkout ancestor is a symlink or reparse point"));
                         }
                     }
@@ -220,7 +221,7 @@ impl CheckoutReader {
         for entry in after {
             let path = self.root.join(entry);
             match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_dir() && !reparse(&metadata) => {
+                Ok(metadata) if metadata.is_dir() && !has_reparse_point(&metadata) => {
                     let (parent, name) = self.directory.existing_parent(Path::new(entry))?;
                     pending.push((
                         entry.to_owned(),
@@ -261,7 +262,7 @@ impl CheckoutReader {
                     continue;
                 }
                 let metadata = fs::symlink_metadata(self.root.join(&path))?;
-                if metadata.is_dir() && !reparse(&metadata) {
+                if metadata.is_dir() && !has_reparse_point(&metadata) {
                     pending.push((
                         path,
                         directory.open_child_for_traversal(name.as_ref())?,
@@ -361,7 +362,7 @@ impl Outside<'_> {
             }
             let metadata = fs::symlink_metadata(disk.join(&name))?;
             let empty_folder = metadata.is_dir()
-                && !reparse(&metadata)
+                && !has_reparse_point(&metadata)
                 && fs::read_dir(disk.join(&name))?.next().is_none();
             if !empty_folder {
                 self.found.push(path);
@@ -427,18 +428,6 @@ pub(super) fn executable(metadata: &fs::Metadata) -> bool {
         metadata.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        false
-    }
-}
-fn reparse(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
     {
         let _ = metadata;
         false

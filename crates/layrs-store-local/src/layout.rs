@@ -169,7 +169,7 @@ fn set_no_follow(options: &mut OpenOptions) {
 }
 
 fn validate_directory_non_reparse(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
-    if metadata_has_reparse_point(metadata) {
+    if has_reparse_point(metadata) {
         return reparse_error(path);
     }
     if !metadata.is_dir() {
@@ -182,7 +182,7 @@ fn validate_directory_non_reparse(path: &Path, metadata: &fs::Metadata) -> io::R
 }
 
 fn validate_regular_non_reparse(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
-    if metadata_has_reparse_point(metadata) {
+    if has_reparse_point(metadata) {
         return reparse_error(path);
     }
     if !metadata.is_file() {
@@ -218,7 +218,7 @@ pub fn contains_reparse_component(path: &Path) -> io::Result<bool> {
             continue;
         }
         match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata_has_reparse_point(&metadata) => return Ok(true),
+            Ok(metadata) if has_reparse_point(&metadata) => return Ok(true),
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -247,7 +247,7 @@ pub(crate) fn reject_reparse_components_all(paths: &[&Path]) -> io::Result<()> {
                 continue;
             }
             match fs::symlink_metadata(&current) {
-                Ok(metadata) if metadata_has_reparse_point(&metadata) => {
+                Ok(metadata) if has_reparse_point(&metadata) => {
                     return reparse_error(path);
                 }
                 Ok(_) => {}
@@ -259,7 +259,8 @@ pub(crate) fn reject_reparse_components_all(paths: &[&Path]) -> io::Result<()> {
     Ok(())
 }
 
-fn metadata_has_reparse_point(metadata: &fs::Metadata) -> bool {
+/// Whether `metadata`, read without following a link, is that of a link.
+pub(crate) fn has_reparse_point(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
