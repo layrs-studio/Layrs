@@ -258,7 +258,7 @@ impl Planner<'_> {
                     self.plan.conflicts.insert(id.clone(), conflict.clone());
                 }
                 let conflict = self.plan.conflicts[id].clone();
-                for (_, _, retained) in conflict
+                for (_, retained) in conflict
                     .placed_entries("bases")?
                     .into_iter()
                     .chain(conflict.placed_entries("sides")?)

@@ -963,3 +963,61 @@ fn a_merge_with_many_conflicts_lists_them_all() {
     assert_eq!(accepted.conflict_ids.len(), FILES);
     assert_eq!(w.layer_conflicts(&layer(&w)).unwrap().len(), FILES);
 }
+
+/// A clone holds the Steps its heads reach, not always those a retained
+/// Conflict comes from: only a rename is checked against them.
+#[test]
+fn a_conflict_whose_origin_steps_are_absent_is_merged() {
+    let elsewhere = Fixture::new();
+    let w = elsewhere.workspace();
+    let source = branch(&elsewhere, &w);
+    elsewhere.write("code.ts", b"OTHER\nb\nc\n");
+    w.capture().unwrap();
+    let conflicted = w
+        .preview_structural_merge(&[source], &layer(&w), policy(), GraphMergeLimits::default())
+        .unwrap();
+    let bundle = conflicted.plan().installation_bundle().unwrap();
+
+    let f = Fixture::new();
+    let w = f.workspace();
+    let mut objects = Vec::new();
+    for bytes in [&b"A\nb\nc\n"[..], b"OTHER\nb\nc\n"] {
+        let chunk = Chunk::new(bytes.to_vec()).unwrap();
+        let chunks = std::slice::from_ref(&chunk);
+        let manifest = FileManifest::from_chunks(ChunkingDescriptor::single(), chunks).unwrap();
+        objects.push(CanonicalObject::ChunkRaw(chunk));
+        objects.push(CanonicalObject::FileManifest(manifest));
+    }
+    let conflict = &bundle.conflicts[0];
+    let bytes = conflict.canonical_bytes().unwrap();
+    let object = CanonicalConflict::new(conflict.id(), bytes).unwrap();
+    objects.push(CanonicalObject::Conflict(object));
+    objects.extend(bundle.trees.iter().cloned().map(CanonicalObject::Tree));
+    let step = Step::new(
+        vec![head(&w)],
+        conflicted.plan().step().root_tree_id().clone(),
+    )
+    .unwrap();
+    objects.push(CanonicalObject::Step(step.clone()));
+    let space = w.state().unwrap().space.id().clone();
+    let admissions = objects
+        .iter()
+        .map(|object| SpaceObjectAdmission::new(space.clone(), object.object_id()))
+        .collect();
+    let transaction = TransactionId::new("transaction:received").unwrap();
+    let batch = WriteBatch::new(transaction, objects, vec![], admissions, vec![]).unwrap();
+    scm_v1::NativeScmRepository::new(w.store_root())
+        .apply_batch(&batch)
+        .unwrap();
+
+    f.write("b", b"new\n");
+    w.capture().unwrap();
+    let source = [step.id().clone()];
+    let preview = w
+        .preview_structural_merge(&source, &layer(&w), policy(), GraphMergeLimits::default())
+        .unwrap();
+    let accepted = w.accept_merge(&preview).unwrap();
+    assert_eq!(accepted.conflict_ids.len(), 1);
+    let report = scm_v1::fsck_existing(w.store_root(), scm_v1::fsck::FsckOptions::default());
+    assert_eq!(report.unwrap().findings, []);
+}

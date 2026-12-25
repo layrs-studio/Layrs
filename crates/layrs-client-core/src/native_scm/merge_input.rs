@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 /// The most entries of input Trees a merge loads: four whole checkouts.
 const MERGE_INPUT_PATHS: usize = 4 * MAX_CHECKOUT_ENTRIES;
 
-/// Which Step root Trees the loader reads. So are, recursively, those of all
-/// Steps named by a loaded Conflict's terms.
+/// Which Step root Trees the loader reads. So are, recursively, those of the
+/// Steps that a loaded rename Conflict comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::native_scm) enum TreeScope {
     /// Exactly the requested Steps (resolution parents, displays).
@@ -285,8 +285,9 @@ impl Loader<'_> {
         }
         Ok(())
     }
-    /// Conflict admission has no File closure: the fragments and the terms it
-    /// names are proven present here.
+    /// With all that the Weave reads of it. The Steps its terms come from may be
+    /// absent, as in a clone whose heads do not reach them: only a rename is
+    /// checked against them.
     fn conflict(&mut self, id: &ConflictId, depth: usize) -> Result<()> {
         if self.objects.conflicts.contains_key(id) {
             return Ok(());
@@ -300,43 +301,26 @@ impl Loader<'_> {
         let conflict =
             PlannedConflict::from_canonical_bytes(value.canonical_json()).map_err(merge_error)?;
         self.objects.conflicts.insert(id.clone(), conflict.clone());
-        for id in conflict.payload_file_ids().map_err(merge_error)? {
-            self.file(id)?;
+        let names = conflict.references().map_err(merge_error)?;
+        for file in names.files {
+            self.file(file)?;
         }
-        for role in ["bases", "sides"] {
-            let mut origins = vec![];
-            for term in conflict.document()[role]
-                .as_array()
-                .expect("validated terms")
-            {
-                let step = StepId::parse(term["provenance"]["stepId"].as_str().unwrap())?;
-                origins.push(step.clone());
-                self.root(step);
-                for placed in term["values"].as_array().expect("validated placed values") {
-                    self.term_value(&placed["value"], depth + 1)?;
-                }
-            }
-            // A rename is checked against the base of its sides.
-            if role == "sides" && conflict.is_multi_placement() {
-                self.merge_bases(&origins)?;
-            }
+        for tree in names.trees {
+            self.target(&TreeEntryTarget::tree(tree), depth + 1)?;
+        }
+        for symlink in names.symlinks {
+            self.target(&TreeEntryTarget::symlink(symlink), depth + 1)?;
+        }
+        if conflict.is_multi_placement() {
+            let sides = conflict.document()["sides"].as_array();
+            let sides = sides.expect("validated terms").iter();
+            let sides = sides
+                .map(|term| StepId::parse(term["provenance"]["stepId"].as_str().unwrap()))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            self.merge_bases(&sides)?;
+            names.origins.into_iter().for_each(|step| self.root(step));
         }
         Ok(())
-    }
-    fn term_value(&mut self, value: &serde_json::Value, depth: usize) -> Result<()> {
-        let id = value["objectId"].as_str();
-        match value["kind"].as_str().unwrap() {
-            "file" => self.file(FileId::parse(id.unwrap())?),
-            "tree" => {
-                let tree = TreeEntryTarget::tree(TreeId::parse(id.unwrap())?);
-                self.target(&tree, depth)
-            }
-            "symlink" => {
-                let symlink = TreeEntryTarget::symlink(SymlinkId::parse(id.unwrap())?);
-                self.target(&symlink, depth)
-            }
-            _ => Ok(()),
-        }
     }
     fn file(&mut self, id: FileId) -> Result<()> {
         if !self.available.contains(&id) {

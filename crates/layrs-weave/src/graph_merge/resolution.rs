@@ -272,7 +272,7 @@ impl Resolution<'_> {
                     .or_else(|| self.objects.conflicts.get(id))
                     .ok_or_else(|| GraphMergeError::Missing(id.to_string()))?;
                 if output.insert(id.clone(), value.clone()).is_none() {
-                    for (_, _, retained) in value
+                    for (_, retained) in value
                         .placed_entries("bases")?
                         .into_iter()
                         .chain(value.placed_entries("sides")?)

@@ -622,12 +622,11 @@ impl<'a> InputValidator<'a> {
                     }
                     conflict.validate_payload_in(self.files)?;
                     self.files.release();
-                    for (origin, retained_path, retained) in conflict
+                    for (retained_path, retained) in conflict
                         .placed_entries("bases")?
                         .into_iter()
                         .chain(conflict.placed_entries("sides")?)
                     {
-                        self.objects.step(&origin)?;
                         if let Some(retained) = retained {
                             self.retained_entry(&retained, retained_path.as_str(), depth + 1)?;
                         }

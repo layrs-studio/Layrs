@@ -31,7 +31,7 @@ impl PlannedConflict {
     pub(super) fn placed_entries(
         &self,
         role: &str,
-    ) -> MergeResult<Vec<(StepId, RepoPath, Option<TreeEntry>)>> {
+    ) -> MergeResult<Vec<(RepoPath, Option<TreeEntry>)>> {
         let placements: BTreeMap<_, _> = self.0["placements"]
             .as_array()
             .unwrap()
@@ -45,14 +45,11 @@ impl PlannedConflict {
             .collect();
         let mut output = vec![];
         for term in self.0[role].as_array().unwrap() {
-            let step =
-                StepId::parse(term["provenance"]["stepId"].as_str().unwrap()).map_err(invalid)?;
             for placed in term["values"].as_array().unwrap() {
                 let path = placements[placed["placementId"].as_str().unwrap()];
                 let name =
                     RepoPathComponent::parse(path.rsplit('/').next().unwrap()).map_err(invalid)?;
                 output.push((
-                    step.clone(),
                     RepoPath::parse(path).map_err(invalid)?,
                     structural::value_entry(&placed["value"], &name)?,
                 ));

@@ -217,9 +217,9 @@ impl CompositeAdmissionResolver<'_> {
         Ok(())
     }
 
-    /// The objects `conflict` names, its Files and the Steps it comes from
-    /// proven closed. One a Lens left must be the outcome of one execution of
-    /// the receipt.
+    /// The objects `conflict` names, its Files proven closed, and for a rename
+    /// the Steps it is checked against. One a Lens left must be the outcome of
+    /// one execution of the receipt.
     fn conflict_variants(
         &self,
         space: &SpaceId,
@@ -242,8 +242,12 @@ impl CompositeAdmissionResolver<'_> {
             }
         }
         let names = parsed.references().map_err(rejected)?;
-        for origin in names.origins {
-            self.validate_admission(space, &StoreObjectId::Step(origin))?;
+        // Any other Conflict may have lost them: a clone brings only the Steps
+        // that its heads reach.
+        if parsed.is_multi_placement() {
+            for origin in names.origins {
+                self.validate_admission(space, &StoreObjectId::Step(origin))?;
+            }
         }
         self.close_files(space, names.files.iter())?;
         let trees = names.trees.into_iter().map(StoreObjectId::Tree);

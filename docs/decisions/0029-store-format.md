@@ -97,7 +97,7 @@ proof that a Step is closed rests on that.
 - Every reference is checked by the writer (`scm_v1/references.rs`) and by
   `fsck`: SQLite holds no row for the objects, hence no foreign key to them. Only
   the Steps a Conflict comes from may be missing: a clone brings those that its
-  heads reach.
+  heads reach. Only a rename needs them, to be checked against their Trees.
 - Admission reads the batch and the records it names, not the history: a new Step
   costs the same however long the history is, and a merge the way to its base.
   Damage in old history is the business of `fsck`. Only beside a pack that cannot
