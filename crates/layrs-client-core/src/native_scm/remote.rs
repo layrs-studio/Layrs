@@ -425,6 +425,15 @@ fn service_error_code(bytes: &[u8]) -> Option<String> {
     let code = value.get("error")?.get("code")?.as_str()?;
     is_plain(code, 1..=96, b"_-").then(|| code.into())
 }
+/// Whether `value` is `prefix`, then the 64 lowercase hexadecimal digits of a digest.
+pub(super) fn is_digest(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|digits| {
+        digits.len() == 64
+            && digits
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
 /// Whether `value` stands as it is in a path or a query: ASCII letters, digits
 /// and `marks`.
 pub(super) fn is_plain(

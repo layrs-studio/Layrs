@@ -1,12 +1,11 @@
 //! Selection adapters retain the existing authenticated remote mutation engine.
-use super::{open_projection, remote_error, NativeRemote};
-use layrs_core::projection::{PathSemantics, ProjectionSelection};
+use super::{Answer, NativeRemote, Refusal};
+use layrs_core::projection::{PathSemantics, ProjectionError, ProjectionSelection};
 use layrs_store_local::projection::ProjectionStore;
-use serde_json::{json, Value};
-use std::path::Path;
+use serde_json::json;
 
-pub(super) fn describe(store: &ProjectionStore, status: &str) -> Result<Value, String> {
-    let (projection, selection) = store.state_with_selection().map_err(|e| e.to_string())?;
+pub(super) fn describe(store: &ProjectionStore, status: &str) -> Answer {
+    let (projection, selection) = store.state_with_selection()?;
     Ok(
         json!({"status":status,"identity":store.identity(),"projection":projection,"selection":selection}),
     )
@@ -14,19 +13,17 @@ pub(super) fn describe(store: &ProjectionStore, status: &str) -> Result<Value, S
 
 pub(super) fn expand(
     remote: &NativeRemote,
-    root: &Path,
+    store: &ProjectionStore,
     expected_generation: u64,
     additions: &ProjectionSelection,
-) -> Result<Value, String> {
-    let store = open_projection(root)?;
-    let (before, selection) = store.state_with_selection().map_err(|e| e.to_string())?;
+) -> Answer {
+    let (before, selection) = store.state_with_selection()?;
     if before.generation != expected_generation {
         return Err("selection expansion generation changed".into());
     }
-    let selection = union(&selection, additions, before.snapshot.path_semantics)?;
-    let projection = remote
-        .expand_projection_selection(&store, expected_generation, &selection)
-        .map_err(remote_error)?;
+    let selection = union(&selection, additions, before.snapshot.path_semantics)
+        .map_err(|error| Refusal(error.to_string()))?;
+    let projection = remote.expand_projection_selection(store, expected_generation, &selection)?;
     Ok(
         json!({"status":"projectionSelectionExpanded","identity":store.identity(),"projection":projection,"selection":selection}),
     )
@@ -36,9 +33,8 @@ fn union(
     existing: &ProjectionSelection,
     additions: &ProjectionSelection,
     semantics: PathSemantics,
-) -> Result<ProjectionSelection, String> {
-    let additions = additions.normalized(semantics).map_err(|e| e.to_string())?;
-    match (existing, additions) {
+) -> Result<ProjectionSelection, ProjectionError> {
+    match (existing, additions.normalized(semantics)?) {
         (ProjectionSelection::All, _) | (_, ProjectionSelection::All) => {
             Ok(ProjectionSelection::All)
         }
@@ -52,8 +48,7 @@ fn union(
             paths.iter().cloned().chain(new_paths).collect(),
             subtrees.iter().cloned().chain(new_subtrees).collect(),
             semantics,
-        )
-        .map_err(|e| e.to_string()),
+        ),
     }
 }
 
