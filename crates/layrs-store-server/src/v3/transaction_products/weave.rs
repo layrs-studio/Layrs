@@ -4,11 +4,25 @@
 use super::*;
 use crate::v3::closure::{VerifiedClosure, conflicts::entry_at};
 use layrs_core::scm::{TreeEntry, TreeEntryTarget};
+use layrs_weave::{reconciliation::NativeLens, wasm_host};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 fn invalid() -> V3StoreError {
     V3StoreError::InvalidDescriptor("unsupported or inconsistent native Weave contract".into())
+}
+
+/// Whether a client ran one of the Lenses that every Layrs carries.
+pub(super) fn is_builtin(execution: &LensExecution) -> bool {
+    [NativeLens::Text, NativeLens::Code]
+        .into_iter()
+        .any(|lens| {
+            let pin = wasm_host::manifest(lens).pin().expect("built-in pin");
+            pin.lens_id == execution.pin.lens_id
+                && pin.version == execution.pin.version
+                && pin.digest == execution.pin.digest.as_str()
+                && execution.implementation_digest.as_str() == wasm_host::module_digest()
+        })
 }
 
 pub(super) async fn validate(
@@ -76,28 +90,15 @@ pub(super) async fn validate(
         }
         return Ok(());
     }
-    layrs_weave::wasm_host::validate_receipt_host(record).map_err(|_| invalid())?;
+    wasm_host::validate_receipt_host(record).map_err(|_| invalid())?;
     for execution in &record.lens_executions {
-        let historical_builtin = [
-            layrs_weave::reconciliation::NativeLens::Text,
-            layrs_weave::reconciliation::NativeLens::Code,
-        ]
-        .into_iter()
-        .any(|lens| {
-            let pin = layrs_weave::wasm_host::manifest(lens)
-                .pin()
-                .expect("built-in pin");
-            pin.lens_id == execution.pin.lens_id
-                && pin.version == execution.pin.version
-                && pin.digest == execution.pin.digest.as_str()
-                && execution.implementation_digest.as_str()
-                    == layrs_weave::wasm_host::module_digest()
-        });
-        if historical_builtin && !previously_admitted {
-            repo.validate_legacy_execution(&record.space_id)
-                .await
-                .map_err(|_| invalid())?;
-        } else if !historical_builtin {
+        if is_builtin(execution) {
+            if !previously_admitted {
+                repo.validate_builtin_execution(&record.space_id)
+                    .await
+                    .map_err(|_| invalid())?;
+            }
+        } else {
             let pin = layrs_lens_sdk::LensPin::try_new(
                 &execution.pin.lens_id,
                 &execution.pin.version,

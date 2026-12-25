@@ -775,10 +775,11 @@ fn check_execution_manifest(raw: &str, implementation_digest: &str) -> V3StoreRe
 }
 
 impl PgV3Repository {
-    /// Compatibility is only for projects which have never configured lenses.
-    /// The admission caller holds the Space lock through commit, also used by
-    /// configure_space_lenses, so a newly inserted configuration cannot race it.
-    pub async fn validate_legacy_execution_in(
+    /// The Lenses built into every client serve a project that has never
+    /// configured its own. The admission caller holds the Space lock through
+    /// commit, also used by configure_space_lenses, so a newly inserted
+    /// configuration cannot race it.
+    pub async fn validate_builtin_execution_in(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         space: &SpaceId,
@@ -795,9 +796,9 @@ impl PgV3Repository {
         Ok(())
     }
 
-    pub async fn validate_legacy_execution(&self, space: &SpaceId) -> V3StoreResult<()> {
+    pub async fn validate_builtin_execution(&self, space: &SpaceId) -> V3StoreResult<()> {
         let mut tx = self.pool().begin().await?;
-        self.validate_legacy_execution_in(&mut tx, space).await?;
+        self.validate_builtin_execution_in(&mut tx, space).await?;
         tx.commit().await?;
         Ok(())
     }

@@ -349,23 +349,8 @@ pub(crate) async fn recheck_products(
         if !product.existing {
             if let ProductEnvelope::Weave { record, .. } = &product.envelope {
                 for execution in &record.lens_executions {
-                    let historical_builtin = [
-                        layrs_weave::reconciliation::NativeLens::Text,
-                        layrs_weave::reconciliation::NativeLens::Code,
-                    ]
-                    .into_iter()
-                    .any(|lens| {
-                        let pin = layrs_weave::wasm_host::manifest(lens)
-                            .pin()
-                            .expect("built-in pin");
-                        pin.lens_id == execution.pin.lens_id
-                            && pin.version == execution.pin.version
-                            && pin.digest == execution.pin.digest.as_str()
-                            && execution.implementation_digest.as_str()
-                                == layrs_weave::wasm_host::module_digest()
-                    });
-                    if historical_builtin {
-                        match repository.validate_legacy_execution_in(tx, space).await {
+                    if weave::is_builtin(execution) {
+                        match repository.validate_builtin_execution_in(tx, space).await {
                             Ok(()) => {}
                             Err(V3StoreError::InvalidCapability) => {
                                 return Ok(Some(reject(

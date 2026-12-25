@@ -711,36 +711,44 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
     .await
     .expect(StatusCode::BAD_REQUEST);
 
-    // A pre-catalogue client may only submit its old built-in execution pin
-    // while this project has no explicit configuration. An empty configuration
-    // is a decision to disable lenses, not an invitation to use legacy pins.
-    let legacy_space = SpaceId::parse(first["spaceId"].as_str().unwrap()).unwrap();
+    // The Lenses built into a client may only run while this project has no
+    // explicit configuration. An empty configuration is a decision to disable
+    // lenses, not an invitation to use the built-in ones.
+    let unconfigured_space = SpaceId::parse(first["spaceId"].as_str().unwrap()).unwrap();
     let configured_space = SpaceId::parse(configured["spaceId"].as_str().unwrap()).unwrap();
-    assert!(repo.validate_legacy_execution(&legacy_space).await.is_ok());
     assert!(
-        repo.validate_legacy_execution(&configured_space)
+        repo.validate_builtin_execution(&unconfigured_space)
+            .await
+            .is_ok()
+    );
+    assert!(
+        repo.validate_builtin_execution(&configured_space)
             .await
             .is_err()
     );
     let empty = erin
         .put(
-            &format!("/v3/spaces/{legacy_space}/lenses"),
+            &format!("/v3/spaces/{unconfigured_space}/lenses"),
             json!({"expectedRevision":0,"pins":[],"associations":[]}),
         )
         .await
         .ok();
     assert_eq!(empty["pins"], json!([]));
-    assert!(repo.validate_legacy_execution(&legacy_space).await.is_err());
+    assert!(
+        repo.validate_builtin_execution(&unconfigured_space)
+            .await
+            .is_err()
+    );
     // The prepare observation above was valid. Commit must observe the new
     // explicit configuration under the same Space lock used by configuration.
     let mut admission = pool.begin().await.unwrap();
     sqlx::query("SELECT space_id FROM spaces WHERE space_id=$1 FOR UPDATE")
-        .bind(legacy_space.as_str())
+        .bind(unconfigured_space.as_str())
         .fetch_one(&mut *admission)
         .await
         .unwrap();
     assert!(
-        repo.validate_legacy_execution_in(&mut admission, &legacy_space)
+        repo.validate_builtin_execution_in(&mut admission, &unconfigured_space)
             .await
             .is_err()
     );
