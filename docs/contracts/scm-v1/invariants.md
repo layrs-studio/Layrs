@@ -237,10 +237,13 @@ These invariants are release gates. “Must” and “must not” are normative.
 5. `layrs-client-core` performs no direct SQL and implements no second object
    store.
 6. `layrs-sync` transports core objects but does not define their identity.
-7. All critical metadata mutations use foreign-key-checked short transactions.
-8. Schema definitions and migrations are ordered and checksummed.
+7. All critical metadata mutations use short transactions, checked by foreign keys
+   or, for a reference to an object, by the writer.
+8. A Store has one checksummed schema.
 
 ## Fsck, repair, retention and GC
+
+Repair and GC do not exist for a local Store yet: these rules bind them when they do.
 
 1. Fsck validates SQLite integrity, foreign keys, canonical ids, DAG acyclicity,
    View closure, current projections, CAS bytes and all root closures.

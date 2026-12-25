@@ -22,17 +22,21 @@ a crash, and no byte is served without a check against its id.
 FORMAT                     marker: magic, format, state, Store id
 objects/packs/pack-*.pack  packs
 objects/<kind>/aa/bb/<id>  an object too large for a pack
-staging/                   files being written
+staging/                   objects and packs being written
 metadata/layrs.sqlite3     what changes, and the catalog of packs
 metadata/derived.sqlite3   caches, rebuilt when lost
 metadata/layrs.lock        the Store lock: shared to read, exclusive to write
+metadata/repair-backups/   a checkout write: its new files, then the originals
 ```
+
+`metadata` also holds the locks and small notes of maintenance, Rooms and the
+network. Losing a note costs work, never content.
 
 ## Packs
 
-A pack is one immutable file: header, blocks of records, index, footer. One
-batch writes it and publishes it with one rename that replaces nothing. A pack
-of a small batch (256 KiB) is an image in SQLite instead, committed with its
+A pack is one immutable file: header, blocks of records, index, footer. A batch
+or a consolidation writes it and publishes it with one rename that replaces
+nothing. A small one is an image in SQLite instead, committed with its
 registration, which saves the durable creation of a file.
 
 - **Registration.** `cas_packs` holds each pack's name and the blake3 of its
@@ -88,12 +92,12 @@ proof that a Step is closed rests on that.
   are not content are read only from packs registered before it (the **durable
   horizon**). Its own new Steps must not look durable, or a missing parent would
   pass.
-- Every reference is checked by the writer, recovery included
-  (`scm_v1/references.rs`), and by `fsck`: SQLite no longer holds the rows its
-  foreign keys would need.
-- Admission reads the batch and the records it names, not the history. A write
-  costs the same however long the history is, and damage in old history is the
-  business of `fsck`.
+- Every reference is checked by the writer (`scm_v1/references.rs`) and by
+  `fsck`: SQLite holds no row for the objects, hence no foreign key to them.
+- Admission reads the batch and the records it names, not the history: a new Step
+  costs the same however long the history is, and a merge the way to its base.
+  Damage in old history is the business of `fsck`. Only beside a pack that cannot
+  be read does a write go through the whole history.
 
 ## History
 
@@ -113,9 +117,10 @@ not content addresses, hence their own rules:
 - A replay is decided by its **receipt**, which stays in SQLite so that it does
   not depend on a pack. A tag binds it to its transaction id and digest.
 
-SQLite keeps no projection of the objects. `fsck` and garbage collection derive
-what they need from the records, and an incomplete inventory never allows a
-deletion.
+SQLite repeats three facts of the records, which a writer needs even beside a
+pack that cannot be read: the Products, the first Operation of each Space, and
+the actors and devices named so far. All else is derived from the records when
+it is asked for.
 
 ## A pack that cannot be read
 

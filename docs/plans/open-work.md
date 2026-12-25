@@ -67,8 +67,7 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 
 ## Store and engine
 
-- `layrs store repair`, and a state for a pack declared lost (the column
-  `lost_at_ms` is reserved and never set).
+- `layrs store repair`, and a state for a pack declared lost.
 - Check the free space before a large write, and decode large binary Trees as a
   stream.
 - Direct fast-forward: bound the open files, use the index proofs in the

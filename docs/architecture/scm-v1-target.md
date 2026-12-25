@@ -248,8 +248,8 @@ rewrite planning. The generic business-relation graph is a separate module.
 ### `layrs-store-local`
 
 Depends on core/graph. Owns the only local CAS writer, SQLite baseline,
-transaction repositories, locks, materialization recovery, fsck, repair,
-retention and GC. It exposes typed APIs and no document-filesystem emulation.
+transaction repositories, locks, materialization recovery, consolidation and
+fsck. It exposes typed APIs and no document-filesystem emulation.
 
 ### `layrs-client-core`
 
@@ -270,28 +270,12 @@ implement source-control rules independently.
 
 ## Store baseline
 
-The new store has a new format version and one checksummed schema baseline. Its
-logical table groups are:
-
-```text
-store_meta, spaces
-objects, object_edges
-steps, step_parents, step_observations
-layers, layer_relationships
-repository_views, view_layer_heads, view_markers, view_worktrees
-operations, operation_parents, operation_rewrites, operation_heads
-worktrees
-markers, releases, release_publications, marker_proofs
-recovery_operations, recovery_paths, materialization_leases
-pending_objects, pending_steps, pending_ref_updates, sync_cursors
-object_pins, gc_roots
-```
-
-The exact SQL belongs to the Store implementation phase, but it must enforce
+[ADR 0029](../decisions/0029-store-format.md) describes the format, and
+`crates/layrs-store-local/src/scm_v1/schema.sql` is its only schema. Both enforce
 the invariants in `docs/contracts/scm-v1/invariants.md`.
 
-Old development stores are detected and refused. Layrs does not migrate,
-delete or rewrite them.
+A Store of another format is refused. Layrs does not migrate, delete or rewrite
+it.
 
 ## Cross-Space admission
 
@@ -306,30 +290,12 @@ ids agree across every relation. Cross-Space reuse is an explicit, auditable
 admission/import Operation; it never creates a direct mutable reference between
 Spaces and never exposes objects merely because the CAS deduplicated bytes.
 
-## Garbage collection
+## Retention
 
-GC uses an explicit root inventory and full graph marking. Initially the whole
-Operation DAG is retained, providing complete undo at the cost of storage.
-Future pruning is an auditable operation that changes retention roots; it is
-never an incidental side effect of capture or sync.
+The whole Operation DAG is kept, which gives a complete undo at the cost of
+storage: a Store has no garbage collection of objects. Consolidation rewrites
+packs and removes no object. A future pruning must be an auditable operation
+that changes the roots, never a side effect of a capture or a sync; the rules it
+must follow are in `docs/contracts/scm-v1/invariants.md`.
 
-GC and repair are mutually exclusive with acceptance transactions and honor
-active readers, leases, pins, pending sync and a grace period for CAS orphans.
-
-## Required implementation order
-
-1. normative contracts and golden encodings;
-2. canonical core types;
-3. Step DAG primitives;
-4. fresh durable Store baseline;
-5. automatic capture, Layer switch and undo vertical slice;
-6. Markers and Releases;
-7. persistent conflicts and non-modal Weaves;
-8. selectors and rewrites;
-9. native sync/server;
-10. multi-Worktree support;
-11. product surfaces;
-12. hardening, pruning and GC.
-
-No later phase may compensate in UI, sync or server code for a missing core
-invariant.
+No UI, sync or server code may make up for a missing core invariant.
