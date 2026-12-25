@@ -25,6 +25,8 @@ export type Scenario = {
   /** After an applied resolution, the conflicts are answered once released. */
   holdConflicts?: boolean;
   bootstrapDenied?: boolean;
+  /** The project of the server can be read, without its details. */
+  bootstrap?: boolean;
   instanceAdmin?: boolean;
   multiContexts?: boolean;
   credentialStore?: "secret-service" | "private-file";
@@ -249,6 +251,7 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
               }
               case "collaboration":
                 if (scenario.bootstrapDenied && (action.command as { action?: string })?.action === "projectionContext") throw new Error("remote_forbidden: project access revoked");
+                if (scenario.bootstrap && (action.command as { action?: string })?.action === "projectionContext") return reply({ spaceId: "space:demo", layers: [], markers: [], releases: [] });
                 throw new Error("renderer stub: collaboration unavailable");
               case "administration":
                 if ((action.command as { action?: string })?.action === "listAccounts") return reply({ accounts: [{ principalId: "principal:alice", displayName: "Alice Démo", kind: "account", status: "active" }] });

@@ -25,8 +25,6 @@ export function collaborationTransport(api: Api, spaceId: string) {
         return api<T>(`${base}/releases/${part(command.release)}/publications`, "POST", command.request);
       case "revokeRelease":
         return api<T>(`${base}/releases/${part(command.release)}/publications/${part(command.publication)}/revoke`, "POST", command.request);
-      case "listReviews":
-        return api<T>(`${base}/reviews`);
       case "listReviewsPage": {
         const query = new URLSearchParams({ limit: String(command.limit) });
         if (command.cursor) query.set("cursor", String(command.cursor));
@@ -42,8 +40,6 @@ export function collaborationTransport(api: Api, spaceId: string) {
         return api<T>(`${base}/compare`, "POST", { before: command.before, after: command.after });
       case "runDetail":
         return api<T>(`${base}/runs/${part(command.run)}`);
-      case "listRuns":
-        return api<T>(`${base}/runs`);
       case "cancelRun":
         return api<T>(`${base}/runs/${part(command.run)}/cancel`, "POST", command.request);
       case "correctComment":

@@ -97,6 +97,15 @@ test("policy failures distinguish refusal, pre-dispatch rejection and earlier un
   expect(preDispatch).toEqual([false, false, undefined]);
 });
 
+test("reading the organisation teams does not wait for a publication in progress", async ({ page }) => {
+  await installWorkStub(page, { origin: "https://layrs.example.test", signedIn: true, publish: "hold", bootstrap: true });
+  await page.goto(projectPath("sync"));
+  await page.getByRole("main").getByRole("button", { name: "Publier", exact: true }).click();
+  await expect(page.getByRole("region", { name: "Transfert en cours" })).toBeVisible();
+  await page.evaluate((hash) => { window.location.hash = hash; }, projectPath("team/teams").slice(2));
+  await expect.poll(() => page.evaluate(() => window.__layrsDispatched)).toContain("administration:listOrganisationTeams");
+});
+
 test("a lost policy response stays uncertain for the exact native intent after reopening", async ({ page }) => {
   await page.goto(projectPath("team"));
   const intent = {
