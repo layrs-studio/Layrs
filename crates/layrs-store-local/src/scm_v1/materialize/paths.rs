@@ -176,23 +176,48 @@ impl<'a> Change<'a> {
         Ok(())
     }
 
-    /// Whether the checkout holds what this write may replace. Only the paths
-    /// it touches are checked, like a git checkout: every original still has
-    /// its exact old content (each is proven again when it is moved) and every
-    /// new leaf is free. Any other path is never written: an edit there stays a
-    /// working change.
-    pub fn is_applicable(&self, checkout: &PinnedDirectory, root: &Path) -> io::Result<bool> {
+    /// Refuses a checkout that does not hold what this write may replace. Only
+    /// the paths it touches are checked, like a git checkout: every original
+    /// still has its exact old content (each is proven again when it is moved)
+    /// and every new leaf is free. Any other path is never written: an edit
+    /// there stays a working change.
+    ///
+    /// A write that `may_resume` has no journal to say where an earlier run was
+    /// stopped. An original may then be missing, and a path that already holds
+    /// its new content is left out of the write.
+    pub fn check_applicable(
+        &mut self,
+        checkout: &PinnedDirectory,
+        root: &Path,
+        may_resume: bool,
+    ) -> io::Result<()> {
+        let mut written = Vec::new();
+        let mut edited = Vec::new();
         for path in &self.paths {
             let current = leaves::current(checkout, path)?;
-            let original = self.prior.get(path);
-            if !leaves::matches_content(current.as_ref(), original, &mut || Ok(()))? {
-                return Ok(false);
+            let holds =
+                |content| leaves::matches_content(current.as_ref(), content, &mut || Ok(()));
+            let (original, new) = (self.prior.get(path), self.next.get(path));
+            let replaceable = if current.is_some() {
+                holds(original)?
+            } else {
+                (original.is_none() || may_resume) && (new.is_none() || self.is_free(root, path)?)
+            };
+            if replaceable {
+                continue;
             }
-            if original.is_none() && !self.is_free(root, path)? {
-                return Ok(false);
+            if may_resume && new.is_some() && holds(new)? {
+                written.push(*path);
+            } else {
+                edited.push(*path);
             }
         }
-        Ok(true)
+        if !edited.is_empty() {
+            return Err(would_overwrite(&edited));
+        }
+        self.paths
+            .retain(|path| written.binary_search(path).is_err());
+        Ok(())
     }
 
     /// Whether a new leaf may be created at `path`: it takes the place of
@@ -249,6 +274,17 @@ impl<'a> Change<'a> {
         }
         Ok(())
     }
+}
+
+fn would_overwrite(edited: &[&str]) -> io::Error {
+    const NAMED: usize = 5;
+    let mut names = edited[..edited.len().min(NAMED)].join(", ");
+    if edited.len() > NAMED {
+        names.push_str(&format!(" and {} more", edited.len() - NAMED));
+    }
+    error(format!(
+        "local changes to paths this operation writes would be overwritten: {names}. {KEEP_THEM}"
+    ))
 }
 
 fn check_symlink(target: &str) -> io::Result<()> {

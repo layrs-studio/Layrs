@@ -136,7 +136,7 @@ impl NativeWorkspace {
         // before writing anything.
         if active && !clean && self.is_dirty()? {
             return Err(NativeClientError::InvalidState(
-                "this merge has conflicts: capture or discard working changes first",
+                "this merge has conflicts, and the folder has changes that no Step holds: keep them with `layrs step` first",
             ));
         }
         let bundle = preview.plan.installation_bundle().map_err(merge_error)?;

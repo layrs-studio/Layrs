@@ -18,7 +18,7 @@ use super::{
     *,
 };
 use crate::secure_fs::{PinnedDirectory, PinnedFile, PinnedLeaf};
-use layrs_core::scm::{Chunk, ChunkId, FileIdHasher, StepId, TreeId, Worktree, WorktreeId};
+use layrs_core::scm::{Chunk, ChunkId, FileId, FileIdHasher, StepId, TreeId, Worktree, WorktreeId};
 use layrs_store::scm::{ApplyBatchOutcome, CanonicalObject, ScmReader, StoreMutation, WriteBatch};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -117,6 +117,9 @@ impl MaterializationFaults for FastForward {
     }
 }
 
+/// The way out of a refusal to write over local changes.
+const KEEP_THEM: &str = "Keep them with `layrs step` first";
+
 /// Whether a checkout write of `worktree` was interrupted and not recovered.
 pub fn recovery_pending(store: &NativeStoreOpen, worktree: &WorktreeId) -> io::Result<bool> {
     let connection = store.connection().map_err(error)?;
@@ -164,7 +167,7 @@ pub fn apply_checkout(
             "checkout projection does not match prepared RepositoryView",
         ));
     }
-    let write = CheckoutWrite {
+    let mut write = CheckoutWrite {
         store,
         worktree,
         attempt,
@@ -238,20 +241,17 @@ impl CheckoutWrite<'_> {
 
     /// Refuses a write that this platform or the folder's content does not
     /// allow, before anything is written. Returns whether the folder is fresh.
-    fn check_folder(&self) -> io::Result<bool> {
+    fn check_folder(&mut self) -> io::Result<bool> {
         let _span = crate::perf::span("materialize.precheck");
-        let change = &self.change;
-        change.check_writable()?;
+        self.change.check_writable()?;
         let checkout = self.open_checkout()?;
-        if change.prior.is_empty() && fresh::is_fresh(&checkout, self.root())? {
+        let root = Path::new(self.worktree.checkout_root());
+        let change = &mut self.change;
+        if change.prior.is_empty() && fresh::is_fresh(&checkout, root)? {
             checkout_paths::validate_paths(change.paths.iter().copied(), cfg!(windows))?;
             return Ok(true);
         }
-        if !change.is_applicable(&checkout, self.root())? {
-            return Err(error(
-                "local changes to paths this operation writes would be overwritten: capture or discard them first",
-            ));
-        }
+        change.check_applicable(&checkout, root, self.faults.fast_forward().is_some())?;
         Ok(false)
     }
 

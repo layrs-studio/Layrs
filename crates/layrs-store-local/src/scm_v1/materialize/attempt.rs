@@ -85,7 +85,12 @@ impl AttemptFolder {
             .metadata
             .ensure_child_unsynced(BACKUPS.as_ref())?;
         let name = write.attempt.folder.clone();
-        sweep(&backups, write.worktree.id(), &write.attempt.journaled);
+        sweep(
+            &write.store,
+            &backups,
+            write.worktree.id(),
+            &write.attempt.journaled,
+        );
         let folder = backups
             .create_new_child_unsynced(name.as_ref())
             .map_err(|failure| match failure.kind() {
@@ -169,8 +174,14 @@ fn discard(backups: &PinnedDirectory, name: &std::ffi::OsStr) {
 }
 
 /// Best effort: removes the Worktree's attempt folders that no journal names,
-/// left by a process stopped between staging and its journal.
-fn sweep(backups: &PinnedDirectory, worktree: &WorktreeId, journaled: &BTreeSet<String>) {
+/// left by a process stopped between staging and its journal, or during a
+/// direct write.
+fn sweep(
+    store: &BoundStore<'_>,
+    backups: &PinnedDirectory,
+    worktree: &WorktreeId,
+    journaled: &BTreeSet<String>,
+) {
     let prefix = folder_prefix(worktree);
     let Ok(entries) = fs::read_dir(backups.display_path()) else {
         return;
@@ -182,9 +193,45 @@ fn sweep(backups: &PinnedDirectory, worktree: &WorktreeId, journaled: &BTreeSet<
             .is_some_and(|name| name.starts_with(&prefix) && !journaled.contains(name));
         if unjournaled {
             crate::perf::count("materialize.swept_attempt", 1);
+            let _ = remove_stored_originals(store, backups, &name);
             discard(backups, &name);
         }
     }
+}
+
+/// Removes the originals of an attempt folder whose content the Store holds. An
+/// edit made between the check of a direct write and its move is in no Step:
+/// it stays, and so does the folder.
+fn remove_stored_originals(
+    store: &BoundStore<'_>,
+    backups: &PinnedDirectory,
+    attempt: &std::ffi::OsStr,
+) -> io::Result<()> {
+    let folder = backups.open_child(attempt)?;
+    let mut originals = Vec::new();
+    for entry in fs::read_dir(folder.display_path())? {
+        let name = entry?.file_name();
+        if name.to_str().is_some_and(|name| name.starts_with("old-")) {
+            originals.push(name);
+        }
+    }
+    if originals.is_empty() {
+        return Ok(());
+    }
+    let session = store.open()?;
+    let reader = NativeScmReader::new(&session).map_err(error)?;
+    for name in originals {
+        let leaf = folder.open_leaf(&name)?;
+        let Some(file) = leaf.regular_file() else {
+            continue;
+        };
+        let content = leaves::read_file_id(file.file(), &mut || Ok(()))?;
+        if reader.file_present_metadata(&content).map_err(error)? {
+            drop(leaf);
+            folder.unlink_file(&name)?;
+        }
+    }
+    Ok(())
 }
 
 /// `sweep` without a write: its next one may never come.
@@ -195,7 +242,7 @@ pub(super) fn sweep_worktree(store: &BoundStore<'_>, worktree: &WorktreeId) {
         .and_then(|store| journaled_folders(&*store.connection().ok()?, worktree).ok());
     let backups = store.metadata.open_child(BACKUPS.as_ref());
     if let (Some(journaled), Ok(backups)) = (journaled, backups) {
-        sweep(&backups, worktree, &journaled);
+        sweep(store, &backups, worktree, &journaled);
     }
 }
 

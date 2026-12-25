@@ -9,8 +9,9 @@
 //! goes back, never over another entry. Once files are installed, a crash or a
 //! failure leaves the folder partly at the target while the Worktree's base has
 //! not moved: `status` shows those paths as changes, as after an interrupted
-//! git. The originals held base content, which is in the Store; the attempt
-//! folder is swept like any other without a journal.
+//! git. The same fast-forward run again finishes it: a path that is missing, or
+//! already at the target, does not stop it. The originals held base content,
+//! which is in the Store: the next write sweeps the attempt folder.
 use super::attempt::AttemptFolder;
 use super::indexing::{PreparedIndex, Proven};
 use super::staging::Staged;
@@ -126,8 +127,9 @@ impl<'w> DirectWrite<'w> {
         content: &CheckoutProjectionContent,
     ) -> io::Result<()> {
         self.checkout.verify_path_identity()?;
-        let (parent, name) = self.checkout.existing_parent(Path::new(path))?;
-        let original = parent.open_leaf(&name)?;
+        let Some(original) = leaves::current(&self.checkout, path)? else {
+            return Ok(());
+        };
         if original.rename_to(&self.attempt.folder, aside.as_ref())? {
             return Err(error("an attempt folder entry already exists"));
         }
@@ -144,7 +146,7 @@ impl<'w> DirectWrite<'w> {
             Some(seal) if proven => self.attempt.sealed.push((aside, seal)),
             _ => {
                 return Err(error(format!(
-                    "{path} changed while this operation replaced it: capture or discard it first"
+                    "{path} changed while this operation replaced it. {KEEP_THEM}"
                 )));
             }
         }

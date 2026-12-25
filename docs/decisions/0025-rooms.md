@@ -53,7 +53,11 @@ particulier une par agent :
   préalable) ; un original est déplacé de côté puis prouvé de nouveau là, sous
   scellé (identité, longueur, date) ; un original changé entre-temps revient
   à sa place et l'opération refuse ; un refus avant toute installation remet
-  chaque original à sa place et nomme ceux qu'il n'a pas pu remettre.
+  chaque original à sa place et nomme ceux qu'il n'a pas pu remettre. La
+  même avance rapide relancée termine le travail : un chemin absent, ou déjà à
+  son contenu final, ne l'arrête pas ; tout autre contenu est refusé et nommé.
+  L'écriture suivante efface du dossier de la tentative arrêtée les originaux
+  que le Store possède ; tout autre fichier y reste.
 - `room drop` refuse une Room dont des changements ne sont ni capturés ni
   fusionnés, sauf `--force` qui capture d'abord : rien de ce que la capture
   voit n'est effacé sans avoir été conservé dans le Store. Une réécriture qui

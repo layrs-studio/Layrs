@@ -31,8 +31,7 @@ pub(super) fn current(checkout: &PinnedDirectory, path: &str) -> io::Result<Opti
     })
 }
 
-/// Whether `leaf` holds exactly `expected` (nothing, when none), read without
-/// loading the file into memory.
+/// Whether `leaf` holds exactly `expected` (nothing, when none).
 pub(super) fn matches_content(
     leaf: Option<&PinnedLeaf>,
     expected: Option<&CheckoutProjectionContent>,
@@ -52,7 +51,7 @@ pub(super) fn matches_content(
             executable,
         } => (file_id, *byte_length, *executable),
     };
-    let mut source = leaf
+    let source = leaf
         .regular_file()
         .ok_or_else(|| error("unsupported checkout leaf"))?
         .file();
@@ -60,6 +59,14 @@ pub(super) fn matches_content(
     if metadata.len() != byte_length || !has_mode(&metadata, executable) {
         return Ok(false);
     }
+    Ok(&read_file_id(source, progress)? == file_id)
+}
+
+/// Read without loading the file into memory.
+pub(super) fn read_file_id(
+    mut source: &fs::File,
+    progress: &mut dyn FnMut() -> io::Result<()>,
+) -> io::Result<FileId> {
     source.seek(SeekFrom::Start(0))?;
     let mut hash = FileIdHasher::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -67,7 +74,7 @@ pub(super) fn matches_content(
         progress()?;
         let read = source.read(&mut buffer)?;
         if read == 0 {
-            return Ok(&hash.finish() == file_id);
+            return Ok(hash.finish());
         }
         hash.update(&buffer[..read]);
     }

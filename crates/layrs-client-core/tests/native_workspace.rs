@@ -349,35 +349,13 @@ fn recovery_distinguishes_precommit_and_committed_interruptions() {
 /// next materialization of the Worktree sweeps the folder no journal names.
 #[test]
 fn a_stop_after_staging_leaves_no_journal_and_its_folder_is_swept() {
-    use scm_v1::materialize::{MaterializationFaults, MaterializationPoint};
-    struct Stop;
-    impl MaterializationFaults for Stop {
-        fn check(&self, point: MaterializationPoint) -> std::io::Result<()> {
-            if point == MaterializationPoint::AfterStaging {
-                Err(std::io::Error::other("crash"))
-            } else {
-                Ok(())
-            }
-        }
-    }
     let checkout = Checkout::new();
     let workspace = checkout.init();
     let marker = workspace.create_marker("initial", "").unwrap();
     fs::write(checkout.0.join("hello"), b"saved work").unwrap();
     workspace.capture().unwrap();
-    let attempts = |workspace: &NativeWorkspace| -> Vec<String> {
-        fs::read_dir(workspace.store_root().join("metadata/repair-backups"))
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter_map(|e| e.file_name().into_string().ok())
-                    .filter(|name| name.contains("-attempt-"))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
     assert!(workspace
-        .restore_step_with_faults(marker.target_step_id(), None, &Stop)
+        .restore_step_with_faults(marker.target_step_id(), None, &StopAfterStaging)
         .is_err());
     // No journal, nothing to repair, the checkout as it was; the stopped
     // attempt's folder stays until the Worktree is recovered...
@@ -391,7 +369,7 @@ fn a_stop_after_staging_leaves_no_journal_and_its_folder_is_swept() {
     assert!(attempts(&reopened).is_empty(), "swept by the recovery");
     // ...or when its Room is dropped (`room drop` retires the Worktree)...
     assert!(reopened
-        .restore_step_with_faults(marker.target_step_id(), None, &Stop)
+        .restore_step_with_faults(marker.target_step_id(), None, &StopAfterStaging)
         .is_err());
     assert_eq!(attempts(&reopened).len(), 1);
     // Not while another process writes this Worktree's checkout.
@@ -419,7 +397,7 @@ fn a_stop_after_staging_leaves_no_journal_and_its_folder_is_swept() {
     );
     // ...or materialized again.
     assert!(reopened
-        .restore_step_with_faults(marker.target_step_id(), None, &Stop)
+        .restore_step_with_faults(marker.target_step_id(), None, &StopAfterStaging)
         .is_err());
     let left = attempts(&reopened);
     assert_eq!(left.len(), 1, "the stopped attempt's folder: {left:?}");
@@ -431,6 +409,53 @@ fn a_stop_after_staging_leaves_no_journal_and_its_folder_is_swept() {
         !attempts(&reopened).contains(&left[0]),
         "swept before staging"
     );
+}
+
+/// A direct write killed part way leaves its originals in a folder that no
+/// journal names. The Store holds them, so the folder goes too; an edit that no
+/// Step holds stays.
+#[test]
+fn a_swept_folder_keeps_only_the_originals_no_step_holds() {
+    let checkout = Checkout::new();
+    let workspace = checkout.init();
+    let marker = workspace.create_marker("initial", "").unwrap();
+    fs::write(checkout.0.join("hello"), b"saved work").unwrap();
+    workspace.capture().unwrap();
+    let backups = workspace.store_root().join("metadata/repair-backups");
+    for (original, stays) in [("saved work", false), ("in no Step", true)] {
+        assert!(workspace
+            .restore_step_with_faults(marker.target_step_id(), None, &StopAfterStaging)
+            .is_err());
+        let left = backups.join(&attempts(&workspace)[0]);
+        fs::write(left.join("old-0"), original).unwrap();
+        workspace.recover().unwrap();
+        assert_eq!(left.exists(), stays, "{original}");
+        assert_eq!(left.join("old-0").exists(), stays, "{original}");
+    }
+}
+
+struct StopAfterStaging;
+impl scm_v1::materialize::MaterializationFaults for StopAfterStaging {
+    fn check(&self, point: scm_v1::materialize::MaterializationPoint) -> std::io::Result<()> {
+        if point == scm_v1::materialize::MaterializationPoint::AfterStaging {
+            Err(std::io::Error::other("crash"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// The attempt folders left in the Store.
+fn attempts(workspace: &NativeWorkspace) -> Vec<String> {
+    fs::read_dir(workspace.store_root().join("metadata/repair-backups"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| name.contains("-attempt-"))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[test]
