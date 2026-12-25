@@ -307,21 +307,25 @@ fn immutable_file_uri(path: &Path) -> Result<String> {
 
 fn immutable_file_uri_uncached(path: &Path) -> Result<String> {
     let canonical = fs::canonicalize(path)?;
-    let normalized = canonical
-        .to_str()
-        .ok_or_else(|| {
-            ScmSchemaError::InvalidMetadata(format!(
-                "SQLite path is not valid UTF-8: {}",
-                canonical.display()
-            ))
-        })?
-        .replace('\\', "/");
-    let normalized = if let Some(rest) = normalized.strip_prefix("//?/UNC/") {
-        format!("//{rest}")
-    } else if let Some(rest) = normalized.strip_prefix("//?/") {
-        rest.to_owned()
+    let canonical = canonical.to_str().ok_or_else(|| {
+        ScmSchemaError::InvalidMetadata(format!(
+            "SQLite path is not valid UTF-8: {}",
+            canonical.display()
+        ))
+    })?;
+    let normalized = if cfg!(windows) {
+        let slashed = canonical.replace('\\', "/");
+        if let Some(rest) = slashed.strip_prefix("//?/UNC/") {
+            // An empty authority: SQLite refuses one that names a server.
+            format!("////{rest}")
+        } else if let Some(rest) = slashed.strip_prefix("//?/") {
+            rest.to_owned()
+        } else {
+            slashed
+        }
     } else {
-        normalized
+        // A backslash is a letter of a name.
+        canonical.to_owned()
     };
     let mut uri = String::with_capacity(normalized.len() + 24);
     uri.push_str("file:");

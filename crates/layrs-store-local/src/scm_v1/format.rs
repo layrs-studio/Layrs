@@ -286,7 +286,9 @@ pub fn init(
         NativeStoreInspection::NativeInitializing { marker, .. }
             if marker.store_id() == &store_id => {}
         NativeStoreInspection::NativeInitializing { .. } => take_over(&layout, &initializing)?,
-        NativeStoreInspection::NativeReady { .. } if !holds_a_space(&layout)? => {
+        NativeStoreInspection::NativeReady { marker, .. }
+            if !holds_a_space(&layout, marker.store_id())? =>
+        {
             take_over(&layout, &initializing)?;
         }
         other => return Err(refused(other)),
@@ -311,16 +313,26 @@ pub fn init(
     open(layout.root())
 }
 
-/// Whether anything was ever recorded in this Ready Store: its first batch
-/// creates its Space. The caller holds the exclusive Store lock.
-fn holds_a_space(layout: &NativeStoreLayout) -> Result<bool, NativeStoreError> {
+/// Whether anything was ever recorded in the Ready Store `store_id`: its first
+/// batch creates its Space. The caller holds the exclusive Store lock.
+fn holds_a_space(layout: &NativeStoreLayout, store_id: &StoreId) -> Result<bool, NativeStoreError> {
     super::compaction::refuse_active(layout)?;
-    if sqlite::has_uncheckpointed_wal(layout.sqlite_path())? {
-        sqlite::checkpoint_orphaned_wal(layout.sqlite_path(), Duration::from_secs(5))?;
-    }
-    let connection = sqlite::open_read_only(layout.sqlite_path(), Duration::from_secs(5))?;
+    let connection = open_database_under_lock(layout, store_id)?;
     let held = connection.query_row("SELECT EXISTS(SELECT 1 FROM spaces)", [], |row| row.get(0));
     Ok(held.map_err(ScmSchemaError::from)?)
+}
+
+/// The database of the Ready Store `store_id`, read-only, once the frames that a
+/// killed writer left are folded back; the database of another Store is refused.
+/// The caller holds the exclusive Store lock.
+fn open_database_under_lock(
+    layout: &NativeStoreLayout,
+    store_id: &StoreId,
+) -> Result<rusqlite::Connection, NativeStoreError> {
+    fold_orphaned_wal(layout)?;
+    let connection = sqlite::open_read_only(layout.sqlite_path(), Duration::from_secs(5))?;
+    sqlite::validate_store_identity(&connection, store_id)?;
+    Ok(connection)
 }
 
 /// Makes a Store that holds nothing the one `marker` names, and empties it.
@@ -358,7 +370,7 @@ pub fn abandon_creation(
     };
     let _store_lock = StoreLock::acquire_existing(layout.lock_path(), SessionMode::Exclusive)?;
     ready_under_lock(&layout, store_id)?;
-    if holds_a_space(&layout)? {
+    if holds_a_space(&layout, store_id)? {
         return Ok(false);
     }
     take_over(&layout, &initializing)?;
@@ -427,12 +439,7 @@ pub fn open_exclusive(root: impl AsRef<Path>) -> Result<NativeStoreExclusive, Na
             let store_lock =
                 StoreLock::acquire_existing(layout.lock_path(), SessionMode::Exclusive)?;
             let (layout, marker) = ready_under_lock(&layout, marker.store_id())?;
-            if sqlite::has_uncheckpointed_wal(layout.sqlite_path())? {
-                sqlite::checkpoint_orphaned_wal(layout.sqlite_path(), Duration::from_secs(5))?;
-            }
-            let connection = sqlite::open_read_only(layout.sqlite_path(), Duration::from_secs(5))?;
-            sqlite::validate_store_identity(&connection, marker.store_id())?;
-            drop(connection);
+            drop(open_database_under_lock(&layout, marker.store_id())?);
             Ok(NativeStoreExclusive::new(
                 layout,
                 marker.store_id().clone(),
@@ -462,6 +469,11 @@ fn recover_orphaned_wal(
         Err(error) => return Err(error.into()),
     };
     let (layout, _) = ready_under_lock(layout, store_id)?;
+    fold_orphaned_wal(&layout)
+}
+
+/// The caller holds the exclusive Store lock.
+fn fold_orphaned_wal(layout: &NativeStoreLayout) -> Result<(), NativeStoreError> {
     if sqlite::has_uncheckpointed_wal(layout.sqlite_path())? {
         sqlite::checkpoint_orphaned_wal(layout.sqlite_path(), Duration::from_secs(5))?;
     }

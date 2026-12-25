@@ -5,8 +5,8 @@ use layrs_core::scm::StoreId;
 use layrs_store_local::scm_v1::worktree_audit::audit_worktree_store;
 use layrs_store_local::scm_v1::{
     FormatMarker, FormatState, FsckOptions, NativeRecovery, NativeStoreInspection,
-    NativeStoreLayout, fsck_existing, init, inspect, maintain_explicit, open, open_audit,
-    open_exclusive, other_format_message,
+    NativeStoreLayout, abandon_creation, fsck_existing, init, inspect, maintain_explicit, open,
+    open_audit, open_exclusive, other_format_message,
 };
 use rusqlite::Connection;
 
@@ -63,6 +63,16 @@ fn fresh_bootstrap_publishes_canonical_ready_marker_and_layout() {
     cleanup(&root);
 }
 
+/// Everywhere but on Windows, a backslash is a letter of a name.
+#[cfg(unix)]
+#[test]
+fn a_store_opens_below_a_folder_whose_name_holds_a_backslash() {
+    let root = unique_root("back\\slash");
+    drop(init(&root, store_id("backslash")).unwrap());
+    open(&root).unwrap();
+    cleanup(&root);
+}
+
 #[test]
 fn a_database_of_another_store_is_refused_without_mutation() {
     let root = unique_root("identity");
@@ -79,6 +89,9 @@ fn a_database_of_another_store_is_refused_without_mutation() {
     let before = snapshot(&root);
     assert!(open(&root).is_err());
     assert!(open_exclusive(&root).is_err());
+    // It holds no Space, which says nothing of the marker's own Store.
+    assert!(init(&root, store_id("next")).is_err());
+    assert!(abandon_creation(&root, &store_id("identity")).is_err());
     assert_snapshot_eq(&snapshot(&root), &before);
 
     // Replaced under an open writer.
