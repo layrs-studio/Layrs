@@ -1,4 +1,4 @@
-# Phase 0 Sync V3 review resolution matrix
+# Sync V3 review resolution matrix
 
 This matrix records the authoritative correction of the independent Sync V3
 review. It is not a substitute for the normative invariants.
