@@ -19,24 +19,15 @@ impl DagId for StepId {
 }
 
 impl StepDag {
+    /// References may point forward among `steps`, but every parent must be one
+    /// of them.
     pub fn from_steps<'a>(
         steps: impl IntoIterator<Item = &'a Step>,
     ) -> Result<Self, ScmGraphError> {
-        let mut graph = Self::new();
-        graph.insert_batch(steps)?;
-        Ok(graph)
-    }
-
-    /// Atomically inserts a batch. Parent references may point forward within
-    /// the batch, but every parent must exist in the resulting graph.
-    pub fn insert_batch<'a>(
-        &mut self,
-        steps: impl IntoIterator<Item = &'a Step>,
-    ) -> Result<(), ScmGraphError> {
         let mut incoming = BTreeMap::new();
         for step in steps {
             let id = step.id().clone();
-            if self.contains(&id) || incoming.contains_key(&id) {
+            if incoming.contains_key(&id) {
                 return Err(ScmGraphError::DuplicateStep(id));
             }
             match distinct_parents(step.parent_step_ids()) {
@@ -49,7 +40,6 @@ impl StepDag {
                 }
             };
         }
-
         for (id, ((), parents)) in &incoming {
             for parent in parents {
                 if parent == id {
@@ -58,12 +48,14 @@ impl StepDag {
                         id: id.to_string(),
                     });
                 }
-                if !self.contains(parent) && !incoming.contains_key(parent) {
+                if !incoming.contains_key(parent) {
                     return Err(StepId::missing(id, parent));
                 }
             }
         }
-        self.attach(incoming).map(drop)
+        let mut graph = Self::new();
+        graph.attach(incoming)?;
+        Ok(graph)
     }
 
     /// Computes all maximal common ancestors of the supplied heads.

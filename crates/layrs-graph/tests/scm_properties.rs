@@ -102,27 +102,20 @@ fn step_dag_is_independent_of_batch_and_head_permutations() {
 }
 
 #[test]
-fn step_batch_failures_roll_back_after_missing_and_duplicate_objects() {
+fn a_step_dag_refuses_missing_and_repeated_steps() {
     let root = step(&[], 10);
     let valid = step(&[&root], 11);
     let absent_parent = step(&[], 99);
     let orphan = step(&[&absent_parent], 12);
-    let mut graph = StepDag::from_steps([&root]).unwrap();
-    let before = graph.topological().unwrap();
 
     assert!(matches!(
-        graph.insert_batch([&valid, &orphan]),
+        StepDag::from_steps([&root, &valid, &orphan]),
         Err(ScmGraphError::MissingStep { .. })
     ));
-    assert_eq!(graph.topological().unwrap(), before);
-    assert!(!graph.contains(valid.id()));
-
     assert!(matches!(
-        graph.insert_batch([&valid, &root]),
+        StepDag::from_steps([&root, &valid, &root]),
         Err(ScmGraphError::DuplicateStep(_))
     ));
-    assert_eq!(graph.topological().unwrap(), before);
-    assert!(!graph.contains(valid.id()));
 }
 
 #[test]
