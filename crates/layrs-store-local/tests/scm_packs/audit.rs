@@ -35,6 +35,32 @@ fn a_healthy_store_is_checked_to_the_end() {
     assert_eq!(report.gc_reachability.unreachable_count, 3);
 }
 
+/// A pack the system refuses to read may be sound: the check says that it is
+/// incomplete, not that the pack is damaged. Here a folder has its name.
+#[test]
+fn a_pack_that_cannot_be_read_leaves_the_check_incomplete() {
+    let root = TestRoot::new("unreadable");
+    create(&root.0, "unreadable");
+    let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
+    let (_lane, batch) = Lane::begin("unreadable", &files);
+    apply(&root.0, &batch);
+    lose_pack(&root.0, 0);
+    let lost = fsck_existing(&root.0, FsckOptions::default()).unwrap();
+    assert!(!lost.is_truncated());
+
+    let pack = registered_packs(&root.0).remove(0);
+    fs::create_dir(root.0.join("objects/packs").join(pack)).unwrap();
+    let report = fsck_existing(&root.0, FsckOptions::default()).unwrap();
+    let codes: Vec<_> = report.findings.iter().map(|finding| finding.code).collect();
+    assert_eq!(
+        codes,
+        [FsckFindingCode::CasUnreadable],
+        "{:#?}",
+        report.findings
+    );
+    assert!(report.is_truncated());
+}
+
 /// Beside a lost pack, the audit's derived tables miss what it held: a Step
 /// parent, admission bits, the current View it held are unknown, not missing.
 /// Either pack lost, fsck names only the pack.

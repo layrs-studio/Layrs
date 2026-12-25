@@ -33,6 +33,7 @@ fn an_uncheckpointed_wal_ends_the_inspection() {
     fs::write(&wal_path, b"uncheckpointed").unwrap();
     let report = fsck_existing(root.path(), FsckOptions { max_findings: 1 }).unwrap();
     assert_eq!(report.findings[0].code, FsckFindingCode::UncheckpointedWal);
+    assert!(report.is_truncated());
 }
 
 /// One walk judges all the heads of a Layer, so no number of them stops the

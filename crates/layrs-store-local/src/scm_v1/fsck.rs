@@ -3,7 +3,7 @@
 //! record is its number, its state and the records it names (`records.rs`), so
 //! the memory depends on how many records there are, never on what they hold.
 
-use super::cas::{NativeCas, RegisteredCatalog};
+use super::cas::{CasError, NativeCas, RegisteredCatalog};
 use super::format::{
     MAX_FORMAT_BYTES, NativeStoreError, NativeStoreInspection, inspect, open_audit,
 };
@@ -38,6 +38,9 @@ pub enum FsckFindingCode {
     SqliteIntegrityFailure,
     ForeignKeyViolation,
     CasCorruption,
+    /// Stored bytes could not be read, sound or not: the disk or the system
+    /// refused.
+    CasUnreadable,
     /// A registered pack's keys row is missing, unbound, or differs from
     /// what its index gives: a wrong row would turn a lost pack into a false
     /// "absent".
@@ -68,6 +71,7 @@ impl FsckFindingCode {
             Self::SqliteIntegrityFailure => "sqlite_integrity_failure",
             Self::ForeignKeyViolation => "foreign_key_violation",
             Self::CasCorruption => "cas_corruption",
+            Self::CasUnreadable => "cas_unreadable",
             Self::CasPackKeysMismatch => "cas_pack_keys_mismatch",
             Self::ManifestReconstructionFailure => "manifest_reconstruction_failure",
             Self::TreeClosureBroken => "tree_closure_broken",
@@ -84,6 +88,22 @@ impl FsckFindingCode {
             Self::UncheckpointedWal => "uncheckpointed_wal",
             Self::WorkBudgetExceeded => "work_budget_exceeded",
         }
+    }
+
+    /// `damage`, unless `error` says nothing of the stored bytes.
+    fn of(error: &CasError, damage: Self) -> Self {
+        match error {
+            CasError::Io { .. } => Self::CasUnreadable,
+            _ => damage,
+        }
+    }
+
+    /// Whether what it tells left something unchecked.
+    fn is_incomplete(self) -> bool {
+        matches!(
+            self,
+            Self::CasUnreadable | Self::UncheckpointedWal | Self::WorkBudgetExceeded
+        )
     }
 }
 
@@ -170,7 +190,10 @@ pub struct FsckReport {
     pub findings: Vec<FsckFinding>,
     pub checked_objects: u64,
     pub checked_rows: u64,
+    /// The findings past `max_findings`.
     pub truncated_count: u64,
+    /// Whether something could not be checked; a finding says what.
+    pub incomplete: bool,
     pub projection_rebuild_plan: ProjectionRebuildPlan,
     pub gc_reachability: GcReachability,
 }
@@ -180,12 +203,14 @@ impl FsckReport {
         self.findings.is_empty()
     }
 
+    /// Whether there is, or may be, more to report.
     pub fn is_truncated(&self) -> bool {
-        self.truncated_count != 0
+        self.incomplete || self.truncated_count != 0
     }
 
     /// Adds `finding`, or counts it once there are `max_findings`.
     fn push(&mut self, max_findings: usize, finding: FsckFinding) {
+        self.incomplete |= finding.code.is_incomplete();
         if self.findings.len() < max_findings {
             self.findings.push(finding);
         } else {
@@ -195,7 +220,10 @@ impl FsckReport {
 
     /// The report of a Store that cannot be inspected.
     fn only(max_findings: usize, finding: FsckFinding) -> Self {
-        let mut report = Self::default();
+        let mut report = Self {
+            incomplete: true,
+            ..Self::default()
+        };
         report.push(max_findings, finding);
         report
     }
@@ -262,16 +290,14 @@ pub fn fsck_existing(
     let root = root.as_ref();
     let max_findings = options.max_findings;
     if let Some(path) = oversized_format(root)? {
-        let mut report = FsckReport::only(
+        return Ok(FsckReport::only(
             max_findings,
             FsckFinding::new(
                 FsckFindingCode::WorkBudgetExceeded,
                 "FORMAT is too large to be read",
             )
             .at(path),
-        );
-        report.truncated_count = report.truncated_count.max(1);
-        return Ok(report);
+        ));
     }
     match inspect(root).map_err(|error| FsckError::Native(error.to_string()))? {
         NativeStoreInspection::NativeReady { .. } => match open_audit(root) {
@@ -356,6 +382,7 @@ impl Context<'_> {
         self.check_format()?;
         self.check_schema();
         if !self.has_required_tables() {
+            self.report.incomplete = true;
             return Ok(());
         }
         self.check_sqlite_integrity();
@@ -379,9 +406,10 @@ impl Context<'_> {
         opened
             .map_err(|error| {
                 let objects = self.audit.layout().objects_dir().to_path_buf();
+                self.report.incomplete = true;
                 self.finding(
                     FsckFinding::new(
-                        FsckFindingCode::CasCorruption,
+                        FsckFindingCode::of(&error, FsckFindingCode::CasCorruption),
                         format!("the registered packs cannot be read: {error}"),
                     )
                     .at(objects),
@@ -397,9 +425,8 @@ impl Context<'_> {
     /// Ends the inspection because `message`. The report keeps room for that
     /// finding, which explains why the rest is missing.
     fn stop(&mut self, message: impl Into<String>) -> Halt {
-        self.report.truncated_count = self.report.truncated_count.saturating_add(1);
-        if self.report.findings.len() >= self.max_findings {
-            self.report.findings.pop();
+        if self.report.findings.len() >= self.max_findings && self.report.findings.pop().is_some() {
+            self.report.truncated_count = self.report.truncated_count.saturating_add(1);
         }
         self.finding(FsckFinding::new(
             FsckFindingCode::WorkBudgetExceeded,

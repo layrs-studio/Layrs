@@ -77,7 +77,10 @@ impl<'c, 'a> RecordCheck<'c, 'a> {
                     self.finding(FsckFinding::new(CasPackKeysMismatch, problem).at(path));
                 }
             }
-            Err(error) => self.finding(FsckFinding::new(CasPackKeysMismatch, error.to_string())),
+            Err(error) => {
+                let code = FsckFindingCode::of(&error, CasPackKeysMismatch);
+                self.finding(FsckFinding::new(code, error.to_string()));
+            }
         }
     }
 
@@ -132,8 +135,8 @@ impl<'c, 'a> RecordCheck<'c, 'a> {
         let Some((name, error)) = audited.failure() else {
             return;
         };
-        let finding =
-            FsckFinding::new(CasCorruption, format!("{name}{}: {error}", error.code())).at(path);
+        let code = FsckFindingCode::of(error, CasCorruption);
+        let finding = FsckFinding::new(code, format!("{name}{}: {error}", error.code())).at(path);
         self.finding(match audited {
             Audited::Pack(_) => finding,
             Audited::Object { digest, .. } => finding.object(digest_text(digest)),
@@ -264,8 +267,8 @@ impl<'c, 'a> RecordCheck<'c, 'a> {
             self.records.add_name(number, chunk);
         }
         let id = manifest.id().as_str();
-        if let Err(reason) = self.rebuild(manifest) {
-            self.finding(FsckFinding::new(ManifestReconstructionFailure, reason).object(id));
+        if let Err(finding) = self.rebuild(manifest) {
+            self.finding(finding.object(id));
         }
         match self.catalog.file_manifests(manifest.file_id()) {
             Ok(listed) => {
@@ -284,14 +287,16 @@ impl<'c, 'a> RecordCheck<'c, 'a> {
             // Unknown beside an unreadable pack that may list the File too.
             Err(_) if self.catalog.may_hold_unreadably(FILE_KIND, &file) => {}
             Err(error) => {
+                let code = FsckFindingCode::of(&error, CasCorruption);
                 let message = format!("{}: {error}", error.code());
-                self.finding(FsckFinding::new(CasCorruption, message).object(id));
+                self.finding(FsckFinding::new(code, message).object(id));
             }
         }
     }
 
     /// Streams the chunks of `manifest`, each verified, through its File's hash.
-    fn rebuild(&self, manifest: &FileManifest) -> Result<(), String> {
+    fn rebuild(&self, manifest: &FileManifest) -> Result<(), FsckFinding> {
+        let failure = |message| FsckFinding::new(ManifestReconstructionFailure, message);
         let mut hasher = FileIdHasher::new();
         let mut length = 0_u64;
         for entry in manifest.chunks() {
@@ -299,34 +304,37 @@ impl<'c, 'a> RecordCheck<'c, 'a> {
             // A whole manifest's chunk is a whole record, any other manifest's
             // never is: the stream verifies the copy as that record's.
             if self.catalog.whole_record(chunk) != manifest.chunks_are_whole() {
-                return Err(format!(
+                return Err(failure(format!(
                     "Chunk {chunk} is not named in its manifest's domain"
-                ));
+                )));
             }
             let streamed = self
                 .cas
                 .stream_verified_chunk(chunk, |part| hasher.update(part))
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| {
+                    let code = FsckFindingCode::of(&error, ManifestReconstructionFailure);
+                    FsckFinding::new(code, error.to_string())
+                })?;
             if streamed != entry.byte_length() {
-                return Err(format!(
+                return Err(failure(format!(
                     "Chunk {chunk} length is {streamed}, expected {}",
                     entry.byte_length()
-                ));
+                )));
             }
             length += streamed;
         }
         if length != manifest.byte_length() {
-            return Err(format!(
+            return Err(failure(format!(
                 "reconstructed length is {length}, expected {}",
                 manifest.byte_length()
-            ));
+            )));
         }
         let actual = hasher.finish();
         if &actual != manifest.file_id() {
-            return Err(format!(
+            return Err(failure(format!(
                 "reconstructed FileId is {actual}, expected {}",
                 manifest.file_id()
-            ));
+            )));
         }
         Ok(())
     }
