@@ -83,21 +83,21 @@ impl ProjectionStore {
         }
         let access = format::access(self, SessionMode::Shared)?;
         access.run(|c, held| {
-        database::require_idle(c)?;
-        let mut statement=c.prepare(
-            "SELECT sequence FROM projection_captures WHERE sequence<?1 ORDER BY sequence DESC LIMIT ?2")?;
-        let sequences = statement
-            .query_map(
-                rusqlite::params![before.unwrap_or(i64::MAX as u64), u64::from(limit) + 1],
-                |r| r.get::<_, u64>(0),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let next_before =
-            (sequences.len() > usize::from(limit)).then(|| sequences[usize::from(limit) - 1]);
-        let mut captures = Vec::new();
-        drop(statement);
-        for sequence in sequences.into_iter().take(usize::from(limit)) {
-            captures.push(capture::storage::load(c, held, sequence)?);
+            database::require_idle(c)?;
+            let mut statement=c.prepare(
+                "SELECT sequence FROM projection_captures WHERE sequence<?1 ORDER BY sequence DESC LIMIT ?2")?;
+            let sequences = statement
+                .query_map(
+                    rusqlite::params![before.unwrap_or(i64::MAX as u64), u64::from(limit) + 1],
+                    |r| r.get::<_, u64>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let next_before =
+                (sequences.len() > usize::from(limit)).then(|| sequences[usize::from(limit) - 1]);
+            let mut captures = Vec::new();
+            drop(statement);
+            for sequence in sequences.into_iter().take(usize::from(limit)) {
+                captures.push(capture::storage::load(c, held, sequence)?);
         }
         Ok(ProjectionHistoryPage {
             captures,

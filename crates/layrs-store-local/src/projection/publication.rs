@@ -159,15 +159,15 @@ impl ProjectionStore {
         let digest = storage::json_digest(b"layrs-projection-receipt-v1\0", receipt_bytes)?;
         let access = format::access(self, SessionMode::Exclusive)?;
         access.run(|c, held| {
-        database::require_idle(c)?;
-        let mut pending = storage::pending(c, held)?
-            .filter(|p| p.sequence == sequence)
-            .ok_or_else(|| invalid("matching publication is not pending"))?;
-        if let Some(existing) = &pending.receipt_bytes {
-            if existing != receipt_bytes {
-                return Err(invalid("publication already has a different receipt"));
-            }
-            return Ok(pending);
+            database::require_idle(c)?;
+            let mut pending = storage::pending(c, held)?
+                .filter(|p| p.sequence == sequence)
+                .ok_or_else(|| invalid("matching publication is not pending"))?;
+            if let Some(existing) = &pending.receipt_bytes {
+                if existing != receipt_bytes {
+                    return Err(invalid("publication already has a different receipt"));
+                }
+                return Ok(pending);
         }
         held.validate(c)?;
         let tx = c

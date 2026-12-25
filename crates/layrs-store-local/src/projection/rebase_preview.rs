@@ -32,15 +32,15 @@ impl ProjectionStore {
         }
         let access = format::access(self, SessionMode::Exclusive)?;
         access.run(|c, held| {
-        database::require_mutable(c)?;
-        let current = database::current(c)?;
-        let capture = capture::storage::load_metadata(c, held, sequence)?;
-        if current.generation != generation
-            || current.digest != projection_digest
-            || capture.projection_generation != generation
-            || capture.projection_digest != projection_digest
-        {
-            return Err(invalid("merge draft capture or projection is stale"));
+            database::require_mutable(c)?;
+            let current = database::current(c)?;
+            let capture = capture::storage::load_metadata(c, held, sequence)?;
+            if current.generation != generation
+                || current.digest != projection_digest
+                || capture.projection_generation != generation
+                || capture.projection_digest != projection_digest
+            {
+                return Err(invalid("merge draft capture or projection is stale"));
         }
         let draft = Draft {
             schema_version: "layrs.projection-rebase-draft.v1".into(),
