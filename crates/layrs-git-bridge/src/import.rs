@@ -1,4 +1,5 @@
 use super::*;
+use crate::objects::{ObjectReader, ObjectSource};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -34,8 +35,12 @@ pub fn scan_git_selected_with_progress(
     limits: GitBridgeLimits,
     callback: &mut ProgressCallback<'_>,
 ) -> Result<ImportPlan> {
-    let acquired = acquire(source.as_ref(), selection, limits, callback)?;
-    convert(acquired, limits, callback)
+    let git = process::Git::for_import(source.as_ref(), limits)?;
+    let mut objects = ObjectReader::open(&git, limits)?;
+    let (scan, references) = acquire(&git, &mut objects, selection, limits, callback)?;
+    convert(scan, &mut objects, limits, callback, || {
+        references.verify(&git, limits)
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -47,30 +52,42 @@ pub(crate) struct FrozenMetadata {
     pub(crate) tag_bytes: usize,
     pub(crate) warnings: Vec<String>,
 }
+/// What a scan selected; its objects are read from their source when needed.
 pub(crate) struct AcquiredScan {
     pub(crate) metadata: FrozenMetadata,
-    pub(crate) objects: BTreeMap<String, (String, Vec<u8>)>,
     pub(crate) processes: usize,
     pub(crate) started: std::time::Instant,
 }
 
-pub(crate) fn acquire(
-    source: &Path,
-    selection: &ImportSelection,
-    limits: GitBridgeLimits,
-    callback: &mut ProgressCallback<'_>,
-) -> Result<AcquiredScan> {
-    let git = process::Git::for_import(source, limits)?;
-    acquire_with(&git, selection, limits, callback)
+const LIST_REFERENCES: [&str; 2] = [
+    "for-each-ref",
+    "--format=%(refname)%00%(objectname)%00%(objecttype)",
+];
+
+/// The references of a repository when its scan began.
+pub(crate) struct SourceReferences {
+    listing: Vec<u8>,
+    /// The objects the selected ones name, a line each: commits and tags.
+    pub(crate) tips: String,
+}
+impl SourceReferences {
+    /// Refuses a repository that changed while its objects were read.
+    pub(crate) fn verify(&self, git: &process::Git, limits: GitBridgeLimits) -> Result<()> {
+        if git.run(&LIST_REFERENCES, None, limits.max_total_bytes)? != self.listing {
+            return Err(invalid("Git references changed during acquisition; rescan"));
+        }
+        Ok(())
+    }
 }
 
-/// The caller retains this exact binding through checkpoint publication.
-pub(crate) fn acquire_with(
+/// The caller retains this exact binding until every object is read.
+pub(crate) fn acquire(
     git: &process::Git,
+    objects: &mut impl ObjectSource,
     selection: &ImportSelection,
     limits: GitBridgeLimits,
     callback: &mut ProgressCallback<'_>,
-) -> Result<AcquiredScan> {
+) -> Result<(AcquiredScan, SourceReferences)> {
     let requested = match selection {
         ImportSelection::AllLocalReferences => None,
         ImportSelection::References(names) => {
@@ -138,19 +155,13 @@ pub(crate) fn acquire_with(
     if !["sha1", "sha256"].contains(&format.as_str()) {
         return Err(BridgeError::Unsupported("Git object format".into()));
     }
-    let refs_args = [
-        "for-each-ref",
-        "--format=%(refname)%00%(objectname)%00%(objecttype)",
-    ];
-    let refs_before = git.run(&refs_args, None, limits.max_total_bytes)?;
+    let listing = git.run(&LIST_REFERENCES, None, limits.max_total_bytes)?;
     let mut references = vec![];
     let mut selected = BTreeSet::new();
+    let mut tips = String::new();
     let mut warnings = vec!["Selection includes local branches and commit tags only; detached-only commits, reflogs and remote-tracking references are not imported".into()];
     let mut tag_bytes = 0usize;
-    for row in refs_before
-        .split(|b| *b == b'\n')
-        .filter(|row| !row.is_empty())
-    {
+    for row in listing.split(|b| *b == b'\n').filter(|row| !row.is_empty()) {
         let fields = row.split(|b| *b == 0).collect::<Vec<_>>();
         if fields.len() != 3 {
             return Err(invalid("Git ref framing"));
@@ -170,10 +181,12 @@ pub(crate) fn acquire_with(
             return Err(BridgeError::Limit("Git references"));
         }
         let oid = hex_id(utf8(fields[1])?)?.to_owned();
+        tips.push_str(&oid);
+        tips.push('\n');
         let (commit, tag) = match fields[2] {
             b"commit" => (oid.clone(), None),
             b"tag" => {
-                let raw = git.object("tag", &oid, limits)?;
+                let raw = objects.object("tag", &oid)?;
                 tag_bytes = tag_bytes
                     .checked_add(raw.len())
                     .ok_or(BridgeError::Limit("tag bytes"))?;
@@ -233,18 +246,7 @@ pub(crate) fn acquire_with(
     if commits.len() > limits.max_commits {
         return Err(BridgeError::Limit("Git commits"));
     }
-    let all_objects = git.run(
-        &["rev-list", "--objects", "--no-object-names", "--stdin"],
-        Some(input.as_bytes()),
-        limits.max_objects.saturating_mul(65),
-    )?;
-    let object_ids = utf8(&all_objects)?.lines().collect::<Vec<_>>();
-    git.prefetch(&object_ids, limits)?;
-    if git.run(&refs_args, None, limits.max_total_bytes)? != refs_before {
-        return Err(invalid("Git references changed during acquisition; rescan"));
-    }
-    let processes = git.processes();
-    Ok(AcquiredScan {
+    let scan = AcquiredScan {
         metadata: FrozenMetadata {
             format,
             references,
@@ -252,16 +254,46 @@ pub(crate) fn acquire_with(
             tag_bytes,
             warnings,
         },
-        objects: git.take_cache(),
-        processes,
+        processes: git.processes(),
         started,
-    })
+    };
+    Ok((scan, SourceReferences { listing, tips }))
 }
 
+/// The bytes read from Git, by where they wait for the import to be written.
+#[derive(Default)]
+pub(crate) struct ReadBytes {
+    /// Commits, tags and Trees: in memory.
+    history: usize,
+    /// Blobs: on disk.
+    contents: usize,
+}
+impl ReadBytes {
+    pub(crate) fn add(&mut self, kind: &str, size: usize, limits: GitBridgeLimits) -> Result<()> {
+        let (total, limit, what) = if kind == "blob" {
+            (&mut self.contents, limits.max_content_bytes, "Git contents")
+        } else {
+            (&mut self.history, limits.max_history_bytes, "Git history")
+        };
+        *total = total
+            .checked_add(size)
+            .filter(|total| *total <= limit)
+            .ok_or(BridgeError::Limit(what))?;
+        Ok(())
+    }
+    fn total(&self) -> usize {
+        self.history + self.contents
+    }
+}
+
+/// Converts what the scan selected, and asks `verify_source` once every object
+/// is read.
 pub(crate) fn convert(
     acquired: AcquiredScan,
+    git: &mut impl ObjectSource,
     limits: GitBridgeLimits,
     callback: &mut ProgressCallback<'_>,
+    verify_source: impl FnOnce() -> Result<()>,
 ) -> Result<ImportPlan> {
     let started = acquired.started;
     let processes = acquired.processes;
@@ -272,16 +304,18 @@ pub(crate) fn convert(
         tag_bytes,
         warnings,
     } = acquired.metadata;
-    let git = process::Git::cached(acquired.objects, limits)?;
-    let mut reader = ImportReader {
-        git: &git,
+    let mut bytes = ReadBytes::default();
+    bytes.add("tag", tag_bytes, limits)?;
+    let mut reader = Converted {
         limits,
         objects: BTreeMap::new(),
+        contents: SnapshotChunkSpool::new()?,
+        native: 0,
         trees: BTreeMap::new(),
         blobs: HashSet::new(),
         files: HashMap::new(),
         links: HashMap::new(),
-        bytes: tag_bytes,
+        bytes,
         paths: 0,
         warnings,
     };
@@ -296,13 +330,20 @@ pub(crate) fn convert(
         0,
         Some(count),
         0,
-        reader.bytes,
+        reader.bytes.total(),
         processes,
     )?;
-    for (index, oid) in commits.iter().map(String::as_str).enumerate() {
-        hex_id(oid)?;
-        let raw = git.object("commit", oid, limits)?;
-        reader.charge(raw.len())?;
+    let ids: Vec<_> = commits.iter().map(String::as_str).collect();
+    let mut raw_commits = Vec::with_capacity(count);
+    git.read_each(&ids, |_, kind, bytes| {
+        if kind != "commit" {
+            return Err(invalid("Git object kind mismatch"));
+        }
+        reader.bytes.add(kind, bytes.len(), limits)?;
+        raw_commits.push(bytes);
+        Ok(())
+    })?;
+    for (index, (oid, raw)) in commits.iter().zip(raw_commits).enumerate() {
         let headers = parse_headers(&raw)?;
         if headers
             .iter()
@@ -312,7 +353,7 @@ pub(crate) fn convert(
                 .warnings
                 .push(format!("Commit signature kept only as provenance: {oid}"));
         }
-        let root = reader.tree(hex_id(utf8(header(&headers, "tree")?)?)?, 0)?;
+        let root = reader.tree(git, hex_id(utf8(header(&headers, "tree")?)?)?, 0)?;
         let parents = headers
             .iter()
             .filter(|(key, _)| key == "parent")
@@ -353,8 +394,8 @@ pub(crate) fn convert(
             BridgePhase::ImportCommits,
             index + 1,
             Some(count),
-            reader.objects.len(),
-            reader.bytes,
+            reader.native,
+            reader.bytes.total(),
             processes,
         )?;
     }
@@ -373,13 +414,14 @@ pub(crate) fn convert(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    verify_source()?;
     let mut report = ImportReport {
         import_id: String::new(),
         object_format: format,
         commits: provenance,
         references,
         warnings: reader.warnings,
-        source_bytes: reader.bytes,
+        source_bytes: reader.bytes.total(),
     };
     let bytes = canonical_json(&report).map_err(invalid)?;
     if bytes.len() > limits.max_total_bytes {
@@ -392,13 +434,14 @@ pub(crate) fn convert(
         BridgePhase::ImportComplete,
         count,
         Some(count),
-        reader.objects.len(),
+        reader.native,
         report.source_bytes,
         processes,
     )?;
     Ok(ImportPlan {
         report,
         objects: reader.objects.into_values().collect(),
+        contents: reader.contents,
     })
 }
 
@@ -426,11 +469,20 @@ pub(crate) fn parse_headers(raw: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     Ok(headers)
 }
 
-fn raw_tree_listing(mut raw: &[u8], hash_bytes: usize) -> Result<Vec<u8>> {
-    if ![20, 32].contains(&hash_bytes) {
-        return Err(invalid("Git tree object format"));
+/// An entry of a raw Git Tree.
+struct RawEntry<'a> {
+    mode: &'a str,
+    id: String,
+    name: &'a [u8],
+}
+impl RawEntry<'_> {
+    fn is_file(&self) -> bool {
+        ["100644", "100755"].contains(&self.mode)
     }
-    let mut listing = Vec::new();
+}
+
+fn raw_entries(mut raw: &[u8], hash_bytes: usize) -> Result<Vec<RawEntry<'_>>> {
+    let mut entries = Vec::new();
     while !raw.is_empty() {
         let space = raw
             .iter()
@@ -445,22 +497,16 @@ fn raw_tree_listing(mut raw: &[u8], hash_bytes: usize) -> Result<Vec<u8>> {
         let hash = tail
             .get(nul + 1..nul + 1 + hash_bytes)
             .ok_or_else(|| invalid("Git tree hash framing"))?;
-        let (mode, kind) = match mode {
-            "40000" | "040000" => ("040000", "tree"),
-            "100644" => ("100644", "blob"),
-            "100755" => ("100755", "blob"),
-            "120000" => ("120000", "blob"),
-            "160000" => ("160000", "commit"),
-            _ => return Err(BridgeError::Unsupported(format!("Git tree mode {mode}"))),
-        };
-        let id = pack::hex_bytes(hash);
-        listing.extend_from_slice(format!("{mode} {kind} {id}\t").as_bytes());
-        listing.extend_from_slice(&tail[..nul]);
-        listing.push(0);
+        entries.push(RawEntry {
+            mode,
+            id: pack::hex_bytes(hash),
+            name: &tail[..nul],
+        });
         raw = &tail[nul + 1 + hash_bytes..];
     }
-    Ok(listing)
+    Ok(entries)
 }
+
 pub(crate) fn header<'a>(headers: &'a [(String, Vec<u8>)], name: &str) -> Result<&'a [u8]> {
     let values = headers
         .iter()
@@ -472,61 +518,61 @@ pub(crate) fn header<'a>(headers: &'a [(String, Vec<u8>)], name: &str) -> Result
     Ok(&values[0].1)
 }
 
-struct ImportReader<'a> {
-    git: &'a process::Git,
+/// The native form of what was read so far.
+struct Converted {
     limits: GitBridgeLimits,
     objects: BTreeMap<String, CanonicalObject>,
+    contents: SnapshotChunkSpool,
+    /// Distinct native objects, contents included.
+    native: usize,
     trees: BTreeMap<String, TreeId>,
     /// Git blobs already charged to the budgets.
     blobs: HashSet<String>,
     /// Git blobs already converted, as a File and as a Symlink.
     files: HashMap<String, TreeEntryTarget>,
     links: HashMap<String, TreeEntryTarget>,
-    bytes: usize,
+    bytes: ReadBytes,
     paths: usize,
     warnings: Vec<String>,
 }
-impl ImportReader<'_> {
-    fn charge(&mut self, size: usize) -> Result<()> {
-        self.bytes = self
-            .bytes
-            .checked_add(size)
-            .ok_or(BridgeError::Limit("import bytes"))?;
-        if self.bytes > self.limits.max_total_bytes {
-            return Err(BridgeError::Limit("import bytes"));
+impl Converted {
+    fn count_native(&mut self) -> Result<()> {
+        if self.native >= self.limits.max_objects {
+            return Err(BridgeError::Limit("native objects"));
         }
+        self.native += 1;
         Ok(())
     }
     fn insert(&mut self, object: CanonicalObject) -> Result<()> {
         let id = object.object_id().as_str().to_owned();
-        if !self.objects.contains_key(&id) && self.objects.len() >= self.limits.max_objects {
-            return Err(BridgeError::Limit("native objects"));
+        if self.objects.contains_key(&id) {
+            return Ok(());
         }
+        self.count_native()?;
         self.objects.insert(id, object);
         Ok(())
     }
-    fn blob(&mut self, id: &str) -> Result<Vec<u8>> {
-        let bytes = self.git.object("blob", id, self.limits)?;
-        if self.blobs.contains(id) {
-            return Ok(bytes);
+    /// Takes a blob in, once, whatever it is converted to.
+    fn blob(&mut self, id: &str, kind: &str, bytes: &[u8]) -> Result<()> {
+        if kind != "blob" {
+            return Err(invalid("Git object kind mismatch"));
         }
-        self.charge(bytes.len())?;
+        if !self.blobs.insert(id.to_owned()) {
+            return Ok(());
+        }
+        if self.blobs.len() > self.limits.max_objects {
+            return Err(BridgeError::Limit("Git blobs"));
+        }
+        self.bytes.add("blob", bytes.len(), self.limits)?;
         if bytes.starts_with(b"version https://git-lfs.github.com/spec/v1") {
             return Err(BridgeError::Unsupported(
                 "Git LFS pointer: materialize LFS explicitly before import".into(),
             ));
         }
-        if self.blobs.len() >= self.limits.max_objects {
-            return Err(BridgeError::Limit("Git blobs"));
-        }
-        self.blobs.insert(id.to_owned());
-        Ok(bytes)
+        Ok(())
     }
-    fn file(&mut self, id: &str) -> Result<TreeEntryTarget> {
-        if let Some(target) = self.files.get(id) {
-            return Ok(target.clone());
-        }
-        let bytes = self.blob(id)?;
+    fn file(&mut self, id: &str, kind: &str, bytes: Vec<u8>) -> Result<()> {
+        self.blob(id, kind, &bytes)?;
         let chunks = if bytes.is_empty() {
             vec![]
         } else {
@@ -536,64 +582,67 @@ impl ImportReader<'_> {
             FileManifest::from_chunks(ChunkingDescriptor::single(), &chunks).map_err(invalid)?;
         let target = TreeEntryTarget::file(manifest.file_id().clone());
         for chunk in chunks {
-            self.insert(CanonicalObject::ChunkRaw(chunk))?;
+            if !self.contents.contains(chunk.id()) {
+                self.count_native()?;
+                self.contents.insert(&chunk)?;
+            }
         }
         self.insert(CanonicalObject::FileManifest(manifest))?;
-        self.files.insert(id.to_owned(), target.clone());
-        Ok(target)
+        self.files.insert(id.to_owned(), target);
+        Ok(())
     }
-    fn link(&mut self, id: &str) -> Result<TreeEntryTarget> {
+    fn link(&mut self, git: &mut impl ObjectSource, id: &str) -> Result<TreeEntryTarget> {
         if let Some(target) = self.links.get(id) {
             return Ok(target.clone());
         }
-        let bytes = self.blob(id)?;
+        let (kind, bytes) = git.read(id)?;
+        self.blob(id, kind, &bytes)?;
         let link = Symlink::new(utf8(&bytes)?).map_err(invalid)?;
         let target = TreeEntryTarget::symlink(link.id().clone());
         self.insert(CanonicalObject::Symlink(link))?;
         self.links.insert(id.to_owned(), target.clone());
         Ok(target)
     }
-    fn tree(&mut self, id: &str, depth: usize) -> Result<TreeId> {
+    fn tree(&mut self, git: &mut impl ObjectSource, id: &str, depth: usize) -> Result<TreeId> {
         if depth > self.limits.max_depth {
             return Err(BridgeError::Limit("Git tree depth"));
         }
         if let Some(tree) = self.trees.get(id) {
             return Ok(tree.clone());
         }
-        let raw = self.git.object("tree", id, self.limits)?;
-        self.charge(raw.len())?;
-        let listing = raw_tree_listing(&raw, id.len() / 2)?;
+        let raw = git.object("tree", id)?;
+        self.bytes.add("tree", raw.len(), self.limits)?;
+        let rows = raw_entries(&raw, id.len() / 2)?;
+        self.paths += rows.len();
+        if self.paths > self.limits.max_paths {
+            return Err(BridgeError::Limit("Git paths"));
+        }
+        let mut asked = HashSet::new();
+        let new_files: Vec<_> = rows
+            .iter()
+            .filter(|row| row.is_file() && !self.files.contains_key(&row.id))
+            .map(|row| row.id.as_str())
+            .filter(|id| asked.insert(*id))
+            .collect();
+        git.read_each(&new_files, |id, kind, bytes| self.file(id, kind, bytes))?;
         let mut entries = vec![];
         let mut folded = HashSet::new();
-        for row in listing.split(|b| *b == 0).filter(|row| !row.is_empty()) {
-            self.paths += 1;
-            if self.paths > self.limits.max_paths {
-                return Err(BridgeError::Limit("Git paths"));
-            }
-            let tab = row
-                .iter()
-                .position(|b| *b == b'\t')
-                .ok_or_else(|| invalid("Git tree record"))?;
-            let name = component(&row[tab + 1..])?;
+        for row in &rows {
+            let name = component(row.name)?;
             if !folded.insert(name.as_str().to_lowercase()) {
                 self.warnings.push(format!(
                     "Case collision retained in tree {id}: {} (checkout may be unsupported)",
                     name
                 ));
             }
-            let fields = utf8(&row[..tab])?.split(' ').collect::<Vec<_>>();
-            if fields.len() != 3 {
-                return Err(invalid("Git tree header"));
-            }
-            let object = hex_id(fields[2])?;
-            let (target, executable) = match fields[0] {
-                "040000" => (TreeEntryTarget::tree(self.tree(object, depth + 1)?), false),
-                "100644" | "100755" => (self.file(object)?, fields[0] == "100755"),
-                "120000" => (self.link(object)?, false),
+            let target = match row.mode {
+                "40000" | "040000" => TreeEntryTarget::tree(self.tree(git, &row.id, depth + 1)?),
+                "120000" => self.link(git, &row.id)?,
                 "160000" => return Err(BridgeError::Unsupported("Git submodule/gitlink".into())),
-                mode => return Err(BridgeError::Unsupported(format!("Git mode {mode}"))),
+                _ if row.is_file() => self.files[&row.id].clone(),
+                mode => return Err(BridgeError::Unsupported(format!("Git tree mode {mode}"))),
             };
-            entries.push(TreeEntry::new(name, target, executable));
+            entries.push(TreeEntry::new(name, target, row.mode == "100755"));
         }
         let tree = Tree::new(entries).map_err(invalid)?;
         let native = tree.id().clone();

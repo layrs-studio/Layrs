@@ -79,8 +79,8 @@ impl ImportPlan {
         workspace: &NativeWorkspace,
         expected: &ExpectedBridgeState,
     ) -> Result<ImportOutcome> {
-        self.install_expected_with(workspace, expected, |batch| {
-            expected.apply_batch(workspace, batch)
+        self.install_expected_with(workspace, expected, |batch, contents| {
+            expected.apply_batch(workspace, batch, contents, |id| self.contents.read(id))
         })
     }
 
@@ -90,7 +90,7 @@ impl ImportPlan {
     pub(crate) fn install_with(
         &self,
         workspace: &NativeWorkspace,
-        apply: impl FnOnce(&WriteBatch) -> Result<ApplyBatchOutcome>,
+        apply: impl FnOnce(&WriteBatch, &[(ChunkId, u64)]) -> Result<ApplyBatchOutcome>,
     ) -> Result<ImportOutcome> {
         self.install_expected_with(workspace, &ExpectedBridgeState::capture(workspace)?, apply)
     }
@@ -99,7 +99,7 @@ impl ImportPlan {
         &self,
         workspace: &NativeWorkspace,
         expected: &ExpectedBridgeState,
-        apply: impl FnOnce(&WriteBatch) -> Result<ApplyBatchOutcome>,
+        apply: impl FnOnce(&WriteBatch, &[(ChunkId, u64)]) -> Result<ApplyBatchOutcome>,
     ) -> Result<ImportOutcome> {
         expected.validate(workspace)?;
         let state = expected.state();
@@ -255,18 +255,31 @@ impl ImportPlan {
         let known = NativeScmReader::new(&store)
             .map_err(invalid)?
             .with_positive_evidence();
+        let admitted = |id: &StoreObjectId| {
+            known
+                .object_admitted_metadata(id, state.space.id())
+                .map_err(invalid)
+        };
         let mut objects = vec![CanonicalObject::RepositoryView(view.clone())];
         for object in &self.objects {
-            if !known
-                .object_admitted_metadata(&object.object_id(), state.space.id())
-                .map_err(invalid)?
-            {
+            if !admitted(&object.object_id())? {
                 objects.push(object.clone());
             }
         }
+        let mut contents = vec![];
+        for (id, length) in self.contents.descriptors() {
+            if !admitted(&StoreObjectId::ChunkRaw(id.clone()))? {
+                contents.push((id, length));
+            }
+        }
+        let content_ids = contents
+            .iter()
+            .map(|(id, _)| StoreObjectId::ChunkRaw(id.clone()));
         let admissions = objects
             .iter()
-            .map(|object| SpaceObjectAdmission::new(state.space.id().clone(), object.object_id()))
+            .map(CanonicalObject::object_id)
+            .chain(content_ids)
+            .map(|id| SpaceObjectAdmission::new(state.space.id().clone(), id))
             .collect();
         let batch = WriteBatch::new(
             TransactionId::new(format!(
@@ -309,7 +322,7 @@ impl ImportPlan {
         .map_err(invalid)?;
         drop((reader, known));
         drop(store);
-        apply(&batch)?;
+        apply(&batch, &contents)?;
         Ok(outcome)
     }
 }

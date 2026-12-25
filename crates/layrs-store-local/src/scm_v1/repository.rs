@@ -117,16 +117,25 @@ impl NativeScmRepository {
     pub fn apply_batch_guarded(
         &mut self,
         batch: &WriteBatch,
-        mut guard: impl FnMut() -> Result<()>,
+        guard: impl FnMut() -> Result<()>,
     ) -> Result<ApplyBatchOutcome> {
         self.apply_batch_with_chunks_guarded(
             batch,
             &[],
             |_| unreachable!("no external chunks"),
-            |_| guard(),
-            SHORT_WAIT,
-            None,
+            guard,
         )
+    }
+
+    /// `apply_batch_with_chunks`, under the guard of `apply_batch_guarded`.
+    pub fn apply_batch_with_chunks_guarded(
+        &mut self,
+        batch: &WriteBatch,
+        chunks: &[(ChunkId, u64)],
+        read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
+        mut guard: impl FnMut() -> Result<()>,
+    ) -> Result<ApplyBatchOutcome> {
+        self.apply_chunked(batch, chunks, read_chunk, |_| guard(), SHORT_WAIT, None)
     }
 
     pub fn new(root: impl AsRef<Path>) -> Self {
@@ -203,7 +212,7 @@ impl NativeScmRepository {
         read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
     ) -> Result<ApplyBatchOutcome> {
         let Some(session) = session else {
-            return self.apply_batch_with_chunks_guarded(
+            return self.apply_chunked(
                 batch,
                 chunks,
                 read_chunk,
@@ -231,7 +240,7 @@ impl NativeScmRepository {
         before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<ApplyBatchOutcome> {
         let mut before_commit = Some(before_commit);
-        self.apply_batch_with_chunks_guarded(
+        self.apply_chunked(
             batch,
             chunks,
             read_chunk,
@@ -301,7 +310,7 @@ impl NativeScmRepository {
         chunks: &[(ChunkId, u64)],
         read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
     ) -> Result<ApplyBatchOutcome> {
-        self.apply_batch_with_chunks_guarded(
+        self.apply_chunked(
             batch,
             chunks,
             read_chunk,
@@ -311,7 +320,7 @@ impl NativeScmRepository {
         )
     }
 
-    fn apply_batch_with_chunks_guarded(
+    fn apply_chunked(
         &mut self,
         batch: &WriteBatch,
         chunks: &[(ChunkId, u64)],

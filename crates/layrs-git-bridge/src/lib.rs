@@ -1,6 +1,7 @@
 //! Explicit Git interoperability boundary. Native capture/admission never call
 //! this crate. Plumbing commands read/write object bytes without checkout,
 //! filters, credential helpers, hooks or network access.
+use layrs_client_core::native_scm::SnapshotChunkSpool;
 use layrs_core::scm::*;
 use layrs_store::scm::CanonicalObject;
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,7 @@ mod expected_state;
 mod export;
 mod import;
 mod install;
+mod objects;
 mod pack;
 mod process;
 mod scan_checkpoint;
@@ -38,7 +40,17 @@ pub enum BridgeError {
 }
 impl std::fmt::Display for BridgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::Io(error) => error.fmt(f),
+            Self::Invalid(reason) | Self::Unsupported(reason) | Self::Git(reason) => {
+                f.write_str(reason)
+            }
+            Self::Limit(what) => write!(
+                f,
+                "{what}: over a limit of the Git bridge; select fewer references (--ref) or allow more time (--timeout-seconds)"
+            ),
+            Self::Cancelled => f.write_str("cancelled"),
+        }
     }
 }
 impl std::error::Error for BridgeError {}
@@ -107,6 +119,12 @@ pub struct GitBridgeLimits {
     pub max_paths: usize,
     pub max_depth: usize,
     pub max_object_bytes: usize,
+    /// Commits, tags and Trees of an import, which stay in memory until its
+    /// batch is written.
+    pub max_history_bytes: usize,
+    /// File contents of an import, which pass through a private file.
+    pub max_content_bytes: usize,
+    /// Any single list or report, and everything an export writes.
     pub max_total_bytes: usize,
     pub max_duration_ms: u64,
 }
@@ -118,6 +136,8 @@ impl Default for GitBridgeLimits {
             max_paths: layrs_core::scm::MAX_CHECKOUT_ENTRIES,
             max_depth: 64,
             max_object_bytes: 16 * 1024 * 1024,
+            max_history_bytes: 256 * 1024 * 1024,
+            max_content_bytes: 4 * 1024 * 1024 * 1024,
             max_total_bytes: 64 * 1024 * 1024,
             max_duration_ms: 60_000,
         }
@@ -154,6 +174,7 @@ pub struct ImportReport {
 pub struct ImportPlan {
     pub(crate) report: ImportReport,
     pub(crate) objects: Vec<CanonicalObject>,
+    pub(crate) contents: SnapshotChunkSpool,
 }
 #[derive(Debug, Clone)]
 pub enum ImportSelection {
@@ -165,6 +186,7 @@ impl ImportPlan {
     pub fn report(&self) -> &ImportReport {
         &self.report
     }
+    /// What the import writes, but the file contents: their ids are in here.
     pub fn canonical_objects(&self) -> &[CanonicalObject] {
         &self.objects
     }

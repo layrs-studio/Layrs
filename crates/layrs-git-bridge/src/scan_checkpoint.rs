@@ -3,11 +3,12 @@
 //! native object or claimed import report is trusted as an installation plan.
 use super::*;
 use crate::Result;
-use import::{AcquiredScan, FrozenMetadata};
+use import::{AcquiredScan, FrozenMetadata, ReadBytes};
+use objects::{KINDS, ObjectReader, ObjectSource, git_id, verify_git_id};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{BufWriter, Read, Write},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::PathBuf,
 };
 
@@ -57,10 +58,12 @@ pub fn prepare_git_scan_checkpoint(
     }
     let publication =
         layrs_store_local::anchored_export::ScanCheckpointDestination::capture(&destination)?;
-    let acquired = import::acquire_with(&source_git, selection, limits, callback)?;
-    source_git.verify_import_source()?;
-    validation::validate(&acquired, limits)?;
-    let header = canonical_json(&acquired.metadata).map_err(invalid)?;
+    let mut objects = ObjectReader::open(&source_git, limits)?;
+    let (AcquiredScan { metadata, .. }, references) =
+        import::acquire(&source_git, &mut objects, selection, limits, callback)?;
+    validation::validate(&metadata, &mut objects, limits)?;
+    let ids = source_git.reachable(&references.tips, limits)?;
+    let header = canonical_json(&metadata).map_err(invalid)?;
     if header.len() > MAX_HEADER.min(limits.max_total_bytes) {
         return Err(BridgeError::Limit("scan checkpoint header"));
     }
@@ -76,20 +79,19 @@ pub fn prepare_git_scan_checkpoint(
     emit(MAGIC)?;
     emit(&(header.len() as u64).to_be_bytes())?;
     emit(&header)?;
-    emit(&(acquired.objects.len() as u64).to_be_bytes())?;
-    for (id, (kind, bytes)) in &acquired.objects {
-        let kind = match kind.as_str() {
-            "commit" => 1,
-            "tree" => 2,
-            "blob" => 3,
-            "tag" => 4,
-            _ => return Err(invalid("checkpoint object kind")),
-        };
-        emit(&[kind, id.len() as u8])?;
+    emit(&(ids.len() as u64).to_be_bytes())?;
+    let mut read = ReadBytes::default();
+    let asked: Vec<_> = ids.iter().map(String::as_str).collect();
+    objects.read_each(&asked, |id, kind, bytes| {
+        read.add(kind, bytes.len(), limits)?;
+        let code = KINDS.iter().position(|known| *known == kind);
+        let code = code.ok_or_else(|| invalid("checkpoint object kind"))? as u8 + 1;
+        emit(&[code, id.len() as u8])?;
         emit(id.as_bytes())?;
         emit(&(bytes.len() as u64).to_be_bytes())?;
-        emit(bytes)?;
-    }
+        emit(&bytes)
+    })?;
+    references.verify(&source_git, limits)?;
     let digest = hash.finalize();
     file.write_all(&digest)?;
     file.flush()?;
@@ -99,14 +101,9 @@ pub fn prepare_git_scan_checkpoint(
     Ok(GitScanCheckpoint {
         path: destination,
         digest: format!("sha256:{digest:x}"),
-        commits: acquired.metadata.commits.len(),
-        objects: acquired.objects.len(),
-        references: acquired
-            .metadata
-            .references
-            .iter()
-            .map(|r| r.0.clone())
-            .collect(),
+        commits: metadata.commits.len(),
+        objects: ids.len(),
+        references: metadata.references.into_iter().map(|r| r.0).collect(),
     })
 }
 
@@ -119,13 +116,43 @@ pub fn resume_git_scan_checkpoint(
     limits: GitBridgeLimits,
     callback: &mut ProgressCallback<'_>,
 ) -> Result<ImportPlan> {
-    let acquired = read(checkpoint.as_ref(), expected_digest, limits)?;
-    validation::validate(&acquired, limits)?;
-    import::convert(acquired, limits, callback)
+    let started = std::time::Instant::now();
+    let (metadata, mut objects) = open(checkpoint.as_ref(), expected_digest, limits)?;
+    validation::validate(&metadata, &mut objects, limits)?;
+    let scan = AcquiredScan {
+        metadata,
+        processes: 0,
+        started,
+    };
+    import::convert(scan, &mut objects, limits, callback, || Ok(()))
 }
 
-fn read(path: &Path, expected: &str, limits: GitBridgeLimits) -> Result<AcquiredScan> {
-    let started = std::time::Instant::now();
+/// The objects of a pinned scan, read from its file when asked for.
+struct PinnedObjects {
+    file: File,
+    /// The kind of each, and where its bytes are.
+    index: BTreeMap<String, (&'static str, u64, usize)>,
+}
+impl ObjectSource for PinnedObjects {
+    fn read(&mut self, id: &str) -> Result<(&'static str, Vec<u8>)> {
+        let (kind, offset, size) = self
+            .index
+            .get(id)
+            .ok_or_else(|| invalid(format!("Git object {id} is missing")))?;
+        let mut bytes = vec![0; *size];
+        self.file.seek(SeekFrom::Start(*offset))?;
+        self.file.read_exact(&mut bytes)?;
+        verify_git_id(kind, id, &bytes)?;
+        Ok((kind, bytes))
+    }
+}
+
+/// Reads the whole file once against its pin, and keeps where objects are.
+fn open(
+    path: &Path,
+    expected: &str,
+    limits: GitBridgeLimits,
+) -> Result<(FrozenMetadata, PinnedObjects)> {
     if !expected.strip_prefix("sha256:").is_some_and(|s| {
         s.len() == 64
             && s.bytes()
@@ -140,64 +167,68 @@ fn read(path: &Path, expected: &str, limits: GitBridgeLimits) -> Result<Acquired
         return Err(invalid("scan checkpoint must be a regular non-link file"));
     }
     let max = limits
-        .max_total_bytes
-        .checked_add(MAX_HEADER.min(limits.max_total_bytes))
+        .max_history_bytes
+        .checked_add(limits.max_content_bytes)
+        .and_then(|n| n.checked_add(MAX_HEADER.min(limits.max_total_bytes)))
         .and_then(|n| n.checked_add(limits.max_objects.checked_mul(74)?))
         .and_then(|n| n.checked_add(128))
         .ok_or(BridgeError::Limit("scan checkpoint size"))?;
     if metadata.len() > max as u64 {
         return Err(BridgeError::Limit("scan checkpoint size"));
     }
-    let mut file = File::open(path)?;
-    let mut hash = Sha256::new();
-    if take(&mut file, &mut hash, MAGIC.len())? != MAGIC {
+    let mut file = HashedFile {
+        file: BufReader::with_capacity(1024 * 1024, File::open(path)?),
+        hash: Sha256::new(),
+        position: 0,
+    };
+    if file.take(MAGIC.len())? != MAGIC {
         return Err(invalid("scan checkpoint magic/version"));
     }
-    let size = number(&mut file, &mut hash)?;
+    let size = file.number()?;
     if size > MAX_HEADER.min(limits.max_total_bytes) {
         return Err(BridgeError::Limit("scan checkpoint header"));
     }
-    let header = take(&mut file, &mut hash, size)?;
+    let header = file.take(size)?;
     let metadata: FrozenMetadata = serde_json::from_slice(&header).map_err(invalid)?;
     if canonical_json(&metadata).map_err(invalid)? != header {
         return Err(invalid("noncanonical scan checkpoint header"));
     }
-    let count = number(&mut file, &mut hash)?;
+    let count = file.number()?;
     if count > limits.max_objects {
         return Err(BridgeError::Limit("scan checkpoint objects"));
     }
-    let mut objects = BTreeMap::new();
-    let mut total = 0usize;
+    let width = match metadata.format.as_str() {
+        "sha1" => 40,
+        "sha256" => 64,
+        _ => return Err(invalid("checkpoint Git format")),
+    };
+    let mut index = BTreeMap::new();
     for _ in 0..count {
-        let kind = match take(&mut file, &mut hash, 1)?[0] {
-            1 => "commit",
-            2 => "tree",
-            3 => "blob",
-            4 => "tag",
-            _ => return Err(invalid("checkpoint object kind")),
-        };
-        let len = take(&mut file, &mut hash, 1)?[0] as usize;
-        if ![40, 64].contains(&len) {
+        let code = file.take(2)?;
+        let kind = usize::from(code[0])
+            .checked_sub(1)
+            .and_then(|position| KINDS.get(position))
+            .ok_or_else(|| invalid("checkpoint object kind"))?;
+        let len = usize::from(code[1]);
+        if len != width {
             return Err(invalid("checkpoint Git ID length"));
         }
-        let id = take(&mut file, &mut hash, len)?;
+        let id = file.take(len)?;
         let id = hex_id(utf8(&id)?)?.to_owned();
-        if objects
+        if index
             .last_key_value()
             .is_some_and(|(prior, _)| prior >= &id)
         {
             return Err(invalid("checkpoint object order/duplicate"));
         }
-        let size = number(&mut file, &mut hash)?;
-        total = total
-            .checked_add(size)
-            .ok_or(BridgeError::Limit("scan checkpoint bytes"))?;
-        if size > limits.max_object_bytes || total > limits.max_total_bytes {
+        let size = file.number()?;
+        if size > limits.max_object_bytes {
             return Err(BridgeError::Limit("scan checkpoint bytes"));
         }
-        let bytes = take(&mut file, &mut hash, size)?;
-        objects.insert(id, (kind.into(), bytes));
+        index.insert(id, (*kind, file.position, size));
+        file.take(size)?;
     }
+    let HashedFile { mut file, hash, .. } = file;
     let mut trailer = [0u8; 32];
     file.read_exact(&mut trailer)?;
     let mut suffix = [0u8; 1];
@@ -208,25 +239,30 @@ fn read(path: &Path, expected: &str, limits: GitBridgeLimits) -> Result<Acquired
     if actual.as_slice() != trailer || format!("sha256:{actual:x}") != expected {
         return Err(invalid("scan checkpoint digest mismatch"));
     }
-    Ok(AcquiredScan {
-        metadata,
-        objects,
-        processes: 0,
-        started,
-    })
+    let file = file.into_inner();
+    Ok((metadata, PinnedObjects { file, index }))
 }
 
-fn take(file: &mut File, hash: &mut Sha256, length: usize) -> Result<Vec<u8>> {
-    let mut bytes = vec![0; length];
-    file.read_exact(&mut bytes)?;
-    hash.update(&bytes);
-    Ok(bytes)
+struct HashedFile {
+    file: BufReader<File>,
+    hash: Sha256,
+    position: u64,
 }
-fn number(file: &mut File, hash: &mut Sha256) -> Result<usize> {
-    let bytes: [u8; 8] = take(file, hash, 8)?
-        .try_into()
-        .map_err(|_| invalid("checkpoint integer framing"))?;
-    usize::try_from(u64::from_be_bytes(bytes)).map_err(invalid)
+impl HashedFile {
+    fn take(&mut self, length: usize) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; length];
+        self.file.read_exact(&mut bytes)?;
+        self.hash.update(&bytes);
+        self.position += length as u64;
+        Ok(bytes)
+    }
+    fn number(&mut self) -> Result<usize> {
+        let bytes: [u8; 8] = self
+            .take(8)?
+            .try_into()
+            .map_err(|_| invalid("checkpoint integer framing"))?;
+        usize::try_from(u64::from_be_bytes(bytes)).map_err(invalid)
+    }
 }
 fn within(path: &Path, directory: &Path) -> bool {
     if cfg!(windows) {

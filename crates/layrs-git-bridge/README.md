@@ -20,7 +20,8 @@ reste disponible via CLI. Voir le [parcours utilisateur](../../docs/native-workf
 
 ```rust,ignore
 let plan = scan_git(source, GitBridgeLimits::default())?;
-// Dry-run : rapport et objets en mémoire, source inchangée.
+// Dry-run : rapport et métadonnées en mémoire, contenus dans un fichier privé
+// temporaire, source inchangée.
 println!("{:?}", plan.report());
 let imported = plan.install(&native_workspace)?;
 let exported = export_workspace(
@@ -164,15 +165,26 @@ une erreur, mais n'est jamais repris implicitement. Pas de garantie de durabilit
 à la coupure électrique ni de plafond OS global de mémoire ; les octets lus,
 objets et en-têtes sont bornés avant leurs allocations.
 
-Limites par défaut : 10 000 commits, 100 000 objets, 100 000 entrées d'arbres,
-profondeur 64, 16 Mio par objet et 64 Mio cumulés. La provenance encodée est elle
-aussi plafonnée. Les subprocessus Git ont une échéance commune de 60 secondes
-pour chaque scan/phase d'écriture d'export ; ce n'est pas une limite OS dure de
-mémoire ni un délai global de la transaction SQLite. Le scan précharge les objets
-via `cat-file --batch`, vérifie chaque taille/type/identité SHA-1 ou SHA-256 puis
-décode les Trees binaires. Les données restent en mémoire dans les plafonds
-déclarés. L'export construit un pack Git v2 sans deltas : SHA1 locaux,
-arbres binaires triés selon l'ordre Git, compression zlib, checksum global.
+Limites par défaut de l'import, chacune sur ce qu'il garde jusqu'à l'écriture de
+son lot unique :
+
+| Limite | Ce qu'elle protège |
+|---|---|
+| 16 Mio par objet Git | mémoire : un seul objet brut est lu à la fois |
+| 256 Mio de commits, tags et Trees ; 4 000 000 d'entrées de Trees ; 100 000 objets natifs | mémoire : les métadonnées converties y restent |
+| 10 000 commits, 64 Mio de provenance | l'Operation unique qui conserve les commits bruts |
+| 4 Gio de contenus | disque : fichier privé supprimé à la fin, ou cache de scan |
+| profondeur 64 | pile |
+
+Le total lu n'a pas d'autre plafond : les objets passent un par un dans un seul
+`git cat-file --batch`, et Layrs vérifie taille, type et identité SHA-1 ou SHA-256.
+Un refus nomme la limite et ne change rien au Store. Les subprocessus Git ont une
+échéance commune de 60 secondes, conversion comprise, pour chaque scan/phase
+d'écriture d'export ; ce n'est pas une limite OS dure de mémoire ni un délai
+global de la transaction SQLite.
+
+L'export, plafonné à 64 Mio cumulés, construit un pack Git v2 sans deltas : SHA1
+locaux, arbres binaires triés selon l'ordre Git, compression zlib, checksum global.
 Un seul `index-pack --stdin --strict` installe les objets ; son checksum est
 comparé au pack préparé avant la publication atomique des références et le
 fsck final. Le pont n'écrit jamais directement dans la base d'objets Git.

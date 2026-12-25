@@ -1,5 +1,4 @@
 use super::*;
-use layrs_store::scm::ScmRepository;
 use layrs_store_local::scm_v1::NativeScmRepository;
 
 fn reviewed_import(temp: &Temp) -> (NativeWorkspace, ImportPlan, ExpectedBridgeState) {
@@ -47,14 +46,14 @@ fn reviewed_import_refuses_changed_target_without_installing_references() {
 fn reviewed_import_prepared_batch_keeps_original_cas_expectations() {
     let temp = Temp::new();
     let (workspace, plan, expected) = reviewed_import(&temp);
-    let result = plan.install_expected_with(&workspace, &expected, |batch| {
+    let result = plan.install_expected_with(&workspace, &expected, |batch, contents| {
         workspace
             .create_marker("raced-after-preparation", "")
             .unwrap();
         NativeScmRepository::new(workspace.store_root())
             .with_store_identity(workspace.store_identity())
             .with_store_id(expected.state().worktree.store_id().clone())
-            .apply_batch(batch)
+            .apply_batch_with_chunks(batch, contents, |id| plan.contents.read(id))
             .map_err(invalid)
     });
     assert!(result.is_err());
@@ -100,7 +99,7 @@ fn prepared_import_refuses_replaced_store_at_same_path() {
     let temp = Temp::new();
     let (workspace, plan, expected) = reviewed_import(&temp);
     let checkout = workspace.checkout_root().unwrap();
-    let result = plan.install_expected_with(&workspace, &expected, |batch| {
+    let result = plan.install_expected_with(&workspace, &expected, |batch, contents| {
         // All paths are inside this fixture. Preserve the original and create a
         // different Store at its old path after the CAS batch has been prepared.
         std::fs::rename(
@@ -113,7 +112,7 @@ fn prepared_import_refuses_replaced_store_at_same_path() {
         let outcome = NativeScmRepository::new(workspace.store_root())
             .with_store_identity(workspace.store_identity())
             .with_store_id(expected.state().worktree.store_id().clone())
-            .apply_batch(batch)
+            .apply_batch_with_chunks(batch, contents, |id| plan.contents.read(id))
             .map_err(invalid);
         assert!(outcome.is_err());
         assert_eq!(

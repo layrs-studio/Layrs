@@ -254,13 +254,15 @@ fn acquisition_keeps_the_binding_validated_before_source_replacement() {
     std::fs::rename(&source, temp.0.join("retained-source")).unwrap();
     std::fs::rename(&replacement, &source).unwrap();
     assert!(
-        import::acquire_with(
-            &bound,
-            &ImportSelection::AllLocalReferences,
-            GitBridgeLimits::default(),
-            &mut |_| true
-        )
-        .is_err()
+        objects::ObjectReader::open(&bound, GitBridgeLimits::default())
+            .and_then(|mut objects| import::acquire(
+                &bound,
+                &mut objects,
+                &ImportSelection::AllLocalReferences,
+                GitBridgeLimits::default(),
+                &mut |_| true
+            ))
+            .is_err()
     );
     // The replacement is valid, so recapturing here would have silently changed
     // the source selected by the caller's earlier outside-source validation.
@@ -428,7 +430,7 @@ fn prepared_import_rechecks_secondary_checkout_and_locator_at_acceptance() {
         let expected = ExpectedBridgeState::capture(&workspace).unwrap();
         let before = state(&workspace);
         let root = workspace.checkout_root().unwrap();
-        let result = plan.install_expected_with(&workspace, &expected, |batch| {
+        let result = plan.install_expected_with(&workspace, &expected, |batch, contents| {
             if replace_directory {
                 let locator = std::fs::read(root.join(".layrs")).unwrap();
                 std::fs::rename(&root, temp.0.join("retained-original-checkout")).unwrap();
@@ -437,7 +439,7 @@ fn prepared_import_rechecks_secondary_checkout_and_locator_at_acceptance() {
             } else {
                 std::fs::write(root.join(".layrs"), b"changed locator").unwrap();
             }
-            expected.apply_batch(&workspace, batch)
+            expected.apply_batch(&workspace, batch, contents, |id| plan.contents.read(id))
         });
         assert!(result.is_err());
         assert_eq!(state(&workspace), before);
@@ -459,7 +461,8 @@ fn import_guard_rechecks_policy_at_commit_and_rolls_back_references() {
     let workspace = NativeWorkspace::initialize(temp.directory("native"), "test").unwrap();
     let expected = ExpectedBridgeState::capture(&workspace).unwrap();
     let before = state(&workspace);
-    let result = plan(&temp, "source").install_expected_with(&workspace, &expected, |batch| {
+    let plan = plan(&temp, "source");
+    let result = plan.install_expected_with(&workspace, &expected, |batch, contents| {
         NativeScmRepository::with_fault_injector(
             workspace.store_root(),
             std::sync::Arc::new(ChangeAuthority(
@@ -469,7 +472,12 @@ fn import_guard_rechecks_policy_at_commit_and_rolls_back_references() {
         .with_store_identity(workspace.store_identity())
         .with_metadata_identity(workspace.metadata_identity())
         .with_store_id(expected.state().worktree.store_id().clone())
-        .apply_batch_guarded(batch, || expected.accept_guard())
+        .apply_batch_with_chunks_guarded(
+            batch,
+            contents,
+            |id| plan.contents.read(id),
+            || expected.accept_guard(),
+        )
         .map_err(invalid)
     });
     assert!(result.is_err());

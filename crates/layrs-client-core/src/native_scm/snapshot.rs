@@ -6,7 +6,7 @@ use layrs_core::scm::{
 use layrs_store::scm::CanonicalObject;
 use std::collections::BTreeMap;
 mod spool;
-pub(crate) use spool::SnapshotChunkSpool;
+pub use spool::SnapshotChunkSpool;
 
 const CHUNK_BYTES: usize = 64 * 1024;
 

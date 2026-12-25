@@ -1,5 +1,6 @@
 use super::*;
 use layrs_client_core::native_scm::NativeWorkspace;
+use layrs_store_local::scm_v1::{FsckOptions, fsck_existing};
 use std::path::PathBuf;
 
 struct Temp(PathBuf);
@@ -733,6 +734,48 @@ fn snapshot_export_is_explicitly_parentless_and_budgets_reject_work() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn an_import_streams_contents_larger_than_what_it_keeps_in_memory() {
+    let temp = Temp::new();
+    let source = temp.directory("source");
+    let git = bare(&source);
+    let mut head: Option<String> = None;
+    for byte in 0..4 {
+        let root = tree(&git, &[(b"file", &[byte; 40_000], "100644")]);
+        let parents: Vec<_> = head.iter().map(String::as_str).collect();
+        head = Some(commit(&git, &root, &parents, "forty thousand bytes"));
+    }
+    reference(&git, "refs/heads/main", &head.unwrap());
+    let limits = GitBridgeLimits {
+        max_total_bytes: 64 * 1024,
+        ..GitBridgeLimits::default()
+    };
+    let direct = scan_git(&source, limits).unwrap();
+    let scan = prepare_git_scan_checkpoint(
+        &source,
+        temp.0.join("scan"),
+        &ImportSelection::AllLocalReferences,
+        limits,
+        &mut |_| true,
+    )
+    .unwrap();
+    let resumed =
+        resume_git_scan_checkpoint(&scan.path, &scan.digest, limits, &mut |_| true).unwrap();
+    assert_eq!(resumed.report().import_id, direct.report().import_id);
+    for (name, plan) in [("direct", direct), ("resumed", resumed)] {
+        let native = NativeWorkspace::initialize(temp.directory(name), name).unwrap();
+        plan.install(&native).unwrap();
+        let report = fsck_existing(native.store_root(), FsckOptions::default()).unwrap();
+        assert!(report.is_clean(), "{:?}", report.findings);
+    }
+    let bounded = GitBridgeLimits {
+        max_content_bytes: 100_000,
+        ..limits
+    };
+    let refused = scan_git(&source, bounded).err().unwrap().to_string();
+    assert!(refused.contains("--ref"), "{refused}");
 }
 
 #[test]

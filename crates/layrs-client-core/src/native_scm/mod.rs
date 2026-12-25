@@ -116,7 +116,7 @@ pub use prepare::{
 pub use projection::warm_step_projections;
 pub use projection_offline_commands::{execute_projection_offline, ProjectionOfflineAction};
 pub use selection::ResolvedStep;
-pub use snapshot::{PreparedSnapshot, SnapshotBuilder, SnapshotLimits};
+pub use snapshot::{PreparedSnapshot, SnapshotBuilder, SnapshotChunkSpool, SnapshotLimits};
 pub use workspace::{NativeWorkspace, WorkspaceState};
 
 use std::fmt;
