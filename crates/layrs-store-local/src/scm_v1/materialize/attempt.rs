@@ -3,6 +3,7 @@
 //! originals it replaces (`old-N`). Only a holder of the Worktree's checkout
 //! lock creates or removes them.
 use super::*;
+use layrs_store::scm::FileAvailability;
 
 /// One try at applying a batch to a checkout. A failed one keeps its journal
 /// and its backups, so the next has another number and another folder.
@@ -125,20 +126,7 @@ impl AttemptFolder {
     /// journal names: no sweep will come for it.
     pub fn purge(self, durable: bool) {
         for (name, seal) in &self.sealed {
-            // On Windows the check holds the file against writers: an open that
-            // refuses any existing write handle fails while another process
-            // still holds one, and the original is then kept.
-            #[cfg(windows)]
-            let checked = self
-                .folder
-                .open_immutable_file(name.as_ref())
-                .map(PinnedLeaf::File);
-            #[cfg(not(windows))]
-            let checked = self.folder.open_leaf(name.as_ref());
-            let untouched = checked.is_ok_and(|leaf| LeafStamp::of(&leaf).as_ref() == Some(seal));
-            if untouched {
-                let _ = self.folder.unlink_file(name.as_ref());
-            }
+            let _ = unlink_untouched(&self.folder, name.as_ref(), seal);
         }
         drop(self.folder);
         discard(&self.backups, self.name.as_ref());
@@ -146,6 +134,27 @@ impl AttemptFolder {
             let _ = self.backups.sync();
         }
     }
+}
+
+/// Removes the original `name` if it is still the one stamped `seal`.
+fn unlink_untouched(
+    folder: &PinnedDirectory,
+    name: &std::ffi::OsStr,
+    seal: &LeafStamp,
+) -> io::Result<()> {
+    // On Windows the check holds the file against writers: an open that refuses
+    // any existing write handle fails while another process still holds one, and
+    // the original is then kept.
+    #[cfg(windows)]
+    let checked = folder.open_immutable_file(name).map(PinnedLeaf::File)?;
+    #[cfg(not(windows))]
+    let checked = folder.open_leaf(name)?;
+    let untouched = LeafStamp::of(&checked).as_ref() == Some(seal);
+    drop(checked);
+    if untouched {
+        folder.unlink_file(name)?;
+    }
+    Ok(())
 }
 
 /// Removes an attempt folder that holds only staged files. Any other entry may
@@ -199,9 +208,10 @@ fn sweep(
     }
 }
 
-/// Removes the originals of an attempt folder whose content the Store holds. An
-/// edit made between the check of a direct write and its move is in no Step:
-/// it stays, and so does the folder.
+/// Removes the originals of an attempt folder whose content the Store holds,
+/// read whole there: a damaged File leaves the original as its only copy. An
+/// edit made between the check of a direct write and its move is in no Step. It
+/// stays, and so does the folder.
 fn remove_stored_originals(
     store: &BoundStore<'_>,
     backups: &PinnedDirectory,
@@ -222,13 +232,14 @@ fn remove_stored_originals(
     let reader = NativeScmReader::new(&session).map_err(error)?;
     for name in originals {
         let leaf = folder.open_leaf(&name)?;
-        let Some(file) = leaf.regular_file() else {
+        let (Some(file), Some(seal)) = (leaf.regular_file(), LeafStamp::of(&leaf)) else {
             continue;
         };
         let content = leaves::read_file_id(file.file(), &mut || Ok(()))?;
-        if reader.file_present_metadata(&content).map_err(error)? {
-            drop(leaf);
-            folder.unlink_file(&name)?;
+        let held = reader.file_availability(&content);
+        drop(leaf);
+        if matches!(held, Ok(FileAvailability::Present(_))) {
+            unlink_untouched(&folder, &name, &seal)?;
         }
     }
     Ok(())

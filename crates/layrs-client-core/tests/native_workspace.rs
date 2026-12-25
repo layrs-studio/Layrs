@@ -434,6 +434,34 @@ fn a_swept_folder_keeps_only_the_originals_no_step_holds() {
     }
 }
 
+/// The index still names the File; its bytes in the Store are damaged.
+#[test]
+fn a_swept_folder_keeps_the_last_sound_copy_of_a_file() {
+    let checkout = Checkout::new();
+    let workspace = checkout.init();
+    let marker = workspace.create_marker("initial", "").unwrap();
+    fs::write(checkout.0.join("hello"), b"saved work").unwrap();
+    workspace.capture().unwrap();
+    assert!(workspace
+        .restore_step_with_faults(marker.target_step_id(), None, &StopAfterStaging)
+        .is_err());
+    let original = workspace
+        .store_root()
+        .join("metadata/repair-backups")
+        .join(&attempts(&workspace)[0])
+        .join("old-0");
+    fs::write(&original, b"saved work").unwrap();
+    let saved = Chunk::whole(b"saved work".to_vec()).unwrap();
+    stored_object(
+        workspace.store_root(),
+        &StoreObjectId::ChunkRaw(saved.id().clone()),
+    )
+    .flip_stored_byte()
+    .unwrap();
+    workspace.recover().unwrap();
+    assert_eq!(fs::read(original).unwrap(), b"saved work");
+}
+
 struct StopAfterStaging;
 impl scm_v1::materialize::MaterializationFaults for StopAfterStaging {
     fn check(&self, point: scm_v1::materialize::MaterializationPoint) -> std::io::Result<()> {
