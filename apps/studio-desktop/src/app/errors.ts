@@ -49,8 +49,8 @@ export function explainError(cause: unknown, context: ErrorContext = "local"): E
       "Votre accès est limité à certains fichiers.",
       "Le clonage et la réception complète sont indisponibles avec ces droits. Récupérez le projet en accès limité ou consultez les fichiers autorisés depuis Équipe. Vos fichiers locaux sont conservés.",
     );
-  if (/projection_dirty|capture or preserve edits/.test(detail))
-    return make("Capturez vos modifications avant ce transfert annulable.", "Aucun fichier n’a été envoyé ni remplacé.");
+  if (detail.includes("checkout has edits"))
+    return make("Des modifications locales empêchent cette opération.", "Capturez-les ou terminez la fusion en cours, puis recommencez. Aucun fichier n’a été remplacé.");
   if (detail.includes("remote_transport_failed"))
     return make(
       publication ? "La publication n’a pas été confirmée." : "Le serveur n’a pas répondu.",
@@ -69,14 +69,17 @@ export function explainError(cause: unknown, context: ErrorContext = "local"): E
       "Une sauvegarde locale de ce projet est illisible.",
       "Rien n’a été reçu ni modifié. Ouvrez le diagnostic ; s’il signale un dommage, récupérez de nouveau le projet dans un autre dossier et copiez-y vos fichiers non publiés.",
     );
+  // A server operation gives the text of a local failure, without its code.
+  if (/stale_capture_base|changed during capture/.test(detail))
+    return make("Le dossier a changé pendant la capture.", "Rien n’a été enregistré. Recommencez ; vos fichiers sont conservés.");
   if (/stale|cas_mismatch|changed since|projection_stale/i.test(detail))
     return make(
       "Le projet a changé depuis l’aperçu.",
       "Rien n’a été appliqué. Actualisez l’aperçu avant d’appliquer ; votre travail est conservé.",
     );
-  if (detail.includes("worktree_needs_repair"))
+  if (/worktree_needs_repair|has an interrupted write/.test(detail))
     return make("Une écriture a été interrompue.", "Vos sauvegardes sont conservées. Ouvrez le diagnostic pour reprendre l’opération.");
-  if (detail.includes("operation_integration_required"))
+  if (/operation_integration_required|integrate concurrent Operations/.test(detail))
     return make(
       "Des opérations concurrentes doivent d’abord être réunies.",
       "Recevez ou fusionnez les têtes concurrentes, puis capturez à nouveau. Vos fichiers ne sont pas modifiés.",

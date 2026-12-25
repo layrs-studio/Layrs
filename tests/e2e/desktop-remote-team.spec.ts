@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { hash, installWorkStub, projectPath, remoteActions } from "./fixtures/desktopRendererStub";
 
@@ -104,6 +105,23 @@ test("reading the organisation teams does not wait for a publication in progress
   await expect(page.getByRole("region", { name: "Transfert en cours" })).toBeVisible();
   await page.evaluate((hash) => { window.location.hash = hash; }, projectPath("team/teams").slice(2));
   await expect.poll(() => page.evaluate(() => window.__layrsDispatched)).toContain("administration:listOrganisationTeams");
+});
+
+test("a local failure met by a server operation keeps its explanation", async ({ page }) => {
+  const engine = ["mod.rs", "remote/source.rs"].map((file) => readFileSync(`crates/layrs-client-core/src/native_scm/${file}`, "utf8")).join("\n");
+  const failures = [
+    ["checkout has edits; capture, resolve or preserve them first", "Des modifications locales empêchent cette opération."],
+    ["Worktree or repository changed during capture; read a new base and recapture", "Le dossier a changé pendant la capture."],
+    ["Worktree has an interrupted write; run layrs recover before continuing", "Une écriture a été interrompue."],
+    ["integrate concurrent Operations or Layer heads before capture", "Des opérations concurrentes doivent d’abord être réunies."],
+  ];
+  for (const [text] of failures) expect(engine).toContain(`"${text}"`);
+  await page.goto(projectPath("sync"));
+  const titles = await page.evaluate(async (texts) => {
+    const { explainError } = await import("/src/app/errors.ts");
+    return texts.map((text) => explainError(`native_local_error: ${text}`, "publish").title);
+  }, failures.map(([text]) => text));
+  expect(titles).toEqual(failures.map(([, title]) => title));
 });
 
 test("a lost policy response stays uncertain for the exact native intent after reopening", async ({ page }) => {
