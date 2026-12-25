@@ -531,7 +531,7 @@ fn a_resolution_is_bounded_by_the_conflict_and_proposes_no_folder_it_leaves_alon
         false,
     );
     objects.trees.insert(folder.id().clone(), folder);
-    let mut version = |objects: &mut MergeObjects, bytes: &[u8], parents: &[StepId]| {
+    let version = |objects: &mut MergeObjects, bytes: &[u8], parents: &[StepId]| {
         let code = file(objects, "code.ts", bytes);
         step(objects, vec![code, kept.clone()], parents)
     };

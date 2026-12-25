@@ -569,8 +569,10 @@ fn history_filter(
     })
 }
 
+type Recovery = fn(RecoveryBinding) -> ProjectionAction;
+
 /// The recoveries of an interrupted partial checkout, by command name.
-const PARTIAL_RECOVERIES: [(&str, fn(RecoveryBinding) -> ProjectionAction); 5] = [
+const PARTIAL_RECOVERIES: [(&str, Recovery); 5] = [
     ("resume-installation", |expected| {
         ProjectionAction::ResumeInstallation { expected }
     }),
