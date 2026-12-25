@@ -1,11 +1,14 @@
 //! Native immutable-tree planning. All proposed objects are returned in memory;
 //! acceptance, authorization, recovery journaling and Worktree writes are external.
 
-use crate::reconciliation::{self, FailureAction, FileMergeOutcome, FileMergePolicy, NativeLens};
+use crate::reconciliation::{
+    self, FailureAction, FileMergeOutcome, FileMergePlan, FileMergePolicy, NativeLens,
+};
+use crate::wasm_host::{self, EnforcedProfile, WasmHost};
 use layrs_core::scm::*;
 use layrs_graph::scm::Ancestry;
 use layrs_lens_sdk::{
-    LensReconcileLabelsContract, LensReconcileRequest, LensReconcileResult,
+    LensPin, LensReconcileLabelsContract, LensReconcileRequest, LensReconcileResult,
     LensReconcileSideContract,
 };
 use serde::Serialize;
@@ -27,7 +30,7 @@ mod replay;
 mod resolution;
 mod semantic_blocks;
 mod structural;
-pub use receipt::{ReceiptContext, ReceiptHostAttestation};
+pub use receipt::ReceiptContext;
 pub use replay::plan_replay;
 pub use resolution::{ConflictChoices, ConflictReplacement, resolve_conflicts};
 pub use semantic_blocks::ConflictBlockResolution;
@@ -152,14 +155,11 @@ pub struct GraphMergePlan {
     pub(crate) executions: Vec<PendingExecution>,
     pub(crate) file_policy: FileMergePolicy,
     pub(crate) limits: GraphMergeLimits,
-    pub(crate) semantic_execution: bool,
-    pub(crate) enforced_host: Option<Value>,
+    /// The host of the Lens calls; none when no Lens may be called.
+    pub(crate) enforced_host: Option<EnforcedProfile>,
 }
 
 impl GraphMergePlan {
-    pub fn limits(&self) -> GraphMergeLimits {
-        self.limits
-    }
     /// Canonical objects to install alongside the pre-existing immutable input
     /// closure. This transport-neutral bundle is not an acceptance transaction.
     pub fn installation_bundle(&self) -> MergeResult<InstallationBundle> {
@@ -206,12 +206,6 @@ impl GraphMergePlan {
     pub fn merge_bases(&self) -> &[StepId] {
         &self.merge_bases
     }
-    pub fn trees(&self) -> &BTreeMap<TreeId, Tree> {
-        &self.trees
-    }
-    pub fn files(&self) -> &BTreeMap<FileId, Vec<u8>> {
-        &self.files
-    }
     pub fn conflicts(&self) -> &BTreeMap<ConflictId, PlannedConflict> {
         &self.conflicts
     }
@@ -228,10 +222,7 @@ pub struct InstallationBundle {
 }
 
 impl InstallationBundle {
-    pub fn canonical_bytes(&self) -> MergeResult<Vec<u8>> {
-        canonical_json(self).map_err(invalid)
-    }
-    /// The length of `canonical_bytes`, which only orders the same tokens.
+    /// The length of its canonical JSON, which only orders the same tokens.
     pub(crate) fn canonical_len(&self) -> MergeResult<usize> {
         struct Length(usize);
         impl std::io::Write for Length {
@@ -252,7 +243,7 @@ impl InstallationBundle {
 #[derive(Debug, Clone)]
 pub(crate) struct PendingExecution {
     path: RepoPath,
-    pin: layrs_lens_sdk::LensPin,
+    pin: LensPin,
     implementation_digest: String,
     term_roles: Vec<layrs_sync::v3::TermRole>,
     conflict: Option<ConflictId>,
@@ -263,58 +254,90 @@ pub(crate) struct PendingExecution {
 pub enum MergeMode<'a> {
     /// No Lens is invoked, including for text.
     Structural,
-    /// In-process Lens engine, never eligible for a semantic receipt.
-    Native,
-    /// Every semantic call runs in this capability-constrained host; its
-    /// profile enters the plan, which exists only if all calls succeeded.
-    Sandboxed(&'a crate::wasm_host::WasmHost),
+    /// Every Lens call runs in this capability-constrained host; its profile
+    /// enters the plan, which exists only if all calls succeeded.
+    Sandboxed(&'a WasmHost),
 }
 
+/// What runs the Lens calls of a plan.
 trait FileExecutor: Sync {
-    fn pin(&self, lens: NativeLens) -> layrs_lens_sdk::LensPin;
-    fn allows_native(&self) -> bool {
-        true
-    }
-    fn package_for(&self, _path: &str) -> Option<layrs_lens_sdk::LensPin> {
-        None
-    }
-    fn implementation_digest(&self, pin: &layrs_lens_sdk::LensPin) -> Option<String> {
-        Some(pin.digest.clone())
-    }
+    /// The constraints it runs under, which a receipt records.
+    fn profile(&self) -> Option<EnforcedProfile>;
+    /// The Lens for files of that name, if any.
+    fn lens_for(&self, path: &str) -> Option<LensPin>;
+    fn implementation_digest(&self, pin: &LensPin) -> Option<String>;
     /// Calls that may run at once.
-    fn workers(&self) -> usize {
-        ahead::workers()
-    }
+    fn workers(&self) -> usize;
     /// Fails early once `cancelled` is set.
     fn reconcile(
         &self,
         request: &LensReconcileRequest,
         policy: FileMergePolicy,
         cancelled: &AtomicBool,
-    ) -> MergeResult<reconciliation::FileMergePlan>;
+    ) -> MergeResult<FileMergePlan>;
 }
-impl FileExecutor for crate::wasm_host::WasmHost {
-    fn pin(&self, lens: NativeLens) -> layrs_lens_sdk::LensPin {
-        crate::wasm_host::manifest(lens).pin().unwrap()
+impl FileExecutor for WasmHost {
+    fn profile(&self) -> Option<EnforcedProfile> {
+        Some(WasmHost::profile(self))
     }
-    fn allows_native(&self) -> bool {
-        crate::wasm_host::WasmHost::allows_native(self)
+    fn lens_for(&self, path: &str) -> Option<LensPin> {
+        if let Some(package) = self.selected_package(path) {
+            return package.pin();
+        }
+        let lens = native_lens_for(path).filter(|_| self.allows_native())?;
+        wasm_host::manifest(lens).pin()
     }
-    fn package_for(&self, path: &str) -> Option<layrs_lens_sdk::LensPin> {
-        self.selected_package(path)
-            .and_then(|manifest| manifest.pin())
+    fn implementation_digest(&self, pin: &LensPin) -> Option<String> {
+        WasmHost::implementation_digest(self, pin).map(str::to_owned)
     }
-    fn implementation_digest(&self, pin: &layrs_lens_sdk::LensPin) -> Option<String> {
-        crate::wasm_host::WasmHost::implementation_digest(self, pin).map(str::to_owned)
+    fn workers(&self) -> usize {
+        ahead::workers()
     }
     fn reconcile(
         &self,
         request: &LensReconcileRequest,
         policy: FileMergePolicy,
         cancelled: &AtomicBool,
-    ) -> MergeResult<reconciliation::FileMergePlan> {
-        self.reconcile_unless(request, policy, cancelled)
-            .map_err(invalid)
+    ) -> MergeResult<FileMergePlan> {
+        WasmHost::reconcile(self, request, policy, cancelled).map_err(invalid)
+    }
+}
+
+/// The built-in Lenses in this process, for a rewrite: it leaves no receipt.
+struct InProcess;
+impl FileExecutor for InProcess {
+    fn profile(&self) -> Option<EnforcedProfile> {
+        None
+    }
+    fn lens_for(&self, path: &str) -> Option<LensPin> {
+        reconciliation::native_manifest(native_lens_for(path)?).pin()
+    }
+    fn implementation_digest(&self, pin: &LensPin) -> Option<String> {
+        Some(pin.digest.clone())
+    }
+    fn workers(&self) -> usize {
+        1
+    }
+    fn reconcile(
+        &self,
+        request: &LensReconcileRequest,
+        policy: FileMergePolicy,
+        _: &AtomicBool,
+    ) -> MergeResult<FileMergePlan> {
+        reconciliation::reconcile_file(request, policy)
+            .map_err(|error| invalid(format!("{error:?}")))
+    }
+}
+
+/// The built-in Lens for files of that name, if any.
+fn native_lens_for(path: &str) -> Option<NativeLens> {
+    let extension = path.rsplit('.').next().unwrap_or("");
+    if layrs_lens_code::code_extensions().contains(&extension) {
+        Some(NativeLens::Code)
+    } else if ["txt", "md", "markdown", "rst", "log"].contains(&extension) {
+        Some(NativeLens::Text)
+    } else {
+        None
     }
 }
 
@@ -330,45 +353,18 @@ pub fn plan_graph_merge(
     limits: GraphMergeLimits,
     mode: MergeMode<'_>,
 ) -> MergeResult<GraphMergePlan> {
-    let engine = match mode {
-        MergeMode::Structural => Engine {
-            semantic: false,
-            ..Engine::default()
-        },
-        MergeMode::Native => Engine::default(),
-        MergeMode::Sandboxed(host) => Engine {
-            executor: Some(host),
-            host: Some(serde_json::to_value(host.profile()).map_err(invalid)?),
-            ..Engine::default()
-        },
+    let executor = match mode {
+        MergeMode::Structural => None,
+        MergeMode::Sandboxed(host) => Some(host as &dyn FileExecutor),
     };
     plan_with(
-        engine,
+        executor,
         objects,
         source,
         [source_heads, target_heads],
         file_policy,
         limits,
     )
-}
-
-/// What reconciles the files changed on both sides: the Lens engine of this
-/// process unless told otherwise.
-struct Engine<'a> {
-    /// Whether any Lens is called.
-    semantic: bool,
-    executor: Option<&'a dyn FileExecutor>,
-    /// The profile of a constrained host, for the plan.
-    host: Option<Value>,
-}
-impl Default for Engine<'_> {
-    fn default() -> Self {
-        Self {
-            semantic: true,
-            executor: None,
-            host: None,
-        }
-    }
 }
 
 /// The File content of `objects`, with their Steps checked and charged.
@@ -391,7 +387,7 @@ fn checked_input<'a>(
 }
 
 fn plan_with(
-    engine: Engine<'_>,
+    executor: Option<&dyn FileExecutor>,
     objects: &MergeObjects,
     source: Option<&dyn MergeFileSource>,
     [source_heads, target_heads]: [&[StepId]; 2],
@@ -439,7 +435,6 @@ fn plan_with(
     }
     let empty = Tree::new(vec![]).map_err(invalid)?;
     let placeholder = Step::new(heads.clone(), empty.id().clone()).map_err(invalid)?;
-    let executor = engine.executor;
     let plan = GraphMergePlan {
         source_heads: sources,
         target_heads: targets,
@@ -451,8 +446,7 @@ fn plan_with(
         executions: vec![],
         file_policy,
         limits,
-        semantic_execution: engine.semantic,
-        enforced_host: engine.host,
+        enforced_host: executor.and_then(FileExecutor::profile),
     };
     let mut planner = Planner::new(objects, &files, executor, plan);
     planner.install_renames(&bases, &heads)?;
@@ -848,9 +842,7 @@ impl<'a> Planner<'a> {
             )));
         }
         let execution = match (bases, sides) {
-            ([base], [a, b]) if self.plan.semantic_execution => {
-                self.reconcile(path, [base, a, b])?
-            }
+            ([base], [a, b]) => self.reconcile(path, [base, a, b])?,
             _ => None,
         };
         if let Some(bytes) = execution.as_ref().and_then(LensCall::merged) {
@@ -875,17 +867,16 @@ impl<'a> Planner<'a> {
     /// it.
     fn reconcile(&mut self, path: &str, terms: [&TermEntry; 3]) -> MergeResult<Option<LensCall>> {
         let files = terms.map(|(_, entry)| entry.as_ref().and_then(|e| e.target().file_id()));
-        let [Some(base), Some(a), Some(b)] = files else {
+        let (Some(executor), [Some(base), Some(a), Some(b)]) = (self.executor, files) else {
             return Ok(None);
         };
         let Some(request) = self.lens_call(path, [base, a, b], [&terms[1].0, &terms[2].0])? else {
             return Ok(None);
         };
         let pin = request.lens.clone();
-        let implementation_digest = self
-            .executor
-            .and_then(|executor| executor.implementation_digest(&pin))
-            .unwrap_or_else(|| pin.digest.clone());
+        let implementation_digest = executor
+            .implementation_digest(&pin)
+            .ok_or_else(|| invalid("the host has no implementation of this Lens"))?;
         // Only a content leaf changed on several sides reaches here; content of
         // Files unchanged by a side is never read.
         let content =
@@ -894,13 +885,9 @@ impl<'a> Planner<'a> {
         let ahead = self.ahead.as_mut();
         let started = ahead.and_then(|ahead| ahead.take(&request, self.files));
         let policy = self.plan.file_policy;
-        let plan = match (started, self.executor) {
-            (Some(plan), _) => plan,
-            (None, Some(executor)) => {
-                executor.reconcile(&request, policy, &AtomicBool::new(false))?
-            }
-            (None, None) => reconciliation::reconcile_file(&request, policy)
-                .map_err(|error| invalid(format!("{error:?}")))?,
+        let plan = match started {
+            Some(plan) => plan,
+            None => executor.reconcile(&request, policy, &AtomicBool::new(false))?,
         };
         Ok(Some(LensCall {
             pin,
@@ -959,7 +946,7 @@ impl<'a> Planner<'a> {
         contents: [&FileId; 3],
         sides: [&StepId; 2],
     ) -> MergeResult<Option<LensReconcileRequest>> {
-        let Some(pin) = self.lens_for(path) else {
+        let Some(pin) = self.executor.and_then(|executor| executor.lens_for(path)) else {
             return Ok(None);
         };
         let request = lens_request(pin, path, sides);
@@ -975,28 +962,6 @@ impl<'a> Planner<'a> {
             }
         }
         Ok(Some(request))
-    }
-    /// The Lens for files of that name, if any.
-    fn lens_for(&self, path: &str) -> Option<layrs_lens_sdk::LensPin> {
-        if let Some(pin) = self.executor.and_then(|e| e.package_for(path)) {
-            return Some(pin);
-        }
-        let ext = path.rsplit('.').next().unwrap_or("");
-        let lens = if layrs_lens_code::code_extensions().contains(&ext) {
-            NativeLens::Code
-        } else if ["txt", "md", "markdown", "rst", "log"].contains(&ext) {
-            NativeLens::Text
-        } else {
-            return None;
-        };
-        match self.executor {
-            Some(executor) => executor.allows_native().then(|| executor.pin(lens)),
-            None => Some(
-                reconciliation::native_manifest(lens)
-                    .pin()
-                    .expect("native pin"),
-            ),
-        }
     }
     fn record_execution(
         &mut self,
@@ -1040,7 +1005,7 @@ impl<'a> Planner<'a> {
 
 /// One Lens call of the plan. No `result` when its file is kept whole.
 struct LensCall {
-    pin: layrs_lens_sdk::LensPin,
+    pin: LensPin,
     implementation_digest: String,
     result: Option<LensReconcileResult>,
 }
@@ -1059,11 +1024,7 @@ fn merged_mode(terms: [&TermEntry; 3]) -> bool {
     if b == base { a } else { b }
 }
 
-fn lens_request(
-    pin: layrs_lens_sdk::LensPin,
-    path: &str,
-    sides: [&StepId; 2],
-) -> LensReconcileRequest {
+fn lens_request(pin: LensPin, path: &str, sides: [&StepId; 2]) -> LensReconcileRequest {
     LensReconcileRequest::new(
         pin,
         path,

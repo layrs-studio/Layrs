@@ -309,7 +309,8 @@ pub(super) fn combined(server: &Endpoint, root: &Path) {
     .unwrap();
     assert!(plan.conflicts().is_empty());
     assert_eq!(plan.merge_bases(), std::slice::from_ref(seed.id()));
-    for tree in plan.trees().values() {
+    let bundle = plan.installation_bundle().unwrap();
+    for tree in &bundle.trees {
         fixture.upload(
             ObjectKind::Tree,
             tree.id().as_str(),
@@ -317,7 +318,7 @@ pub(super) fn combined(server: &Endpoint, root: &Path) {
         );
     }
     assert!(
-        plan.files().is_empty(),
+        bundle.file_manifests.is_empty(),
         "disjoint additions must preserve original FileIds"
     );
     let combined = plan.step();

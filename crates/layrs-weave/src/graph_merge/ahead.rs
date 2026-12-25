@@ -8,7 +8,6 @@
 //! planner makes its calls itself: the plan, the charges and the first error are
 //! always those of the walk alone.
 use super::*;
-use reconciliation::FileMergePlan;
 use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex, PoisonError,

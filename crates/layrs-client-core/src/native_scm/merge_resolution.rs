@@ -117,7 +117,7 @@ impl NativeWorkspace {
             OperationKind::ResolveConflict,
             "Resolve canonical conflicts",
         )?;
-        let mut canonical = preview.canonical_objects()?;
+        let mut canonical = bundle_objects(preview.bundle.clone())?;
         canonical.push(CanonicalObject::RepositoryView(view.clone()));
         // Only new objects, and no second form of a File the Space already
         // holds: a resolution taking one side rebuilds that side's File.

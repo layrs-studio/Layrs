@@ -3,7 +3,7 @@ use layrs_lens_sdk::{
     LensReconcileLabelsContract, LensReconcileRequest, LensReconcileSideContract as Side,
     sha256_digest,
 };
-use layrs_weave::{reconciliation::*, worker::*};
+use layrs_weave::reconciliation::*;
 use std::path::Path;
 fn request() -> LensReconcileRequest {
     let side = |bytes: &[u8]| Side::present(bytes, Some(sha256_digest(bytes)));
@@ -28,24 +28,6 @@ fn policy() -> FileMergePolicy {
     }
 }
 #[test]
-fn real_worker_matches_pure_engine_with_exact_pins_but_never_attests_ambient_isolation() {
-    let executable = Path::new(env!("CARGO_BIN_EXE_layrs-lens-worker"));
-    let input = request();
-    let first = reconcile_in_worker(executable, &input, policy(), WorkerLimits::default()).unwrap();
-    let second =
-        reconcile_in_worker(executable, &input, policy(), WorkerLimits::default()).unwrap();
-    assert_eq!(first.plan, reconcile_file(&input, policy()).unwrap());
-    assert_eq!(first.plan, second.plan);
-    assert!(!first.eligible_for_semantic_receipt());
-    let mut invalid = input;
-    invalid.lens.digest = format!("sha256:{}", "0".repeat(64));
-    assert!(matches!(
-        reconcile_in_worker(executable, &invalid, policy(), WorkerLimits::default()),
-        Err(WorkerError::Reconciliation(FileMergeError::PinMismatch))
-    ));
-}
-
-#[test]
 fn real_process_wasm_host_matches_pure_output_and_checks_pinned_worker() {
     use layrs_weave::wasm_host::{self, SandboxLimits, WasmHost};
     let executable = Path::new(env!("CARGO_BIN_EXE_layrs-lens-worker"));
@@ -62,7 +44,9 @@ fn real_process_wasm_host_matches_pure_output_and_checks_pinned_worker() {
     let mut input = request();
     let expected = reconcile_file(&input, policy()).unwrap();
     input.lens = wasm_host::manifest(NativeLens::Code).pin().unwrap();
-    let result = host.reconcile(&input, policy()).unwrap();
+    let result = host
+        .reconcile(&input, policy(), &Default::default())
+        .unwrap();
     assert_eq!(result.outcome, expected.outcome);
     assert_eq!(result.request, input);
 }
@@ -96,7 +80,9 @@ fn installed_builtin_packet_uses_project_pin_and_separate_module_digest() {
     let mut input = request();
     let expected = reconcile_file(&input, policy()).unwrap();
     input.lens = pin;
-    let result = host.reconcile(&input, policy()).unwrap();
+    let result = host
+        .reconcile(&input, policy(), &Default::default())
+        .unwrap();
     assert_eq!(result.request, input);
     assert_eq!(result.outcome, expected.outcome);
     let mut changed = manifest;
@@ -160,7 +146,9 @@ fn linux_pinned_worker_survives_replacement_and_rejects_symlink_paths() {
     let expected = reconcile_file(&input, policy()).unwrap();
     input.lens = wasm_host::manifest(NativeLens::Code).pin().unwrap();
     assert_eq!(
-        host.reconcile(&input, policy()).unwrap().outcome,
+        host.reconcile(&input, policy(), &Default::default())
+            .unwrap()
+            .outcome,
         expected.outcome
     );
 }

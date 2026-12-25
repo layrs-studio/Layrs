@@ -196,8 +196,6 @@ pub struct WasmHost {
     profile: EnforcedProfile,
     packages: BTreeMap<String, PackageModule>,
     catalogue: BTreeMap<String, LensManifest>,
-    associations: BTreeMap<String, String>,
-    project_selection: bool,
 }
 impl WasmHost {
     /// Expected digest is a trusted deployment input. Do not accept executable
@@ -216,23 +214,12 @@ impl WasmHost {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             let (executable, image) = worker::linux::pin_image(executable, expected_worker_digest)?;
-            Ok(Self {
+            Ok(Self::pinned(
                 executable,
-                _pinned: vec![image],
-                profile: EnforcedProfile {
-                    module_digest: module_digest(),
-                    worker_digest: expected_worker_digest.into(),
-                    limits,
-                    packages: vec![],
-                    catalogue_pins: vec![],
-                    associations: BTreeMap::new(),
-                    project_selection: false,
-                },
-                packages: BTreeMap::new(),
-                catalogue: BTreeMap::new(),
-                associations: BTreeMap::new(),
-                project_selection: false,
-            })
+                vec![image],
+                expected_worker_digest,
+                limits,
+            ))
         }
         #[cfg(windows)]
         {
@@ -279,23 +266,31 @@ impl WasmHost {
             if digest != expected_worker_digest {
                 return Err(protocol("worker image digest mismatch"));
             }
-            Ok(Self {
-                executable,
-                _pinned: pinned,
-                profile: EnforcedProfile {
-                    module_digest: module_digest(),
-                    worker_digest: digest,
-                    limits,
-                    packages: vec![],
-                    catalogue_pins: vec![],
-                    associations: BTreeMap::new(),
-                    project_selection: false,
-                },
-                packages: BTreeMap::new(),
-                catalogue: BTreeMap::new(),
+            Ok(Self::pinned(executable, pinned, &digest, limits))
+        }
+    }
+    /// A host of the built-in Lenses alone, whose worker `pinned` holds.
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+    fn pinned(
+        executable: PathBuf,
+        pinned: Vec<File>,
+        worker_digest: &str,
+        limits: SandboxLimits,
+    ) -> Self {
+        Self {
+            executable,
+            _pinned: pinned,
+            profile: EnforcedProfile {
+                module_digest: module_digest(),
+                worker_digest: worker_digest.into(),
+                limits,
+                packages: vec![],
+                catalogue_pins: vec![],
                 associations: BTreeMap::new(),
                 project_selection: false,
-            })
+            },
+            packages: BTreeMap::new(),
+            catalogue: BTreeMap::new(),
         }
     }
     pub(crate) fn profile(&self) -> EnforcedProfile {
@@ -441,28 +436,27 @@ impl WasmHost {
             return Err(protocol("package does not support assigned extension"));
         }
         if self
+            .profile
             .associations
             .insert(extension.into(), lens_id.into())
             .is_some()
         {
             return Err(protocol("duplicate package extension"));
         }
-        self.profile.associations = self.associations.clone();
         Ok(self)
     }
 
     pub fn restrict_to_project(mut self) -> Self {
-        self.project_selection = true;
         self.profile.project_selection = true;
         self
     }
 
     pub(crate) fn allows_native(&self) -> bool {
-        !self.project_selection
+        !self.profile.project_selection
     }
 
     pub(crate) fn selected_package(&self, path: &str) -> Option<&LensManifest> {
-        let lens_id = project_lens_id(path, &self.catalogue, &self.associations)?;
+        let lens_id = project_lens_id(path, &self.catalogue, &self.profile.associations)?;
         self.packages.get(lens_id).map(|package| &package.manifest)
     }
 
@@ -478,15 +472,8 @@ impl WasmHost {
                     .then_some(self.profile.module_digest.as_str())
             })
     }
+    /// Fails once `cancelled` is set, with its process killed and reaped.
     pub fn reconcile(
-        &self,
-        request: &LensReconcileRequest,
-        policy: FileMergePolicy,
-    ) -> Result<FileMergePlan, WorkerError> {
-        self.reconcile_unless(request, policy, &AtomicBool::new(false))
-    }
-    /// `reconcile` until `cancelled` is set (`worker::run_process`).
-    pub(crate) fn reconcile_unless(
         &self,
         request: &LensReconcileRequest,
         policy: FileMergePolicy,

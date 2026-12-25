@@ -94,7 +94,7 @@ fn line_16k_real_wasm_matches_pure_bytes_with_explicit_budget() {
     let host = WasmHost::open(executable, &digest, SandboxLimits::default()).unwrap();
     input.lens = wasm_host::manifest(NativeLens::Text).pin().unwrap();
     assert!(matches!(
-        host.reconcile(&input, policy()),
+        host.reconcile(&input, policy(), &Default::default()),
         Err(WorkerError::FuelLimit)
     ));
     drop(host);
@@ -107,7 +107,9 @@ fn line_16k_real_wasm_matches_pure_bytes_with_explicit_budget() {
         ..SandboxLimits::default()
     };
     let host = WasmHost::open(executable, &digest, limits).unwrap();
-    let actual = host.reconcile(&input, policy()).unwrap();
+    let actual = host
+        .reconcile(&input, policy(), &Default::default())
+        .unwrap();
     assert_eq!(actual.outcome, expected.outcome);
     drop(host);
     let host = WasmHost::open(
@@ -120,7 +122,7 @@ fn line_16k_real_wasm_matches_pure_bytes_with_explicit_budget() {
     )
     .unwrap();
     assert!(matches!(
-        host.reconcile(&input, policy()),
+        host.reconcile(&input, policy(), &Default::default()),
         Err(WorkerError::WasmGrowthLimit)
     ));
     eprintln!(
@@ -145,7 +147,9 @@ fn line_1k_real_wasm_matches_pure_bytes_with_default_budget() {
     let digest = sha256_digest(&std::fs::read(executable).unwrap());
     let host = WasmHost::open(executable, &digest, Default::default()).unwrap();
     assert_eq!(
-        host.reconcile(&input, policy()).unwrap().outcome,
+        host.reconcile(&input, policy(), &Default::default())
+            .unwrap()
+            .outcome,
         expected.outcome
     );
     eprintln!(
@@ -173,7 +177,7 @@ fn line_64k_real_wasm_matches_pure_bytes_with_explicit_budget() {
     let digest = sha256_digest(&std::fs::read(executable).unwrap());
     let host = WasmHost::open(executable, &digest, SandboxLimits::default()).unwrap();
     assert!(matches!(
-        host.reconcile(&input, policy()),
+        host.reconcile(&input, policy(), &Default::default()),
         Err(WorkerError::FuelLimit)
     ));
     drop(host);
@@ -187,7 +191,9 @@ fn line_64k_real_wasm_matches_pure_bytes_with_explicit_budget() {
     };
     let host = WasmHost::open(executable, &digest, limits).unwrap();
     assert_eq!(
-        host.reconcile(&input, policy()).unwrap().outcome,
+        host.reconcile(&input, policy(), &Default::default())
+            .unwrap()
+            .outcome,
         expected.outcome
     );
     eprintln!(

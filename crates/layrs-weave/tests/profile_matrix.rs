@@ -69,7 +69,9 @@ fn supported_text_code_profiles_preserve_every_variant_and_match_cross_os_golden
             );
             let expected = reconcile_file(&request, policy).unwrap();
             request.lens = wasm_host::manifest(lens).pin().unwrap();
-            let result = host.reconcile(&request, policy).unwrap();
+            let result = host
+                .reconcile(&request, policy, &Default::default())
+                .unwrap();
             assert_eq!(result.outcome, expected.outcome, "{lens:?}/{name}");
             let kept = &result.request;
             let [base, existing, incoming] = [

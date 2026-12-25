@@ -108,14 +108,14 @@ fn canonical_blocks_survive_store_reopen_and_final_resolution_is_exact_and_idemp
     let preview = w
         .preview_conflict_blocks(&target, &select(&original, 0), GraphMergeLimits::default())
         .unwrap();
-    let preview_bytes = preview.bundle().canonical_bytes().unwrap();
+    let preview_bytes = canonical_json(preview.bundle()).unwrap();
     let partial = w.accept_conflict_resolution(&preview).unwrap();
     assert!(!partial.materialized);
     assert_eq!(
         fs::read(f.0.join("code.ts")).unwrap(),
         b"B\r\nsame\r\nB\r\n"
     );
-    assert_eq!(preview.bundle().canonical_bytes().unwrap(), preview_bytes);
+    assert_eq!(canonical_json(preview.bundle()).unwrap(), preview_bytes);
     assert!(
         w.accept_conflict_resolution(&preview)
             .unwrap()

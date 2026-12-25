@@ -1,5 +1,5 @@
-//! Resource-limited native worker. A process Job is NOT an ambient-capability
-//! sandbox: these results cannot create ReceiptHostAttestation or accepted Weaves.
+//! Resource limits of the worker process, and what the Lens guest inside it
+//! answers. The limits alone are no sandbox: the guest has no imports.
 use crate::reconciliation::*;
 use layrs_lens_sdk::LensReconcileRequest;
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ mod tests;
 #[cfg(windows)]
 mod windows;
 
-pub const PROTOCOL: &str = "layrs.native-lens-worker.v1";
+pub(crate) const PROTOCOL: &str = "layrs.native-lens-worker.v1";
 const MAX_WIRE: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,18 +90,6 @@ impl From<io::Error> for WorkerError {
     }
 }
 
-#[derive(Debug)]
-pub struct SupervisedResult {
-    pub plan: FileMergePlan,
-    pub enforced_limits: WorkerLimits,
-}
-impl SupervisedResult {
-    /// Deliberately false until a separate ambient-capability sandbox exists.
-    pub fn eligible_for_semantic_receipt(&self) -> bool {
-        false
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
@@ -116,83 +104,6 @@ pub(crate) struct Reply {
     pub(crate) result: Result<FileMergePlan, FileMergeError>,
 }
 
-/// Execute only the explicitly supplied native worker binary. No PATH lookup,
-/// inherited environment, shell, unbounded pipe or in-process fallback is used.
-/// This is resource supervision, not authorization to execute external Lenses.
-pub fn reconcile_in_worker(
-    executable: &Path,
-    request: &LensReconcileRequest,
-    policy: FileMergePolicy,
-    limits: WorkerLimits,
-) -> Result<SupervisedResult, WorkerError> {
-    limits.validate()?;
-    let sizes = [
-        request.contract_version.len(),
-        request.path.len(),
-        request.media_type.as_ref().map_or(0, String::len),
-        request.labels.existing.len(),
-        request.labels.incoming.len(),
-        request.lens.lens_id.len(),
-        request.lens.version.len(),
-        request.lens.digest.len(),
-        request.base.bytes.len(),
-        request.existing.bytes.len(),
-        request.incoming.bytes.len(),
-    ];
-    if sizes
-        .into_iter()
-        .try_fold(0usize, usize::checked_add)
-        .is_none_or(|size| size > limits.input_bytes)
-    {
-        return Err(WorkerError::InputLimit);
-    }
-    request
-        .validate()
-        .map_err(|e| WorkerError::Protocol(e.to_string()))?;
-    let known = [NativeLens::Text, NativeLens::Code]
-        .iter()
-        .any(|lens| native_manifest(*lens).pin().as_ref() == Some(&request.lens));
-    if !known {
-        return Err(WorkerError::Reconciliation(FileMergeError::PinMismatch));
-    }
-    let payload = canonical(&Request {
-        protocol: PROTOCOL.into(),
-        request: request.clone(),
-        policy,
-    })?;
-    if payload.len() > limits.input_bytes {
-        return Err(WorkerError::InputLimit);
-    }
-    let bytes = run_process(
-        executable,
-        &["--protocol-v1"],
-        &payload,
-        limits,
-        &AtomicBool::new(false),
-    )?;
-    let reply: Reply =
-        serde_json::from_slice(&bytes).map_err(|e| WorkerError::Protocol(e.to_string()))?;
-    if canonical(&reply)? != bytes || reply.protocol != PROTOCOL {
-        return Err(WorkerError::Protocol(
-            "noncanonical or unknown protocol".into(),
-        ));
-    }
-    let plan = reply.result.map_err(WorkerError::Reconciliation)?;
-    if plan.request != *request || plan.policy != policy {
-        return Err(WorkerError::Protocol(
-            "worker changed its canonical request or limits".into(),
-        ));
-    }
-    if let FileMergeOutcome::Semantic(result) = &plan.outcome {
-        result
-            .validate()
-            .map_err(|e| WorkerError::Protocol(e.to_string()))?;
-    }
-    Ok(SupervisedResult {
-        plan,
-        enforced_limits: limits,
-    })
-}
 pub(crate) fn canonical(value: &impl Serialize) -> Result<Vec<u8>, WorkerError> {
     layrs_core::scm::canonical_json(value).map_err(|e| WorkerError::Protocol(e.to_string()))
 }

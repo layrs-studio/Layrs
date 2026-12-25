@@ -12,6 +12,16 @@ fn policy() -> FileMergePolicy {
         limits: FileMergeLimits::default(),
     }
 }
+/// A merge with `InProcess`, whose File content `source` holds.
+fn merge_from(
+    objects: &MergeObjects,
+    source: Option<&dyn MergeFileSource>,
+    heads: [&[StepId]; 2],
+    policy: FileMergePolicy,
+    limits: GraphMergeLimits,
+) -> MergeResult<GraphMergePlan> {
+    plan_with(Some(&InProcess), objects, source, heads, policy, limits)
+}
 fn file(objects: &mut MergeObjects, name: &str, bytes: &[u8]) -> TreeEntry {
     let id = FileId::from_bytes(bytes);
     objects.files.insert(id.clone(), bytes.to_vec());
@@ -40,15 +50,7 @@ fn merge(
     policy: FileMergePolicy,
     limits: GraphMergeLimits,
 ) -> MergeResult<GraphMergePlan> {
-    plan_graph_merge(
-        objects,
-        None,
-        source,
-        target,
-        policy,
-        limits,
-        MergeMode::Native,
-    )
+    merge_from(objects, None, [source, target], policy, limits)
 }
 fn resolve_terms(
     objects: &MergeObjects,
@@ -95,15 +97,15 @@ fn dag_merge_creates_one_canonical_join_and_is_side_order_independent() {
     expected.sort();
     assert_eq!(merged.step().parent_step_ids(), expected);
     assert!(merged.conflicts().is_empty());
-    let root = &merged.trees()[merged.step().root_tree_id()];
+    let root = &merged.trees[merged.step().root_tree_id()];
     assert_eq!(
-        merged.files()[root.entries()[0].target().file_id().unwrap()],
+        merged.files[root.entries()[0].target().file_id().unwrap()],
         b"A\nb\nC\n"
     );
     let reverse = plan(&objects, &[b], &[a]);
     assert_eq!(merged.step(), reverse.step());
-    assert_eq!(merged.trees(), reverse.trees());
-    assert_eq!(merged.files(), reverse.files());
+    assert_eq!(merged.trees, reverse.trees);
+    assert_eq!(merged.files, reverse.files);
 }
 
 #[test]
@@ -158,7 +160,7 @@ fn conflicts_have_canonical_terms_and_keep_every_original_value() {
     // Only immutable original fragments, never rendered marker text.
     assert!(
         merged
-            .files()
+            .files
             .values()
             .all(|bytes| !bytes.windows(7).any(|w| w == b"<<<<<<<"))
     );
@@ -354,28 +356,6 @@ fn graph_quotas_and_duplicate_heads_reject_without_partial_plan() {
     ));
 }
 
-fn profile(plan: &GraphMergePlan) -> layrs_sync::v3::DeterminismProfile {
-    let sha = plan.execution_policy_digest().unwrap();
-    let limits = plan.limits;
-    let mut value = json!({
-        "canonicalization":{"id":"rfc8785", "version":"RFC8785"},
-        "contentHash":{"id":"blake3", "version":"1"},
-        "mergeAlgorithm":{"id":"layrs.native-tree-merge", "version":"1"},
-        "baseAlgorithm":{"id":"layrs.step-dag-bases", "version":"1"},
-        "hostPolicy":{"id":"layrs.native", "version":"1", "digest":sha,
-            "ambientCapabilities":{"network":false,"wallClock":false,"randomness":false,"locale":false,"hostFilesystem":false,"environment":false}},
-        "resolutionPolicy":{"id":"layrs.structural", "version":"1", "digest":sha,
-            "allowedMethods":["select_term"], "automaticSideSelection":false,
-            "absentSemantics":"distinct_from_empty_file", "combineOrder":"term_id_ascii", "manualInput":"forbidden", "renameResolution":"forbidden",
-            "onUnsupportedLens":"structural_fallback", "onUnavailableLens":"reject", "onTimeout":"reject", "onQuotaExceeded":"reject", "onTrap":"reject",
-            "onInvalidOutput":"reject", "onInvalidSignature":"reject", "onDigestMismatch":"reject"},
-        "limits":{"maxMemoryBytes":134217728, "maxExecutionMs":5000, "maxInputBytes":limits.max_input_bytes,
-            "maxOutputBytes":limits.max_output_bytes, "maxFuel":null, "maxBlocks":plan.file_policy.limits.max_blocks,
-            "maxSegments":plan.file_policy.limits.max_segments, "maxPaths":limits.max_paths, "maxRecursionDepth":limits.max_depth}
-    });
-    value["profileId"] = json!(digest("layrs-determinism-profile-v1", &value).unwrap());
-    serde_json::from_value(value).unwrap()
-}
 fn context() -> ReceiptContext {
     ReceiptContext {
         space_id: SpaceId::parse("space:test").unwrap(),
@@ -389,16 +369,17 @@ fn context() -> ReceiptContext {
 fn receipt_hashes_profile_executions_and_result_conflict_closure() {
     let (mut objects, base, a, _) = branches();
     let b = file_step(&mut objects, b"B\nb\nc\n", &[base]);
-    let plan = plan(&objects, &[a], &[b]);
-    let profile = profile(&plan);
-    let receipt = plan
-        .receipt(
-            context(),
-            ReceiptHostAttestation {
-                enforced_profile: profile.clone(),
-            },
-        )
-        .unwrap();
+    let mut plan = plan(&objects, &[a], &[b]);
+    plan.enforced_host = Some(EnforcedProfile {
+        module_digest: wasm_host::module_digest(),
+        worker_digest: "sha256:none".into(),
+        limits: Default::default(),
+        packages: vec![],
+        catalogue_pins: vec![],
+        associations: BTreeMap::new(),
+        project_selection: false,
+    });
+    let receipt = plan.accepted_receipt(context()).unwrap();
     assert_eq!(
         receipt.conflict_ids,
         plan.conflicts.keys().cloned().collect::<Vec<_>>()
@@ -413,27 +394,6 @@ fn receipt_hashes_profile_executions_and_result_conflict_closure() {
     assert_eq!(
         receipt.weave_id,
         digest("layrs-weave-receipt-v1", &value).unwrap()
-    );
-    if let Ok(path) = std::env::var("LAYRS_WEAVE_SCHEMA_FIXTURE") {
-        std::fs::write(
-            path,
-            canonical_json(
-                &json!({"receipt":receipt, "bundle":plan.installation_bundle().unwrap()}),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    }
-    let mut bad = profile;
-    bad.limits.max_paths += 1;
-    assert!(
-        plan.receipt(
-            context(),
-            ReceiptHostAttestation {
-                enforced_profile: bad
-            }
-        )
-        .is_err()
     );
 }
 
@@ -550,7 +510,7 @@ fn partial_file_resolution_produces_descendant_and_preserves_other_conflicts() {
     assert_eq!(objects.conflicts.len(), 2);
     assert_ne!(resolved.step.root_tree_id(), merged.step.root_tree_id());
     let bundle = merged.installation_bundle().unwrap();
-    let bytes = bundle.canonical_bytes().unwrap();
+    let bytes = canonical_json(&bundle).unwrap();
     assert_eq!(bundle.canonical_len().unwrap(), bytes.len());
     let persisted: Value = serde_json::from_slice(&bytes).unwrap();
     let recovered: Step = serde_json::from_value(persisted["step"].clone()).unwrap();

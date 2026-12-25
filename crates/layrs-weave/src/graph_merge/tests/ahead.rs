@@ -2,7 +2,6 @@
 //! what is planned, charged or reported.
 use super::lazy::{lazy, snapshot};
 use super::*;
-use crate::reconciliation::{FileMergePlan, native_manifest, reconcile_file};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
@@ -15,7 +14,7 @@ struct Calls {
     finished: AtomicUsize,
 }
 
-/// The native engine behind a `hook`, which gets the path, how many times that
+/// `InProcess` behind a `hook`, which gets the path, how many times that
 /// path was called before, all the calls and the flag of this one.
 struct Fake<F> {
     workers: usize,
@@ -41,11 +40,7 @@ impl<F: Fn(&str, usize, &Calls, &AtomicBool) -> MergeResult<()> + Sync> Fake<F> 
             ..GraphMergeLimits::default()
         };
         let heads = [a, b].map(std::slice::from_ref);
-        let engine = Engine {
-            executor: Some(self),
-            ..Engine::default()
-        };
-        let plan = plan_with(engine, &without, Some(&source), heads, policy(), limits);
+        let plan = plan_with(Some(self), &without, Some(&source), heads, policy(), limits);
         assert_eq!(
             self.calls.running.load(SeqCst),
             0,
@@ -58,8 +53,14 @@ impl<F: Fn(&str, usize, &Calls, &AtomicBool) -> MergeResult<()> + Sync> Fake<F> 
     }
 }
 impl<F: Fn(&str, usize, &Calls, &AtomicBool) -> MergeResult<()> + Sync> FileExecutor for Fake<F> {
-    fn pin(&self, lens: NativeLens) -> layrs_lens_sdk::LensPin {
-        native_manifest(lens).pin().unwrap()
+    fn profile(&self) -> Option<EnforcedProfile> {
+        InProcess.profile()
+    }
+    fn lens_for(&self, path: &str) -> Option<LensPin> {
+        InProcess.lens_for(path)
+    }
+    fn implementation_digest(&self, pin: &LensPin) -> Option<String> {
+        InProcess.implementation_digest(pin)
     }
     fn workers(&self) -> usize {
         self.workers
@@ -82,7 +83,7 @@ impl<F: Fn(&str, usize, &Calls, &AtomicBool) -> MergeResult<()> + Sync> FileExec
         calls.finished.fetch_add(1, SeqCst);
         calls.running.fetch_sub(1, SeqCst);
         result?;
-        reconcile_file(request, policy).map_err(|error| invalid(format!("{error:?}")))
+        InProcess.reconcile(request, policy, cancelled)
     }
 }
 
@@ -149,17 +150,8 @@ fn a_plan_does_not_depend_on_the_calls_ahead_or_on_their_order() {
     });
     let plan = ahead.plan(&input, 1 << 20).unwrap();
     assert_eq!(format!("{plan:?}"), format!("{expected:?}"));
-    assert_eq!(
-        plan.installation_bundle()
-            .unwrap()
-            .canonical_bytes()
-            .unwrap(),
-        expected
-            .installation_bundle()
-            .unwrap()
-            .canonical_bytes()
-            .unwrap()
-    );
+    let installed = |plan: GraphMergePlan| canonical_json(&plan.installation_bundle().unwrap());
+    assert_eq!(installed(plan).unwrap(), installed(expected).unwrap());
     let mut paths = ahead.paths();
     paths.sort();
     assert_eq!(paths, in_path_order);

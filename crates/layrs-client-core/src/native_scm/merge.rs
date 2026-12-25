@@ -38,14 +38,8 @@ impl NativeMergePreview {
     pub fn expected_state(&self) -> &WorkspaceState {
         &self.state
     }
-    pub fn target_layer(&self) -> &LayerId {
-        &self.target_layer
-    }
     pub fn plan(&self) -> &GraphMergePlan {
         &self.plan
-    }
-    pub fn canonical_objects(&self) -> Result<Vec<CanonicalObject>> {
-        bundle_objects(self.plan.installation_bundle().map_err(merge_error)?)
     }
 }
 
@@ -59,14 +53,8 @@ impl NativeResolutionPreview {
     pub fn expected_state(&self) -> &WorkspaceState {
         &self.state
     }
-    pub fn target_layer(&self) -> &LayerId {
-        &self.target_layer
-    }
     pub fn bundle(&self) -> &InstallationBundle {
         &self.bundle
-    }
-    pub fn canonical_objects(&self) -> Result<Vec<CanonicalObject>> {
-        bundle_objects(self.bundle.clone())
     }
 }
 
@@ -75,21 +63,9 @@ fn merge_error(error: impl std::fmt::Display) -> NativeClientError {
 }
 
 impl NativeWorkspace {
-    /// Source selectors are resolved before this boundary. Read-only preview is
-    /// pinned to the returned exact View/Operation and explicit Layer head sets.
-    pub fn preview_merge(
-        &self,
-        source_heads: &[StepId],
-        target_layer: &LayerId,
-        file_policy: FileMergePolicy,
-        limits: GraphMergeLimits,
-    ) -> Result<NativeMergePreview> {
-        let mode = MergeMode::Native;
-        self.plan_merge(source_heads, target_layer, file_policy, limits, mode)
-    }
-
-    /// Explicitly disables semantic Lens execution. Structural conflicts remain
-    /// successful immutable merge results, suitable for the zero-Lens host.
+    /// A merge that runs no Lens: a file both sides changed is a conflict, which
+    /// is a successful immutable result. The preview writes nothing and is
+    /// pinned to the View, Operation and Layer heads it was made from.
     pub fn preview_structural_merge(
         &self,
         source_heads: &[StepId],
@@ -101,7 +77,7 @@ impl NativeWorkspace {
         self.plan_merge(source_heads, target_layer, file_policy, limits, mode)
     }
 
-    /// Exact built-in module executed with enforced process and WASM limits.
+    /// The same preview, with the built-in Lenses run by `host`.
     pub fn preview_sandboxed_merge(
         &self,
         source_heads: &[StepId],
@@ -281,6 +257,9 @@ mod tests {
             .apply_batch(&batch)
             .unwrap();
     }
+    fn proposed(preview: &NativeMergePreview) -> Vec<CanonicalObject> {
+        bundle_objects(preview.plan.installation_bundle().unwrap()).unwrap()
+    }
     fn fork(workspace: &NativeWorkspace, parent: StepId, bytes: &[u8]) -> StepId {
         let mut builder = SnapshotBuilder::new(SnapshotLimits::default());
         builder
@@ -298,26 +277,21 @@ mod tests {
     #[test]
     fn native_merge_preview_reads_admitted_closure_without_mutating_checkout_or_heads() {
         let temp = Temp::new();
-        std::fs::write(temp.0.join("code.ts"), b"a\nb\nc\n").unwrap();
+        std::fs::write(temp.0.join("code.ts"), b"base").unwrap();
         let workspace = NativeWorkspace::initialize(&temp.0, "merge test").unwrap();
         let initial = workspace.state().unwrap();
         let layer = initial.view.layer_heads()[0].layer_id().clone();
         let base = initial.view.layer_heads()[0].step_ids()[0].clone();
-        let source = fork(&workspace, base, b"a\nb\nC\n");
-        std::fs::write(temp.0.join("code.ts"), b"A\nb\nc\n").unwrap();
+        let source = fork(&workspace, base, b"incoming");
+        std::fs::write(temp.0.join("own"), b"own").unwrap();
         workspace.capture().unwrap();
         let before = workspace.state().unwrap();
         let preview = workspace
-            .preview_merge(&[source], &layer, policy(), GraphMergeLimits::default())
+            .preview_structural_merge(&[source], &layer, policy(), GraphMergeLimits::default())
             .unwrap();
         assert!(preview.plan().conflicts().is_empty());
-        assert!(preview
-            .plan()
-            .files()
-            .values()
-            .any(|bytes| bytes == b"A\nb\nC\n"));
         assert_eq!(workspace.state().unwrap().view.id(), before.view.id());
-        assert_eq!(std::fs::read(temp.0.join("code.ts")).unwrap(), b"A\nb\nc\n");
+        assert_eq!(std::fs::read(temp.0.join("code.ts")).unwrap(), b"base");
         let store = open(workspace.store_root()).unwrap();
         assert!(NativeScmReader::new(&store)
             .unwrap()
@@ -327,7 +301,7 @@ mod tests {
         drop(store);
         // Importing the proposed CAS objects is independently valid. This does
         // not claim to accept a Weave or move Layer/Worktree references.
-        import(&workspace, preview.canonical_objects().unwrap());
+        import(&workspace, proposed(&preview));
         let reopened = NativeWorkspace::open(&temp.0).unwrap();
         let store = open(reopened.store_root()).unwrap();
         assert!(NativeScmReader::new(&store)
@@ -403,7 +377,8 @@ mod tests {
             max_steps: 3,
             ..GraphMergeLimits::default()
         };
-        let preview = |source| workspace.preview_merge(&[source], &layer, policy(), limits);
+        let preview =
+            |source| workspace.preview_structural_merge(&[source], &layer, policy(), limits);
         assert_eq!(preview(near).unwrap().plan().merge_bases(), [base]);
         let error = preview(far).err().unwrap().to_string();
         assert!(error.contains("more than 3 Steps away"), "{error}");
@@ -424,9 +399,9 @@ mod tests {
         std::fs::write(temp.0.join("code.ts"), b"existing").unwrap();
         workspace.capture().unwrap();
         let preview = workspace
-            .preview_merge(&[source], &layer, policy(), GraphMergeLimits::default())
+            .preview_structural_merge(&[source], &layer, policy(), GraphMergeLimits::default())
             .unwrap();
-        import(&workspace, preview.canonical_objects().unwrap());
+        import(&workspace, proposed(&preview));
         let reopened = NativeWorkspace::open(&temp.0).unwrap();
         let state = reopened.state().unwrap();
         let store = open(reopened.store_root()).unwrap();

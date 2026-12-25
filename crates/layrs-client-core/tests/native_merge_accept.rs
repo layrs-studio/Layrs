@@ -153,11 +153,11 @@ fn clean(f: &Fixture, w: &NativeWorkspace) -> NativeMergePreview {
     let source = branch(f, w);
     f.write("b", b"new\n");
     w.capture().unwrap();
-    w.preview_merge(&[source], &layer(w), policy(), GraphMergeLimits::default())
+    w.preview_structural_merge(&[source], &layer(w), policy(), GraphMergeLimits::default())
         .unwrap()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 fn wasm_host(limits: layrs_weave::wasm_host::SandboxLimits) -> layrs_weave::wasm_host::WasmHost {
     let executable = std::env::current_exe()
         .unwrap()
@@ -165,14 +165,18 @@ fn wasm_host(limits: layrs_weave::wasm_host::SandboxLimits) -> layrs_weave::wasm
         .unwrap()
         .parent()
         .unwrap()
-        .join("layrs-lens-worker.exe");
+        .join(if cfg!(windows) {
+            "layrs-lens-worker.exe"
+        } else {
+            "layrs-lens-worker"
+        });
     let bytes = fs::read(&executable)
         .expect("build fixture first: cargo build -p layrs-weave --bin layrs-lens-worker");
     let digest = layrs_lens_sdk::sha256_digest(&bytes);
     layrs_weave::wasm_host::WasmHost::open(&executable, &digest, limits).unwrap()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 #[test]
 fn wasm_semantic_acceptance_persists_exact_module_and_enforced_budgets() {
     use layrs_weave::wasm_host::{self, SandboxLimits};
@@ -220,7 +224,7 @@ fn wasm_semantic_acceptance_persists_exact_module_and_enforced_budgets() {
     assert!(w.accept_merge(&preview).unwrap().already_accepted);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 #[test]
 fn wasm_conflict_receipt_preserves_projection_and_failed_budget_changes_nothing() {
     use layrs_weave::wasm_host::SandboxLimits;
@@ -412,18 +416,7 @@ fn structural_conflict_keeps_honest_old_projection_and_persists_variants() {
 }
 
 #[test]
-fn actual_lens_execution_and_dirty_checkout_are_not_accepted() {
-    let f = Fixture::new();
-    let w = f.workspace();
-    let source = branch(&f, &w);
-    f.write("code.ts", b"a\nb\nC\n");
-    w.capture().unwrap();
-    let preview = w
-        .preview_merge(&[source], &layer(&w), policy(), GraphMergeLimits::default())
-        .unwrap();
-    let old = w.state().unwrap().operation.id().clone();
-    assert!(w.accept_merge(&preview).is_err());
-    assert_eq!(w.state().unwrap().operation.id(), &old);
+fn a_merge_into_a_file_with_working_changes_is_not_accepted() {
     let f = Fixture::new();
     let w = f.workspace();
     let preview = clean(&f, &w);
@@ -446,7 +439,7 @@ fn graph_only_join_carries_dirty_files_unrecorded() {
     f.write("code.ts", b"A\nb\nc\n");
     w.capture().unwrap();
     let preview = w
-        .preview_merge(&[source], &layer(&w), policy(), GraphMergeLimits::default())
+        .preview_structural_merge(&[source], &layer(&w), policy(), GraphMergeLimits::default())
         .unwrap();
     let old = w.state().unwrap().operation.id().clone();
     f.write("code.ts", b"uncommitted\n");
@@ -747,14 +740,11 @@ fn manual_binary_then_empty_replacements_are_atomic_partial_stale_safe_and_repla
     let preview = w
         .preview_structural_merge(&[source], &layer(&w), policy(), GraphMergeLimits::default())
         .unwrap();
-    let entries = preview
-        .plan()
-        .trees()
-        .get(preview.plan().step().root_tree_id())
-        .unwrap()
-        .entries();
+    let bundle = preview.plan().installation_bundle().unwrap();
     let conflict = |name: &str| {
-        entries
+        let root = bundle.step.root_tree_id();
+        let root = bundle.trees.iter().find(|tree| tree.id() == root).unwrap();
+        root.entries()
             .iter()
             .find(|entry| entry.name().as_str() == name)
             .unwrap()

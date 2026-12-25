@@ -102,9 +102,17 @@ fn a_file_that_its_lens_cannot_merge_is_one_conflict_beside_the_merged_files() {
     )
     .unwrap();
 
-    let root = &plan.trees()[plan.step().root_tree_id()];
+    let result = plan.installation_bundle().unwrap();
+    let root = result
+        .trees
+        .iter()
+        .find(|tree| tree.id() == plan.step().root_tree_id())
+        .unwrap();
     let merged = root.entry_named("small.txt").unwrap().target();
-    assert_eq!(plan.files()[merged.file_id().unwrap()], b"Aa\nb\nc\nZ");
+    assert_eq!(
+        merged.file_id().unwrap(),
+        &FileId::from_bytes(b"Aa\nb\nc\nZ")
+    );
     let conflicts: BTreeMap<_, _> = root
         .entries()
         .iter()
@@ -162,8 +170,13 @@ fn a_file_that_its_lens_cannot_merge_is_one_conflict_beside_the_merged_files() {
     objects
         .steps
         .insert(plan.step().id().clone(), plan.step().clone());
-    objects.trees.extend(plan.trees().clone());
-    objects.files.extend(plan.files().clone());
+    for tree in &result.trees {
+        objects.trees.insert(tree.id().clone(), tree.clone());
+    }
+    for chunk in &result.chunks {
+        let bytes = chunk.bytes().to_vec();
+        objects.files.insert(FileId::from_bytes(&bytes), bytes);
+    }
     objects.conflicts.extend(plan.conflicts().clone());
     let choices = conflicts
         .values()

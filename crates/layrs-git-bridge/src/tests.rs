@@ -864,12 +864,7 @@ fn signatures_remain_provenance_and_import_ids_are_scoped_to_space() {
 
 // Publish a deliberately divergent/native-conflicted fixture via the same
 // atomic store boundary as remote reception. Never materialize the checkout.
-fn publish_heads(
-    workspace: &NativeWorkspace,
-    layer: LayerId,
-    heads: Vec<StepId>,
-    mut objects: Vec<CanonicalObject>,
-) {
+fn publish_heads(workspace: &NativeWorkspace, layer: LayerId, heads: Vec<StepId>) {
     use layrs_client_core::native_scm::MutationStamp;
     use layrs_store::scm::*;
     use layrs_store_local::scm_v1::{NativeScmReader, NativeScmRepository, open};
@@ -908,7 +903,7 @@ fn publish_heads(
         Metadata::empty(),
     )
     .unwrap();
-    objects.push(CanonicalObject::RepositoryView(view.clone()));
+    let objects = vec![CanonicalObject::RepositoryView(view.clone())];
     let admissions = objects
         .iter()
         .map(|object| SpaceObjectAdmission::new(state.space.id().clone(), object.object_id()))
@@ -995,7 +990,7 @@ fn divergent_heads_are_all_exported_and_conflicted_history_requires_clean_snapsh
         .unwrap()
         .step_id
         .clone();
-    publish_heads(&native, layer.clone(), vec![a.clone(), b.clone()], vec![]);
+    publish_heads(&native, layer.clone(), vec![a.clone(), b.clone()]);
     let report = export(
         &native,
         temp.0.join("multihead"),
@@ -1018,10 +1013,10 @@ fn divergent_heads_are_all_exported_and_conflicted_history_requires_clean_snapsh
             .into_iter()
             .collect()
     );
-    publish_heads(&native, layer.clone(), vec![a.clone()], vec![]);
+    publish_heads(&native, layer.clone(), vec![a.clone()]);
     use layrs_weave::reconciliation::{FailureAction, FileMergeLimits, FileMergePolicy};
     let preview = native
-        .preview_merge(
+        .preview_structural_merge(
             &[b],
             &layer,
             FileMergePolicy {
@@ -1033,9 +1028,7 @@ fn divergent_heads_are_all_exported_and_conflicted_history_requires_clean_snapsh
         )
         .unwrap();
     assert_eq!(preview.plan().conflicts().len(), 1);
-    let conflict = preview.plan().step().id().clone();
-    let objects = preview.canonical_objects().unwrap();
-    publish_heads(&native, layer, vec![conflict.clone()], objects);
+    let conflict = native.accept_merge(&preview).unwrap().step_id;
     let destination = temp.0.join("conflicted");
     let error = export(
         &native,

@@ -212,7 +212,7 @@ fn selected_export_rejects_missing_ambiguous_and_over_budget_scope_without_desti
     };
     let left = step("refs/heads/left");
     let right = step("refs/heads/right");
-    publish_heads(&native, layer, vec![left.clone(), right], vec![]);
+    publish_heads(&native, layer, vec![left.clone(), right]);
     assert!(
         export(
             &native,
@@ -258,7 +258,7 @@ fn selected_clean_history_omits_unselected_conflict_but_never_truncates_selected
         .clone();
     use layrs_weave::reconciliation::{FailureAction, FileMergeLimits, FileMergePolicy};
     let preview = native
-        .preview_merge(
+        .preview_structural_merge(
             &[right],
             &layer,
             FileMergePolicy {
@@ -270,12 +270,7 @@ fn selected_clean_history_omits_unselected_conflict_but_never_truncates_selected
         )
         .unwrap();
     assert_eq!(preview.plan().conflicts().len(), 1);
-    publish_heads(
-        &native,
-        layer,
-        vec![preview.plan().step().id().clone()],
-        preview.canonical_objects().unwrap(),
-    );
+    native.accept_merge(&preview).unwrap();
     let report = export(
         &native,
         temp.0.join("clean"),

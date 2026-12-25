@@ -5,5 +5,5 @@ pub mod graph_merge;
 pub mod reconciliation;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod wasm_host;
-/// Process resource supervision; does not yet attest ambient-capability isolation.
+/// The worker process of `wasm_host`, and the request its guest answers.
 pub mod worker;
