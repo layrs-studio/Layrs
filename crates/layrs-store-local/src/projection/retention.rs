@@ -22,6 +22,9 @@ CREATE TABLE projection_imports(singleton INTEGER PRIMARY KEY CHECK(singleton=1)
 CREATE TABLE projection_conversion(singleton INTEGER PRIMARY KEY CHECK(singleton=1),payload BLOB NOT NULL CHECK(length(payload)<=16777216),ready INTEGER NOT NULL CHECK(ready IN (0,1))) STRICT;
 "#;
 
+/// What the claims of a checkout protect.
+pub(super) type Protected = BTreeMap<FileManifestId, FileManifest>;
+
 #[cfg(test)]
 #[path = "retention/exact_tests.rs"]
 mod exact_tests;
@@ -183,9 +186,11 @@ pub(super) fn transfer(
     }
     Ok(())
 }
+/// `protected` is read once for all the files of an operation.
 pub(super) fn retain_pinned(
     c: &Connection,
     held: &format::Held,
+    protected: &Protected,
     pinned: &PinnedFile,
     file: &CapturedFile,
     kind: &str,
@@ -201,7 +206,7 @@ pub(super) fn retain_pinned(
         return Err(invalid("shared source size or mode changed"));
     }
     let reservation = active_budget(c)?;
-    let manifest = if let Some(retained) = lookup(c, held, &file.file_id)? {
+    let manifest = if let Some(retained) = lookup(c, held, &file.file_id, protected)? {
         lease.retain_existing_representation(&mut input, file, &reservation, &retained)?
     } else {
         lease.install_file(&mut input, file, &reservation)?
@@ -210,7 +215,18 @@ pub(super) fn retain_pinned(
     accept_claim(c, held, kind, owner, &[manifest])?;
     Ok(())
 }
+/// The manifest this checkout accepted for `file`, whose bytes are intact.
 pub(super) fn manifest(
+    c: &Connection,
+    held: &format::Held,
+    file: &CapturedFile,
+) -> Result<FileManifest> {
+    let manifest = accepted_manifest(c, held, file)?;
+    held.lease()?.verify_manifest(&manifest)?;
+    Ok(manifest)
+}
+/// The same, for a caller that verifies the bytes it reads.
+pub(super) fn accepted_manifest(
     c: &Connection,
     held: &format::Held,
     file: &CapturedFile,
@@ -226,22 +242,13 @@ pub(super) fn manifest(
     if manifest.file_id() != &file.file_id || manifest.byte_length() != file.bytes {
         return Err(invalid("private representation mismatch"));
     }
-    lease.verify_manifest(&manifest)?;
     Ok(manifest)
 }
 pub(super) fn lookup(
     c: &Connection,
     held: &format::Held,
     file: &FileId,
-) -> Result<Option<FileManifest>> {
-    let roots = root_metadata(c, held)?;
-    lookup_with_roots(c, held, file, &roots)
-}
-pub(super) fn lookup_with_roots(
-    c: &Connection,
-    held: &format::Held,
-    file: &FileId,
-    roots: &BTreeMap<FileManifestId, FileManifest>,
+    protected: &Protected,
 ) -> Result<Option<FileManifest>> {
     let bounds: Option<(u64, u64)> = c
         .query_row(
@@ -251,7 +258,7 @@ pub(super) fn lookup_with_roots(
         )
         .optional()?;
     let Some((id_bytes, declared_bytes)) = bounds else {
-        if roots.values().any(|m| m.file_id() == file) {
+        if protected.values().any(|m| m.file_id() == file) {
             return Err(invalid("protected file lost its private representation"));
         }
         return Ok(None);
@@ -270,7 +277,7 @@ pub(super) fn lookup_with_roots(
         file,
         &id,
         declared_bytes,
-        roots,
+        protected,
         lease.manifest_optional(&id)?,
     )?;
     if let Some(manifest) = &manifest {
@@ -283,11 +290,11 @@ fn resolve_private_manifest(
     file: &FileId,
     id: &FileManifestId,
     declared_bytes: u64,
-    roots: &BTreeMap<FileManifestId, FileManifest>,
+    protected: &Protected,
     manifest: Option<FileManifest>,
 ) -> Result<Option<FileManifest>> {
     let Some(manifest) = manifest else {
-        if roots.contains_key(id) {
+        if protected.contains_key(id) {
             return Err(invalid(
                 "protected representation missing from shared index",
             ));
@@ -298,7 +305,7 @@ fn resolve_private_manifest(
     {
         return Err(invalid("private representation changed after resolution"));
     }
-    if roots
+    if protected
         .get(id)
         .is_some_and(|protected| protected != &manifest)
     {
@@ -306,16 +313,16 @@ fn resolve_private_manifest(
     }
     Ok(Some(manifest))
 }
-pub(super) fn root_metadata(
-    c: &Connection,
-    held: &format::Held,
-) -> Result<BTreeMap<FileManifestId, FileManifest>> {
+/// Nothing for a checkout alone, which has no claims.
+pub(super) fn protected(c: &Connection, held: &format::Held) -> Result<Protected> {
+    let mut result = Protected::new();
+    let Some(lease) = &held.family else {
+        return Ok(result);
+    };
     let mut query = c.prepare("SELECT root_id,digest FROM projection_claims ORDER BY root_id")?;
     let roots = query
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let lease = held.lease()?;
-    let mut result = BTreeMap::new();
     for (root, digest) in roots {
         for manifest in lease.verify_protection_metadata(&held.store.marker, &root, &digest)? {
             if result

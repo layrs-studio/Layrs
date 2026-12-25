@@ -139,11 +139,13 @@ impl ProjectionStore {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if self.marker.shared.is_some() {
                 let root = PinnedDirectory::open(&self.root)?;
+                let protected = retention::protected(&tx, held)?;
                 for (path, file) in &expected.source_files {
                     let pin = root.open_relative_file(Path::new(path))?;
                     retention::retain_pinned(
                         &tx,
                         held,
+                        &protected,
                         &pin,
                         file,
                         "directory-move",

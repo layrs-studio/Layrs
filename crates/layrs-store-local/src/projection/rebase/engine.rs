@@ -1,4 +1,5 @@
 use super::*;
+use crate::secure_fs::PinnedFile;
 use exchange::{Exchange, Moved, QUARANTINE};
 use layrs_core::scm::FileManifest;
 use rusqlite::{Transaction, TransactionBehavior, params};
@@ -124,11 +125,12 @@ fn base_manifests(
     let Some(lease) = &held.family else {
         return Ok(manifests);
     };
+    let protected = retention::protected(c, held)?;
     for entry in &target.entries {
         if let (EntryState::Materialized, Some(TreeEntryTarget::File { file_id })) =
             (entry.state, &entry.target)
         {
-            let manifest = retention::lookup(c, held, file_id)?.ok_or_else(|| {
+            let manifest = retention::lookup(c, held, file_id, &protected)?.ok_or_else(|| {
                 invalid(format!(
                     "offline_missing_rebase_base: {} {file_id}; \
                      prepare incoming base bytes separately from resolved checkout bytes",
@@ -223,14 +225,18 @@ fn retain(
     journal: &Journal,
 ) -> Result<()> {
     let id = &journal.preview.operation_id;
+    let protected = retention::protected(tx, held)?;
+    let retain = |pin: &PinnedFile, file: &CapturedFile| {
+        retention::retain_pinned(tx, held, &protected, pin, file, "rebase", id)
+    };
     for old in &journal.old {
         let path = Path::new(old.path.as_str());
         let pin = exchange.checkout.open_relative_file(path)?;
-        retention::retain_pinned(tx, held, &pin, &old.file, "rebase", id)?;
+        retain(&pin, &old.file)?;
     }
     for new in &journal.new {
         let pin = exchange.directory.open_file(new.name.as_ref())?;
-        retention::retain_pinned(tx, held, &pin, &new.file, "rebase", id)?;
+        retain(&pin, &new.file)?;
     }
     Ok(())
 }
@@ -275,9 +281,10 @@ fn finish(
     let scan = require_result(c, held, &preview.target, preview)?;
     held.validate(c)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let protected = retention::protected(&tx, held)?;
     for old in &journal.old {
         let pin = exchange.aside(&old.moved())?;
-        capture::storage::persist_pinned_file(&tx, held, &pin, &old.file)?;
+        capture::storage::persist_pinned_file(&tx, held, &protected, &pin, &old.file)?;
     }
     let state = database::advance(&tx, &current, &preview.target)?;
     let captured = capture::storage::persist_in_transaction(&tx, held, &state, scan)?;

@@ -77,8 +77,9 @@ pub(super) fn apply(
         held.validate(c)?;
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if held.family.is_some() {
-            let owner = &expected.operation_id;
-            retention::retain_pinned(&tx, held, &source, &journal.file, "namespace", owner)?;
+            let (kind, owner) = ("namespace", &expected.operation_id);
+            let protected = retention::protected(&tx, held)?;
+            retention::retain_pinned(&tx, held, &protected, &source, &journal.file, kind, owner)?;
         }
         journal::create(&tx, journal::NAMESPACE, &payload)?;
         retention::accept_staging(&tx, held, &operation)?;

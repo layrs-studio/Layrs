@@ -151,10 +151,11 @@ pub(super) fn install_selected(
         )?;
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if held.family.is_some() {
+            let protected = retention::protected(&tx, held)?;
             for record in &journal.files {
                 let pin = exchange.directory.open_file(record.stage_name.as_ref())?;
                 let (file, owner) = (record.moved().file, &journal.stage_directory);
-                retention::retain_pinned(&tx, held, &pin, &file, "install", owner)?;
+                retention::retain_pinned(&tx, held, &protected, &pin, &file, "install", owner)?;
             }
         }
         journal::create(&tx, journal::INSTALL, &bytes)?;

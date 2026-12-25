@@ -269,3 +269,32 @@ fn ready_deleted_checkout_preserves_accepted_capture_without_blocking_family_gc(
     lease.stream(&m, &mut out).unwrap();
     assert_eq!(out, b"accepted capture survives");
 }
+
+#[test]
+fn a_captured_chunk_is_read_and_verified_without_the_others() {
+    let f = Fixture::new();
+    let family = family(&f);
+    let store = member(&f, &family, "a", true);
+    let (first, second) = (
+        vec![1u8; CAPTURE_CHUNK_BYTES],
+        vec![2u8; CAPTURE_CHUNK_BYTES],
+    );
+    let path = RepoPath::parse("a.txt").unwrap();
+    fs::write(
+        store.checkout_root().join("a.txt"),
+        [&first[..], &second].concat(),
+    )
+    .unwrap();
+    let capture = store.capture_patch(1).unwrap();
+    let verified = store.verify_captured_file(capture.sequence, &path).unwrap();
+    let lost = verified.manifest().chunks()[1].chunk_id().as_str();
+    let lost = lost.strip_prefix("blake3:").unwrap();
+    fs::remove_file(family.root().join("objects/chunks").join(lost)).unwrap();
+    let mut out = Vec::new();
+    store
+        .read_verified_captured_chunk(&verified, 0, &mut out)
+        .unwrap();
+    assert!(out == first);
+    let missing = store.read_verified_captured_chunk(&verified, 1, &mut out);
+    assert!(missing.is_err());
+}

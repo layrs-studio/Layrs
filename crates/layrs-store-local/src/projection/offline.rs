@@ -6,7 +6,7 @@ use layrs_core::{
         ProjectionAvailability, ProjectionEntry, ProjectionSelection, ProjectionVersion,
         VersionPathAvailability,
     },
-    scm::{FileId, FileManifest, FileManifestId, RepoPath, TreeEntryTarget, canonical_json},
+    scm::{FileId, FileManifest, RepoPath, TreeEntryTarget, canonical_json},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -181,8 +181,9 @@ fn local_manifest(
     c: &Connection,
     held: &format::Held,
     file_id: &FileId,
+    protected: &retention::Protected,
 ) -> Result<Option<FileManifest>> {
-    match retention::lookup(c, held, file_id)? {
+    match retention::lookup(c, held, file_id, protected)? {
         Some(exact) => Ok(Some(exact)),
         None => held.lease()?.manifest_for(file_id),
     }
@@ -275,12 +276,11 @@ fn captured_state(
     // Accepted replacements are durable local history. Missing or damaged
     // replacement bytes are corruption, never a remote acquisition miss.
     let patch = capture::storage::load_metadata(c, held, sequence)?;
-    let roots = retention::root_metadata(c, held)?;
+    let protected = retention::protected(c, held)?;
     for file in patch.changes.iter().filter_map(|v| v.replacement.as_ref()) {
-        let manifest =
-            retention::lookup_with_roots(c, held, &file.file_id, &roots)?.ok_or_else(|| {
-                invalid("captured replacement missing; corruption is not an acquisition miss")
-            })?;
+        let manifest = retention::lookup(c, held, &file.file_id, &protected)?.ok_or_else(|| {
+            invalid("captured replacement missing; corruption is not an acquisition miss")
+        })?;
         if manifest.byte_length() != file.bytes {
             return Err(invalid("capture replacement length mismatch"));
         }
@@ -435,7 +435,7 @@ pub(super) fn availability(
     request.validate()?;
     let operands = Operands::resolve(c, held, request)?;
     let current = database::current(c)?;
-    let roots = retention::root_metadata(c, held)?;
+    let protected = retention::protected(c, held)?;
     let effective_paths = if request.operation == Op::Capture {
         selection::current(c)?.validate_snapshot(&current.snapshot)?;
         current
@@ -454,7 +454,7 @@ pub(super) fn availability(
     let mut paths = Vec::new();
     for path in &effective_paths {
         for (operand, (_, state)) in (0..).zip(operands.versions()) {
-            let mut row = content_availability(c, held, &roots, (operand, state), path)?;
+            let mut row = content_availability(c, held, &protected, (operand, state), path)?;
             if row.manifest_id.is_none() && row.file_id.is_some() && operands.needs_content(path) {
                 row.blockers.push(Block::MissingContent);
             }
@@ -512,7 +512,7 @@ fn request_blockers(
 fn content_availability(
     c: &Connection,
     held: &format::Held,
-    roots: &BTreeMap<FileManifestId, FileManifest>,
+    protected: &retention::Protected,
     (operand, state): (u8, &VersionState),
     path: &RepoPath,
 ) -> Result<VersionPathAvailability> {
@@ -543,8 +543,8 @@ fn content_availability(
         }
         Some(TreeEntryTarget::File { file_id }) => {
             row.file_id = Some(file_id.clone());
-            if let Some(m) = retention::lookup_with_roots(c, held, file_id, roots)? {
-                row.retained = roots.contains_key(m.id());
+            if let Some(m) = retention::lookup(c, held, file_id, protected)? {
+                row.retained = protected.contains_key(m.id());
                 row.manifest_id = Some(m.id().clone());
             }
         }
@@ -722,7 +722,8 @@ impl ProjectionStore {
             let Some(TreeEntryTarget::File { file_id }) = &e.target else {
                 return Err(invalid("version path is absent or is not a regular file"));
             };
-            let manifest = retention::lookup(c, held, file_id)?
+            let protected = retention::protected(c, held)?;
+            let manifest = retention::lookup(c, held, file_id, &protected)?
                 .ok_or_else(|| invalid(format!("offline_missing_content: {path} {file_id}")))?;
             held.lease()?.stream(&manifest, out)
         })
@@ -798,9 +799,10 @@ impl ProjectionStore {
             let reserve = 65536u64;
             let mut seen = std::collections::BTreeSet::new();
             let mut retained = Vec::new();
+            let protected = retention::protected(c, held)?;
             for Dependency { file_id, .. } in &dependencies {
                 if seen.insert(file_id) {
-                    if let Some(manifest) = local_manifest(c, held, file_id)? {
+                    if let Some(manifest) = local_manifest(c, held, file_id, &protected)? {
                         lease.check_manifest_resident(&manifest)?;
                         retained.push(manifest);
                     }
@@ -885,8 +887,9 @@ impl ProjectionStore {
             // Resolve only its authenticated stages before charging a new spool.
             lease.cancel_installations(&reservation, owner)?;
             let mut manifests = Vec::new();
+            let protected = retention::protected(c, held)?;
             for dependency in dependencies {
-                let manifest = match local_manifest(c, held, &dependency.file_id)? {
+                let manifest = match local_manifest(c, held, &dependency.file_id, &protected)? {
                     Some(manifest) => {
                         lease.verify_manifest(&manifest)?;
                         manifest
@@ -990,6 +993,7 @@ pub(super) fn restore_targets(
     held.validate(c)?;
     let lease = held.lease()?;
     let state = resolve(c, held, version)?;
+    let protected = retention::protected(c, held)?;
     let mut out = BTreeMap::new();
     for path in paths {
         let e = entry(&state.snapshot, path)
@@ -1000,7 +1004,7 @@ pub(super) fn restore_targets(
         let file = match &e.target {
             None if e.state == EntryState::Absent => None,
             Some(TreeEntryTarget::File { file_id }) => {
-                let m = retention::lookup(c, held, file_id)?.ok_or_else(|| {
+                let m = retention::lookup(c, held, file_id, &protected)?.ok_or_else(|| {
                     invalid(format!("offline_restore_missing_content: {path} {file_id}"))
                 })?;
                 lease.verify_manifest(&m)?;

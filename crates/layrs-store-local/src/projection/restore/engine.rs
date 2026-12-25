@@ -125,9 +125,10 @@ pub(super) fn apply(
         require_checkout(c, held, &state.snapshot, &expected.checkout_digest)?;
         held.validate(c)?;
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let protected = retention::protected(&tx, held)?;
         for old in journal.old() {
             let pin = exchange.installed(&old)?;
-            capture::storage::persist_pinned_file(&tx, held, &pin, &old.file)?;
+            capture::storage::persist_pinned_file(&tx, held, &protected, &pin, &old.file)?;
         }
         require_checkout(&tx, held, &state.snapshot, &expected.checkout_digest)?;
         journal::create(&tx, journal::RESTORE, &encode(&journal)?)?;

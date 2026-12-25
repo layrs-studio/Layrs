@@ -4,7 +4,7 @@ mod history;
 mod plan;
 mod recovery;
 use super::*;
-use crate::secure_fs::PinnedDirectory;
+use crate::secure_fs::{PinnedDirectory, PinnedFile};
 use exchange::{Exchange, Moved, QUARANTINE};
 pub(super) use history::verify_history;
 use layrs_core::{
@@ -192,7 +192,7 @@ fn stage<'a>(
     Ok(exchange)
 }
 
-/// Keeps in the family the base files that go, and the new ones.
+/// Keeps in the family the files of the base it leaves, and the new ones.
 fn retain(
     c: &rusqlite::Connection,
     held: &format::Held,
@@ -200,13 +200,17 @@ fn retain(
     journal: &Journal,
 ) -> Result<()> {
     let owner = &journal.directory;
+    let protected = retention::protected(c, held)?;
+    let retain = |pin: &PinnedFile, file: &CapturedFile, kind: &str| {
+        retention::retain_pinned(c, held, &protected, pin, file, kind, owner)
+    };
     for old in &journal.old {
         let pin = exchange.checkout.open_relative_file(Path::new(&old.path))?;
-        retention::retain_pinned(c, held, &pin, &old.file(), "refresh-old-base", owner)?;
+        retain(&pin, &old.file(), "refresh-old-base")?;
     }
     for new in &journal.new {
         let pin = exchange.directory.open_file(new.name.as_ref())?;
-        retention::retain_pinned(c, held, &pin, &new.file(), "refresh", owner)?;
+        retain(&pin, &new.file(), "refresh")?;
     }
     Ok(())
 }

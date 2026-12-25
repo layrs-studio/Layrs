@@ -107,9 +107,10 @@ fn persist_transaction(
     if payload.len() > MAX_DOCUMENT {
         return Err(invalid("capture document exceeds8MiB"));
     }
+    let protected = retention::protected(c, held)?;
     for change in &patch.changes {
         if let Some(file) = &change.replacement {
-            persist_file(c, held, &change.path, file)?;
+            persist_file(c, held, &protected, &change.path, file)?;
         }
     }
     if scan::scan(c, held, &state.snapshot)?.files != scan.files {
@@ -292,13 +293,14 @@ fn validate_changes(
 fn persist_file(
     c: &Connection,
     held: &format::Held,
+    protected: &retention::Protected,
     path: &RepoPath,
     file: &CapturedFile,
 ) -> Result<()> {
     let root = PinnedDirectory::open(&held.store.root)?;
     let (parent, name) = root.existing_parent(Path::new(path.as_str()))?;
     let pinned = parent.open_file(&name)?;
-    persist_pinned_file(c, held, &pinned, file)?;
+    persist_pinned_file(c, held, protected, &pinned, file)?;
     parent.verify_path_identity()?;
     if !pinned.same_file(&parent.open_file(&name)?) {
         return Err(invalid("capture file replaced while storing"));
@@ -310,6 +312,7 @@ fn persist_file(
 pub(in crate::projection) fn persist_pinned_file(
     c: &Connection,
     held: &format::Held,
+    protected: &retention::Protected,
     pinned: &PinnedFile,
     file: &CapturedFile,
 ) -> Result<()> {
@@ -318,6 +321,7 @@ pub(in crate::projection) fn persist_pinned_file(
         return retention::retain_pinned(
             c,
             held,
+            protected,
             pinned,
             file,
             "captured-content",
@@ -484,7 +488,7 @@ pub(in crate::projection) fn read_chunk(
 ) -> Result<()> {
     held.validate(c)?;
     if let Some(lease) = &held.family {
-        let manifest = retention::manifest(c, held, file)?;
+        let manifest = retention::accepted_manifest(c, held, file)?;
         if manifest.chunks().get(ordinal) != Some(expected_chunk) {
             return Err(invalid("shared capture representation changed"));
         }
