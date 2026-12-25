@@ -194,7 +194,12 @@ impl NativeWorkspace {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            rooms.push(read_record(&path)?);
+            match read_record(&path) {
+                Ok(room) => rooms.push(room),
+                // Dropped by another command since the folder was read.
+                Err(NativeClientError::Missing(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
         rooms.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(rooms)
@@ -226,38 +231,16 @@ impl NativeWorkspace {
 
     pub fn room(&self, name: &str) -> Result<RoomRecord> {
         validate_room_name(name)?;
-        let path = self.rooms_registry().join(format!("{name}.json"));
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => read_record(&path),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Err(NativeClientError::Missing("Room"))
-            }
-            Err(error) => Err(error.into()),
-        }
+        read_record(&self.rooms_registry().join(format!("{name}.json")))
     }
 
     /// Records a Room; refuses to replace an existing record of that name.
     pub fn record_room(&self, record: &RoomRecord) -> Result<()> {
         validate_room_name(&record.name)?;
-        let directory = self.rooms_registry();
-        std::fs::create_dir_all(&directory)?;
-        let target = directory.join(format!("{}.json", record.name));
-        let staged = directory.join(format!(".{}.{}.tmp", record.name, uuid::Uuid::new_v4()));
-        let bytes = serde_json::to_vec_pretty(record)
-            .map_err(|_| NativeClientError::InvalidState("Room record encoding failed"))?;
-        {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staged)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        // Hard link then unlink: never replaces an existing record.
-        let linked = std::fs::hard_link(&staged, &target);
-        let _ = std::fs::remove_file(&staged);
-        match linked {
+        std::fs::create_dir_all(self.rooms_registry())?;
+        let staged = self.stage_record(record)?;
+        // A hard link never replaces an existing record.
+        match std::fs::hard_link(&staged.staged, &staged.target) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(
                 NativeClientError::InvalidState("a Room with this name already exists"),
@@ -277,6 +260,11 @@ impl NativeWorkspace {
     /// and replaces it only on `commit`; dropped uncommitted, it is removed.
     pub fn stage_room_update(&self, record: &RoomRecord) -> Result<StagedRoomUpdate> {
         self.room(&record.name)?;
+        self.stage_record(record)
+    }
+
+    /// Writes and syncs `record` under a name of its own in the registry.
+    fn stage_record(&self, record: &RoomRecord) -> Result<StagedRoomUpdate> {
         let directory = self.rooms_registry();
         let target = directory.join(format!("{}.json", record.name));
         let staged = directory.join(format!(".{}.{}.tmp", record.name, uuid::Uuid::new_v4()));
@@ -436,13 +424,6 @@ fn lock_file(path: &Path) -> Result<std::fs::File> {
 /// Refuses unless the record at `path` is `room` itself: the same name,
 /// Worktree, Layer and creation time (its other fields may have changed).
 fn check_same_room(path: &Path, room: &RoomRecord) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(NativeClientError::Missing("Room"));
-        }
-        Err(error) => return Err(error.into()),
-    }
     let current = read_record(path)?;
     if current.name != room.name
         || current.worktree_id != room.worktree_id
@@ -456,8 +437,6 @@ fn check_same_room(path: &Path, room: &RoomRecord) -> Result<()> {
     Ok(())
 }
 
-/// Unregisters a virtual Room's disconnected VFS root so its folder can be
-/// deleted (its work is already captured in the Store).
 /// Whether `root` still holds a virtual Room's control file.
 pub fn is_virtual_room_root(root: &Path) -> bool {
     #[cfg(windows)]
@@ -471,6 +450,8 @@ pub fn is_virtual_room_root(root: &Path) -> bool {
     }
 }
 
+/// Unregisters a virtual Room's disconnected VFS root so its folder can be
+/// deleted (its work is already captured in the Store).
 pub fn unregister_virtual_room(root: &Path) -> Result<()> {
     #[cfg(windows)]
     {
@@ -528,7 +509,10 @@ pub fn virtual_room_origin(start: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
 }
 
 fn read_record(path: &Path) -> Result<RoomRecord> {
-    let bytes = std::fs::read(path)?;
+    let bytes = std::fs::read(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => NativeClientError::Missing("Room"),
+        _ => error.into(),
+    })?;
     if bytes.len() > 256 * 1024 {
         return Err(NativeClientError::InvalidState("Room record is too large"));
     }
@@ -633,6 +617,22 @@ mod tests {
 
         workspace.update_room(&merged(&second, "d")).unwrap();
         assert_eq!(workspace.room("agent").unwrap(), merged(&second, "d"));
+        drop(workspace);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A Room dropped while the registry is read leaves the others listed.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_gone_since_the_folder_was_read_is_not_a_room() {
+        let root = std::env::temp_dir().join(format!("layrs-room-gone-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let workspace = NativeWorkspace::initialize(&root, "Room gone").unwrap();
+        std::fs::create_dir_all(workspace.rooms_registry()).unwrap();
+        // Its name is listed, its content is not there any more.
+        std::os::unix::fs::symlink("dropped", workspace.rooms_registry().join("agent.json"))
+            .unwrap();
+        assert_eq!(workspace.rooms().unwrap(), vec![]);
         drop(workspace);
         let _ = std::fs::remove_dir_all(&root);
     }
