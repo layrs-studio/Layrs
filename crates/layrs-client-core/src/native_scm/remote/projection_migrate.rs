@@ -33,12 +33,8 @@ impl NativeRemote {
             ));
         }
         let before = workspace.state()?;
-        if projection_dirty(workspace, &before)? {
-            return Err(NativeRemoteError::Invalid(
-                "capture and publish local edits before partial migration",
-            ));
-        }
-        let binding = self.binding(workspace)?;
+        require_unedited(workspace, &before)?;
+        let binding = self.binding_of(workspace, before.space.id())?;
         if binding.pending.is_some() || binding.clone_pending {
             return Err(NativeRemoteError::PublicationPending);
         }
@@ -75,7 +71,7 @@ impl NativeRemote {
             source_operation_id: before.operation.id().clone(),
             source_retained: true,
             source_changed_during_migration: after.operation.id() != before.operation.id()
-                || projection_dirty(workspace, &after)?,
+                || is_edited(workspace, &after)?,
         })
     }
 }

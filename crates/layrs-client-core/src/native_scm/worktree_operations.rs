@@ -87,6 +87,17 @@ pub(super) fn ready_on(
     )
 }
 
+/// Its state while it keeps its files and waits for conflicts to be resolved.
+pub(super) fn waiting(own: &WorktreeViewState) -> WorktreeViewState {
+    WorktreeViewState::new(
+        own.worktree_id().clone(),
+        own.active_layer_id().cloned(),
+        own.base_step_id().cloned(),
+        own.materialized_tree_id().cloned(),
+        WorktreeStatus::Conflicted,
+    )
+}
+
 /// The Layer heads of `source` once `step` is the only head of `layer`.
 pub(super) fn moved_heads(
     source: &WorkspaceState,
@@ -145,13 +156,7 @@ pub(super) fn view_on_step(
     let worktree = if own.active_layer_id() != Some(layer) {
         own.clone()
     } else if conflicted {
-        WorktreeViewState::new(
-            own.worktree_id().clone(),
-            own.active_layer_id().cloned(),
-            own.base_step_id().cloned(),
-            own.materialized_tree_id().cloned(),
-            WorktreeStatus::Conflicted,
-        )
+        waiting(own)
     } else {
         ready_on(source, layer, step.id(), step.root_tree_id())
     };

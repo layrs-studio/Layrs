@@ -206,8 +206,7 @@ impl NativeRemote {
                 "foreign or pending remote binding",
             ));
         }
-        let bootstrap = self.bootstrap(expected)?;
-        receive::require_complete_access(&bootstrap)?;
+        let bootstrap = self.complete_bootstrap(expected)?;
         if !matching_base(&state, &bootstrap) {
             return Err(NativeRemoteError::Invalid(
                 "local project differs from server",
@@ -231,17 +230,7 @@ impl NativeRemote {
             ));
         }
         if current_binding.is_none() {
-            let binding = Binding {
-                origin: self.origin.to_string(),
-                space_id: expected.clone(),
-                client_id: ClientId::parse(format!("client:{}", uuid::Uuid::new_v4()))
-                    .map_err(|_| NativeRemoteError::Invalid("invalid client identity"))?,
-                clone_pending: false,
-                observed: None,
-                pending: None,
-                last_receipt: None,
-            };
-            write_new_binding(&verified, &binding)?;
+            save_first_binding(&verified, &Binding::new(self, expected, None))?;
         }
         Ok(current)
     }
@@ -378,8 +367,8 @@ fn inspect_local(root: &Path) -> std::result::Result<Option<LocalInspection>, &'
     if workspace.needs_repair().map_err(|_| "invalidLayrsStore")? {
         return Err("repairRequired");
     }
-    let binding_path = workspace.store_root().join("native-remote.json");
-    let binding = match std::fs::symlink_metadata(&binding_path) {
+    let path = binding_path(&workspace);
+    let binding = match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return Err("invalidRemoteBinding"),
         Ok(metadata) => {
@@ -388,7 +377,7 @@ fn inspect_local(root: &Path) -> std::result::Result<Option<LocalInspection>, &'
             }
             Some(
                 serde_json::from_slice(
-                    &bounded_file(&binding_path, MAX_OBJECT).map_err(|_| "invalidRemoteBinding")?,
+                    &bounded_file(&path, MAX_OBJECT).map_err(|_| "invalidRemoteBinding")?,
                 )
                 .map_err(|_| "invalidRemoteBinding")?,
             )
@@ -410,24 +399,6 @@ fn reparse(metadata: &std::fs::Metadata) -> bool {
     {
         false
     }
-}
-
-fn write_new_binding(workspace: &NativeWorkspace, binding: &Binding) -> RemoteResult<()> {
-    let path = workspace.store_root().join("native-remote.json");
-    let temp = workspace
-        .store_root()
-        .join(format!("native-remote-{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
-    file.write_all(&serde_json::to_vec(binding)?)?;
-    file.sync_all()?;
-    drop(file);
-    let result = std::fs::hard_link(&temp, &path);
-    let _ = std::fs::remove_file(&temp);
-    result?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -471,7 +442,7 @@ mod tests {
             pending: None,
             last_receipt: None,
         };
-        write_new_binding(&inspected, &binding).unwrap();
+        save_first_binding(&inspected, &binding).unwrap();
         for checkout in [&primary_root, &secondary_root] {
             let (_, _, current_binding) = inspect_local(checkout).unwrap().unwrap();
             assert_eq!(current_binding.unwrap().space_id, binding.space_id);

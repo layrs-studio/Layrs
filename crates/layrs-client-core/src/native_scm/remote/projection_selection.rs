@@ -44,16 +44,7 @@ impl NativeRemote {
                 "receive current authorization before expanding selection",
             ));
         }
-        let binding = Binding {
-            origin: self.origin().into(),
-            space_id: base.space_id.clone(),
-            client_id: ClientId::parse(format!("client:{}", uuid::Uuid::new_v4()))
-                .map_err(local)?,
-            clone_pending: false,
-            observed: Some(base.clone()),
-            pending: None,
-            last_receipt: None,
-        };
+        let binding = Binding::new(self, &base.space_id, Some(base.clone()));
         let mut target = before.snapshot.clone();
         let mut graph = GraphObjects::default();
         let mut files = BTreeMap::new();

@@ -4,8 +4,7 @@ use super::{prepare, *};
 use layrs_core::scm::*;
 use layrs_store::scm::{
     CanonicalConflict, CanonicalObject, CanonicalProduct, EntityRecord, FileAvailability,
-    OperationHeadsCas, RepositoryViewCas, ScmReader, StoreMutation, StoreObjectId,
-    WorktreeActiveOperationCas, WriteBatch,
+    ScmReader, StoreObjectId, WriteBatch,
 };
 use layrs_store_local::scm_v1::checkout::{CheckoutContent, CheckoutEntry};
 use layrs_store_local::scm_v1::{self, NativeScmReader};
@@ -19,7 +18,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -187,19 +186,6 @@ pub struct ReceiveReport {
     pub divergent: bool,
     pub materialized: bool,
 }
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Binding {
-    origin: String,
-    space_id: SpaceId,
-    client_id: ClientId,
-    clone_pending: bool,
-    #[serde(default)]
-    observed: Option<SpaceBootstrap>,
-    pending: Option<SyncTransactionRequest>,
-    last_receipt: Option<SyncTransactionReceipt>,
-}
-
 impl NativeRemote {
     pub fn new(origin: &str, token: &str) -> RemoteResult<Self> {
         Self::build(origin, token, None)
@@ -430,15 +416,7 @@ impl NativeRemote {
         step: &StepId,
     ) -> RemoteResult<Vec<CheckoutEntry>> {
         let bootstrap = self.bootstrap(space)?;
-        let binding = Binding {
-            origin: self.origin.to_string(),
-            space_id: space.clone(),
-            client_id: ClientId::parse(format!("client:{}", uuid::Uuid::new_v4())).expect("UUID"),
-            clone_pending: false,
-            observed: None,
-            pending: None,
-            last_receipt: None,
-        };
+        let binding = Binding::new(self, space, None);
         let graph = self.download_step(&binding, &bootstrap, step)?;
         graph.validate_runner_namespace(step)?;
         graph.entries(step)
@@ -482,19 +460,6 @@ fn validate_session(session: &NativeRemoteSession) -> RemoteResult<()> {
         return Err(NativeRemoteError::Invalid("invalid authentication session"));
     }
     Ok(())
-}
-fn projection_dirty(workspace: &NativeWorkspace, state: &WorkspaceState) -> RemoteResult<bool> {
-    if workspace.needs_repair()? {
-        return Err(NativeRemoteError::Local(NativeClientError::NeedsRepair));
-    }
-    let snapshot = workspace.capture_projection_streaming(state, SnapshotLimits::streaming())?;
-    let expected = state
-        .view
-        .worktrees()
-        .iter()
-        .find(|w| w.worktree_id() == workspace.worktree_id())
-        .and_then(|w| w.materialized_tree_id());
-    Ok(expected != Some(snapshot.root_tree_id()))
 }
 fn validate_fetch_descriptors(plan: &FetchPlanResponse, claim: &FetchClaim) -> RemoteResult<()> {
     match claim {
@@ -567,32 +532,9 @@ fn bounded_file(path: &Path, max: u64) -> RemoteResult<Vec<u8>> {
     }
     Ok(bytes)
 }
-fn remote_lock(workspace: &NativeWorkspace) -> RemoteResult<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(workspace.store_root().join("native-remote.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&file)?;
-    Ok(file)
-}
-fn save_binding(workspace: &NativeWorkspace, binding: &Binding) -> RemoteResult<()> {
-    let path = workspace.store_root().join("native-remote.json");
-    let temp = workspace
-        .store_root()
-        .join(format!("native-remote-{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temp)?;
-    file.write_all(&serde_json::to_vec(binding)?)?;
-    file.sync_all()?;
-    drop(file);
-    layrs_store_local::rename(&temp, &path)?;
-    #[cfg(unix)]
-    File::open(workspace.store_root())?.sync_all()?;
-    Ok(())
+fn union<T: Ord + Clone>(ours: &[T], theirs: &[T]) -> Vec<T> {
+    let all: BTreeSet<_> = ours.iter().chain(theirs).cloned().collect();
+    all.into_iter().collect()
 }
 fn encode(object: &CanonicalObject) -> RemoteResult<(ObjectKind, Vec<u8>)> {
     refuse_whole(object)?;
@@ -668,6 +610,8 @@ fn decode(kind: ObjectKind, bytes: &[u8]) -> RemoteResult<CanonicalObject> {
     Ok(object)
 }
 
+mod accept;
+mod binding;
 mod catalog;
 mod closure;
 mod destination;
@@ -691,14 +635,17 @@ mod projection_publish;
 mod projection_stream;
 pub use projection_directory::NativeProjectionDirectoryPreview;
 mod scoped_review;
+mod source;
 pub use projection_stream::ScopedProjectionPublicationOutcome;
 pub use scoped_review::ScopedReviewCommand;
 mod projection_receive;
 mod projection_restore;
+use binding::*;
 use graph::GraphObjects;
 pub use projection_migrate::ProjectionMigrationOutcome;
 pub use projection_publish::{ProjectionPublicationOutcome, ProjectionPublicationReceipt};
 pub use projection_restore::NativeProjectionRestorePreview;
+use source::*;
 
 fn conflict_references(
     conflict: &CanonicalConflict,

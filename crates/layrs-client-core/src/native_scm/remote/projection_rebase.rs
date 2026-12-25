@@ -368,16 +368,7 @@ impl NativeRemote {
         let historic_entries = historical
             .map(|selection| self.historical_entries(&base, &target, selection))
             .transpose()?;
-        let binding = Binding {
-            origin: self.origin().into(),
-            space_id: base.space_id.clone(),
-            client_id: ClientId::parse(format!("client:{}", uuid::Uuid::new_v4()))
-                .map_err(local)?,
-            clone_pending: false,
-            observed: Some(base.clone()),
-            pending: None,
-            last_receipt: None,
-        };
+        let binding = Binding::new(self, &base.space_id, Some(base.clone()));
         let mut graph = GraphObjects::default();
         let mut spools = BTreeMap::new();
         let mut files = Vec::new();

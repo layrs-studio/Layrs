@@ -132,10 +132,8 @@ pub(crate) fn read_cache(workspace: &NativeWorkspace) -> RemoteResult<Option<Pro
     {
         return Err(NativeRemoteError::Invalid("invalid cached project Lenses"));
     }
-    let binding: Binding = serde_json::from_slice(&bounded_file(
-        &workspace.store_root().join("native-remote.json"),
-        MAX_OBJECT,
-    )?)?;
+    let binding: Binding =
+        serde_json::from_slice(&bounded_file(&binding_path(workspace), MAX_OBJECT)?)?;
     if binding.space_id != cache.space_id || binding.origin != cache.origin {
         return Err(NativeRemoteError::Invalid(
             "cached project Lens origin mismatch",

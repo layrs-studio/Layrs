@@ -133,16 +133,7 @@ impl NativeRemote {
         };
         initial.validate().map_err(local)?;
         selection.validate_snapshot(&initial).map_err(local)?;
-        let binding = Binding {
-            origin: self.origin().into(),
-            space_id: space.clone(),
-            client_id: ClientId::parse(format!("client:{}", uuid::Uuid::new_v4()))
-                .map_err(local)?,
-            clone_pending: false,
-            observed: Some(base.clone()),
-            pending: None,
-            last_receipt: None,
-        };
+        let binding = Binding::new(self, space, Some(base.clone()));
         let mut prepared_files = BTreeMap::new();
         let mut graph = GraphObjects::default();
         let mut total_bytes = 0u64;

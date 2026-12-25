@@ -177,36 +177,12 @@ impl NativeRemote {
         self.transfer_check()?;
         Ok(true)
     }
-
-    pub(super) fn verify_unchanged_checkout(
-        &self,
-        workspace: &NativeWorkspace,
-        source: &WorkspaceState,
-    ) -> RemoteResult<()> {
-        let current = workspace.state()?;
-        if current.operation.id() != source.operation.id()
-            || current.view.id() != source.view.id()
-            || current.worktree != source.worktree
-        {
-            return Err(NativeRemoteError::Local(NativeClientError::StaleCapture));
-        }
-        if projection_dirty(workspace, &current)? {
-            return Err(NativeRemoteError::Invalid(
-                "checkout changed during receive verification",
-            ));
-        }
-        self.transfer_check()
-    }
 }
 
 pub(super) fn report(source: &WorkspaceState) -> ReceiveReport {
     ReceiveReport {
         operation_id: source.operation.id().clone(),
-        divergent: source
-            .view
-            .layer_heads()
-            .iter()
-            .any(|heads| heads.step_ids().len() > 1),
+        divergent: is_divergent(source.view.layer_heads()),
         materialized: false,
     }
 }

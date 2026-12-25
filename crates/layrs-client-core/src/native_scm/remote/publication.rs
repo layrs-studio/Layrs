@@ -1,28 +1,23 @@
 //! Shared immutable preparation and exact durable receipt completion.
 use super::*;
 impl NativeRemote {
-    pub(super) fn publish_controlled(
+    /// Publishes the captured state, moving references by `mode`, or the pending
+    /// request of an earlier attempt.
+    pub(super) fn publish_state(
         &self,
         workspace: &NativeWorkspace,
         mode: Option<LayerMutationMode>,
     ) -> RemoteResult<SyncTransactionReceipt> {
-        let lock = remote_lock(workspace)?;
-        let mut binding = self.binding(workspace)?;
-        if binding.clone_pending {
-            return Err(NativeRemoteError::Invalid(
-                "finish clone before publication",
-            ));
-        }
-        if let Some(pending) = &binding.pending {
-            // This request belongs to an earlier attempt whose commit point is
-            // already durable. Never relabel that unknown outcome as Cancelled.
-            if mode.is_none()
-                && (pending.view_mutation.is_some() || pending.policy_root_mutation.is_some())
-            {
-                return Err(NativeRemoteError::Invalid(
-                    "retry pending reference publication before candidates",
-                ));
+        let mut lock = remote_lock(workspace)?;
+        let state = workspace.state()?;
+        let mut binding = self.binding_of(workspace, state.space.id())?;
+        binding.require_cloned()?;
+        if binding.pending.is_some() {
+            if mode.is_none() {
+                binding.require_no_pending_reference()?;
             }
+            // The commit point of that attempt is already durable: its unknown
+            // outcome is never reported as Cancelled.
             self.transfer_begin_commit().map_err(|error| match error {
                 NativeRemoteError::Cancelled => NativeRemoteError::PublicationPending,
                 other => other,
@@ -30,39 +25,31 @@ impl NativeRemote {
             return self.finish_publication(workspace, &mut binding);
         }
         self.transfer_check()?;
-        let source = workspace.state()?;
-        if projection_dirty(workspace, &source)? {
-            return Err(NativeRemoteError::Invalid(
-                "capture or preserve edits before cancellable publication",
-            ));
-        }
-        let before = publication_journal(workspace)?;
-        drop(lock);
-        // No Store writer or remote journal lock spans preparation/uploads.
-        // The request freezes immutable history, never mutable filesystem bytes.
-        let (remote, request) = self.prepare_publication(workspace, &source, &binding, mode)?;
-        self.transfer_check()?;
-        let _lock = remote_lock(workspace)?;
-        let current = workspace.state()?;
-        if publication_journal(workspace)? != before
-            || current.operation.id() != source.operation.id()
-            || current.view.id() != source.view.id()
-        {
-            return Err(NativeRemoteError::Local(NativeClientError::StaleCapture));
-        }
-        if projection_dirty(workspace, &current)? {
-            return Err(NativeRemoteError::Invalid(
-                "checkout changed during upload; capture or preserve edits before publication",
-            ));
-        }
-        self.transfer_begin_commit()?;
+        let (remote, request) = if self.transfer.is_none() {
+            let state = captured(workspace, state)?;
+            self.prepare_publication(workspace, &state, &binding, mode)?
+        } else {
+            require_unedited(workspace, &state)?;
+            let source = Source::read(workspace, state)?;
+            // Neither the lock nor a Store writer is held during the uploads.
+            // The request freezes immutable history, never mutable files.
+            drop(lock);
+            let prepared = self.prepare_publication(workspace, &source.state, &binding, mode)?;
+            self.transfer_check()?;
+            lock = remote_lock(workspace)?;
+            source.require_unchanged(workspace)?;
+            self.transfer_begin_commit()?;
+            prepared
+        };
         binding.observed = Some(remote);
         binding.pending = Some(request);
         save_binding(workspace, &binding)?;
-        // Keep the per-checkout remote journal serialized until the matching
-        // receipt is recorded. Native Store writes remain independently usable.
-        self.finish_publication(workspace, &mut binding)
+        // The lock is held until the matching receipt is recorded.
+        let receipt = self.finish_publication(workspace, &mut binding);
+        drop(lock);
+        receipt
     }
+
     pub(super) fn prepare_publication(
         &self,
         workspace: &NativeWorkspace,
@@ -95,31 +82,10 @@ impl NativeRemote {
         for objects in graph.uploads()? {
             self.upload_missing(binding, workspace, &mut graph, &objects)?;
         }
-        let view = RepositoryView::new(
-            state.space.id().clone(),
-            state.view.layer_heads().to_vec(),
-            state.view.marker_ids().to_vec(),
-            state.view.release_ids().to_vec(),
-            vec![],
-        )?;
-        let layer_mutations = view
-            .layer_heads()
-            .iter()
-            .filter(|heads| {
-                remote
-                    .current_repository_view
-                    .record
-                    .layer_heads()
-                    .iter()
-                    .find(|h| h.layer_id() == heads.layer_id())
-                    .is_none_or(|h| h.step_ids() != heads.step_ids())
-            })
-            .map(|heads| LayerMutationIntent {
-                layer_id: heads.layer_id().clone(),
-                mode: mode.unwrap_or(LayerMutationMode::Advance),
-                decision_product_object_id: None,
-            })
-            .collect();
+        let view_mutation = match mode {
+            Some(mode) => moved_references(state, &remote, mode)?,
+            None => None,
+        };
         let mut request = SyncTransactionRequest {
             protocol: SyncV3Protocol::V3,
             message_type: TransactionRequestType::Request,
@@ -131,32 +97,9 @@ impl NativeRemote {
             steps,
             observations: vec![],
             products,
-            view_mutation: Some(RepositoryViewMutation {
-                mutation_id: MutationId::parse(format!("mutation:{}", uuid::Uuid::new_v4()))
-                    .expect("UUID"),
-                expected_current_view_id: remote.current_repository_view.repository_view_id.clone(),
-                expected_generation: remote.current_repository_view_generation,
-                proposed_view: ProposedRepositoryView::Inline { view },
-                layer_mutations,
-                expected_policy_version_object_ids: captured_policy_version_object_ids(
-                    &remote.current_policy_set.record,
-                )
-                .map_err(|_| NativeRemoteError::Invalid("invalid policies"))?,
-            }),
+            view_mutation,
             policy_root_mutation: None,
         };
-        if mode.is_none() {
-            request.view_mutation = None;
-        }
-        if let Some(RepositoryViewMutation {
-            proposed_view: ProposedRepositoryView::Inline { view },
-            ..
-        }) = &request.view_mutation
-        {
-            if view.id() == remote.current_repository_view.record.id() {
-                request.view_mutation = None;
-            }
-        }
         request.request_digest = request
             .computed_request_digest()
             .map_err(|_| NativeRemoteError::Invalid("invalid transaction"))?;
@@ -186,136 +129,78 @@ impl NativeRemote {
             ));
         }
         let receipt = self.transact(request)?;
-        if receipt.status == ReceiptStatus::Applied {
-            // An Integrate may apply on a View this client never observed. Its
-            // result cannot be rebuilt locally, so fetch the exact View named.
-            let fetched = match (&binding.observed, receipt.view_result.as_ref()) {
-                (Some(observed), Some(result))
-                    if result.old_repository_view_id
-                        != observed.current_repository_view.repository_view_id
-                        || result.old_generation != observed.current_repository_view_generation =>
-                {
-                    Some(self.receipt_view(binding, &result.new_repository_view_id)?)
-                }
-                _ => None,
-            };
-            if let (Some(observed), Some(result)) =
-                (&mut binding.observed, receipt.view_result.as_ref())
-            {
-                super::remote_products::apply_projections(observed, &request.products);
-                observed
-                    .product_roots
-                    .extend(receipt.accepted_products.iter().cloned());
-                observed.product_roots.sort();
-                observed.product_roots.dedup();
-                let mut heads = observed
-                    .current_repository_view
-                    .record
-                    .layer_heads()
-                    .to_vec();
-                let mut changed = Vec::new();
-                for change in &result.layer_results {
-                    let replacement =
-                        LayerHeadSet::new(change.layer_id.clone(), change.resulting_heads.clone())?;
-                    if let Some(old) = heads.iter_mut().find(|h| h.layer_id() == &change.layer_id) {
-                        *old = replacement.clone();
-                    } else {
-                        heads.push(replacement.clone());
-                    }
-                    changed.push(replacement);
-                }
-                let proposed = match &request
-                    .view_mutation
-                    .as_ref()
-                    .expect("publication mutation")
-                    .proposed_view
-                {
-                    ProposedRepositoryView::Inline { view } => view,
-                    _ => {
-                        return Err(NativeRemoteError::Invalid(
-                            "publication journal requires inline View",
-                        ));
-                    }
-                };
-                let view = match fetched {
-                    // The server keeps every current reference and adds the
-                    // proposed ones; mutated Layers hold the receipt's heads.
-                    Some(view)
-                        if view.space_id() != &observed.space_id
-                            || changed
-                                .iter()
-                                .any(|heads| !view.layer_heads().contains(heads))
-                            || proposed
-                                .marker_ids()
-                                .iter()
-                                .any(|id| !view.marker_ids().contains(id))
-                            || proposed
-                                .release_ids()
-                                .iter()
-                                .any(|id| !view.release_ids().contains(id)) =>
-                    {
-                        return Err(NativeRemoteError::Invalid(
-                            "receipt resulting View contradicts the request",
-                        ));
-                    }
-                    Some(view) => view,
-                    None => {
-                        let markers: BTreeSet<_> = observed
-                            .current_repository_view
-                            .record
-                            .marker_ids()
-                            .iter()
-                            .chain(proposed.marker_ids())
-                            .cloned()
-                            .collect();
-                        let releases: BTreeSet<_> = observed
-                            .current_repository_view
-                            .record
-                            .release_ids()
-                            .iter()
-                            .chain(proposed.release_ids())
-                            .cloned()
-                            .collect();
-                        RepositoryView::new(
-                            observed.space_id.clone(),
-                            heads,
-                            markers.into_iter().collect(),
-                            releases.into_iter().collect(),
-                            vec![],
-                        )?
-                    }
-                };
-                if view.id() != &result.new_repository_view_id {
-                    return Err(NativeRemoteError::Invalid(
-                        "receipt resulting View identity mismatch",
-                    ));
-                }
-                for heads in view.layer_heads() {
-                    if let Some(layer) = observed
-                        .layers
-                        .iter_mut()
-                        .find(|l| l.record.id() == heads.layer_id())
-                    {
-                        layer.head_step_ids = heads.step_ids().to_vec();
-                    }
-                }
-                observed.current_repository_view = RepositoryViewProjection {
-                    repository_view_id: view.id().clone(),
-                    record: view,
-                };
-                observed.current_repository_view_generation = result.new_generation;
-                if let Some(cursor) = receipt.event_cursor.as_ref() {
-                    observed.watermark_cursor = cursor.clone();
-                }
-                if let Some(sequence) = receipt.last_event_sequence.as_ref() {
-                    observed.watermark_sequence = *sequence;
-                }
-            }
+        let applied = receipt.view_result.as_ref();
+        let applied = applied.filter(|_| receipt.status == ReceiptStatus::Applied);
+        if let (Some(result), Some(observed)) = (applied, &binding.observed) {
+            let view = self.applied_view(binding, observed, request, result)?;
+            let mut observed = observed.clone();
+            super::remote_products::apply_projections(&mut observed, &request.products);
+            observe_applied(&mut observed, view, &receipt, result.new_generation);
+            binding.observed = Some(observed);
         }
         binding.pending = None;
         binding.last_receipt = Some(receipt.clone());
         save_binding(workspace, binding)?;
         Ok(receipt)
+    }
+    /// The View that `result` names: the observed one with the references of
+    /// `request`. An Integrate may apply on a View this client never observed;
+    /// its result cannot be rebuilt here, so that exact View is fetched.
+    fn applied_view(
+        &self,
+        binding: &Binding,
+        observed: &SpaceBootstrap,
+        request: &SyncTransactionRequest,
+        result: &RepositoryViewResult,
+    ) -> RemoteResult<RepositoryView> {
+        let proposed = match request.view_mutation.as_ref().map(|m| &m.proposed_view) {
+            Some(ProposedRepositoryView::Inline { view }) => view,
+            _ => {
+                return Err(NativeRemoteError::Invalid(
+                    "publication journal requires inline View",
+                ));
+            }
+        };
+        let changed = result
+            .layer_results
+            .iter()
+            .map(|layer| LayerHeadSet::new(layer.layer_id.clone(), layer.resulting_heads.clone()))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let before = &observed.current_repository_view;
+        let view = if result.old_repository_view_id == before.repository_view_id
+            && result.old_generation == observed.current_repository_view_generation
+        {
+            let mut heads = before.record.layer_heads().to_vec();
+            heads.retain(|old| changed.iter().all(|new| new.layer_id() != old.layer_id()));
+            heads.extend(changed);
+            RepositoryView::new(
+                observed.space_id.clone(),
+                heads,
+                union(before.record.marker_ids(), proposed.marker_ids()),
+                union(before.record.release_ids(), proposed.release_ids()),
+                vec![],
+            )?
+        } else {
+            let view = self.receipt_view(binding, &result.new_repository_view_id)?;
+            // The server keeps every current reference and adds the proposed
+            // ones; mutated Layers hold the receipt's heads.
+            if view.space_id() != &observed.space_id
+                || !contains_all(view.layer_heads(), &changed)
+                || !contains_all(view.marker_ids(), proposed.marker_ids())
+                || !contains_all(view.release_ids(), proposed.release_ids())
+            {
+                return Err(NativeRemoteError::Invalid(
+                    "receipt resulting View contradicts the request",
+                ));
+            }
+            view
+        };
+        if view.id() != &result.new_repository_view_id {
+            return Err(NativeRemoteError::Invalid(
+                "receipt resulting View identity mismatch",
+            ));
+        }
+        Ok(view)
     }
     /// Fetches the View a receipt names under that View's own authorization
     /// root. The download verifies its content identity before it is returned.
@@ -353,13 +238,79 @@ impl NativeRemote {
     }
 }
 
-fn publication_journal(workspace: &NativeWorkspace) -> RemoteResult<Option<Vec<u8>>> {
-    let path = workspace.store_root().join("native-remote.json");
-    if path.try_exists()? {
-        Ok(Some(bounded_file(&path, MAX_OBJECT)?))
-    } else {
-        Ok(None)
+/// The references of `state`, unless they are those of the server already.
+fn moved_references(
+    state: &WorkspaceState,
+    remote: &SpaceBootstrap,
+    mode: LayerMutationMode,
+) -> RemoteResult<Option<RepositoryViewMutation>> {
+    let view = RepositoryView::new(
+        state.space.id().clone(),
+        state.view.layer_heads().to_vec(),
+        state.view.marker_ids().to_vec(),
+        state.view.release_ids().to_vec(),
+        vec![],
+    )?;
+    let current = &remote.current_repository_view;
+    if view.id() == current.record.id() {
+        return Ok(None);
     }
+    let moved = view
+        .layer_heads()
+        .iter()
+        .filter(|heads| !current.record.layer_heads().contains(heads));
+    let layer_mutations = moved
+        .map(|heads| LayerMutationIntent {
+            layer_id: heads.layer_id().clone(),
+            mode,
+            decision_product_object_id: None,
+        })
+        .collect();
+    Ok(Some(RepositoryViewMutation {
+        mutation_id: MutationId::parse(format!("mutation:{}", uuid::Uuid::new_v4())).expect("UUID"),
+        expected_current_view_id: current.repository_view_id.clone(),
+        expected_generation: remote.current_repository_view_generation,
+        proposed_view: ProposedRepositoryView::Inline { view },
+        layer_mutations,
+        expected_policy_version_object_ids: captured_policy_version_object_ids(
+            &remote.current_policy_set.record,
+        )
+        .map_err(|_| NativeRemoteError::Invalid("invalid policies"))?,
+    }))
+}
+
+/// Moves `observed` to the state that `receipt` left on the server.
+fn observe_applied(
+    observed: &mut SpaceBootstrap,
+    view: RepositoryView,
+    receipt: &SyncTransactionReceipt,
+    generation: u64,
+) {
+    let roots = &mut observed.product_roots;
+    roots.extend(receipt.accepted_products.iter().cloned());
+    roots.sort();
+    roots.dedup();
+    for heads in view.layer_heads() {
+        let mut layers = observed.layers.iter_mut();
+        if let Some(layer) = layers.find(|layer| layer.record.id() == heads.layer_id()) {
+            layer.head_step_ids = heads.step_ids().to_vec();
+        }
+    }
+    observed.current_repository_view = RepositoryViewProjection {
+        repository_view_id: view.id().clone(),
+        record: view,
+    };
+    observed.current_repository_view_generation = generation;
+    if let Some(cursor) = receipt.event_cursor.as_ref() {
+        observed.watermark_cursor = cursor.clone();
+    }
+    if let Some(sequence) = receipt.last_event_sequence.as_ref() {
+        observed.watermark_sequence = *sequence;
+    }
+}
+
+fn contains_all<T: PartialEq>(all: &[T], some: &[T]) -> bool {
+    some.iter().all(|item| all.contains(item))
 }
 
 /// Reqwest reads on its own body worker. Bound each read and observe the same

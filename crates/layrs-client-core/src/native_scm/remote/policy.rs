@@ -160,9 +160,7 @@ impl NativeRemote {
     ) -> RemoteResult<Option<NativePolicyPreview>> {
         let _lock = remote_lock(workspace)?;
         let binding = self.binding(workspace)?;
-        if binding.clone_pending {
-            return Err(invalid());
-        }
+        binding.require_cloned()?;
         let Some(pending) = &binding.pending else {
             return Ok(None);
         };
@@ -186,9 +184,7 @@ impl NativeRemote {
     ) -> RemoteResult<NativePolicyPreview> {
         let _lock = remote_lock(workspace)?;
         let binding = self.binding(workspace)?;
-        if binding.clone_pending {
-            return Err(invalid());
-        }
+        binding.require_cloned()?;
         let principal = self.current_principal()?;
         if let Some(pending) = &binding.pending {
             if pending.policy_root_mutation.is_none() {
@@ -256,9 +252,7 @@ impl NativeRemote {
         validate(preview)?;
         let _lock = remote_lock(workspace).map_err(|_| NativeRemoteError::LockUnavailable)?;
         let mut binding = self.binding(workspace)?;
-        if binding.clone_pending {
-            return Err(invalid());
-        }
+        binding.require_cloned()?;
         let principal = self.current_principal()?;
         self.check_policy_scope(workspace, preview, &principal)?;
         let evidence_uploaded = if let Some(pending) = &binding.pending {
@@ -274,10 +268,7 @@ impl NativeRemote {
             }
             intent.evidence_uploaded
         } else {
-            if workspace
-                .store_root()
-                .join("native-remote.json")
-                .try_exists()?
+            if binding_path(workspace).try_exists()?
                 && binding.client_id != preview.request.client_id
             {
                 return Err(invalid());

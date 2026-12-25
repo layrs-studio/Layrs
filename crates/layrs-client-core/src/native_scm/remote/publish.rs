@@ -8,11 +8,7 @@ const UPLOAD_BATCH: usize = 128;
 impl NativeRemote {
     pub(crate) fn choose_bound_space(&self, workspace: &NativeWorkspace) -> RemoteResult<SpaceId> {
         let binding = self.binding(workspace)?;
-        if binding.clone_pending {
-            return Err(NativeRemoteError::Invalid(
-                "clone incomplete before administrative selection",
-            ));
-        }
+        binding.require_cloned()?;
         Ok(binding.space_id)
     }
     /// Provision a new Workspace using the existing native Space and base Layer IDs.
@@ -57,28 +53,6 @@ impl NativeRemote {
         }
         Ok(response)
     }
-    pub(super) fn binding(&self, workspace: &NativeWorkspace) -> RemoteResult<Binding> {
-        let path = workspace.store_root().join("native-remote.json");
-        let state = workspace.state()?;
-        if path.try_exists()? {
-            let value: Binding = serde_json::from_slice(&bounded_file(&path, MAX_OBJECT)?)?;
-            if value.origin != self.origin.as_str() || value.space_id != *state.space.id() {
-                return Err(NativeRemoteError::Invalid("remote binding mismatch"));
-            }
-            Ok(value)
-        } else {
-            Ok(Binding {
-                origin: self.origin.to_string(),
-                space_id: state.space.id().clone(),
-                client_id: ClientId::parse(format!("client:{}", uuid::Uuid::new_v4()))
-                    .expect("UUID"),
-                clone_pending: false,
-                observed: None,
-                pending: None,
-                last_receipt: None,
-            })
-        }
-    }
     /// Capture local files, upload the complete immutable closure, then persist a
     /// stable transaction before sending it. A retry replays the exact request.
     pub fn publish(
@@ -86,7 +60,7 @@ impl NativeRemote {
         workspace: &NativeWorkspace,
         mode: LayerMutationMode,
     ) -> RemoteResult<SyncTransactionReceipt> {
-        self.publish_internal(workspace, Some(mode))
+        self.publish_state(workspace, Some(mode))
     }
     /// Admit immutable local candidates without moving any remote head or named
     /// reference. Rewritten published heads require a separate authorized Choose.
@@ -95,59 +69,7 @@ impl NativeRemote {
         &self,
         workspace: &NativeWorkspace,
     ) -> RemoteResult<SyncTransactionReceipt> {
-        self.publish_internal(workspace, None)
-    }
-    fn publish_internal(
-        &self,
-        workspace: &NativeWorkspace,
-        mode: Option<LayerMutationMode>,
-    ) -> RemoteResult<SyncTransactionReceipt> {
-        if self.transfer.is_some() {
-            return self.publish_controlled(workspace, mode);
-        }
-        let _lock = remote_lock(workspace)?;
-        let mut binding = self.binding(workspace)?;
-        if binding.clone_pending {
-            return Err(NativeRemoteError::Invalid(
-                "finish clone with receive before publication",
-            ));
-        }
-        if mode.is_none()
-            && binding.pending.as_ref().is_some_and(|request| {
-                request.view_mutation.is_some() || request.policy_root_mutation.is_some()
-            })
-        {
-            return Err(NativeRemoteError::Invalid(
-                "retry the pending reference publication before admitting candidates",
-            ));
-        }
-        if binding.pending.is_none() {
-            if workspace
-                .state()?
-                .view
-                .layer_heads()
-                .iter()
-                .any(|h| h.step_ids().len() > 1)
-                || workspace.state()?.view.worktrees().iter().any(|w| {
-                    w.worktree_id() == workspace.worktree_id()
-                        && w.status() == WorktreeStatus::Conflicted
-                })
-            {
-                if projection_dirty(workspace, &workspace.state()?)? {
-                    return Err(NativeRemoteError::Invalid(
-                        "resolve dirty divergent checkout before publication",
-                    ));
-                }
-            } else {
-                workspace.capture()?;
-            }
-            let state = workspace.state()?;
-            let (remote, request) = self.prepare_publication(workspace, &state, &binding, mode)?;
-            binding.observed = Some(remote.clone());
-            binding.pending = Some(request);
-            save_binding(workspace, &binding)?;
-        }
-        self.finish_publication(workspace, &mut binding)
+        self.publish_state(workspace, None)
     }
     /// Uploads those of `objects` which the server does not hold yet.
     pub(super) fn upload_missing(

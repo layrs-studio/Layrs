@@ -27,7 +27,7 @@ fn remote_dirty_check_streams_files_above_legacy_limit_without_mutation() {
     }
     let workspace = NativeWorkspace::initialize(&directory.0, "Streaming dirty check").unwrap();
     let state = workspace.state().unwrap();
-    assert!(!projection_dirty(&workspace, &state).unwrap());
+    assert!(!is_edited(&workspace, &state).unwrap());
     let change = |byte| {
         let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.seek(SeekFrom::Start(64 * 1024 * 1024 + 5)).unwrap();
@@ -35,9 +35,9 @@ fn remote_dirty_check_streams_files_above_legacy_limit_without_mutation() {
         file.sync_all().unwrap();
     };
     change(255);
-    assert!(projection_dirty(&workspace, &state).unwrap());
+    assert!(is_edited(&workspace, &state).unwrap());
     change(64);
-    assert!(!projection_dirty(&workspace, &state).unwrap());
+    assert!(!is_edited(&workspace, &state).unwrap());
     let current = workspace.state().unwrap();
     assert_eq!(current.operation, state.operation);
     assert_eq!(current.view, state.view);

@@ -86,18 +86,6 @@ fn current(
     Ok(state)
 }
 
-fn binding(remote: &NativeRemote, base: &SpaceBootstrap) -> RemoteResult<Binding> {
-    Ok(Binding {
-        origin: remote.origin().into(),
-        space_id: base.space_id.clone(),
-        client_id: ClientId::parse(format!("client:{}", uuid::Uuid::new_v4())).map_err(local)?,
-        clone_pending: false,
-        observed: Some(base.clone()),
-        pending: None,
-        last_receipt: None,
-    })
-}
-
 fn authority(
     store: &ProjectionStore,
     base: &SpaceBootstrap,
@@ -140,7 +128,7 @@ impl NativeRemote {
                 "offline observation principal changed",
             ));
         }
-        let binding = binding(self, &base)?;
+        let binding = Binding::new(self, &base.space_id, Some(base.clone()));
         let mut graph = GraphObjects::default();
         self.fetch_visit(
             &binding,
@@ -319,7 +307,7 @@ impl NativeRemote {
             return Ok(acquisition);
         }
         let base = self.bootstrap(&store.identity().space_id)?;
-        let binding = binding(self, &base)?;
+        let binding = Binding::new(self, &base.space_id, Some(base.clone()));
         let mut total = 0u64;
         for (index, operand) in operands.iter().enumerate() {
             if operand.paths.is_empty() {

@@ -16,11 +16,7 @@ impl NativeRemote {
     ) -> RemoteResult<SyncTransactionReceipt> {
         let _lock = remote_lock(workspace)?;
         let mut binding = self.binding(workspace)?;
-        if binding.clone_pending {
-            return Err(NativeRemoteError::Invalid(
-                "finish clone before publishing an observation",
-            ));
-        }
+        binding.require_cloned()?;
         let identity = self.whoami()?;
         let principal: PrincipalId = serde_json::from_value(identity["principal_id"].clone())?;
         let actor: ActorId = serde_json::from_value(identity["actor_id"].clone())?;
