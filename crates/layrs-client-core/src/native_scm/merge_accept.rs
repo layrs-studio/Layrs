@@ -147,7 +147,7 @@ impl NativeWorkspace {
         let (before, after) = if active && clean {
             let base = base_step(source)?;
             let before = self.read_step_projection_once_with(&store, source.space.id(), &base)?;
-            let after = proposed_projection(&reader, &bundle, &before)?;
+            let after = proposed_projection(&reader, &bundle, &base, &before)?;
             (before, after)
         } else {
             (vec![], vec![])

@@ -74,5 +74,3 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   precheck, reuse prepared files between retries, add fault points.
 - One index per Worktree instead of the change index and the status view.
 - Incremental Room capture, only with an observer proven complete.
-- `diff`, `revert`, `replay` and `squash` of old Steps take 5 to 19 s at 99,000
-  files.

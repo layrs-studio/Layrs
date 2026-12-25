@@ -342,6 +342,20 @@ impl NativeWorkspace {
     }
 }
 
+/// A Step of the history of `space`.
+pub(super) fn admitted_step(
+    reader: &NativeScmReader<'_>,
+    space: &SpaceId,
+    step: &StepId,
+) -> Result<Step> {
+    if !reader.object_admitted_to_space(&StoreObjectId::Step(step.clone()), space)? {
+        return Err(NativeClientError::Missing("Step admitted to this Space"));
+    }
+    reader
+        .get_step(step)?
+        .ok_or(NativeClientError::Missing("Step"))
+}
+
 pub(super) fn base_step(source: &WorkspaceState) -> Result<StepId> {
     source
         .view

@@ -48,6 +48,7 @@ mod projection;
 pub mod remote;
 mod remote_choose;
 mod remote_products;
+mod tree_projection;
 pub use remote_choose::NativeChoosePreview;
 mod transfer_control;
 pub use transfer_control::{NativeTransferCancelStatus, NativeTransferControl};

@@ -1,7 +1,12 @@
 //! Prepared local rewrites. Immutable Steps and named points remain reachable
 //! through old Operations; acceptance only moves the selected active Layer.
 use super::Result;
-use super::{merge, projection::proposed_projection, references::base_step, *};
+use super::{
+    merge,
+    projection::proposed_projection,
+    references::{admitted_step, base_step},
+    *,
+};
 use layrs_core::scm::*;
 #[path = "rewrite_conflict.rs"]
 mod conflicted;
@@ -213,7 +218,7 @@ impl NativeWorkspace {
         let mut selected = vec![];
         let mut cursor = target.clone();
         let parents = loop {
-            let step = merge::admitted_step(&reader, state.space.id(), &cursor)?;
+            let step = admitted_step(&reader, state.space.id(), &cursor)?;
             if step.parent_step_ids().len() > 1 {
                 return Err(NativeClientError::InvalidState(
                     "squash range must be linear; merge Steps unsupported",
@@ -316,7 +321,7 @@ impl NativeWorkspace {
         let before = self.read_step_projection_once_with(store, state.space.id(), target)?;
         let after = if bundle.conflicts.is_empty() {
             let reader = NativeScmReader::new(store)?;
-            Some(proposed_projection(&reader, &bundle, &before)?)
+            Some(proposed_projection(&reader, &bundle, target, &before)?)
         } else {
             None
         };

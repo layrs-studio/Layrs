@@ -1,6 +1,6 @@
 //! Deterministic history pages pinned to immutable roots. Captures between page
 //! requests cannot insert rows into an existing traversal. No rename inference.
-use super::{NativeClientError, NativeWorkspace, Result};
+use super::{references::admitted_step, NativeClientError, NativeWorkspace, Result};
 use layrs_core::scm::{
     ActorId, Operation, OperationId, RepoPath, Step, StepId, StepObservation, Timestamp, TreeEntry,
     TreeEntryTarget, TreeId,
@@ -120,14 +120,7 @@ impl NativeWorkspace {
                     "history traversal limit exceeded",
                 ));
             }
-            if !reader
-                .object_admitted_to_space(&StoreObjectId::Step(id.clone()), state.space.id())?
-            {
-                return Err(NativeClientError::Missing("Step admitted to this Space"));
-            }
-            let step = reader
-                .get_step(&id)?
-                .ok_or(NativeClientError::Missing("history Step"))?;
+            let step = admitted_step(&reader, state.space.id(), &id)?;
             pending.extend(step.parent_step_ids().iter().rev().cloned());
             let step_observations = projection.by_step.get(&id).cloned().unwrap_or_default();
             let mut observation_matches = !filtered;

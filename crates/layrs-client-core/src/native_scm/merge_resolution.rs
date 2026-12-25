@@ -105,7 +105,7 @@ impl NativeWorkspace {
         let transition = if active && clean {
             let base = base_step(source)?;
             let before = self.read_step_projection_once_with(&store, source.space.id(), &base)?;
-            let after = proposed_projection(&reader, &preview.bundle, &before)?;
+            let after = proposed_projection(&reader, &preview.bundle, &base, &before)?;
             Some((before, after))
         } else {
             None

@@ -254,14 +254,8 @@ pub(super) fn preview_changes(
     before: &[CheckoutProjectionEntry],
     after: &[CheckoutProjectionEntry],
 ) -> Result<Vec<NativeFileChange>> {
-    let total = before.iter().chain(after).try_fold(0u64, |total, entry| {
-        let length = match &entry.content {
-            CheckoutProjectionContent::File { byte_length, .. } => *byte_length,
-            CheckoutProjectionContent::Symlink { target } => target.len() as u64,
-        };
-        total.checked_add(length).filter(|n| *n <= 8 * 1024 * 1024)
-    });
-    if total.is_none() {
+    let (before, after) = &diff::differing(before, after);
+    if !diff::text_is_shown(before, after) {
         return Ok(diff::diff_projection_entries(before, after));
     }
     let store = workspace.open_store()?;

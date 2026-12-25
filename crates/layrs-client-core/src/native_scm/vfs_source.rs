@@ -1,6 +1,6 @@
 //! Verified complete-Store input for a filesystem provider. No network access,
 //! and no Store lock survives a call. Mount lifecycle and acceptance are separate.
-use super::{NativeClientError, NativeWorkspace, Result};
+use super::{references::admitted_step, NativeClientError, NativeWorkspace, Result};
 use layrs_core::scm::{
     FileId, FileManifest, OperationId, RepoPath, SpaceId, StepId, StoreId, Tree, TreeEntryTarget,
     TreeId,
@@ -131,15 +131,7 @@ impl VerifiedVfsSnapshot {
                 "VFS Step is not rooted by the source Operation",
             ));
         }
-        if !reader.object_admitted_to_space(
-            &StoreObjectId::Step(binding.step_id.clone()),
-            &binding.space_id,
-        )? {
-            return Err(NativeClientError::Missing("Step admitted to this Space"));
-        }
-        let step = reader
-            .get_step(&binding.step_id)?
-            .ok_or(NativeClientError::Missing("VFS source Step"))?;
+        let step = admitted_step(&reader, &binding.space_id, &binding.step_id)?;
         validate_vfs_tree_namespace(step.root_tree_id(), cancel, &mut |id| {
             reader
                 .get_tree(id)?

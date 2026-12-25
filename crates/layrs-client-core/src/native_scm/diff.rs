@@ -1,4 +1,8 @@
-use super::{references::base_step, NativeClientError, NativeWorkspace, Result};
+use super::{
+    references::{admitted_step, base_step},
+    tree_projection::TreeProjector,
+    NativeClientError, NativeWorkspace, Result,
+};
 use layrs_core::scm::StepId;
 pub use layrs_core::scm::{NativeDiffLine, NativeFileChange};
 use layrs_store::scm::ScmReader;
@@ -26,7 +30,8 @@ pub struct StatusReport {
     pub state: super::WorkspaceState,
 }
 
-/// A folder observed different from its base, not described yet.
+/// A folder observed different from its base, not described yet: the entries
+/// that differ.
 pub(super) struct ChangedFolder {
     base: super::CaptureBase,
     step: StepId,
@@ -41,7 +46,7 @@ impl ChangedFolder {
     pub(super) fn summary(&self) -> (Vec<NativeFileChange>, bool) {
         (
             diff_projection_entries(&self.before, &self.after),
-            small_projection(&self.before, &self.after),
+            text_is_shown(&self.before, &self.after),
         )
     }
 }
@@ -354,6 +359,7 @@ impl NativeWorkspace {
             return Ok(None);
         }
         drop(span);
+        let (before, after) = differing(&before, &after);
         Ok(Some(ChangedFolder {
             base,
             step: base_step(state)?,
@@ -365,14 +371,14 @@ impl NativeWorkspace {
 
     pub(super) fn describe_changes(&self, folder: &ChangedFolder) -> Result<Vec<NativeFileChange>> {
         let ChangedFolder { before, after, .. } = folder;
-        if !small_projection(before, after) {
+        if !text_is_shown(before, after) {
             return Ok(diff_projection_entries(before, after));
         }
-        let changed = changed_paths(before, after);
+        let changed = paths(before, after);
         let old = self.read_step_files_selected(&folder.step, Some(&changed))?;
         // Current bytes of the changed paths only, each proven equal to
         // the projection just observed (otherwise the folder moved on).
-        let current = read_changed_files(folder.checkout.root(), after, &changed)?;
+        let current = read_files(folder.checkout.root(), after)?;
         if self.client().capture_base(self.worktree_id())? != folder.base {
             return Err(NativeClientError::StaleCapture);
         }
@@ -387,12 +393,9 @@ impl NativeWorkspace {
         let store = self.session_store()?;
         let state = self.state_with(&store)?;
         let space = state.space.id();
-        let after = self.read_step_projection_with(&store, space, step)?;
-        let parents = NativeScmReader::new(&store)?
-            .get_step(step)?
-            .ok_or(NativeClientError::Missing("Step"))?
-            .parent_step_ids()
-            .to_vec();
+        let reader = NativeScmReader::new(&store)?;
+        let after = admitted_step(&reader, space, step)?;
+        let parents = after.parent_step_ids();
         let selected = match parent {
             Some(parent) if parents.contains(parent) => Some(parent),
             Some(_) => {
@@ -400,7 +403,7 @@ impl NativeWorkspace {
                     "selected base is not a Step parent",
                 ));
             }
-            None => match parents.as_slice() {
+            None => match parents {
                 [] => None,
                 [single] => Some(single),
                 _ => {
@@ -410,50 +413,67 @@ impl NativeWorkspace {
                 }
             },
         };
-        let before = match selected {
-            Some(parent) => self.read_step_projection_with(&store, space, parent)?,
-            None => Vec::new(),
-        };
-        if small_projection(&before, &after) {
-            let changed = changed_paths(&before, &after);
-            let files = |step| self.read_step_files_with(&store, space, step, Some(&changed));
-            let old = selected.map(files).transpose()?.unwrap_or_default();
-            return Ok(diff_entries(&old, &files(step)?));
+        let before = selected
+            .map(|parent| admitted_step(&reader, space, parent))
+            .transpose()?;
+        let [before, after] = TreeProjector::new(&reader).differences(
+            before.as_ref().map(|step| step.root_tree_id()),
+            after.root_tree_id(),
+        )?;
+        if !text_is_shown(&before, &after) {
+            return Ok(diff_projection_entries(&before, &after));
         }
-        Ok(diff_projection_entries(&before, &after))
+        let changed = paths(&before, &after);
+        let files = |step| self.read_step_files_with(&store, space, step, Some(&changed));
+        let old = selected.map(files).transpose()?.unwrap_or_default();
+        Ok(diff_entries(&old, &files(step)?))
     }
 }
 
-/// The paths whose projections differ: only they can produce a diff, so only
-/// their content is read (and verified).
-fn changed_paths(
+/// The entries of two checkouts (both sorted by path) that the other does not
+/// hold as they are: only they make a difference, so only they are read.
+pub(super) fn differing(
+    before: &[CheckoutProjectionEntry],
+    after: &[CheckoutProjectionEntry],
+) -> (Vec<CheckoutProjectionEntry>, Vec<CheckoutProjectionEntry>) {
+    use std::cmp::Ordering;
+    let (mut old, mut new) = (before.iter().peekable(), after.iter().peekable());
+    let (mut removed, mut added) = (Vec::new(), Vec::new());
+    loop {
+        let order = match (old.peek(), new.peek()) {
+            (Some(old), Some(new)) => old.path.cmp(&new.path),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => return (removed, added),
+        };
+        let left = old.next_if(|_| order.is_le());
+        let right = new.next_if(|_| order.is_ge());
+        if left != right {
+            removed.extend(left.cloned());
+            added.extend(right.cloned());
+        }
+    }
+}
+
+fn paths(
     before: &[CheckoutProjectionEntry],
     after: &[CheckoutProjectionEntry],
 ) -> std::collections::BTreeSet<String> {
-    let contents = |entries: &'_ [CheckoutProjectionEntry]| -> std::collections::BTreeMap<_, _> {
-        entries
-            .iter()
-            .map(|entry| (entry.path.clone(), entry.content.clone()))
-            .collect()
-    };
-    let (prior, next) = (contents(before), contents(after));
-    prior
-        .keys()
-        .chain(next.keys())
-        .filter(|path| prior.get(*path) != next.get(*path))
-        .cloned()
+    before
+        .iter()
+        .chain(after)
+        .map(|entry| entry.path.clone())
         .collect()
 }
 
-/// Reads the changed paths of `after` from the checkout, each verified against
-/// its observed projection entry (content id, length, link target).
-fn read_changed_files(
+/// The files of `entries` in the checkout, each verified against its observed
+/// entry (content id, length, link target).
+fn read_files(
     root: &std::path::Path,
-    after: &[CheckoutProjectionEntry],
-    changed: &std::collections::BTreeSet<String>,
+    entries: &[CheckoutProjectionEntry],
 ) -> Result<Vec<CheckoutEntry>> {
     let mut current = Vec::new();
-    for entry in after.iter().filter(|entry| changed.contains(&entry.path)) {
+    for entry in entries {
         let full = entry
             .path
             .split('/')
@@ -493,7 +513,11 @@ fn read_changed_files(
     Ok(current)
 }
 
-fn small_projection(before: &[CheckoutProjectionEntry], after: &[CheckoutProjectionEntry]) -> bool {
+/// Whether entries that differ are few enough to read them and show their text.
+pub(super) fn text_is_shown(
+    before: &[CheckoutProjectionEntry],
+    after: &[CheckoutProjectionEntry],
+) -> bool {
     before
         .iter()
         .chain(after)

@@ -1,5 +1,9 @@
 use super::Result;
-use super::{prepare, references::base_step, *};
+use super::{
+    prepare,
+    references::{admitted_step, base_step},
+    *,
+};
 use layrs_core::scm::*;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{
@@ -478,16 +482,10 @@ impl NativeWorkspace {
     ) -> Result<Vec<CheckoutEntry>> {
         // Content is read from a verified copy: one readable pack suffices.
         let reader = NativeScmReader::new(store)?.with_positive_evidence();
-        if !reader.object_admitted_to_space(&StoreObjectId::Step(step.clone()), space)? {
-            // Beside an unreadable pack it may be there, unreadable: never
-            // "not admitted" then.
-            return Err(
-                self.explain_unreadable(NativeClientError::Missing("Step admitted to this Space"))
-            );
-        }
-        let step = reader
-            .get_step(step)?
-            .ok_or(NativeClientError::Missing("Step"))?;
+        // Beside an unreadable pack it may be there, unreadable: never "not
+        // admitted" then.
+        let step =
+            admitted_step(&reader, space, step).map_err(|error| self.explain_unreadable(error))?;
         read_tree(&reader, step.root_tree_id(), selected)
     }
 
@@ -775,8 +773,16 @@ impl Drop for HeldSessionGuard<'_> {
 /// Every file of a Tree. With `selected`, only those paths carry content (and
 /// are returned); Trees are still walked in full so limits and order are
 /// unchanged.
+fn holds_a_path_in(paths: &BTreeSet<String>, folder: &str) -> bool {
+    let inside = format!("{folder}/");
+    paths
+        .range(inside.clone()..)
+        .next()
+        .is_some_and(|path| path.starts_with(&inside))
+}
+
 fn read_tree(
-    reader: &impl ScmReader,
+    reader: &NativeScmReader<'_>,
     root: &TreeId,
     selected: Option<&BTreeSet<String>>,
 ) -> Result<Vec<CheckoutEntry>> {
@@ -810,7 +816,9 @@ fn read_tree(
             };
             let content = match entry.target() {
                 TreeEntryTarget::Tree { tree_id } => {
-                    pending.push((path, tree_id.clone(), depth + 1));
+                    if selected.is_none_or(|selected| holds_a_path_in(selected, &path)) {
+                        pending.push((path, tree_id.clone(), depth + 1));
+                    }
                     continue;
                 }
                 TreeEntryTarget::File { .. } | TreeEntryTarget::Symlink { .. }
@@ -837,13 +845,10 @@ fn read_tree(
                         files.insert(path, content);
                         continue;
                     }
-                    let FileAvailability::Present(available) = reader.file_availability(file_id)?
-                    else {
-                        return Err(NativeClientError::Missing("File content"));
-                    };
+                    // Its bytes are proven below, by `reconstruct`.
                     let manifest = reader
-                        .get_file_manifest(&available.verified_manifest_ids()[0])?
-                        .ok_or(NativeClientError::Missing("FileManifest"))?;
+                        .first_file_manifest(file_id)?
+                        .ok_or(NativeClientError::Missing("File content"))?;
                     if manifest.byte_length() > 64 * 1024 * 1024 {
                         return Err(NativeClientError::InvalidState(
                             "materialization file limit exceeded",

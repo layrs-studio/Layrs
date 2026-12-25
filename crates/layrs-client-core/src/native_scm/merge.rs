@@ -1,6 +1,8 @@
 //! Native merge previews and proposed CAS objects. No checkout writes, head
 //! moves or fictitious accepted Weave receipts occur during preparation.
-use super::{NativeClientError, NativeWorkspace, Result, WorkspaceState};
+use super::{
+    references::admitted_step, NativeClientError, NativeWorkspace, Result, WorkspaceState,
+};
 use layrs_core::scm::*;
 use layrs_graph::scm::Ancestry;
 use layrs_store::scm::*;
@@ -477,17 +479,6 @@ fn admitted(reader: &NativeScmReader<'_>, space: &SpaceId, object: StoreObjectId
         return Err(merge_error("object is outside the native Space"));
     }
     Ok(())
-}
-
-pub(super) fn admitted_step(
-    reader: &NativeScmReader<'_>,
-    space: &SpaceId,
-    id: &StepId,
-) -> Result<Step> {
-    admitted(reader, space, StoreObjectId::Step(id.clone()))?;
-    reader
-        .get_step(id)?
-        .ok_or(NativeClientError::Missing("merge Step"))
 }
 
 fn admitted_manifest(

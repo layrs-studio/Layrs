@@ -1,13 +1,13 @@
 //! Verified local checkout descriptors without materializing every file in RAM.
-use super::*;
-use layrs_core::scm::{FileId, SpaceId, StepId, Tree, TreeEntryTarget, TreeId};
+use super::{references::admitted_step, tree_projection::TreeProjector, *};
+use layrs_core::scm::{FileId, SpaceId, StepId, TreeId};
 use layrs_store::scm::{ScmReader, StoreObjectId};
 use layrs_store_local::scm_v1::checkout::{
     projection_tree_id, CheckoutProjectionContent, CheckoutProjectionEntry,
 };
 use layrs_store_local::scm_v1::NativeScmReader;
 use layrs_weave::graph_merge::InstallationBundle;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 impl NativeWorkspace {
     /// The Step must be admitted to this Space. Paths, kinds and sizes come
@@ -332,103 +332,31 @@ pub(super) fn verify_changed_content(
 const UNREPRESENTABLE: &str = "result Tree cannot be represented by a checkout";
 
 /// The checkout of a result that is not in the Store yet, without conflicts:
-/// its new Trees and file lengths come from `bundle`, the lengths of the base's
-/// files from their projection, everything else from admitted metadata.
+/// `before`, the checkout of the Step `base`, with what the result changes.
 pub(super) fn proposed_projection(
     reader: &NativeScmReader<'_>,
-    bundle: &InstallationBundle,
-    base: &[CheckoutProjectionEntry],
+    result: &InstallationBundle,
+    base: &StepId,
+    before: &[CheckoutProjectionEntry],
 ) -> Result<Vec<CheckoutProjectionEntry>> {
-    let root = bundle.step.root_tree_id();
-    let trees: BTreeMap<&TreeId, &Tree> =
-        bundle.trees.iter().map(|tree| (tree.id(), tree)).collect();
-    let mut lengths: std::collections::HashMap<&FileId, u64> = bundle
-        .file_manifests
-        .iter()
-        .map(|manifest| (manifest.file_id(), manifest.byte_length()))
-        .collect();
-    lengths.extend(base.iter().filter_map(|entry| match &entry.content {
-        CheckoutProjectionContent::File {
-            file_id,
-            byte_length,
-            ..
-        } => Some((file_id, *byte_length)),
-        _ => None,
-    }));
-    let mut stored_lengths = BTreeMap::<FileId, u64>::new();
-    let mut entries = Vec::new();
-    let mut pending = vec![(String::new(), root.clone(), 0usize)];
-    while let Some((prefix, id, depth)) = pending.pop() {
-        if depth > 128 || entries.len() + pending.len() >= layrs_core::scm::MAX_CHECKOUT_ENTRIES {
-            return Err(NativeClientError::InvalidState(
-                "result exceeds checkout limits",
-            ));
-        }
-        let stored;
-        let tree = match trees.get(&id) {
-            Some(tree) => *tree,
-            None => {
-                stored = reader
-                    .get_tree(&id)?
-                    .ok_or(NativeClientError::Missing("result Tree"))?;
-                &stored
-            }
-        };
-        // Recorded lengths of this Tree's stored Files, one batched query.
-        let unknown: Vec<&FileId> = tree
-            .entries()
-            .iter()
-            .filter_map(|entry| entry.target().file_id())
-            .filter(|file| !lengths.contains_key(file) && !stored_lengths.contains_key(*file))
-            .collect();
-        if !unknown.is_empty() {
-            stored_lengths.extend(reader.file_lengths_metadata(unknown)?);
-        }
-        for entry in tree.entries() {
-            let path = if prefix.is_empty() {
-                entry.name().as_str().to_owned()
-            } else {
-                format!("{prefix}/{}", entry.name().as_str())
-            };
-            let content = match entry.target() {
-                TreeEntryTarget::Tree { tree_id } => {
-                    pending.push((path, tree_id.clone(), depth + 1));
-                    continue;
-                }
-                TreeEntryTarget::File { file_id } => CheckoutProjectionContent::File {
-                    byte_length: match lengths.get(file_id) {
-                        Some(length) => *length,
-                        None => *stored_lengths
-                            .get(file_id)
-                            .ok_or(NativeClientError::Missing("result File"))?,
-                    },
-                    file_id: file_id.clone(),
-                    executable: entry.executable(),
-                },
-                TreeEntryTarget::Symlink { symlink_id } => CheckoutProjectionContent::Symlink {
-                    target: reader
-                        .get_symlink(symlink_id)?
-                        .ok_or(NativeClientError::Missing("result Symlink"))?
-                        .target()
-                        .to_owned(),
-                },
-                TreeEntryTarget::Conflict { .. } => {
-                    return Err(NativeClientError::InvalidState(
-                        "result has unresolved conflicts",
-                    ))
-                }
-                TreeEntryTarget::Tombstone { .. } => {
-                    return Err(NativeClientError::InvalidState(UNREPRESENTABLE))
-                }
-            };
-            entries.push(CheckoutProjectionEntry { path, content });
-        }
-    }
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    if &projection_tree_id(&entries)? != root {
+    let base = reader
+        .get_step(base)?
+        .ok_or(NativeClientError::Missing("Step"))?;
+    let root = result.step.root_tree_id();
+    let [replaced, changed] =
+        TreeProjector::with_result(reader, result).differences(Some(base.root_tree_id()), root)?;
+    let stays = |entry: &&CheckoutProjectionEntry| {
+        replaced
+            .binary_search_by(|gone| gone.path.cmp(&entry.path))
+            .is_err()
+    };
+    let mut after: Vec<_> = before.iter().filter(stays).cloned().collect();
+    after.extend(changed);
+    after.sort_by(|a, b| a.path.cmp(&b.path));
+    if &projection_tree_id(&after)? != root {
         return Err(NativeClientError::InvalidState(UNREPRESENTABLE));
     }
-    Ok(entries)
+    Ok(after)
 }
 
 type ProjectionKey = (String, String, SpaceId, StepId);
@@ -480,12 +408,7 @@ pub(super) fn read_admitted_step_projection(
     cache: Option<&std::path::Path>,
 ) -> Result<Vec<CheckoutProjectionEntry>> {
     let _span = layrs_store_local::perf::span("projection.read_step");
-    if !reader.object_admitted_to_space(&StoreObjectId::Step(step.clone()), space)? {
-        return Err(NativeClientError::Missing("Step admitted to this Space"));
-    }
-    let step = reader
-        .get_step(step)?
-        .ok_or(NativeClientError::Missing("Step"))?;
+    let step = admitted_step(reader, space, step)?;
     let root_tree = step.root_tree_id();
     use layrs_store_local::scm_v1::projection_cache;
     // Derived data only: without them, cached projections that name files
@@ -556,99 +479,13 @@ fn sample_cache_hit() -> bool {
     mixed >> 58 == 0
 }
 
-/// Walks a Tree into its checkout projection (metadata only).
+/// Everything a Tree puts in a checkout.
 fn project_tree(
     reader: &NativeScmReader<'_>,
-    root_tree: &layrs_core::scm::TreeId,
+    root_tree: &TreeId,
 ) -> Result<Vec<CheckoutProjectionEntry>> {
     let _span = layrs_store_local::perf::span("projection.walk");
-    let mut pending = vec![(String::new(), root_tree.clone(), 0usize)];
-    let mut seen = BTreeSet::new();
-    let mut files = BTreeMap::<FileId, u64>::new();
-    let mut result = Vec::new();
-    let mut total = 0u64;
-    while let Some((prefix, id, depth)) = pending.pop() {
-        if depth > 128
-            || seen.len() + result.len() + pending.len() >= layrs_core::scm::MAX_CHECKOUT_ENTRIES
-        {
-            return Err(NativeClientError::InvalidState(
-                "checkout projection exceeds limits",
-            ));
-        }
-        if !seen.insert((prefix.clone(), id.clone())) {
-            return Err(NativeClientError::InvalidState(
-                "duplicate checkout Tree placement",
-            ));
-        }
-        let tree = reader
-            .get_tree(&id)?
-            .ok_or(NativeClientError::Missing("Tree"))?;
-        // Metadata only: a projection names files and sizes. Bytes are
-        // verified where they are used (materialization's VerifiedWriter,
-        // readers). One batched query per Tree, not two per file.
-        let unknown: Vec<&FileId> = tree
-            .entries()
-            .iter()
-            .filter_map(|entry| match entry.target() {
-                TreeEntryTarget::File { file_id } if !files.contains_key(file_id) => Some(file_id),
-                _ => None,
-            })
-            .collect();
-        if !unknown.is_empty() {
-            files.extend(reader.file_lengths_metadata(unknown)?);
-        }
-        for entry in tree.entries() {
-            let path = if prefix.is_empty() {
-                entry.name().as_str().to_owned()
-            } else {
-                format!("{prefix}/{}", entry.name().as_str())
-            };
-            let content = match entry.target() {
-                TreeEntryTarget::Tree { tree_id } => {
-                    pending.push((path, tree_id.clone(), depth + 1));
-                    continue;
-                }
-                TreeEntryTarget::File { file_id } => {
-                    let length = *files
-                        .get(file_id)
-                        .ok_or(NativeClientError::Missing("File"))?;
-                    CheckoutProjectionContent::File {
-                        file_id: file_id.clone(),
-                        byte_length: length,
-                        executable: entry.executable(),
-                    }
-                }
-                TreeEntryTarget::Symlink { symlink_id } => CheckoutProjectionContent::Symlink {
-                    target: reader
-                        .get_symlink(symlink_id)?
-                        .ok_or(NativeClientError::Missing("Symlink"))?
-                        .target()
-                        .to_owned(),
-                },
-                TreeEntryTarget::Tombstone { .. } => continue,
-                TreeEntryTarget::Conflict { .. } => {
-                    return Err(NativeClientError::InvalidState(
-                        "unresolved conflict cannot be projected",
-                    ))
-                }
-            };
-            total = total
-                .checked_add(match &content {
-                    CheckoutProjectionContent::File { byte_length, .. } => *byte_length,
-                    CheckoutProjectionContent::Symlink { target } => target.len() as u64,
-                })
-                .ok_or(NativeClientError::InvalidState(
-                    "checkout projection size overflow",
-                ))?;
-            result.push(CheckoutProjectionEntry { path, content });
-            if result.len() + pending.len() > layrs_core::scm::MAX_CHECKOUT_ENTRIES {
-                return Err(NativeClientError::InvalidState(
-                    "checkout projection exceeds limits",
-                ));
-            }
-        }
-    }
-    result.sort_by(|a, b| a.path.cmp(&b.path));
-    projection_tree_id(&result)?;
-    Ok(result)
+    let [_, entries] = TreeProjector::new(reader).differences(None, root_tree)?;
+    projection_tree_id(&entries)?;
+    Ok(entries)
 }
