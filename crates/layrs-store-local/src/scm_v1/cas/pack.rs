@@ -392,6 +392,14 @@ impl PackIndex {
             .map(String::as_str)
     }
 
+    /// The decompressed bytes of every block.
+    pub(super) fn raw_len(&self) -> u64 {
+        self.blocks
+            .iter()
+            .map(|block| u64::from(block.raw_len))
+            .sum()
+    }
+
     /// Explicit records (every kind but file records).
     pub(super) fn explicit_count(&self) -> usize {
         self.ids.len()

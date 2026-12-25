@@ -21,8 +21,8 @@ use layrs_store_local::scm_v1::{
     NativeCas, NativeScmReader, NativeScmRepository, RepositoryFaultPoint,
     blocks_read_on_this_thread, existence_proofs_on_this_thread, forget_loaded_packs,
     fsck_existing, held_pack_files, init, maintain, maintain_with_pause, maintenance_paused, open,
-    open_exclusive, rewrite_metadata, set_cluster_max_raw, set_consolidation_budget,
-    set_inline_pack_limit, set_vacuum_min_pages, take_maintenance_due,
+    open_exclusive, rewrite_metadata, set_consolidation_budget, set_inline_pack_limit,
+    set_vacuum_min_pages, take_maintenance_due,
 };
 use rusqlite::Connection;
 
@@ -1470,17 +1470,13 @@ fn record_blocks(image: &[u8], kind: u8, key: Option<&[u8; 32]>) -> BTreeSet<usi
 /// retires the damaged pack.
 #[test]
 fn a_replaced_history_block_of_the_same_geometry_is_refused() {
-    // (inline packs, plain copy past the clustering bound)
-    for (inline, plain) in [(false, false), (true, false), (false, true)] {
+    for inline in [false, true] {
         let root = TestRoot::new("replaced-block");
         create(&root.0, "replaced-block");
         // No batch consolidates until the block is damaged.
         set_consolidation_budget(&root.0, Some(1));
         if inline {
             set_inline_pack_limit(&root.0, None);
-        }
-        if plain {
-            set_cluster_max_raw(&root.0, Some(0));
         }
         let files = vec![file("a.txt", b"alpha", Recipe::Fixed)];
         let (mut lane, batch) = Lane::begin("replaced-block", &files);
@@ -1828,33 +1824,28 @@ fn history_paging_decompresses_each_consolidated_block_once() {
     assert_fsck_clean(&root.0);
 }
 
-/// A clustered consolidation keeps the order the records were written in, not
+/// A consolidation keeps the order the records were written in, not
 /// their ordinals' order: the versions of a folder stay in the order they were
 /// made (they then compress against each other), and each batch's Step,
 /// RepositoryView, Operation and StepObservation stay together. Trees share
-/// blocks of up to 1 MiB raw, which hold nothing else. A plain copy (past the
-/// clustering bound) keeps the order written too. The same batches give the
+/// blocks of up to 1 MiB raw, which hold nothing else. The same batches give the
 /// same records (a batch's pack is written by parallel workers, so the order of
 /// its own records, and so the layout and pack split after it, may differ
 /// between runs).
 #[test]
 fn consolidation_keeps_versions_and_batches_in_the_order_written() {
-    let first = consolidation_keeps_the_order_written(false);
-    assert_eq!(consolidation_keeps_the_order_written(false), first);
-    consolidation_keeps_the_order_written(true);
+    let first = consolidation_keeps_the_order_written();
+    assert_eq!(consolidation_keeps_the_order_written(), first);
 }
 
 /// A batch's pack and the first and last places of its Step and View.
 type BatchSpan = (String, (usize, usize), (usize, usize));
 
-/// The scenario, clustered or plain; returns every (kind, key) the
+/// The scenario; returns every (kind, key) the
 /// registered packs hold, each once (a record written twice fails).
-fn consolidation_keeps_the_order_written(plain: bool) -> Vec<(u8, [u8; 32])> {
+fn consolidation_keeps_the_order_written() -> Vec<(u8, [u8; 32])> {
     let root = TestRoot::new("written-order");
     create(&root.0, "written-order");
-    if plain {
-        set_cluster_max_raw(&root.0, Some(0));
-    }
     let mut files: Vec<File> = (0..120)
         .map(|n| {
             file(
@@ -1963,7 +1954,7 @@ fn consolidation_keeps_the_order_written(plain: bool) -> Vec<(u8, [u8; 32])> {
             }
         }
         for (block, kinds) in kinds_of {
-            if kinds.contains(&3) && !plain {
+            if kinds.contains(&3) {
                 // A Tree block holds Trees only (no file record either);
                 // past 256 KiB raw when there are that many.
                 assert_eq!(kinds.len(), 1, "{name} block {block}: {kinds:?}");
@@ -1971,7 +1962,7 @@ fn consolidation_keeps_the_order_written(plain: bool) -> Vec<(u8, [u8; 32])> {
             }
         }
     }
-    assert!(large_tree_block || plain, "no Tree block past 256 KiB");
+    assert!(large_tree_block, "no Tree block past 256 KiB");
     let place = |kind: u8, key: &[u8; 32]| places.get(&(kind, *key)).unwrap().clone();
     // In each pack, each folder version after the one before it; most of
     // them in one consolidated pack.

@@ -88,8 +88,7 @@ pub fn maintain(root: impl AsRef<std::path::Path>) -> Result<MaintenanceOutcome,
 
 /// An explicit `layrs maintenance` pass: `maintain`, except that it first
 /// consolidates every pack, inline or not, into one, as `git gc` repacks all
-/// into one, while their decompressed total stays within the clustering bound;
-/// packs past it are left to the geometric groups of `maintain`.
+/// into one, while their decompressed total stays small; packs past that are left to the geometric groups of `maintain`.
 pub fn maintain_explicit(root: impl AsRef<std::path::Path>) -> Result<MaintenanceOutcome, String> {
     maintain_recorded(root.as_ref(), &mut || Ok(()), true)
 }
@@ -575,11 +574,10 @@ fn maintain_pausing(
         let mut candidates = Vec::new();
         let mut exhausted = true;
         for _ in 0..MAX_ATTEMPTS {
-            // An explicit pass: every pack into one, within the clustering
-            // bound; else (or when that leaves fewer than two) a geometric
+            // An explicit pass: every pack into one, up to a total size; else (or when that leaves fewer than two) a geometric
             // group of pack files.
             let mut group = if whole {
-                cas.whole_maintenance_candidates(&catalog, &excluded)
+                catalog.whole_candidates(&excluded)
             } else {
                 Vec::new()
             };

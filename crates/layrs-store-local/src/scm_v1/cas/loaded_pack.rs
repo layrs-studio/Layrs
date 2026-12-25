@@ -128,6 +128,14 @@ impl LoadedPack {
         pack::read_block(file.file(), &self.path, &self.index, block)
     }
 
+    /// Kind, id and location of explicit record `ordinal`, which the caller
+    /// found in the index.
+    pub(super) fn explicit(&self, ordinal: usize) -> CasResult<(u8, &[u8; 32], pack::Location)> {
+        self.index
+            .explicit(ordinal)
+            .ok_or_else(|| pack::pack_corruption(&self.path, "pack record vanished"))
+    }
+
     /// Whether this pack is registered inline (it has no file).
     pub(crate) fn is_inline(&self) -> bool {
         self.image.is_some()

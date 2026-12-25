@@ -6,8 +6,6 @@ pub(super) struct Forced {
     pub(super) inline_pack_limit: Option<usize>,
     /// The in-batch consolidation budget, on disk and decompressed.
     pub(super) consolidation_budget: Option<u64>,
-    /// The largest decompressed total of packs copied clustered.
-    pub(super) cluster_max_raw: Option<u64>,
     /// The page count past which maintenance rewrites the metadata database.
     pub(super) vacuum_min_pages: Option<u64>,
 }
@@ -20,9 +18,7 @@ pub(super) fn forced(_root: &std::path::Path) -> Forced {
 #[cfg(any(test, feature = "test-support"))]
 pub(super) use setters::forced;
 #[cfg(any(test, feature = "test-support"))]
-pub use setters::{
-    set_cluster_max_raw, set_consolidation_budget, set_inline_pack_limit, set_vacuum_min_pages,
-};
+pub use setters::{set_consolidation_budget, set_inline_pack_limit, set_vacuum_min_pages};
 
 #[cfg(any(test, feature = "test-support"))]
 mod setters {
@@ -54,12 +50,6 @@ mod setters {
     /// disk and decompressed; larger packs wait for maintenance.
     pub fn set_consolidation_budget(root: &Path, bytes: Option<u64>) {
         with(root, |forced| forced.consolidation_budget = bytes);
-    }
-
-    /// Test support: packs of at most `bytes` decompressed are copied
-    /// clustered (0: always the plain copy).
-    pub fn set_cluster_max_raw(root: &Path, bytes: Option<u64>) {
-        with(root, |forced| forced.cluster_max_raw = bytes);
     }
 
     /// Test support: maintenance rewrites a metadata database of `pages` or

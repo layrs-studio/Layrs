@@ -56,9 +56,7 @@ pub use consolidation::{
     trim_projections,
 };
 #[cfg(any(test, feature = "test-support"))]
-pub use forced::{
-    set_cluster_max_raw, set_consolidation_budget, set_inline_pack_limit, set_vacuum_min_pages,
-};
+pub use forced::{set_consolidation_budget, set_inline_pack_limit, set_vacuum_min_pages};
 pub use fsck::{
     FsckError, FsckFinding, FsckFindingCode, FsckOptions, FsckReport, FsckSeverity, GcReachability,
     NativeFsck, ProjectionAction, ProjectionRebuildPlan, fsck, fsck_existing,

@@ -182,11 +182,10 @@ impl RegisteredCatalog {
     /// gc` repacks all into one: every pack, inline or not, leaving out
     /// `excluded`, smallest first while they hold at most
     /// `QUICK_REWRITE_RECORDS` records and their decompressed total stays
-    /// within `raw` (the clustering bound, so the new pack is written
-    /// clustered) and half the reader's limits; a pack past them is left as it
-    /// is, to the geometric groups. Positions in increasing order; empty when
-    /// fewer than two.
-    pub(crate) fn whole_candidates(&self, excluded: &[usize], raw: u64) -> Vec<usize> {
+    /// within `CLUSTER_MAX_RAW` and half the reader's limits; a pack past them
+    /// is left as it is, to the geometric groups. Positions in increasing
+    /// order; empty when fewer than two.
+    pub(crate) fn whole_candidates(&self, excluded: &[usize]) -> Vec<usize> {
         let mut all = self.by_size(excluded, false);
         all.extend(self.by_size(excluded, true));
         all.sort_unstable();
@@ -195,7 +194,7 @@ impl RegisteredCatalog {
             false,
             Budget {
                 bytes: u64::MAX,
-                raw,
+                raw: CLUSTER_MAX_RAW,
                 records: QUICK_REWRITE_RECORDS,
             },
         );
@@ -231,11 +230,7 @@ pub(super) fn pack_stats(index: &pack::PackIndex) -> PackStats {
         index.file_len,
         (index.explicit_count() + index.files.len()) as u64,
         index.blocks.len() as u64,
-        index
-            .blocks
-            .iter()
-            .map(|block| u64::from(block.raw_len))
-            .sum(),
+        index.raw_len(),
     )
 }
 
