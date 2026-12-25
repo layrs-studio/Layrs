@@ -1,9 +1,10 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use layrs_core::scm::{StoreId, canonical_json};
 use serde::{Deserialize, Serialize};
@@ -505,21 +506,12 @@ fn validate_ready_boundaries_once(layout: &NativeStoreLayout) -> io::Result<()> 
     Ok(())
 }
 
+type SeenMarker = (u64, Option<SystemTime>, FormatMarker);
+
 /// A Ready marker already parsed and validated by this process, keyed by
 /// the FORMAT file's metadata (it is only ever replaced by a rename, which
 /// changes them): a command opening its Store many times reads it once.
-#[allow(clippy::type_complexity)]
-fn ready_marker_memo() -> &'static std::sync::Mutex<
-    std::collections::HashMap<PathBuf, (u64, Option<SystemTime>, FormatMarker)>,
-> {
-    #[allow(clippy::type_complexity)]
-    static MEMO: std::sync::OnceLock<
-        std::sync::Mutex<
-            std::collections::HashMap<PathBuf, (u64, Option<SystemTime>, FormatMarker)>,
-        >,
-    > = std::sync::OnceLock::new();
-    MEMO.get_or_init(Default::default)
-}
+static READY_MARKERS: Mutex<BTreeMap<PathBuf, SeenMarker>> = Mutex::new(BTreeMap::new());
 
 fn inspect_marker(layout: NativeStoreLayout) -> Result<NativeStoreInspection, NativeStoreError> {
     let observed = fs::symlink_metadata(layout.format_path())
@@ -527,7 +519,7 @@ fn inspect_marker(layout: NativeStoreLayout) -> Result<NativeStoreInspection, Na
         .filter(|metadata| metadata.is_file())
         .map(|metadata| (metadata.len(), metadata.modified().ok()));
     if let Some((length, modified)) = observed {
-        let remembered = ready_marker_memo().lock().ok().and_then(|memo| {
+        let remembered = READY_MARKERS.lock().ok().and_then(|memo| {
             memo.get(layout.format_path())
                 .filter(|(l, m, _)| *l == length && *m == modified)
                 .map(|(_, _, marker)| marker.clone())
@@ -549,7 +541,7 @@ fn inspect_marker(layout: NativeStoreLayout) -> Result<NativeStoreInspection, Na
     if let (NativeStoreInspection::NativeReady { layout, marker }, Some((length, modified))) =
         (&inspected, observed)
     {
-        if let Ok(mut memo) = ready_marker_memo().lock() {
+        if let Ok(mut memo) = READY_MARKERS.lock() {
             memo.insert(
                 layout.format_path().to_path_buf(),
                 (length, modified, marker.clone()),

@@ -29,7 +29,12 @@ zstd = "0.13"
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
+[features]
+# Test support: counts what a virtual checkout reads. Enabled only by test builds.
+test-support = []
+
 [dev-dependencies]
+layrs-client-core = { path = ".", features = ["test-support"] }
 layrs-store-local = { path = "../layrs-store-local", features = ["test-support"] }
 rcgen = "0.13"
 rusqlite = { version = "=0.32.1", features = ["bundled"] }

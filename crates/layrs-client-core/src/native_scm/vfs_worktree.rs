@@ -562,6 +562,7 @@ impl VfsWorktree {
     pub(super) fn journal(&self) -> &VfsRecovery {
         &self.journal
     }
+    #[cfg(feature = "test-support")]
     pub fn source_read_counts(&self) -> (u64, u64) {
         self.source.read_counts()
     }

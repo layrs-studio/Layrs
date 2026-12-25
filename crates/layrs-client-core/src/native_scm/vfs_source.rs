@@ -13,7 +13,6 @@ use std::{
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -48,8 +47,9 @@ pub struct VerifiedVfsSnapshot {
     /// first time the file is hydrated: a file never read costs nothing.
     manifest_ids: BTreeMap<FileId, (layrs_core::scm::FileManifestId, u64)>,
     manifests: std::sync::Mutex<BTreeMap<FileId, std::sync::Arc<FileManifest>>>,
-    chunk_reads: AtomicU64,
-    chunk_bytes: AtomicU64,
+    /// Chunks and bytes that callbacks read from the CAS.
+    #[cfg(feature = "test-support")]
+    reads: std::sync::Mutex<(u64, u64)>,
     /// CAS view used by hydration, revalidated against the Store every
     /// `CAS_REVALIDATE`. Holds no Store lock between reads.
     cas: std::sync::Mutex<Option<(scm_v1::NativeCas, Instant)>>,
@@ -190,8 +190,8 @@ impl VerifiedVfsSnapshot {
             catalog,
             manifest_ids,
             manifests: std::sync::Mutex::new(BTreeMap::new()),
-            chunk_reads: AtomicU64::new(0),
-            chunk_bytes: AtomicU64::new(0),
+            #[cfg(feature = "test-support")]
+            reads: std::sync::Mutex::default(),
             cas: std::sync::Mutex::new(None),
             bulk: std::sync::Arc::default(),
             read_lock: scm_v1::SharedReadLocks::open(store.layout().root()).map_err(|error| {
@@ -367,11 +367,9 @@ impl VerifiedVfsSnapshot {
         &self.step_id
     }
     /// Actual callback CAS reads. Initial full closure verification is excluded.
+    #[cfg(feature = "test-support")]
     pub fn read_counts(&self) -> (u64, u64) {
-        (
-            self.chunk_reads.load(Ordering::Relaxed),
-            self.chunk_bytes.load(Ordering::Relaxed),
-        )
+        *self.reads.lock().unwrap()
     }
 }
 
@@ -593,9 +591,11 @@ impl SnapshotSource for VerifiedVfsSnapshot {
                                 ));
                             }
                         };
-                        self.chunk_reads.fetch_add(1, Ordering::Relaxed);
-                        self.chunk_bytes
-                            .fetch_add(chunk.byte_length(), Ordering::Relaxed);
+                        #[cfg(feature = "test-support")]
+                        {
+                            let mut reads = self.reads.lock().unwrap();
+                            *reads = (reads.0 + 1, reads.1 + chunk.byte_length());
+                        }
                         if let Ok(mut recent) = self.recent.lock() {
                             recent.push_back(std::sync::Arc::clone(&chunk));
                             while recent.len() > RECENT_CHUNKS
