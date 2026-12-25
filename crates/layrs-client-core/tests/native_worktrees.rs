@@ -347,7 +347,7 @@ fn failed_creation_is_stale_and_recoverable_without_claiming_ready() {
     assert!(secondary.needs_repair().unwrap());
     assert!(secondary.capture().is_err());
     secondary.recover().unwrap();
-    secondary.resume_worktree_creation().unwrap();
+    NativeWorkspace::resume_worktree(&root).unwrap();
     assert_eq!(own(&secondary).status(), WorktreeStatus::Ready);
     assert_eq!(fs::read(root.join("same.txt")).unwrap(), b"base\0bytes");
     assert_clean(&primary, &[state.base_step_id().unwrap().clone()]);
@@ -729,7 +729,7 @@ fn external_collision_during_creation_is_preserved_and_never_ready() {
     let secondary = NativeWorkspace::open(&root).unwrap();
     assert_eq!(own(&secondary).status(), WorktreeStatus::Stale);
     assert!(secondary.capture().is_err());
-    assert!(secondary.resume_worktree_creation().is_err());
+    assert!(NativeWorkspace::resume_worktree(&root).is_err());
 }
 
 #[test]

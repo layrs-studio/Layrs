@@ -445,7 +445,7 @@ fn interrupted_fresh_checkout_is_quarantined_then_resumed() {
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(left, vec![std::ffi::OsString::from(".layrs")]);
-    secondary.resume_worktree_creation().unwrap();
+    NativeWorkspace::resume_worktree(&root).unwrap();
     assert_eq!(own(&secondary).status(), WorktreeStatus::Ready);
     assert_eq!(fs::read(root.join("src/a.txt")).unwrap(), b"a");
     assert_eq!(fs::read(root.join("src/deep/b.txt")).unwrap(), b"b");

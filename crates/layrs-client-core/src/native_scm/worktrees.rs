@@ -421,22 +421,6 @@ impl NativeWorkspace {
         Ok(())
     }
 
-    /// Retry an interrupted creation after `recover()` has cleared its journal.
-    /// Existing external files are checked by the materializer and never erased.
-    pub fn resume_worktree_creation(&self) -> Result<()> {
-        let state = self.state()?;
-        let lease = WorktreeCreationLease::acquire(
-            self.store_root(),
-            self.store_identity(),
-            self.metadata_identity(),
-            state.worktree.store_id(),
-            Path::new(state.worktree.checkout_root()),
-            state.worktree.filesystem_identity(),
-            ordinary_identity,
-        )?;
-        self.finish_worktree_creation(&NoMaterializationFaults, &lease)
-    }
-
     fn finish_worktree_creation(
         &self,
         faults: &dyn MaterializationFaults,
