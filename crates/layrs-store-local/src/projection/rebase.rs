@@ -227,7 +227,7 @@ fn preview(
         before.insert(path.clone(), actual);
         after.insert(path.to_string(), resolved.clone());
     }
-    validate_after(target, &after)?;
+    capture::require_budget(target, &after)?;
     root.verify_path_identity()?;
     let mut value = RebasePreview {
         schema_version: PREVIEW_SCHEMA.into(),
@@ -278,8 +278,8 @@ fn validate_target(
         let new = next
             .get(&old.path)
             .ok_or_else(|| invalid("rebase target must retain old observed paths"))?;
-        if old.writable && regular(old) {
-            if !new.writable || !regular(new) {
+        if old.writable && capture::is_regular(old) {
+            if !new.writable || !capture::is_regular(new) {
                 return Err(invalid("rebase changes writable regular path authority"));
             }
         } else if matches!(old.state, EntryState::Reserved | EntryState::Unavailable) {
@@ -305,20 +305,14 @@ fn validate_target(
         if !selection.includes(&entry.path) {
             continue;
         }
-        if entry.writable && regular(entry) {
+        if entry.writable && capture::is_regular(entry) {
             reserved.check_path(entry.path.as_str())?;
         }
-        if !old.contains_key(&entry.path) && (!entry.writable || !regular(entry)) {
+        if !old.contains_key(&entry.path) && (!entry.writable || !capture::is_regular(entry)) {
             return Err(invalid("rebase adds an unsupported path"));
         }
     }
     Ok(())
-}
-fn regular(entry: &layrs_core::projection::ProjectionEntry) -> bool {
-    matches!(
-        (&entry.state, &entry.target),
-        (EntryState::Materialized, Some(TreeEntryTarget::File { .. })) | (EntryState::Absent, None)
-    )
 }
 fn validate_resolutions(
     target: &ProjectionSnapshot,
@@ -327,7 +321,7 @@ fn validate_resolutions(
     let required: Vec<_> = target
         .entries
         .iter()
-        .filter(|e| e.writable && regular(e))
+        .filter(|e| e.writable && capture::is_regular(e))
         .map(|e| &e.path)
         .collect();
     if required.iter().copied().ne(resolutions.keys()) {
@@ -344,41 +338,6 @@ fn validate_resolutions(
             .checked_add(file.bytes)
             .filter(|n| *n <= MAX_CAPTURE_BYTES)
             .ok_or_else(|| invalid("rebase resolved checkout exceeds4GiB"))?;
-    }
-    Ok(())
-}
-fn validate_after(
-    target: &ProjectionSnapshot,
-    after: &BTreeMap<String, Option<CapturedFile>>,
-) -> Result<()> {
-    let mut changes = 0usize;
-    let mut total = 0u64;
-    for entry in &target.entries {
-        if matches!(entry.state, EntryState::Reserved | EntryState::Unavailable)
-            || matches!(entry.target, Some(TreeEntryTarget::Tree { .. }))
-        {
-            continue;
-        }
-        let actual = after
-            .get(entry.path.as_str())
-            .ok_or_else(|| invalid("rebase checkout map incomplete"))?;
-        let expected = match &entry.target {
-            Some(TreeEntryTarget::File { file_id }) => Some((file_id, entry.executable)),
-            None if entry.state == EntryState::Absent => None,
-            _ => return Err(invalid("rebase target is not a regular file leaf")),
-        };
-        if actual.as_ref().map(|f| (&f.file_id, f.executable)) != expected {
-            if !entry.writable {
-                return Err(invalid("rebase would change read-only path"));
-            }
-            changes += 1;
-            total = total
-                .checked_add(actual.as_ref().map_or(0, |f| f.bytes))
-                .ok_or_else(|| invalid("rebase capture size overflow"))?;
-        }
-    }
-    if changes > 1024 || total > MAX_CAPTURE_BYTES {
-        return Err(invalid("rebase exceeds capture budget"));
     }
     Ok(())
 }

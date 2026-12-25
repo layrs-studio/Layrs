@@ -387,20 +387,13 @@ pub(super) fn checkout_requirements(
     }
     let mut files = Vec::new();
     for (path, file) in &after {
-        let expected = resulting_base
-            .entries
-            .iter()
-            .find(|e| e.path.as_str() == path)
-            .and_then(|e| match &e.target {
-                Some(layrs_core::scm::TreeEntryTarget::File { file_id }) => {
-                    Some((file_id, e.executable))
-                }
-                _ => None,
-            });
-        if file.as_ref().map(|f| (&f.file_id, f.executable)) != expected {
-            if let Some(file) = file {
-                files.push(file.clone());
-            }
+        let entries = &resulting_base.entries;
+        let expected = match entries.binary_search_by(|e| e.path.as_str().cmp(path)) {
+            Ok(n) => capture::expected(&entries[n])?,
+            Err(_) => None,
+        };
+        if file.as_ref().map(CapturedFile::content) != expected {
+            files.extend(file.clone());
         }
     }
     let mut staging = 0u64;
@@ -487,43 +480,17 @@ impl ProjectionStore {
                 .query_map([], |r| r.get::<_, u64>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(q);
-            let mut historical_ids = BTreeSet::new();
+            let mut historical = BTreeSet::new();
             for dependency in dependencies {
-                historical_ids.extend(
-                    offline::snapshot_at(c, dependency, None)?
-                        .snapshot
-                        .entries
-                        .into_iter()
-                        .filter_map(|e| match e.target {
-                            Some(layrs_core::scm::TreeEntryTarget::File { file_id }) => {
-                                Some(file_id)
-                            }
-                            _ => None,
-                        }),
-                );
+                historical.extend(files(&offline::snapshot_at(c, dependency, None)?.snapshot));
             }
             let current = database::current(c)?;
-            let active_ids = current
-                .snapshot
-                .entries
-                .iter()
-                .filter_map(|e| match &e.target {
-                    Some(layrs_core::scm::TreeEntryTarget::File { file_id }) => {
-                        Some(file_id.clone())
-                    }
-                    _ => None,
-                })
-                .collect::<BTreeSet<_>>();
-            let active = exact
-                .values()
-                .filter(|m| active_ids.contains(m.file_id()))
-                .cloned()
-                .collect::<Vec<_>>();
-            let historical = exact
-                .values()
-                .filter(|m| historical_ids.contains(m.file_id()))
-                .cloned()
-                .collect::<Vec<_>>();
+            let active = files(&current.snapshot).collect();
+            let among = |files: &BTreeSet<FileId>| -> Vec<FileManifest> {
+                let manifests = exact.values().filter(|m| files.contains(m.file_id()));
+                manifests.cloned().collect()
+            };
+            let (active, historical) = (among(&active), among(&historical));
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if !active.is_empty() {
                 accept_claim(&tx, held, "generation", &current.digest, &active)?;
@@ -539,6 +506,13 @@ impl ProjectionStore {
             Ok(removed)
         })
     }
+}
+
+fn files(snapshot: &ProjectionSnapshot) -> impl Iterator<Item = FileId> + '_ {
+    snapshot.entries.iter().filter_map(|e| match &e.target {
+        Some(layrs_core::scm::TreeEntryTarget::File { file_id }) => Some(file_id.clone()),
+        _ => None,
+    })
 }
 
 /// Cancel a journal-free operation using exact recorded staging ownership.

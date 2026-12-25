@@ -250,27 +250,7 @@ fn preview(
     if before == after {
         return Err(invalid("selected capture already matches checkout"));
     }
-    // Validate the eventual patch budget before any filesystem mutation: the
-    // forced capture records every scanned leaf that differs from its base.
-    let (mut changed, mut total) = (0usize, 0u64);
-    for entry in &state.snapshot.entries {
-        let Some(actual) = resulting.get(entry.path.as_str()) else {
-            continue;
-        };
-        let expected = entry.target.as_ref().and_then(|t| match t {
-            layrs_core::scm::TreeEntryTarget::File { file_id } => Some((file_id, entry.executable)),
-            _ => None,
-        });
-        if actual.as_ref().map(|f| (&f.file_id, f.executable)) != expected {
-            changed += 1;
-            total = total
-                .checked_add(actual.as_ref().map_or(0, |f| f.bytes))
-                .ok_or_else(|| invalid("restore size overflow"))?;
-        }
-    }
-    if changed > 1024 || total > MAX_CAPTURE_BYTES {
-        return Err(invalid("restore would exceed capture budget"));
-    }
+    capture::require_budget(&state.snapshot, &resulting)?;
     let mut value = RestorePreview {
         destination: destination(&held.store),
         operation_id: unique_id()?,

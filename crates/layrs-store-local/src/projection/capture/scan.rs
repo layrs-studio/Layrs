@@ -33,73 +33,27 @@ pub(in crate::projection) fn scan(
     let mut total = 0u64;
     let reserved = snapshot.reserved_paths()?;
     for entry in &snapshot.entries {
-        if !selection.includes(&entry.path) {
+        if !selection.includes(&entry.path) || !is_tracked(entry) {
             continue;
         }
-        if matches!(entry.state, EntryState::Reserved | EntryState::Unavailable) {
-            continue;
-        }
-        if matches!(entry.target, Some(TreeEntryTarget::Tree { .. })) {
-            continue;
-        }
-        let expected = match &entry.target {
-            Some(TreeEntryTarget::File { file_id }) => Some((file_id, entry.executable)),
-            None if entry.state == EntryState::Absent => None,
-            _ => {
-                return Err(invalid(
-                    "partial capture currently requires regular-file leaves",
-                ));
-            }
-        };
+        let expected = expected(entry)?;
         let path = entry.path.as_str();
         let actual = if present.contains(path) {
-            let (parent, name) = root.existing_parent(Path::new(path))?;
-            let pinned = parent.open_file(&name)?;
-            let mut input = pinned.file();
-            let meta = input.metadata()?;
-            if meta.len() > MAX_CAPTURE_FILE_BYTES {
-                return Err(invalid("partial capture file exceeds 1GiB"));
-            }
-            total = total
-                .checked_add(meta.len())
-                .filter(|n| *n <= MAX_CAPTURE_BYTES)
-                .ok_or_else(|| invalid("partial capture exceeds4GiB"))?;
-            let executable = executable(&meta);
-            let file_id = file::hash(&mut input, meta.len())?;
-            let descriptor = CapturedFile {
-                file_id,
-                executable,
-                bytes: meta.len(),
-            };
-            if expected != Some((&descriptor.file_id, descriptor.executable)) && !entry.writable {
-                return Err(invalid("read-only projection file was modified"));
-            }
-            // Changed bytes are reopened through the pinned checkout and
-            // written to SQL in bounded chunks after both scans agree.
-            pinned.verify_parent()?;
-            parent.verify_path_identity()?;
-            if !pinned.same_file(&parent.open_file(&name)?) {
-                return Err(invalid("file replaced during capture"));
-            }
-            Some(descriptor)
+            Some(observe(&root, path, &mut total)?)
         } else {
             None
         };
-        let equal = actual.as_ref().map(|f| (&f.file_id, f.executable)) == expected;
-        if !equal {
+        if actual.as_ref().map(CapturedFile::content) != expected {
             if !entry.writable {
                 return Err(invalid("read-only projection file was removed or modified"));
             }
             reserved.check_path(path)?;
-            if path.len() > 4096 || result.changes.len() >= 1024 {
+            if path.len() > 4096 || result.changes.len() >= MAX_CHANGES {
                 return Err(invalid("partial patch exceeds path/change budget"));
             }
             result.changes.push(CapturedChange {
                 path: entry.path.clone(),
-                expected: expected.map(|(id, executable)| CapturedTarget {
-                    file_id: id.clone(),
-                    executable,
-                }),
+                expected: expected.map(CapturedTarget::from),
                 replacement: actual.clone(),
             });
         }
@@ -110,6 +64,32 @@ pub(in crate::projection) fn scan(
     }
     root.verify_path_identity()?;
     Ok(result)
+}
+
+/// The file at `path` as it is now. Its bytes are read again, through the pinned
+/// checkout, when they are written to SQL after both scans agree.
+fn observe(root: &PinnedDirectory, path: &str, total: &mut u64) -> Result<CapturedFile> {
+    let (parent, name) = root.existing_parent(Path::new(path))?;
+    let pinned = parent.open_file(&name)?;
+    let meta = pinned.file().metadata()?;
+    if meta.len() > MAX_CAPTURE_FILE_BYTES {
+        return Err(invalid("partial capture file exceeds 1GiB"));
+    }
+    *total = total
+        .checked_add(meta.len())
+        .filter(|n| *n <= MAX_CAPTURE_BYTES)
+        .ok_or_else(|| invalid("partial capture exceeds4GiB"))?;
+    let file = CapturedFile {
+        file_id: file::hash(pinned.file(), meta.len())?,
+        executable: executable(&meta),
+        bytes: meta.len(),
+    };
+    pinned.verify_parent()?;
+    parent.verify_path_identity()?;
+    if !pinned.same_file(&parent.open_file(&name)?) {
+        return Err(invalid("file replaced during capture"));
+    }
+    Ok(file)
 }
 
 fn namespace(

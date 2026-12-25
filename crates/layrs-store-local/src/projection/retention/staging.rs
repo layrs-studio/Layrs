@@ -155,77 +155,66 @@ pub(super) fn cancel(c: &Connection, held: &format::Held) -> Result<()> {
         {
             return Err(invalid("prejournal staging proof mismatch"));
         }
-        let (parent, name) = root.existing_parent(Path::new(&path))?;
-        let missing = if plan.files.is_some() {
-            match parent.open_child(&name) {
-                Ok(pin) => {
-                    if pin.identity_token() != plan.identity {
-                        return Err(invalid("prejournal directory replaced; retained"));
-                    }
-                    false
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-                Err(e) => return Err(e.into()),
-            }
-        } else {
-            match parent.open_file(&name) {
-                Ok(pin) => {
-                    if super::super::file::identity(pin.file())? != plan.identity {
-                        return Err(invalid("prejournal file replaced; retained"));
-                    }
-                    false
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-                Err(e) => return Err(e.into()),
-            }
-        };
-        if missing && state != "cleaning" {
+        if !remove(c, held, &root, &plan)? && state != "cleaning" {
             return Err(invalid("owned prejournal staging disappeared; retained"));
-        }
-        if !missing {
-            if let Some(files) = &plan.files {
-                let directory = parent.open_child(&name)?;
-                if directory.identity_token() != plan.identity {
-                    return Err(invalid(
-                        "prejournal directory replaced during cleanup; retained",
-                    ));
-                }
-                let mut actual = Vec::new();
-                for item in fs::read_dir(held.store.root.join(&path))?.take(files.len() + 1) {
-                    let file = item?.file_name();
-                    if !files.iter().any(|n| file == std::ffi::OsStr::new(n)) {
-                        return Err(invalid("unexpected entry in owned staging; retained"));
-                    }
-                    directory.open_file(&file)?;
-                    actual.push(file);
-                }
-                directory.verify_path_identity()?;
-                c.execute(
-                    "UPDATE projection_prejournal SET state='cleaning' WHERE path=?1",
-                    [&path],
-                )?;
-                for file in actual {
-                    directory.open_file(&file)?.unlink()?;
-                }
-                directory.sync()?;
-                drop(directory);
-                parent.remove_empty_child(&name)?;
-            } else {
-                let file = parent.open_file(&name)?;
-                if super::super::file::identity(file.file())? != plan.identity {
-                    return Err(invalid("prejournal file replaced during cleanup; retained"));
-                }
-                c.execute(
-                    "UPDATE projection_prejournal SET state='cleaning' WHERE path=?1",
-                    [&path],
-                )?;
-                file.verify_parent()?;
-                file.unlink()?;
-                parent.sync()?;
-            }
         }
         c.execute("DELETE FROM projection_prejournal WHERE path=?1", [path])?;
     }
     root.verify_path_identity()?;
     Ok(())
+}
+/// Removes the staged file or directory, if it is there and still the recorded one.
+/// The record says so before anything goes, so that a retry may find it missing.
+fn remove(
+    c: &Connection,
+    held: &format::Held,
+    root: &PinnedDirectory,
+    plan: &OwnedStage,
+) -> Result<bool> {
+    let (parent, name) = root.existing_parent(Path::new(&plan.path))?;
+    let cleaning = || {
+        c.execute(
+            "UPDATE projection_prejournal SET state='cleaning' WHERE path=?1",
+            [&plan.path],
+        )
+    };
+    let Some(files) = &plan.files else {
+        let file = match parent.open_file(&name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            file => file?,
+        };
+        if super::super::file::identity(file.file())? != plan.identity {
+            return Err(invalid("prejournal file replaced; retained"));
+        }
+        cleaning()?;
+        file.verify_parent()?;
+        file.unlink()?;
+        parent.sync()?;
+        return Ok(true);
+    };
+    let directory = match parent.open_child(&name) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        directory => directory?,
+    };
+    if directory.identity_token() != plan.identity {
+        return Err(invalid("prejournal directory replaced; retained"));
+    }
+    let mut actual = Vec::new();
+    for item in fs::read_dir(held.store.root.join(&plan.path))?.take(files.len() + 1) {
+        let file = item?.file_name();
+        if !files.iter().any(|n| file == std::ffi::OsStr::new(n)) {
+            return Err(invalid("unexpected entry in owned staging; retained"));
+        }
+        directory.open_file(&file)?;
+        actual.push(file);
+    }
+    directory.verify_path_identity()?;
+    cleaning()?;
+    for file in actual {
+        directory.open_file(&file)?.unlink()?;
+    }
+    directory.sync()?;
+    drop(directory);
+    parent.remove_empty_child(&name)?;
+    Ok(true)
 }

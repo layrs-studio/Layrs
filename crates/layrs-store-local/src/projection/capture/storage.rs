@@ -4,7 +4,7 @@ use layrs_core::{
     projection::EntryState,
     scm::{
         Chunk, ChunkId, ChunkingDescriptor, FileChunk, FileIdHasher, FileManifest,
-        FileManifestBuilder, TreeEntryTarget,
+        FileManifestBuilder,
     },
 };
 use rusqlite::{Connection, params};
@@ -212,7 +212,7 @@ fn validate_patch_header(patch: &CapturedPatch) -> Result<()> {
     if patch.schema_version != "layrs.projection-capture.v1"
         || patch.sequence == 0
         || patch.digest != patch.computed_digest()?
-        || patch.changes.len() > 1024
+        || patch.changes.len() > MAX_CHANGES
     {
         return Err(invalid("capture digest, identity or schema mismatch"));
     }
@@ -270,17 +270,9 @@ fn validate_changes(
         {
             return Err(invalid("capture references a protected entry"));
         }
-        let expected = match &entry.target {
-            Some(TreeEntryTarget::File { file_id }) => Some((file_id, entry.executable)),
-            None if entry.state == EntryState::Absent => None,
-            _ => return Err(invalid("capture expected target is not a regular file")),
-        };
-        if change.expected.as_ref().map(|f| (&f.file_id, f.executable)) != expected
-            || change
-                .replacement
-                .as_ref()
-                .map(|f| (&f.file_id, f.executable))
-                == expected
+        let expected = expected(entry)?;
+        if change.expected.as_ref().map(CapturedTarget::content) != expected
+            || change.replacement.as_ref().map(CapturedFile::content) == expected
         {
             return Err(invalid("capture expected/replacement target mismatch"));
         }

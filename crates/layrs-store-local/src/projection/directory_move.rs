@@ -6,7 +6,7 @@ use layrs_core::{
     scm::{RepoPath, TreeEntryTarget, canonical_json},
 };
 use rusqlite::{Connection, params};
-use std::{collections::BTreeMap, fs};
+use std::{collections::BTreeMap, ffi::OsStr, fs};
 
 const PREVIEW_SCHEMA: &str = "layrs.projection-directory-move-preview.v1";
 pub(super) const JOURNAL_SCHEMA: &str = "layrs.projection-directory-move-journal.v1";
@@ -332,13 +332,7 @@ fn mapped_files(
             .binary_search_by(|e| e.path.as_str().cmp(path))
             .map_err(|_| invalid("directory source file is unobserved"))?;
         let old = &snapshot.entries[old];
-        if !old.writable
-            || !matches!(
-                (&old.state, &old.target),
-                (EntryState::Materialized, Some(TreeEntryTarget::File { .. }))
-                    | (EntryState::Absent, None)
-            )
-        {
+        if !old.writable || !capture::is_regular(old) {
             return Err(invalid("directory source file lacks writable observation"));
         }
         let new = snapshot
@@ -361,37 +355,7 @@ fn mapped_files(
     if source_files.len() > 1024 {
         return Err(invalid("directory move exceeds file budget"));
     }
-    let mut changes = 0usize;
-    let mut total = 0u64;
-    for entry in &snapshot.entries {
-        if matches!(entry.state, EntryState::Reserved | EntryState::Unavailable)
-            || matches!(entry.target, Some(TreeEntryTarget::Tree { .. }))
-        {
-            continue;
-        }
-        let actual = after
-            .get(entry.path.as_str())
-            .ok_or_else(|| invalid("directory checkout map incomplete"))?;
-        let expected = match &entry.target {
-            Some(TreeEntryTarget::File { file_id }) => Some((file_id, entry.executable)),
-            None if entry.state == EntryState::Absent => None,
-            _ => return Err(invalid("directory move requires regular file leaves")),
-        };
-        if actual.as_ref().map(|f| (&f.file_id, f.executable)) != expected {
-            if !entry.writable {
-                return Err(invalid("directory move changes read-only entry"));
-            }
-            changes += 1;
-            if let Some(file) = actual {
-                total = total
-                    .checked_add(file.bytes)
-                    .ok_or_else(|| invalid("directory capture size overflow"))?;
-            }
-        }
-    }
-    if changes > 1024 || total > capture::MAX_CAPTURE_BYTES {
-        return Err(invalid("directory move exceeds capture budget"));
-    }
+    capture::require_budget(snapshot, &after)?;
     Ok(after)
 }
 
@@ -422,42 +386,15 @@ fn finish(
     let (source_parent, source_name) = root.existing_parent(Path::new(expected.source.as_str()))?;
     let (destination_parent, destination_name) =
         root.existing_parent(Path::new(expected.destination.as_str()))?;
-    match fs::symlink_metadata(held.store.root.join(expected.source.as_str())) {
-        Ok(_) => {
-            let source_dir = source_parent.open_child_for_traversal(&source_name)?;
-            if source_dir.identity_token() != expected.source_directory_identity {
-                return Err(invalid("directory source identity changed"));
-            }
-            absent(&held.store.root.join(expected.destination.as_str()))?;
-            let before = capture::scan::scan(c, held, &state.snapshot)?;
-            if checkout_digest(&before.files)? != expected.checkout_digest
-                || source_files(&before.files, &expected.source)? != expected.source_files
-            {
-                return Err(invalid(
-                    "directory source checkout changed before relocation",
-                ));
-            }
-            validate_directory_mapping(
-                c,
-                held,
-                &state.snapshot,
-                &expected.source,
-                &expected.destination,
-            )?;
-            source_dir.verify_path_identity()?;
-            if source_parent.move_child_directory(
-                &source_name,
-                &expected.source_directory_identity,
-                &destination_parent,
-                &destination_name,
-            )? {
-                return Err(invalid(
-                    "directory destination appeared; nothing overwritten",
-                ));
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e.into()),
+    if file::present(&held.store.root.join(expected.source.as_str()))? {
+        relocate(
+            c,
+            held,
+            &state.snapshot,
+            expected,
+            (&source_parent, &source_name),
+            (&destination_parent, &destination_name),
+        )?;
     }
     absent(&held.store.root.join(expected.source.as_str()))?;
     let destination_dir = destination_parent.open_child_for_traversal(&destination_name)?;
@@ -511,6 +448,43 @@ fn finish(
     faults.check(NamespacePoint::AfterCommit)?;
     held.validate(c)?;
     Ok(capture)
+}
+
+/// Moves the directory, if the checkout is still the one of the preview.
+fn relocate(
+    c: &Connection,
+    held: &format::Held,
+    snapshot: &ProjectionSnapshot,
+    expected: &DirectoryMovePreview,
+    (source_parent, source_name): (&PinnedDirectory, &OsStr),
+    (destination_parent, destination_name): (&PinnedDirectory, &OsStr),
+) -> Result<()> {
+    let source = source_parent.open_child_for_traversal(source_name)?;
+    if source.identity_token() != expected.source_directory_identity {
+        return Err(invalid("directory source identity changed"));
+    }
+    absent(&held.store.root.join(expected.destination.as_str()))?;
+    let before = capture::scan::scan(c, held, snapshot)?;
+    if checkout_digest(&before.files)? != expected.checkout_digest
+        || source_files(&before.files, &expected.source)? != expected.source_files
+    {
+        return Err(invalid(
+            "directory source checkout changed before relocation",
+        ));
+    }
+    validate_directory_mapping(c, held, snapshot, &expected.source, &expected.destination)?;
+    source.verify_path_identity()?;
+    if source_parent.move_child_directory(
+        source_name,
+        &expected.source_directory_identity,
+        destination_parent,
+        destination_name,
+    )? {
+        return Err(invalid(
+            "directory destination appeared; nothing overwritten",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_record_plan(

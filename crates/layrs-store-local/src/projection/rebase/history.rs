@@ -1,5 +1,4 @@
 use super::*;
-use layrs_core::scm::TreeEntryTarget;
 use rusqlite::OptionalExtension;
 
 pub(super) fn completed(
@@ -130,17 +129,12 @@ fn require_source(
         .collect();
     let entries: BTreeMap<_, _> = base.entries.iter().map(|e| (&e.path, e)).collect();
     for (path, before) in &p.before {
-        let found = before.as_ref().map(|f| (&f.file_id, f.executable));
         let same = match (changes.get(path), entries.get(path)) {
             (Some(replacement), _) => *replacement == before,
             (None, None) => before.is_none(),
-            (None, Some(entry)) => match &entry.target {
-                Some(TreeEntryTarget::File { file_id }) => {
-                    found == Some((file_id, entry.executable))
-                }
-                None => before.is_none(),
-                _ => false,
-            },
+            (None, Some(entry)) => {
+                before.as_ref().map(CapturedFile::content) == capture::expected(entry)?
+            }
         };
         if !same {
             return Err(invalid("rebase source value differs from its capture"));
@@ -152,22 +146,14 @@ fn require_source(
 /// What the capture of a rebase says: its resolutions, against its target.
 fn resolved_changes(p: &RebasePreview) -> Result<Vec<CapturedChange>> {
     let mut changes = Vec::new();
-    for entry in p.target.entries.iter().filter(|e| e.writable && regular(e)) {
-        let expected = match &entry.target {
-            Some(TreeEntryTarget::File { file_id }) => Some(CapturedTarget {
-                file_id: file_id.clone(),
-                executable: entry.executable,
-            }),
-            None => None,
-            _ => return Err(invalid("rebase history target changed")),
-        };
+    let entries = p.target.entries.iter();
+    for entry in entries.filter(|e| e.writable && capture::is_regular(e)) {
+        let expected = capture::expected(entry)?;
         let replacement = &p.resolutions[&entry.path];
-        if replacement.as_ref().map(|f| (&f.file_id, f.executable))
-            != expected.as_ref().map(|f| (&f.file_id, f.executable))
-        {
+        if replacement.as_ref().map(CapturedFile::content) != expected {
             changes.push(CapturedChange {
                 path: entry.path.clone(),
-                expected,
+                expected: expected.map(CapturedTarget::from),
                 replacement: replacement.clone(),
             });
         }

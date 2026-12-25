@@ -193,7 +193,7 @@ fn stage<'a>(
             continue;
         }
         let name = format!("new-{:08}", journal.new.len());
-        let content = (&expected.file_id, expected.executable);
+        let content = expected.content();
         let (file, identity) = exchange.stage(&name, content, expected.bytes, |out| {
             Ok(write_file(path.as_str(), out)?)
         })?;

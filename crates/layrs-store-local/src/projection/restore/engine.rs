@@ -178,7 +178,7 @@ fn stage<'a>(
             journal.old_identity.insert(path.clone(), identity);
         }
         if let Some(new) = &expected.after[path] {
-            let content = (&new.file_id, new.executable);
+            let content = new.content();
             let (_, identity) =
                 exchange.stage(&format!("new-{index:04}"), content, new.bytes, |out| {
                     capture::storage::stream_file(c, held, new, out)
@@ -378,24 +378,16 @@ fn validate_history_preview(
     validate_paths(base, &journal.preview.after)?;
     for (path, expected) in &journal.preview.after {
         let actual = if let Some(change) = capture.changes.iter().find(|ch| &ch.path == path) {
-            change
-                .replacement
-                .as_ref()
-                .map(|f| (&f.file_id, f.executable))
+            change.replacement.as_ref().map(CapturedFile::content)
         } else {
             let entry = base
                 .entries
                 .iter()
                 .find(|e| &e.path == path)
                 .ok_or_else(|| invalid("restore path vanished"))?;
-            match &entry.target {
-                Some(layrs_core::scm::TreeEntryTarget::File { file_id }) => {
-                    Some((file_id, entry.executable))
-                }
-                _ => None,
-            }
+            capture::expected(entry)?
         };
-        if actual != expected.as_ref().map(|f| (&f.file_id, f.executable)) {
+        if actual != expected.as_ref().map(CapturedFile::content) {
             return Err(invalid("restore capture result mismatch"));
         }
     }

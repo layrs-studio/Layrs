@@ -30,30 +30,8 @@ pub(in crate::projection) fn create(
         ));
     }
     let lease = family.lease(SessionMode::Shared)?;
-    let family_root = PinnedDirectory::open(family.root())?;
     let member_path = family.member_metadata(&worktree_id);
-    let key = member_path
-        .parent()
-        .and_then(Path::file_name)
-        .ok_or_else(|| invalid("invalid member path"))?;
-    let members = family_root.open_child("worktrees".as_ref())?;
-    // Creation is exclusive; existing identities are never silently adopted.
-    fs::create_dir(
-        member_path
-            .parent()
-            .ok_or_else(|| invalid("invalid metadata parent"))?,
-    )?;
-    members.sync()?;
-    let member = members.open_child(key)?;
-    let metadata = member.ensure_private_child("metadata".as_ref())?;
-    metadata
-        .create_file("layrs.lock".as_ref())?
-        .file()
-        .sync_all()?;
-    let db = metadata.create_file(DATABASE.as_ref())?;
-    db.file().sync_all()?;
-    drop(db);
-    metadata.sync()?;
+    let metadata = create_member_directory(family, &member_path)?;
     fs::create_dir(root.join(".layrs"))?;
     sync_directory(&root)?;
     let local = PinnedDirectory::open(&root.join(".layrs"))?;
@@ -108,16 +86,38 @@ pub(in crate::projection) fn create(
     file.file().sync_all()?;
     local.sync()?;
     faults.check(CreationPoint::MarkerDurable)?;
-    if marker.import_digest.is_none() {
-        lease.register(&marker, true)?;
-    }
     let store = ProjectionStore { root, marker };
-    if store.marker.import_digest.is_none() {
-        drop(lease);
-        open(&store.root)
-    } else {
-        Ok(store)
+    if store.marker.import_digest.is_some() {
+        return Ok(store);
     }
+    lease.register(&store.marker, true)?;
+    drop(lease);
+    open(&store.root)
+}
+
+/// The directory of a new member, with its lock and an empty database. Creation is
+/// exclusive; existing identities are never silently adopted.
+fn create_member_directory(
+    family: &super::super::shared::PartialStoreFamily,
+    metadata: &Path,
+) -> Result<PinnedDirectory> {
+    let member = metadata
+        .parent()
+        .ok_or_else(|| invalid("invalid metadata parent"))?;
+    let key = member
+        .file_name()
+        .ok_or_else(|| invalid("invalid member path"))?;
+    let members = PinnedDirectory::open(family.root())?.open_child("worktrees".as_ref())?;
+    fs::create_dir(member)?;
+    members.sync()?;
+    let metadata = members
+        .open_child(key)?
+        .ensure_private_child("metadata".as_ref())?;
+    for name in ["layrs.lock", DATABASE] {
+        metadata.create_file(name.as_ref())?.file().sync_all()?;
+    }
+    metadata.sync()?;
+    Ok(metadata)
 }
 
 /// The bound recovery handle already holds the exact marker/private database,

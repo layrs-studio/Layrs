@@ -2,12 +2,17 @@
 pub(super) mod scan;
 pub(super) mod storage;
 use super::*;
-use layrs_core::scm::{FileId, FileManifest, RepoPath, canonical_json};
+use layrs_core::{
+    projection::{EntryState, ProjectionEntry},
+    scm::{FileId, FileManifest, RepoPath, TreeEntryTarget, canonical_json},
+};
+use std::collections::BTreeMap;
 
 pub const MAX_PATCH_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CAPTURE_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_CAPTURE_BYTES: u64 = 4 * MAX_CAPTURE_FILE_BYTES;
 pub const CAPTURE_CHUNK_BYTES: usize = 1024 * 1024;
+const MAX_CHANGES: usize = 1024;
 const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -21,6 +26,70 @@ pub struct CapturedFile {
 pub struct CapturedTarget {
     pub file_id: FileId,
     pub executable: bool,
+}
+/// What tells two versions of a file apart: its bytes and its mode.
+pub(super) type Content<'a> = (&'a FileId, bool);
+impl From<Content<'_>> for CapturedTarget {
+    fn from((file_id, executable): Content) -> Self {
+        Self {
+            file_id: file_id.clone(),
+            executable,
+        }
+    }
+}
+impl CapturedTarget {
+    pub(super) fn content(&self) -> Content<'_> {
+        (&self.file_id, self.executable)
+    }
+}
+impl CapturedFile {
+    pub(super) fn content(&self) -> Content<'_> {
+        (&self.file_id, self.executable)
+    }
+}
+/// The checkout answers for what is at this path.
+fn is_tracked(entry: &ProjectionEntry) -> bool {
+    !matches!(entry.state, EntryState::Reserved | EntryState::Unavailable)
+        && !matches!(entry.target, Some(TreeEntryTarget::Tree { .. }))
+}
+/// A file, or its explicit absence.
+pub(super) fn is_regular(entry: &ProjectionEntry) -> bool {
+    matches!(
+        (&entry.state, &entry.target),
+        (EntryState::Materialized, Some(TreeEntryTarget::File { .. })) | (EntryState::Absent, None)
+    )
+}
+/// The file of a snapshot at the path of `entry`, or None for its absence.
+pub(super) fn expected(entry: &ProjectionEntry) -> Result<Option<Content<'_>>> {
+    match &entry.target {
+        Some(TreeEntryTarget::File { file_id }) => Ok(Some((file_id, entry.executable))),
+        None if entry.state == EntryState::Absent => Ok(None),
+        _ => Err(invalid(format!("{} is not a regular file", entry.path))),
+    }
+}
+/// The checkout can be captured on `snapshot` once an operation leaves these
+/// `files`. This is known before anything durable says that the operation runs.
+pub(super) fn require_budget(
+    snapshot: &ProjectionSnapshot,
+    files: &BTreeMap<String, Option<CapturedFile>>,
+) -> Result<()> {
+    let (mut changes, mut bytes) = (0usize, 0u64);
+    for entry in snapshot.entries.iter().filter(|e| is_tracked(e)) {
+        let file = files
+            .get(entry.path.as_str())
+            .ok_or_else(|| invalid(format!("the checkout says nothing of {}", entry.path)))?;
+        if file.as_ref().map(CapturedFile::content) != expected(entry)? {
+            if !entry.writable {
+                return Err(invalid(format!("{} is read-only", entry.path)));
+            }
+            changes += 1;
+            bytes = bytes.saturating_add(file.as_ref().map_or(0, |f| f.bytes));
+        }
+    }
+    if changes > MAX_CHANGES || bytes > MAX_CAPTURE_BYTES {
+        return Err(invalid("the change would exceed the capture budget"));
+    }
+    Ok(())
 }
 /// Full-file verification witness without an open handle or database lock.
 /// Private fields prevent substituting an unverified manifest.

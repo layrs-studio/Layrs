@@ -7,7 +7,7 @@ pub(super) use engine::resume_with_access;
 pub(super) use engine::verify_history;
 use layrs_core::{
     projection::{EntryState, ProjectionEntry},
-    scm::{RepoPath, TreeEntryTarget, canonical_json},
+    scm::{RepoPath, canonical_json},
 };
 use rusqlite::params;
 
@@ -197,12 +197,7 @@ fn validate_mutation(snapshot: &ProjectionSnapshot, mutation: &NamespaceMutation
             .ok()
             .map(|n| &snapshot.entries[n])
             .ok_or_else(|| invalid("namespace source is unknown"))?;
-        let regular_source = matches!(
-            (&source_entry.state, &source_entry.target),
-            (EntryState::Materialized, Some(TreeEntryTarget::File { .. }))
-                | (EntryState::Absent, None)
-        );
-        if !source_entry.writable || !regular_source {
+        if !source_entry.writable || !capture::is_regular(source_entry) {
             return Err(invalid(
                 "namespace move requires an observed writable regular file",
             ));
