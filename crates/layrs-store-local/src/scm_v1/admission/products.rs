@@ -196,10 +196,16 @@ impl CompositeAdmissionResolver<'_> {
         {
             return Ok(());
         }
-        let files: Vec<&FileId> = tree
-            .entries()
-            .iter()
-            .filter_map(|entry| entry.target().file_id())
+        let entries = tree.entries().iter();
+        self.close_files(space, entries.filter_map(|entry| entry.target().file_id()))
+    }
+
+    fn close_files<'f>(
+        &self,
+        space: &SpaceId,
+        files: impl Iterator<Item = &'f FileId>,
+    ) -> Result<()> {
+        let files: Vec<&FileId> = files
             .filter(|file| !self.durably_closed(file, space))
             .collect();
         // One query for all of them, not two each.
@@ -211,9 +217,9 @@ impl CompositeAdmissionResolver<'_> {
         Ok(())
     }
 
-    /// The objects the bases and sides of `conflict` name, its Files and the
-    /// Steps they come from proven closed. One a Lens left must be the outcome
-    /// of one execution of the receipt.
+    /// The objects `conflict` names, its Files and the Steps it comes from
+    /// proven closed. One a Lens left must be the outcome of one execution of
+    /// the receipt.
     fn conflict_variants(
         &self,
         space: &SpaceId,
@@ -235,42 +241,14 @@ impl CompositeAdmissionResolver<'_> {
                 ));
             }
         }
-        let mut variants = Vec::new();
-        for role in ["bases", "sides"] {
-            let terms = document[role]
-                .as_array()
-                .ok_or_else(|| rejected("Conflict terms"))?;
-            for term in terms {
-                let step = term["provenance"]["stepId"]
-                    .as_str()
-                    .ok_or_else(|| rejected("Conflict provenance"))?;
-                let step = StepId::parse(step).map_err(rejected)?;
-                self.validate_admission(space, &StoreObjectId::Step(step))?;
-                let value = &term["values"][0]["value"];
-                let named = |what: &str| {
-                    let id = value["objectId"].as_str();
-                    id.ok_or_else(|| rejected(format!("variant {what}")))
-                };
-                match value["kind"].as_str() {
-                    Some("tree") => {
-                        let id = TreeId::parse(named("Tree")?).map_err(rejected)?;
-                        variants.push(StoreObjectId::Tree(id));
-                    }
-                    Some("symlink") => {
-                        let id = SymlinkId::parse(named("Symlink")?).map_err(rejected)?;
-                        variants.push(StoreObjectId::Symlink(id));
-                    }
-                    Some("file") => {
-                        let id = FileId::parse(named("File")?).map_err(rejected)?;
-                        self.admissible_manifest_for_file(&id, space)?
-                            .ok_or_else(|| rejected("variant File closure"))?;
-                    }
-                    Some("absent") => {}
-                    _ => return Err(rejected("unsupported Conflict variant")),
-                }
-            }
+        let names = parsed.references().map_err(rejected)?;
+        for origin in names.origins {
+            self.validate_admission(space, &StoreObjectId::Step(origin))?;
         }
-        Ok(variants)
+        self.close_files(space, names.files.iter())?;
+        let trees = names.trees.into_iter().map(StoreObjectId::Tree);
+        let symlinks = names.symlinks.into_iter().map(StoreObjectId::Symlink);
+        Ok(trees.chain(symlinks).collect())
     }
 
     /// Each new Weave comes with its receipt and does what this one says. The

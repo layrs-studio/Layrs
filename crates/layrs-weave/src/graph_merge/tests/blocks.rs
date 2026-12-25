@@ -297,3 +297,41 @@ fn auto_merged_content_that_cannot_reconstruct_every_original_stays_structural()
     assert!(conflict.0["blocks"].as_array().unwrap().is_empty());
     assert!(merged.files.is_empty());
 }
+
+/// Whatever object the document of a Conflict mentions, at any depth, the
+/// Conflict names.
+#[test]
+fn a_conflict_names_every_object_of_its_document() {
+    fn texts(value: &Value, found: &mut BTreeSet<String>) {
+        match value {
+            Value::String(text) => drop(found.insert(text.clone())),
+            Value::Array(values) => values.iter().for_each(|value| texts(value, found)),
+            Value::Object(fields) => fields.values().for_each(|value| texts(value, found)),
+            _ => {}
+        }
+    }
+    let mut renamed = MergeObjects::default();
+    let original = file(&mut renamed, "a.txt", b"as it was");
+    let base = step(&mut renamed, vec![original], &[]);
+    let moved = file(&mut renamed, "b.txt", b"as it was");
+    let moved = step(&mut renamed, vec![moved], std::slice::from_ref(&base));
+    let changed = file_step(&mut renamed, b"changed", &[base]);
+    let rename = plan(&renamed, &[moved], &[changed]);
+    for (objects, merged) in [fixture(), (renamed, rename)] {
+        let conflict = merged.conflicts.values().next().unwrap();
+        let names = conflict.references().unwrap();
+        let named: BTreeSet<String> = (names.origins.iter().map(ToString::to_string))
+            .chain(names.trees.iter().map(ToString::to_string))
+            .chain(names.symlinks.iter().map(ToString::to_string))
+            .chain(names.files.iter().map(ToString::to_string))
+            .collect();
+        let mut mentioned = BTreeSet::new();
+        texts(&conflict.0, &mut mentioned);
+        let known: BTreeSet<String> = (objects.steps.keys().map(ToString::to_string))
+            .chain(objects.trees.keys().map(ToString::to_string))
+            .chain(objects.files.keys().map(ToString::to_string))
+            .collect();
+        mentioned.retain(|text| known.contains(text));
+        assert_eq!(named, mentioned);
+    }
+}

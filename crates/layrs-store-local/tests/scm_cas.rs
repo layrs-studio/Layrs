@@ -1,11 +1,8 @@
 use layrs_core::scm::{
-    Chunk, ChunkingDescriptor, ConflictId, FileManifest, LayerHeadSet, LayerId, ObjectId,
-    RepoPathComponent, RepositoryView, SpaceId, Step, StoreId, Symlink, Tombstone, Tree, TreeEntry,
-    TreeEntryTarget, canonical_json,
+    Chunk, ChunkingDescriptor, FileManifest, LayerHeadSet, LayerId, ObjectId, RepoPathComponent,
+    RepositoryView, SpaceId, Step, StoreId, Symlink, Tombstone, Tree, TreeEntry, TreeEntryTarget,
 };
-use layrs_store::scm::{
-    CanonicalConflict, CanonicalObject, StoreObjectId, TransactionId, WriteBatch,
-};
+use layrs_store::scm::{CanonicalObject, StoreObjectId, TransactionId, WriteBatch};
 use layrs_store_local::scm_v1::{
     CasError, CasLocation, CasResult, FsckFinding, FsckFindingCode, FsckOptions, InstallOutcome,
     NativeCas, NativeCasWriter, NativeStoreOpen, PutItem, fsck_existing, init, open as open_store,
@@ -17,14 +14,14 @@ use std::path::Path;
 use std::process::Command;
 
 mod common;
-use common::TestRoot;
+use common::{Conflicted, TestRoot};
 
 fn fixture_objects() -> Vec<CanonicalObject> {
+    let merged = Conflicted::new();
     let chunk = Chunk::new(b"native cas bytes".to_vec()).unwrap();
     let manifest =
         FileManifest::from_chunks(ChunkingDescriptor::single(), std::slice::from_ref(&chunk))
             .unwrap();
-    let conflict = fixture_conflict();
     let tree = Tree::new(vec![
         TreeEntry::new(
             RepoPathComponent::parse("file.txt").unwrap(),
@@ -33,7 +30,7 @@ fn fixture_objects() -> Vec<CanonicalObject> {
         ),
         TreeEntry::new(
             RepoPathComponent::parse("conflict.txt").unwrap(),
-            TreeEntryTarget::conflict(conflict.id().clone()),
+            TreeEntryTarget::conflict(merged.conflict.id()),
             false,
         ),
     ])
@@ -67,27 +64,8 @@ fn fixture_objects() -> Vec<CanonicalObject> {
         CanonicalObject::Tombstone(tombstone),
         CanonicalObject::Step(step),
         CanonicalObject::RepositoryView(view),
-        CanonicalObject::Conflict(conflict),
+        merged.object(),
     ]
-}
-
-fn fixture_conflict() -> CanonicalConflict {
-    let payload = serde_json::json!({
-        "schemaVersion": "layrs.conflict.opaque.v1",
-        "opaque": {"kind": "test", "sides": [1, 2]}
-    });
-    let payload_bytes = canonical_json(&payload).unwrap();
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"layrs-conflict-v1");
-    hasher.update(&[0]);
-    hasher.update(&payload_bytes);
-    let id = ConflictId::parse(format!("blake3:{}", hasher.finalize().to_hex())).unwrap();
-    let mut document = payload;
-    document
-        .as_object_mut()
-        .unwrap()
-        .insert("conflictId".into(), id.to_string().into());
-    CanonicalConflict::new(id, canonical_json(&document).unwrap()).unwrap()
 }
 
 fn init_handle(root: &TestRoot) -> NativeStoreOpen {

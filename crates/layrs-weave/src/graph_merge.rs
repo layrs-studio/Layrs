@@ -136,6 +136,17 @@ impl Default for GraphMergeLimits {
 #[serde(transparent)]
 pub struct PlannedConflict(Value);
 
+/// Everything a Conflict names ([`PlannedConflict::references`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConflictReferences {
+    /// The Steps its terms come from.
+    pub origins: BTreeSet<StepId>,
+    pub trees: BTreeSet<TreeId>,
+    pub symlinks: BTreeSet<SymlinkId>,
+    /// The Files of its terms, and the fragments of its blocks.
+    pub files: BTreeSet<FileId>,
+}
+
 impl PlannedConflict {
     pub fn id(&self) -> ConflictId {
         ConflictId::parse(self.0["conflictId"].as_str().expect("constructed ID")).expect("valid ID")

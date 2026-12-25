@@ -1,12 +1,21 @@
 //! What the Store test suites share: roots, whole-tree snapshots, clean checks
 //! and fault injectors.
 #![allow(dead_code)] // Each suite uses its part of it.
+use layrs_core::scm::{
+    Chunk, ChunkingDescriptor, FileManifest, RepoPathComponent, Step, StepId, Tree, TreeEntry,
+    TreeEntryTarget,
+};
+use layrs_store::scm::{CanonicalConflict, CanonicalObject};
 use layrs_store_local::scm_v1::{
     CasFaultInjector, CasFaultPoint, FsckOptions, RepositoryFaultInjector, RepositoryFaultPoint,
     fsck_existing,
 };
+use layrs_weave::graph_merge::{
+    GraphMergeLimits, MergeMode, MergeObjects, PlannedConflict, plan_graph_merge,
+};
+use layrs_weave::reconciliation::{FailureAction, FileMergeLimits, FileMergePolicy};
 use rusqlite::Connection;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::fs;
 use std::ops::RangeInclusive;
@@ -146,6 +155,78 @@ pub fn assert_snapshot_eq(actual: &Snapshot, expected: &Snapshot) {
             "filesystem bytes changed at {}",
             path.display()
         );
+    }
+}
+
+/// A merge that ends in one Conflict: one side moved `a.txt` to `b.txt`, the
+/// other changed it.
+pub struct Conflicted {
+    pub conflict: PlannedConflict,
+    /// The Tree the merge gives, which places the Conflict twice.
+    pub tree: Tree,
+    /// The Steps the Conflict comes from, with all that they name.
+    pub origins: Vec<CanonicalObject>,
+}
+
+impl Conflicted {
+    pub fn new() -> Self {
+        let mut objects = MergeObjects::default();
+        let mut origins = Vec::new();
+        let mut commit = |name: &str, bytes: &[u8], parents: &[StepId]| {
+            let chunk = Chunk::new(bytes.to_vec()).unwrap();
+            let chunks = std::slice::from_ref(&chunk);
+            let manifest = FileManifest::from_chunks(ChunkingDescriptor::single(), chunks).unwrap();
+            let file = manifest.file_id().clone();
+            let tree = Tree::new(vec![TreeEntry::new(
+                RepoPathComponent::parse(name).unwrap(),
+                TreeEntryTarget::file(file.clone()),
+                false,
+            )])
+            .unwrap();
+            let step = Step::new(parents.to_vec(), tree.id().clone()).unwrap();
+            let id = step.id().clone();
+            objects.files.insert(file, bytes.to_vec());
+            objects.trees.insert(tree.id().clone(), tree.clone());
+            objects.steps.insert(id.clone(), step.clone());
+            origins.extend([
+                CanonicalObject::ChunkRaw(chunk),
+                CanonicalObject::FileManifest(manifest),
+                CanonicalObject::Tree(tree),
+                CanonicalObject::Step(step),
+            ]);
+            id
+        };
+        let base = commit("a.txt", b"as it was", &[]);
+        let moved = commit("b.txt", b"as it was", std::slice::from_ref(&base));
+        let changed = commit("a.txt", b"changed", &[base]);
+        let policy = FileMergePolicy {
+            unsupported: FailureAction::StructuralFallback,
+            quota: FailureAction::Reject,
+            limits: FileMergeLimits::default(),
+        };
+        let limits = GraphMergeLimits::default();
+        let mode = MergeMode::Structural;
+        let merged =
+            plan_graph_merge(&objects, None, &[moved], &[changed], policy, limits, mode).unwrap();
+        let bundle = merged.installation_bundle().unwrap();
+        let [conflict] = &bundle.conflicts[..] else {
+            panic!("one Conflict: {:?}", bundle.conflicts);
+        };
+        let [tree] = &bundle.trees[..] else {
+            panic!("one Tree: {:?}", bundle.trees);
+        };
+        let mut seen = BTreeSet::new();
+        origins.retain(|object| seen.insert(object.object_id()));
+        Self {
+            conflict: conflict.clone(),
+            tree: tree.clone(),
+            origins,
+        }
+    }
+
+    pub fn object(&self) -> CanonicalObject {
+        let bytes = self.conflict.canonical_bytes().unwrap();
+        CanonicalObject::Conflict(CanonicalConflict::new(self.conflict.id(), bytes).unwrap())
     }
 }
 

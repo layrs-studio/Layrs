@@ -3,8 +3,10 @@
 //! Records live in packs, so no foreign key can hold them.
 use layrs_core::scm::{OperationId, StepId};
 use layrs_store::scm::{
-    CanonicalObject, EntityRecord, Result, StoreError, StoreMutation, StoreObjectId, WriteBatch,
+    CanonicalConflict, CanonicalObject, EntityRecord, Result, StoreError, StoreMutation,
+    StoreObjectId, WriteBatch,
 };
+use layrs_weave::graph_merge::{ConflictReferences, PlannedConflict};
 use rusqlite::{Connection, OptionalExtension};
 
 /// What a record names, which must exist.
@@ -26,6 +28,15 @@ impl Reference {
     fn operation(id: &OperationId) -> Self {
         Self::History(super::cas::OPERATION_KIND, id.as_str().to_owned())
     }
+}
+
+/// What `conflict` names, or why it is not one.
+pub(crate) fn conflict_references(conflict: &CanonicalConflict) -> Result<ConflictReferences> {
+    PlannedConflict::from_canonical_bytes(conflict.canonical_json())
+        .and_then(|parsed| parsed.references())
+        .map_err(|error| StoreError::Corruption {
+            message: format!("Conflict {}: {error}", conflict.id()),
+        })
 }
 
 pub(crate) fn object_references(object: &CanonicalObject) -> Vec<Reference> {

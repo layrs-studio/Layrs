@@ -20,7 +20,7 @@ use layrs_store_local::scm_v1::{
 use rusqlite::{Connection, params};
 
 mod common;
-use common::{assert_snapshot_eq, cleanup, snapshot, unique_root};
+use common::{Conflicted, assert_snapshot_eq, cleanup, snapshot, unique_root};
 
 struct Fixture {
     store_id: StoreId,

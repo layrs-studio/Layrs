@@ -1,6 +1,8 @@
 //! The closure of an admission: a Space holds an object with all it names.
 use super::*;
+use crate::scm_v1::references::conflict_references;
 use layrs_core::scm::Tree;
+use layrs_weave::graph_merge::ConflictReferences;
 
 impl CompositeAdmissionResolver<'_> {
     pub(super) fn validate_admission(&self, space: &SpaceId, root: &StoreObjectId) -> Result<()> {
@@ -78,14 +80,24 @@ impl CompositeAdmissionResolver<'_> {
                     .charge(admission_dependency_count(&object))?;
             }
             pending.extend(admission_dependencies(&object));
-            if let CanonicalObject::Tree(tree) = &*object {
-                for file_id in self.files_to_close(space, tree, &mut visited_files)? {
-                    let manifest = self
-                        .admissible_manifest_for_file(file_id, space)?
-                        .ok_or_else(|| admission_rejected(&object_id))?;
-                    pending.push(StoreObjectId::FileManifest(manifest));
+            let conflict = match &*object {
+                CanonicalObject::Conflict(conflict) => conflict_references(conflict)?,
+                _ => ConflictReferences::default(),
+            };
+            let files = match &*object {
+                CanonicalObject::Tree(tree) => {
+                    self.files_to_close(space, tree, &mut visited_files)?
                 }
+                _ => conflict.files.iter().collect(),
+            };
+            for file_id in files {
+                let manifest = self
+                    .admissible_manifest_for_file(file_id, space)?
+                    .ok_or_else(|| admission_rejected(&object_id))?;
+                pending.push(StoreObjectId::FileManifest(manifest));
             }
+            pending.extend(conflict.trees.into_iter().map(StoreObjectId::Tree));
+            pending.extend(conflict.symlinks.into_iter().map(StoreObjectId::Symlink));
         }
         if let Ok(mut closed) = self.closed_admissions.lock() {
             closed.entry(space.clone()).or_default().extend(visited);
@@ -132,6 +144,8 @@ impl CompositeAdmissionResolver<'_> {
     }
 }
 
+/// The objects `object` names, but those of a Conflict (`conflict_references`)
+/// and the Files of a Tree.
 pub(super) fn admission_dependencies(object: &CanonicalObject) -> Vec<StoreObjectId> {
     match object {
         CanonicalObject::Product(value) => value.direct_dependencies(),
