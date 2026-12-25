@@ -495,6 +495,53 @@ fn cli_weave_conflict_resolution_and_history_keep_both_parents() {
     );
 }
 
+/// The folder is read in blocks, never whole files in memory.
+#[test]
+fn conflicts_are_recorded_and_resolved_beside_a_file_larger_than_64_mib() {
+    let checkout = Checkout::new();
+    let hello = checkout.0.join("hello");
+    let large = checkout.0.join("large.bin");
+    let length = 64 * 1024 * 1024 + 1;
+    fs::File::create(&large).unwrap().set_len(length).unwrap();
+    fs::write(&hello, b"base\n").unwrap();
+    checkout.run(&["init", "Large"]);
+    checkout.run(&["layer", "create", "topic"]);
+    fs::write(&hello, b"main\n").unwrap();
+    let main = checkout.run(&["step"])["stepId"].clone();
+    checkout.run(&["layer", "use", "topic"]);
+    fs::write(&hello, b"topic\n").unwrap();
+    let topic = checkout.run(&["step"])["stepId"].clone();
+    checkout.run(&["layer", "use", "main"]);
+    checkout.run(&["weave", "topic", "--target", "main"]);
+
+    let conflicts = checkout.run(&["weave", "conflicts"]);
+    let conflict = &conflicts["conflicts"][0];
+    let side = conflict["document"]["sides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|side| side["provenance"]["stepId"] == topic)
+        .unwrap();
+    checkout.run(&[
+        "resolve-term",
+        conflict["conflictId"].as_str().unwrap(),
+        side["termId"].as_str().unwrap(),
+        "--layer",
+        "main",
+    ]);
+    assert_eq!(fs::read(&hello).unwrap(), b"topic\n");
+
+    // "main" is no longer there to be taken back: this rewrite conflicts.
+    let main = main.as_str().unwrap();
+    let preview = checkout.run(&["revert", main, "--preview"]);
+    assert_eq!(preview["preview"]["conflictCount"], 1);
+    checkout.run(&["revert", main]);
+    let conflicts = checkout.run(&["weave", "conflicts"]);
+    assert_eq!(conflicts["conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(fs::read(&hello).unwrap(), b"topic\n");
+    assert_eq!(fs::metadata(&large).unwrap().len(), length);
+}
+
 #[test]
 fn cli_initializes_captures_switches_restores_and_reopens_native_history() {
     let checkout = Checkout::new();
