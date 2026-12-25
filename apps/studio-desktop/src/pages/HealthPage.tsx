@@ -97,7 +97,7 @@ function ReportView({ report }: { report: Report }) {
       <StatusDot tone={!report.complete ? "warning" : report.clean ? "success" : "danger"}>
         <span role="status">
           {!report.complete
-            ? "Vérification incomplète : limite de diagnostic atteinte."
+            ? "Vérification incomplète : une partie du dossier n’a pas été vérifiée ou décrite. Les problèmes trouvés sont listés ci-dessous."
             : report.clean
               ? "Aucune erreur d’intégrité détectée."
               : "Des erreurs d’intégrité nécessitent une intervention."}
@@ -217,7 +217,7 @@ function LimitedHealth() {
         <StatusDot tone={error || source?.recovery.length ? "warning" : "info"}>
           <strong>{loading ? "Inspection en lecture seule…" : !source ? "État local non déterminé" : source.recovery.length ? "Des reprises restent nécessaires" : "Aucun besoin de reprise signalé par l’inspection"}</strong>
         </StatusDot>
-        <p>Ce diagnostic inspecte le dossier sans migration ni reprise automatique. Chaque besoin restant doit être traité explicitement. Les pages Fichiers et Changements utilisent l’ouverture ordinaire du dossier, qui peut mettre à jour son format.</p>
+        <p>Ce diagnostic inspecte le dossier sans migration ni reprise automatique. Chaque besoin restant doit être traité explicitement. Les pages Fichiers et Changements utilisent l’ouverture ordinaire du dossier, qui rend la réservation de stockage d’une opération déjà terminée.</p>
         {source && <dl className="settings-facts"><dt>Worktree</dt><dd><TechnicalId value={source.identity.worktreeId} /></dd><dt>Stockage</dt><dd>{source.shared ? "Famille partagée" : "Propre à ce dossier"}</dd></dl>}
         {source && source.recovery.length > 0 && <ul aria-label="Besoins de reprise restants">{source.recovery.map(reason => <li key={reason}>{recoveryReasons[reason]}</li>)}</ul>}
         {source?.recovery.includes("publication") && <p>La publication reste à confirmer séparément depuis <Link to={`/projects/${segment(workspace.root)}/sync`}>Synchronisation</Link>.</p>}
