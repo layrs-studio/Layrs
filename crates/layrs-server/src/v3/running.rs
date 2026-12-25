@@ -13,6 +13,9 @@ use super::state::{AuthenticatedPrincipal, StoredTransactionReceipt, V3Facade, V
 /// Nothing else bounds the work of clients that hang up.
 const MAX_RUNNING: usize = 64;
 
+/// So that one principal leaves room to the others.
+const MAX_RUNNING_PER_PRINCIPAL: usize = 16;
+
 pub type TransactionOutcome = Result<StoredTransactionReceipt, V3ServiceError>;
 type Key = (PrincipalId, TransactionReference);
 
@@ -32,7 +35,8 @@ impl RunningTransactions {
         if let Some(transaction) = running.get(&key) {
             return Ok(transaction.clone());
         }
-        if running.len() >= MAX_RUNNING {
+        let own = running.keys().filter(|(owner, _)| *owner == key.0).count();
+        if running.len() >= MAX_RUNNING || own >= MAX_RUNNING_PER_PRINCIPAL {
             return Err(V3ServiceError::Unavailable);
         }
         let (sender, receiver) = watch::channel(None);

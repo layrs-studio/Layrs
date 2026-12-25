@@ -8,8 +8,8 @@ use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use layrs_core::scm::SpaceId;
 use layrs_sync::v3::{
-    FetchPlanRequest, FetchPlanResponse, ObjectPlanRequest, ObjectPlanResponse, PrincipalId,
-    SpaceBootstrap, SpaceEventPage, SpaceEventPageRequest, StepClosureRequest,
+    FetchPlanRequest, FetchPlanResponse, IdempotencyKey, ObjectPlanRequest, ObjectPlanResponse,
+    PrincipalId, SpaceBootstrap, SpaceEventPage, SpaceEventPageRequest, StepClosureRequest,
     SyncTransactionReceipt, SyncTransactionRequest, TransactionReference, ValidateV3,
 };
 use std::sync::{
@@ -605,6 +605,31 @@ async fn a_transaction_outlives_its_connection_and_a_retry_joins_it() {
     let finished = send(&receipt_path, reference, None).await.unwrap();
     assert_eq!(finished.status(), StatusCode::OK);
     assert_eq!(facade.transaction_calls.load(Ordering::Acquire), 1);
+}
+
+/// One account must not take every place: the others still publish.
+#[tokio::test]
+async fn one_principal_leaves_room_for_the_transactions_of_others() {
+    let facade = Arc::new(MockFacade {
+        transactions_end: Some(tokio::sync::Semaphore::new(0)),
+        ..MockFacade::default()
+    });
+    let transactions = running::RunningTransactions::default();
+    let start = |principal: &str, key: usize| {
+        let mut request = transaction_request();
+        request.idempotency_key =
+            IdempotencyKey::parse(format!("transaction-number-{key}")).unwrap();
+        let principal_id = PrincipalId::parse(principal).unwrap();
+        let principal = AuthenticatedPrincipal { principal_id };
+        transactions
+            .start(facade.clone(), principal, request)
+            .map(drop)
+    };
+    let refused = (0..64).position(|key| start("principal:alexa", key).is_err());
+    assert_eq!(refused, Some(16));
+    // One that runs already is joined, and another principal has its own.
+    assert_eq!(start("principal:alexa", 0), Ok(()));
+    assert_eq!(start("principal:sam", 0), Ok(()));
 }
 
 #[tokio::test]
