@@ -6,11 +6,13 @@ use crate::{
 };
 use layrs_client_core::native_scm::{
     CapturePlan, LocalIdentity, NativeClientError, NativeFileChange, NativeWorkspace,
-    OperationHistoryFilter, WorkspaceAction, WorkspaceState, diagnose_checkout, execute_workspace,
+    OperationHistoryFilter, ProjectionAction, WorkspaceAction, WorkspaceState, diagnose_checkout,
+    execute_projection, execute_workspace,
 };
 use layrs_core::scm::{
     ActorId, CaptureReason, DeviceId, MarkerId, OperationId, OperationKind, StepId, Timestamp,
 };
+use layrs_store_local::projection::{ProjectionStore, RecoveryBinding};
 use layrs_store_local::scm_v1::NativeStoreOpen;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -567,23 +569,36 @@ fn history_filter(
     })
 }
 
+/// The recoveries of an interrupted partial checkout, by command name.
+const PARTIAL_RECOVERIES: [(&str, fn(RecoveryBinding) -> ProjectionAction); 5] = [
+    ("resume-installation", |expected| {
+        ProjectionAction::ResumeInstallation { expected }
+    }),
+    ("resume-namespace", |expected| {
+        ProjectionAction::ResumeNamespace { expected }
+    }),
+    ("resume-refresh", |expected| {
+        ProjectionAction::ResumeRefresh { expected }
+    }),
+    ("resume-restore", |expected| {
+        ProjectionAction::ResumeRestore { expected }
+    }),
+    ("resume-rebase", |expected| ProjectionAction::ResumeRebase {
+        expected,
+    }),
+];
+
+fn partial_usage() -> CliError {
+    let recoveries = PARTIAL_RECOVERIES.map(|(name, _)| name).join(" | ");
+    CliError::usage(format!(
+        "partial status | fsck | history [BEFORE_SEQUENCE] | capture EXPECTED_GENERATION | rebase-draft | offline ... | {recoveries}"
+    ))
+}
+
 fn partial_command(cli: &Cli, args: &[String]) -> Result<Rendered, CliError> {
-    use layrs_client_core::native_scm::{ProjectionAction, execute_projection};
-    use layrs_store_local::projection::ProjectionStore;
     let root = cli.root()?;
-    // Only explicit recovery commands inspect this binding. No normal opener
-    // may settle or recover the checkout before the shared action receives it.
-    let recovery_binding = || {
-        ProjectionStore::inspect_recovery(&root)
-            .map(|inspection| inspection.binding)
-            .map_err(error)
-    };
-    let action = match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let action = match args.as_slice() {
         ["status"] => ProjectionAction::Status,
         ["fsck"] => ProjectionAction::Fsck,
         ["history"] => ProjectionAction::History {
@@ -603,27 +618,22 @@ fn partial_command(cli: &Cli, args: &[String]) -> Result<Rendered, CliError> {
                 .parse()
                 .map_err(|_| CliError::usage("invalid projection generation"))?,
         },
-        ["resume-installation"] => ProjectionAction::ResumeInstallation {
-            expected: recovery_binding()?,
-        },
-        ["resume-namespace"] => ProjectionAction::ResumeNamespace {
-            expected: recovery_binding()?,
-        },
-        ["resume-refresh"] => ProjectionAction::ResumeRefresh {
-            expected: recovery_binding()?,
-        },
-        ["resume-restore"] => ProjectionAction::ResumeRestore {
-            expected: recovery_binding()?,
-        },
-        ["resume-rebase"] => ProjectionAction::ResumeRebase {
-            expected: recovery_binding()?,
-        },
         ["rebase-draft"] => ProjectionAction::RebaseDraft,
-        _ => {
-            return Err(CliError::usage(
-                "partial status | capture EXPECTED_GENERATION | resume-installation",
-            ));
+        [name] => {
+            let (_, recovery) = PARTIAL_RECOVERIES
+                .iter()
+                .find(|(known, _)| known == name)
+                .ok_or_else(partial_usage)?;
+            // Only explicit recovery commands inspect this binding. No normal
+            // opener may settle or recover the checkout before the shared
+            // action receives it.
+            recovery(
+                ProjectionStore::inspect_recovery(&root)
+                    .map_err(error)?
+                    .binding,
+            )
         }
+        _ => return Err(partial_usage()),
     };
     let data = execute_projection(root, action).map_err(error)?;
     Ok(Rendered {

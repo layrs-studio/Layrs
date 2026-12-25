@@ -247,6 +247,21 @@ fn partial_cli_status_capture_history_and_fsck_preserve_remote_base() {
 }
 
 #[test]
+fn an_unknown_partial_command_names_every_form() {
+    let (f, _store) = Fixture::new();
+    let refused = f.run(&["partial", "resume"], false).to_string();
+    for form in [
+        "fsck",
+        "history",
+        "rebase-draft",
+        "offline",
+        "resume-rebase",
+    ] {
+        assert!(refused.contains(form), "{form}: {refused}");
+    }
+}
+
+#[test]
 fn partial_cli_refuses_external_reserved_collision_without_deleting_bytes() {
     let (f, store) = Fixture::new();
     fs::write(f.root.join("PRIVATE.TXT"), b"external user file").unwrap();
