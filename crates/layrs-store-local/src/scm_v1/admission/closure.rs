@@ -35,10 +35,9 @@ impl CompositeAdmissionResolver<'_> {
             // after this same closure validation (including product context)
             // succeeded in its batch, and nothing deletes admissions or CAS
             // objects, so a durably admitted dependency is already closed
-            // (induction). fsck re-checks edge closure (fsck/graphs.rs), not
-            // the FileId->manifest->chunk closure. Decided from metadata before
-            // reading the object; re-walking durable objects made batches
-            // O(repo). An object carried by this batch is validated from memory
+            // (induction); fsck checks it again (`fsck/references.rs`). Decided
+            // from metadata before reading the object: re-walking durable
+            // objects would make each batch O(repo). An object carried by this batch is validated from memory
             // below (strictly more checking than skipping it as durably
             // closed), so only objects outside the batch cost a metadata query.
             // A durable Step stays closed by induction even beside an

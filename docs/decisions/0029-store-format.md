@@ -36,7 +36,8 @@ network. Losing a note costs work, never content.
 
 A pack is one immutable file: header, blocks of records, index, and the length of
 the index. It says nothing twice: a record is its bytes alone. A batch or a
-consolidation writes it and publishes it with one rename that replaces nothing. A
+consolidation writes it under a staging name, then gives it its own name, never
+over another file: a hard link then an unlink on Unix, a rename on Windows. A
 small one is an image in SQLite instead, committed with its registration, which
 saves the durable creation of a file.
 

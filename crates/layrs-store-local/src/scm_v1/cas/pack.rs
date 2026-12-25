@@ -1,8 +1,9 @@
 //! The pack: one immutable image of many small records.
 //!
 //! A pack is a file `objects/packs/pack-<32 hex>.pack`, written by one batch
-//! and published by one no-clobber rename, or, when small, the same image in
-//! a row of `cas_pack_inline`:
+//! under a staging name and published under its own, never over another file
+//! (`staging::publish_no_clobber`), or, when small, the same image in a row of
+//! `cas_pack_inline`:
 //!
 //! 1. header: magic `LYRSPACK`, version;
 //! 2. blocks of records: at most 16 KiB of records each, a single record

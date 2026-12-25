@@ -14,7 +14,7 @@ impl AdmissionResolver for CompositeAdmissionResolver<'_> {
         if self.overlay_object(&object).is_some() {
             return matches!(self.overlay_object(&object), Some(CanonicalObject::Tree(_)));
         }
-        // An installed Tree was verified against its id (`objects.verified`):
+        // A Tree is verified against its id before it is registered: its
         // presence needs no read and decode of its every entry.
         if self.resolve(self.reader.tree_present_metadata(id), false) {
             return true;
