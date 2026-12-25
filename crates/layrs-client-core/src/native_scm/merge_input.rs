@@ -208,7 +208,7 @@ impl Loader<'_> {
             let most = self.limits.max_steps;
             if self.objects.steps.len() >= most {
                 return Err(merge_error(format!(
-                    "the merge base is more than {most} Steps away"
+                    "finding the merge base takes reading more than {most} Steps"
                 )));
             }
             let step = admitted_step(self.reader, self.space, id)?;

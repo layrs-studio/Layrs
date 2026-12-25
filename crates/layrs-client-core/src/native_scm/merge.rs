@@ -381,7 +381,7 @@ mod tests {
             |source| workspace.preview_structural_merge(&[source], &layer, policy(), limits);
         assert_eq!(preview(near).unwrap().plan().merge_bases(), [base]);
         let error = preview(far).err().unwrap().to_string();
-        assert!(error.contains("more than 3 Steps away"), "{error}");
+        assert!(error.contains("reading more than 3 Steps"), "{error}");
     }
 
     #[test]
