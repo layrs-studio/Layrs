@@ -1,16 +1,20 @@
 use super::worktree_operations::{capture_layer_heads, moved_view, Frontier};
 use super::{NativeClientError, PreparedSnapshot, Result};
 use layrs_core::scm::{
-    CaptureReason, Layer, LayerHeadSet, LayerId, Metadata, ObservationId, Operation, OperationId,
-    OperationKind, RepositoryView, Space, Step, StepId, StepObservation, StoreId, Timestamp,
-    Worktree, WorktreeId, WorktreeStatus, WorktreeViewState,
+    CaptureReason, ChunkId, FileId, FileManifest, Layer, LayerHeadSet, LayerId, Metadata,
+    ObservationId, Operation, OperationId, OperationKind, RepositoryView, RepositoryViewId, Space,
+    SpaceId, Step, StepId, StepObservation, StoreId, Timestamp, Worktree, WorktreeId,
+    WorktreeStatus, WorktreeViewState,
 };
 use layrs_store::scm::{
     ApplyBatchOutcome, CanonicalObject, EntityRecord, OperationHeadsCas, RepositoryViewCas,
-    ScmReader, ScmRepository, SpaceObjectAdmission, StoreMutation, TransactionId, WriteBatch,
+    ScmReader, ScmRepository, SpaceObjectAdmission, StoreMutation, StoreObjectId, TransactionId,
+    WriteBatch,
 };
 use layrs_store_local::scm_v1::{NativeScmReader, NativeScmRepository};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Wait only for transient Store lock contention. A failed open releases its
 /// capabilities before sleeping; corruption, identity and recovery errors escape.
@@ -38,7 +42,7 @@ pub struct MutationStamp {
 pub struct PreparedMutation {
     pub(super) batch: WriteBatch,
     pub(super) step_id: StepId,
-    pub(super) chunks: Option<std::sync::Arc<super::snapshot::SnapshotChunkSpool>>,
+    pub(super) chunks: Option<Arc<super::snapshot::SnapshotChunkSpool>>,
 }
 impl PreparedMutation {
     pub fn batch(&self) -> &WriteBatch {
@@ -59,10 +63,10 @@ pub enum CapturePlan {
 /// against an older Worktree state after a concurrent switch/capture/receive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureBase {
-    store_id: layrs_core::scm::StoreId,
+    store_id: StoreId,
     worktree_id: WorktreeId,
     operation_id: OperationId,
-    view_id: layrs_core::scm::RepositoryViewId,
+    view_id: RepositoryViewId,
     generation: u64,
     heads: Vec<OperationId>,
 }
@@ -173,13 +177,13 @@ pub struct NativeClient {
     pub(super) root: PathBuf,
     pub(super) store_identity: String,
     pub(super) metadata_identity: String,
-    store_id: layrs_core::scm::StoreId,
+    store_id: StoreId,
 }
 impl NativeClient {
     pub fn metadata_identity(&self) -> &str {
         &self.metadata_identity
     }
-    pub(super) fn store_id(&self) -> &layrs_core::scm::StoreId {
+    pub(super) fn store_id(&self) -> &StoreId {
         &self.store_id
     }
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
@@ -500,13 +504,13 @@ fn view_on_capture(
 #[allow(clippy::type_complexity)]
 fn new_content(
     reader: &NativeScmReader<'_>,
-    space: &layrs_core::scm::SpaceId,
+    space: &SpaceId,
     mut snapshot: PreparedSnapshot,
     step: &Step,
     view: &RepositoryView,
 ) -> Result<(
     Vec<CanonicalObject>,
-    Option<std::sync::Arc<super::snapshot::SnapshotChunkSpool>>,
+    Option<Arc<super::snapshot::SnapshotChunkSpool>>,
 )> {
     // Spooled chunks already admitted to the Space (unchanged parts of a
     // changed file) are durable, verified and closed, like the objects
@@ -514,7 +518,7 @@ fn new_content(
     if snapshot
         .chunks
         .as_ref()
-        .is_some_and(|spool| std::sync::Arc::strong_count(spool) > 1)
+        .is_some_and(|spool| Arc::strong_count(spool) > 1)
     {
         layrs_store_local::perf::count("capture.forget_admitted_skipped_shared", 1);
     }
@@ -522,36 +526,25 @@ fn new_content(
     // holds, if its chunks can leave the spool with it.
     let mut chunks = snapshot.chunks.take();
     let _span = layrs_store_local::perf::span("prepare.new_objects");
-    let NewObjects {
-        objects,
-        mut redundant,
-        mut redundant_chunks,
-    } = new_objects(reader, space, objects(snapshot, step, view))?;
-    if let Some(spool) = chunks.as_mut().and_then(std::sync::Arc::get_mut) {
+    let mut new = new_objects(reader, space, objects(snapshot, step, view))?;
+    if let Some(spool) = chunks.as_mut().and_then(Arc::get_mut) {
         let _span = layrs_store_local::perf::span("capture.forget_admitted_chunks");
         spool.forget_known(|id| {
-            if redundant_chunks.contains(id) {
+            if new.redundant_chunks.contains(id) {
                 return Ok(true);
             }
-            reader.object_admitted_metadata(
-                &layrs_store::scm::StoreObjectId::ChunkRaw(id.clone()),
-                space,
-            )
+            reader.object_admitted_metadata(&StoreObjectId::ChunkRaw(id.clone()), space)
         })?;
     } else if chunks.is_some() {
-        redundant.clear();
-        redundant_chunks.clear();
+        new.redundant.clear();
+        new.redundant_chunks.clear();
     }
-    let objects: Vec<CanonicalObject> = objects
-        .into_iter()
-        .filter(|object| !redundant_object(object, &redundant, &redundant_chunks))
-        .collect();
-    Ok((objects, chunks))
+    Ok((new.in_one_form(), chunks))
 }
 
 pub(super) fn operation(
     stamp: &MutationStamp,
-    space: layrs_core::scm::SpaceId,
+    space: SpaceId,
     parents: Vec<OperationId>,
     view: &RepositoryView,
     kind: OperationKind,
@@ -561,7 +554,7 @@ pub(super) fn operation(
 }
 fn operation_with_identity(
     stamp: &MutationStamp,
-    space: layrs_core::scm::SpaceId,
+    space: SpaceId,
     parents: Vec<OperationId>,
     view: &RepositoryView,
     kind: OperationKind,
@@ -612,11 +605,11 @@ fn observation_with_identity(
 fn recovery_batch(
     reader: &NativeScmReader<'_>,
     base: &Step,
-    space: &layrs_core::scm::SpaceId,
+    space: &SpaceId,
     mut snapshot: PreparedSnapshot,
     stamp: &MutationStamp,
 ) -> Result<Option<PreparedMutation>> {
-    let proven = |id: &layrs_store::scm::StoreObjectId| -> Result<bool> {
+    let proven = |id: &StoreObjectId| -> Result<bool> {
         Ok(reader.stored_copy_proven(id)? && reader.object_admitted_metadata(id, space)?)
     };
     let mut objects = Vec::new();
@@ -626,8 +619,8 @@ fn recovery_batch(
         }
     }
     let mut chunks = snapshot.chunks.take();
-    if let Some(spool) = chunks.as_mut().and_then(std::sync::Arc::get_mut) {
-        spool.forget_known(|id| proven(&layrs_store::scm::StoreObjectId::ChunkRaw(id.clone())))?;
+    if let Some(spool) = chunks.as_mut().and_then(Arc::get_mut) {
+        spool.forget_known(|id| proven(&StoreObjectId::ChunkRaw(id.clone())))?;
     }
     let carried_chunks = chunks
         .as_ref()
@@ -652,15 +645,17 @@ fn recovery_batch(
 }
 
 fn admissions_with_chunks(
-    space: &layrs_core::scm::SpaceId,
+    space: &SpaceId,
     objects: &[CanonicalObject],
     chunks: Option<&super::snapshot::SnapshotChunkSpool>,
 ) -> Vec<SpaceObjectAdmission> {
     let mut result = admissions(space, objects);
     if let Some(chunks) = chunks {
-        result.extend(chunks.descriptors().into_iter().map(|(id, _)| {
-            SpaceObjectAdmission::new(space.clone(), layrs_store::scm::StoreObjectId::ChunkRaw(id))
-        }));
+        result.extend(
+            chunks.descriptors().into_iter().map(|(id, _)| {
+                SpaceObjectAdmission::new(space.clone(), StoreObjectId::ChunkRaw(id))
+            }),
+        );
     }
     result
 }
@@ -674,8 +669,8 @@ fn admissions_with_chunks(
 /// which the admitted manifest already closes.
 pub(super) struct NewObjects {
     pub(super) objects: Vec<CanonicalObject>,
-    pub(super) redundant: std::collections::BTreeSet<layrs_store::scm::StoreObjectId>,
-    pub(super) redundant_chunks: std::collections::BTreeSet<layrs_core::scm::ChunkId>,
+    pub(super) redundant: BTreeSet<StoreObjectId>,
+    pub(super) redundant_chunks: BTreeSet<ChunkId>,
 }
 
 impl NewObjects {
@@ -700,14 +695,13 @@ impl NewObjects {
 /// Space durably closes is redundant.
 pub(super) fn new_objects(
     reader: &NativeScmReader<'_>,
-    space: &layrs_core::scm::SpaceId,
+    space: &SpaceId,
     objects: Vec<CanonicalObject>,
 ) -> Result<NewObjects> {
-    use layrs_store::scm::StoreObjectId;
     let _span = layrs_store_local::perf::span("capture.retain_new_objects");
     let mut kept = Vec::with_capacity(objects.len());
     // Chunks a manifest that stays names (admitted, or new and needed).
-    let mut kept_chunks = std::collections::BTreeSet::new();
+    let mut kept_chunks = BTreeSet::new();
     for object in objects {
         let always = matches!(
             object,
@@ -719,9 +713,9 @@ pub(super) fn new_objects(
             kept_chunks.extend(manifest.chunks().iter().map(|c| c.chunk_id().clone()));
         }
     }
-    let mut redundant = std::collections::BTreeSet::new();
-    let mut redundant_chunks = std::collections::BTreeSet::new();
-    let manifests: Vec<&layrs_core::scm::FileManifest> = kept
+    let mut redundant = BTreeSet::new();
+    let mut redundant_chunks = BTreeSet::new();
+    let manifests: Vec<&FileManifest> = kept
         .iter()
         .filter_map(|object| match object {
             CanonicalObject::FileManifest(manifest) => Some(manifest),
@@ -730,7 +724,7 @@ pub(super) fn new_objects(
         .collect();
     if !manifests.is_empty() {
         let _span = layrs_store_local::perf::span("capture.redundant_files");
-        let files: std::collections::BTreeSet<&layrs_core::scm::FileId> = manifests
+        let files: BTreeSet<&FileId> = manifests
             .iter()
             .map(|manifest| manifest.file_id())
             .collect();
@@ -759,8 +753,8 @@ pub(super) fn new_objects(
 /// Whether `object` is one of the redundant ones of `NewObjects`.
 pub(super) fn redundant_object(
     object: &CanonicalObject,
-    manifests: &std::collections::BTreeSet<layrs_store::scm::StoreObjectId>,
-    chunks: &std::collections::BTreeSet<layrs_core::scm::ChunkId>,
+    manifests: &BTreeSet<StoreObjectId>,
+    chunks: &BTreeSet<ChunkId>,
 ) -> bool {
     match object {
         CanonicalObject::ChunkRaw(chunk) => chunks.contains(chunk.id()),
@@ -776,7 +770,7 @@ fn objects(snapshot: PreparedSnapshot, step: &Step, view: &RepositoryView) -> Ve
     objects
 }
 pub(super) fn admissions(
-    space: &layrs_core::scm::SpaceId,
+    space: &SpaceId,
     objects: &[CanonicalObject],
 ) -> Vec<SpaceObjectAdmission> {
     objects
