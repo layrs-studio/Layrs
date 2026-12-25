@@ -205,6 +205,34 @@ pub(super) fn digest(generation: u64, parent: Option<&str>, bytes: &[u8]) -> Str
     h.update(bytes);
     h.finalize().to_hex().to_string()
 }
+/// Makes `snapshot` the head, one generation after `current`, in the transaction
+/// that settles what brought it.
+pub(super) fn advance(
+    tx: &rusqlite::Transaction<'_>,
+    current: &VersionedProjection,
+    snapshot: &ProjectionSnapshot,
+) -> Result<VersionedProjection> {
+    let generation = current
+        .generation
+        .checked_add(1)
+        .filter(|n| *n <= i64::MAX as u64)
+        .ok_or_else(|| invalid("projection generation exhausted"))?;
+    let bytes = snapshot.canonical_bytes()?;
+    let digest = digest(generation, Some(&current.digest), &bytes);
+    tx.execute(
+        "INSERT INTO projection_snapshots VALUES(?1,?2,?3,?4)",
+        params![generation, digest, current.digest, bytes],
+    )?;
+    tx.execute(
+        "UPDATE projection_head SET generation=?1 WHERE singleton=1",
+        [generation],
+    )?;
+    Ok(VersionedProjection {
+        generation,
+        digest,
+        snapshot: snapshot.clone(),
+    })
+}
 pub(super) fn current(c: &Connection) -> Result<VersionedProjection> {
     let (count,generation,max):(u64,u64,u64)=c.query_row("SELECT COUNT(*),generation,(SELECT MAX(generation) FROM projection_snapshots) FROM projection_head",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     if count != 1 || generation != max {

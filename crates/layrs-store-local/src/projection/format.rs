@@ -9,11 +9,7 @@ use crate::{
     lock::StoreLock,
     secure_fs::PinnedDirectory,
 };
-pub(super) use family::{
-    create as create_shared, create_import as create_shared_import,
-    create_with_faults as create_shared_with_faults, resume as resume_shared,
-};
-pub(super) use recovery::access as recovery_access;
+pub(super) use family::create as create_shared;
 pub use recovery::{
     ProjectionInspection, ProjectionRecovery, ProjectionRecoveryReason, RecoveryBinding,
 };
@@ -130,20 +126,6 @@ impl CreationFaults for NoCreationFaults {
     }
 }
 
-pub(super) fn create(
-    root: &Path,
-    identity: ProjectionIdentity,
-    initial: ProjectionSnapshot,
-    faults: &dyn CreationFaults,
-) -> Result<ProjectionStore> {
-    create_selected(
-        root,
-        identity,
-        initial,
-        &layrs_core::projection::ProjectionSelection::All,
-        faults,
-    )
-}
 pub(super) fn create_selected(
     root: &Path,
     identity: ProjectionIdentity,

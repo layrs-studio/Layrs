@@ -109,7 +109,11 @@ fn killed_catalog_spill_refuses_recovery_without_readable_admission() {
     );
     assert!(!discovery.conversion_eligible);
     assert_unchanged_database(&fs::read(&path).unwrap(), &spilled);
-    assert!(ProjectionStore::recover_databases(store.checkout_root(), &discovery.binding).is_err());
+    assert!(
+        ProjectionStore::open_bound_recovery(store.checkout_root(), &discovery.binding)
+            .and_then(|recovery| recovery.recover_databases())
+            .is_err()
+    );
     assert!(PartialStoreFamily::open(family.root()).is_err());
     assert!(family.usage().is_err());
     assert_unchanged_database(&fs::read(&path).unwrap(), &spilled);
@@ -136,7 +140,11 @@ fn killed_owner_spill_refuses_recovery_without_losing_claims() {
         vec![ProjectionRecoveryReason::WorktreeRollback]
     );
     assert_unchanged_database(&fs::read(&path).unwrap(), &spilled);
-    assert!(ProjectionStore::recover_databases(store.checkout_root(), &discovery.binding).is_err());
+    assert!(
+        ProjectionStore::open_bound_recovery(store.checkout_root(), &discovery.binding)
+            .and_then(|recovery| recovery.recover_databases())
+            .is_err()
+    );
     assert!(family.evict_unretained().is_err());
     assert_unchanged_database(&fs::read(&path).unwrap(), &spilled);
     assert_unchanged_database(&fs::read(&journal).unwrap(), &spilled_journal);
@@ -173,10 +181,22 @@ fn initializing_hot_owner_is_discovered_but_recovery_refuses_private_rollback() 
             ProjectionRecoveryReason::WorktreeRollback
         ]
     );
-    assert!(ProjectionStore::resume_initialization(&root, &inspection.binding).is_err());
+    assert!(
+        ProjectionStore::open_bound_recovery(&root, &inspection.binding)
+            .and_then(|recovery| recovery.resume_initialization())
+            .is_err()
+    );
     assert_unchanged_database(&fs::read(&db).unwrap(), &spilled);
-    assert!(ProjectionStore::recover_databases(&root, &inspection.binding).is_err());
-    assert!(ProjectionStore::resume_initialization(&root, &inspection.binding).is_err());
+    assert!(
+        ProjectionStore::open_bound_recovery(&root, &inspection.binding)
+            .and_then(|recovery| recovery.recover_databases())
+            .is_err()
+    );
+    assert!(
+        ProjectionStore::open_bound_recovery(&root, &inspection.binding)
+            .and_then(|recovery| recovery.resume_initialization())
+            .is_err()
+    );
     assert_unchanged_database(&fs::read(&db).unwrap(), &spilled);
     assert_unchanged_database(&fs::read(&journal).unwrap(), &spilled_journal);
     assert_eq!(
@@ -194,7 +214,13 @@ fn unready_conversion_hot_owner_refuses_recovery_and_preserves_source_and_files(
     fs::create_dir(&source_root).unwrap();
     fs::create_dir(&destination).unwrap();
     let (before, after) = hydration();
-    let source = ProjectionStore::create(&source_root, identity(), before).unwrap();
+    let source = ProjectionStore::create_selected(
+        &source_root,
+        identity(),
+        before,
+        ProjectionSelection::All,
+    )
+    .unwrap();
     source.install_projection(0, &after, &mut provide).unwrap();
     let source_db = source_root.join(".layrs/metadata/projection.sqlite3");
     let source_bytes = fs::read(&source_db).unwrap();
@@ -221,8 +247,16 @@ fn unready_conversion_hot_owner_refuses_recovery_and_preserves_source_and_files(
             .contains(&ProjectionRecoveryReason::WorktreeRollback)
     );
     assert_unchanged_database(&fs::read(&db).unwrap(), &spilled);
-    assert!(ProjectionStore::recover_databases(&destination, &inspection.binding).is_err());
-    assert!(ProjectionStore::resume_initialization(&destination, &inspection.binding).is_err());
+    assert!(
+        ProjectionStore::open_bound_recovery(&destination, &inspection.binding)
+            .and_then(|recovery| recovery.recover_databases())
+            .is_err()
+    );
+    assert!(
+        ProjectionStore::open_bound_recovery(&destination, &inspection.binding)
+            .and_then(|recovery| recovery.resume_initialization())
+            .is_err()
+    );
     assert_unchanged_database(&fs::read(&db).unwrap(), &spilled);
     assert_unchanged_database(&fs::read(&journal).unwrap(), &spilled_journal);
     assert_eq!(
@@ -252,14 +286,20 @@ fn discovery_rejects_wrong_private_binding_before_classifying_family_rollback() 
     fs::rename(&db, &retained).unwrap();
     fs::copy(&retained, &db).unwrap();
     assert!(ProjectionStore::inspect_recovery(store.checkout_root()).is_err());
-    assert!(ProjectionStore::recover_databases(store.checkout_root(), &binding).is_err());
+    assert!(
+        ProjectionStore::open_bound_recovery(store.checkout_root(), &binding)
+            .and_then(|recovery| recovery.recover_databases())
+            .is_err()
+    );
     assert_unchanged_database(&fs::read(&catalog).unwrap(), &spilled);
 }
 
 #[test]
 fn a_checkout_alone_rolls_its_hot_journal_back_explicitly() {
     let f = Fixture::new();
-    let store = ProjectionStore::create(&f.0, identity(), snapshot()).unwrap();
+    let store =
+        ProjectionStore::create_selected(&f.0, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap();
     let db = f.0.join(".layrs/metadata/projection.sqlite3");
     kill_spilled_writer(&db, "alone", &f.0.join("ready"));
     let before = fs::read(&db).unwrap();
@@ -270,7 +310,9 @@ fn a_checkout_alone_rolls_its_hot_journal_back_explicitly() {
         vec![ProjectionRecoveryReason::WorktreeRollback]
     );
     assert_unchanged_database(&fs::read(&db).unwrap(), &before);
-    let recovered = ProjectionStore::recover_databases(&f.0, &inspection.binding).unwrap();
+    let recovered = ProjectionStore::open_bound_recovery(&f.0, &inspection.binding)
+        .and_then(|recovery| recovery.recover_databases())
+        .unwrap();
     assert!(recovered.recovery.is_empty());
     store.fsck().unwrap();
 }

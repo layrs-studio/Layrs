@@ -1,9 +1,6 @@
 use super::*;
 use rusqlite::{OptionalExtension, params};
 
-pub(super) fn resume(store: &ProjectionStore) -> Result<VersionedProjection> {
-    resume_with_access(store, format::recovery_access(store, None, false)?)
-}
 pub(in crate::projection) fn resume_with_access(
     store: &ProjectionStore,
     access: format::Access,
@@ -234,27 +231,13 @@ pub(super) fn finish(
         }
     }
     access.verify()?;
-    let generation = current
-        .generation
-        .checked_add(1)
-        .filter(|n| *n <= i64::MAX as u64)
-        .ok_or_else(|| invalid("projection generation exhausted"))?;
-    let bytes = journal.target.canonical_bytes()?;
-    let digest = database::digest(generation, Some(&current.digest), &bytes);
     let tx = access
         .connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute(
-        "INSERT INTO projection_snapshots VALUES(?1,?2,?3,?4)",
-        params![generation, digest, current.digest, bytes],
-    )?;
-    tx.execute(
-        "UPDATE projection_head SET generation=?1 WHERE singleton=1",
-        [generation],
-    )?;
+    let after = database::advance(&tx, &current, &journal.target)?;
     tx.execute(
         "INSERT INTO projection_refresh_history VALUES(?1,?2)",
-        params![generation, encode(journal)?],
+        params![after.generation, encode(journal)?],
     )?;
     tx.execute(
         "DELETE FROM projection_refresh_pending WHERE singleton=1",
@@ -266,7 +249,7 @@ pub(super) fn finish(
         "refresh",
         &journal.directory,
         "generation",
-        &digest,
+        &after.digest,
     )?;
     // These were verified-clean outgoing remote bases, not local preimages.
     // Keep them with their original generation so explicit retirement can release
@@ -283,9 +266,5 @@ pub(super) fn finish(
     tx.commit()?;
     faults.check(RefreshPoint::AfterCommit)?;
     access.verify()?;
-    Ok(VersionedProjection {
-        generation,
-        digest,
-        snapshot: journal.target.clone(),
-    })
+    Ok(after)
 }

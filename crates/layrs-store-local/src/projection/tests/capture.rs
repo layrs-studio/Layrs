@@ -7,7 +7,9 @@ pub(super) fn ready(readonly: bool) -> (Fixture, ProjectionStore) {
         initial.entries[0].writable = false;
         target.entries[0].writable = false;
     }
-    let store = ProjectionStore::create(&fixture.0, identity(), initial).unwrap();
+    let store =
+        ProjectionStore::create_selected(&fixture.0, identity(), initial, ProjectionSelection::All)
+            .unwrap();
     store.install_projection(0, &target, &mut provide).unwrap();
     (fixture, store)
 }

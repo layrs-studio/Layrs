@@ -150,11 +150,6 @@ impl ProjectionStore {
     ) -> Result<CapturedPatch> {
         engine::apply(self, preview, write_file, faults)
     }
-    pub fn resume_rebase(root: impl AsRef<Path>) -> Result<CapturedPatch> {
-        let root = std::path::absolute(root)?;
-        let marker = format::read_marker(&root)?;
-        engine::resume(&Self { root, marker })
-    }
     /// Validate and return a durable completed result without reading live checkout files.
     pub fn completed_rebase(&self, operation_id: &str) -> Result<Option<CapturedPatch>> {
         let access = format::access(self, SessionMode::Shared)?;

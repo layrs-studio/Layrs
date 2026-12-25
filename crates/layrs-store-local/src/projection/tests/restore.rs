@@ -75,7 +75,9 @@ fn large_restore_and_inverse_stream_and_recover_original_bytes() {
                 .apply_restore_with_faults(&preview, &Stop(stop))
                 .is_err()
         );
-        let receipt = ProjectionStore::resume_restore(&f.0).unwrap();
+        let receipt = recovery(&f.0)
+            .and_then(|recovery| recovery.resume_restore())
+            .unwrap();
         verify_large(&path, 0x51);
         let reopened = ProjectionStore::open(&f.0).unwrap();
         let inverse = reopened
@@ -145,7 +147,9 @@ fn restore_recovers_every_durable_boundary_without_losing_original_bytes() {
             store.apply_restore(&preview).unwrap()
         } else {
             assert!(ProjectionStore::open(&f.0).is_err());
-            ProjectionStore::resume_restore(&f.0).unwrap()
+            recovery(&f.0)
+                .and_then(|recovery| recovery.resume_restore())
+                .unwrap()
         };
         let store = ProjectionStore::open(&f.0).unwrap();
         assert_eq!(store.apply_restore(&preview).unwrap(), receipt);
@@ -170,7 +174,9 @@ fn restore_recovers_every_durable_boundary_without_losing_original_bytes() {
 fn installation_recovery_rejects_a_restore_journal_before_creating_a_file() {
     let f = Fixture::new();
     let (initial, target) = hydration();
-    let store = ProjectionStore::create(&f.0, identity(), initial).unwrap();
+    let store =
+        ProjectionStore::create_selected(&f.0, identity(), initial, ProjectionSelection::All)
+            .unwrap();
     assert!(
         store
             .install_projection_with_faults(
@@ -188,7 +194,11 @@ fn installation_recovery_rejects_a_restore_journal_before_creating_a_file() {
     )
     .unwrap();
     drop(db);
-    assert!(ProjectionStore::resume_installation(&f.0).is_err());
+    assert!(
+        recovery(&f.0)
+            .and_then(|recovery| recovery.resume_installation())
+            .is_err()
+    );
     assert!(!f.0.join("a.txt").exists());
 }
 #[test]
@@ -277,7 +287,11 @@ fn restore_recovery_preserves_external_collision_and_replaced_stage_identity() {
             },
         )
         .unwrap();
-        assert!(ProjectionStore::resume_restore(&f.0).is_err());
+        assert!(
+            recovery(&f.0)
+                .and_then(|recovery| recovery.resume_restore())
+                .is_err()
+        );
         assert_eq!(
             fs::read(f.0.join("a.txt")).unwrap(),
             if collision {

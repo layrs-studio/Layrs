@@ -80,7 +80,9 @@ fn stale_restore_can_cancel_exact_staging_then_capture_changed_checkout() {
             .contains("checkout changed")
     );
     assert!(family.usage().unwrap().reserved_bytes > 0);
-    store.cancel_shared_reservation().unwrap();
+    recovery(store.checkout_root())
+        .and_then(|recovery| recovery.cancel_shared_reservation())
+        .unwrap();
     assert_eq!(family.usage().unwrap().reserved_bytes, 0);
     assert_eq!(fs::read(&path).unwrap(), b"new edit during staging");
     assert_eq!(
@@ -117,8 +119,14 @@ fn recovery_opener_keeps_pending_journal_and_cancel_cannot_drop_accepted_install
     assert_eq!(recovered.identity(), store.identity());
     assert_unchanged_database(&fs::read(&db).unwrap(), &before);
     assert!(recovered.state().is_err());
-    assert!(recovered.cancel_shared_reservation().is_err());
-    ProjectionStore::resume_installation(store.checkout_root()).unwrap();
+    assert!(
+        recovery(recovered.checkout_root())
+            .and_then(|recovery| recovery.cancel_shared_reservation())
+            .is_err()
+    );
+    recovery(store.checkout_root())
+        .and_then(|recovery| recovery.resume_installation())
+        .unwrap();
     assert_eq!(
         fs::read(store.checkout_root().join("a.txt")).unwrap(),
         b"alpha"

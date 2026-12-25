@@ -229,11 +229,6 @@ impl ProjectionStore {
             recovery::finish(self, access, &journal, faults)
         })
     }
-    pub fn resume_refresh(checkout_root: impl AsRef<Path>) -> Result<VersionedProjection> {
-        let root = std::path::absolute(checkout_root)?;
-        let marker = format::read_marker(&root)?;
-        recovery::resume(&Self { root, marker })
-    }
 }
 fn encode(journal: &Journal) -> Result<Vec<u8>> {
     let bytes = layrs_core::scm::canonical_json(journal).map_err(invalid)?;

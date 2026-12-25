@@ -245,6 +245,12 @@ impl PartialStoreFamily {
     pub fn root(&self) -> &Path {
         &self.root
     }
+    pub fn usage(&self) -> Result<SharedUsage> {
+        let lease = self.lease(SessionMode::Shared)?;
+        usage(&lease.catalog(false)?.connection)
+    }
+    /// A member with no conversion behind it.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_worktree(
         &self,
         root: impl AsRef<Path>,
@@ -252,13 +258,10 @@ impl PartialStoreFamily {
         initial: ProjectionSnapshot,
         selection: layrs_core::projection::ProjectionSelection,
     ) -> Result<ProjectionStore> {
-        format::create_shared(root.as_ref(), self, worktree_id, initial, &selection)
-    }
-    pub fn usage(&self) -> Result<SharedUsage> {
-        let lease = self.lease(SessionMode::Shared)?;
-        usage(&lease.catalog(false)?.connection)
+        self.create_worktree_with_faults(root, worktree_id, initial, selection, &NoCreationFaults)
     }
     /// Fault hooks bracket durable registry/bootstrap and checkout marker publication.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_worktree_with_faults(
         &self,
         root: impl AsRef<Path>,
@@ -267,23 +270,15 @@ impl PartialStoreFamily {
         selection: layrs_core::projection::ProjectionSelection,
         faults: &dyn CreationFaults,
     ) -> Result<ProjectionStore> {
-        format::create_shared_with_faults(
+        format::create_shared(
             root.as_ref(),
             self,
             worktree_id,
             initial,
             &selection,
+            None,
             faults,
         )
-    }
-    /// Resume only a marker-bound bootstrap without accepted Worktree history.
-    pub fn resume_worktree(
-        &self,
-        root: impl AsRef<Path>,
-        initial: &ProjectionSnapshot,
-        selection: &layrs_core::projection::ProjectionSelection,
-    ) -> Result<ProjectionStore> {
-        format::resume_shared(root.as_ref(), self, initial, selection)
     }
     pub fn set_quota(&self, quota: SharedQuota) -> Result<()> {
         if quota.bytes > i64::MAX as u64 {

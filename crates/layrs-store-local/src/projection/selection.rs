@@ -90,9 +90,6 @@ pub(super) fn for_scan(
 }
 
 impl ProjectionStore {
-    pub fn selection(&self) -> Result<ProjectionSelection> {
-        Ok(self.state_with_selection()?.1)
-    }
     /// One shared lock binds the selection and snapshot to the same generation.
     pub fn state_with_selection(&self) -> Result<(VersionedProjection, ProjectionSelection)> {
         let access = format::access(self, SessionMode::Shared)?;
@@ -105,6 +102,7 @@ impl ProjectionStore {
             Ok((state, selection))
         })
     }
+    /// Fresh `.layrs` only: never converts or overwrites an existing Store.
     pub fn create_selected(
         root: impl AsRef<Path>,
         identity: ProjectionIdentity,

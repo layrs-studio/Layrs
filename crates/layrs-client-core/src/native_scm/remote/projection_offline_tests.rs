@@ -44,7 +44,11 @@ fn explicit_generation_preparation_uses_exact_excluded_path_and_offline_read_has
         .unwrap();
     assert_eq!(prepared.status, "ready");
     assert!(store.availability(&req).unwrap().prepared);
-    assert!(!store.selection().unwrap().includes(&path("excluded.txt")));
+    assert!(!store
+        .state_with_selection()
+        .unwrap()
+        .1
+        .includes(&path("excluded.txt")));
     assert!(!store.checkout_root().join("excluded.txt").exists());
     let mut bytes = Vec::new();
     let network = f.server.lock().unwrap().events.len();
@@ -98,7 +102,11 @@ fn remote_observation_binds_step_root_absence_and_fresh_rights_without_hydrating
     );
     assert_eq!(snapshot.entries[1].state, EntryState::Absent);
     assert!(selection.includes(&path("missing.txt")));
-    assert!(!store.selection().unwrap().includes(&path("missing.txt")));
+    assert!(!store
+        .state_with_selection()
+        .unwrap()
+        .1
+        .includes(&path("missing.txt")));
     assert_eq!(f.file_gets(), 0);
     let req = AvailabilityRequest {
         version,
@@ -201,7 +209,7 @@ fn resume_uses_the_exact_stored_request_and_reauthorizes() {
     let req = request(&store, "excluded.txt");
     let wanted = store.begin_preparation_at_generation(0, &req).unwrap();
     let state = store.state().unwrap();
-    store.compare_and_swap(0, &state.snapshot).unwrap();
+    store.advance_generation(&state.snapshot).unwrap();
     let unrelated = request(&store, "allowed.txt");
     assert_ne!(unrelated.version, req.version);
 
@@ -367,7 +375,13 @@ fn imported_capture_refuses_network_and_receipt_replay_uses_original_identity() 
             principal_id: s.base.principal_id.to_string(),
         };
         drop(s);
-        let source = ProjectionStore::create(&source_root, identity.clone(), f.snapshot()).unwrap();
+        let source = ProjectionStore::create_selected(
+            &source_root,
+            identity.clone(),
+            f.snapshot(),
+            ProjectionSelection::All,
+        )
+        .unwrap();
         hydrate(&source);
         std::fs::write(source_root.join("allowed.txt"), b"original capture").unwrap();
         let capture = source.capture_patch(1).unwrap();

@@ -112,11 +112,6 @@ impl ProjectionStore {
     ) -> Result<RestoreReceipt> {
         engine::apply(self, preview, faults)
     }
-    pub fn resume_restore(root: impl AsRef<Path>) -> Result<RestoreReceipt> {
-        let root = std::path::absolute(root)?;
-        let marker = format::read_marker(&root)?;
-        engine::resume(&Self { root, marker })
-    }
 }
 fn digest<T: Serialize>(domain: &[u8], value: &T) -> Result<String> {
     let mut h = blake3::Hasher::new();

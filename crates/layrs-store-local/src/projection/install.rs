@@ -273,9 +273,6 @@ fn validate_transition(
     Ok(changed)
 }
 
-pub(super) fn resume(store: &ProjectionStore) -> Result<VersionedProjection> {
-    resume_with_access(store, format::recovery_access(store, None, false)?)
-}
 pub(in crate::projection) fn resume_with_access(
     store: &ProjectionStore,
     access: format::Access,
@@ -423,26 +420,12 @@ fn finish(
         files::verify_file(&store.root.join(&record.path), record)?;
     }
     access.verify()?;
-    let generation = current
-        .generation
-        .checked_add(1)
-        .filter(|g| *g <= i64::MAX as u64)
-        .ok_or_else(|| invalid("projection generation exhausted"))?;
-    let payload = journal.target.canonical_bytes()?;
-    let digest = database::digest(generation, Some(&current.digest), &payload);
     let tx = access
         .connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute(
-        "INSERT INTO projection_snapshots VALUES(?1,?2,?3,?4)",
-        rusqlite::params![generation, digest, current.digest, payload],
-    )?;
-    tx.execute(
-        "UPDATE projection_head SET generation=?1 WHERE singleton=1",
-        [generation],
-    )?;
+    let after = database::advance(&tx, &current, &journal.target)?;
     if after_selection != &before_selection {
-        selection::insert(&tx, generation, after_selection)?;
+        selection::insert(&tx, after.generation, after_selection)?;
     }
     tx.execute("DELETE FROM projection_install WHERE singleton=1", [])?;
     retention::transfer(
@@ -451,15 +434,11 @@ fn finish(
         "install",
         &journal.stage_directory,
         "generation",
-        &digest,
+        &after.digest,
     )?;
     retention::finish_budget(&tx, store)?;
     tx.commit()?;
     faults.check(InstallPoint::AfterCommit)?;
     access.verify()?;
-    Ok(VersionedProjection {
-        generation,
-        digest,
-        snapshot: journal.target.clone(),
-    })
+    Ok(after)
 }

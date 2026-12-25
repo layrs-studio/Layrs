@@ -148,27 +148,6 @@ impl ProjectionStore {
     ) -> Result<VersionedProjection> {
         install::install(self, expected_generation, target, write_file, faults)
     }
-    pub fn resume_installation(checkout_root: impl AsRef<Path>) -> Result<VersionedProjection> {
-        let root = std::path::absolute(checkout_root)?;
-        let marker = format::read_marker(&root)?;
-        install::resume(&Self { root, marker })
-    }
-    /// Fresh `.layrs` only: never converts or overwrites an existing Store.
-    pub fn create(
-        checkout_root: impl AsRef<Path>,
-        identity: ProjectionIdentity,
-        initial: ProjectionSnapshot,
-    ) -> Result<Self> {
-        Self::create_with_faults(checkout_root, identity, initial, &NoCreationFaults)
-    }
-    pub fn create_with_faults(
-        checkout_root: impl AsRef<Path>,
-        identity: ProjectionIdentity,
-        initial: ProjectionSnapshot,
-        faults: &dyn CreationFaults,
-    ) -> Result<Self> {
-        format::create(checkout_root.as_ref(), identity, initial, faults)
-    }
     pub fn open(checkout_root: impl AsRef<Path>) -> Result<Self> {
         format::open(checkout_root.as_ref())
     }
@@ -193,69 +172,16 @@ impl ProjectionStore {
             Ok(result)
         })
     }
-    /// Atomic metadata CAS. File installation must be journaled by the partial
-    /// materializer before recording a materialized state through this API.
-    pub fn compare_and_swap(
-        &self,
-        expected_generation: u64,
-        next: &ProjectionSnapshot,
-    ) -> Result<VersionedProjection> {
-        let bytes = next.canonical_bytes()?;
+    /// Moves on to `next`, whatever the checkout holds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn advance_generation(&self, next: &ProjectionSnapshot) -> Result<VersionedProjection> {
         let access = format::access(self, SessionMode::Exclusive)?;
         access.run(|access: &mut format::Access| -> Result<_> {
-            database::require_mutable(&access.connection)?;
-            let tx = access
-                .connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let tx = access.connection.transaction()?;
             let current = database::current(&tx)?;
-            if current.snapshot.entries != next.entries {
-                return Err(invalid(
-                    "projection entries require journaled installation or capture",
-                ));
-            }
-            if current.generation != expected_generation {
-                return Err(ProjectionStoreError::Stale {
-                    expected: expected_generation,
-                    actual: current.generation,
-                });
-            }
-            if current.snapshot.path_semantics != next.path_semantics {
-                return Err(invalid(
-                    "path semantics cannot change during snapshot update",
-                ));
-            }
-            if next.observed_authorization_epoch < current.snapshot.observed_authorization_epoch {
-                return Err(invalid(
-                    "observed authorization epoch cannot move backwards",
-                ));
-            }
-            let generation = expected_generation
-                .checked_add(1)
-                .filter(|g| *g <= i64::MAX as u64)
-                .ok_or_else(|| invalid("projection generation exhausted"))?;
-            let digest = database::digest(generation, Some(&current.digest), &bytes);
-            tx.execute(
-                "INSERT INTO projection_snapshots VALUES(?1,?2,?3,?4)",
-                rusqlite::params![generation, digest, current.digest, bytes],
-            )?;
-            tx.execute(
-                "UPDATE projection_head SET generation=?1 WHERE singleton=1",
-                [generation],
-            )?;
-            // Validate pinned directory/file identities before making SQL durable.
-            format::verify_boundaries(
-                &self.root,
-                &self.marker,
-                &access.metadata,
-                &access.database,
-            )?;
+            let after = database::advance(&tx, &current, next)?;
             tx.commit()?;
-            access.verify()?;
-            Ok(VersionedProjection {
-                generation,
-                digest,
-                snapshot: next.clone(),
-            })
+            Ok(after)
         })
     }
 }

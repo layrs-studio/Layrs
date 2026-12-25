@@ -120,7 +120,11 @@ fn rebase_refuses_late_equal_replacement_and_recreated_deletion() {
             .unwrap(),
             0
         );
-        assert!(ProjectionStore::resume_rebase(&fixture.0).is_err());
+        assert!(
+            recovery(&fixture.0)
+                .and_then(|recovery| recovery.resume_rebase())
+                .is_err()
+        );
     }
 }
 struct Stop(RebasePoint);
@@ -193,7 +197,9 @@ fn rebase_recovers_each_durable_boundary() {
                 .unwrap()
         } else {
             assert!(ProjectionStore::open(&fixture.0).is_err());
-            ProjectionStore::resume_rebase(&fixture.0).unwrap()
+            recovery(&fixture.0)
+                .and_then(|recovery| recovery.resume_rebase())
+                .unwrap()
         };
         assert_eq!(
             fs::read(fixture.0.join("a.txt")).unwrap(),
@@ -227,7 +233,11 @@ fn incomplete_staging_can_retry_same_operation_id() {
                 .apply_rebase_with_faults(&preview, &mut provide, &Stop(point))
                 .is_err()
         );
-        assert!(ProjectionStore::resume_rebase(&fixture.0).is_err());
+        assert!(
+            recovery(&fixture.0)
+                .and_then(|recovery| recovery.resume_rebase())
+                .is_err()
+        );
         assert_eq!(
             fs::read(fixture.0.join("a.txt")).unwrap(),
             b"local merged bytes"
@@ -249,7 +259,11 @@ fn rebase_recovery_refuses_collision_and_corrupt_staging() {
             .is_err()
     );
     fs::write(fixture.0.join("a.txt"), b"external bytes").unwrap();
-    assert!(ProjectionStore::resume_rebase(&fixture.0).is_err());
+    assert!(
+        recovery(&fixture.0)
+            .and_then(|recovery| recovery.resume_rebase())
+            .is_err()
+    );
     assert_eq!(
         fs::read(fixture.0.join("a.txt")).unwrap(),
         b"external bytes"
@@ -285,7 +299,11 @@ fn rebase_recovery_refuses_collision_and_corrupt_staging() {
         b"tampered",
     )
     .unwrap();
-    assert!(ProjectionStore::resume_rebase(&fixture.0).is_err());
+    assert!(
+        recovery(&fixture.0)
+            .and_then(|recovery| recovery.resume_rebase())
+            .is_err()
+    );
     assert_eq!(
         fs::read(fixture.0.join("a.txt")).unwrap(),
         b"local merged bytes"

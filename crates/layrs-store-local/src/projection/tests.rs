@@ -13,7 +13,7 @@ mod selection;
 mod shared;
 mod streaming_verifier;
 use layrs_core::{
-    projection::{EntryState, PathSemantics, ProjectionEntry},
+    projection::{EntryState, PathSemantics, ProjectionEntry, ProjectionSelection},
     scm::{FileId, ObjectId, RepoPath, StepId, TreeEntryTarget, TreeId},
 };
 use std::{
@@ -101,6 +101,11 @@ fn provide(path: &str, out: &mut dyn io::Write) -> io::Result<()> {
         _ => panic!("reserved content requested"),
     }
 }
+/// The recovery a command opens: bound to what an inspection found.
+fn recovery(root: impl AsRef<Path>) -> Result<ProjectionRecovery> {
+    let found = ProjectionStore::inspect_recovery(&root)?;
+    ProjectionStore::open_bound_recovery(root, &found.binding)
+}
 struct StopInstall(InstallPoint);
 impl InstallFaults for StopInstall {
     fn check(&self, p: InstallPoint) -> io::Result<()> {
@@ -123,7 +128,9 @@ fn hydration_recovery_is_exact_across_all_durable_boundaries() {
         let f = Fixture::new();
         fs::write(f.0.join("private.txt"), b"private external edits").unwrap();
         let (before, after) = hydration();
-        let store = ProjectionStore::create(&f.0, identity(), before).unwrap();
+        let store =
+            ProjectionStore::create_selected(&f.0, identity(), before, ProjectionSelection::All)
+                .unwrap();
         assert!(
             store
                 .install_projection_with_faults(0, &after, &mut provide, &StopInstall(point))
@@ -143,7 +150,9 @@ fn hydration_recovery_is_exact_across_all_durable_boundaries() {
             _ => {
                 assert!(store.state().is_err());
                 assert!(ProjectionStore::open(&f.0).is_err());
-                ProjectionStore::resume_installation(&f.0).unwrap();
+                recovery(&f.0)
+                    .and_then(|recovery| recovery.resume_installation())
+                    .unwrap();
             }
         }
         let reopened = ProjectionStore::open(&f.0).unwrap();
@@ -160,8 +169,9 @@ fn hydration_recovery_is_exact_across_all_durable_boundaries() {
 fn hydration_rejects_wrong_bytes_collisions_reserved_targets_and_unjournaled_ready() {
     let f = Fixture::new();
     let (before, after) = hydration();
-    let store = ProjectionStore::create(&f.0, identity(), before).unwrap();
-    assert!(store.compare_and_swap(0, &after).is_err());
+    let store =
+        ProjectionStore::create_selected(&f.0, identity(), before, ProjectionSelection::All)
+            .unwrap();
     assert!(
         store
             .install_projection(0, &after, &mut |_, out| out.write_all(b"corrupt"))
@@ -179,7 +189,10 @@ fn hydration_rejects_wrong_bytes_collisions_reserved_targets_and_unjournaled_rea
     );
     assert_eq!(fs::read(f.0.join("a.txt")).unwrap(), b"external work");
     let g = Fixture::new();
-    assert!(ProjectionStore::create(&g.0, identity(), after.clone()).is_err());
+    assert!(
+        ProjectionStore::create_selected(&g.0, identity(), after.clone(), ProjectionSelection::All)
+            .is_err()
+    );
     assert!(!g.0.join(".layrs").exists());
     let mut forged = after.clone();
     forged
@@ -200,7 +213,9 @@ fn hydration_rejects_wrong_bytes_collisions_reserved_targets_and_unjournaled_rea
 fn recovery_refuses_an_external_replacement_even_with_identical_bytes() {
     let f = Fixture::new();
     let (before, after) = hydration();
-    let store = ProjectionStore::create(&f.0, identity(), before).unwrap();
+    let store =
+        ProjectionStore::create_selected(&f.0, identity(), before, ProjectionSelection::All)
+            .unwrap();
     assert!(
         store
             .install_projection_with_faults(
@@ -213,7 +228,11 @@ fn recovery_refuses_an_external_replacement_even_with_identical_bytes() {
     );
     fs::rename(f.0.join("a.txt"), f.0.join("original-installed.txt")).unwrap();
     fs::write(f.0.join("a.txt"), b"alpha").unwrap();
-    assert!(ProjectionStore::resume_installation(&f.0).is_err());
+    assert!(
+        recovery(&f.0)
+            .and_then(|recovery| recovery.resume_installation())
+            .is_err()
+    );
     assert!(store.state().is_err());
     assert_eq!(fs::read(f.0.join("a.txt")).unwrap(), b"alpha");
     assert_eq!(
@@ -225,7 +244,9 @@ fn recovery_refuses_an_external_replacement_even_with_identical_bytes() {
 fn partial_format_isolated_and_generation_cas_preserves_physical_reserved_files() {
     let f = Fixture::new();
     fs::write(f.0.join("private.txt"), b"externally edited private bytes").unwrap();
-    let store = ProjectionStore::create(&f.0, identity(), snapshot()).unwrap();
+    let store =
+        ProjectionStore::create_selected(&f.0, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap();
     assert!(matches!(
         crate::scm_v1::inspect(f.0.join(".layrs")).unwrap(),
         crate::scm_v1::NativeStoreInspection::OtherFormat {
@@ -238,10 +259,12 @@ fn partial_format_isolated_and_generation_cas_preserves_physical_reserved_files(
     assert_eq!(original.generation, 0);
     let mut next = original.snapshot.clone();
     next.observed_authorization_epoch += 1;
-    let applied = store.compare_and_swap(0, &next).unwrap();
+    let applied = store
+        .refresh_projection(0, &next, &mut |_, _| panic!("no file changes"))
+        .unwrap();
     assert_eq!(applied.generation, 1);
     assert!(matches!(
-        store.compare_and_swap(0, &next),
+        store.refresh_projection(0, &next, &mut |_, _| panic!("no file changes")),
         Err(ProjectionStoreError::Stale {
             expected: 0,
             actual: 1
@@ -261,20 +284,38 @@ fn partial_format_isolated_and_generation_cas_preserves_physical_reserved_files(
 #[test]
 fn unknown_state_absence_aliases_and_epoch_rollback_fail_before_metadata_changes() {
     let f = Fixture::new();
-    let store = ProjectionStore::create(&f.0, identity(), snapshot()).unwrap();
+    let store =
+        ProjectionStore::create_selected(&f.0, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap();
     let before = store.state().unwrap();
     let mut bad = snapshot();
     bad.entries[0].state = EntryState::Absent;
-    assert!(store.compare_and_swap(0, &bad).is_err());
+    assert!(
+        store
+            .refresh_projection(0, &bad, &mut |_, _| panic!("no file changes"))
+            .is_err()
+    );
     bad = snapshot();
     bad.entries[0].writable = true;
-    assert!(store.compare_and_swap(0, &bad).is_err());
+    assert!(
+        store
+            .refresh_projection(0, &bad, &mut |_, _| panic!("no file changes"))
+            .is_err()
+    );
     bad = snapshot();
     bad.observed_authorization_epoch = 6;
-    assert!(store.compare_and_swap(0, &bad).is_err());
+    assert!(
+        store
+            .refresh_projection(0, &bad, &mut |_, _| panic!("no file changes"))
+            .is_err()
+    );
     bad = snapshot();
     bad.entries[0].path = RepoPath::parse("private.txt.").unwrap();
-    assert!(store.compare_and_swap(0, &bad).is_err());
+    assert!(
+        store
+            .refresh_projection(0, &bad, &mut |_, _| panic!("no file changes"))
+            .is_err()
+    );
     assert_eq!(store.state().unwrap(), before);
     let mut doc = serde_json::to_value(snapshot()).unwrap();
     doc["entries"][0]["state"] = "complete".into();
@@ -295,8 +336,14 @@ fn an_interrupted_creation_is_complete_or_never_adopted() {
     for point in [CreationPoint::MarkerDurable, CreationPoint::DatabaseDurable] {
         let f = Fixture::new();
         assert!(
-            ProjectionStore::create_with_faults(&f.0, identity(), snapshot(), &Stop(point))
-                .is_err()
+            format::create_selected(
+                &f.0,
+                identity(),
+                snapshot(),
+                &ProjectionSelection::All,
+                &Stop(point)
+            )
+            .is_err()
         );
         assert!(crate::scm_v1::open(f.0.join(".layrs")).is_err());
         match ProjectionStore::open(&f.0) {
@@ -306,13 +353,23 @@ fn an_interrupted_creation_is_complete_or_never_adopted() {
             }
             Err(_) => assert_eq!(point, CreationPoint::MarkerDurable),
         }
-        assert!(ProjectionStore::create(&f.0, identity(), snapshot()).is_err());
+        assert!(
+            ProjectionStore::create_selected(
+                &f.0,
+                identity(),
+                snapshot(),
+                ProjectionSelection::All
+            )
+            .is_err()
+        );
     }
 }
 #[test]
 fn replaced_root_schema_and_snapshot_corruption_are_not_accepted() {
     let f = Fixture::new();
-    let store = ProjectionStore::create(&f.0, identity(), snapshot()).unwrap();
+    let store =
+        ProjectionStore::create_selected(&f.0, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap();
     let db = rusqlite::Connection::open(f.0.join(".layrs/metadata/projection.sqlite3")).unwrap();
     db.execute(
         "UPDATE projection_snapshots SET payload=?1 WHERE generation=0",
@@ -323,7 +380,9 @@ fn replaced_root_schema_and_snapshot_corruption_are_not_accepted() {
     assert!(store.state().is_err());
     assert!(ProjectionStore::open(&f.0).is_err());
     let g = Fixture::new();
-    let other = ProjectionStore::create(&g.0, identity(), snapshot()).unwrap();
+    let other =
+        ProjectionStore::create_selected(&g.0, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap();
     let db = rusqlite::Connection::open(g.0.join(".layrs/metadata/projection.sqlite3")).unwrap();
     db.execute_batch("CREATE TABLE injected(value TEXT)")
         .unwrap();
@@ -333,14 +392,20 @@ fn replaced_root_schema_and_snapshot_corruption_are_not_accepted() {
 #[test]
 fn real_store_lock_refuses_other_writers_without_mutation() {
     let f = Fixture::new();
-    let store = ProjectionStore::create(&f.0, identity(), snapshot()).unwrap();
+    let store =
+        ProjectionStore::create_selected(&f.0, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap();
     let before = store.state().unwrap();
     let guard = crate::lock::StoreLock::acquire_existing(
         &f.0.join(".layrs/metadata/layrs.lock"),
         SessionMode::Shared,
     )
     .unwrap();
-    assert!(store.compare_and_swap(0, &snapshot()).is_err());
+    assert!(
+        store
+            .refresh_projection(0, &snapshot(), &mut |_, _| panic!("no file changes"))
+            .is_err()
+    );
     drop(guard);
     assert_eq!(store.state().unwrap(), before);
 }
@@ -348,7 +413,9 @@ fn real_store_lock_refuses_other_writers_without_mutation() {
 #[test]
 fn symlink_database_is_refused_without_following_external_file() {
     let f = Fixture::new();
-    let store = ProjectionStore::create(&f.0, identity(), snapshot()).unwrap();
+    let store =
+        ProjectionStore::create_selected(&f.0, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap();
     let db = f.0.join(".layrs/metadata/projection.sqlite3");
     let parked = f.0.join("original.sqlite3");
     fs::rename(&db, &parked).unwrap();

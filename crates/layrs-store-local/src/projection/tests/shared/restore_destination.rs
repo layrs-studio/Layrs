@@ -77,7 +77,13 @@ fn imported_restore_history_keeps_source_binding_and_inverse_uses_new_destinatio
     let source_root = f.0.join("source");
     fs::create_dir(&source_root).unwrap();
     let (before, after) = hydration();
-    let source = ProjectionStore::create(&source_root, identity(), before).unwrap();
+    let source = ProjectionStore::create_selected(
+        &source_root,
+        identity(),
+        before,
+        ProjectionSelection::All,
+    )
+    .unwrap();
     source.install_projection(0, &after, &mut provide).unwrap();
     fs::write(source_root.join("a.txt"), b"captured target").unwrap();
     let capture = source.capture_patch(1).unwrap();
@@ -149,7 +155,9 @@ fn an_interrupted_restore_of_a_member_resumes_and_its_inverse_returns_the_first_
             .apply_restore_with_faults(&preview, &StopRestore)
             .is_err()
     );
-    let receipt = ProjectionStore::resume_restore(store.checkout_root()).unwrap();
+    let receipt = recovery(store.checkout_root())
+        .and_then(|recovery| recovery.resume_restore())
+        .unwrap();
     assert_eq!(fs::read(&file).unwrap(), b"alpha");
     let inverse = store
         .preview_restore(

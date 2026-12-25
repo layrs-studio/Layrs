@@ -13,7 +13,9 @@ impl RefreshFaults for Stop {
 fn ready() -> (Fixture, ProjectionStore, ProjectionSnapshot) {
     let f = Fixture::new();
     let (before, after) = hydration();
-    let store = ProjectionStore::create(&f.0, identity(), before).unwrap();
+    let store =
+        ProjectionStore::create_selected(&f.0, identity(), before, ProjectionSelection::All)
+            .unwrap();
     store.install_projection(0, &after, &mut provide).unwrap();
     (f, store, after)
 }
@@ -53,7 +55,9 @@ fn refresh_recovers_every_durable_boundary_and_retains_captures() {
                 .refresh_projection_with_faults(1, &after, &mut received, &Stop(point))
                 .is_err()
         );
-        let resumed = ProjectionStore::resume_refresh(&f.0).unwrap();
+        let resumed = recovery(&f.0)
+            .and_then(|recovery| recovery.resume_refresh())
+            .unwrap();
         if matches!(point, RefreshPoint::IntentDurable | RefreshPoint::Staged) {
             assert_eq!(resumed.generation, 1);
             assert_eq!(fs::read(f.0.join("a.txt")).unwrap(), b"alpha");
@@ -68,7 +72,13 @@ fn refresh_recovers_every_durable_boundary_and_retains_captures() {
             store.captured_patch(capture.sequence).unwrap().digest,
             capture.digest
         );
-        assert_eq!(ProjectionStore::resume_refresh(&f.0).unwrap().generation, 2);
+        assert_eq!(
+            recovery(&f.0)
+                .and_then(|recovery| recovery.resume_refresh())
+                .unwrap()
+                .generation,
+            2
+        );
     }
 }
 #[test]
@@ -171,7 +181,11 @@ fn refresh_recovery_preserves_post_quarantine_collision_and_replaced_inode() {
             },
         )
         .unwrap();
-        assert!(ProjectionStore::resume_refresh(&f.0).is_err());
+        assert!(
+            recovery(&f.0)
+                .and_then(|recovery| recovery.resume_refresh())
+                .is_err()
+        );
         assert!(store.state().is_err());
         assert_eq!(
             fs::read(f.0.join("a.txt")).unwrap(),
@@ -194,7 +208,9 @@ fn refresh_corrupt_spool_never_changes_checkout_and_retries_after_resume() {
     );
     assert!(store.state().is_err());
     assert_eq!(fs::read(f.0.join("a.txt")).unwrap(), b"alpha");
-    ProjectionStore::resume_refresh(&f.0).unwrap();
+    recovery(&f.0)
+        .and_then(|recovery| recovery.resume_refresh())
+        .unwrap();
     store.refresh_projection(1, &after, &mut received).unwrap();
 }
 #[test]

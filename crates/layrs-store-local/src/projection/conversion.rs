@@ -308,13 +308,14 @@ impl ProjectionStore {
             let proof = receipt(self, source_access, identity.clone())?;
             let initial = offline::snapshot_at(&source_access.connection, 0, None)?;
             let selection = selection::at(&source_access.connection, 0)?;
-            let target = format::create_shared_import(
+            let target = format::create_shared(
                 &destination,
                 family,
                 identity.worktree_id,
                 initial.snapshot,
                 &selection,
-                shared::digest(&proof)?,
+                Some(shared::digest(&proof)?),
+                &NoCreationFaults,
             )?;
             faults.check(ConversionPoint::DestinationCreated)?;
             convert(self, source_access, target, proof, faults)

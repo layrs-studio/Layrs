@@ -38,7 +38,13 @@ fn every_entry_refuses_another_schema_before_effects() {
     let member = member(&f, &family, "member", false);
     let alone_root = f.0.join("alone");
     fs::create_dir(&alone_root).unwrap();
-    let alone = ProjectionStore::create(&alone_root, identity(), hydration().0).unwrap();
+    let alone = ProjectionStore::create_selected(
+        &alone_root,
+        identity(),
+        hydration().0,
+        ProjectionSelection::All,
+    )
+    .unwrap();
     for store in [&member, &alone] {
         let root = store.checkout_root();
         let binding = ProjectionStore::inspect_recovery(root).unwrap().binding;
@@ -55,8 +61,6 @@ fn every_entry_refuses_another_schema_before_effects() {
             refused_state("state", store.state());
             refused_state("resume install", handle.resume_installation());
             refused_state("resume refresh", handle.resume_refresh());
-            refused_state("resume install", ProjectionStore::resume_installation(root));
-            refused_state("resume refresh", ProjectionStore::resume_refresh(root));
             refused("capture", version, store.capture_patch(0));
             refused("fsck", version, store.fsck());
             refused("open", version, ProjectionStore::open(root));
@@ -69,21 +73,8 @@ fn every_entry_refuses_another_schema_before_effects() {
             refused("resume restore", version, handle.resume_restore());
             refused("resume rebase", version, handle.resume_rebase());
             refused("recover databases", version, handle.recover_databases());
-            let namespace = ProjectionStore::resume_namespace(root);
-            refused("resume namespace", version, namespace);
-            refused(
-                "resume restore",
-                version,
-                ProjectionStore::resume_restore(root),
-            );
-            refused(
-                "resume rebase",
-                version,
-                ProjectionStore::resume_rebase(root),
-            );
             if store.is_shared() {
                 refused("cancel", version, handle.cancel_shared_reservation());
-                refused("cancel", version, store.cancel_shared_reservation());
                 refused("initialize", version, handle.resume_initialization());
             } else {
                 let source = ProjectionStore::open_conversion_source(root);

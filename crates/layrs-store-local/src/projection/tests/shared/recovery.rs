@@ -72,7 +72,9 @@ fn installation_intent_replays_each_boundary_without_duplicate_staging_charge() 
             fs::read_dir(family.root().join("staging")).unwrap().count(),
             0
         );
-        store.cancel_shared_reservation().unwrap();
+        recovery(store.checkout_root())
+            .and_then(|recovery| recovery.cancel_shared_reservation())
+            .unwrap();
         assert_eq!(family.usage().unwrap().reserved_bytes, 0);
         assert!(family.evict_unretained().unwrap() > 0);
     }
@@ -182,7 +184,9 @@ fn failed_capture_budget_can_be_cancelled_after_more_edits_without_losing_accept
     )
     .unwrap();
     assert!(store.capture_patch(1).is_err());
-    store.cancel_shared_reservation().unwrap();
+    recovery(store.checkout_root())
+        .and_then(|recovery| recovery.cancel_shared_reservation())
+        .unwrap();
     assert_eq!(
         fs::read(store.checkout_root().join("a.txt")).unwrap(),
         b"new edits after interruption"
@@ -273,7 +277,9 @@ fn abandoning_unready_conversion_keeps_physical_data_and_unblocks_other_family_g
     let root = f.0.join("source");
     fs::create_dir(&root).unwrap();
     let (before, after) = hydration();
-    let source = ProjectionStore::create(&root, identity(), before).unwrap();
+    let source =
+        ProjectionStore::create_selected(&root, identity(), before, ProjectionSelection::All)
+            .unwrap();
     source.install_projection(0, &after, &mut provide).unwrap();
     let destination = f.0.join("destination");
     fs::create_dir(&destination).unwrap();
@@ -310,51 +316,19 @@ fn abandoning_unready_conversion_keeps_physical_data_and_unblocks_other_family_g
 }
 
 #[test]
-fn an_unregistered_bootstrap_can_resume() {
-    let f = Fixture::new();
-    let family = family(&f);
-    let store = member(&f, &family, "bootstrap", false);
-    {
-        let lease = family.lease(SessionMode::Exclusive).unwrap();
-        lease
-            .catalog(true)
-            .unwrap()
-            .connection
-            .execute(
-                "DELETE FROM worktrees WHERE id=?1",
-                [store.identity().worktree_id.as_str()],
-            )
-            .unwrap();
-    }
-    assert!(ProjectionStore::open(store.checkout_root()).is_err());
-    let recovered = family
-        .resume_worktree(
-            store.checkout_root(),
-            &hydration().0,
-            &ProjectionSelection::All,
-        )
-        .unwrap();
-    assert_eq!(
-        recovered.generation_version(0).unwrap(),
-        recovered.current_version().unwrap()
-    );
-    assert!(recovered.generation_version(1).is_err());
-}
-
-#[test]
 fn old_generation_release_preserves_active_bytes_and_retained_capture_dependencies() {
     let f = Fixture::new();
     let family = family(&f);
     let store = member(&f, &family, "a", true);
     let mut next = store.state().unwrap().snapshot;
     next.observed_authorization_epoch += 1;
-    store.compare_and_swap(1, &next).unwrap();
+    store.advance_generation(&next).unwrap();
     assert!(store.release_generation_retention(2).is_err());
     assert!(store.release_generation_retention(1).unwrap() > 0);
     fs::write(store.checkout_root().join("a.txt"), b"retained capture").unwrap();
     store.capture_patch(2).unwrap();
     next.observed_authorization_epoch += 1;
-    store.compare_and_swap(2, &next).unwrap();
+    store.advance_generation(&next).unwrap();
     assert!(store.release_generation_retention(2).unwrap() > 0);
     family.evict_unretained().unwrap();
     let mut base = Vec::new();
@@ -400,7 +374,9 @@ fn interrupted_installation_protects_reused_cas_chunks_from_eviction() {
             .install_file(&mut prefix.as_slice(), &first, &reservation)
             .unwrap();
     }
-    store.cancel_shared_reservation().unwrap();
+    recovery(store.checkout_root())
+        .and_then(|recovery| recovery.cancel_shared_reservation())
+        .unwrap();
     let mut bytes = prefix.clone();
     bytes.extend_from_slice(b"tail");
     let next = CapturedFile {
@@ -456,7 +432,9 @@ fn interrupted_installation_protects_reused_cas_chunks_from_eviction() {
             .verify_manifest(&manifest)
             .unwrap();
     }
-    store.cancel_shared_reservation().unwrap();
+    recovery(store.checkout_root())
+        .and_then(|recovery| recovery.cancel_shared_reservation())
+        .unwrap();
 }
 
 #[test]
@@ -516,10 +494,16 @@ fn unknown_stage_entry_refuses_cancellation_and_keeps_its_reservation() {
         fs::write(&path, b"retain this unknown data").unwrap();
     }
     let before = family.usage().unwrap().reserved_bytes;
-    assert!(store.cancel_shared_reservation().is_err());
+    assert!(
+        recovery(store.checkout_root())
+            .and_then(|recovery| recovery.cancel_shared_reservation())
+            .is_err()
+    );
     assert_eq!(family.usage().unwrap().reserved_bytes, before);
     assert_eq!(fs::read(&path).unwrap(), b"retain this unknown data");
     fs::remove_file(path).unwrap();
-    store.cancel_shared_reservation().unwrap();
+    recovery(store.checkout_root())
+        .and_then(|recovery| recovery.cancel_shared_reservation())
+        .unwrap();
     assert_eq!(family.usage().unwrap().reserved_bytes, 0);
 }

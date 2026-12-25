@@ -117,7 +117,11 @@ fn restore_rechecks_installed_identity_after_last_path_hook() {
         fs::read(fixture.0.join(".layrs/saved-original-stage")).unwrap(),
         b"captured"
     );
-    assert!(ProjectionStore::resume_restore(&fixture.0).is_err());
+    assert!(
+        recovery(&fixture.0)
+            .and_then(|recovery| recovery.resume_restore())
+            .is_err()
+    );
 }
 
 #[test]
@@ -153,5 +157,9 @@ fn restore_rechecks_deleted_path_absence_before_commit() {
         fs::read(fixture.0.join("a.txt")).unwrap(),
         b"external new bytes"
     );
-    assert!(ProjectionStore::resume_restore(&fixture.0).is_err());
+    assert!(
+        recovery(&fixture.0)
+            .and_then(|recovery| recovery.resume_restore())
+            .is_err()
+    );
 }

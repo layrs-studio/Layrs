@@ -268,9 +268,7 @@ impl Server {
                 if let Some(root) = self.advance_after_download.take() {
                     let store = ProjectionStore::open(root).unwrap();
                     let state = store.state().unwrap();
-                    store
-                        .compare_and_swap(state.generation, &state.snapshot)
-                        .unwrap();
+                    store.advance_generation(&state.snapshot).unwrap();
                 }
             }
             serde_json::to_value(&self.base).unwrap()

@@ -81,7 +81,8 @@ impl Fixture {
                 )
                 .unwrap()
         } else {
-            ProjectionStore::create(&root, identity, initial).unwrap()
+            ProjectionStore::create_selected(&root, identity, initial, ProjectionSelection::All)
+                .unwrap()
         };
         store
             .install_projection(0, &installed, &mut |path, out| {

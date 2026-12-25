@@ -239,38 +239,14 @@ impl ProjectionStore {
                 selection::verify_target(&access.connection, next)?;
                 validate_applied(&current.snapshot, next, &patch)?;
             }
-            let after = if let Some(next) = next {
-                let generation = current
-                    .generation
-                    .checked_add(1)
-                    .filter(|n| *n <= i64::MAX as u64)
-                    .ok_or_else(|| invalid("projection generation exhausted"))?;
-                VersionedProjection {
-                    generation,
-                    digest: database::digest(
-                        generation,
-                        Some(&current.digest),
-                        next_bytes.as_ref().expect("next bytes present"),
-                    ),
-                    snapshot: next.clone(),
-                }
-            } else {
-                current.clone()
-            };
             access.verify()?;
             let tx = access
                 .connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if let Some(bytes) = &next_bytes {
-                tx.execute(
-                    "INSERT INTO projection_snapshots VALUES(?1,?2,?3,?4)",
-                    params![after.generation, after.digest, current.digest, bytes],
-                )?;
-                tx.execute(
-                    "UPDATE projection_head SET generation=?1 WHERE singleton=1",
-                    [after.generation],
-                )?;
-            }
+            let after = match next {
+                Some(next) => database::advance(&tx, &current, next)?,
+                None => current,
+            };
             tx.execute(
                 "INSERT INTO projection_publications VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                 params![

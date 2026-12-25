@@ -170,7 +170,7 @@ fn empty_selection_clone_expansion_checks_current_authority_and_cas_without_tran
         .unwrap();
     assert_eq!(after.generation, before.generation + 1);
     assert_eq!(after.snapshot, before.snapshot);
-    assert_eq!(store.selection().unwrap(), expanded);
+    assert_eq!(store.state_with_selection().unwrap().1, expanded);
     fixture.assert_no_content();
 }
 

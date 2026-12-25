@@ -63,14 +63,26 @@ fn inspected_binding_refuses_independently_valid_replacement_even_with_same_logi
         hot_journal::kill_spilled_writer(&db, "owner", &f.0.join("ready"));
         let before = fs::read(&db).unwrap();
         assert!(ProjectionStore::open_bound_recovery(&root, &a_binding).is_err());
-        assert!(ProjectionStore::recover_databases(&root, &a_binding).is_err());
-        assert!(ProjectionStore::resume_initialization(&root, &a_binding).is_err());
+        assert!(
+            ProjectionStore::open_bound_recovery(&root, &a_binding)
+                .and_then(|recovery| recovery.recover_databases())
+                .is_err()
+        );
+        assert!(
+            ProjectionStore::open_bound_recovery(&root, &a_binding)
+                .and_then(|recovery| recovery.resume_initialization())
+                .is_err()
+        );
         assert_unchanged_database(&fs::read(&db).unwrap(), &before);
         // Even the correct identity cannot prove an ordinary backend through
         // a hot shared private database. Preserve the interrupted replacement.
         let journal = PathBuf::from(format!("{}-journal", db.display()));
         let journal_before = fs::read(&journal).unwrap();
-        assert!(ProjectionStore::recover_databases(&root, &b.binding).is_err());
+        assert!(
+            ProjectionStore::open_bound_recovery(&root, &b.binding)
+                .and_then(|recovery| recovery.recover_databases())
+                .is_err()
+        );
         assert_unchanged_database(&fs::read(&db).unwrap(), &before);
         assert_eq!(fs::read(&journal).unwrap(), journal_before);
         assert_eq!(
@@ -83,7 +95,9 @@ fn inspected_binding_refuses_independently_valid_replacement_even_with_same_logi
 #[test]
 fn retained_handle_refuses_a_replaced_database_with_identical_sql_bytes() {
     let f = Fixture::new();
-    let store = ProjectionStore::create(&f.0, identity(), snapshot()).unwrap();
+    let store =
+        ProjectionStore::create_selected(&f.0, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap();
     let inspected = ProjectionStore::inspect_recovery(&f.0).unwrap();
     let handle = ProjectionStore::open_bound_recovery(&f.0, &inspected.binding).unwrap();
     let db = f.0.join(".layrs/metadata/projection.sqlite3");
@@ -101,7 +115,11 @@ fn retained_handle_refuses_a_replaced_database_with_identical_sql_bytes() {
     );
     let before = fs::read(&db).unwrap();
     reject_all(&handle);
-    assert!(ProjectionStore::recover_databases(store.checkout_root(), &inspected.binding).is_err());
+    assert!(
+        ProjectionStore::open_bound_recovery(store.checkout_root(), &inspected.binding)
+            .and_then(|recovery| recovery.recover_databases())
+            .is_err()
+    );
     assert_unchanged_database(&fs::read(&db).unwrap(), &before);
 }
 
@@ -147,11 +165,16 @@ fn retained_handle_refuses_valid_family_marker_drift_before_hot_catalog_rollback
     hot_journal::kill_spilled_writer(&catalog, "catalog", &f.0.join("ready"));
     let spilled = fs::read(&catalog).unwrap();
     reject_all(&handle);
-    assert!(ProjectionStore::recover_databases(store.checkout_root(), &before.binding).is_err());
+    assert!(
+        ProjectionStore::open_bound_recovery(store.checkout_root(), &before.binding)
+            .and_then(|recovery| recovery.recover_databases())
+            .is_err()
+    );
     assert_unchanged_database(&fs::read(&catalog).unwrap(), &spilled);
     // No binding grants the rollback of a hot family catalog: an unreadable
     // catalog cannot establish its recovery contract.
-    let error = ProjectionStore::recover_databases(store.checkout_root(), &replacement.binding)
+    let error = ProjectionStore::open_bound_recovery(store.checkout_root(), &replacement.binding)
+        .and_then(|recovery| recovery.recover_databases())
         .unwrap_err();
     assert!(database::readonly_rollback(&error), "{error}");
     assert_unchanged_database(&fs::read(&catalog).unwrap(), &spilled);
@@ -200,7 +223,11 @@ fn recovery_binding_has_strict_canonical_digest_and_native_identity_bounds() {
             _ => bad.checkout_identity.clear(),
         }
         assert!(ProjectionStore::open_bound_recovery(store.checkout_root(), &bad).is_err());
-        assert!(ProjectionStore::recover_databases(store.checkout_root(), &bad).is_err());
+        assert!(
+            ProjectionStore::open_bound_recovery(store.checkout_root(), &bad)
+                .and_then(|recovery| recovery.recover_databases())
+                .is_err()
+        );
     }
     let mut json = serde_json::to_value(&expected).unwrap();
     json["unexpected"] = serde_json::Value::Bool(true);

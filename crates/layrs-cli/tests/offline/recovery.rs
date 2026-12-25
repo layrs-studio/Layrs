@@ -80,7 +80,7 @@ fn release_generation_preserves_active_and_captured_content_through_eviction() {
     let capture = store.capture_patch(1).unwrap();
     let mut next = store.state().unwrap().snapshot;
     next.observed_authorization_epoch += 1;
-    store.compare_and_swap(1, &next).unwrap();
+    store.advance_generation(&next).unwrap();
     // Old generation claims can retire after exact current/capture-base subsets
     // are protected. A retained dependency no longer blocks the entire release.
     let released = f.run(&["partial", "offline", "release-generation", "1"], true);

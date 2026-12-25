@@ -2,7 +2,6 @@
 use super::*;
 use rusqlite::OptionalExtension;
 mod handle;
-pub(in crate::projection) use handle::access;
 pub(super) use handle::verify_binding;
 pub use handle::{ProjectionRecovery, RecoveryBinding};
 
@@ -40,21 +39,6 @@ impl ProjectionStore {
         expected: &RecoveryBinding,
     ) -> Result<ProjectionRecovery> {
         ProjectionRecovery::open(root.as_ref(), expected)
-    }
-    /// A checkout alone can roll back its private database explicitly. Shared
-    /// private or family hot journals cannot prove their backend and
-    /// staged content state without rollback, so this entry refuses them.
-    pub fn recover_databases(
-        root: impl AsRef<Path>,
-        expected: &RecoveryBinding,
-    ) -> Result<ProjectionInspection> {
-        inspect(root.as_ref(), true, Some(expected))
-    }
-    pub fn resume_initialization(
-        root: impl AsRef<Path>,
-        expected: &RecoveryBinding,
-    ) -> Result<ProjectionInspection> {
-        Self::open_bound_recovery(root, expected)?.resume_initialization()
     }
 }
 

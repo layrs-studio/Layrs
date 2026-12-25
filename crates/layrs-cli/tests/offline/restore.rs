@@ -190,7 +190,7 @@ fn restore_refuses_stale_checkout_generation_and_foreign_collision() {
             "generation" => {
                 let mut next = store.state().unwrap().snapshot;
                 next.observed_authorization_epoch += 1;
-                store.compare_and_swap(1, &next).unwrap();
+                store.advance_generation(&next).unwrap();
             }
             "collision" => {
                 // Fixture-owned path only: replace the reviewed file with foreign directory data.

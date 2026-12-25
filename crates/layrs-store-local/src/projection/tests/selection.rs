@@ -40,7 +40,13 @@ fn exclusion_is_distinct_from_unknown_absence_and_rights() {
     let outside = &state.snapshot.entries[1];
     assert_eq!(outside.state, EntryState::Unavailable);
     assert!(outside.target.is_some() && outside.writable);
-    assert!(!store.selection().unwrap().includes(&outside.path));
+    assert!(
+        !store
+            .state_with_selection()
+            .unwrap()
+            .1
+            .includes(&outside.path)
+    );
     assert!(!f.0.join("nested/b.txt").exists());
     let unknown = RepoPath::parse("unknown.txt").unwrap();
     assert!(
@@ -118,7 +124,10 @@ fn capture_and_publication_preserve_excluded_files_targets_and_selection() {
         b"private local bytes"
     );
     assert_eq!(store.captured_patch(capture.sequence).unwrap(), capture);
-    assert_eq!(store.selection().unwrap(), selected(&["a.txt"], &[]));
+    assert_eq!(
+        store.state_with_selection().unwrap().1,
+        selected(&["a.txt"], &[])
+    );
     assert!(
         store
             .capture_patch(after.generation)
@@ -147,7 +156,10 @@ fn expansion_preserves_dirty_files_and_captures_and_rejects_collisions_stale_shr
             ))
             .is_err()
     );
-    assert_eq!(store.selection().unwrap(), selected(&["a.txt"], &[]));
+    assert_eq!(
+        store.state_with_selection().unwrap().1,
+        selected(&["a.txt"], &[])
+    );
     assert_eq!(
         fs::read(f.0.join("nested/b.txt")).unwrap(),
         b"unowned collision"
@@ -182,7 +194,11 @@ fn expansion_preserves_dirty_files_and_captures_and_rejects_collisions_stale_shr
             .is_err()
     );
     assert_eq!(
-        ProjectionStore::open(&f.0).unwrap().selection().unwrap(),
+        ProjectionStore::open(&f.0)
+            .unwrap()
+            .state_with_selection()
+            .unwrap()
+            .1,
         expanded
     );
     let recaptured = store.capture_patch(2).unwrap();
@@ -207,11 +223,13 @@ fn expansion_intent_and_files_recover_together_at_every_durable_boundary() {
                 .is_err()
         );
         if point != InstallPoint::AfterCommit {
-            ProjectionStore::resume_installation(&f.0).unwrap();
+            recovery(&f.0)
+                .and_then(|recovery| recovery.resume_installation())
+                .unwrap();
         }
         let reopened = ProjectionStore::open(&f.0).unwrap();
         assert_eq!(reopened.state().unwrap().generation, 2);
-        assert_eq!(reopened.selection().unwrap(), all);
+        assert_eq!(reopened.state_with_selection().unwrap().1, all);
         assert_eq!(fs::read(f.0.join("nested/b.txt")).unwrap(), b"beta");
         reopened.fsck().unwrap();
     }
@@ -294,7 +312,7 @@ fn metadata_only_expansion_is_generation_bound_and_does_not_fabricate_absence() 
             .iter()
             .any(|e| e.path.as_str() == "future.txt")
     );
-    assert_eq!(store.selection().unwrap(), selected);
+    assert_eq!(store.state_with_selection().unwrap().1, selected);
     let other = ProjectionSelection::All;
     assert!(
         store
@@ -397,7 +415,10 @@ fn expanding_selection_refuses_platform_alias_in_existing_parent() {
             .is_err()
     );
     assert_eq!(store.state().unwrap(), before);
-    assert_eq!(store.selection().unwrap(), selected(&["a.txt"], &[]));
+    assert_eq!(
+        store.state_with_selection().unwrap().1,
+        selected(&["a.txt"], &[])
+    );
     assert!(f.0.join("NESTED").is_dir());
     assert!(!f.0.join("NESTED/b.txt").exists());
     assert!(

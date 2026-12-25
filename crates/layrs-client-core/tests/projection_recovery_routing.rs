@@ -176,7 +176,10 @@ fn interrupted_shared_checkout_is_classified_without_replay_then_explicitly_resu
 fn every_route_refuses_an_earlier_schema_without_changing_a_byte() {
     let f = TempDir::new("routing");
     let root = f.directory("earlier");
-    drop(ProjectionStore::create(&root, identity(), snapshot()).unwrap());
+    drop(
+        ProjectionStore::create_selected(&root, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap(),
+    );
     let inspected =
         execute_projection_offline(&root, ProjectionOfflineAction::InspectRecovery {}).unwrap();
     rusqlite::Connection::open(root.join(".layrs/metadata/projection.sqlite3"))
@@ -201,7 +204,9 @@ fn every_route_refuses_an_earlier_schema_without_changing_a_byte() {
 fn conversion_inspection_marks_a_pending_source_ineligible_without_writes() {
     let f = TempDir::new("routing");
     let root = f.directory("pending-source");
-    let store = ProjectionStore::create(&root, identity(), snapshot()).unwrap();
+    let store =
+        ProjectionStore::create_selected(&root, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap();
     let mut target = snapshot();
     target.entries[0].state = EntryState::Materialized;
     assert!(store
@@ -240,7 +245,10 @@ fn conversion_inspection_marks_a_pending_source_ineligible_without_writes() {
 fn conversion_inspection_validates_source_identity_and_refuses_copied_checkout() {
     let f = TempDir::new("routing");
     let root = f.directory("source");
-    drop(ProjectionStore::create(&root, identity(), snapshot()).unwrap());
+    drop(
+        ProjectionStore::create_selected(&root, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap(),
+    );
     let before = files(&root);
     let info =
         execute_projection_offline(&root, ProjectionOfflineAction::InspectConversionSource {})

@@ -85,8 +85,11 @@ impl ProjectionRecovery {
     }
     fn access(&self, initializing: bool) -> Result<Access> {
         self.caller.verify_path_identity()?;
-        access(&self.store, Some(&self.binding), initializing)
+        access(&self.store, &self.binding, initializing)
     }
+    /// A checkout alone can roll back its private database explicitly. Shared
+    /// private or family hot journals cannot prove their backend and
+    /// staged content state without rollback, so this entry refuses them.
     pub fn recover_databases(&self) -> Result<ProjectionInspection> {
         self.caller.verify_path_identity()?;
         inspect(&self.store.root, true, Some(&self.binding))
@@ -133,14 +136,12 @@ pub(in crate::projection::format) fn verify_binding(
 
 /// No implicit SQLite rollback or claim settlement. Validate SQL
 /// readonly under the SAME exclusive owner lock before obtaining a writer.
-pub(in crate::projection) fn access(
+fn access(
     store: &ProjectionStore,
-    expected: Option<&RecoveryBinding>,
+    expected: &RecoveryBinding,
     initializing: bool,
 ) -> Result<Access> {
-    if let Some(expected) = expected {
-        expected.validate()?;
-    }
+    expected.validate()?;
     let family = shared::for_store_discovery(store)?;
     let path = store.marker.metadata_path(&store.root);
     let lock = StoreLock::acquire_existing(&path.join("layrs.lock"), SessionMode::Exclusive)
@@ -156,14 +157,7 @@ pub(in crate::projection) fn access(
     {
         return Err(invalid("shared Worktree database replaced"));
     }
-    let actual = RecoveryBinding::from_parts(&store.marker, &pin, family.as_ref())?;
-    verify_binding(
-        &store.root,
-        &store.marker,
-        &pin,
-        family.as_ref(),
-        expected.unwrap_or(&actual),
-    )?;
+    verify_binding(&store.root, &store.marker, &pin, family.as_ref(), expected)?;
     if let Some(lease) = &family {
         let catalog = lease.catalog(false)?;
         let (bytes, state, registered_path, identity): (Vec<u8>, String, String, String) = catalog.connection.query_row(
@@ -201,7 +195,7 @@ pub(in crate::projection) fn access(
     validate(&read)?;
     drop(read);
     verify_boundaries(&store.root, &store.marker, &metadata, &pin)?;
-    verify_binding(&store.root, &store.marker, &pin, family.as_ref(), &actual)?;
+    verify_binding(&store.root, &store.marker, &pin, family.as_ref(), expected)?;
     let connection = database::connect(&path.join(DATABASE), true)?;
     validate(&connection)?;
     let access = Access {
@@ -210,7 +204,7 @@ pub(in crate::projection) fn access(
         database: pin,
         root: store.root.clone(),
         marker: store.marker.clone(),
-        recovery_binding: Some(actual),
+        recovery_binding: Some(expected.clone()),
         _boundaries: boundaries,
         _lock: lock,
         family,

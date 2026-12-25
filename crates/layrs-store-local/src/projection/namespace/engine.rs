@@ -262,9 +262,6 @@ pub(super) fn apply(
         finish(store, access, &journal, faults)
     })
 }
-pub(super) fn resume(store: &ProjectionStore) -> Result<CapturedPatch> {
-    resume_with_access(store, format::recovery_access(store, None, false)?)
-}
 pub(in crate::projection) fn resume_with_access(
     store: &ProjectionStore,
     access: format::Access,

@@ -1,56 +1,14 @@
 use super::*;
 
+/// `import_digest` is the provenance of a conversion, which stays unready until
+/// its source is copied.
 pub(in crate::projection) fn create(
     root: &Path,
     family: &super::super::shared::PartialStoreFamily,
     worktree_id: WorktreeId,
     initial: ProjectionSnapshot,
     selection: &layrs_core::projection::ProjectionSelection,
-) -> Result<ProjectionStore> {
-    create_with_faults(
-        root,
-        family,
-        worktree_id,
-        initial,
-        selection,
-        &NoCreationFaults,
-    )
-}
-pub(in crate::projection) fn create_with_faults(
-    root: &Path,
-    family: &super::super::shared::PartialStoreFamily,
-    worktree_id: WorktreeId,
-    initial: ProjectionSnapshot,
-    selection: &layrs_core::projection::ProjectionSelection,
-    faults: &dyn CreationFaults,
-) -> Result<ProjectionStore> {
-    create_inner(root, family, worktree_id, initial, selection, None, faults)
-}
-pub(in crate::projection) fn create_import(
-    root: &Path,
-    family: &super::super::shared::PartialStoreFamily,
-    worktree_id: WorktreeId,
-    initial: ProjectionSnapshot,
-    selection: &layrs_core::projection::ProjectionSelection,
-    provenance: String,
-) -> Result<ProjectionStore> {
-    create_inner(
-        root,
-        family,
-        worktree_id,
-        initial,
-        selection,
-        Some(provenance),
-        &NoCreationFaults,
-    )
-}
-fn create_inner(
-    root: &Path,
-    family: &super::super::shared::PartialStoreFamily,
-    worktree_id: WorktreeId,
-    initial: ProjectionSnapshot,
-    selection: &layrs_core::projection::ProjectionSelection,
-    provenance: Option<String>,
+    import_digest: Option<String>,
     faults: &dyn CreationFaults,
 ) -> Result<ProjectionStore> {
     initial.canonical_bytes()?;
@@ -135,7 +93,7 @@ fn create_inner(
             Some(selection::initial_digest(selection)?)
         },
         shared: Some(binding),
-        import_digest: provenance,
+        import_digest,
     };
     let mut c = database::connect(&member_path.join(DATABASE), true)?;
     database::initialize(&mut c, &marker, &initial, selection)?;
@@ -160,94 +118,6 @@ fn create_inner(
     } else {
         Ok(store)
     }
-}
-
-pub(in crate::projection) fn resume(
-    root: &Path,
-    family: &super::super::shared::PartialStoreFamily,
-    initial: &ProjectionSnapshot,
-    selection: &layrs_core::projection::ProjectionSelection,
-) -> Result<ProjectionStore> {
-    let root = std::path::absolute(root)?;
-    let marker = read_marker(&root)?;
-    let binding = marker
-        .shared
-        .as_ref()
-        .ok_or_else(|| invalid("bootstrap has no shared binding"))?;
-    if marker.import_digest.is_some() {
-        return Err(invalid("conversion requires its source-preserving resume"));
-    }
-    if binding
-        != &family.binding(
-            &marker.identity.worktree_id,
-            binding.database_identity.clone(),
-        )
-        || marker.initial_snapshot_digest != database::digest(0, None, &initial.canonical_bytes()?)
-    {
-        return Err(invalid("bootstrap identity or snapshot differs"));
-    }
-    selection.validate_snapshot(initial)?;
-    let selection_digest = if matches!(selection, layrs_core::projection::ProjectionSelection::All)
-    {
-        None
-    } else {
-        Some(selection::initial_digest(selection)?)
-    };
-    if marker.initial_selection_digest != selection_digest
-        || marker.identity.store_id != family.identity().store_id
-        || marker.identity.space_id != family.identity().space_id
-        || marker.identity.origin != family.identity().origin
-        || marker.identity.principal_id != family.identity().principal_id
-    {
-        return Err(invalid("bootstrap selection or authority differs"));
-    }
-    validate_platform(initial)?;
-    if initial
-        .entries
-        .iter()
-        .any(|e| e.state == layrs_core::projection::EntryState::Materialized)
-    {
-        return Err(invalid("bootstrap cannot assert materialized files"));
-    }
-    let lease = family.lease(SessionMode::Shared)?;
-    let _lock = StoreLock::acquire_existing(
-        &binding.metadata_path.join("layrs.lock"),
-        SessionMode::Exclusive,
-    )
-    .map_err(invalid)?;
-    let metadata = PinnedDirectory::open(&binding.metadata_path)?;
-    let db = super::super::file::DatabasePin::open(&binding.metadata_path.join(DATABASE))?;
-    if db.identity() != binding.database_identity {
-        return Err(invalid("bootstrap database changed"));
-    }
-    let boundaries = preliminary_pins(&root, &marker, &metadata, &db)?;
-    let read = database::connect(&binding.metadata_path.join(DATABASE), false)?;
-    let version: u32 = read.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != 0 {
-        database::validate(&read, &marker)?;
-    } else if !database::schema(&read)?.is_empty() {
-        return Err(invalid("bootstrap schema is not empty"));
-    }
-    drop(read);
-    boundaries.verify(&root, &marker)?;
-    verify_boundaries(&root, &marker, &metadata, &db)?;
-    let mut c = database::connect(&binding.metadata_path.join(DATABASE), true)?;
-    let version: u32 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version == 0 {
-        database::initialize(&mut c, &marker, initial, selection)?;
-    }
-    database::validate(&c, &marker)?;
-    let current = database::current(&c)?;
-    if current.generation != 0 || current.snapshot != *initial || selection::current(&c)? != *selection
-        || c.query_row("SELECT EXISTS(SELECT 1 FROM projection_captures) OR EXISTS(SELECT 1 FROM projection_claims)", [], |r| r.get::<_, bool>(0))? {
-        return Err(invalid("bootstrap already contains accepted history"));
-    }
-    database::require_mutable(&c)?;
-    lease.register(&marker, true)?;
-    drop(c);
-    drop(_lock);
-    drop(lease);
-    open(&root)
 }
 
 /// The bound recovery handle already holds the exact marker/private database,

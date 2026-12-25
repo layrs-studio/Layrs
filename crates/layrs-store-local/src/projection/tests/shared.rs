@@ -318,7 +318,13 @@ fn conversion_preserves_source_and_exact_import_boundary_with_fresh_first_captur
         let source_root = f.0.join("source");
         fs::create_dir(&source_root).unwrap();
         let (before, after) = hydration();
-        let source = ProjectionStore::create(&source_root, identity(), before).unwrap();
+        let source = ProjectionStore::create_selected(
+            &source_root,
+            identity(),
+            before,
+            ProjectionSelection::All,
+        )
+        .unwrap();
         source.install_projection(0, &after, &mut provide).unwrap();
         fs::write(source_root.join("a.txt"), b"unpublished original").unwrap();
         fs::write(source_root.join("nested/b.txt"), b"").unwrap();
@@ -397,7 +403,13 @@ fn conversion_resumes_from_an_exact_copy_that_has_not_its_own_identity_yet() {
     fs::create_dir(&source_root).unwrap();
     fs::create_dir(&destination).unwrap();
     let (before, after) = hydration();
-    let source = ProjectionStore::create(&source_root, identity(), before).unwrap();
+    let source = ProjectionStore::create_selected(
+        &source_root,
+        identity(),
+        before,
+        ProjectionSelection::All,
+    )
+    .unwrap();
     source.install_projection(0, &after, &mut provide).unwrap();
     let id = WorktreeId::parse("worktree:converted").unwrap();
     let stop = ConversionStop(ConversionPoint::DestinationCreated);
@@ -424,7 +436,9 @@ fn imported_terminal_receipt_retains_original_publication_identity() {
     let root = f.0.join("source");
     fs::create_dir(&root).unwrap();
     let (before, after) = hydration();
-    let source = ProjectionStore::create(&root, identity(), before).unwrap();
+    let source =
+        ProjectionStore::create_selected(&root, identity(), before, ProjectionSelection::All)
+            .unwrap();
     source.install_projection(0, &after, &mut provide).unwrap();
     fs::write(root.join("a.txt"), b"rejected proposal").unwrap();
     let capture = source.capture_patch(1).unwrap();
@@ -475,7 +489,9 @@ fn a_checkout_alone_and_a_member_never_open_as_one_another() {
     assert_eq!(marker["minReaderVersion"], 4);
     let alone = f.0.join("alone");
     fs::create_dir(&alone).unwrap();
-    let alone = ProjectionStore::create(&alone, identity(), snapshot()).unwrap();
+    let alone =
+        ProjectionStore::create_selected(&alone, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap();
     let c =
         database::connect(&alone.root.join(".layrs/metadata/projection.sqlite3"), true).unwrap();
     c.execute_batch(retention::SQL).unwrap();
@@ -520,7 +536,7 @@ fn exact_metadata_resolver_preserves_versions_and_validates_family_binding() {
     assert_eq!(captured_metadata.0.base_step_id, initial.0.base_step_id);
     let mut next = initial.0.clone();
     next.observed_authorization_epoch += 1;
-    store.compare_and_swap(1, &next).unwrap();
+    store.advance_generation(&next).unwrap();
     assert_eq!(store.version_metadata(&base).unwrap(), initial);
     assert_eq!(store.version_metadata(&remote).unwrap(), initial);
     assert_eq!(
@@ -534,7 +550,9 @@ fn exact_metadata_resolver_preserves_versions_and_validates_family_binding() {
     assert!(store.version_metadata(&wrong).is_err());
     let alone = f.0.join("alone");
     fs::create_dir(&alone).unwrap();
-    let alone = ProjectionStore::create(&alone, identity(), snapshot()).unwrap();
+    let alone =
+        ProjectionStore::create_selected(&alone, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap();
     assert!(!alone.is_shared());
     assert!(alone.shared_family().unwrap().is_none());
 }
@@ -548,7 +566,7 @@ fn generation_bound_preparation_rejects_stale_acceptance_and_resumes_stored_requ
     let intent = store.begin_preparation_at_generation(0, &req).unwrap();
     let mut next = store.state().unwrap().snapshot;
     next.observed_authorization_epoch += 1;
-    store.compare_and_swap(0, &next).unwrap();
+    store.advance_generation(&next).unwrap();
     let before = family.usage().unwrap();
     assert!(matches!(
         store.record_version_observation_at_generation(0, &next, &ProjectionSelection::All),

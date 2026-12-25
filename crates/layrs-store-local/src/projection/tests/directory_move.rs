@@ -69,7 +69,9 @@ fn move_recovers_every_durable_boundary() {
             store.apply_directory_move(&preview).unwrap()
         } else {
             assert!(ProjectionStore::open(&fixture.0).is_err());
-            ProjectionStore::resume_namespace(&fixture.0).unwrap()
+            recovery(&fixture.0)
+                .and_then(|recovery| recovery.resume_namespace())
+                .unwrap()
         };
         assert!(!fixture.0.join("nested").exists());
         assert_eq!(fs::read(fixture.0.join("moved/b.txt")).unwrap(), b"beta");
@@ -156,7 +158,9 @@ fn move_refuses_collisions_aliases_and_reserved_source_subtree() {
     after.entries.push(reserved);
     before.entries.sort_by(|a, b| a.path.cmp(&b.path));
     after.entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let store = ProjectionStore::create(&fixture.0, identity(), before).unwrap();
+    let store =
+        ProjectionStore::create_selected(&fixture.0, identity(), before, ProjectionSelection::All)
+            .unwrap();
     let state = store.install_projection(0, &after, &mut provide).unwrap();
     let observed = store
         .observe_absent_paths(
@@ -188,7 +192,11 @@ fn recovery_retains_journal_on_source_replacement_and_changed_destination() {
     fs::rename(fixture.0.join("nested"), fixture.0.join("original")).unwrap();
     fs::create_dir(fixture.0.join("nested")).unwrap();
     fs::write(fixture.0.join("nested/b.txt"), b"beta").unwrap();
-    assert!(ProjectionStore::resume_namespace(&fixture.0).is_err());
+    assert!(
+        recovery(&fixture.0)
+            .and_then(|recovery| recovery.resume_namespace())
+            .is_err()
+    );
     assert_eq!(fs::read(fixture.0.join("original/b.txt")).unwrap(), b"beta");
     assert_eq!(fs::read(fixture.0.join("nested/b.txt")).unwrap(), b"beta");
     assert!(!fixture.0.join("moved").exists());
@@ -199,7 +207,11 @@ fn recovery_retains_journal_on_source_replacement_and_changed_destination() {
             .is_err()
     );
     fs::write(fixture.0.join("nested/b.txt"), b"changed").unwrap();
-    assert!(ProjectionStore::resume_namespace(&fixture.0).is_err());
+    assert!(
+        recovery(&fixture.0)
+            .and_then(|recovery| recovery.resume_namespace())
+            .is_err()
+    );
     assert!(!fixture.0.join("moved").exists());
     let (fixture, store, preview) = observed_move();
     assert!(
@@ -208,7 +220,11 @@ fn recovery_retains_journal_on_source_replacement_and_changed_destination() {
             .is_err()
     );
     fs::write(fixture.0.join("moved/b.txt"), b"changed").unwrap();
-    assert!(ProjectionStore::resume_namespace(&fixture.0).is_err());
+    assert!(
+        recovery(&fixture.0)
+            .and_then(|recovery| recovery.resume_namespace())
+            .is_err()
+    );
     assert_eq!(fs::read(fixture.0.join("moved/b.txt")).unwrap(), b"changed");
     assert!(ProjectionStore::open(&fixture.0).is_err());
     let (fixture, store, preview) = observed_move();
@@ -220,7 +236,11 @@ fn recovery_retains_journal_on_source_replacement_and_changed_destination() {
     fs::rename(fixture.0.join("moved"), fixture.0.join("original-moved")).unwrap();
     fs::create_dir(fixture.0.join("moved")).unwrap();
     fs::write(fixture.0.join("moved/b.txt"), b"beta").unwrap();
-    assert!(ProjectionStore::resume_namespace(&fixture.0).is_err());
+    assert!(
+        recovery(&fixture.0)
+            .and_then(|recovery| recovery.resume_namespace())
+            .is_err()
+    );
     assert_eq!(
         fs::read(fixture.0.join("original-moved/b.txt")).unwrap(),
         b"beta"

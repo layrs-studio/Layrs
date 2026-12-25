@@ -129,32 +129,14 @@ impl ProjectionStore {
             if !changed {
                 return Ok(current);
             }
-            let bytes = next.canonical_bytes()?;
-            let generation = current
-                .generation
-                .checked_add(1)
-                .filter(|n| *n <= i64::MAX as u64)
-                .ok_or_else(|| invalid("projection generation exhausted"))?;
-            let digest = database::digest(generation, Some(&current.digest), &bytes);
             access.verify()?;
             let tx = access
                 .connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute(
-                "INSERT INTO projection_snapshots VALUES(?1,?2,?3,?4)",
-                params![generation, digest, current.digest, bytes],
-            )?;
-            tx.execute(
-                "UPDATE projection_head SET generation=?1 WHERE singleton=1",
-                [generation],
-            )?;
+            let accepted = database::advance(&tx, &current, &next)?;
             tx.commit()?;
             access.verify()?;
-            Ok(VersionedProjection {
-                generation,
-                digest,
-                snapshot: next,
-            })
+            Ok(accepted)
         })
     }
     pub fn preview_namespace(
@@ -191,11 +173,6 @@ impl ProjectionStore {
         faults: &dyn NamespaceFaults,
     ) -> Result<CapturedPatch> {
         engine::apply(self, preview, create_bytes, faults)
-    }
-    pub fn resume_namespace(checkout_root: impl AsRef<Path>) -> Result<CapturedPatch> {
-        let root = std::path::absolute(checkout_root)?;
-        let marker = format::read_marker(&root)?;
-        engine::resume(&Self { root, marker })
     }
 }
 fn validate_mutation(snapshot: &ProjectionSnapshot, mutation: &NamespaceMutation) -> Result<()> {

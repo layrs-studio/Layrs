@@ -25,7 +25,13 @@ impl Fixture {
                 {"path": "src/a.txt", "target":null, "executable":false, "writable":true, "state":"absent"}
             ]
         })).unwrap();
-        let store = ProjectionStore::create(&path, identity, snapshot).unwrap();
+        let store = ProjectionStore::create_selected(
+            &path,
+            identity,
+            snapshot,
+            layrs_core::projection::ProjectionSelection::All,
+        )
+        .unwrap();
         fs::create_dir(path.join("src")).unwrap();
         fs::write(path.join("src/a.txt"), b"alpha").unwrap();
         (Self(path), store)

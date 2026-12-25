@@ -108,7 +108,7 @@ fn partial_status_reports_persisted_selection_without_materializing_unselected_c
         status["data"]["selection"],
         serde_json::to_value(&selection).unwrap()
     );
-    assert_eq!(store.selection().unwrap(), selection);
+    assert_eq!(store.state_with_selection().unwrap().1, selection);
     assert!(!f.root.join("private.txt").exists());
     assert_eq!(store.state().unwrap().generation, 1);
 }

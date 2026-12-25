@@ -123,7 +123,9 @@ fn pure_marker_parser_preserves_canonical_semantic_and_serde_refusals() {
 #[test]
 fn marker_reader_keeps_existing_size_and_canonical_errors() {
     let f = Fixture::new();
-    let store = ProjectionStore::create(&f.0, identity(), snapshot()).unwrap();
+    let store =
+        ProjectionStore::create_selected(&f.0, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap();
     let path = store.checkout_root().join(".layrs/FORMAT");
     let bytes = fs::read(&path).unwrap();
     assert_eq!(
@@ -166,7 +168,13 @@ fn valid_readonly_prefix(store: &ProjectionStore) {
 #[test]
 fn schema_identity_prefix_accepts_a_checkout_alone_and_a_member_without_writes() {
     let alone_fixture = Fixture::new();
-    let alone = ProjectionStore::create(&alone_fixture.0, identity(), snapshot()).unwrap();
+    let alone = ProjectionStore::create_selected(
+        &alone_fixture.0,
+        identity(),
+        snapshot(),
+        ProjectionSelection::All,
+    )
+    .unwrap();
     valid_readonly_prefix(&alone);
     let f = Fixture::new();
     let family = family(&f);

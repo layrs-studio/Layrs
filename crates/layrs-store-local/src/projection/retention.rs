@@ -627,18 +627,10 @@ impl ProjectionStore {
             Ok(removed)
         })
     }
-    /// Cancel a journal-free operation using exact recorded staging ownership.
-    /// Accepted roots and user checkout files are never removed by cancellation.
-    pub fn cancel_shared_reservation(&self) -> Result<()> {
-        if self.marker.shared.is_none() {
-            return Err(invalid(
-                "reservation recovery requires a member of a shared family",
-            ));
-        }
-        cancel_with_access(self, format::recovery_access(self, None, false)?)
-    }
 }
 
+/// Cancel a journal-free operation using exact recorded staging ownership.
+/// Accepted roots and user checkout files are never removed by cancellation.
 pub(super) fn cancel_with_access(store: &ProjectionStore, access: format::Access) -> Result<()> {
     access.run(|access| {
         database::require_mutable(&access.connection)?;

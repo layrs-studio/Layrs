@@ -52,7 +52,11 @@ fn pending_publication_survives_reopen_blocks_mutation_and_keeps_exact_terminal_
             .is_err()
     );
     assert!(reopened.capture_patch(1).is_err());
-    assert!(reopened.compare_and_swap(1, &next).is_err());
+    assert!(
+        reopened
+            .refresh_projection(1, &next, &mut |_, _| panic!("no file changes"))
+            .is_err()
+    );
     assert!(
         reopened
             .install_projection(1, &next, &mut |_, _| panic!(

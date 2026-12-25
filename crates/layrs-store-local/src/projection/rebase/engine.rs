@@ -211,9 +211,6 @@ pub(super) fn apply(
     })
 }
 
-pub(super) fn resume(store: &ProjectionStore) -> Result<CapturedPatch> {
-    resume_with_access(store, format::recovery_access(store, None, false)?)
-}
 pub(in crate::projection) fn resume_with_access(
     store: &ProjectionStore,
     access: format::Access,
@@ -362,18 +359,6 @@ fn finish(
         return Err(invalid("rebase checkout changed during finalization"));
     }
     access.verify()?;
-    let generation = current
-        .generation
-        .checked_add(1)
-        .filter(|n| *n <= i64::MAX as u64)
-        .ok_or_else(|| invalid("rebase generation exhausted"))?;
-    let target_bytes = journal.preview.target.canonical_bytes()?;
-    let digest = database::digest(generation, Some(&current.digest), &target_bytes);
-    let state = VersionedProjection {
-        generation,
-        digest: digest.clone(),
-        snapshot: journal.preview.target.clone(),
-    };
     let tx = access
         .connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -381,14 +366,7 @@ fn finish(
         let pin = verify_path(&directory, &old.name, old)?;
         capture::storage::persist_pinned_file(&tx, store, &pin, &old.file)?;
     }
-    tx.execute(
-        "INSERT INTO projection_snapshots VALUES(?1,?2,?3,?4)",
-        params![generation, digest, current.digest, target_bytes],
-    )?;
-    tx.execute(
-        "UPDATE projection_head SET generation=?1 WHERE singleton=1",
-        [generation],
-    )?;
+    let state = database::advance(&tx, &current, &journal.preview.target)?;
     let captured = capture::storage::persist_in_transaction(&tx, store, &state, second)?;
     for old in &journal.old {
         verify_path(&directory, &old.name, old)?;
@@ -405,7 +383,7 @@ fn finish(
         "INSERT INTO projection_rebase_history VALUES(?1,?2,?3,?4)",
         params![
             journal.preview.operation_id,
-            generation,
+            state.generation,
             captured.sequence,
             encode(journal)?
         ],
@@ -420,7 +398,7 @@ fn finish(
         "rebase",
         &journal.preview.operation_id,
         "rebase-history",
-        &digest,
+        &state.digest,
     )?;
     faults.check(RebasePoint::BeforeCommit)?;
     // The final callback models an editor racing the durable commit. Recheck
