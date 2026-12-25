@@ -57,6 +57,66 @@ impl<'s> Frontier<'s> {
     }
 }
 
+/// The state in `source` of its own Worktree.
+pub(super) fn own_worktree(source: &WorkspaceState) -> Result<&WorktreeViewState> {
+    let mut worktrees = source.view.worktrees().iter();
+    worktrees
+        .find(|state| state.worktree_id() == source.worktree.id())
+        .ok_or(NativeClientError::Missing("Worktree state"))
+}
+
+/// Its state once it holds the files of `step`, whose root is `tree`.
+pub(super) fn ready_on(
+    source: &WorkspaceState,
+    layer: &LayerId,
+    step: &StepId,
+    tree: &TreeId,
+) -> WorktreeViewState {
+    WorktreeViewState::new(
+        source.worktree.id().clone(),
+        Some(layer.clone()),
+        Some(step.clone()),
+        Some(tree.clone()),
+        WorktreeStatus::Ready,
+    )
+}
+
+/// The Layer heads of `source` once `step` is the only head of `layer`.
+pub(super) fn moved_heads(
+    source: &WorkspaceState,
+    layer: &LayerId,
+    step: &StepId,
+) -> Result<Vec<LayerHeadSet>> {
+    let moved = |heads: &LayerHeadSet| {
+        if heads.layer_id() == layer {
+            LayerHeadSet::new(layer.clone(), vec![step.clone()])
+        } else {
+            Ok(heads.clone())
+        }
+    };
+    let layers: std::result::Result<Vec<_>, _> =
+        source.view.layer_heads().iter().map(moved).collect();
+    Ok(layers?)
+}
+
+/// The View of `source` with those `layers`, and that state for its own Worktree.
+pub(super) fn next_view(
+    source: &WorkspaceState,
+    layers: Vec<LayerHeadSet>,
+    worktree: WorktreeViewState,
+) -> Result<RepositoryView> {
+    let mut worktrees = source.view.worktrees().to_vec();
+    worktrees.retain(|state| state.worktree_id() != worktree.worktree_id());
+    worktrees.push(worktree);
+    Ok(RepositoryView::new(
+        source.space.id().clone(),
+        layers,
+        source.view.marker_ids().to_vec(),
+        source.view.release_ids().to_vec(),
+        worktrees,
+    )?)
+}
+
 /// The View of `source` once `layer` stands on `step`. Its own Worktree, if it
 /// is on that Layer, holds the files of the Step; while the Step has conflicts
 /// it keeps its files and waits for their resolution.
@@ -66,49 +126,21 @@ pub(super) fn view_on_step(
     step: &Step,
     conflicted: bool,
 ) -> Result<RepositoryView> {
-    let view = &source.view;
-    let layers = (view.layer_heads().iter())
-        .map(|heads| {
-            if heads.layer_id() == layer {
-                LayerHeadSet::new(layer.clone(), vec![step.id().clone()])
-            } else {
-                Ok(heads.clone())
-            }
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let worktrees = (view.worktrees().iter())
-        .map(|state| {
-            let moved = state.worktree_id() == source.worktree.id()
-                && state.active_layer_id() == Some(layer);
-            let (base, tree, status) = match (moved, conflicted) {
-                (false, _) => return state.clone(),
-                (true, true) => (
-                    state.base_step_id(),
-                    state.materialized_tree_id(),
-                    WorktreeStatus::Conflicted,
-                ),
-                (true, false) => (
-                    Some(step.id()),
-                    Some(step.root_tree_id()),
-                    WorktreeStatus::Ready,
-                ),
-            };
-            WorktreeViewState::new(
-                state.worktree_id().clone(),
-                Some(layer.clone()),
-                base.cloned(),
-                tree.cloned(),
-                status,
-            )
-        })
-        .collect();
-    Ok(RepositoryView::new(
-        source.space.id().clone(),
-        layers,
-        view.marker_ids().to_vec(),
-        view.release_ids().to_vec(),
-        worktrees,
-    )?)
+    let own = own_worktree(source)?;
+    let worktree = if own.active_layer_id() != Some(layer) {
+        own.clone()
+    } else if conflicted {
+        WorktreeViewState::new(
+            own.worktree_id().clone(),
+            own.active_layer_id().cloned(),
+            own.base_step_id().cloned(),
+            own.materialized_tree_id().cloned(),
+            WorktreeStatus::Conflicted,
+        )
+    } else {
+        ready_on(source, layer, step.id(), step.root_tree_id())
+    };
+    next_view(source, moved_heads(source, layer, step.id())?, worktree)
 }
 
 /// The parent may already be an ancestor of a different Worktree's head.

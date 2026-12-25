@@ -5,11 +5,11 @@ use super::{
     merge,
     projection::proposed_projection,
     references::{admitted_step, base_step, layer_heads},
+    restore::Transition,
+    worktree_operations::{own_worktree, view_on_step},
     *,
 };
 use layrs_core::scm::*;
-#[path = "rewrite_conflict.rs"]
-mod conflicted;
 use layrs_store_local::scm_v1::{
     checkout::CheckoutProjectionEntry, materialize::NoMaterializationFaults, NativeScmReader,
     NativeStoreOpen,
@@ -62,23 +62,18 @@ impl NativeRewritePlan {
 fn reconciliation_error(error: impl std::fmt::Display) -> NativeClientError {
     NativeClientError::InvalidSnapshot(format!("rewrite: {error}"))
 }
-fn active_layer(state: &WorkspaceState) -> Result<LayerId> {
+/// The active Layer and its only head, on which the Worktree stands.
+fn active_head(state: &WorkspaceState) -> Result<(LayerId, StepId)> {
     let base = base_step(state)?;
-    let worktree = state
-        .view
-        .worktrees()
-        .iter()
-        .find(|entry| entry.worktree_id() == state.worktree.id())
-        .ok_or(NativeClientError::Missing("active Worktree"))?;
-    let layer = worktree
+    let layer = own_worktree(state)?
         .active_layer_id()
         .ok_or(NativeClientError::InvalidState(
             "rewrite requires an active Layer",
         ))?;
-    if layer_heads(state, layer)? != [base] {
+    if layer_heads(state, layer)? != [base.clone()] {
         return Err(NativeClientError::NeedsIntegration);
     }
-    Ok(layer.clone())
+    Ok((layer.clone(), base))
 }
 
 impl NativeWorkspace {
@@ -132,8 +127,7 @@ impl NativeWorkspace {
         self.prepare_or_validate_checkout(capture)?;
         let store = self.open_store()?;
         let state = self.state_with(&store)?;
-        let layer = active_layer(&state)?;
-        let target = base_step(&state)?;
+        let (_, target) = active_head(&state)?;
         let limits = GraphMergeLimits::default();
         let reader = NativeScmReader::new(&store)?;
         let input = merge::load_objects(
@@ -172,16 +166,7 @@ impl NativeWorkspace {
             if inverse { "Revert" } else { "Replay" },
             selected
         );
-        self.rewrite_plan(
-            &store,
-            state,
-            layer,
-            kind,
-            bundle,
-            &target,
-            map,
-            description,
-        )
+        self.rewrite_plan(&store, state, kind, bundle, map, description)
     }
 
     /// Squashes the linear contiguous range first..active-head, inclusive.
@@ -197,8 +182,7 @@ impl NativeWorkspace {
         self.prepare_or_validate_checkout(capture)?;
         let store = self.open_store()?;
         let state = self.state_with(&store)?;
-        let layer = active_layer(&state)?;
-        let target = base_step(&state)?;
+        let (_, target) = active_head(&state)?;
         let limits = GraphMergeLimits::default();
         let reader = NativeScmReader::new(&store)?;
         let input = merge::load_objects(
@@ -253,10 +237,8 @@ impl NativeWorkspace {
         self.rewrite_plan(
             &store,
             state,
-            layer,
             NativeRewriteKind::Squash,
             bundle,
-            &target,
             map,
             format!("Squash linear range from Step {first}"),
         )
@@ -276,46 +258,55 @@ impl NativeWorkspace {
         {
             return Err(NativeClientError::StaleCapture);
         }
-        let Some(after) = &plan.after else {
-            return self.apply_conflicted_rewrite(plan);
+        let conflicted = plan.after.is_none();
+        if conflicted {
+            self.check_unchanged(&plan.state)?;
+        }
+        let step = &plan.summary.proposed_step;
+        let transition = Transition {
+            before: &plan.before,
+            after: plan.after.as_ref().unwrap_or(&plan.before),
+            view: view_on_step(&plan.state, &plan.summary.target_layer_id, step, conflicted)?,
+            created: merge::bundle_objects(plan.bundle.clone())?,
+            kind: match plan.summary.kind {
+                NativeRewriteKind::Revert => OperationKind::Revert,
+                _ => OperationKind::RewriteSteps,
+            },
+            summary: &plan.description,
+            rewrite_map: plan.summary.rewrite_map.clone(),
         };
-        let kind = match plan.summary.kind {
-            NativeRewriteKind::Revert => OperationKind::Revert,
-            _ => OperationKind::RewriteSteps,
-        };
-        self.apply_transition(
-            &plan.state,
-            plan.before.clone(),
-            plan.summary.proposed_step.id().clone(),
-            Some(plan.summary.target_layer_id.clone()),
-            after.clone(),
-            Some(merge::bundle_objects(plan.bundle.clone())?),
-            None,
-            kind,
-            &plan.description,
-            plan.summary.rewrite_map.clone(),
-            &NoMaterializationFaults,
-        )?;
+        self.apply_transition(&plan.state, transition, &NoMaterializationFaults)?;
         Ok(plan.summary.proposed_step.id().clone())
     }
 
-    /// The plan that puts `bundle` on `layer`, whose head is `target`.
-    #[allow(clippy::too_many_arguments)]
+    /// The files stay as they are until a rewrite with conflicts is resolved:
+    /// the folder must still be the one that `state` describes.
+    fn check_unchanged(&self, state: &WorkspaceState) -> Result<()> {
+        let folder = self.capture_projection_streaming(state, SnapshotLimits::streaming())?;
+        let own = own_worktree(state)?;
+        if own.status() != WorktreeStatus::Ready
+            || own.materialized_tree_id() != Some(folder.root_tree_id())
+        {
+            return Err(NativeClientError::StaleCapture);
+        }
+        Ok(())
+    }
+
+    /// The plan that puts `bundle` on the active Layer.
     fn rewrite_plan(
         &self,
         store: &NativeStoreOpen,
         state: WorkspaceState,
-        layer: LayerId,
         kind: NativeRewriteKind,
         bundle: InstallationBundle,
-        target: &StepId,
         map: Vec<RewriteTarget>,
         description: String,
     ) -> Result<NativeRewritePlan> {
-        let before = self.read_step_projection_once_with(store, state.space.id(), target)?;
+        let (layer, target) = active_head(&state)?;
+        let before = self.read_step_projection_once_with(store, state.space.id(), &target)?;
         let after = if bundle.conflicts.is_empty() {
             let reader = NativeScmReader::new(store)?;
-            Some(proposed_projection(&reader, &bundle, target, &before)?)
+            Some(proposed_projection(&reader, &bundle, &target, &before)?)
         } else {
             None
         };
@@ -323,7 +314,7 @@ impl NativeWorkspace {
             kind,
             expected_operation_id: state.operation.id().clone(),
             expected_view_id: state.view.id().clone(),
-            target_heads_before: vec![target.clone()],
+            target_heads_before: vec![target],
             target_layer_id: layer,
             proposed_step: bundle.step.clone(),
             rewrite_map: map,

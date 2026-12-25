@@ -2,18 +2,31 @@ use super::Result;
 use super::{
     prepare,
     references::{admitted_step, base_step, layer_heads},
-    worktree_operations::Frontier,
+    worktree_operations::{moved_heads, next_view, own_worktree, ready_on, view_on_step, Frontier},
     *,
 };
 use layrs_core::scm::*;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{
     self,
-    checkout::{CheckoutContent, CheckoutEntry, CheckoutProjectionEntry},
+    checkout::{projection_tree_id, CheckoutContent, CheckoutEntry, CheckoutProjectionEntry},
     materialize::{FastForward, MaterializationFaults, NoMaterializationFaults, StageContent},
     NativeScmReader,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+/// What an Operation does to the folder and to the View.
+pub(super) struct Transition<'a> {
+    /// The projection of the base Step, which the folder holds.
+    pub before: &'a [CheckoutProjectionEntry],
+    pub after: &'a [CheckoutProjectionEntry],
+    pub view: RepositoryView,
+    /// Objects of the View that the Store may not hold yet.
+    pub created: Vec<CanonicalObject>,
+    pub kind: OperationKind,
+    pub summary: &'a str,
+    pub rewrite_map: Vec<RewriteTarget>,
+}
 
 impl NativeWorkspace {
     pub fn recover(&self) -> Result<usize> {
@@ -135,31 +148,29 @@ impl NativeWorkspace {
                 "restore would add or remove Worktrees",
             ));
         }
-        let state = view
+        let step = view
             .worktrees()
             .iter()
             .find(|w| w.worktree_id() == self.worktree_id())
-            .ok_or(NativeClientError::Missing("historical Worktree state"))?;
-        let step = state
+            .ok_or(NativeClientError::Missing("historical Worktree state"))?
             .base_step_id()
             .ok_or(NativeClientError::Missing("historical base Step"))?
             .clone();
-        let layer = state.active_layer_id().cloned();
         drop(reader);
         drop(store);
         let (before, after) =
             self.read_projections(source.space.id(), &base_step(source)?, &step)?;
         self.apply_transition(
             source,
-            before,
-            step,
-            layer,
-            after,
-            None,
-            Some(view),
-            kind,
-            "Restore Operation View",
-            vec![],
+            Transition {
+                before: &before,
+                after: &after,
+                view,
+                created: vec![],
+                kind,
+                summary: "Restore Operation View",
+                rewrite_map: vec![],
+            },
             &NoMaterializationFaults,
         )?;
         Ok(self.state()?.operation.id().clone())
@@ -184,29 +195,24 @@ impl NativeWorkspace {
                 "Layer is missing or ambiguous; use its ID",
             ));
         };
-        let heads = source
-            .view
-            .layer_heads()
-            .iter()
-            .find(|h| h.layer_id() == layer.id())
-            .ok_or(NativeClientError::Missing("Layer heads"))?;
-        let [step] = heads.step_ids() else {
+        let [step] = layer_heads(&source, layer.id())? else {
             return Err(NativeClientError::NeedsIntegration);
         };
-        let (before, target) =
+        let (before, after) =
             self.read_projections(source.space.id(), &base_step(&source)?, step)?;
         let _span = layrs_store_local::perf::span("switch.apply_transition");
+        let worktree = ready_on(&source, layer.id(), step, &projection_tree_id(&after)?);
         self.apply_transition(
             &source,
-            before,
-            step.clone(),
-            Some(layer.id().clone()),
-            target,
-            None,
-            None,
-            OperationKind::SwitchLayer,
-            "Switch Layer",
-            vec![],
+            Transition {
+                before: &before,
+                after: &after,
+                view: next_view(&source, source.view.layer_heads().to_vec(), worktree)?,
+                created: vec![],
+                kind: OperationKind::SwitchLayer,
+                summary: "Switch Layer",
+                rewrite_map: vec![],
+            },
             &NoMaterializationFaults,
         )?;
         Ok(step.clone())
@@ -312,64 +318,28 @@ impl NativeWorkspace {
             source
         };
         drop(span);
-        let heads = source
-            .view
-            .layer_heads()
-            .iter()
-            .map(|h| {
-                if h.layer_id() == target {
-                    LayerHeadSet::new(target.clone(), vec![step.clone()])
-                } else {
-                    Ok(h.clone())
-                }
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let own = source
-            .view
-            .worktrees()
-            .iter()
-            .find(|w| w.worktree_id() == self.worktree_id())
-            .ok_or(NativeClientError::Missing("Worktree state"))?;
+        let heads = moved_heads(&source, target, step)?;
+        let own = own_worktree(&source)?;
         if own.active_layer_id() == Some(target) && own.base_step_id() == Some(expected_head) {
-            // The reference View carries the moved head; this folder's own
-            // state is rebuilt by the transition (absent from the reference).
-            let reference = RepositoryView::new(
-                source.space.id().clone(),
-                heads,
-                source.view.marker_ids().to_vec(),
-                source.view.release_ids().to_vec(),
-                source
-                    .view
-                    .worktrees()
-                    .iter()
-                    .filter(|w| w.worktree_id() != self.worktree_id())
-                    .cloned()
-                    .collect(),
-            )?;
             let (before, after) = self.read_projections(source.space.id(), expected_head, step)?;
+            let worktree = ready_on(&source, target, step, &projection_tree_id(&after)?);
             self.apply_transition(
                 &source,
-                before,
-                step.clone(),
-                Some(target.clone()),
-                after,
-                None,
-                Some(reference),
-                OperationKind::MoveLayerHeads,
-                "Fast-forward Room merge",
-                vec![],
+                Transition {
+                    before: &before,
+                    after: &after,
+                    view: next_view(&source, heads, worktree)?,
+                    created: vec![],
+                    kind: OperationKind::MoveLayerHeads,
+                    summary: "Fast-forward Room merge",
+                    rewrite_map: vec![],
+                },
                 &FastForward { step: step.clone() },
             )?;
             return Ok(true);
         }
         drop(session);
-        let next = RepositoryView::new(
-            source.space.id().clone(),
-            heads,
-            source.view.marker_ids().to_vec(),
-            source.view.release_ids().to_vec(),
-            source.view.worktrees().to_vec(),
-        )?;
+        let next = next_view(&source, heads, own.clone())?;
         let change = self.client().prepare_metadata_change(
             &source,
             next,
@@ -422,24 +392,20 @@ impl NativeWorkspace {
         let step = Step::new(vec![base_step(source)?], snapshot.root_tree_id().clone())?;
         let mut created = snapshot.objects().to_vec();
         created.push(CanonicalObject::Step(step.clone()));
-        let active_layer = source
-            .view
-            .worktrees()
-            .iter()
-            .find(|w| w.worktree_id() == self.worktree_id())
-            .and_then(|w| w.active_layer_id())
-            .cloned();
+        let layer = own_worktree(source)?
+            .active_layer_id()
+            .ok_or(NativeClientError::Missing("active Layer"))?;
         self.apply_transition(
             source,
-            before,
-            step.id().clone(),
-            active_layer,
-            target,
-            Some(created),
-            None,
-            OperationKind::Restore,
-            "Restore Step contents",
-            vec![],
+            Transition {
+                before: &before,
+                after: &target,
+                view: view_on_step(source, layer, &step, false)?,
+                created,
+                kind: OperationKind::Restore,
+                summary: "Restore Step contents",
+                rewrite_map: vec![],
+            },
             faults,
         )?;
         Ok(step.id().clone())
@@ -498,82 +464,31 @@ impl NativeWorkspace {
         })
     }
 
-    /// Moves the folder from `before`, the projection of its base Step, to
-    /// `after`, with the Operation that records it. `created` is the new Step
-    /// at `target_step` with its objects, if it is not in the Store yet.
-    #[allow(clippy::too_many_arguments)]
+    /// Moves the folder and records the Operation that did it, together.
     pub(super) fn apply_transition(
         &self,
         source: &WorkspaceState,
-        before: Vec<CheckoutProjectionEntry>,
-        target_step: StepId,
-        active_layer: Option<LayerId>,
-        after: Vec<CheckoutProjectionEntry>,
-        created: Option<Vec<CanonicalObject>>,
-        restored_view: Option<RepositoryView>,
-        kind: OperationKind,
-        summary: &str,
-        rewrite_map: Vec<RewriteTarget>,
+        transition: Transition<'_>,
         faults: &dyn MaterializationFaults,
     ) -> Result<()> {
+        let Transition {
+            before,
+            after,
+            view,
+            created,
+            kind,
+            summary,
+            rewrite_map,
+        } = transition;
         // Projections are metadata only. The Store copy of every displaced
         // base file is verified before the journal; target bytes are proven
         // while staged, and a staging failure leaves the checkout untouched
         // with its journal closed.
         let span = layrs_store_local::perf::span("transition.verify_displaced");
-        self.verify_displaced_content(&before, &after)?;
+        self.verify_displaced_content(before, after)?;
         drop(span);
         let stamp = MutationStamp::fresh()?;
-        // Only the projection's Tree id is needed (the materializer checks it
-        // against `after`); it is memoized, unlike a full snapshot build.
-        let span = layrs_store_local::perf::span("transition.tree_id");
-        let materialized_tree = layrs_store_local::scm_v1::checkout::projection_tree_id(&after)?;
-        drop(span);
         let prepare_span = layrs_store_local::perf::span("transition.prepare_batch");
-        let reference_view = restored_view.as_ref().unwrap_or(&source.view);
-        let states = source
-            .view
-            .worktrees()
-            .iter()
-            .map(|w| {
-                if w.worktree_id() == self.worktree_id() {
-                    if let Some(historical) = restored_view.as_ref().and_then(|view| {
-                        view.worktrees()
-                            .iter()
-                            .find(|s| s.worktree_id() == self.worktree_id())
-                    }) {
-                        return historical.clone();
-                    }
-                    WorktreeViewState::new(
-                        w.worktree_id().clone(),
-                        active_layer.clone(),
-                        Some(target_step.clone()),
-                        Some(materialized_tree.clone()),
-                        WorktreeStatus::Ready,
-                    )
-                } else {
-                    w.clone()
-                }
-            })
-            .collect();
-        let heads = reference_view
-            .layer_heads()
-            .iter()
-            .map(|h| {
-                if created.is_some() && Some(h.layer_id()) == active_layer.as_ref() {
-                    LayerHeadSet::new(h.layer_id().clone(), vec![target_step.clone()])
-                } else {
-                    Ok(h.clone())
-                }
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let next = RepositoryView::new(
-            source.space.id().clone(),
-            heads,
-            reference_view.marker_ids().to_vec(),
-            reference_view.release_ids().to_vec(),
-            states,
-        )?;
         let store = self.session_store()?;
         let reader = NativeScmReader::new(&store)?.with_positive_evidence();
         let frontier = Frontier::read(&reader, source)?;
@@ -581,7 +496,7 @@ impl NativeWorkspace {
             stamp.operation_id.clone(),
             source.space.id().clone(),
             vec![source.operation.id().clone()],
-            next.id().clone(),
+            view.id().clone(),
             kind,
             summary,
             rewrite_map,
@@ -590,20 +505,17 @@ impl NativeWorkspace {
             stamp.timestamp.clone(),
             Metadata::empty(),
         )?;
-        let mut objects = vec![CanonicalObject::RepositoryView(next.clone())];
-        if let Some(created) = created {
-            // As a capture: only new objects, and no second form of a File
-            // the Space already holds (a revert rebuilds existing files).
-            objects
-                .extend(prepare::new_objects(&reader, source.space.id(), created)?.in_one_form());
-        }
+        // As a capture: only new objects, and no second form of a File the
+        // Space already holds (a revert rebuilds existing files).
+        let mut objects = prepare::new_objects(&reader, source.space.id(), created)?.in_one_form();
+        objects.push(CanonicalObject::RepositoryView(view.clone()));
         let admissions = prepare::admissions(source.space.id(), &objects);
         let batch = WriteBatch::new(
             stamp.transaction_id,
             objects,
             vec![EntityRecord::Operation(operation.clone())],
             admissions,
-            frontier.advance(&next, operation.id())?,
+            frontier.advance(&view, operation.id())?,
         )?;
         drop(reader);
         drop(store);
@@ -613,7 +525,7 @@ impl NativeWorkspace {
         // before that.
         let session = self.take_held_session();
         let _span = layrs_store_local::perf::span("transition.materialize");
-        self.materialize_projection(&before, &after, &batch, faults, session)
+        self.materialize_projection(before, after, &batch, faults, session)
     }
 
     pub(super) fn checkout_target(&self) -> scm_v1::materialize::CheckoutTarget<'_> {
