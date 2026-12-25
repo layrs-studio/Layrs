@@ -4,6 +4,7 @@
 //! registry (`.layrs/rooms/<name>.json`). Its folder lives outside the project
 //! tree by default so tools scanning the project never see Room copies.
 use super::{NativeClientError, NativeWorkspace, Result, WorkspaceState};
+use layrs_core::projection::{PathSemantics, ReservedPaths};
 use layrs_store_local::scm_v1::NativeStoreOpen;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -40,21 +41,21 @@ pub struct RoomRecord {
 
 /// 1-64 characters of `[A-Za-z0-9._-]`, not starting with `.` or `-`: safe as
 /// a file name on every platform and inside a Layer name.
-pub fn validate_room_name(name: &str) -> Result<()> {
+fn validate_room_name(name: &str) -> Result<()> {
+    let portable = ReservedPaths::new([], PathSemantics::PortableWindows)
+        .and_then(|reserved| reserved.check_path(name))
+        .is_ok();
     let valid = (1..=64).contains(&name.len())
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         && !name.starts_with(['.', '-'])
-        && !name.eq_ignore_ascii_case("con")
-        && !name.eq_ignore_ascii_case("nul")
-        && !name.eq_ignore_ascii_case("aux")
-        && !name.eq_ignore_ascii_case("prn");
+        && portable;
     if valid {
         Ok(())
     } else {
         Err(NativeClientError::InvalidState(
-            "Room names use 1-64 letters, digits, '.', '_' or '-' and do not start with '.' or '-'",
+            "Room names use 1-64 letters, digits, '.', '_' or '-', do not start with '.' or '-' nor end with '.', and are no name Windows reserves (con, nul, com1...)",
         ))
     }
 }
@@ -355,9 +356,9 @@ impl NativeWorkspace {
             .map(|worktree| worktree.filesystem_identity().to_owned()))
     }
 
-    /// Held by a whole `room drop` (and its recovery) of the Room `name`:
-    /// two drops of one Room never interleave. The caller reads the record
-    /// again once it holds the lock.
+    /// Held by a whole `room new` or `room drop` (and its recovery) of the
+    /// Room `name`: two of them never interleave. The caller reads the record
+    /// once it holds the lock.
     pub fn lock_room(&self, name: &str) -> Result<std::fs::File> {
         validate_room_name(name)?;
         let directory = self.rooms_registry();
@@ -575,7 +576,10 @@ mod tests {
         for good in ["agent-a", "fix_42", "Feature.1", "a"] {
             validate_room_name(good).unwrap();
         }
-        for bad in ["", ".hidden", "-x", "a/b", "a b", "con", &"x".repeat(65)] {
+        let long = "x".repeat(65);
+        for bad in [
+            "", ".hidden", "-x", "a/b", "a b", "con", "nul.x", "com1", "a.", &long,
+        ] {
             assert!(validate_room_name(bad).is_err(), "{bad:?}");
         }
         assert_eq!(room_layer_name("agent-a"), "room/agent-a");

@@ -758,6 +758,31 @@ fn room_names_and_folders_are_validated() {
     run(&project, &["room", "drop", "missing"], false);
 }
 
+/// Two agents that ask for the same Room at once: one gets it, and the other
+/// leaves no folder and no Layer behind.
+#[test]
+fn a_room_asked_for_twice_at_once_is_created_once() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let layers = |project: &Path| {
+        let data = run(project, &["layers"], true);
+        data["layers"].as_array().unwrap().len()
+    };
+    let before = layers(&project);
+    let dirs = ["one", "two"].map(|folder| fixture.room_dir(folder));
+    let asked = dirs.each_ref().map(|dir| {
+        let args = ["room", "new", "agent", "--physical", "--dir", dir];
+        let mut command = layrs(&project, &args);
+        command.stdout(std::process::Stdio::null());
+        command.spawn().unwrap()
+    });
+    let created = asked.map(|mut room| room.wait().unwrap().success());
+    assert_ne!(created[0], created[1], "one Room of that name");
+    assert_eq!(layers(&project), before + 1);
+    let folders = dirs.map(|dir| Path::new(&dir).exists());
+    assert_eq!(folders, created);
+}
+
 /// As `run`, with the user's configuration folder redirected to `config`.
 fn run_in(root: &Path, config: &Path, args: &[&str], success: bool) -> Value {
     let mut command = layrs(root, args);

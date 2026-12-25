@@ -8,7 +8,7 @@ use crate::{
 use layrs_client_core::native_scm::{
     NativeClientError, NativeWorkspace, RoomKind, RoomRecord, RoomsLocationSource, WorkspaceState,
     room_layer_name, set_user_rooms_location, user_rooms_location, user_rooms_location_file,
-    validate_room_name, virtual_room_origin,
+    virtual_room_origin,
 };
 use layrs_core::scm::{LayerId, StepId, WorktreeId};
 #[cfg(unix)]
@@ -328,9 +328,13 @@ fn new(
     physical: bool,
     dir: Option<&Path>,
 ) -> Result<Rendered, CliError> {
-    validate_room_name(name).map_err(error)?;
-    if workspace.room(name).is_ok() {
-        return Err(CliError::usage(format!("Room {name} already exists")));
+    // Before anything is created: a second `room new` of this name waits here,
+    // then finds the Room.
+    let _lock = workspace.lock_room(name).map_err(error)?;
+    match workspace.room(name) {
+        Err(NativeClientError::Missing(_)) => {}
+        Ok(_) => return Err(CliError::usage(format!("Room {name} already exists"))),
+        Err(unreadable) => return Err(error(unreadable)),
     }
     let source_layer_id = state
         .view
