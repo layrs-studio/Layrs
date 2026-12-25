@@ -52,6 +52,10 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Une fusion refuse un conflit de renommage de plus de 4 096 chemins : un dossier
   d'environ 2 000 fichiers déplacé d'un côté et modifié de l'autre.
 - Sous Windows, liens symboliques et mode exécutable ne sont pas matérialisés.
+- Sous Windows, une fusion qui ne change que la casse d'un nom est refusée quand
+  un fichier y devient aussi un dossier, ou l'inverse, et dans une copie
+  partielle.
+- Un Store a besoin de liens physiques : pas d'exFAT.
 - Le pont Git refuse LFS, les sous-modules et les historiques non
   représentables. Voir son [README](../../crates/layrs-git-bridge/README.md).
 - Pas de stockage S3 : un second stockage doit tenir l'[invariant 68](../contracts/sync-v3/invariants.md).
