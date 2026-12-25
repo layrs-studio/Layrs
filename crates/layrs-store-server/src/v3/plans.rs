@@ -283,6 +283,19 @@ pub enum FetchClaim {
     },
 }
 
+impl FetchClaim {
+    /// The path whose content this claim reads. A Tree only names what is
+    /// below it: its path tells where to find it.
+    pub(super) fn content_path(&self) -> Option<&RepoPath> {
+        match self {
+            Self::Object { object, .. } if object.kind == ObjectKind::Tree => None,
+            Self::Object { repo_path, .. } => repo_path.as_ref(),
+            Self::File { repo_path, .. } => Some(repo_path),
+            Self::AuthorizationSnapshot { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditPurpose {

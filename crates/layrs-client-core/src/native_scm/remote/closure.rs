@@ -64,7 +64,8 @@ impl Placed {
         object_claim(kind, id, root, &self.path)
     }
 }
-fn object_claim(
+/// The claim of an object at `path`, which is empty for what has none.
+pub(super) fn object_claim(
     kind: ObjectKind,
     id: &str,
     root: AuthorizationRoot,

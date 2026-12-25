@@ -1,18 +1,27 @@
 //! A linear history deeper than the server walks below one root.
-use crate::endpoint::applied;
+use crate::{endpoint::applied, installation::rows_read};
 use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
-use layrs_core::scm::SpaceId;
+use layrs_core::{
+    projection::{PathSemantics, ProjectionSelection},
+    scm::{RepoPath, SpaceId},
+};
 use layrs_sync::v3::LayerMutationMode;
 use sqlx::PgPool;
 use std::path::{Path, PathBuf};
 use tokio::runtime::Handle;
 
 const STEPS: usize = 300;
+/// The same in every Step.
+const GUIDES: [&str; 2] = ["docs/guide/one", "docs/guide/two"];
 
 /// The local history alone, which needs no server.
 pub fn prepare(source: PathBuf) -> NativeWorkspace {
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("file"), "0").unwrap();
+    std::fs::create_dir_all(source.join("docs/guide")).unwrap();
+    for path in GUIDES {
+        std::fs::write(source.join(path), path).unwrap();
+    }
     let workspace = NativeWorkspace::initialize(&source, "Long history").unwrap();
     for step in 1..STEPS {
         std::fs::write(source.join("file"), step.to_string()).unwrap();
@@ -68,4 +77,41 @@ pub fn run(
     );
     // A chunk, its manifest and a Tree.
     assert_eq!(planned(database, &space), (0, first + 3));
+    partial_clone(
+        remote,
+        database,
+        &space,
+        &clone,
+        &target.with_extension("partial"),
+    );
+}
+
+/// Files of the last Step cost the folders above them, each asked for once:
+/// neither the history below that Step nor what the Space holds elsewhere.
+fn partial_clone(
+    remote: &NativeRemote,
+    database: &PgPool,
+    space: &SpaceId,
+    clone: &NativeWorkspace,
+    target: &Path,
+) {
+    let step = clone.state().unwrap().view.layer_heads()[0].step_ids()[0].clone();
+    let guides = GUIDES.map(|path| RepoPath::parse(path).unwrap());
+    let guides = ProjectionSelection::selected(guides.into(), vec![], PathSemantics::CaseSensitive);
+    std::fs::create_dir(target).unwrap();
+    let read = || {
+        let tables = ["canonical_object_edges", "step_parents"];
+        Handle::current().block_on(rows_read(database, &tables))
+    };
+    let before = read();
+    remote
+        .clone_projection_selected_into(target, space, &step, &guides.unwrap())
+        .unwrap();
+    let read = read() - before;
+    for path in GUIDES {
+        assert_eq!(std::fs::read_to_string(target.join(path)).unwrap(), path);
+    }
+    // The Step, its root, `docs`, `docs/guide` and the two files.
+    assert_eq!(planned(database, space).0, 6);
+    assert!(read < STEPS as i64, "{read} rows read");
 }

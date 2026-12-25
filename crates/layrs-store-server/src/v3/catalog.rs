@@ -278,20 +278,16 @@ impl PgRootedFetchResolver {
         };
         let mut checks = vec![check.clone()];
         checks.extend(claims.iter().map(|claim| {
-            check.at(match claim {
-                FetchClaim::Object {
-                    repo_path: Some(repo_path),
-                    ..
-                }
-                | FetchClaim::File { repo_path, .. } => AuthorizationTarget::Path {
+            check.at(match (claim, claim.content_path()) {
+                (_, Some(repo_path)) => AuthorizationTarget::Path {
                     space_id: space_id.clone(),
                     repo_path: repo_path.clone(),
                 },
-                FetchClaim::Object { object, .. } => AuthorizationTarget::Object {
+                (FetchClaim::Object { object, .. }, None) => AuthorizationTarget::Object {
                     space_id: space_id.clone(),
                     object_id: object.object_id.clone(),
                 },
-                FetchClaim::AuthorizationSnapshot { .. } => space.clone(),
+                (_, None) => space.clone(),
             })
         }));
         let decisions = authorizer.authorize_all(&checks).await?;
@@ -314,10 +310,7 @@ impl PgRootedFetchResolver {
                     authorizer.authorize(&check).await?.allowed
                 }
                 _ if !general.allowed => false,
-                FetchClaim::File { .. }
-                | FetchClaim::Object {
-                    repo_path: Some(_), ..
-                } if general.content_restricted => {
+                _ if general.content_restricted && claim.content_path().is_some() => {
                     match self.restricted_target(space_id, claim).await? {
                         Some(target) => {
                             check.target = target;

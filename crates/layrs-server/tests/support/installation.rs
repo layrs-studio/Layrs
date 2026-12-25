@@ -108,6 +108,23 @@ async fn execute(pool: &PgPool, statement: String) {
     pool.execute(statement.as_str()).await.unwrap();
 }
 
+/// Rows of `tables` read so far, once every connection of `pool` has reported
+/// its own.
+pub async fn rows_read(pool: &PgPool, tables: &[&str]) -> i64 {
+    let connections = (0..pool.options().get_max_connections()).map(|_| pool.acquire());
+    for mut connection in futures_util::future::try_join_all(connections)
+        .await
+        .unwrap()
+    {
+        let report = "SELECT pg_stat_force_next_flush()";
+        connection.execute(report).await.unwrap();
+    }
+    let read = "SELECT sum(seq_tup_read+coalesce(idx_tup_fetch,0))::BIGINT \
+        FROM pg_stat_user_tables WHERE relname=ANY($1)";
+    let read = sqlx::query_scalar(read).bind(tables);
+    read.fetch_one(pool).await.unwrap()
+}
+
 /// Every variable a server needs; `extra` replaces or completes them.
 pub fn variables(name: &str, root: &Path, extra: &[(&str, &str)]) -> BTreeMap<String, String> {
     let mut variables = BTreeMap::from([

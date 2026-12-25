@@ -33,12 +33,22 @@ macro_rules! walk {
     };
 }
 
+/// The targets a walk reaches. Each one is looked up in the rows walked so far
+/// (`OFFSET 0`, again, keeps this from being a join): the walk goes no further
+/// than the last target found.
+macro_rules! found {
+    () => {
+        r#"SELECT target FROM UNNEST($3::TEXT[]) wanted(target)
+        WHERE EXISTS (SELECT 1 FROM reachable WHERE object_id=target OFFSET 0)"#
+    };
+}
+
 /// Steps, their root Trees and the products between them.
 const HISTORY: &str = concat!(
     walk!(
         "SELECT parent_step_id,parent.repo_path FROM step_parents WHERE step_id=parent.object_id"
     ),
-    "SELECT DISTINCT object_id FROM reachable WHERE object_id=ANY($3)"
+    found!()
 );
 
 /// The history and all content below it.
@@ -52,7 +62,7 @@ const CONTENT: &str = concat!(
                 ) m ON TRUE
                 WHERE e.source_object_id=parent.object_id"#
     ),
-    "SELECT DISTINCT object_id FROM reachable WHERE object_id=ANY($3)"
+    found!()
 );
 
 /// The targets found anywhere below the root, through the whole Step history.
