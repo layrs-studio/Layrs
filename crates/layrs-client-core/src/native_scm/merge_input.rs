@@ -4,7 +4,9 @@ use layrs_core::scm::*;
 use layrs_graph::scm::Ancestry;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::NativeScmReader;
-use layrs_weave::graph_merge::{GraphMergeLimits, MergeFileSource, MergeObjects, PlannedConflict};
+use layrs_weave::graph_merge::{
+    GraphMergeLimits, MergeFileSource, MergeObjects, PlannedConflict, RenameMerge,
+};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// The most entries of input Trees a merge loads: four whole checkouts.
@@ -311,14 +313,12 @@ impl Loader<'_> {
         for symlink in names.symlinks {
             self.target(&TreeEntryTarget::symlink(symlink), depth + 1)?;
         }
-        if conflict.is_multi_placement() {
-            let sides = conflict.document()["sides"].as_array();
-            let sides = sides.expect("validated terms").iter();
-            let sides = sides
-                .map(|term| StepId::parse(term["provenance"]["stepId"].as_str().unwrap()))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            self.merge_bases(&sides)?;
-            names.origins.into_iter().for_each(|step| self.root(step));
+        for merge in RenameMerge::of([&conflict]) {
+            self.merge_bases(merge.sides())?;
+            names
+                .origins
+                .iter()
+                .for_each(|step| self.root(step.clone()));
         }
         Ok(())
     }

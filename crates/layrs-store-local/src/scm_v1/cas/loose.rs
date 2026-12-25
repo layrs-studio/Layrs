@@ -65,8 +65,9 @@ impl NativeCas {
     }
 
     /// Whether `object` was published already: its file is then verified and
-    /// taken, without staging; a damaged one is not. Its directory is synced with the batch, as the
-    /// process that published it may have died before it did.
+    /// taken, without staging; a damaged one is not. Its directory is synced
+    /// with the batch, as the process that published it may have died before it
+    /// did.
     fn take_published(&self, object: &Validated) -> CasResult<bool> {
         let (shard, name) = object_shard(&object.object_id)?;
         let mut path = self.objects_dir.clone();

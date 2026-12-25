@@ -89,3 +89,5 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   precheck, reuse prepared files between retries, add fault points.
 - One index per Worktree instead of the change index and the status view.
 - Incremental Room capture, only with an observer proven complete.
+- A dropped Room keeps its Layer: `room new` takes 0.1 s on a new project and
+  0.4 s after 350 Rooms.
