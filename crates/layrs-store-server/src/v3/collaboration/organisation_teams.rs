@@ -184,7 +184,7 @@ impl PgCollaborationStore {
     ) -> V3StoreResult<(SpaceAuthority, ObjectId)> {
         let (role, members) = grant;
         let authority = self.current_authority(space).await?;
-        let row = sqlx::query("SELECT workspace_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR UPDATE")
+        let row = sqlx::query("SELECT workspace_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR NO KEY UPDATE")
             .bind(space.as_str()).fetch_optional(&mut **tx).await?.ok_or(V3StoreError::InvalidCapability)?;
         if row.get::<String, _>("workspace_id") != workspace {
             return Err(V3StoreError::InvalidCapability);
@@ -463,7 +463,7 @@ impl PgCollaborationStore {
             self.validate_directory_members(&mut tx, &workspace, &team.member_principal_ids)
                 .await?;
         }
-        let row=sqlx::query("SELECT workspace_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR UPDATE").bind(space.as_str()).fetch_one(&mut *tx).await?;
+        let row=sqlx::query("SELECT workspace_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR NO KEY UPDATE").bind(space.as_str()).fetch_one(&mut *tx).await?;
         if row.get::<String, _>("workspace_id") != workspace {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }

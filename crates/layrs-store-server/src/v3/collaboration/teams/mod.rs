@@ -216,7 +216,7 @@ async fn lock_administered_space(
     principal: &PrincipalContext,
     authority: &SpaceAuthority,
 ) -> V3StoreResult<()> {
-    let current = sqlx::query("SELECT s.current_policy_set_id,s.authorization_epoch,s.created_by_principal_id,m.role FROM spaces s JOIN workspace_memberships m ON m.workspace_id=s.workspace_id AND m.principal_id=$2 WHERE s.space_id=$1 FOR UPDATE OF s")
+    let current = sqlx::query("SELECT s.current_policy_set_id,s.authorization_epoch,s.created_by_principal_id,m.role FROM spaces s JOIN workspace_memberships m ON m.workspace_id=s.workspace_id AND m.principal_id=$2 WHERE s.space_id=$1 FOR NO KEY UPDATE OF s")
         .bind(authority.space_id.as_str()).bind(principal.principal_id.as_str()).fetch_one(&mut **tx).await?;
     if !super::super::space_access::administers_workspace(current.get("role"))
         && current.get::<&str, _>("created_by_principal_id") != principal.principal_id.as_str()

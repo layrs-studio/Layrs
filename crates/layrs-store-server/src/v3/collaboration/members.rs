@@ -109,7 +109,7 @@ impl PgCollaborationStore {
         }
         super::super::transaction_store::lock_identity(&mut tx, principal, space).await?;
         sqlx::query("SELECT m.principal_id FROM workspace_memberships m JOIN spaces s USING(workspace_id) WHERE s.space_id=$1 AND m.principal_id=$2 FOR UPDATE OF m").bind(space.as_str()).bind(request.principal_id.as_str()).fetch_optional(&mut *tx).await?;
-        let row=sqlx::query("SELECT workspace_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR UPDATE").bind(space.as_str()).fetch_one(&mut *tx).await?;
+        let row=sqlx::query("SELECT workspace_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR NO KEY UPDATE").bind(space.as_str()).fetch_one(&mut *tx).await?;
         authority.recheck(&row)?;
         let workspace: String = row.get("workspace_id");
         if !super::super::space_access::workspace_administrator(&mut *tx, principal, space).await? {

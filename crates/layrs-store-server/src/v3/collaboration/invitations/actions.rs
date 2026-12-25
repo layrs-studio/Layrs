@@ -72,7 +72,7 @@ impl PgCollaborationStore {
             super::super::super::contexts::require_visible_space(&mut tx, principal, &space)
                 .await?;
             self.lock_invitation_principal(&mut tx, principal).await?;
-            sqlx::query("SELECT space_id FROM spaces WHERE space_id=$1 FOR UPDATE")
+            sqlx::query("SELECT space_id FROM spaces WHERE space_id=$1 FOR NO KEY UPDATE")
                 .bind(space.as_str())
                 .fetch_one(&mut *tx)
                 .await?;
