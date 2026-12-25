@@ -1,12 +1,12 @@
 //! Bounded immutable Layer/Marker/Release admission. Layer revisions, Proofs and
 //! policy changes have separate protocols and cannot be smuggled through here.
 mod weave;
+use super::space_steps::SpaceSteps;
 use super::transaction_plan::reject;
 use super::*;
 use bytes::Bytes;
 use futures_util::stream;
 use layrs_core::scm::{ObjectId, SpaceId, Step, StepId};
-use layrs_graph::scm::StepDag;
 use layrs_sync::v3::*;
 use sqlx::{Postgres, Row, Transaction};
 use std::collections::BTreeMap;
@@ -77,9 +77,7 @@ pub(crate) async fn prepare_products(
     repository: &PgV3Repository,
     space: &SpaceId,
     products: &[ProductEnvelope],
-    graph: &StepDag,
-    new_steps: &std::collections::BTreeSet<StepId>,
-    steps: &BTreeMap<StepId, Step>,
+    steps: &mut SpaceSteps,
 ) -> V3StoreResult<Result<Vec<PreparedProduct>, Rejection>> {
     let mut prepared = Vec::new();
     let mut overlay = BTreeMap::<String, ObjectId>::new();
@@ -106,12 +104,7 @@ pub(crate) async fn prepare_products(
                 "Product identity or exact dependency projection is invalid",
             )));
         }
-        if product
-            .dependencies()
-            .0
-            .iter()
-            .any(|step| !graph.contains(step))
-        {
+        if !steps.has(product.dependencies().0).await? {
             return Ok(Err(reject(
                 RejectionCode::MissingParent,
                 "Product Step dependency is unavailable in this Space",
@@ -123,15 +116,12 @@ pub(crate) async fn prepare_products(
                 "SELECT EXISTS(SELECT 1 FROM products WHERE space_id=$1 AND logical_id=$2 AND product_object_id=$3)",
             ).bind(space.as_str()).bind(product.logical_id()).bind(product.object_id().as_str())
                 .fetch_one(repository.pool()).await?;
-            let result = steps
-                .get(&record.result_step_id)
-                .ok_or(V3StoreError::NotFound)?;
+            let result = steps.get(&record.result_step_id).await?;
             let closure = super::closure::verify_tree_closure(
                 repository,
                 space,
                 vec![ObjectId::parse(result.root_tree_id().as_str()).expect("typed Tree ID")],
                 steps,
-                new_steps,
             )
             .await?;
             if closure.conflicts.iter().cloned().collect::<Vec<_>>() != record.conflict_ids
@@ -159,20 +149,6 @@ pub(crate) async fn prepare_products(
                 Err(error) => return Err(error),
             }
             closure_availability.extend(closure.objects.into_keys());
-            for heads in [&record.source_heads, &record.target_heads_before] {
-                for (i, head) in heads.iter().enumerate() {
-                    for other in heads.iter().skip(i + 1) {
-                        if graph.is_ancestor(head, other).unwrap_or(true)
-                            || graph.is_ancestor(other, head).unwrap_or(true)
-                        {
-                            return Ok(Err(reject(
-                                RejectionCode::ImmutableObjectMismatch,
-                                "Weave head set is not an antichain",
-                            )));
-                        }
-                    }
-                }
-            }
             let parents: std::collections::BTreeSet<_> = record
                 .source_heads
                 .iter()
@@ -180,6 +156,15 @@ pub(crate) async fn prepare_products(
                 .cloned()
                 .collect();
             let parents: Vec<_> = parents.into_iter().collect();
+            let ancestry = steps.ancestry(&parents).await?;
+            for heads in [&record.source_heads, &record.target_heads_before] {
+                if (heads.iter()).any(|a| heads.iter().any(|b| ancestry.precedes(a, b))) {
+                    return Ok(Err(reject(
+                        RejectionCode::ImmutableObjectMismatch,
+                        "Weave head set is not an antichain",
+                    )));
+                }
+            }
             let bases: Option<Vec<_>> = record
                 .merge_bases
                 .iter()
@@ -189,8 +174,8 @@ pub(crate) async fn prepare_products(
                 })
                 .collect();
             if layrs_store::scm::CanonicalProduct::from_envelope(product.clone()).is_err()
-                || graph.parents(&record.result_step_id).ok() != Some(parents.clone())
-                || graph.merge_bases(&parents).ok() != bases
+                || steps.get(&record.result_step_id).await?.parent_step_ids() != parents
+                || Some(steps.merge_bases(&parents).await?) != bases
             {
                 return Ok(Err(reject(
                     RejectionCode::ImmutableObjectMismatch,
@@ -222,7 +207,7 @@ pub(crate) async fn prepare_products(
             availability.push(product.object_id().clone());
         }
         for step in product.dependencies().0 {
-            if !new_steps.contains(step) {
+            if !steps.is_new(step) {
                 let id = ObjectId::parse(step.as_str()).expect("typed Step ID");
                 let descriptor = load_space_descriptor(repository.pool(), space, &id).await?;
                 let bytes =

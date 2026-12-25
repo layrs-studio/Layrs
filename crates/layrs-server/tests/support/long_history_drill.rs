@@ -49,6 +49,10 @@ fn planned(database: &PgPool, space: &SpaceId) -> (i64, i64) {
         .unwrap()
 }
 
+fn read(database: &PgPool, tables: &[&str]) -> i64 {
+    Handle::current().block_on(rows_read(database, tables))
+}
+
 pub fn run(
     remote: &NativeRemote,
     [database, owner]: [&PgPool; 2],
@@ -68,7 +72,10 @@ pub fn run(
     std::fs::create_dir(target).unwrap();
     let clone = remote.clone_into(target, &space, "Long history").unwrap();
     std::fs::write(source.join("file"), "last").unwrap();
+    let before = read(database, &["steps"]);
     applied(remote.publish(workspace, LayerMutationMode::Advance));
+    let steps = read(database, &["steps"]) - before;
+    assert!(steps < 32, "{steps} Steps read to add one");
     assert!(remote.receive(&clone).unwrap().materialized);
     assert_eq!(std::fs::read(target.join("file")).unwrap(), b"last");
     assert_eq!(
@@ -84,6 +91,32 @@ pub fn run(
         &clone,
         &target.with_extension("partial"),
     );
+    late_branch(remote, workspace, source, &clone, target);
+}
+
+/// Work that left the Layer a hundred Steps ago joins its present head: the
+/// server walks down to where it left.
+fn late_branch(
+    remote: &NativeRemote,
+    workspace: &NativeWorkspace,
+    source: &Path,
+    clone: &NativeWorkspace,
+    target: &Path,
+) {
+    for step in 0..100 {
+        std::fs::write(source.join("file"), format!("newer {step}")).unwrap();
+        workspace.capture().unwrap();
+    }
+    applied(remote.publish(workspace, LayerMutationMode::Advance));
+    std::fs::write(target.join("late"), "late").unwrap();
+    let receipt = applied(remote.publish(clone, LayerMutationMode::Integrate));
+    let mut heads = [workspace, clone].map(|workspace| {
+        let state = workspace.state().unwrap();
+        state.view.layer_heads()[0].step_ids()[0].clone()
+    });
+    heads.sort();
+    let view = receipt.view_result.as_ref().unwrap();
+    assert_eq!(view.layer_results[0].resulting_heads, heads);
 }
 
 /// Files of the last Step cost the folders above them, each asked for once:
@@ -102,15 +135,12 @@ fn partial_clone(
     // PostgreSQL would read the whole tables if it last saw them almost empty.
     let analyze = sqlx::query("ANALYZE canonical_object_edges, step_parents");
     Handle::current().block_on(analyze.execute(owner)).unwrap();
-    let read = || {
-        let tables = ["canonical_object_edges", "step_parents"];
-        Handle::current().block_on(rows_read(database, &tables))
-    };
-    let before = read();
+    let tables = ["canonical_object_edges", "step_parents"];
+    let before = read(database, &tables);
     remote
         .clone_projection_selected_into(target, space, &step, &guides.unwrap())
         .unwrap();
-    let read = read() - before;
+    let read = read(database, &tables) - before;
     for path in GUIDES {
         assert_eq!(std::fs::read_to_string(target.join(path)).unwrap(), path);
     }

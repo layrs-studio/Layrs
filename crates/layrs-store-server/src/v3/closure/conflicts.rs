@@ -76,7 +76,7 @@ pub(super) async fn verify_origins(
     repo: &PgV3Repository,
     space: &SpaceId,
     conflict: &PlannedConflict,
-    steps: &BTreeMap<StepId, Step>,
+    steps: &mut SpaceSteps,
 ) -> V3StoreResult<()> {
     let document = conflict.document();
     supported_pin(repo, space, document).await?;
@@ -96,7 +96,7 @@ pub(super) async fn verify_origins(
                     .expect("validated origin"),
             )
             .map_err(|_| V3StoreError::IdentityMismatch)?;
-            let step = steps.get(&step).ok_or(V3StoreError::NotFound)?;
+            let step = steps.get(&step).await?;
             let entry = entry_at(repo, space, step, path).await?;
             let value = match entry {
                 None => serde_json::json!({"kind":"absent"}),

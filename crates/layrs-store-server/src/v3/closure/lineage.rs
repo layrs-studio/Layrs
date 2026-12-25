@@ -9,7 +9,7 @@ pub(crate) async fn validate(
     repo: &PgV3Repository,
     space: &SpaceId,
     new_steps: &[Step],
-    steps: &BTreeMap<StepId, Step>,
+    steps: &mut SpaceSteps,
     products: &[ProductEnvelope],
     closure: &mut VerifiedClosure,
 ) -> V3StoreResult<()> {
@@ -82,7 +82,7 @@ pub(crate) async fn validate(
                 }
                 let mut inherited = false;
                 for parent in step.parent_step_ids() {
-                    let parent_step = steps.get(parent).ok_or(V3StoreError::NotFound)?;
+                    let parent_step = steps.get(parent).await?;
                     let Some(entry) = conflicts::entry_at(repo, space, parent_step, &path).await?
                     else {
                         continue;

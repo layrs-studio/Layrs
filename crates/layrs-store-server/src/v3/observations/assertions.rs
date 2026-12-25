@@ -1,7 +1,7 @@
 //! Client assertions are append-only statements by the authenticated account.
+use super::super::space_steps::SpaceSteps;
 use super::*;
 use layrs_sync::v3::{Rejection, RejectionCode, SyncTransactionRequest, client_observation_id};
-use std::collections::BTreeSet;
 
 const MAX_PRINCIPAL: i64 = 10_000;
 const MAX_SPACE: i64 = 100_000;
@@ -36,19 +36,18 @@ pub(crate) fn prepare(
         Ok(PreparedAssertion{observation:observation.clone(),canonical,existing:false})
     }).collect()
 }
-pub(crate) fn validate_steps(
+pub(crate) async fn validate_steps(
     assertions: &[PreparedAssertion],
-    known: &BTreeSet<StepId>,
-) -> Option<Rejection> {
-    assertions
-        .iter()
-        .any(|entry| !known.contains(entry.observation.step_id()))
-        .then(|| {
-            reject(
-                RejectionCode::MissingObject,
-                "observation Step is not admitted in this Space or batch",
-            )
-        })
+    steps: &mut SpaceSteps,
+) -> V3StoreResult<Option<Rejection>> {
+    let observed = assertions.iter().map(|entry| entry.observation.step_id());
+    let known = steps.has(observed).await?;
+    Ok((!known).then(|| {
+        reject(
+            RejectionCode::MissingObject,
+            "observation Step is not admitted in this Space or batch",
+        )
+    }))
 }
 
 /// Called under identity/Space locks before any accepted effects. Duplicate

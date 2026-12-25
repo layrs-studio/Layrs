@@ -4,7 +4,7 @@ mod renames;
 mod walk;
 use super::{
     PgV3Repository, V3StoreError, V3StoreResult, load_space_descriptor, load_space_descriptors,
-    read_canonical_object,
+    read_canonical_object, space_steps::SpaceSteps,
 };
 use futures_util::{StreamExt, stream, stream::BoxStream};
 use layrs_core::scm::{
@@ -215,8 +215,7 @@ pub(crate) async fn verify_tree_closure(
     repo: &PgV3Repository,
     space: &SpaceId,
     roots: Vec<ObjectId>,
-    known_steps: &BTreeMap<StepId, layrs_core::scm::Step>,
-    new_steps: &BTreeSet<StepId>,
+    steps: &mut SpaceSteps,
 ) -> V3StoreResult<VerifiedClosure> {
     let validation_roots = roots
         .iter()
@@ -224,13 +223,13 @@ pub(crate) async fn verify_tree_closure(
             layrs_core::scm::TreeId::parse(id.as_str()).map_err(|_| V3StoreError::IdentityMismatch)
         })
         .collect::<V3StoreResult<BTreeSet<_>>>()?;
-    let mut walk = walk::ClosureWalk::new(repo, space, roots, known_steps, new_steps);
+    let mut walk = walk::ClosureWalk::new(repo, space, roots, steps);
     walk.run().await?;
     renames::validate(
         repo,
         space,
         &mut walk.closure,
-        known_steps,
+        walk.steps,
         &validation_roots,
         &mut walk.canonical_bytes,
     )

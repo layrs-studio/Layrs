@@ -1,7 +1,8 @@
 //! Native transaction admission. Preparation performs CAS I/O outside the final
 //! transaction; the final transaction rechecks identity, membership and roots.
 use super::closure::{VerifiedClosure, insert_tree_edges, verify_tree_closure};
-use super::transaction_plan::{PlannedView, plan_view_with_decisions, reject};
+use super::space_steps::SpaceSteps;
+use super::transaction_plan::{PlannedView, ViewChange, reject};
 use super::{
     EventCursorCodec, PgBootstrapStore, PgCatalogStore, PgV3Repository, PreparedCasObject,
     PrincipalContext, V3StoreError, V3StoreResult, i64_from_u64,
@@ -9,7 +10,6 @@ use super::{
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use layrs_core::scm::{ObjectId, RepositoryView, Step, Timestamp};
-use layrs_graph::scm::StepDag;
 use layrs_sync::v3::*;
 use sqlx::{Postgres, Row, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
@@ -466,53 +466,34 @@ impl PgTransactionStore {
                 return Ok(prepared);
             }
         }
-        let rows: Vec<String> = sqlx::query_scalar("SELECT s.canonical_record_jcs FROM steps s JOIN space_steps ss ON ss.step_id=s.step_id WHERE ss.space_id=$1 LIMIT 100001")
-            .bind(request.space_id.as_str()).fetch_all(self.repository.pool()).await?;
-        if rows.len() > 100_000 {
-            return Err(V3StoreError::LimitExceeded {
-                resource: "Space graph",
-                limit: 100_000,
-            });
-        }
-        let mut known: Vec<Step> = rows
-            .into_iter()
-            .map(|s| serde_json::from_str(&s).map_err(json_error))
-            .collect::<V3StoreResult<_>>()?;
-        let known_ids: BTreeSet<_> = known.iter().map(|s| s.id().clone()).collect();
+        let mut steps =
+            SpaceSteps::with(self.repository.pool(), &request.space_id, &request.steps).await?;
         let new_steps: Vec<_> = request
             .steps
             .iter()
-            .filter(|s| !known_ids.contains(s.id()))
+            .filter(|step| steps.is_new(step.id()))
             .cloned()
             .collect();
-        known.extend(new_steps.iter().cloned());
-        if let Some(rejection) = super::observations::assertions::validate_steps(
-            &prepared.assertions,
-            &known.iter().map(|s| s.id().clone()).collect(),
-        ) {
+        if let Some(rejection) =
+            super::observations::assertions::validate_steps(&prepared.assertions, &mut steps)
+                .await?
+        {
             prepared.rejection = Some(rejection);
             return Ok(prepared);
         }
-        let graph = match StepDag::from_steps(&known) {
-            Ok(g) => g,
-            Err(_) => {
-                prepared.rejection = Some(reject(
-                    RejectionCode::MissingParent,
-                    "Step parent closure is not available in this Space",
-                ));
-                return Ok(prepared);
-            }
-        };
-        let known: BTreeMap<_, _> = known.into_iter().map(|s| (s.id().clone(), s)).collect();
-        let new_ids: BTreeSet<_> = new_steps.iter().map(|s| s.id().clone()).collect();
+        if !steps.has_parents_of_new() {
+            prepared.rejection = Some(reject(
+                RejectionCode::MissingParent,
+                "Step parent closure is not available in this Space",
+            ));
+            return Ok(prepared);
+        }
         let roots = request
             .steps
             .iter()
             .map(|s| ObjectId::parse(s.root_tree_id().as_str()).expect("typed TreeId"))
             .collect();
-        match verify_tree_closure(&self.repository, &request.space_id, roots, &known, &new_ids)
-            .await
-        {
+        match verify_tree_closure(&self.repository, &request.space_id, roots, &mut steps).await {
             Ok(closure) => prepared.closure = Some(closure),
             Err(V3StoreError::NotFound) => {
                 prepared.rejection = Some(reject(
@@ -563,9 +544,7 @@ impl PgTransactionStore {
             &self.repository,
             &request.space_id,
             &products,
-            &graph,
-            &new_ids,
-            &known,
+            &mut steps,
         )
         .await
         {
@@ -587,7 +566,7 @@ impl PgTransactionStore {
             &self.repository,
             &request.space_id,
             &new_steps,
-            &known,
+            &mut steps,
             &products,
             prepared.closure.as_mut().expect("verified closure"),
         )
@@ -634,15 +613,20 @@ impl PgTransactionStore {
                     }
                 })
                 .collect();
-            let planned = match plan_view_with_decisions(
-                &graph,
-                &current,
-                prepared.authority.repository_view_generation,
-                &expected,
-                &proposed,
+            let change = ViewChange {
+                current: &current,
+                generation: prepared.authority.repository_view_generation,
+                expected: &expected,
+                proposed: &proposed,
                 mutation,
-                &decisions,
-            ) {
+            };
+            let mut histories = BTreeMap::new();
+            for (layer, heads) in change.related_heads() {
+                if steps.has(&heads).await? {
+                    histories.insert(layer, steps.ancestry(&heads).await?);
+                }
+            }
+            let planned = match change.plan(&histories, &decisions) {
                 Ok(p) => p,
                 Err(r) => {
                     prepared.rejection = Some(r);

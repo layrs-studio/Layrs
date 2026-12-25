@@ -1,7 +1,7 @@
 //! Reproduce exact rename policy from authorized immutable source Trees.
 //! Shape/hash validation alone never permits a coupled placement reference.
 use super::*;
-use layrs_core::scm::{Step, TreeId};
+use layrs_core::scm::TreeId;
 use layrs_weave::graph_merge::{GraphMergeLimits, MergeObjects, validate_conflict_layout};
 
 pub(super) fn matches_receipt(
@@ -9,14 +9,6 @@ pub(super) fn matches_receipt(
     record: &layrs_sync::v3::WeaveReceiptRecord,
 ) -> bool {
     use layrs_sync::v3::MergeBase;
-    let origins = |role: &str| {
-        conflict.document()[role]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["provenance"]["stepId"].as_str().unwrap())
-            .collect::<BTreeSet<_>>()
-    };
     let sides = record
         .source_heads
         .iter()
@@ -31,16 +23,27 @@ pub(super) fn matches_receipt(
             _ => None,
         })
         .collect::<BTreeSet<_>>();
-    origins("sides") == sides
-        && origins("bases") == bases
+    origins(conflict, "sides") == sides
+        && origins(conflict, "bases") == bases
         && bases.len() == record.merge_bases.len()
+}
+
+/// The Steps that the terms of one role come from.
+fn origins<'a>(
+    conflict: &'a layrs_weave::graph_merge::PlannedConflict,
+    role: &str,
+) -> BTreeSet<&'a str> {
+    let terms = conflict.document()[role].as_array().unwrap().iter();
+    terms
+        .map(|term| term["provenance"]["stepId"].as_str().unwrap())
+        .collect()
 }
 
 pub(super) async fn validate(
     repo: &PgV3Repository,
     space: &SpaceId,
     closure: &mut VerifiedClosure,
-    steps: &BTreeMap<StepId, Step>,
+    steps: &mut SpaceSteps,
     roots: &BTreeSet<TreeId>,
     byte_budget: &mut u64,
 ) -> V3StoreResult<()> {
@@ -52,13 +55,7 @@ pub(super) async fn validate(
         return Ok(());
     }
     let limits = GraphMergeLimits::default();
-    if steps.len() > limits.max_steps {
-        return Err(V3StoreError::InvalidDescriptor(
-            "rename source Step budget".into(),
-        ));
-    }
     let mut objects = MergeObjects {
-        steps: steps.clone(),
         trees: closure
             .trees
             .iter()
@@ -76,16 +73,16 @@ pub(super) async fn validate(
         for id in conflict.document()["originStepIds"].as_array().unwrap() {
             let id =
                 StepId::parse(id.as_str().unwrap()).map_err(|_| V3StoreError::IdentityMismatch)?;
-            pending.push((
-                steps
-                    .get(&id)
-                    .ok_or(V3StoreError::NotFound)?
-                    .root_tree_id()
-                    .clone(),
-                0usize,
-            ));
+            pending.push((steps.get(&id).await?.root_tree_id().clone(), 0usize));
         }
+        // The merge library finds the bases of the sides again.
+        let sides = origins(conflict, "sides").into_iter().map(StepId::parse);
+        let sides: Vec<_> = sides
+            .collect::<Result<_, _>>()
+            .map_err(|_| V3StoreError::IdentityMismatch)?;
+        steps.merge_bases(&sides).await?;
     }
+    objects.steps = steps.read().clone();
     let mut seen = BTreeSet::new();
     let mut paths = 0usize;
     while let Some((id, depth)) = pending.pop() {

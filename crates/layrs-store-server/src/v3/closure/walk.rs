@@ -10,8 +10,7 @@ const MAX_OBJECTS: usize = 100_000;
 pub(super) struct ClosureWalk<'a> {
     repo: &'a PgV3Repository,
     space: &'a SpaceId,
-    known_steps: &'a BTreeMap<StepId, Step>,
-    new_steps: &'a BTreeSet<StepId>,
+    pub(super) steps: &'a mut SpaceSteps,
     pub(super) closure: VerifiedClosure,
     /// Objects named by those read, not read yet.
     pending: BTreeSet<(ObjectId, ObjectKind)>,
@@ -30,14 +29,12 @@ impl<'a> ClosureWalk<'a> {
         repo: &'a PgV3Repository,
         space: &'a SpaceId,
         roots: Vec<ObjectId>,
-        known_steps: &'a BTreeMap<StepId, Step>,
-        new_steps: &'a BTreeSet<StepId>,
+        steps: &'a mut SpaceSteps,
     ) -> Self {
         Self {
             repo,
             space,
-            known_steps,
-            new_steps,
+            steps,
             closure: VerifiedClosure {
                 objects: BTreeMap::new(),
                 trees: vec![],
@@ -150,7 +147,7 @@ impl<'a> ClosureWalk<'a> {
 
     async fn enter_conflict(&mut self, id: ObjectId, bytes: &[u8]) -> V3StoreResult<()> {
         let conflict = PlannedConflict::from_canonical_bytes(bytes).map_err(corrupt)?;
-        conflicts::verify_origins(self.repo, self.space, &conflict, self.known_steps).await?;
+        conflicts::verify_origins(self.repo, self.space, &conflict, self.steps).await?;
         self.payload_ids
             .extend(conflicts::required_files(&conflict)?);
         let document = conflict.document();
@@ -201,13 +198,10 @@ impl<'a> ClosureWalk<'a> {
         Ok(())
     }
 
-    /// A Step a Conflict comes from: known, and in this Space already unless
-    /// the transaction brings it.
+    /// A Step a Conflict comes from: of this Space, or brought to it.
     async fn enter_origin(&mut self, step: &StepId) -> V3StoreResult<()> {
-        if !self.known_steps.contains_key(step) {
-            return Err(V3StoreError::NotFound);
-        }
-        if self.new_steps.contains(step) {
+        self.steps.get(step).await?;
+        if self.steps.is_new(step) {
             return Ok(());
         }
         let origin = ObjectId::parse(step.as_str()).expect("typed Step ID");

@@ -29,7 +29,7 @@ pub(super) async fn validate(
     repo: &PgV3Repository,
     record: &WeaveReceiptRecord,
     closure: &VerifiedClosure,
-    steps: &BTreeMap<StepId, Step>,
+    steps: &mut SpaceSteps,
     previously_admitted: bool,
 ) -> V3StoreResult<()> {
     let profile = &record.determinism_profile;
@@ -154,7 +154,7 @@ pub(super) async fn validate(
             ("side", heads.iter().cloned().collect()),
         ] {
             for (index, id) in origins.iter().enumerate() {
-                let step = steps.get(id).ok_or(V3StoreError::NotFound)?;
+                let step = steps.get(id).await?;
                 let entry = entry_at(repo, &record.space_id, step, execution.path.as_str()).await?;
                 let term_id = term_id(kind, id, execution.path.as_str(), entry.as_ref())?;
                 expected_roles.push(TermRole {
@@ -173,9 +173,7 @@ pub(super) async fn validate(
         if expected_roles != execution.term_roles {
             return Err(invalid());
         }
-        let result = steps
-            .get(&record.result_step_id)
-            .ok_or(V3StoreError::NotFound)?;
+        let result = steps.get(&record.result_step_id).await?;
         let result_entry =
             entry_at(repo, &record.space_id, result, execution.path.as_str()).await?;
         if let Some(id) = execution.conflict_id.as_ref() {
