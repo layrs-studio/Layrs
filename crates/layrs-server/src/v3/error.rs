@@ -93,6 +93,14 @@ impl V3HttpError {
         Self::new(StatusCode::NOT_FOUND, "not_found", "route not found")
     }
 
+    pub const fn transaction_unknown() -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "transaction_unknown",
+            "transaction is neither running nor finished",
+        )
+    }
+
     pub const fn method_not_allowed() -> Self {
         Self::new(
             StatusCode::METHOD_NOT_ALLOWED,

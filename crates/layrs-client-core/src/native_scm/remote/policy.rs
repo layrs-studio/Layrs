@@ -302,17 +302,8 @@ impl NativeRemote {
             // cannot prevent recovery of a committed-but-unacknowledged request.
             save_intent(workspace, preview, true)?;
         }
-        let receipt: SyncTransactionReceipt = self.post(
-            &format!("v3/spaces/{}/transactions", preview.space_id),
-            &preview.request,
-        )?;
-        receipt.validate_v3().map_err(|_| invalid())?;
-        if receipt.principal_id != preview.principal_id
-            || receipt.space_id != preview.space_id
-            || receipt.client_id != preview.request.client_id
-            || receipt.idempotency_key != preview.request.idempotency_key
-            || receipt.request_digest != preview.request.request_digest
-        {
+        let receipt = self.transact(&preview.request)?;
+        if receipt.principal_id != preview.principal_id {
             return Err(invalid());
         }
         if receipt.status == ReceiptStatus::Applied {

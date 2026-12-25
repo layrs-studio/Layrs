@@ -14,6 +14,8 @@ const ACTIVE: u8 = 0;
 const CANCELLED: u8 = 1;
 const COMMITTING: u8 = 2;
 const FINISHED: u8 = 3;
+/// Committing, for a user who no longer waits for the outcome.
+const ABANDONED: u8 = 4;
 
 #[derive(Clone, Default)]
 pub struct NativeTransferControl(Arc<AtomicU8>);
@@ -30,14 +32,22 @@ impl NativeTransferControl {
         Self::default()
     }
     pub fn request_cancel(&self) -> NativeTransferCancelStatus {
-        match self
-            .0
-            .compare_exchange(ACTIVE, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => NativeTransferCancelStatus::CancelRequested,
+        let before =
+            self.0
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| match state {
+                    ACTIVE => Some(CANCELLED),
+                    COMMITTING => Some(ABANDONED),
+                    _ => None,
+                });
+        match before {
+            Ok(ACTIVE) => NativeTransferCancelStatus::CancelRequested,
             Err(CANCELLED) => NativeTransferCancelStatus::AlreadyRequested,
-            Err(_) => NativeTransferCancelStatus::TooLate,
+            _ => NativeTransferCancelStatus::TooLate,
         }
+    }
+    /// A cancellation came too late: the commit may still be waited for.
+    pub(super) fn is_abandoned(&self) -> bool {
+        self.0.load(Ordering::Acquire) == ABANDONED
     }
     pub(super) fn check(&self) -> RemoteResult<()> {
         if self.0.load(Ordering::Acquire) == CANCELLED {

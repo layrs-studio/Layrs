@@ -10,7 +10,7 @@ use layrs_core::scm::SpaceId;
 use layrs_sync::v3::{
     FetchPlanRequest, FetchPlanResponse, ObjectPlanRequest, ObjectPlanResponse, PrincipalId,
     SpaceBootstrap, SpaceEventPage, SpaceEventPageRequest, SyncTransactionReceipt,
-    SyncTransactionRequest, ValidateV3,
+    SyncTransactionRequest, TransactionReference, ValidateV3,
 };
 use std::sync::{
     Arc, Mutex,
@@ -42,6 +42,9 @@ struct MockFacade {
     upload_length_override: Mutex<Option<u64>>,
     download_mode: AtomicU8,
     transaction_calls: AtomicUsize,
+    /// Holds each transaction until the test lets it end.
+    transactions_end: Option<tokio::sync::Semaphore>,
+    finished_transaction: Mutex<Option<StoredTransactionReceipt>>,
     last_receipt_jcs: Mutex<Vec<u8>>,
     mismatch_object_plan_principal: AtomicBool,
 }
@@ -103,6 +106,9 @@ impl V3Facade for MockFacade {
         request: SyncTransactionRequest,
     ) -> Result<StoredTransactionReceipt, V3ServiceError> {
         self.transaction_calls.fetch_add(1, Ordering::AcqRel);
+        if let Some(end) = &self.transactions_end {
+            let _ = end.acquire().await.map_err(|_| V3ServiceError::Internal)?;
+        }
         let mut receipt: SyncTransactionReceipt =
             serde_json::from_str(RECEIPT).map_err(|_| V3ServiceError::Internal)?;
         receipt.space_id = request.space_id;
@@ -114,7 +120,17 @@ impl V3Facade for MockFacade {
             .last_receipt_jcs
             .lock()
             .map_err(|_| V3ServiceError::Internal)? = canonical.clone();
-        StoredTransactionReceipt::new(receipt, Bytes::from(canonical))
+        let stored = StoredTransactionReceipt::new(receipt, Bytes::from(canonical))?;
+        *self.finished_transaction.lock().unwrap() = Some(stored.clone());
+        Ok(stored)
+    }
+
+    async fn transaction_receipt(
+        &self,
+        _principal: &AuthenticatedPrincipal,
+        _transaction: &TransactionReference,
+    ) -> Result<Option<StoredTransactionReceipt>, V3ServiceError> {
+        Ok(self.finished_transaction.lock().unwrap().clone())
     }
 
     async fn events(
@@ -498,6 +514,51 @@ async fn semantic_transaction_reaches_engine_and_returns_exact_stored_jcs() {
         expected.len()
     );
     assert_eq!(response_body(response).await.as_ref(), expected.as_slice());
+}
+
+#[tokio::test]
+async fn a_transaction_outlives_its_connection_and_a_retry_joins_it() {
+    let facade = Arc::new(MockFacade {
+        transactions_end: Some(tokio::sync::Semaphore::new(0)),
+        ..MockFacade::default()
+    });
+    let app = test_router(facade.clone(), V3HttpLimits::default());
+    let transaction = transaction_request();
+    let send = |path: &str, body: Vec<u8>, wait: Option<&str>| {
+        let mut request = json_request("POST", path, body);
+        if let Some(wait) = wait {
+            request
+                .headers_mut()
+                .insert("prefer", wait.parse().unwrap());
+        }
+        app.clone().oneshot(request)
+    };
+    let path = "/v3/spaces/space:demo/transactions";
+    let body = serde_json::to_vec(&transaction).unwrap();
+    let reference = serde_json::to_vec(&TransactionReference::from(&transaction)).unwrap();
+    let receipt_path = format!("{path}/receipt");
+
+    let unknown = send(&receipt_path, reference.clone(), None).await.unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+    // A client without the preference hangs up while the server works.
+    let hang_up = std::time::Duration::from_millis(20);
+    let abandoned = tokio::time::timeout(hang_up, send(path, body.clone(), None)).await;
+    assert!(abandoned.is_err());
+    let retry = send(path, body, Some("respond-async, wait=0")).await;
+    assert_eq!(retry.unwrap().status(), StatusCode::ACCEPTED);
+    let running = send(&receipt_path, reference.clone(), Some("wait=0")).await;
+    assert_eq!(running.unwrap().status(), StatusCode::ACCEPTED);
+
+    facade.transactions_end.as_ref().unwrap().add_permits(1);
+    let joined = send(&receipt_path, reference.clone(), Some("wait=30")).await;
+    let joined = joined.unwrap();
+    assert_eq!(joined.status(), StatusCode::OK);
+    let expected = facade.last_receipt_jcs.lock().unwrap().clone();
+    assert_eq!(response_body(joined).await.as_ref(), expected.as_slice());
+    let finished = send(&receipt_path, reference, None).await.unwrap();
+    assert_eq!(finished.status(), StatusCode::OK);
+    assert_eq!(facade.transaction_calls.load(Ordering::Acquire), 1);
 }
 
 #[tokio::test]

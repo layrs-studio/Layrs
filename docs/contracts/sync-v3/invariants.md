@@ -104,6 +104,17 @@ authorization, compare-and-swap behavior and replay.
     authenticated principal, request Space and authorization epoch. It is an
     event-consistency hint only: it never participates in RepositoryView or
     PolicyRoot compare-and-swap and cannot make an otherwise valid CAS stale.
+14c. A transaction the server has begun runs to its end even when the connection
+    that sent it closes. The same request, sent again by the same principal in
+    the meantime, joins it instead of beginning a second one. A client that sends
+    `Prefer: wait=N` (seconds; the server waits 30 at most) receives HTTP 202
+    `{"status":"running"}` when the transaction needs longer. Without that header
+    the only answers are the receipt or an error.
+14d. `POST /v3/spaces/{spaceId}/transactions/receipt` with exactly `spaceId`,
+    `clientId`, `idempotencyKey` and `requestDigest` asks for the receipt of a
+    transaction sent before, under the rules of 14 and 60b. It answers the stored
+    receipt, HTTP 202 as above, or HTTP 404 `transaction_unknown`: the server then
+    neither stores nor runs it, and the whole request may be sent again.
 
 ## 3. CAS catalog and upload planning
 

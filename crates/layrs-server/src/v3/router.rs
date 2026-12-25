@@ -53,6 +53,10 @@ pub fn router(state: V3HttpState) -> Router {
             "/v3/spaces/:space_id/transactions",
             post(endpoints::transact),
         )
+        .route(
+            "/v3/spaces/:space_id/transactions/receipt",
+            post(endpoints::transaction_receipt),
+        )
         .route("/v3/spaces/:space_id/events/page", post(endpoints::events))
         .route("/v3/transfers/uploads", put(endpoints::upload))
         .route("/v3/transfers/downloads", get(endpoints::download))

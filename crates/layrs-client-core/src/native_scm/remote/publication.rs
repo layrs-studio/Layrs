@@ -192,22 +192,7 @@ impl NativeRemote {
                 "retry the exact observation request before ordinary publication",
             ));
         }
-        let receipt: SyncTransactionReceipt = self.post(
-            &format!("v3/spaces/{}/transactions", binding.space_id),
-            request,
-        )?;
-        receipt
-            .validate_v3()
-            .map_err(|_| NativeRemoteError::Invalid("invalid transaction receipt"))?;
-        if receipt.space_id != request.space_id
-            || receipt.client_id != request.client_id
-            || receipt.request_digest != request.request_digest
-            || receipt.idempotency_key != request.idempotency_key
-        {
-            return Err(NativeRemoteError::Invalid(
-                "transaction receipt binding mismatch",
-            ));
-        }
+        let receipt = self.transact(request)?;
         if receipt.status == ReceiptStatus::Applied {
             // An Integrate may apply on a View this client never observed. Its
             // result cannot be rebuilt locally, so fetch the exact View named.

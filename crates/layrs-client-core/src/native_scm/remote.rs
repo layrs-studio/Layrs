@@ -789,6 +789,8 @@ mod policy;
 mod policy_journal;
 #[path = "remote/publication.rs"]
 mod publication;
+
+mod transaction;
 pub use policy::{
     NativeInlinePolicyRules, NativePolicyPreview, NativePolicyReplacement, NativePolicyRulesEntry,
     NativePolicyRulesSnapshot,

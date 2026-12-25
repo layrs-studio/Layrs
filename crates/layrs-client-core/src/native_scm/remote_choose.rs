@@ -164,20 +164,7 @@ impl NativeRemote {
                 "choose preview belongs to another account or origin",
             ));
         }
-        let receipt: SyncTransactionReceipt = self.post(
-            &format!("v3/spaces/{}/transactions", preview.space_id),
-            &preview.request,
-        )?;
-        receipt
-            .validate_v3()
-            .map_err(|_| invalid("invalid choose receipt"))?;
-        if receipt.space_id != preview.space_id
-            || receipt.client_id != preview.request.client_id
-            || receipt.request_digest != preview.request.request_digest
-            || receipt.idempotency_key != preview.request.idempotency_key
-        {
-            return Err(invalid("choose receipt request binding mismatch"));
-        }
+        let receipt = self.transact(&preview.request)?;
         if receipt.status == ReceiptStatus::Applied {
             let result = receipt
                 .view_result

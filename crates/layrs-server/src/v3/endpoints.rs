@@ -3,7 +3,7 @@ use axum::{
     body::Body,
     extract::{Path, Request, State},
     http::{
-        HeaderValue, StatusCode,
+        HeaderMap, HeaderValue, StatusCode,
         header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE},
     },
     response::{IntoResponse, Response},
@@ -11,19 +11,22 @@ use axum::{
 use futures_util::TryStreamExt;
 use layrs_sync::v3::{
     FetchPlanRequest, ObjectPlanRequest, SpaceEventPageRequest, SyncTransactionRequest,
+    TransactionReference,
 };
+
+use std::time::Duration;
 
 use super::{
     adapters::{
-        EventCorrelation, PlanCorrelation, TransactionCorrelation, parse_space_id,
-        validate_bootstrap_response, validate_event_response, validate_fetch_plan_response,
-        validate_object_plan_response, validate_transaction_response,
-        validate_transaction_transport, validate_wire_request,
+        EventCorrelation, PlanCorrelation, parse_space_id, validate_bootstrap_response,
+        validate_event_response, validate_fetch_plan_response, validate_object_plan_response,
+        validate_transaction_response, validate_transaction_transport, validate_wire_request,
     },
     auth::{bearer_token, capability_token},
     body::{limited_json, limited_upload_stream},
     error::V3HttpError,
     range::{RequestedRange, parse_range_header, resolve_range},
+    running::TransactionOutcome,
     state::{AuthenticatedPrincipal, DownloadResult, V3HttpState, V3ServiceError},
 };
 
@@ -390,14 +393,67 @@ pub async fn transact(
     request: Request,
 ) -> Result<Response, V3HttpError> {
     let principal = authenticate(&state, json_token(&request)?).await?;
+    let wait = preferred_wait(request.headers());
     let limit = state.limits().transaction_json_bytes;
     let body: SyncTransactionRequest = limited_json(request, limit).await?;
     validate_transaction_transport(&space, &body)?;
-    let correlation = TransactionCorrelation::from(&body);
-    let response = state.facade().transact(&principal, body).await?;
-    response.verify()?;
-    validate_transaction_response(&principal, &correlation, response.receipt())?;
-    let canonical_jcs = response.into_canonical_jcs();
+    let transaction = TransactionReference::from(&body);
+    let running = state
+        .transactions()
+        .start(state.facade().clone(), principal.clone(), body)?;
+    transaction_response(&principal, &transaction, running.outcome(wait).await)
+}
+
+pub async fn transaction_receipt(
+    State(state): State<V3HttpState>,
+    Path(space): Path<String>,
+    request: Request,
+) -> Result<Response, V3HttpError> {
+    let principal = authenticate(&state, json_token(&request)?).await?;
+    let wait = preferred_wait(request.headers());
+    let transaction: TransactionReference = limited_json(request, 4096).await?;
+    if parse_space_id(&space)? != transaction.space_id {
+        return Err(V3HttpError::invalid_request("space_id_mismatch"));
+    }
+    let outcome = match state.transactions().find(&principal, &transaction) {
+        Some(running) => running.outcome(wait).await,
+        None => {
+            let finished = state
+                .facade()
+                .transaction_receipt(&principal, &transaction)
+                .await?;
+            Some(Ok(finished.ok_or(V3HttpError::transaction_unknown())?))
+        }
+    };
+    transaction_response(&principal, &transaction, outcome)
+}
+
+/// `Prefer: wait=SECONDS` (RFC 7240): answer by then, finished or not. The
+/// answer to a client that does not ask is always the receipt.
+fn preferred_wait(headers: &HeaderMap) -> Option<Duration> {
+    const LONGEST: u64 = 30;
+    headers
+        .get_all("prefer")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .find_map(|preference| preference.trim().strip_prefix("wait=")?.parse().ok())
+        .map(|seconds: u64| Duration::from_secs(seconds.min(LONGEST)))
+}
+
+fn transaction_response(
+    principal: &AuthenticatedPrincipal,
+    transaction: &TransactionReference,
+    outcome: Option<TransactionOutcome>,
+) -> Result<Response, V3HttpError> {
+    let Some(outcome) = outcome else {
+        let running = Json(serde_json::json!({"status": "running"}));
+        return Ok((StatusCode::ACCEPTED, running).into_response());
+    };
+    let receipt = outcome?;
+    receipt.verify()?;
+    validate_transaction_response(principal, transaction, receipt.receipt())?;
+    let canonical_jcs = receipt.into_canonical_jcs();
     let length = canonical_jcs.len();
     let mut response = Response::new(Body::from(canonical_jcs));
     response

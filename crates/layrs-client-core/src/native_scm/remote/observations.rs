@@ -58,18 +58,8 @@ impl NativeRemote {
             binding.pending = Some(request.clone());
             save_binding(workspace, &binding)?;
         }
-        let receipt: SyncTransactionReceipt = self.post(
-            &format!("v3/spaces/{}/transactions", binding.space_id),
-            &request,
-        )?;
-        receipt
-            .validate_v3()
-            .map_err(|_| NativeRemoteError::Invalid("invalid observation receipt"))?;
+        let receipt = self.transact(&request)?;
         if receipt.principal_id != principal
-            || receipt.space_id != request.space_id
-            || receipt.client_id != request.client_id
-            || receipt.idempotency_key != request.idempotency_key
-            || receipt.request_digest != request.request_digest
             || (receipt.status == ReceiptStatus::Applied
                 && (receipt.accepted_observation_ids != [observation.id().clone()]
                     || !receipt.accepted_step_ids.is_empty()

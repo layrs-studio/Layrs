@@ -480,6 +480,21 @@ impl V3Facade for ProductionV3Facade {
             .map_err(map_transaction_error)?;
         StoredTransactionReceipt::new(receipt.receipt, Bytes::from(receipt.canonical_jcs))
     }
+    async fn transaction_receipt(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        transaction: &TransactionReference,
+    ) -> Result<Option<StoredTransactionReceipt>, V3ServiceError> {
+        let principal = self.principal(principal).await?;
+        store::PgTransactionStore::new(self.repository.clone(), self.cursors.clone())
+            .replay(&principal, transaction)
+            .await
+            .map_err(map_transaction_error)?
+            .map(|receipt| {
+                StoredTransactionReceipt::new(receipt.receipt, Bytes::from(receipt.canonical_jcs))
+            })
+            .transpose()
+    }
     async fn events(
         &self,
         principal: &AuthenticatedPrincipal,
