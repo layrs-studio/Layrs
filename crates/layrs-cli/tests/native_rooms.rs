@@ -639,6 +639,12 @@ fn an_interrupted_room_drop_finishes_again() {
     let mut retired: Vec<String> = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
     retired.push(worktree);
     fs::write(&registry, serde_json::to_vec(&retired).unwrap()).unwrap();
+    // A program at work in the folder goes on there: what it wrote is kept.
+    fs::write(aside.join("late.txt"), b"late").unwrap();
+    let refused = run(&project, &["room", "drop", "agent"], false).to_string();
+    assert!(refused.contains("late.txt"), "{refused}");
+    assert_eq!(fs::read(aside.join("late.txt")).unwrap(), b"late");
+    fs::remove_file(aside.join("late.txt")).unwrap();
     let resumed = run(&project, &["room", "drop", "agent"], true);
     assert_eq!(resumed["resumed"], true, "{resumed}");
     assert_eq!(listed(), 0);

@@ -437,6 +437,16 @@ fn own_base_step(workspace: &NativeWorkspace) -> Result<String, CliError> {
         .ok_or_else(|| CliError::runtime("folder has no base Step"))
 }
 
+/// The Step a Room's own Layer ends at: its last capture, once retired.
+fn layer_head(project: &NativeWorkspace, room: &RoomRecord) -> Result<String, CliError> {
+    let view = project.state().map_err(error)?.view;
+    let mut layers = view.layer_heads().iter();
+    match layers.find(|heads| heads.layer_id().as_str() == room.layer_id) {
+        Some(heads) if heads.step_ids().len() == 1 => Ok(heads.step_ids()[0].to_string()),
+        _ => Err(CliError::runtime("the Room's Layer has no single head")),
+    }
+}
+
 /// Sends a command to a virtual Room's VFS host, starting the host first
 /// (and recording its new ticket) if it is not running.
 #[cfg(windows)]
@@ -892,7 +902,7 @@ fn drop_room(
     full: bool,
     discard_ignored: bool,
 ) -> Result<Rendered, CliError> {
-    if let Some(finished) = finish_interrupted_drop(project, &room)? {
+    if let Some(finished) = finish_interrupted_drop(project, &room, discard_ignored)? {
         return Ok(finished);
     }
     // Whatever the folder holds is captured first: dropping never loses work
@@ -949,6 +959,7 @@ fn drop_room(
 fn finish_interrupted_drop(
     project: &NativeWorkspace,
     room: &RoomRecord,
+    discard_ignored: bool,
 ) -> Result<Option<Rendered>, CliError> {
     let missing = matches!(
         std::fs::symlink_metadata(&room.path),
@@ -965,9 +976,19 @@ fn finish_interrupted_drop(
         return Ok(None);
     }
     // The folder's work was verified and kept before the retirement. A physical
-    // Room's folder still set aside (that very folder, by its identity) is
-    // deleted, then the record, once the retirement is durable (its first sync
-    // may have failed).
+    // Room's folder still set aside (that very folder, by its identity) is read
+    // again, as a program at work in it goes on there, then deleted, then the
+    // record, once the retirement is durable (its first sync may have failed).
+    if let Some((aside, identity)) = &aside {
+        let head = layer_head(project, room)?;
+        refuse_to_lose(project, room, aside, identity, &head, discard_ignored).map_err(|e| {
+            CliError::runtime(format!(
+                "{} The folder is at {}: move out what you keep, and delete it to finish.",
+                e.message,
+                aside.display()
+            ))
+        })?;
+    }
     project.retire_worktree(worktree).map_err(error)?;
     let purging = match &aside {
         Some((aside, identity)) => purge_aside(aside, identity)?,
@@ -1438,15 +1459,9 @@ fn capture_before_drop(
                 ));
             }
             use layrs_client_core::native_scm::VfsHostCommand;
-            let mut value = host_request(cli, project, room, VfsHostCommand::CaptureVerifying {})?;
+            let value = host_request(cli, project, room, VfsHostCommand::CaptureVerifying {})?;
             // The host lists what `.layrsignore` kept out of its capture (its
-            // own metadata-only walk; no file is opened or hydrated). A host
-            // started by an older layrs does not: it is stopped (its work
-            // stays in the folder) and the capture asked of a new one.
-            if value.get("ignored").is_none() {
-                host_request(cli, project, room, VfsHostCommand::Stop {})?;
-                value = host_request(cli, project, room, VfsHostCommand::CaptureVerifying {})?;
-            }
+            // own metadata-only walk; no file is opened or hydrated).
             let ignored = value["ignored"]
                 .as_array()
                 .map(|ignored| {

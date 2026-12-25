@@ -91,3 +91,5 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Incremental Room capture, only with an observer proven complete.
 - A dropped Room keeps its Layer: `room new` takes 0.1 s on a new project and
   0.4 s after 350 Rooms.
+- `room drop` compares the folder with what the Store recorded, without reading
+  each block back: only `layrs doctor` finds a pack damaged after it was written.
