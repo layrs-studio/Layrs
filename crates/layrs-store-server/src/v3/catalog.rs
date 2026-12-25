@@ -34,12 +34,6 @@ pub enum CompleteUploadOutcome {
     AlreadyAdmitted,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CatalogInstallOutcome {
-    Installed,
-    AlreadyInstalled,
-}
-
 #[derive(Clone)]
 pub struct PgCatalogStore {
     repository: PgV3Repository,
@@ -54,59 +48,46 @@ impl PgCatalogStore {
         &self.repository
     }
 
-    /// Transaction-engine primitive: catalogues an already prepared CAS
-    /// object without granting Space reachability. The caller owns the SQL
-    /// transaction and may then insert typed projections before availability.
-    pub async fn install_prepared(
+    /// Catalogues prepared CAS objects and makes them available to `space`,
+    /// all or none. The caller owns the SQL transaction.
+    pub async fn install(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        prepared: &PreparedCasObject,
-    ) -> V3StoreResult<CatalogInstallOutcome> {
-        if prepared.store_id.is_empty() || prepared.storage_key.is_empty() {
+        space: &SpaceId,
+        prepared: &[&PreparedCasObject],
+    ) -> V3StoreResult<()> {
+        if prepared
+            .iter()
+            .any(|object| object.store_id.is_empty() || object.storage_key.is_empty())
+        {
             return Err(V3StoreError::InvalidDescriptor(
                 "CAS catalog binding is incomplete".into(),
             ));
         }
-        self.repository
-            .check_cas_budget(tx, None, std::slice::from_ref(&prepared.descriptor))
-            .await?;
-        let inserted = install_objects(tx, std::slice::from_ref(prepared)).await? == 1;
-        Ok(if inserted {
-            CatalogInstallOutcome::Installed
-        } else {
-            CatalogInstallOutcome::AlreadyInstalled
-        })
-    }
-
-    pub async fn make_available(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        space_id: &SpaceId,
-        object_id: &ObjectId,
-    ) -> V3StoreResult<bool> {
-        if self.repository.quotas().max_space_bytes.is_some()
-            || self.repository.quotas().max_space_objects.is_some()
-        {
-            let row = sqlx::query("SELECT object_id, object_kind, canonical_byte_length, encoded_byte_length, compression FROM canonical_objects WHERE object_id=$1")
-                .bind(object_id.as_str()).fetch_one(&mut **tx).await?;
-            let descriptor = super::plan_store::descriptor_from_row(&row)?;
+        let descriptors: Vec<_> = prepared.iter().map(|o| o.descriptor.clone()).collect();
+        for space in [None, Some(space)] {
             self.repository
-                .check_cas_budget(tx, Some(space_id), &[descriptor])
+                .check_cas_budget(tx, space, &descriptors)
                 .await?;
         }
-        Ok(sqlx::query(
+        install_objects(tx, prepared).await?;
+        sqlx::query(
             r#"
             INSERT INTO space_object_availability (space_id, object_id, availability_state)
-            VALUES ($1,$2,'available')
+            SELECT $1, UNNEST($2::TEXT[]), 'available'
             ON CONFLICT (space_id, object_id) DO NOTHING
             "#,
         )
-        .bind(space_id.as_str())
-        .bind(object_id.as_str())
+        .bind(space.as_str())
+        .bind(
+            descriptors
+                .iter()
+                .map(|descriptor| descriptor.object_id.as_str())
+                .collect::<Vec<_>>(),
+        )
         .execute(&mut **tx)
-        .await?
-        .rows_affected()
-            == 1)
+        .await?;
+        Ok(())
     }
 }
 
@@ -137,12 +118,12 @@ impl SpaceObjectAvailability for PgCatalogStore {
     }
 }
 
-/// Catalogues verified CAS objects, all or none, and returns how many are new.
-/// One already catalogued must carry the same metadata.
+/// Catalogues verified CAS objects, all or none. One already catalogued must
+/// carry the same metadata.
 async fn install_objects(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    prepared: &[PreparedCasObject],
-) -> V3StoreResult<i64> {
+    objects: &[&PreparedCasObject],
+) -> V3StoreResult<()> {
     let lengths = |length: fn(&ObjectDescriptor) -> u64, of: &[&PreparedCasObject]| {
         of.iter()
             .map(|object| i64_from_u64(length(&object.descriptor)))
@@ -153,20 +134,17 @@ async fn install_objects(
             .map(|object| object.descriptor.object_id.to_string())
             .collect()
     };
-    let objects: Vec<_> = prepared.iter().collect();
-    let mut counts = [0i64; 2];
-    for (count, sql) in counts.iter_mut().zip([
+    let mut exact = 0;
+    for sql in [
         r#"
-        WITH installed AS (
-            INSERT INTO canonical_objects (
-                object_id, store_id, object_kind, canonical_byte_length,
-                encoded_byte_length, compression, storage_key,
-                verification_state, verified_at
-            )
-            SELECT *,'verified',transaction_timestamp()
-            FROM UNNEST($1::TEXT[],$2::TEXT[],$3::TEXT[],$4::BIGINT[],$5::BIGINT[],$6::TEXT[],$7::TEXT[])
-            ON CONFLICT (object_id) DO NOTHING RETURNING 1
-        ) SELECT COUNT(*) FROM installed
+        INSERT INTO canonical_objects (
+            object_id, store_id, object_kind, canonical_byte_length,
+            encoded_byte_length, compression, storage_key,
+            verification_state, verified_at
+        )
+        SELECT *,'verified',transaction_timestamp()
+        FROM UNNEST($1::TEXT[],$2::TEXT[],$3::TEXT[],$4::BIGINT[],$5::BIGINT[],$6::TEXT[],$7::TEXT[])
+        ON CONFLICT (object_id) DO NOTHING
         "#,
         r#"
         SELECT COUNT(*) FILTER (WHERE (
@@ -178,38 +156,57 @@ async fn install_objects(
         FROM UNNEST($1::TEXT[],$2::TEXT[],$3::TEXT[],$4::BIGINT[],$5::BIGINT[],$6::TEXT[],$7::TEXT[])
             AS i(object_id,store_id,object_kind,canonical_len,encoded_len,compression,storage_key)
         "#,
-    ]) {
-        *count = sqlx::query_scalar(sql)
-            .bind(ids(&objects))
-            .bind(objects.iter().map(|o| o.store_id.as_str()).collect::<Vec<_>>())
-            .bind(objects.iter().map(|o| object_kind(o.descriptor.kind)).collect::<Vec<_>>())
-            .bind(lengths(|d| d.canonical_byte_len, &objects)?)
-            .bind(lengths(|d| d.encoded_byte_len, &objects)?)
-            .bind(objects.iter().map(|o| compression(o.descriptor.compression)).collect::<Vec<_>>())
-            .bind(objects.iter().map(|o| o.storage_key.as_str()).collect::<Vec<_>>())
-            .fetch_one(&mut **tx)
-            .await?;
+    ] {
+        exact = sqlx::query_scalar(sql)
+            .bind(ids(objects))
+            .bind(
+                objects
+                    .iter()
+                    .map(|o| o.store_id.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                objects
+                    .iter()
+                    .map(|o| object_kind(o.descriptor.kind))
+                    .collect::<Vec<_>>(),
+            )
+            .bind(lengths(|d| d.canonical_byte_len, objects)?)
+            .bind(lengths(|d| d.encoded_byte_len, objects)?)
+            .bind(
+                objects
+                    .iter()
+                    .map(|o| compression(o.descriptor.compression))
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                objects
+                    .iter()
+                    .map(|o| o.storage_key.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .fetch_optional(&mut **tx)
+            .await?
+            .unwrap_or(0);
     }
-    let [installed, exact] = counts;
     if exact != objects.len() as i64 {
         return Err(V3StoreError::CorruptObject(
             "ObjectId is already catalogued with different metadata".into(),
         ));
     }
-    let chunks: Vec<_> = prepared
+    let chunks: Vec<_> = objects
         .iter()
+        .copied()
         .filter(|object| object.descriptor.kind == ObjectKind::Chunk)
         .collect();
     if chunks.is_empty() {
-        return Ok(installed);
+        return Ok(());
     }
-    for (count, sql) in counts.iter_mut().zip([
+    for sql in [
         r#"
-        WITH installed AS (
-            INSERT INTO chunks (chunk_id, raw_byte_length, backend_etag)
-            SELECT * FROM UNNEST($1::TEXT[],$2::BIGINT[],$3::TEXT[])
-            ON CONFLICT (chunk_id) DO NOTHING RETURNING 1
-        ) SELECT COUNT(*) FROM installed
+        INSERT INTO chunks (chunk_id, raw_byte_length, backend_etag)
+        SELECT * FROM UNNEST($1::TEXT[],$2::BIGINT[],$3::TEXT[])
+        ON CONFLICT (chunk_id) DO NOTHING
         "#,
         r#"
         SELECT COUNT(*) FILTER (WHERE (
@@ -218,8 +215,8 @@ async fn install_objects(
         ))
         FROM UNNEST($1::TEXT[],$2::BIGINT[],$3::TEXT[]) AS i(chunk_id,byte_length,etag)
         "#,
-    ]) {
-        *count = sqlx::query_scalar(sql)
+    ] {
+        exact = sqlx::query_scalar(sql)
             .bind(ids(&chunks))
             .bind(lengths(|d| d.canonical_byte_len, &chunks)?)
             .bind(
@@ -228,15 +225,16 @@ async fn install_objects(
                     .map(|o| o.backend_etag.as_deref())
                     .collect::<Vec<_>>(),
             )
-            .fetch_one(&mut **tx)
-            .await?;
+            .fetch_optional(&mut **tx)
+            .await?
+            .unwrap_or(0);
     }
-    if counts[1] != chunks.len() as i64 {
+    if exact != chunks.len() as i64 {
         return Err(V3StoreError::CorruptObject(
             "Chunk is already catalogued with different metadata".into(),
         ));
     }
-    Ok(installed)
+    Ok(())
 }
 
 #[derive(Clone)]

@@ -264,7 +264,7 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
     let mut tx = pool.begin().await.unwrap();
     assert_eq!(
         catalog
-            .install_prepared(&mut tx, &generated)
+            .install(&mut tx, &space, &[&generated])
             .await
             .unwrap_err()
             .code(),
@@ -285,13 +285,9 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
             .unwrap(),
     );
     let mut tx = pool.begin().await.unwrap();
-    space_limited
-        .install_prepared(&mut tx, &generated)
-        .await
-        .unwrap();
     assert_eq!(
         space_limited
-            .make_available(&mut tx, &space, &generated.descriptor.object_id)
+            .install(&mut tx, &space, &[&generated])
             .await
             .unwrap_err()
             .code(),

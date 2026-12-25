@@ -168,7 +168,7 @@ impl PgCatalogStore {
                 return Err(V3StoreError::InvalidCapability);
             }
         }
-        install_objects(&mut tx, &prepared)
+        install_objects(&mut tx, &prepared.iter().collect::<Vec<_>>())
             .await
             .map_err(|error| match error {
                 V3StoreError::CorruptObject(_) => V3StoreError::InvalidCapability,

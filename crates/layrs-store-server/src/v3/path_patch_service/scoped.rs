@@ -429,10 +429,8 @@ impl PgPathPatchService {
         {
             return Err(V3StoreError::IdentityMismatch);
         }
-        let catalog = PgCatalogStore::new(self.repository.clone());
-        catalog.install_prepared(&mut tx, &object).await?;
-        catalog
-            .make_available(&mut tx, space, &descriptor.object_id)
+        PgCatalogStore::new(self.repository.clone())
+            .install(&mut tx, space, &[&object])
             .await?;
         sqlx::query("INSERT INTO chunks(chunk_id,raw_byte_length,backend_etag) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
             .bind(descriptor.object_id.as_str()).bind(i64_from_u64(descriptor.canonical_byte_len)?).bind(&object.backend_etag).execute(&mut *tx).await?;
@@ -642,13 +640,13 @@ impl PgPathPatchService {
         {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
-        let catalog = PgCatalogStore::new(self.repository.clone());
-        for object in &prepared {
-            catalog.install_prepared(&mut tx, object).await?;
-            catalog
-                .make_available(&mut tx, &source.space_id, &object.descriptor.object_id)
-                .await?;
-        }
+        PgCatalogStore::new(self.repository.clone())
+            .install(
+                &mut tx,
+                &source.space_id,
+                &prepared.iter().collect::<Vec<_>>(),
+            )
+            .await?;
         let manifests: Vec<_> = source.files.iter().map(|file| &file.manifest).collect();
         super::super::closure::insert_manifests(&mut tx, &manifests).await?;
         tx.commit().await?;

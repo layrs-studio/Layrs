@@ -380,10 +380,7 @@ pub(crate) async fn install(
 ) -> V3StoreResult<Vec<ProductRoot>> {
     let mut accepted = Vec::new();
     for (product, object) in &prepared.products {
-        catalog.install_prepared(tx, object).await?;
-        catalog
-            .make_available(tx, space, product.object_id())
-            .await?;
+        catalog.install(tx, space, &[object]).await?;
         let inserted = sqlx::query("INSERT INTO products(product_object_id,space_id,product_kind,logical_id,canonical_envelope_jcs) VALUES($1,$2,'policy',$3,$4) ON CONFLICT DO NOTHING").bind(product.object_id().as_str()).bind(space.as_str()).bind(product.logical_id()).bind(serde_jcs::to_string(product).map_err(bad)?).execute(&mut **tx).await?.rows_affected() == 1;
         let ProductEnvelope::Policy {
             product_id,
@@ -409,10 +406,7 @@ pub(crate) async fn install(
         }
     }
     if let Some((set, object)) = &prepared.proposed {
-        catalog.install_prepared(tx, object).await?;
-        catalog
-            .make_available(tx, space, &set.policy_set_id)
-            .await?;
+        catalog.install(tx, space, &[object]).await?;
         sqlx::query("INSERT INTO policy_sets(policy_set_id,space_id,canonical_record_jcs) VALUES($1,$2,$3) ON CONFLICT DO NOTHING").bind(set.policy_set_id.as_str()).bind(space.as_str()).bind(serde_jcs::to_string(set).map_err(bad)?).execute(&mut **tx).await?;
         for (ordinal, entry) in set.policy_versions.iter().enumerate() {
             sqlx::query("INSERT INTO policy_set_entries(space_id,policy_set_id,ordinal,policy_id,policy_version_id,policy_product_object_id,dependency_object_ids_jcs) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING").bind(space.as_str()).bind(set.policy_set_id.as_str()).bind(ordinal as i32).bind(entry.policy_id.as_str()).bind(entry.policy_version_id.as_str()).bind(entry.policy_product_object_id.as_str()).bind(serde_jcs::to_string(&entry.dependency_object_ids).map_err(bad)?).execute(&mut **tx).await?;

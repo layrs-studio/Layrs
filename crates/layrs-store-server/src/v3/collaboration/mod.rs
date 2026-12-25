@@ -175,12 +175,9 @@ impl PgCollaborationStore {
         space: &SpaceId,
         object: &PreparedCasObject,
     ) -> V3StoreResult<()> {
-        let catalog = PgCatalogStore::new(self.repository.clone());
-        catalog.install_prepared(tx, object).await?;
-        catalog
-            .make_available(tx, space, &object.descriptor.object_id)
-            .await?;
-        Ok(())
+        PgCatalogStore::new(self.repository.clone())
+            .install(tx, space, &[object])
+            .await
     }
     async fn notify(
         &self,

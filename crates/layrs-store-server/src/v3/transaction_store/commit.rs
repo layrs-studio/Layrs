@@ -11,14 +11,11 @@ impl PgTransactionStore {
     ) -> V3StoreResult<PersistedReceipt> {
         let catalog = PgCatalogStore::new(self.repository.clone());
         catalog
-            .install_prepared(tx, &prepared.snapshot_object)
+            .install(tx, &request.space_id, &[&prepared.snapshot_object])
             .await?;
         let snapshot = &prepared.snapshot;
         sqlx::query("INSERT INTO authorization_snapshots(authorization_snapshot_id,space_id,principal_id,policy_set_id,authorization_epoch,request_binding_jcs,decisions_jcs,canonical_record_jcs,evaluated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::timestamptz) ON CONFLICT DO NOTHING")
             .bind(snapshot.authorization_snapshot_id.as_str()).bind(request.space_id.as_str()).bind(principal.principal_id.as_str()).bind(snapshot.policy_set_id.as_str()).bind(i64_from_u64(snapshot.authorization_epoch)?).bind(jcs(&snapshot.request_binding)?).bind(jcs(&snapshot.decisions)?).bind(jcs(snapshot)?).bind(snapshot.evaluated_at.as_str()).execute(&mut **tx).await?;
-        catalog
-            .make_available(tx, &request.space_id, &snapshot.authorization_snapshot_id)
-            .await?;
         let transaction_id = TransactionId::parse(format!(
             "transaction:{}",
             &request.request_digest.as_str()[7..]
@@ -72,22 +69,11 @@ impl PgTransactionStore {
         };
         let mut sequence = next_sequence;
         if receipt.status == ReceiptStatus::Applied {
-            let mut first_admitted_steps = Vec::new();
-            for (step, object) in &prepared.steps {
-                catalog.install_prepared(tx, object).await?;
-                sqlx::query("INSERT INTO steps(step_id,root_tree_id,canonical_record_jcs) VALUES($1,$2,$3) ON CONFLICT DO NOTHING").bind(step.id().as_str()).bind(step.root_tree_id().as_str()).bind(jcs(step)?).execute(&mut **tx).await?;
-                for (ordinal, parent) in step.parent_step_ids().iter().enumerate() {
-                    sqlx::query("INSERT INTO step_parents(step_id,ordinal,parent_step_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING").bind(step.id().as_str()).bind(ordinal as i32).bind(parent.as_str()).execute(&mut **tx).await?;
-                }
-                let newly_admitted = sqlx::query("INSERT INTO space_steps(space_id,step_id) VALUES($1,$2) ON CONFLICT DO NOTHING").bind(request.space_id.as_str()).bind(step.id().as_str()).execute(&mut **tx).await?.rows_affected() == 1;
-                if newly_admitted {
-                    first_admitted_steps.push(step.id().clone());
-                }
-                catalog
-                    .make_available(tx, &request.space_id, &object.descriptor.object_id)
-                    .await?;
-                receipt.accepted_step_ids.push(step.id().clone());
-            }
+            let objects: Vec<_> = prepared.steps.iter().map(|(_, object)| object).collect();
+            catalog.install(tx, &request.space_id, &objects).await?;
+            let steps: Vec<_> = prepared.steps.iter().map(|(step, _)| step).collect();
+            let first_admitted_steps = insert_steps(tx, &request.space_id, &steps).await?;
+            receipt.accepted_step_ids = steps.iter().map(|step| step.id().clone()).collect();
             receipt.accepted_step_ids.sort();
             // Generated server observations are side effects of first Step
             // admission, not acknowledgements of client-supplied observations.
@@ -399,4 +385,38 @@ impl PgTransactionStore {
             canonical_jcs,
         })
     }
+}
+
+/// Records catalogued Steps and admits them to `space`. Returns, in the given
+/// order, those it did not have.
+async fn insert_steps(
+    tx: &mut Transaction<'_, Postgres>,
+    space: &layrs_core::scm::SpaceId,
+    steps: &[&Step],
+) -> V3StoreResult<Vec<layrs_core::scm::StepId>> {
+    let ids: Vec<_> = steps.iter().map(|step| step.id().as_str()).collect();
+    let trees: Vec<_> = steps
+        .iter()
+        .map(|step| step.root_tree_id().as_str())
+        .collect();
+    let records = steps.iter().map(jcs).collect::<V3StoreResult<Vec<_>>>()?;
+    sqlx::query("INSERT INTO steps(step_id,root_tree_id,canonical_record_jcs) SELECT * FROM UNNEST($1::TEXT[],$2::TEXT[],$3::TEXT[]) ON CONFLICT DO NOTHING")
+        .bind(&ids).bind(trees).bind(records).execute(&mut **tx).await?;
+    let (mut children, mut ordinals, mut parents) = (vec![], vec![], vec![]);
+    for step in steps {
+        for (ordinal, parent) in step.parent_step_ids().iter().enumerate() {
+            children.push(step.id().as_str());
+            ordinals.push(ordinal as i32);
+            parents.push(parent.as_str());
+        }
+    }
+    sqlx::query("INSERT INTO step_parents(step_id,ordinal,parent_step_id) SELECT * FROM UNNEST($1::TEXT[],$2::INTEGER[],$3::TEXT[]) ON CONFLICT DO NOTHING")
+        .bind(children).bind(ordinals).bind(parents).execute(&mut **tx).await?;
+    let admitted: BTreeSet<String> = sqlx::query_scalar("INSERT INTO space_steps(space_id,step_id) SELECT $1,UNNEST($2::TEXT[]) ON CONFLICT DO NOTHING RETURNING step_id")
+        .bind(space.as_str()).bind(&ids).fetch_all(&mut **tx).await?.into_iter().collect();
+    Ok(steps
+        .iter()
+        .filter(|step| admitted.contains(step.id().as_str()))
+        .map(|step| step.id().clone())
+        .collect())
 }

@@ -485,13 +485,9 @@ impl PgV3Repository {
         if let Some(config) = lens_configuration {
             validate_and_insert_initial_lens_config(&mut tx, &space_id, config).await?;
         }
-        let catalog = PgCatalogStore::new(self.clone());
-        for object in &prepared {
-            catalog.install_prepared(&mut tx, object).await?;
-            catalog
-                .make_available(&mut tx, &space_id, &object.descriptor.object_id)
-                .await?;
-        }
+        PgCatalogStore::new(self.clone())
+            .install(&mut tx, &space_id, &prepared.iter().collect::<Vec<_>>())
+            .await?;
         for (kind, logical, id, product) in [
             ("layer", layer_id.as_str(), &layer_object_id, &layer_product),
             (

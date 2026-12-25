@@ -274,6 +274,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
     std::fs::create_dir_all(clients.join("bob")).unwrap();
     std::fs::create_dir_all(clients.join("corrupt")).unwrap();
     let client_root = clients.clone();
+    let database = server.pool.clone();
     let space = tokio::task::spawn_blocking(move || {
         let alice = Endpoint::new(&origin, &session.access_token, &ca);
         // This Web-created project path is part of the ordinary native suite.
@@ -409,6 +410,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         fetch_pagination_drill::run(&remote, &client_root, &alice);
         long_history_drill::run(
             &remote,
+            &database,
             &long_history.join().unwrap(),
             &client_root.join("long-history"),
             &client_root.join("long-history-clone"),

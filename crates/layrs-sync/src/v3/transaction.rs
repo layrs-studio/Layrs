@@ -169,6 +169,28 @@ pub struct SyncTransactionRequest {
     pub policy_root_mutation: Option<PolicyRootMutation>,
 }
 
+/// Names one transaction: what its receipt answers, and what a client asks
+/// about while the server still works on it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TransactionReference {
+    pub space_id: SpaceId,
+    pub client_id: ClientId,
+    pub idempotency_key: IdempotencyKey,
+    pub request_digest: ObjectId,
+}
+
+impl From<&SyncTransactionRequest> for TransactionReference {
+    fn from(request: &SyncTransactionRequest) -> Self {
+        Self {
+            space_id: request.space_id.clone(),
+            client_id: request.client_id.clone(),
+            idempotency_key: request.idempotency_key.clone(),
+            request_digest: request.request_digest.clone(),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct TransactionWire {

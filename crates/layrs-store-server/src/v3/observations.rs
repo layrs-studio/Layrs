@@ -118,11 +118,8 @@ pub(crate) async fn record_admissions(
     received_at: &Timestamp,
 ) -> V3StoreResult<Vec<ObservationId>> {
     let received_at = server_timestamp(received_at)?;
-    let mut ordinal:i64=sqlx::query_scalar("SELECT COALESCE(max(ordinal),0) FROM layrs_collaboration.published_step_observations WHERE space_id=$1")
-        .bind(space.as_str()).fetch_one(&mut **tx).await?;
-    let mut ids = Vec::with_capacity(steps.len());
+    let mut observations = Vec::with_capacity(steps.len());
     for step in steps {
-        ordinal = ordinal.checked_add(1).ok_or_else(corrupt)?;
         let identity = serde_jcs::to_vec(&(
             "layrs.server-admission-observation.v1",
             space,
@@ -140,7 +137,7 @@ pub(crate) async fn record_admissions(
         ])
         .map_err(|_| corrupt())?;
         let observation = StepObservation::new(
-            id.clone(),
+            id,
             step.clone(),
             Some(space.clone()),
             None,
@@ -152,14 +149,55 @@ pub(crate) async fn record_admissions(
             metadata,
         );
         let canonical = serde_jcs::to_string(&observation).map_err(|_| corrupt())?;
-        sqlx::query("INSERT INTO step_observations(observation_id,space_id,step_id,canonical_record_jcs,observed_at) VALUES($1,$2,$3,$4,$5::timestamptz)")
-            .bind(id.as_str()).bind(space.as_str()).bind(step.as_str()).bind(&canonical).bind(received_at.as_str()).execute(&mut **tx).await?;
-        sqlx::query("INSERT INTO layrs_collaboration.published_step_observations(observation_id,space_id,step_id,principal_id,request_digest,record_digest,received_at,ordinal) VALUES($1,$2,$3,$4,$5,$6,$7::timestamptz,$8)")
-            .bind(id.as_str()).bind(space.as_str()).bind(step.as_str()).bind(principal.principal_id.as_str()).bind(request_digest.as_str()).bind(digest(canonical.as_bytes()).as_str()).bind(received_at.as_str()).bind(ordinal).execute(&mut **tx).await?;
-        ids.push(id);
+        observations.push((observation, canonical));
     }
+    append(
+        tx,
+        principal,
+        space,
+        request_digest,
+        "server_admission",
+        &observations
+            .iter()
+            .map(|(observation, canonical)| (observation, canonical.as_str()))
+            .collect::<Vec<_>>(),
+        &received_at,
+    )
+    .await?;
+    let mut ids: Vec<_> = observations.iter().map(|(o, _)| o.id().clone()).collect();
     ids.sort();
     Ok(ids)
+}
+
+/// Records observations with their canonical bytes after those `space` has.
+async fn append(
+    tx: &mut Transaction<'_, Postgres>,
+    principal: &PrincipalContext,
+    space: &SpaceId,
+    request_digest: &ObjectId,
+    provenance: &str,
+    observations: &[(&StepObservation, &str)],
+    received_at: &Timestamp,
+) -> V3StoreResult<()> {
+    let ids: Vec<_> = observations.iter().map(|(o, _)| o.id().as_str()).collect();
+    let steps: Vec<_> = observations
+        .iter()
+        .map(|(o, _)| o.step_id().as_str())
+        .collect();
+    let records: Vec<_> = observations.iter().map(|(_, record)| *record).collect();
+    let observed: Vec<_> = observations
+        .iter()
+        .map(|(o, _)| o.observed_at().as_str())
+        .collect();
+    let digests: Vec<_> = records
+        .iter()
+        .map(|record| digest(record.as_bytes()).to_string())
+        .collect();
+    sqlx::query("INSERT INTO step_observations(observation_id,space_id,step_id,canonical_record_jcs,observed_at) SELECT id,$1,step,record,observed::timestamptz FROM UNNEST($2::TEXT[],$3::TEXT[],$4::TEXT[],$5::TEXT[]) AS o(id,step,record,observed)")
+        .bind(space.as_str()).bind(&ids).bind(&steps).bind(&records).bind(observed).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO layrs_collaboration.published_step_observations(observation_id,space_id,step_id,principal_id,request_digest,record_digest,received_at,provenance,ordinal) SELECT id,$1,step,$2,$3,digest,$4::timestamptz,$5,ordinal+(SELECT COALESCE(max(ordinal),0) FROM layrs_collaboration.published_step_observations WHERE space_id=$1) FROM UNNEST($6::TEXT[],$7::TEXT[],$8::TEXT[]) WITH ORDINALITY AS o(id,step,digest,ordinal)")
+        .bind(space.as_str()).bind(principal.principal_id.as_str()).bind(request_digest.as_str()).bind(received_at.as_str()).bind(provenance).bind(&ids).bind(&steps).bind(digests).execute(&mut **tx).await?;
+    Ok(())
 }
 
 fn server_timestamp(value: &Timestamp) -> V3StoreResult<Timestamp> {

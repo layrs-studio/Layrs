@@ -7,12 +7,12 @@ use super::{
     PrincipalContext, V3StoreError, V3StoreResult, i64_from_u64,
 };
 use bytes::Bytes;
-use futures_util::stream;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use layrs_core::scm::{ObjectId, RepositoryView, Step, Timestamp};
 use layrs_graph::scm::StepDag;
 use layrs_sync::v3::*;
 use sqlx::{Postgres, Row, Transaction};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 #[derive(Debug)]
@@ -45,6 +45,10 @@ pub struct PgTransactionStore {
 }
 
 mod commit;
+
+/// Small files, each made durable by itself: together they share the disk's
+/// flushes.
+const STEPS_WRITTEN_TOGETHER: usize = 16;
 
 struct Prepared {
     authority: super::SpaceAuthority,
@@ -97,9 +101,10 @@ impl PgTransactionStore {
         if request.computed_request_digest().map_err(json_error)? != request.request_digest {
             return Err(TransactionServiceError::RequestDigestMismatch);
         }
+        let reference = TransactionReference::from(request);
         // Retries only prepare against a fresh authority; they never repeat accepted effects.
         for _ in 0..3 {
-            if let Some(stored) = self.replay(principal, request).await? {
+            if let Some(stored) = self.replay(principal, &reference).await? {
                 return Ok(stored);
             }
             let mut prepared = self.prepare(principal, request, scope).await?;
@@ -111,7 +116,7 @@ impl PgTransactionStore {
             lock_identity(&mut tx, principal, &request.space_id).await?;
             let row = sqlx::query("SELECT current_repository_view_id,current_repository_view_generation,current_policy_set_id,authorization_epoch,next_event_sequence FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR UPDATE")
                 .bind(request.space_id.as_str()).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::InvalidCapability)?;
-            if let Some(stored) = replay_in(&mut tx, principal, request).await? {
+            if let Some(stored) = replay_in(&mut tx, principal, &reference).await? {
                 tx.commit().await?;
                 return Ok(stored);
             }
@@ -275,14 +280,15 @@ impl PgTransactionStore {
         Err(TransactionServiceError::Busy)
     }
 
-    pub(crate) async fn replay(
+    /// The receipt of a transaction already finished.
+    pub async fn replay(
         &self,
         principal: &PrincipalContext,
-        request: &SyncTransactionRequest,
+        transaction: &TransactionReference,
     ) -> Result<Option<PersistedReceipt>, TransactionServiceError> {
         let mut tx = self.repository.pool().begin().await?;
-        lock_identity(&mut tx, principal, &request.space_id).await?;
-        let result = replay_in(&mut tx, principal, request).await?;
+        lock_identity(&mut tx, principal, &transaction.space_id).await?;
+        let result = replay_in(&mut tx, principal, transaction).await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -460,7 +466,7 @@ impl PgTransactionStore {
                 return Ok(prepared);
             }
         }
-        let rows: Vec<String> = sqlx::query_scalar("SELECT s.canonical_record_jcs FROM steps s JOIN space_steps ss ON ss.step_id=s.step_id WHERE ss.space_id=$1 ORDER BY s.step_id LIMIT 100001")
+        let rows: Vec<String> = sqlx::query_scalar("SELECT s.canonical_record_jcs FROM steps s JOIN space_steps ss ON ss.step_id=s.step_id WHERE ss.space_id=$1 LIMIT 100001")
             .bind(request.space_id.as_str()).fetch_all(self.repository.pool()).await?;
         if rows.len() > 100_000 {
             return Err(V3StoreError::LimitExceeded {
@@ -497,19 +503,15 @@ impl PgTransactionStore {
                 return Ok(prepared);
             }
         };
+        let known: BTreeMap<_, _> = known.into_iter().map(|s| (s.id().clone(), s)).collect();
+        let new_ids: BTreeSet<_> = new_steps.iter().map(|s| s.id().clone()).collect();
         let roots = request
             .steps
             .iter()
             .map(|s| ObjectId::parse(s.root_tree_id().as_str()).expect("typed TreeId"))
             .collect();
-        match verify_tree_closure(
-            &self.repository,
-            &request.space_id,
-            roots,
-            &known.iter().map(|s| (s.id().clone(), s.clone())).collect(),
-            &new_steps.iter().map(|s| s.id().clone()).collect(),
-        )
-        .await
+        match verify_tree_closure(&self.repository, &request.space_id, roots, &known, &new_ids)
+            .await
         {
             Ok(closure) => prepared.closure = Some(closure),
             Err(V3StoreError::NotFound) => {
@@ -532,10 +534,8 @@ impl PgTransactionStore {
             }
             Err(error) => return Err(error),
         }
-        for step in &new_steps {
-            let object = self.prepare_step(step, &request.space_id).await?;
-            prepared.steps.push((step.clone(), object));
-        }
+        let objects = self.prepare_steps(&new_steps, &request.space_id).await?;
+        prepared.steps = new_steps.iter().cloned().zip(objects).collect();
         let mut products =
             match super::transaction_choose::products(&self.repository, request).await {
                 Ok(products) => products,
@@ -564,8 +564,8 @@ impl PgTransactionStore {
             &request.space_id,
             &products,
             &graph,
-            &new_steps.iter().map(|s| s.id().clone()).collect(),
-            &known.iter().map(|s| (s.id().clone(), s.clone())).collect(),
+            &new_ids,
+            &known,
         )
         .await
         {
@@ -587,7 +587,7 @@ impl PgTransactionStore {
             &self.repository,
             &request.space_id,
             &new_steps,
-            &known.iter().map(|s| (s.id().clone(), s.clone())).collect(),
+            &known,
             &products,
             prepared.closure.as_mut().expect("verified closure"),
         )
@@ -716,11 +716,30 @@ impl PgTransactionStore {
         Ok(prepared)
     }
 
+    /// The Steps as durable CAS objects, in the given order.
+    async fn prepare_steps(
+        &self,
+        steps: &[Step],
+        space: &layrs_core::scm::SpaceId,
+    ) -> V3StoreResult<Vec<PreparedCasObject>> {
+        let ids: Vec<_> = steps.iter().map(|step| step.id().as_str()).collect();
+        let existing = super::load_space_descriptors(self.repository.pool(), space, &ids).await?;
+        stream::iter(steps)
+            .map(|step| self.prepare_step(step, existing.get(step.id().as_str())))
+            .buffered(STEPS_WRITTEN_TOGETHER)
+            .boxed()
+            .try_collect()
+            .await
+    }
+
     async fn prepare_step(
         &self,
         step: &Step,
-        space: &layrs_core::scm::SpaceId,
+        existing: Option<&ObjectDescriptor>,
     ) -> V3StoreResult<PreparedCasObject> {
+        if let Some(existing) = existing {
+            return self.repository.cas().verify_existing(existing).await;
+        }
         let bytes = serde_jcs::to_vec(step).map_err(json_error)?;
         let descriptor = ObjectDescriptor {
             kind: ObjectKind::Step,
@@ -729,13 +748,6 @@ impl PgTransactionStore {
             encoded_byte_len: bytes.len() as u64,
             compression: Compression::Identity,
         };
-        match super::load_space_descriptor(self.repository.pool(), space, &descriptor.object_id)
-            .await
-        {
-            Ok(existing) => return self.repository.cas().verify_existing(&existing).await,
-            Err(V3StoreError::NotFound) => {}
-            Err(error) => return Err(error),
-        }
         self.repository
             .cas()
             .put_if_absent(
@@ -784,15 +796,15 @@ pub(crate) async fn lock_identity(
 async fn replay_in(
     tx: &mut Transaction<'_, Postgres>,
     principal: &PrincipalContext,
-    request: &SyncTransactionRequest,
+    transaction: &TransactionReference,
 ) -> Result<Option<PersistedReceipt>, TransactionServiceError> {
     let row=sqlx::query("SELECT request_digest,principal_id,receipt_canonical_jcs,receipt_digest FROM sync_transactions WHERE space_id=$1 AND client_id=$2 AND idempotency_key=$3")
-        .bind(request.space_id.as_str()).bind(request.client_id.as_str()).bind(request.idempotency_key.as_str()).fetch_optional(&mut **tx).await?;
+        .bind(transaction.space_id.as_str()).bind(transaction.client_id.as_str()).bind(transaction.idempotency_key.as_str()).fetch_optional(&mut **tx).await?;
     let Some(row) = row else { return Ok(None) };
     if row.get::<String, _>("principal_id") != principal.principal_id.as_str() {
         return Err(V3StoreError::InvalidCapability.into());
     }
-    if row.get::<String, _>("request_digest") != request.request_digest.as_str() {
+    if row.get::<String, _>("request_digest") != transaction.request_digest.as_str() {
         return Err(TransactionServiceError::IdempotencyDigestMismatch);
     }
     let canonical_jcs = row.get::<String, _>("receipt_canonical_jcs").into_bytes();
@@ -810,8 +822,8 @@ async fn replay_in(
     receipt
         .authorize_replay(
             Some(&principal.principal_id),
-            &request.client_id,
-            &request.space_id,
+            &transaction.client_id,
+            &transaction.space_id,
             false,
         )
         .map_err(|_| V3StoreError::InvalidCapability)?;
@@ -827,11 +839,8 @@ async fn insert_view(
     view: &RepositoryView,
     object: &PreparedCasObject,
 ) -> V3StoreResult<()> {
-    catalog.install_prepared(tx, object).await?;
+    catalog.install(tx, view.space_id(), &[object]).await?;
     sqlx::query("INSERT INTO repository_views(repository_view_id,space_id,canonical_record_jcs) VALUES($1,$2,$3) ON CONFLICT DO NOTHING").bind(view.id().as_str()).bind(view.space_id().as_str()).bind(jcs(view)?).execute(&mut **tx).await?;
-    catalog
-        .make_available(tx, view.space_id(), &object.descriptor.object_id)
-        .await?;
     for heads in view.layer_heads() {
         for step in heads.step_ids() {
             sqlx::query("INSERT INTO repository_view_layer_heads(space_id,repository_view_id,layer_id,step_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING").bind(view.space_id().as_str()).bind(view.id().as_str()).bind(heads.layer_id().as_str()).bind(step.as_str()).execute(&mut **tx).await?;

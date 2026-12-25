@@ -419,10 +419,7 @@ pub(crate) async fn insert_products(
         if product.existing {
             continue;
         }
-        catalog.install_prepared(tx, &product.object).await?;
-        catalog
-            .make_available(tx, space, product.envelope.object_id())
-            .await?;
+        catalog.install(tx, space, &[&product.object]).await?;
         let (kind, _) = kind_and_space(&product.envelope).expect("prepared supported kind");
         sqlx::query("INSERT INTO products(product_object_id,space_id,product_kind,logical_id,canonical_envelope_jcs) VALUES($1,$2,$3,$4,$5)")
             .bind(product.envelope.object_id().as_str()).bind(space.as_str()).bind(kind).bind(product.envelope.logical_id()).bind(serde_jcs::to_string(&product.envelope).map_err(|e|V3StoreError::Backend(e.to_string()))?).execute(&mut **tx).await?;

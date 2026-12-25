@@ -153,24 +153,22 @@ pub(crate) async fn insert(
     if assertions.is_empty() {
         return Ok((vec![], vec![]));
     }
-    let received_at = server_timestamp(received_at)?;
-    let mut ordinal:i64=sqlx::query_scalar("SELECT COALESCE(max(ordinal),0) FROM layrs_collaboration.published_step_observations WHERE space_id=$1")
-        .bind(space.as_str()).fetch_one(&mut **tx).await?;
-    let mut accepted = Vec::with_capacity(assertions.len());
-    let mut inserted = Vec::new();
-    for entry in assertions {
-        let observation = &entry.observation;
-        accepted.push(observation.id().clone());
-        if entry.existing {
-            continue;
-        }
-        ordinal = ordinal.checked_add(1).ok_or_else(corrupt)?;
-        sqlx::query("INSERT INTO step_observations(observation_id,space_id,step_id,canonical_record_jcs,observed_at) VALUES($1,$2,$3,$4,$5::timestamptz)")
-            .bind(observation.id().as_str()).bind(space.as_str()).bind(observation.step_id().as_str()).bind(&entry.canonical).bind(observation.observed_at().as_str()).execute(&mut **tx).await?;
-        sqlx::query("INSERT INTO layrs_collaboration.published_step_observations(observation_id,space_id,step_id,principal_id,request_digest,record_digest,received_at,ordinal,provenance) VALUES($1,$2,$3,$4,$5,$6,$7::timestamptz,$8,'client_assertion')")
-            .bind(observation.id().as_str()).bind(space.as_str()).bind(observation.step_id().as_str()).bind(principal.principal_id.as_str()).bind(request_digest.as_str()).bind(digest(entry.canonical.as_bytes()).as_str()).bind(received_at.as_str()).bind(ordinal).execute(&mut **tx).await?;
-        inserted.push(observation.id().clone());
-    }
+    let new: Vec<_> = assertions.iter().filter(|entry| !entry.existing).collect();
+    append(
+        tx,
+        principal,
+        space,
+        request_digest,
+        "client_assertion",
+        &new.iter()
+            .map(|entry| (&entry.observation, entry.canonical.as_str()))
+            .collect::<Vec<_>>(),
+        &server_timestamp(received_at)?,
+    )
+    .await?;
+    let ids = |entry: &PreparedAssertion| entry.observation.id().clone();
+    let mut accepted: Vec<_> = assertions.iter().map(ids).collect();
+    let mut inserted: Vec<_> = new.into_iter().map(ids).collect();
     accepted.sort();
     inserted.sort();
     Ok((accepted, inserted))
