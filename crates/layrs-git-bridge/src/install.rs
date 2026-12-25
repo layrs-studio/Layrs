@@ -3,6 +3,7 @@ use crate::Result;
 use layrs_client_core::native_scm::{MutationStamp, NativeWorkspace};
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::NativeScmReader;
+use std::collections::BTreeSet;
 
 #[path = "install_replay.rs"]
 mod replay;
@@ -290,6 +291,7 @@ impl NativeImport<'_> {
     /// The reviewed View with a Layer or a Marker for each reference, and the
     /// records of these.
     fn view(&self) -> Result<(RepositoryView, Vec<EntityRecord>)> {
+        self.require_free_names()?;
         let view = &self.expected.state.view;
         let mut layer_heads = view.layer_heads().to_vec();
         let mut marker_ids = view.marker_ids().to_vec();
@@ -317,16 +319,33 @@ impl NativeImport<'_> {
         Ok((view, records))
     }
 
-    fn layer(&self, reference: &GitRefMapping) -> Result<Layer> {
-        let name = native_name(reference)?;
-        let mut layers = self.expected.state.layers.iter();
-        if layers.any(|layer| layer.name() == name) {
-            return Err(invalid(format!("native Layer name collision: {name}")));
+    /// Refuses a reference whose native name is taken.
+    fn require_free_names(&self) -> Result<()> {
+        let state = &self.expected.state;
+        let layers: BTreeSet<_> = state.layers.iter().map(|l| l.name().to_owned()).collect();
+        let mut markers = BTreeSet::new();
+        for id in state.view.marker_ids() {
+            let marker = self.reader.get_marker(id).map_err(invalid)?;
+            markers.extend(marker.map(|marker| marker.name().to_owned()));
         }
+        for reference in &self.report.references {
+            let name = native_name(reference)?;
+            let (kind, taken) = match reference.git_ref.starts_with("refs/heads/") {
+                true => ("Layer", &layers),
+                false => ("Marker", &markers),
+            };
+            if taken.contains(&name) {
+                return Err(invalid(format!("native {kind} name collision: {name}")));
+            }
+        }
+        Ok(())
+    }
+
+    fn layer(&self, reference: &GitRefMapping) -> Result<Layer> {
         Layer::new(
             layer_id(self.scope, reference)?,
             self.space().clone(),
-            name,
+            native_name(reference)?,
             LayerKind::Exploration,
             LayerStatus::Active,
             vec![],
@@ -339,12 +358,6 @@ impl NativeImport<'_> {
 
     fn marker(&self, reference: &GitRefMapping) -> Result<Marker> {
         let name = native_name(reference)?;
-        for id in self.expected.state.view.marker_ids() {
-            let marker = self.reader.get_marker(id).map_err(invalid)?;
-            if marker.is_some_and(|marker| marker.name() == name) {
-                return Err(invalid(format!("native Marker name collision: {name}")));
-            }
-        }
         Marker::new(
             marker_id(self.scope, reference)?,
             self.space().clone(),
@@ -390,7 +403,7 @@ impl NativeImport<'_> {
         let heads = &self.expected.operation_heads;
         // The shared CAS frontier may contain several independent Worktrees.
         // This import has only its own current Operation as a parent.
-        let mut next_heads: std::collections::BTreeSet<_> = heads
+        let mut next_heads: BTreeSet<_> = heads
             .iter()
             .filter(|id| *id != state.operation.id())
             .cloned()

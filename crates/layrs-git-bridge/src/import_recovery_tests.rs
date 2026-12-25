@@ -345,3 +345,26 @@ fn tree_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     visit(root, root, &mut result);
     result
 }
+
+#[test]
+fn an_import_refuses_a_name_that_a_layer_or_a_marker_has() {
+    let temp = Temp::new();
+    let source = temp.directory("source");
+    let git = bare(&source);
+    let content = tree(&git, &[(b"file", b"content", "100644")]);
+    let first = commit(&git, &content, &[], "first");
+    let second = commit(&git, &content, &[&first], "second");
+    let native = NativeWorkspace::initialize(temp.directory("native"), "Names").unwrap();
+    for (name, kind) in [("refs/heads/main", "Layer"), ("refs/tags/main", "Marker")] {
+        let import = |id: &str| {
+            reference(&git, name, id);
+            let one = ImportSelection::References(vec![name.into()]);
+            let plan = scan_git_selected(&source, &one, GitBridgeLimits::default()).unwrap();
+            plan.install(&native)
+        };
+        import(&first).unwrap();
+        let refused = import(&second).unwrap_err().to_string();
+        let expected = format!("native {kind} name collision: git/main");
+        assert_eq!(refused, expected);
+    }
+}
