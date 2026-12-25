@@ -1,5 +1,6 @@
 //! Objects too large for a pack, each in a file of its own.
 use super::*;
+use crate::rename::atomic_replace;
 
 /// Canonical bytes that decoded and hashed as `object_id`, with their BLAKE3.
 /// A copy read back with the same bytes is that object: it is compared, not
@@ -143,19 +144,23 @@ impl NativeCas {
                 .open_file(name)
                 .map_err(|error| io_error("reread published object", &target, error))
         };
-        let mut taken = publish_no_clobber(&source, &directory, name)?;
+        let taken = publish_no_clobber(&source, &directory, name)?;
         let mut published = reread()?;
-        if taken && !object.is_held_by(&mut published, &target)? {
-            published
-                .unlink()
-                .map_err(|error| io_error("remove damaged object", &target, error))?;
-            // Windows frees the name once the last handle is closed.
-            drop(published);
-            taken = publish_no_clobber(&source, &directory, name)?;
-            published = reread()?;
+        let held = object.is_held_by(&mut published, &target)?;
+        if taken && !held {
+            // At once: a crash leaves one of the two, and a sound file that
+            // could not be read loses nothing. Windows moves only closed files.
+            drop((published, source));
+            directory
+                .verify_path_identity()
+                .and_then(|()| atomic_replace(&staged.path, &target))
+                .map_err(|error| io_error("replace damaged object", &target, error))?;
+            if !object.is_held_by(&mut reread()?, &target)? {
+                return Err(object.mismatch());
+            }
+            return self.sync_or_defer(&path, &directory);
         }
-        if !object.is_held_by(&mut published, &target)? || (!taken && !source.same_file(&published))
-        {
+        if !held || (!taken && !source.same_file(&published)) {
             return Err(object.mismatch());
         }
         self.hit(CasFaultPoint::AfterPublication)?;
