@@ -328,12 +328,12 @@ fn a_projection_digest_covers_every_field_and_the_order() {
 
 /// The stored bytes of an index (tests that damage them).
 fn stored_bytes(store_root: &Path, worktree_id: &WorktreeId) -> Vec<u8> {
-    match derived_cache::change_index_get(store_root, worktree_id.as_str(), u64::MAX) {
-        derived_cache::Stored::Present(bytes) => bytes,
+    match table::get(store_root, worktree_id.as_str(), u64::MAX) {
+        Stored::Present(bytes) => bytes,
         _ => panic!("no stored index"),
     }
 }
 
 fn store_bytes(store_root: &Path, worktree_id: &WorktreeId, bytes: &[u8]) {
-    derived_cache::change_index_put(store_root, worktree_id.as_str(), bytes).unwrap();
+    table::put(store_root, &[(worktree_id.as_str(), bytes)]).unwrap();
 }

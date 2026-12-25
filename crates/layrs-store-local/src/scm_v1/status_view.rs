@@ -22,6 +22,7 @@ use super::checkout::{
     CheckoutProjectionContent, CheckoutProjectionEntry, CheckoutReader, Listings, executable,
     list_with_metadata,
 };
+use super::derived_cache::change_index as table;
 use super::varint::{Reader, put_signed, put_varint};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -290,7 +291,7 @@ pub(crate) fn key(worktree: &str) -> String {
 }
 
 pub(crate) fn remove(store_root: &Path, worktree: &str) {
-    super::derived_cache::change_index_delete(store_root, &key(worktree));
+    table::delete(store_root, &key(worktree));
 }
 
 /// One folder of a view: where its entries start, and how many.
@@ -333,8 +334,7 @@ impl StatusView {
     /// The view of `worktree`, if one is stored and well formed.
     pub fn load(store_root: &Path, worktree: &str) -> Option<Self> {
         let _span = crate::perf::span("status_view.load");
-        let super::derived_cache::Stored::Present(bytes) =
-            super::derived_cache::change_index_get(store_root, &key(worktree), MAX_VIEW_BYTES)
+        let table::Stored::Present(bytes) = table::get(store_root, &key(worktree), MAX_VIEW_BYTES)
         else {
             return None;
         };

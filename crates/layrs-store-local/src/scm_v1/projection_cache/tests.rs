@@ -32,6 +32,10 @@ fn entries() -> Vec<CheckoutProjectionEntry> {
     ]
 }
 
+fn stored(cache: &Projections, root: &str) -> Option<Vec<u8>> {
+    cache.fetch(root, MAX_BYTES).ok().flatten()
+}
+
 /// A value large enough to be read and checked on several threads
 /// reads back exactly; a leaf used as a folder far from the first slice
 /// is still found.
@@ -82,7 +86,7 @@ fn roundtrip_binding_and_corruption_fall_back_to_none() {
     // Another Tree never reads this value as its own, even copied.
     let other = TreeId::parse(format!("blake3:{}", blake3::hash(b"other"))).unwrap();
     let cache = Projections::open(&root, Access::Write).unwrap();
-    let bytes = cache.get(tree.as_str(), MAX_BYTES).unwrap();
+    let bytes = stored(&cache, tree.as_str()).unwrap();
     cache.insert(other.as_str(), None, false, &bytes).unwrap();
     assert_eq!(load(&root, &other, None), None);
     // Any flipped byte fails the checksum, and the value is removed.
@@ -91,10 +95,10 @@ fn roundtrip_binding_and_corruption_fall_back_to_none() {
     damaged[middle] ^= 1;
     cache.insert(tree.as_str(), None, false, &damaged).unwrap();
     assert_eq!(load(&root, &tree, None), None);
-    assert!(cache.get(tree.as_str(), MAX_BYTES).is_none());
+    assert!(stored(&cache, tree.as_str()).is_none());
     save(&root, &tree, &tree, &entries(), None);
     remove(&root, &tree);
-    assert!(cache.get(tree.as_str(), MAX_BYTES).is_none());
+    assert!(stored(&cache, tree.as_str()).is_none());
     drop(cache);
     let _ = fs::remove_dir_all(&root);
 }
@@ -161,7 +165,7 @@ fn close_projections_are_deltas_bound_to_their_exact_base() {
     });
     save(&root, &tree(1), &tree(1), &next, None);
     let cache = Projections::open(&root, Access::Write).unwrap();
-    let size = |n: u8| cache.get(tree(n).as_str(), MAX_BYTES).unwrap().len();
+    let size = |n: u8| stored(&cache, tree(n).as_str()).unwrap().len();
     assert!(size(1) * 20 < size(0), "{} vs {}", size(1), size(0));
     assert_eq!(load(&root, &tree(1), None), Some(next.clone()));
     assert_eq!(load(&root, &tree(0), None), Some(base.clone()));
@@ -182,7 +186,7 @@ fn close_projections_are_deltas_bound_to_their_exact_base() {
     cache.remove(tree(0).as_str());
     save(&root, &tree(0), &tree(0), &altered, None);
     assert_eq!(load(&root, &tree(1), None), None);
-    assert!(cache.get(tree(1).as_str(), MAX_BYTES).is_none());
+    assert!(stored(&cache, tree(1).as_str()).is_none());
     drop(cache);
     let _ = fs::remove_dir_all(&root);
 }
@@ -422,7 +426,7 @@ fn files_named_by_position_are_smaller_and_need_the_positions() {
     save(&root, &tree(1), &tree(1), &projection, Some(&positions));
     save(&root, &tree(0), &tree(0), &projection, None);
     let cache = Projections::open(&root, Access::Write).unwrap();
-    let size = |n: u8| cache.get(tree(n).as_str(), MAX_BYTES).unwrap().len();
+    let size = |n: u8| stored(&cache, tree(n).as_str()).unwrap().len();
     assert!(size(1) * 3 < size(0), "{} vs {}", size(1), size(0));
     assert_eq!(
         load(&root, &tree(1), Some(&positions)),
@@ -430,13 +434,13 @@ fn files_named_by_position_are_smaller_and_need_the_positions() {
     );
     // Without the positions: not read, and kept.
     assert_eq!(load(&root, &tree(1), None), None);
-    assert!(cache.get(tree(1).as_str(), MAX_BYTES).is_some());
+    assert!(stored(&cache, tree(1).as_str()).is_some());
     // A position whose pack is gone: unreadable, and removed.
     positions
         .alive
         .store(false, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(load(&root, &tree(1), Some(&positions)), None);
-    assert!(cache.get(tree(1).as_str(), MAX_BYTES).is_none());
+    assert!(stored(&cache, tree(1).as_str()).is_none());
     // Values without positions are read with or without them.
     assert_eq!(
         load(&root, &tree(0), Some(&positions)),
@@ -476,7 +480,7 @@ fn a_replaced_base_is_complete_and_its_deltas_no_longer_apply() {
             .any(|row| row.root == tree(0).as_str() && row.base.is_none())
     );
     assert_eq!(load(&root, &tree(1), None), None);
-    assert!(cache.get(tree(1).as_str(), MAX_BYTES).is_none());
+    assert!(stored(&cache, tree(1).as_str()).is_none());
     drop(cache);
     let _ = fs::remove_dir_all(&root);
 }

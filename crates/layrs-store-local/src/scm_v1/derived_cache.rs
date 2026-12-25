@@ -3,7 +3,7 @@
 //!
 //! Each value keeps its own encoding, binding and blake3 checksum: the
 //! database is only a container, and a value it returns is checked exactly
-//! as a file's bytes were. It replaces one file per cache entry because a
+//! as a file's bytes would be. One database rather than a file per entry: a
 //! command reads the caches a previous command just wrote, and a freshly
 //! written data file costs several milliseconds more to open than a database
 //! page on a machine with real-time antivirus scanning.
@@ -49,6 +49,11 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod change_index;
+mod projections;
+
+pub(crate) use projections::{ProjectionRow, Projections};
+
 const FILE: &str = "derived.sqlite3";
 /// "LYRD": marks a database as this cache.
 const APPLICATION_ID: i64 = 0x4C59_5244;
@@ -61,7 +66,7 @@ const PROJECTION_TABLE: &str = "CREATE TABLE projection (root TEXT PRIMARY KEY N
 /// removed.
 const CLOCK_TABLE: &str = "CREATE TABLE clock (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), seq INTEGER NOT NULL)";
 
-pub(crate) fn path(store_root: &Path) -> PathBuf {
+pub(super) fn path(store_root: &Path) -> PathBuf {
     store_root.join("metadata").join(FILE)
 }
 
@@ -79,7 +84,7 @@ pub(crate) enum Access {
 
 /// Why `open` gave no connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refused {
+enum Refused {
     /// There is no database.
     Missing,
     /// Busy, of a newer version, beside a sidecar, or otherwise unusable
@@ -91,7 +96,7 @@ pub(crate) enum Refused {
 }
 
 /// The cache database of `store_root` for `access`.
-pub(crate) fn open(store_root: &Path, access: Access) -> Result<Connection, Refused> {
+fn open(store_root: &Path, access: Access) -> Result<Connection, Refused> {
     let _span = crate::perf::span("derived.open");
     let path = path(store_root);
     let creating = access == Access::Create;
@@ -243,7 +248,7 @@ fn not_this_cache() -> rusqlite::Error {
 
 /// Whether `error` proves the database is not this cache or is damaged
 /// (what a writer may replace); busy, locked or I/O errors do not.
-pub(crate) fn invalid(error: &rusqlite::Error) -> bool {
+fn invalid(error: &rusqlite::Error) -> bool {
     matches!(
         error,
         rusqlite::Error::SqliteFailure(failure, _)
@@ -435,25 +440,26 @@ pub(crate) enum Unread {
     Unavailable,
 }
 
+/// A table of values, and the column that names them.
+struct Table {
+    name: &'static str,
+    key: &'static str,
+}
+
 /// The value stored under `key` in `table`, at most `max_bytes` long.
 /// `Ok(None)`: no such value. One statement checks the value and reads it
 /// (one snapshot): a value larger than allowed is never materialized.
 fn get(
     connection: &Connection,
-    table: Table,
+    table: &Table,
     key: &str,
     max_bytes: u64,
 ) -> Result<Option<Vec<u8>>, Unread> {
-    let query = match table {
-        Table::ChangeIndex => {
-            "SELECT CASE WHEN typeof(bytes) = 'blob' AND length(bytes) <= ?2 THEN bytes END \
-             FROM change_index WHERE worktree = ?1"
-        }
-        Table::Projection => {
-            "SELECT CASE WHEN typeof(bytes) = 'blob' AND length(bytes) <= ?2 THEN bytes END \
-             FROM projection WHERE root = ?1"
-        }
-    };
+    let query = format!(
+        "SELECT CASE WHEN typeof(bytes) = 'blob' AND length(bytes) <= ?2 THEN bytes END \
+         FROM {} WHERE {} = ?1",
+        table.name, table.key
+    );
     // The bound is on the stored frame, a few bytes over its content when the
     // content does not compress.
     let limit = usize::try_from(max_bytes)
@@ -462,7 +468,7 @@ fn get(
         .and_then(|bound| i64::try_from(bound).ok())
         .unwrap_or(i64::MAX);
     match connection
-        .query_row(query, params![key, limit], |row| {
+        .query_row(&query, params![key, limit], |row| {
             row.get::<_, Option<Vec<u8>>>(0)
         })
         .optional()
@@ -498,583 +504,5 @@ fn decompress(stored: &[u8], max_bytes: u64) -> Result<Vec<u8>, Unread> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Table {
-    ChangeIndex,
-    Projection,
-}
-
-/// A change index's stored bytes.
-pub(crate) enum Stored {
-    Missing,
-    Present(Vec<u8>),
-    /// A damaged value or database: read as empty, replaced by the next
-    /// save.
-    Malformed,
-    /// The database could not answer (busy, newer, beside a sidecar).
-    Unreadable,
-}
-
-pub(crate) fn change_index_get(store_root: &Path, worktree: &str, max_bytes: u64) -> Stored {
-    let connection = match open(store_root, Access::Read) {
-        Ok(connection) => connection,
-        Err(Refused::Missing) => return Stored::Missing,
-        Err(Refused::Damaged) => return Stored::Malformed,
-        Err(Refused::Unavailable) => return Stored::Unreadable,
-    };
-    match get(&connection, Table::ChangeIndex, worktree, max_bytes) {
-        Ok(Some(bytes)) => Stored::Present(bytes),
-        Ok(None) => Stored::Missing,
-        Err(Unread::Malformed) => Stored::Malformed,
-        Err(Unread::Unavailable) => Stored::Unreadable,
-    }
-}
-
-pub(crate) enum Presence {
-    Missing,
-    Present,
-    /// The database exists but cannot be read.
-    Unknown,
-}
-
-/// Whether a change index is stored for `worktree`, without reading it.
-pub(crate) fn change_index_presence(store_root: &Path, worktree: &str) -> Presence {
-    let connection = match open(store_root, Access::Read) {
-        Ok(connection) => connection,
-        Err(Refused::Missing) => return Presence::Missing,
-        Err(_) => return Presence::Unknown,
-    };
-    match connection
-        .query_row(
-            "SELECT 1 FROM change_index WHERE worktree = ?1",
-            [worktree],
-            |_| Ok(()),
-        )
-        .optional()
-    {
-        Ok(Some(())) => Presence::Present,
-        Ok(None) => Presence::Missing,
-        Err(_) => Presence::Unknown,
-    }
-}
-
 #[cfg(test)]
-fn change_index_exists(store_root: &Path, worktree: &str) -> bool {
-    matches!(
-        change_index_presence(store_root, worktree),
-        Presence::Present
-    )
-}
-
-pub(crate) fn change_index_put(store_root: &Path, worktree: &str, bytes: &[u8]) -> io::Result<()> {
-    change_index_put_all(store_root, &[(worktree, bytes)])
-}
-
-/// `change_index_put` of several values in one transaction (one opening,
-/// one commit).
-pub(crate) fn change_index_put_all(store_root: &Path, values: &[(&str, &[u8])]) -> io::Result<()> {
-    // Each value compressed on its own thread.
-    let values = std::thread::scope(|scope| {
-        let handles: Vec<_> = values
-            .iter()
-            .map(|(key, bytes)| (*key, scope.spawn(move || compress(bytes))))
-            .collect();
-        handles
-            .into_iter()
-            .map(|(key, handle)| match handle.join() {
-                Ok(compressed) => Ok((key, compressed?)),
-                Err(panic) => std::panic::resume_unwind(panic),
-            })
-            .collect::<io::Result<Vec<_>>>()
-    })?;
-    let put = || -> Result<(), Option<rusqlite::Error>> {
-        let mut connection = open(store_root, Access::Create).map_err(|_| None)?;
-        let transaction = connection.transaction().map_err(Some)?;
-        for (key, bytes) in &values {
-            transaction
-                .execute(
-                    "INSERT INTO change_index (worktree, bytes) VALUES (?1, ?2) \
-                     ON CONFLICT (worktree) DO UPDATE SET bytes = excluded.bytes",
-                    params![key, bytes],
-                )
-                .map_err(Some)?;
-        }
-        transaction.commit().map_err(Some)
-    };
-    match put() {
-        // A database damaged by a process killed mid-write: replaced, once.
-        Err(Some(error)) if invalid(&error) => {
-            discard(&path(store_root));
-            put()
-        }
-        other => other,
-    }
-    .map_err(|error| match error {
-        Some(error) => io::Error::other(error),
-        None => io::Error::other("the derived cache database cannot be opened"),
-    })
-}
-
-/// Best effort: a value left behind (busy or damaged database) names a retired
-/// Worktree, which nothing reads again.
-pub(crate) fn change_index_delete(store_root: &Path, worktree: &str) {
-    if let Ok(connection) = open(store_root, Access::Write) {
-        let _ = connection.execute("DELETE FROM change_index WHERE worktree = ?1", [worktree]);
-    }
-}
-
-/// The projection cache's access to the database, one connection per use.
-/// A write that finds the database damaged replaces it once the connection
-/// is closed.
-pub(crate) struct Projections {
-    connection: Option<Connection>,
-    path: PathBuf,
-    damaged: std::cell::Cell<bool>,
-}
-
-impl Drop for Projections {
-    fn drop(&mut self) {
-        drop(self.connection.take());
-        if self.damaged.get() {
-            discard(&self.path);
-        }
-    }
-}
-
-/// A cached projection's row: its root, the root of the complete
-/// projection it is a delta to, and its sequence (larger is more recent).
-pub(crate) struct ProjectionRow {
-    pub root: String,
-    pub base: Option<String>,
-    pub seq: i64,
-}
-
-impl Projections {
-    pub(crate) fn open(store_root: &Path, access: Access) -> Option<Self> {
-        open(store_root, access).ok().map(|connection| Self {
-            connection: Some(connection),
-            path: path(store_root),
-            damaged: std::cell::Cell::new(false),
-        })
-    }
-
-    fn connection(&self) -> &Connection {
-        self.connection
-            .as_ref()
-            .expect("a Projections connection is only taken when dropped")
-    }
-
-    /// Records a damaged database for replacement on drop (only writers
-    /// write: a reader's connection is read-only).
-    fn noted<T>(&self, result: rusqlite::Result<T>) -> rusqlite::Result<T> {
-        if let Err(error) = &result {
-            if invalid(error) {
-                self.damaged.set(true);
-            }
-        }
-        result
-    }
-
-    /// The value of `root`: `Ok(None)` when there is none; `Malformed` when
-    /// one is there but damaged (a load removes it); `Unavailable` when the
-    /// database could not answer (kept).
-    pub(crate) fn fetch(&self, root: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, Unread> {
-        get(self.connection(), Table::Projection, root, max_bytes)
-    }
-
-    pub(crate) fn get(&self, root: &str, max_bytes: u64) -> Option<Vec<u8>> {
-        self.fetch(root, max_bytes).ok().flatten()
-    }
-
-    /// Runs `write` with the next sequence of the clock row (past every one
-    /// given before, whatever rows were removed since) in one write
-    /// transaction: a sequence is applied in the order it was given, and a trim
-    /// that read the clock before sees the write as newer. A missing clock row
-    /// is damage.
-    fn with_next_seq<T>(
-        &self,
-        write: impl FnOnce(&Connection, i64) -> rusqlite::Result<T>,
-    ) -> rusqlite::Result<T> {
-        let connection = self.connection();
-        let transaction =
-            rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
-        let seq = match connection.query_row(
-            "UPDATE clock SET seq = seq + 1 WHERE singleton = 1 RETURNING seq",
-            [],
-            |row| row.get::<_, i64>(0),
-        ) {
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                self.damaged.set(true);
-                return Err(rusqlite::Error::QueryReturnedNoRows);
-            }
-            other => self.noted(other)?,
-        };
-        let written = self.noted(write(connection, seq))?;
-        transaction.commit()?;
-        Ok(written)
-    }
-
-    /// Marks `root` most recent; whether it was recorded.
-    pub(crate) fn touch(&self, root: &str) -> bool {
-        self.with_next_seq(|connection, seq| {
-            connection.execute(
-                "UPDATE projection SET seq = ?2 WHERE root = ?1",
-                params![root, seq],
-            )
-        })
-        .is_ok_and(|changed| changed > 0)
-    }
-
-    /// The most recently recorded complete projection a caller can read
-    /// (one naming files by position only with `positions`): its root, its
-    /// sequence (read first: bytes changed since carry another) and bytes.
-    pub(crate) fn newest_complete(
-        &self,
-        max_bytes: u64,
-        positions: bool,
-    ) -> Option<(String, i64, Vec<u8>)> {
-        let (root, seq): (String, i64) = self
-            .connection()
-            .query_row(
-                "SELECT root, seq FROM projection WHERE base IS NULL AND (positions = 0 OR ?1) \
-                 ORDER BY seq DESC LIMIT 1",
-                [positions],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .ok()
-            .flatten()?;
-        let bytes = self.get(&root, max_bytes)?;
-        Some((root, seq, bytes))
-    }
-
-    /// Records `root`'s value; whether it was written: a delta is written only
-    /// while the complete projection it applies to (`base`: its root and the
-    /// sequence it was read at) is still recorded as read, on another root, and
-    /// while no delta applies to `root` itself, in the same statement, so
-    /// maintenance's trim never leaves a delta written after its base went or
-    /// changed, and a delta never replaces another delta's base.
-    pub(crate) fn insert(
-        &self,
-        root: &str,
-        base: Option<(&str, i64)>,
-        positions: bool,
-        bytes: &[u8],
-    ) -> io::Result<bool> {
-        let bytes = compress(bytes)?;
-        let (base_root, base_seq) = base.unzip();
-        self.with_next_seq(|connection, seq| {
-            connection.execute(
-                "INSERT INTO projection (root, base, positions, seq, bytes) \
-                 SELECT ?1, ?2, ?3, ?5, ?4 \
-                 WHERE ?2 IS NULL OR (?2 <> ?1 \
-                 AND EXISTS (SELECT 1 FROM projection \
-                 WHERE root = ?2 AND base IS NULL AND seq = ?6) \
-                 AND NOT EXISTS (SELECT 1 FROM projection AS delta WHERE delta.base = ?1)) \
-                 ON CONFLICT (root) DO UPDATE SET base = excluded.base, \
-                 positions = excluded.positions, seq = excluded.seq, bytes = excluded.bytes",
-                params![root, base_root, positions, bytes, seq, base_seq],
-            )
-        })
-        .map(|changed| changed > 0)
-        .map_err(io::Error::other)
-    }
-
-    /// Every recorded projection, most recent first.
-    pub(crate) fn rows(&self) -> Vec<ProjectionRow> {
-        let Ok(mut statement) = self
-            .connection()
-            .prepare("SELECT root, base, seq FROM projection ORDER BY seq DESC")
-        else {
-            return Vec::new();
-        };
-        statement
-            .query_map([], |row| {
-                Ok(ProjectionRow {
-                    root: row.get(0)?,
-                    base: row.get(1)?,
-                    seq: row.get(2)?,
-                })
-            })
-            .and_then(|rows| rows.collect())
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn count(&self) -> usize {
-        self.connection()
-            .query_row("SELECT count(*) FROM projection", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .map_or(0, |count| usize::try_from(count).unwrap_or(usize::MAX))
-    }
-
-    /// The last sequence given (the clock's): every projection written or
-    /// touched after this call has a larger one; `None` when the database
-    /// cannot answer.
-    pub(crate) fn newest_seq(&self) -> Option<i64> {
-        self.connection()
-            .query_row("SELECT seq FROM clock WHERE singleton = 1", [], |row| {
-                row.get(0)
-            })
-            .ok()
-    }
-
-    /// Removes the value of `root` unless it was written or touched since
-    /// it held sequence `seq`, or a recorded delta applies to it; whether it
-    /// was removed. One statement: a delta recorded meanwhile either keeps
-    /// it or is not written (`insert`).
-    pub(crate) fn remove_unused(&self, root: &str, seq: i64) -> bool {
-        self.noted(self.connection().execute(
-            "DELETE FROM projection WHERE root = ?1 AND seq = ?2 \
-             AND NOT EXISTS (SELECT 1 FROM projection AS delta WHERE delta.base = ?1)",
-            params![root, seq],
-        ))
-        .is_ok_and(|changed| changed > 0)
-    }
-
-    /// Whether the value is gone (removed, or was never there).
-    pub(crate) fn remove(&self, root: &str) -> bool {
-        self.noted(
-            self.connection()
-                .execute("DELETE FROM projection WHERE root = ?1", [root]),
-        )
-        .is_ok()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp() -> PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "layrs-derived-{}-{}-{}",
-            std::process::id(),
-            super::super::change_index::now(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(root.join("metadata")).unwrap();
-        root
-    }
-
-    /// Values are zstd frames: a frame declaring more than the reader's
-    /// bound is never inflated, and bytes that are not a frame are a
-    /// malformed value.
-    #[test]
-    fn values_are_compressed_and_bounded_before_they_are_inflated() {
-        let store = temp();
-        let value = vec![7_u8; 100_000];
-        change_index_put(&store, "w", &value).unwrap();
-        let stored: Vec<u8> = Connection::open(path(&store))
-            .unwrap()
-            .query_row(
-                "SELECT bytes FROM change_index WHERE worktree = 'w'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(stored.len() < 1_000, "{}", stored.len());
-        assert!(matches!(
-            change_index_get(&store, "w", 100_000),
-            Stored::Present(bytes) if bytes == value
-        ));
-        assert!(matches!(
-            change_index_get(&store, "w", 99_999),
-            Stored::Malformed
-        ));
-        Connection::open(path(&store))
-            .unwrap()
-            .execute(
-                "UPDATE change_index SET bytes = x'00010203' WHERE worktree = 'w'",
-                [],
-            )
-            .unwrap();
-        assert!(matches!(
-            change_index_get(&store, "w", 1 << 20),
-            Stored::Malformed
-        ));
-        let _ = fs::remove_dir_all(store);
-    }
-
-    #[test]
-    fn values_round_trip_and_a_foreign_database_is_replaced() {
-        let store = temp();
-        assert!(matches!(
-            change_index_get(&store, "w", 1 << 20),
-            Stored::Missing
-        ));
-        change_index_put(&store, "w", b"index").unwrap();
-        assert!(change_index_exists(&store, "w"));
-        assert!(matches!(
-            change_index_get(&store, "w", 1 << 20),
-            Stored::Present(bytes) if bytes == b"index"
-        ));
-        // Larger than allowed: malformed, never truncated.
-        assert!(matches!(
-            change_index_get(&store, "w", 4),
-            Stored::Malformed
-        ));
-        let projections = Projections::open(&store, Access::Create).unwrap();
-        projections.insert("a", None, false, b"complete a").unwrap();
-        let seq_of = |root: &str| {
-            projections
-                .rows()
-                .into_iter()
-                .find(|row| row.root == root)
-                .map(|row| row.seq)
-                .unwrap()
-        };
-        let a = seq_of("a");
-        projections
-            .insert("b", Some(("a", a)), false, b"delta b")
-            .unwrap();
-        assert!(projections.touch("a"));
-        assert!(!projections.touch("missing"));
-        assert_eq!(
-            projections
-                .rows()
-                .iter()
-                .map(|row| (row.root.as_str(), row.base.as_deref()))
-                .collect::<Vec<_>>(),
-            [("a", None), ("b", Some("a"))]
-        );
-        assert_eq!(
-            projections.newest_complete(1 << 20, false),
-            Some(("a".into(), seq_of("a"), b"complete a".to_vec()))
-        );
-        // A complete projection naming files by position is no base for a
-        // caller without positions.
-        projections.insert("p", None, true, b"complete p").unwrap();
-        assert_eq!(
-            projections.newest_complete(1 << 20, false),
-            Some(("a".into(), seq_of("a"), b"complete a".to_vec()))
-        );
-        assert_eq!(
-            projections.newest_complete(1 << 20, true),
-            Some(("p".into(), seq_of("p"), b"complete p".to_vec()))
-        );
-        projections.remove("p");
-        projections.remove("a");
-        assert_eq!(projections.count(), 1);
-        drop(projections);
-        change_index_delete(&store, "w");
-        assert!(!change_index_exists(&store, "w"));
-        // A database with another schema (here a view that would never
-        // finish) is never queried, and a writer replaces it.
-        {
-            let foreign = Connection::open(path(&store)).unwrap();
-            foreign
-                .execute_batch(
-                    "DROP TABLE change_index; CREATE VIEW change_index (worktree, bytes) AS \
-                     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) \
-                     SELECT 'w', x'00' FROM n",
-                )
-                .unwrap();
-        }
-        assert!(Projections::open(&store, Access::Write).is_none());
-        // Read as a damaged value: the next save replaces the database.
-        assert!(matches!(
-            change_index_get(&store, "w", 1 << 20),
-            Stored::Malformed
-        ));
-        change_index_put(&store, "w", b"again").unwrap();
-        assert!(matches!(
-            change_index_get(&store, "w", 1 << 20),
-            Stored::Present(bytes) if bytes == b"again"
-        ));
-        // A value that is not a blob, or larger than allowed, is refused by
-        // the statement that reads it.
-        {
-            let foreign = Connection::open(path(&store)).unwrap();
-            foreign
-                .execute(
-                    "UPDATE change_index SET bytes = 'text' WHERE worktree = 'w'",
-                    [],
-                )
-                .unwrap();
-        }
-        assert!(matches!(
-            change_index_get(&store, "w", 1 << 20),
-            Stored::Malformed
-        ));
-        // Garbage instead of a database: the same.
-        fs::write(path(&store), b"not a database at all, not even close").unwrap();
-        assert!(!change_index_exists(&store, "w"));
-        change_index_put(&store, "w", b"third").unwrap();
-        assert!(change_index_exists(&store, "w"));
-        // No file besides the database is ever written.
-        assert!(
-            !store
-                .join("metadata")
-                .join("derived.sqlite3-journal")
-                .exists()
-        );
-        // A journal beside it (planted, or another program's), linked to a
-        // file outside, is never seen, replayed or written.
-        let sidecar = store.join("metadata").join("derived.sqlite3-journal");
-        let outside = store.join("outside.txt");
-        fs::write(&outside, vec![0xd9_u8; 4096]).unwrap();
-        fs::hard_link(&outside, &sidecar).unwrap();
-        assert!(matches!(
-            change_index_get(&store, "w", 1 << 20),
-            Stored::Present(bytes) if bytes == b"third"
-        ));
-        change_index_put(&store, "w", b"fourth").unwrap();
-        assert_eq!(fs::read(&outside).unwrap(), vec![0xd9_u8; 4096]);
-        fs::remove_file(&sidecar).unwrap();
-        // A database file with another link (a hard-link backup, or one
-        // planted) is read, never written: a writer takes the name back and
-        // starts a fresh database; the other link keeps its bytes.
-        let elsewhere = store.join("elsewhere.sqlite3");
-        fs::rename(path(&store), &elsewhere).unwrap();
-        fs::hard_link(&elsewhere, path(&store)).unwrap();
-        let before = fs::read(&elsewhere).unwrap();
-        assert!(matches!(
-            change_index_get(&store, "w", 1 << 20),
-            Stored::Present(bytes) if bytes == b"fourth"
-        ));
-        change_index_put(&store, "w", b"linked").unwrap();
-        assert_eq!(fs::read(&elsewhere).unwrap(), before);
-        assert!(matches!(
-            change_index_get(&store, "w", 1 << 20),
-            Stored::Present(bytes) if bytes == b"linked"
-        ));
-        fs::remove_file(&elsewhere).unwrap();
-        // An empty WAL beside it (which would switch SQLite to WAL mode)
-        // with a shared-memory file linked outside: never seen or written.
-        let wal = store.join("metadata").join("derived.sqlite3-wal");
-        let shm = store.join("metadata").join("derived.sqlite3-shm");
-        fs::write(&wal, b"").unwrap();
-        fs::write(&outside, b"").unwrap();
-        fs::hard_link(&outside, &shm).unwrap();
-        assert!(matches!(
-            change_index_get(&store, "w", 1 << 20),
-            Stored::Present(bytes) if bytes == b"linked"
-        ));
-        change_index_put(&store, "w", b"fourth").unwrap();
-        assert!(matches!(
-            change_index_get(&store, "w", 1 << 20),
-            Stored::Present(bytes) if bytes == b"fourth"
-        ));
-        assert_eq!(fs::read(&outside).unwrap(), b"");
-        assert_eq!(fs::read(&wal).unwrap(), b"");
-        // An empty database (another process creating it) is initialized in
-        // place; one of a newer version of this cache is kept, unread.
-        fs::write(path(&store), b"").unwrap();
-        change_index_put(&store, "w", b"fifth").unwrap();
-        {
-            let newer = Connection::open(path(&store)).unwrap();
-            newer
-                .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
-                .unwrap();
-        }
-        assert!(change_index_put(&store, "w", b"sixth").is_err());
-        assert!(matches!(
-            change_index_get(&store, "w", 1 << 20),
-            Stored::Unreadable
-        ));
-        let _ = fs::remove_dir_all(store);
-    }
-}
+mod tests;

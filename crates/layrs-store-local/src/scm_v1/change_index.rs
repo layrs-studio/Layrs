@@ -20,7 +20,7 @@
 //! very projection is supplied again (`resolve`); until then its file is read,
 //! as for an entry that does not exist.
 use super::checkout::CheckoutProjectionEntry;
-use super::derived_cache::{self, Presence, Stored};
+use super::derived_cache::change_index::{self as table, Presence, Stored};
 use super::status_view::{self, Proof};
 use layrs_core::scm::{FileId, TreeId, WorktreeId};
 use std::collections::BTreeMap;
@@ -193,7 +193,7 @@ impl ChangeIndex {
     /// database may hold one: it counts as existing, read as empty).
     pub fn is_enabled(store_root: &Path, worktree_id: &WorktreeId) -> bool {
         !matches!(
-            derived_cache::change_index_presence(store_root, worktree_id.as_str()),
+            table::presence(store_root, worktree_id.as_str()),
             Presence::Missing
         )
     }
@@ -227,7 +227,7 @@ impl ChangeIndex {
         let empty = Self::empty(worktree_id, stat::COARSE_MARGIN_NANOS);
         let stored = {
             let _span = crate::perf::span("change_index.read");
-            derived_cache::change_index_get(store_root, worktree_id.as_str(), MAX_INDEX_BYTES)
+            table::get(store_root, worktree_id.as_str(), MAX_INDEX_BYTES)
         };
         let _span = crate::perf::span("change_index.decode");
         match stored {
@@ -265,13 +265,14 @@ impl ChangeIndex {
                 view.unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
             )
         });
-        match view {
-            Some(view) => derived_cache::change_index_put_all(
-                store_root,
-                &[(worktree, &index), (&status_view::key(worktree), &view)],
-            ),
-            None => derived_cache::change_index_put(store_root, worktree, &index),
-        }
+        let view_key = status_view::key(worktree);
+        let view = view
+            .as_ref()
+            .map(|view| (view_key.as_str(), view.as_slice()));
+        let values: Vec<_> = std::iter::once((worktree, index.as_slice()))
+            .chain(view)
+            .collect();
+        table::put(store_root, &values)
     }
 
     /// The status view, when the entries are still those it was built from.
@@ -286,7 +287,7 @@ impl ChangeIndex {
     }
 
     pub fn remove(store_root: &Path, worktree_id: &WorktreeId) {
-        derived_cache::change_index_delete(store_root, worktree_id.as_str());
+        table::delete(store_root, worktree_id.as_str());
         status_view::remove(store_root, worktree_id.as_str());
     }
 
