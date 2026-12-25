@@ -46,7 +46,7 @@ use super::*;
 use bytes::Bytes;
 use futures_util::stream;
 use layrs_core::scm::{ObjectId, SpaceId, Timestamp};
-use layrs_sync::v3::{Compression, ObjectDescriptor, ObjectKind};
+use layrs_sync::v3::{Compression, ObjectDescriptor, ObjectKind, evidence_object_id};
 pub use releases::*;
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{Postgres, Row, Transaction};
@@ -137,15 +137,8 @@ impl PgCollaborationStore {
     }
     async fn evidence<T: Serialize>(&self, value: &T) -> V3StoreResult<PreparedCasObject> {
         let bytes = serde_jcs::to_vec(value).map_err(bad)?;
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"layrs-evidence-v1\0");
-        hash.update(&bytes);
-        self.prepare(
-            ObjectKind::Evidence,
-            parse(format!("blake3:{}", hash.finalize().to_hex()))?,
-            bytes,
-        )
-        .await
+        self.prepare(ObjectKind::Evidence, evidence_object_id(&bytes), bytes)
+            .await
     }
     async fn prepare(
         &self,

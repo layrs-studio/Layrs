@@ -8,7 +8,7 @@ use layrs_store_server::v3::FsCasMaintenance;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 pub async fn command(pool: &PgPool, config: &ServerConfig, args: &[String]) -> GcResult<Value> {
     match args.first().map(String::as_str) {
@@ -37,7 +37,6 @@ pub async fn command(pool: &PgPool, config: &ServerConfig, args: &[String]) -> G
                 Path::new(&args[2]),
                 action,
                 &SystemGcClock,
-                &NoFaults,
             )
             .await
         }
@@ -46,32 +45,30 @@ pub async fn command(pool: &PgPool, config: &ServerConfig, args: &[String]) -> G
         }
     }
 }
-pub trait GcFaults: Send + Sync {
-    /// MAX marks durable active journal; MAX-1 marks durable completion.
-    fn after_mutation(&self, index: usize) -> GcResult<()>;
+/// The durable points of an action. A crash after any of them is recoverable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Boundary {
+    Started,
+    Candidate(usize),
+    Completed,
 }
-pub struct NoFaults;
-impl GcFaults for NoFaults {
-    fn after_mutation(&self, _: usize) -> GcResult<()> {
-        Ok(())
-    }
+#[cfg(feature = "test-support")]
+thread_local!(static STOP_AFTER: std::cell::Cell<Option<Boundary>> = const { std::cell::Cell::new(None) });
+/// Fails the next action of this thread that reaches `boundary`, as a crash there would.
+#[cfg(feature = "test-support")]
+pub fn stop_after(boundary: Boundary) {
+    STOP_AFTER.set(Some(boundary));
 }
-fn validate_completion(
-    value: &Completion,
-    id: &str,
-    action: &str,
-    plan: &GcPlan,
-    now: u64,
-) -> GcResult<()> {
-    if value.plan_id != id
-        || value.action != action
-        || value.completed_at < plan.created_at
-        || value.completed_at > now
-        || value.affected.checked_add(value.retained) != Some(plan.candidates.len())
-        || (action != "purge" && value.retained != 0)
-    {
-        return Err("GC completion journal is inconsistent".into());
+#[cfg(feature = "test-support")]
+fn reached(boundary: Boundary) -> GcResult<()> {
+    if STOP_AFTER.get() == Some(boundary) {
+        STOP_AFTER.set(None);
+        return Err("injected process-stop boundary".into());
     }
+    Ok(())
+}
+#[cfg(not(feature = "test-support"))]
+fn reached(_: Boundary) -> GcResult<()> {
     Ok(())
 }
 fn record(plan: &str, name: &str) -> String {
@@ -218,6 +215,190 @@ pub async fn create_plan(
     )
 }
 
+/// One action on a stored plan, with the maintenance fence held.
+struct Action<'a> {
+    root: Directory,
+    id: &'a str,
+    name: &'a str,
+    plan: GcPlan,
+    journal: Active,
+    resumed: bool,
+}
+
+impl<'a> Action<'a> {
+    fn open(config: &ServerConfig, id: &'a str, name: &'a str) -> GcResult<Self> {
+        let root = Directory::root(&config.cas_root)?;
+        check_restore_marker(&root)?;
+        let bytes = root
+            .read(&record(id, "plan"), MAX_RECORD_BYTES)?
+            .ok_or("GC plan missing")?;
+        if roots::digest(&bytes) != id {
+            return Err("GC plan digest mismatch".into());
+        }
+        let plan: GcPlan = parse(&bytes)?;
+        validate_config(&root, config, &plan)?;
+        let journal = Active {
+            plan_id: id.into(),
+            action: name.into(),
+        };
+        let previous = active(&root)?;
+        if previous.as_ref().is_some_and(|value| value != &journal) {
+            return Err("another GC action requires recovery".into());
+        }
+        for terminal in ["restore", "purge"] {
+            if name != terminal
+                && root
+                    .read(&record(id, terminal), MAX_RECORD_BYTES)?
+                    .is_some()
+            {
+                return Err("GC plan is already terminal".into());
+            }
+        }
+        Ok(Self {
+            root,
+            id,
+            name,
+            plan,
+            journal,
+            resumed: previous.is_some(),
+        })
+    }
+
+    fn completion(&self, action: &str, now: u64) -> GcResult<Option<Completion>> {
+        let Some(bytes) = self.root.read(&record(self.id, action), MAX_RECORD_BYTES)? else {
+            return Ok(None);
+        };
+        let value: Completion = parse(&bytes)?;
+        if value.plan_id != self.id
+            || value.action != action
+            || value.completed_at < self.plan.created_at
+            || value.completed_at > now
+            || value.affected.checked_add(value.retained) != Some(self.plan.candidates.len())
+            || (action != "purge" && value.retained != 0)
+        {
+            return Err("GC completion journal is inconsistent".into());
+        }
+        Ok(Some(value))
+    }
+
+    fn check_quarantine_delay(&self, now: u64) -> GcResult<()> {
+        let quarantined = self
+            .completion("quarantine", now)?
+            .ok_or("GC quarantine not completed")?;
+        if now - quarantined.completed_at < self.plan.retain_seconds {
+            return Err("GC quarantine retention delay not elapsed".into());
+        }
+        Ok(())
+    }
+
+    /// Checks every candidate before the first one moves, and counts those a
+    /// purge must keep.
+    fn check_candidates(&self, protected: &BTreeSet<String>) -> GcResult<usize> {
+        let candidates = &self.plan.candidates;
+        if candidates.windows(2).any(|p| p[0].path >= p[1].path) {
+            return Err("GC candidates are not strictly ordered".into());
+        }
+        // An absent quarantine folder would make the reads below fail.
+        self.root
+            .child(".layrs-retention", true)?
+            .child(self.id, true)?
+            .child("quarantine", true)?;
+        let mut total = 0u64;
+        let mut kept = 0;
+        for (index, candidate) in candidates.iter().enumerate() {
+            if object_id(&candidate.path).as_deref() != Some(candidate.object_id.as_str()) {
+                return Err("GC candidate path differs from ID".into());
+            }
+            total = total
+                .checked_add(candidate.identity.bytes)
+                .ok_or("GC byte overflow")?;
+            if total > MAX_TOTAL_BYTES {
+                return Err("GC byte bound exceeded".into());
+            }
+            let modified = u64::try_from(candidate.identity.modified_seconds)
+                .map_err(|_| "GC candidate timestamp invalid")?;
+            if modified > self.plan.created_at
+                || self.plan.created_at - modified < self.plan.retain_seconds
+            {
+                return Err("GC candidate retention age invalid".into());
+            }
+            if !protected.contains(&candidate.object_id) {
+                self.check_movable(index, candidate)?;
+            } else if self.name == "purge" {
+                self.check_protected(index, candidate)?;
+                kept += 1;
+            } else {
+                return Err("GC candidate acquired an authority/reservation".into());
+            }
+        }
+        Ok(kept)
+    }
+
+    fn check_protected(&self, index: usize, candidate: &Candidate) -> GcResult<()> {
+        let stored = self.root.fingerprint(&quarantine(self.id, index))?;
+        let source = self.root.fingerprint(&candidate.path)?;
+        if stored.as_ref().is_some_and(|value| !candidate.is(value)) {
+            return Err("GC protected quarantine changed".into());
+        }
+        if source.as_ref().is_some_and(|(identity, raw_sha256)| {
+            identity.bytes != candidate.identity.bytes || *raw_sha256 != candidate.raw_sha256
+        }) {
+            return Err("GC protected source collision; both copies retained".into());
+        }
+        if source.is_none() && stored.is_none() {
+            return Err("GC protected candidate missing".into());
+        }
+        Ok(())
+    }
+
+    fn check_movable(&self, index: usize, candidate: &Candidate) -> GcResult<()> {
+        let source = self.root.fingerprint(&candidate.path)?;
+        let stored = self.root.fingerprint(&quarantine(self.id, index))?;
+        match (source, stored) {
+            (Some(value), None) if self.name != "purge" => {
+                if !candidate.is(&value) {
+                    return Err("GC source changed".into());
+                }
+            }
+            (None, Some(value)) => {
+                if !candidate.is(&value) {
+                    return Err("GC quarantine changed".into());
+                }
+            }
+            (None, None) if self.name == "purge" && self.resumed => (),
+            _ => return Err("GC candidate missing, duplicated or inconsistent".into()),
+        }
+        Ok(())
+    }
+
+    /// Moves or removes the candidates. One already done by an interrupted run is skipped.
+    fn apply(&self, protected: &BTreeSet<String>) -> GcResult<usize> {
+        let present = |path: &str| Ok::<_, GcError>(self.root.fingerprint(path)?.is_some());
+        let mut affected = 0;
+        for (index, candidate) in self.plan.candidates.iter().enumerate() {
+            let live = candidate.path.as_str();
+            let held = quarantine(self.id, index);
+            let keep = self.name == "purge" && protected.contains(&candidate.object_id);
+            match self.name {
+                "quarantine" if present(live)? => self.root.move_checked(live, &held, candidate)?,
+                "restore" if present(&held)? => self.root.move_checked(&held, live, candidate)?,
+                // A reservation acquired since quarantine must not strand its only
+                // bytes outside the active CAS. Never overwrite an existing object.
+                "purge" if keep => {
+                    if !present(live)? && present(&held)? {
+                        self.root.move_checked(&held, live, candidate)?
+                    }
+                }
+                "purge" if present(&held)? => self.root.unlink_checked(&held, candidate)?,
+                _ => (),
+            }
+            affected += usize::from(!keep);
+            reached(Boundary::Candidate(index))?;
+        }
+        Ok(affected)
+    }
+}
+
 pub async fn execute(
     pool: &PgPool,
     config: &ServerConfig,
@@ -225,186 +406,41 @@ pub async fn execute(
     backup: &Path,
     action: &str,
     clock: &dyn GcClock,
-    faults: &dyn GcFaults,
 ) -> GcResult<Value> {
     if !id_valid(id) || !matches!(action, "quarantine" | "restore" | "purge") {
         return Err("invalid GC action/plan ID".into());
     }
     let _fence = FsCasMaintenance::try_acquire(&config.cas_root)?;
-    let root = Directory::root(&config.cas_root)?;
-    check_restore_marker(&root)?;
-    let bytes = root
-        .read(&record(id, "plan"), MAX_RECORD_BYTES)?
-        .ok_or("GC plan missing")?;
-    if roots::digest(&bytes) != id {
-        return Err("GC plan digest mismatch".into());
-    }
-    let plan: GcPlan = parse(&bytes)?;
-    validate_config(&root, config, &plan)?;
-    let journal = Active {
-        plan_id: id.into(),
-        action: action.into(),
-    };
-    let previous = active(&root)?;
-    if previous.as_ref().is_some_and(|value| value != &journal) {
-        return Err("another GC action requires recovery".into());
-    }
-    let completion_path = record(id, action);
-    if (action != "restore"
-        && root
-            .read(&record(id, "restore"), MAX_RECORD_BYTES)?
-            .is_some())
-        || (action != "purge" && root.read(&record(id, "purge"), MAX_RECORD_BYTES)?.is_some())
-    {
-        return Err("GC plan is already terminal".into());
-    }
-    if let Some(bytes) = root.read(&completion_path, MAX_RECORD_BYTES)? {
-        let complete: Completion = parse(&bytes)?;
-        validate_completion(&complete, id, action, &plan, clock.now()?)?;
-        if previous.is_some() {
-            root.remove_record(ACTIVE, &serde_jcs::to_vec(&journal)?)?
+    let run = Action::open(config, id, action)?;
+    let journal = serde_jcs::to_vec(&run.journal)?;
+    if let Some(done) = run.completion(action, clock.now()?)? {
+        if run.resumed {
+            run.root.remove_record(ACTIVE, &journal)?
         }
         return Ok(
-            json!({"schemaVersion":"layrs.gc-result.v1","planId":id,"action":action,"replayed":true,"affected":complete.affected,"retained":complete.retained}),
+            json!({"schemaVersion":"layrs.gc-result.v1","planId":id,"action":action,"replayed":true,"affected":done.affected,"retained":done.retained}),
         );
     }
-    if root
-        .read(&record(id, "restore"), MAX_RECORD_BYTES)?
-        .is_some()
-        || root.read(&record(id, "purge"), MAX_RECORD_BYTES)?.is_some()
-    {
-        return Err("GC plan is already terminal".into());
-    }
-    let roots = roots::read(pool, config, backup, &root).await?;
+    let roots = roots::read(pool, config, backup, &run.root).await?;
     if action != "purge"
-        && (roots.digest != plan.roots_sha256 || roots.backup_digest != plan.backup_manifest_sha256)
+        && (roots.digest != run.plan.roots_sha256
+            || roots.backup_digest != run.plan.backup_manifest_sha256)
     {
         return Err("GC roots or backup changed; plan refused".into());
     }
     let now = clock.now()?;
-    if now < plan.created_at {
+    if now < run.plan.created_at {
         return Err("GC clock moved backwards".into());
     }
     if action == "purge" {
-        let completed: Completion = parse(
-            &root
-                .read(&record(id, "quarantine"), MAX_RECORD_BYTES)?
-                .ok_or("GC quarantine not completed")?,
-        )?;
-        validate_completion(&completed, id, "quarantine", &plan, now)?;
-        if completed.completed_at > now || now - completed.completed_at < plan.retain_seconds {
-            return Err("GC quarantine retention delay not elapsed".into());
-        }
+        run.check_quarantine_delay(now)?;
     }
-    // Prevalidate every candidate before starting any mutation. Restoration also
-    // supports an interrupted quarantine, but requires finishing its journal first.
-    let mut retained = 0;
-    let mut total = 0u64;
-    if plan.candidates.windows(2).any(|p| p[0].path >= p[1].path) {
-        return Err("GC candidates are not strictly ordered".into());
+    let retained = run.check_candidates(&roots.retained)?;
+    if !run.resumed {
+        run.root.write_new(ACTIVE, &journal)?
     }
-    for (index, candidate) in plan.candidates.iter().enumerate() {
-        if object_id(&candidate.path).as_deref() != Some(candidate.object_id.as_str()) {
-            return Err("GC candidate path differs from ID".into());
-        }
-        total = total
-            .checked_add(candidate.identity.bytes)
-            .ok_or("GC byte overflow")?;
-        if total > MAX_TOTAL_BYTES {
-            return Err("GC byte bound exceeded".into());
-        }
-        let modified = u64::try_from(candidate.identity.modified_seconds)
-            .map_err(|_| "GC candidate timestamp invalid")?;
-        if modified > plan.created_at || plan.created_at - modified < plan.retain_seconds {
-            return Err("GC candidate retention age invalid".into());
-        }
-        if roots.retained.contains(&candidate.object_id) {
-            if action == "purge" {
-                let stored = root.fingerprint(&quarantine(id, index))?;
-                let source = root.fingerprint(&candidate.path)?;
-                if let Some(value) = &stored {
-                    if value != &(candidate.identity.clone(), candidate.raw_sha256.clone()) {
-                        return Err("GC protected quarantine changed".into());
-                    }
-                }
-                if let Some(value) = &source {
-                    if value.0.bytes != candidate.identity.bytes || value.1 != candidate.raw_sha256
-                    {
-                        return Err("GC protected source collision; both copies retained".into());
-                    }
-                }
-                if source.is_none() && stored.is_none() {
-                    return Err("GC protected candidate missing".into());
-                }
-                retained += 1;
-                continue;
-            }
-            return Err("GC candidate acquired an authority/reservation".into());
-        }
-        let destination = quarantine(id, index);
-        // Ensure destination parent exists before optional reads; empty directories
-        // are not data changes, and are retained for audit/recovery.
-        root.child(".layrs-retention", true)?
-            .child(id, true)?
-            .child("quarantine", true)?;
-        let source = root.fingerprint(&candidate.path)?;
-        let stored = root.fingerprint(&destination)?;
-        match (source, stored) {
-            (Some(value), None) if action != "purge" => {
-                if value != (candidate.identity.clone(), candidate.raw_sha256.clone()) {
-                    return Err("GC source changed".into());
-                }
-            }
-            (None, Some(value)) => {
-                if value != (candidate.identity.clone(), candidate.raw_sha256.clone()) {
-                    return Err("GC quarantine changed".into());
-                }
-            }
-            (None, None) if action == "purge" && previous.is_some() => (),
-            _ => return Err("GC candidate missing, duplicated or inconsistent".into()),
-        }
-    }
-    let active_bytes = serde_jcs::to_vec(&journal)?;
-    if previous.is_none() {
-        root.write_new(ACTIVE, &active_bytes)?
-    }
-    faults.after_mutation(usize::MAX)?;
-    let mut affected = 0;
-    for (index, candidate) in plan.candidates.iter().enumerate() {
-        if action == "purge" && roots.retained.contains(&candidate.object_id) {
-            let destination = quarantine(id, index);
-            // A reservation acquired since quarantine must not strand its only
-            // bytes outside the active CAS. Never overwrite an existing object.
-            if root.fingerprint(&candidate.path)?.is_none()
-                && root.fingerprint(&destination)?.is_some()
-            {
-                root.move_checked(&destination, &candidate.path, candidate)?;
-            }
-            faults.after_mutation(index)?;
-            continue;
-        }
-        let destination = quarantine(id, index);
-        match action {
-            "quarantine" => {
-                if root.fingerprint(&candidate.path)?.is_some() {
-                    root.move_checked(&candidate.path, &destination, candidate)?
-                }
-            }
-            "restore" => {
-                if root.fingerprint(&destination)?.is_some() {
-                    root.move_checked(&destination, &candidate.path, candidate)?
-                }
-            }
-            "purge" => {
-                if root.fingerprint(&destination)?.is_some() {
-                    root.unlink_checked(&destination, candidate)?
-                }
-            }
-            _ => unreachable!(),
-        }
-        affected += 1;
-        faults.after_mutation(index)?;
-    }
+    reached(Boundary::Started)?;
+    let affected = run.apply(&roots.retained)?;
     let completion = Completion {
         plan_id: id.into(),
         action: action.into(),
@@ -412,9 +448,10 @@ pub async fn execute(
         affected,
         retained,
     };
-    root.write_new(&completion_path, &serde_jcs::to_vec(&completion)?)?;
-    faults.after_mutation(usize::MAX - 1)?;
-    root.remove_record(ACTIVE, &active_bytes)?;
+    run.root
+        .write_new(&record(id, action), &serde_jcs::to_vec(&completion)?)?;
+    reached(Boundary::Completed)?;
+    run.root.remove_record(ACTIVE, &journal)?;
     roots.transaction.commit().await?;
     Ok(
         json!({"schemaVersion":"layrs.gc-result.v1","planId":id,"action":action,"replayed":false,"affected":affected,"retained":retained,"cataloguedRetained":roots.catalog.len()}),

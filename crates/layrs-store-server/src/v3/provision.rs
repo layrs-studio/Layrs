@@ -298,10 +298,7 @@ impl PgV3Repository {
             }],
         };
         let rules_bytes = serde_jcs::to_vec(&rules).map_err(bad)?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"layrs-evidence-v1\0");
-        hasher.update(&rules_bytes);
-        let rules_id = ObjectId::parse(format!("blake3:{}", hasher.finalize())).map_err(bad)?;
+        let rules_id = evidence_object_id(&rules_bytes);
         let policy_id = PolicyId::parse(format!("policy:{space_seed}:owner")).map_err(bad)?;
         let policy_version_id =
             PolicyVersionId::parse(format!("policy-version:{space_seed}:initial")).map_err(bad)?;

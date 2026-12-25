@@ -31,7 +31,13 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync",
 uuid = { version = "1", features = ["v4"] }
 url = "2"
 
+[features]
+# Test support: short-lived plans and stops at the durable points of the
+# garbage collection. Enabled only by test builds.
+test-support = []
+
 [dev-dependencies]
+layrs-server = { path = ".", features = ["test-support"] }
 layrs-store = { path = "../layrs-store" }
 layrs-weave = { path = "../layrs-weave" }
 layrs-runner = { path = "../layrs-runner" }

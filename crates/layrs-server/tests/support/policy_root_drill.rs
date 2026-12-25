@@ -37,10 +37,7 @@ async fn policy(
     label: &str,
 ) -> (ProductEnvelope, PolicySet) {
     let bytes = serde_jcs::to_vec(&rules).unwrap();
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"layrs-evidence-v1\0");
-    hasher.update(&bytes);
-    let evidence = object_id(&format!("blake3:{}", hasher.finalize()));
+    let evidence = evidence_object_id(&bytes);
     upload(
         facade,
         principal,

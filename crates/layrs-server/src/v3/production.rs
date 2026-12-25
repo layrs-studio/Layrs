@@ -42,16 +42,11 @@ impl ProductionV3Facade {
             plan_lifetime_seconds: 900,
         }
     }
-    /// Shorten signed transfer grants without changing the maximum lifetime.
-    /// Already persisted plans keep their original immutable expiry.
-    pub fn with_plan_lifetime_seconds(mut self, seconds: u64) -> Result<Self, V3ServiceError> {
-        if !(1..=900).contains(&seconds) {
-            return Err(V3ServiceError::InvalidRequest {
-                code: "invalid_plan_lifetime",
-            });
-        }
+    /// Lets a test wait for a plan to expire.
+    #[cfg(feature = "test-support")]
+    pub fn with_plan_lifetime_seconds(mut self, seconds: u64) -> Self {
         self.plan_lifetime_seconds = seconds;
-        Ok(self)
+        self
     }
     /// One connection for statements that follow each other. It is given back
     /// before anything that needs its own.

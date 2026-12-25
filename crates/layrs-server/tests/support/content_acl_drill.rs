@@ -112,10 +112,7 @@ impl Http {
     ) -> (PolicySet, ProductEnvelope, SyncTransactionReceipt) {
         let rules = json!({"schemaVersion":"layrs.space-policy-rules.v2","rules":[],"contentPolicies":[{"principalIds":[principal],"default":"deny","rules":[{"effect":"allow","selector":{"kind":"subtree","path":"public"}},{"effect":"deny","selector":{"kind":if deny_public {"subtree"} else {"exact"},"path":if deny_public {"public"} else {"public/blocked.txt"}}}]}]});
         let bytes = serde_jcs::to_vec(&rules).unwrap();
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"layrs-evidence-v1\0");
-        hash.update(&bytes);
-        let evidence = ObjectId::parse(format!("blake3:{}", hash.finalize())).unwrap();
+        let evidence = evidence_object_id(&bytes);
         let client = ClientId::parse("client:acl-admin").unwrap();
         self.server.upload(
             &self.space,

@@ -157,12 +157,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
     let clients = server.root.with_extension("clients");
     let repository = server.repository().await;
     let short_plans = router(V3HttpState::new(
-        Arc::new(
-            server
-                .facade(&repository)
-                .with_plan_lifetime_seconds(3)
-                .unwrap(),
-        ),
+        Arc::new(server.facade(&repository).with_plan_lifetime_seconds(3)),
         V3HttpLimits::default(),
     ));
     let lose_response = Arc::new(std::sync::atomic::AtomicBool::new(true));

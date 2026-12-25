@@ -4,7 +4,7 @@ use super::{PgV3Repository, V3StoreError, V3StoreResult};
 use layrs_core::scm::SpaceId;
 use layrs_sync::v3::ObjectDescriptor;
 use serde::Serialize;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,17 +49,6 @@ pub struct CasBudgetUsage {
 /// Database credentials are the authority for this maintenance-only read.
 /// Do not expose it through an unauthenticated or ordinary-user HTTP endpoint.
 pub async fn read_cas_budget(
-    pool: &PgPool,
-    space: Option<&SpaceId>,
-) -> V3StoreResult<CasBudgetUsage> {
-    let mut tx = pool.begin().await?;
-    let result = usage(&mut tx, space, &[]).await?;
-    tx.commit().await?;
-    Ok(result)
-}
-
-/// Caller-owned transaction variant for authenticated administrator reads.
-pub async fn read_cas_budget_in(
     tx: &mut Transaction<'_, Postgres>,
     space: Option<&SpaceId>,
 ) -> V3StoreResult<CasBudgetUsage> {

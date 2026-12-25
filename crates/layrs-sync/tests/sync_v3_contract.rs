@@ -116,13 +116,12 @@ fn product_and_evidence_identity_vectors_are_exact() {
                 expected_byte_length,
                 expected_object_id,
             } => {
-                assert_eq!(domain, EVIDENCE_IDENTITY_DOMAIN, "{name}");
+                assert_eq!(domain, "layrs-evidence-v1", "{name}");
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(input_base64)
                     .unwrap();
-                let identity = hash_evidence_reader(bytes.as_slice()).unwrap();
-                assert_eq!(identity.byte_len, expected_byte_length, "{name}");
-                assert_eq!(identity.object_id, expected_object_id, "{name}");
+                assert_eq!(bytes.len() as u64, expected_byte_length, "{name}");
+                assert_eq!(evidence_object_id(&bytes), expected_object_id, "{name}");
             }
             HashVector::Product {
                 name,
@@ -202,13 +201,16 @@ fn product_identity_reject_vectors_are_enforced() {
 }
 
 #[test]
-fn evidence_streaming_enforces_length_limit() {
-    use std::io::Read as _;
-    let too_large = std::io::repeat(0).take(MAX_EVIDENCE_BYTE_LEN + 1);
-    assert!(matches!(
-        hash_evidence_reader(too_large),
-        Err(EvidenceIdentityError::TooLarge { .. })
-    ));
+fn evidence_descriptors_enforce_the_length_limit() {
+    let evidence = |length| ObjectDescriptor {
+        kind: ObjectKind::Evidence,
+        object_id: evidence_object_id(b""),
+        canonical_byte_len: length,
+        encoded_byte_len: length,
+        compression: Compression::Identity,
+    };
+    assert!(evidence(MAX_EVIDENCE_BYTE_LEN).validate_v3().is_ok());
+    assert!(evidence(MAX_EVIDENCE_BYTE_LEN + 1).validate_v3().is_err());
 }
 
 #[test]

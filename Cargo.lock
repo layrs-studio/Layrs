@@ -1185,6 +1185,7 @@ dependencies = [
  "layrs-core",
  "layrs-lens-sdk",
  "layrs-runner",
+ "layrs-server",
  "layrs-store",
  "layrs-store-local",
  "layrs-store-server",

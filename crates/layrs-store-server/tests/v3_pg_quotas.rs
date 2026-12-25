@@ -19,6 +19,11 @@ impl PolicyAuthorizer for Allow {
     }
 }
 
+async fn budget(pool: &PgPool, space: Option<&SpaceId>) -> CasBudgetUsage {
+    let mut tx = pool.begin().await.unwrap();
+    read_cas_budget(&mut tx, space).await.unwrap()
+}
+
 #[tokio::test]
 #[ignore = "requires LAYRS_TEST_DATABASE_URL with CREATE DATABASE; isolated PG + real CAS"]
 async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() {
@@ -93,7 +98,7 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
             deterministic_plan_id(&space, &next.actor.client_id, &next.actor.request_id).unwrap();
         next
     };
-    let usage = read_cas_budget(&pool, Some(&space)).await.unwrap();
+    let usage = budget(&pool, Some(&space)).await;
     assert_eq!(
         (
             usage.objects,
@@ -102,10 +107,7 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
         ),
         (1, 20, 20)
     );
-    assert_eq!(
-        read_cas_budget(&pool, None).await.unwrap().charged_bytes,
-        28
-    );
+    assert_eq!(budget(&pool, None).await.charged_bytes, 28);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM object_plans")
             .fetch_one(&pool)
@@ -132,7 +134,7 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
         .create_object_plan(&principal, &next_context("dedup"), vec![descriptor.clone()])
         .await
         .unwrap();
-    assert_eq!(read_cas_budget(&pool, Some(&space)).await.unwrap(), usage);
+    assert_eq!(budget(&pool, Some(&space)).await, usage);
     let contexts: Vec<_> = (0..20)
         .map(|i| next_context(&format!("burst-{i}")))
         .collect();
@@ -145,7 +147,7 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
         burst.iter().all(Result::is_ok),
         "queued writers do not consume the database connection pool"
     );
-    assert_eq!(read_cas_budget(&pool, Some(&space)).await.unwrap(), usage);
+    assert_eq!(budget(&pool, Some(&space)).await, usage);
 
     // Different metadata cannot reuse an already reserved ObjectId.
     let mut changed = descriptor.clone();
@@ -215,7 +217,7 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
     let outcomes = [left.unwrap(), right.unwrap()];
     assert!(outcomes.contains(&CompleteUploadOutcome::Admitted));
     assert!(outcomes.contains(&CompleteUploadOutcome::AlreadyAdmitted));
-    let admitted = read_cas_budget(&pool, Some(&space)).await.unwrap();
+    let admitted = budget(&pool, Some(&space)).await;
     assert_eq!(
         (
             admitted.charged_bytes,
@@ -271,10 +273,7 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
         "limit_exceeded"
     );
     tx.rollback().await.unwrap();
-    assert_eq!(
-        read_cas_budget(&pool, Some(&space)).await.unwrap(),
-        admitted
-    );
+    assert_eq!(budget(&pool, Some(&space)).await, admitted);
     let space_limited = PgCatalogStore::new(
         repository
             .clone()
@@ -295,7 +294,7 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
     );
     tx.rollback().await.unwrap();
     assert_eq!(
-        read_cas_budget(&pool, None).await.unwrap().charged_bytes,
+        budget(&pool, None).await.charged_bytes,
         28,
         "whole catalogue transaction rolled back"
     );
@@ -304,10 +303,7 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
     let prepared = cas.verify_existing(&descriptor).await.unwrap();
     std::fs::write(root.join(prepared.storage_key), b"XXXXXXXXXXXXXXXXXXXX").unwrap();
     assert!(catalog.complete_upload(upload).await.is_err());
-    assert_eq!(
-        read_cas_budget(&pool, Some(&space)).await.unwrap(),
-        admitted
-    );
+    assert_eq!(budget(&pool, Some(&space)).await, admitted);
     database.drop().await;
     std::fs::remove_dir_all(root).unwrap();
 }

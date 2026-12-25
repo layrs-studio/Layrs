@@ -52,10 +52,96 @@ fn baseline_is_the_first_of_contiguous_migrations() {
     }
 }
 
+const TABLES: &[&str] = &[
+    "schema_metadata",
+    "stores",
+    "deployments",
+    "principals",
+    "workspaces",
+    "workspace_memberships",
+    "spaces",
+    "canonical_objects",
+    "chunks",
+    "file_manifests",
+    "file_manifest_chunks",
+    "canonical_object_edges",
+    "space_object_availability",
+    "steps",
+    "step_parents",
+    "space_steps",
+    "step_observations",
+    "products",
+    "product_step_dependencies",
+    "product_dependencies",
+    "evidence_descriptors",
+    "policy_sets",
+    "policy_set_entries",
+    "repository_views",
+    "repository_view_layer_heads",
+    "repository_view_markers",
+    "repository_view_releases",
+    "current_layer_heads_projection",
+    "authorization_snapshots",
+    "sync_transactions",
+    "current_layer_definitions",
+    "layer_definition_history",
+    "repository_view_history",
+    "policy_root_history",
+    "space_events",
+    "object_plans",
+    "object_plan_items",
+    "upload_capabilities",
+    "fetch_plans",
+    "fetch_plan_claims",
+    "fetch_claim_objects",
+    "fetch_capabilities",
+    "object_leases",
+];
+
+/// Canonical row-lock order for final Sync V3 transactions.
+///
+/// Within each class, callers sort by the full primary key. Advisory locks or
+/// application convenience must never invert this order.
+const TRANSACTION_LOCK_ORDER: &[&str] = &[
+    "principals.identity_and_revocation",
+    "workspace_memberships",
+    "spaces.authorization_and_roots",
+    "policy_set_entries",
+    "repository_view_history",
+    "products.layer_definitions",
+    "sync_transactions.idempotency",
+    "space_object_availability",
+];
+
+fn schema_contract_checksum() -> String {
+    let mut material = String::new();
+    material.push_str(schema::SCHEMA_VERSION);
+    material.push('\0');
+    material.push_str(schema::PROTOCOL_VERSION);
+    for table in TABLES {
+        material.push('\0');
+        material.push_str(table);
+    }
+    for lock in TRANSACTION_LOCK_ORDER {
+        material.push('\0');
+        material.push_str(lock);
+    }
+    format!("fnv1a64:{:016x}", fnv1a64(material.as_bytes()))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 #[test]
 fn table_contract_exactly_matches_the_baseline() {
     let actual = created_tables();
-    assert_eq!(actual, schema::TABLES);
+    assert_eq!(actual, TABLES);
     assert_eq!(actual.iter().collect::<BTreeSet<_>>().len(), actual.len());
     assert_eq!(actual.len(), 43);
 }
@@ -69,17 +155,9 @@ fn metadata_pins_schema_protocol_baseline_and_contract_checksum() {
     assert!(sql.contains(schema::SCHEMA_CONTRACT_FNV1A64));
     assert!(sql.contains("catalog_fingerprint"));
     assert!(sql.contains("layrs_schema_catalog_fingerprint()"));
-    assert_eq!(
-        schema::baseline_sql_checksum(),
-        schema::BASELINE_SQL_FNV1A64
-    );
-    assert_eq!(
-        schema::schema_contract_checksum(),
-        schema::SCHEMA_CONTRACT_FNV1A64
-    );
+    assert_eq!(schema_contract_checksum(), schema::SCHEMA_CONTRACT_FNV1A64);
     assert!(schema::METADATA_PROBE_SQL.contains("WHERE singleton_id = 1"));
     assert!(schema::METADATA_PROBE_SQL.contains("actual_catalog_fingerprint"));
-    assert_eq!(schema::TRANSACTION_LOCK_ORDER.len(), 8);
 }
 
 #[test]
