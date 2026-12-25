@@ -47,10 +47,8 @@ pub fn maintain(root: impl AsRef<Path>) -> Result<MaintenanceOutcome, String> {
     run(root.as_ref(), &mut || Ok(()), false)
 }
 
-/// An explicit `layrs maintenance` pass: `maintain`, except that it first
-/// consolidates every pack, inline or not, into one, as `git gc` repacks all
-/// into one, while their decompressed total stays small; packs past that are
-/// left to the geometric groups of `maintain`.
+/// An explicit `layrs maintenance` pass: `maintain`, after one consolidation of
+/// what `Candidates::whole_group` picks.
 pub fn maintain_explicit(root: impl AsRef<Path>) -> Result<MaintenanceOutcome, String> {
     run(root.as_ref(), &mut || Ok(()), true)
 }
