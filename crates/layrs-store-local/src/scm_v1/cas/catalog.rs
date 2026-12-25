@@ -120,16 +120,21 @@ pub(crate) struct RegisteredCatalog {
 }
 
 impl RegisteredCatalog {
-    fn body(
-        &self,
-        cas: &NativeCas,
-        pack: usize,
-        kind: u8,
-        location: Location,
-    ) -> CasResult<Vec<u8>> {
-        let block = self.block(cas, pack, location.block)?;
+    /// The body of explicit record `ordinal` of pack `pack`, unverified.
+    fn explicit_body(&self, cas: &NativeCas, pack: usize, ordinal: usize) -> CasResult<Vec<u8>> {
         let loaded = &self.packs[pack].pack;
-        Ok(pack::record_body(&block, location, kind, &loaded.path)?.to_vec())
+        let (_, _, location) = loaded.explicit(ordinal)?;
+        let block = self.block(cas, pack, location.block)?;
+        let body = loaded.explicit_body(&block, ordinal, |base| self.block(cas, pack, base))?;
+        Ok(body.into_owned())
+    }
+
+    /// The body of file record `file` of pack `pack`, unverified.
+    fn file_body(&self, cas: &NativeCas, pack: usize, file: usize) -> CasResult<Vec<u8>> {
+        let loaded = &self.packs[pack].pack;
+        let location = loaded.index.files[file].location;
+        let block = self.block(cas, pack, location.block)?;
+        Ok(pack::record_body(&block, location, FILE_KIND, &loaded.path)?.to_vec())
     }
 
     pub(crate) fn packs(&self) -> &[RegisteredPack] {
@@ -205,10 +210,11 @@ impl RegisteredCatalog {
             let Some(ordinal) = loaded.index.find(code, &raw) else {
                 continue;
             };
-            let (kind, _, location) = loaded.index.explicit(ordinal)?;
-            let block = loaded.read_block(cas, location.block).ok()?;
-            let body = pack::record_body(&block, location, kind, &loaded.path).ok()?;
-            let object = validate_pack_record(id, body).ok()?;
+            let read = |block| loaded.read_block(cas, block).map(Arc::new);
+            let (_, _, location) = loaded.explicit(ordinal).ok()?;
+            let block = read(location.block).ok()?;
+            let body = loaded.explicit_body(&block, ordinal, read).ok()?;
+            let object = validate_pack_record(id, &body).ok()?;
             crate::perf::count("cas.read_recent_hit", 1);
             return Some(object);
         }
@@ -395,14 +401,10 @@ impl RegisteredCatalog {
         for placement in placements {
             let sized = match placement {
                 Placement::Record { pack, ordinal } => {
-                    let loaded = &self.packs[pack].pack;
-                    let (code, _, location) = loaded
-                        .index
-                        .explicit(ordinal)
-                        .ok_or_else(|| corruption(id, "pack record vanished"))?;
+                    let code = pack::kind_code(id.kind());
                     if pack::record_codec(code) == pack::CODEC_BINARY {
                         let own = id.to_string();
-                        self.body(cas, pack, code, location).and_then(|body| {
+                        self.explicit_body(cas, pack, ordinal).and_then(|body| {
                             binary_expanded_len(code, Some(&own), &body)
                                 .ok_or_else(|| corruption(id, "binary record: malformed"))
                         })
@@ -450,25 +452,16 @@ impl RegisteredCatalog {
         })
     }
 
-    /// The stored bytes of a pack placement (an explicit record or the chunk
-    /// a file record stands for), unverified; `None` for other placements.
-    pub(super) fn stored_bytes(
+    /// The body of a pack placement (an explicit record or the chunk a file
+    /// record stands for), unverified; `None` for other placements.
+    pub(super) fn placement_body(
         &self,
         cas: &NativeCas,
         placement: Placement,
     ) -> CasResult<Option<Vec<u8>>> {
         match placement {
-            Placement::Record { pack, ordinal } => {
-                let Some((kind, _, location)) = self.packs[pack].pack.index.explicit(ordinal)
-                else {
-                    return Ok(None);
-                };
-                self.body(cas, pack, kind, location).map(Some)
-            }
-            Placement::Chunk { pack, file } => {
-                let location = self.packs[pack].pack.index.files[file].location;
-                self.body(cas, pack, FILE_KIND, location).map(Some)
-            }
+            Placement::Record { pack, ordinal } => self.explicit_body(cas, pack, ordinal).map(Some),
+            Placement::Chunk { pack, file } => self.file_body(cas, pack, file).map(Some),
             Placement::Manifest { .. } | Placement::Loose => Ok(None),
         }
     }
@@ -481,12 +474,7 @@ impl RegisteredCatalog {
     ) -> CasResult<CanonicalObject> {
         match placement {
             Placement::Record { pack, ordinal } => {
-                let loaded = &self.packs[pack].pack;
-                let (kind, _, location) = loaded
-                    .index
-                    .explicit(ordinal)
-                    .ok_or_else(|| corruption(id, "pack record vanished"))?;
-                validate_pack_record(id, &self.body(cas, pack, kind, location)?)
+                validate_pack_record(id, &self.explicit_body(cas, pack, ordinal)?)
             }
             Placement::Chunk { pack, file } => {
                 let loaded = &self.packs[pack].pack;
@@ -494,7 +482,7 @@ impl RegisteredCatalog {
                 let (_, chunk_id) = loaded.alias_ids(file)?;
                 let object = validate_file_record_chunk(
                     chunk_id,
-                    &self.body(cas, pack, FILE_KIND, record.location)?,
+                    &self.file_body(cas, pack, file)?,
                     record.recipe,
                 )?;
                 if &object.object_id() != id {

@@ -370,7 +370,7 @@ impl NativeCas {
         for placement in catalog.placements(object_id)? {
             // Stored byte for byte as this object's form (whose canonical
             // bytes hash to its id): no decoding needed.
-            if let Ok(Some(stored)) = catalog.stored_bytes(self, placement) {
+            if let Ok(Some(stored)) = catalog.placement_body(self, placement) {
                 if stored == body {
                     return Ok(true);
                 }

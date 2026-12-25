@@ -1,8 +1,9 @@
 //! A registered pack as this process reads it: its validated metadata, from its
 //! file or its inline image, cached by Store and name.
-use super::pack::{self, PackIndex};
+use super::pack::{self, PackIndex, tree_delta};
 use super::*;
 use layrs_core::scm::FileId;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::sync::{Mutex, OnceLock};
@@ -126,6 +127,34 @@ impl LoadedPack {
         }
         let file = self.open(cas)?;
         pack::read_block(file.file(), &self.path, &self.index, block)
+    }
+
+    /// The body of explicit record `ordinal`, unverified, from its decompressed
+    /// `block`. A Tree stored as a delta is rebuilt from its base, whose block
+    /// `read` gives when it is another one.
+    pub(super) fn explicit_body<'a>(
+        &self,
+        block: &'a [u8],
+        ordinal: usize,
+        read: impl FnOnce(u32) -> CasResult<Arc<Vec<u8>>>,
+    ) -> CasResult<Cow<'a, [u8]>> {
+        let (kind, _, location) = self.explicit(ordinal)?;
+        let Some(base) = self.index.delta_base(ordinal) else {
+            return pack::record_body(block, location, kind, &self.path).map(Cow::Borrowed);
+        };
+        let delta = pack::tree_delta_body(block, location, &self.path)?;
+        let (_, _, base) = self.explicit(base)?;
+        let other;
+        let base_block = if base.block == location.block {
+            block
+        } else {
+            other = read(base.block)?;
+            other.as_slice()
+        };
+        let base = pack::record_body(base_block, base, kind, &self.path)?;
+        tree_delta::apply(base, delta)
+            .map(Cow::Owned)
+            .ok_or_else(|| pack::pack_corruption(&self.path, "a Tree delta does not fit its base"))
     }
 
     /// Kind, id and location of explicit record `ordinal`, which the caller

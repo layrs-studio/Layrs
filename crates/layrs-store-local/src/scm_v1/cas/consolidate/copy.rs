@@ -2,14 +2,14 @@
 //! that records alike share blocks: each kind apart, the versions of a folder
 //! together, and each batch's history as it was written.
 use super::*;
-use pack::{Location, RecordRef};
+use pack::{Location, RecordRef, tree_delta};
 
 /// Raw bytes the records of a merged pack share a block up to, but its Trees.
-pub(in super::super) const CLUSTER_BLOCK: usize = 256 * 1024;
+pub(in crate::scm_v1::cas) const CLUSTER_BLOCK: usize = 256 * 1024;
 
 /// Raw bytes Trees share a block up to in a merged pack: the versions of a
 /// folder compress against more of the ones before them.
-pub(in super::super) const TREE_CLUSTER_BLOCK: usize = 1024 * 1024;
+pub(in crate::scm_v1::cas) const TREE_CLUSTER_BLOCK: usize = 1024 * 1024;
 
 /// Which side of a record's copy failed: reading or verifying the source's
 /// record (that pack is at fault), or writing the new pack (it is not).
@@ -28,8 +28,8 @@ impl From<CasError> for CopyFailure {
 type FolderNames = Arc<(Vec<u8>, Vec<u8>)>;
 
 /// Where a record goes in the new pack: with its group; a Tree by its names,
-/// which the versions of one folder mostly share; then in the order the records
-/// were written.
+/// which the versions of one folder mostly share, or by its base's when it is a
+/// delta; then in the order the records were written.
 ///
 /// Sources come in registration order: the order their batches were written,
 /// until a consolidation of packs that were not adjacent registers older
@@ -126,7 +126,7 @@ impl<'a> Source<'a> {
     /// merged.
     fn places(&self, source: usize) -> CasResult<Vec<(Place, RecordRef)>> {
         let index = &self.loaded().index;
-        let mut names = self.folder_names()?;
+        let names = self.folder_names()?;
         let place = |code: u8, names: Option<FolderNames>, location: Location| Place {
             group: group_of(code),
             names,
@@ -137,7 +137,8 @@ impl<'a> Source<'a> {
         let mut places = Vec::with_capacity(index.explicit_count() + index.files.len());
         for ordinal in 0..index.explicit_count() {
             let (code, _, location) = self.loaded().explicit(ordinal)?;
-            let place = place(code, names.remove(&ordinal), location);
+            let named = index.delta_base(ordinal).unwrap_or(ordinal);
+            let place = place(code, names.get(&named).cloned(), location);
             places.push((place, RecordRef::Explicit(ordinal)));
         }
         for (file, record) in index.files.iter().enumerate() {
@@ -149,14 +150,15 @@ impl<'a> Source<'a> {
         Ok(places)
     }
 
-    /// The names of each Tree, by its ordinal; the Trees are read in the order
-    /// they were written, so each block once.
+    /// The names of each Tree stored in full, by its ordinal; they are read in
+    /// the order they were written, so each block once.
     fn folder_names(&self) -> CasResult<HashMap<usize, FolderNames>> {
         let loaded = self.loaded();
         let code = pack::kind_code(StoreObjectKind::Tree);
         let mut trees = loaded
             .index
             .kind_range(code)
+            .filter(|ordinal| loaded.index.delta_base(*ordinal).is_none())
             .map(|ordinal| Ok((ordinal, loaded.explicit(ordinal)?.2)))
             .collect::<CasResult<Vec<_>>>()?;
         trees.sort_unstable_by_key(|(_, location)| (location.block, location.offset));
@@ -234,6 +236,9 @@ struct Copier<'a> {
     whole_files: HashSet<[u8; 32]>,
     explicit_written: HashSet<(u8, [u8; 32])>,
     files_written: HashMap<[u8; 32], FileIdentity>,
+    /// The last large Tree written in full, which the next ones are deltas
+    /// against: its id and body.
+    tree_base: Option<([u8; 32], Vec<u8>)>,
 }
 
 impl<'a> Copier<'a> {
@@ -249,6 +254,7 @@ impl<'a> Copier<'a> {
             whole_files,
             explicit_written: HashSet::new(),
             files_written: HashMap::new(),
+            tree_base: None,
         }
     }
 
@@ -290,6 +296,8 @@ impl<'a> Copier<'a> {
                 let (code, _, _) = source.loaded().explicit(ordinal)?;
                 if pack::is_history_code(code) {
                     self.copy_history(source.loaded(), &raw, ordinal)
+                } else if code == pack::kind_code(StoreObjectKind::Tree) {
+                    self.copy_tree(source, &raw, ordinal)
                 } else {
                     self.copy_object(source.loaded(), &raw, ordinal)
                 }
@@ -361,6 +369,49 @@ impl<'a> Copier<'a> {
             self.open.builder.add_manifest_file(file_id, *id, length);
         }
         Ok(())
+    }
+
+    /// Copies a Tree: as a delta against the last large one written in full when
+    /// little differs, else in full. A delta already against that one is copied
+    /// as it is, its block having passed its registered hash; any other Tree is
+    /// rebuilt and decoded first.
+    fn copy_tree(
+        &mut self,
+        source: &Source<'_>,
+        raw: &[u8],
+        ordinal: usize,
+    ) -> Result<(), CopyFailure> {
+        let loaded = source.loaded();
+        let (code, id, location) = loaded.explicit(ordinal)?;
+        if !self.explicit_written.insert((code, *id)) {
+            return Ok(());
+        }
+        if let Some(base) = self.written_base(loaded, ordinal) {
+            let delta = pack::tree_delta_body(raw, location, &loaded.path)?;
+            return self.write(|builder, sink| builder.add_tree_delta(sink, *id, base, delta));
+        }
+        let kind = StoreObjectKind::Tree;
+        let body = loaded.explicit_body(raw, ordinal, |block| source.block(block))?;
+        validate_pack_record(&pack::object_id_of(kind, id)?, &body)?;
+        let delta = self.tree_base.as_ref().and_then(|(base, base_body)| {
+            tree_delta::encode(base_body, &body).map(|delta| (*base, delta))
+        });
+        if let Some((base, delta)) = delta {
+            return self.write(|builder, sink| builder.add_tree_delta(sink, *id, base, &delta));
+        }
+        self.write(|builder, sink| builder.add_record(sink, kind, *id, &body, None))?;
+        if tree_delta::can_be_base(&body) {
+            self.tree_base = Some((*id, body.into_owned()));
+        }
+        Ok(())
+    }
+
+    /// The base of the Tree at `ordinal`, when it is a delta against
+    /// `tree_base`.
+    fn written_base(&self, loaded: &LoadedPack, ordinal: usize) -> Option<[u8; 32]> {
+        let (written, _) = self.tree_base.as_ref()?;
+        let (_, base, _) = loaded.index.explicit(loaded.index.delta_base(ordinal)?)?;
+        (written == base).then_some(*base)
     }
 
     /// Copies a file record. A File may be kept whole by one source and in

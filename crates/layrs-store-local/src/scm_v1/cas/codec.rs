@@ -64,9 +64,11 @@ const TREE_CONFLICT: u8 = 2;
 const TREE_SYMLINK: u8 = 3;
 const TREE_TOMBSTONE: u8 = 4;
 const TREE_EXECUTABLE: u8 = 8;
-/// The smallest encoded entry: shared length, suffix length, one name
-/// byte, the tag, the digest.
-const TREE_ENTRY_MIN: usize = 1 + 1 + 1 + 1 + 32;
+/// The end of an encoded entry: the tag and the target's digest.
+const TREE_TARGET_BYTES: usize = 1 + 32;
+/// The smallest encoded entry: shared length, suffix length, one name byte
+/// and the target.
+const TREE_ENTRY_MIN: usize = 1 + 1 + 1 + TREE_TARGET_BYTES;
 /// The longest valid entry name: 255 Unicode scalars of up to 4 bytes.
 const TREE_NAME_MAX: usize = 255 * 4;
 /// A Tree envelope's bytes beside its entries; an entry's beside its name and
@@ -98,34 +100,70 @@ fn escaped_len(name: &[u8]) -> u64 {
         .sum()
 }
 
-/// Walks a binary Tree record's entries with one bounded name buffer: each
-/// name rebuilt (at most `TREE_NAME_MAX` bytes, never a shared prefix
-/// longer than the previous name, never an empty suffix), with its tag and
-/// digest. `None` when the body is not entries of that shape.
+/// The entries of a binary Tree body, read one at a time with one bounded
+/// name buffer.
+pub(super) struct TreeEntries<'a> {
+    body: &'a [u8],
+    reader: Reader<'a>,
+    count: u64,
+    name: Vec<u8>,
+}
+
+impl<'a> TreeEntries<'a> {
+    /// `None` when the entry count does not read or is more than the body can
+    /// hold.
+    pub(super) fn new(body: &'a [u8]) -> Option<Self> {
+        let mut reader = Reader::new(body);
+        let count = reader.varint()?;
+        (count <= (body.len() / TREE_ENTRY_MIN) as u64).then(|| Self {
+            body,
+            reader,
+            count,
+            name: Vec::with_capacity(64),
+        })
+    }
+
+    /// The next entry as encoded, its name then in `name`. `None` when the
+    /// bytes are not an entry: a shared prefix longer than the previous name,
+    /// an empty suffix, a name past `TREE_NAME_MAX` bytes.
+    pub(super) fn next(&mut self) -> Option<&'a [u8]> {
+        let start = self.reader.position();
+        let shared = usize::try_from(self.reader.varint()?).ok()?;
+        let suffix = self.reader.bytes()?;
+        // `shared` is within the previous name, so `TREE_NAME_MAX - shared`
+        // cannot underflow, and nothing is added before it is bounded.
+        if shared > self.name.len() || suffix.is_empty() || suffix.len() > TREE_NAME_MAX - shared {
+            return None;
+        }
+        self.name.truncate(shared);
+        self.name.extend_from_slice(suffix);
+        self.reader.take(TREE_TARGET_BYTES)?;
+        self.body.get(start..self.reader.position())
+    }
+
+    /// The name of the last entry read.
+    pub(super) fn name(&self) -> &[u8] {
+        &self.name
+    }
+
+    /// Where the next entry starts in the body.
+    pub(super) fn position(&self) -> usize {
+        self.reader.position()
+    }
+}
+
+/// Walks a binary Tree record's entries: each one's name, tag and digest.
+/// `None` when the body is not entries of that shape.
 fn walk_tree_binary(
     body: &[u8],
     mut entry: impl FnMut(&[u8], u8, &[u8; 32]) -> Option<()>,
 ) -> Option<u64> {
-    let mut reader = Reader::new(body);
-    let count = reader.varint()?;
-    if count > (body.len() / TREE_ENTRY_MIN) as u64 {
-        return None;
+    let mut entries = TreeEntries::new(body)?;
+    for _ in 0..entries.count {
+        let (_, [tag, digest @ ..]) = entries.next()?.split_last_chunk::<TREE_TARGET_BYTES>()?;
+        entry(entries.name(), *tag, digest)?;
     }
-    let mut name: Vec<u8> = Vec::with_capacity(64);
-    for _ in 0..count {
-        let shared = usize::try_from(reader.varint()?).ok()?;
-        let suffix = reader.bytes()?;
-        // `shared` is within the previous name, so `TREE_NAME_MAX - shared`
-        // cannot underflow, and nothing is added before it is bounded.
-        if shared > name.len() || suffix.is_empty() || suffix.len() > TREE_NAME_MAX - shared {
-            return None;
-        }
-        name.truncate(shared);
-        name.extend_from_slice(suffix);
-        let tag = reader.u8()?;
-        entry(&name, tag, &reader.array()?)?;
-    }
-    (reader.remaining() == 0).then_some(count)
+    (entries.position() == body.len()).then_some(entries.count)
 }
 
 /// The canonical (JCS) envelope a binary Tree record decodes to, its exact

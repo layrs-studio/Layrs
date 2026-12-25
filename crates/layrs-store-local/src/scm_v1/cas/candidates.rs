@@ -188,6 +188,11 @@ impl RegisteredCatalog {
     pub(crate) fn whole_candidates(&self, excluded: &[usize]) -> Vec<usize> {
         let mut all = self.by_size(excluded, false);
         all.extend(self.by_size(excluded, true));
+        // Outside the Store lock, where the Trees to rebuild need no bound: only
+        // what the packs hold counts.
+        for (_, _, _, raw, position) in &mut all {
+            *raw = self.packs[*position].pack.index.raw_len();
+        }
         all.sort_unstable();
         let group = bounded_group(
             &all,
@@ -221,8 +226,8 @@ impl RegisteredCatalog {
     }
 }
 
-/// A pack's size on disk, records, blocks and decompressed bytes: what the
-/// consolidation budgets count.
+/// A pack's size on disk, records, blocks and decompressed bytes, those of the
+/// Trees rebuilt from its deltas included: what the consolidation budgets count.
 pub(crate) type PackStats = (u64, u64, u64, u64);
 
 pub(super) fn pack_stats(index: &pack::PackIndex) -> PackStats {
@@ -230,7 +235,7 @@ pub(super) fn pack_stats(index: &pack::PackIndex) -> PackStats {
         index.file_len,
         (index.explicit_count() + index.files.len()) as u64,
         index.blocks.len() as u64,
-        index.raw_len(),
+        index.raw_len().saturating_add(index.rebuilt_len()),
     )
 }
 

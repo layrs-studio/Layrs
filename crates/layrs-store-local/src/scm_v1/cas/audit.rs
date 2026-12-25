@@ -3,6 +3,7 @@ use super::pack::{self, FILE_KIND};
 use super::*;
 use layrs_core::scm::FileId;
 use rusqlite::Connection;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 impl LoadedPack {
@@ -311,12 +312,7 @@ impl RegisteredCatalog {
                     continue;
                 }
             };
-            // One handle for the whole pack, closed when its audit ends (an
-            // inline pack is read from its image).
-            let file = match &loaded.image {
-                Some(_) => None,
-                None => Some(loaded.open(cas)),
-            };
+            let mut blocks = AuditedBlocks::open(cas, &loaded);
             for (block, records) in loaded.index.records_by_block().into_iter().enumerate() {
                 let (mut envelope_bytes, mut chunk_bytes) = (0_u64, 0_u64);
                 for record in &records {
@@ -342,18 +338,7 @@ impl RegisteredCatalog {
                 }) {
                     return;
                 }
-                let raw = match (&loaded.image, &file) {
-                    (Some(image), _) => pack::read_block_from(
-                        pack::PackSource::Image(image),
-                        &loaded.path,
-                        &loaded.index,
-                        block as u32,
-                    ),
-                    (None, Some(file)) => file.as_ref().map_err(Clone::clone).and_then(|file| {
-                        pack::read_block(file.file(), &loaded.path, &loaded.index, block as u32)
-                    }),
-                    (None, None) => Err(pack::pack_corruption(&loaded.path, "pack not opened")),
-                };
+                let raw = blocks.read(block as u32);
                 // The block against its registered hash, which commits to
                 // its history records' bytes. A failure is reported once for
                 // the block and fails its history records; its content
@@ -378,22 +363,31 @@ impl RegisteredCatalog {
                     }
                 }
                 for record in records {
-                    // A binary record expands when decoded: the auditor
-                    // authorizes the difference first. History records are
-                    // decoded and charged by fsck's history visit, not here.
-                    let extra = raw
-                        .as_ref()
-                        .map_or(0, |block| content_expansion(&loaded, record, block));
-                    if extra > 0
-                        && !event(AuditEvent::Block {
-                            envelope_bytes: extra,
-                            chunk_bytes: 0,
-                        })
-                    {
+                    // A delta is rebuilt and a binary record expands when
+                    // decoded: the auditor authorizes each first. History
+                    // records are decoded and charged by fsck's history visit,
+                    // not here.
+                    let mut authorized = |envelope_bytes: u64| {
+                        envelope_bytes == 0
+                            || event(AuditEvent::Block {
+                                envelope_bytes,
+                                chunk_bytes: 0,
+                            })
+                    };
+                    if !authorized(blocks.rebuild_cost(record, block as u32)) {
                         return;
                     }
-                    let (object, name, result) =
-                        scrub_record(&loaded, record, raw.as_ref(), hash.as_ref());
+                    let body = raw
+                        .as_ref()
+                        .map_err(Clone::clone)
+                        .and_then(|raw| blocks.body(raw, record));
+                    let expansion = body
+                        .as_ref()
+                        .map_or(0, |body| content_expansion(&loaded, record, body));
+                    if !authorized(expansion) {
+                        return;
+                    }
+                    let (object, name, result) = scrub_record(&loaded, record, body, hash.as_ref());
                     let copy = AuditedCopy {
                         path: loaded.path.clone(),
                         object,
@@ -622,13 +616,88 @@ impl RegisteredCatalog {
     }
 }
 
-/// How much a content record in its binary form grows when decoded: 0 for
-/// any other record, and for a body that does not walk.
-fn content_expansion(loaded: &LoadedPack, record: pack::RecordRef, block: &[u8]) -> u64 {
+/// One pack's blocks as its audit reads them, through one handle (an inline
+/// pack: from its image).
+struct AuditedBlocks<'a> {
+    loaded: &'a LoadedPack,
+    file: CasResult<Option<PinnedFile>>,
+    /// The last block read for the base of a delta in another block: the
+    /// deltas of a base follow it.
+    base: Option<(u32, Arc<Vec<u8>>)>,
+}
+
+impl<'a> AuditedBlocks<'a> {
+    fn open(cas: &NativeCas, loaded: &'a LoadedPack) -> Self {
+        let file = (!loaded.is_inline()).then(|| loaded.open(cas)).transpose();
+        Self {
+            loaded,
+            file,
+            base: None,
+        }
+    }
+
+    fn read(&self, block: u32) -> CasResult<Vec<u8>> {
+        let (path, index) = (&self.loaded.path, &self.loaded.index);
+        let file = self.file.as_ref().map_err(Clone::clone)?;
+        let source = match (file, &self.loaded.image) {
+            (Some(file), _) => pack::PackSource::File(file.file()),
+            (None, Some(image)) => pack::PackSource::Image(image),
+            (None, None) => return Err(pack::pack_corruption(path, "pack not opened")),
+        };
+        pack::read_block_from(source, path, index, block)
+    }
+
+    fn read_base(&mut self, block: u32) -> CasResult<Arc<Vec<u8>>> {
+        if let Some((_, raw)) = self.base.as_ref().filter(|(held, _)| *held == block) {
+            return Ok(Arc::clone(raw));
+        }
+        let raw = Arc::new(self.read(block)?);
+        self.base = Some((block, Arc::clone(&raw)));
+        Ok(raw)
+    }
+
+    /// The body of `record`, unverified, from its decompressed block `raw`.
+    fn body<'r>(&mut self, raw: &'r [u8], record: pack::RecordRef) -> CasResult<Cow<'r, [u8]>> {
+        let loaded = self.loaded;
+        match record {
+            pack::RecordRef::Explicit(ordinal) => {
+                loaded.explicit_body(raw, ordinal, |base| self.read_base(base))
+            }
+            pack::RecordRef::File(file) => {
+                let location = loaded.index.files[file].location;
+                pack::record_body(raw, location, FILE_KIND, &loaded.path).map(Cow::Borrowed)
+            }
+        }
+    }
+
+    /// The bytes `body` reads and rebuilds for `record` beside its own
+    /// `block`: none unless it is a delta.
+    fn rebuild_cost(&self, record: pack::RecordRef, block: u32) -> u64 {
+        let index = &self.loaded.index;
+        let base = match record {
+            pack::RecordRef::Explicit(ordinal) => index.delta_base(ordinal),
+            pack::RecordRef::File(_) => None,
+        };
+        let Some((_, _, base)) = base.and_then(|base| index.explicit(base)) else {
+            return 0;
+        };
+        let held = self.base.as_ref().map(|(held, _)| *held);
+        let read = if base.block == block || held == Some(base.block) {
+            0
+        } else {
+            index.blocks[base.block as usize].raw_len
+        };
+        u64::from(read) + u64::from(base.length)
+    }
+}
+
+/// How much a content record's binary `body` grows when decoded: 0 for any
+/// other record, and for a body that does not walk.
+fn content_expansion(loaded: &LoadedPack, record: pack::RecordRef, body: &[u8]) -> u64 {
     let pack::RecordRef::Explicit(ordinal) = record else {
         return 0;
     };
-    let Some((code, digest, location)) = loaded.index.explicit(ordinal) else {
+    let Some((code, digest, _)) = loaded.index.explicit(ordinal) else {
         return 0;
     };
     if pack::record_codec(code) != pack::CODEC_BINARY || pack::is_history_code(code) {
@@ -637,24 +706,20 @@ fn content_expansion(loaded: &LoadedPack, record: pack::RecordRef, block: &[u8])
     let own = pack::kind_of_code(code)
         .and_then(|kind| pack::object_id_of(kind, digest).ok())
         .map(|id| id.to_string());
-    pack::record_body(block, location, code, &loaded.path)
-        .ok()
-        .and_then(|body| binary_expanded_len(code, own.as_deref(), body))
-        .map_or(0, |expanded| {
-            expanded.saturating_sub(u64::from(location.length))
-        })
+    binary_expanded_len(code, own.as_deref(), body)
+        .map_or(0, |expanded| expanded.saturating_sub(body.len() as u64))
 }
 
-/// (object id, display name, verification) of one pack record.
+/// (object id, display name, verification) of one pack record, from its body.
 fn scrub_record(
     loaded: &LoadedPack,
     record: pack::RecordRef,
-    raw: Result<&Vec<u8>, &CasError>,
+    body: CasResult<Cow<'_, [u8]>>,
     hash: Result<&(), &CasError>,
 ) -> (String, String, CasResult<()>) {
     match record {
         pack::RecordRef::Explicit(ordinal) => {
-            let Some((kind, digest, location)) = loaded.index.explicit(ordinal) else {
+            let Some((kind, digest, _)) = loaded.index.explicit(ordinal) else {
                 return (
                     "pack entry".into(),
                     "pack entry".into(),
@@ -666,12 +731,7 @@ fn scrub_record(
             // history projection.
             if pack::is_history_code(kind) {
                 let name = format!("history:{}", pack::digest_text(digest));
-                let checked = raw
-                    .and_then(|block| hash.map(|()| block))
-                    .map_err(Clone::clone)
-                    .and_then(|block| {
-                        pack::record_body(block, location, kind, &loaded.path).map(|_| ())
-                    });
+                let checked = hash.map_err(Clone::clone).and(body.map(|_| ()));
                 return (name.clone(), name, checked);
             }
             let Some(object_kind) = pack::kind_of_code(kind) else {
@@ -685,10 +745,7 @@ fn scrub_record(
                 Ok(id) => id,
                 Err(error) => return ("pack entry".into(), "pack entry".into(), Err(error)),
             };
-            let checked = raw.map_err(Clone::clone).and_then(|block| {
-                let body = pack::record_body(block, location, kind, &loaded.path)?;
-                validate_pack_record(&id, body).map(|_| ())
-            });
+            let checked = body.and_then(|body| validate_pack_record(&id, &body).map(|_| ()));
             (id.to_string(), id.to_string(), checked)
         }
         pack::RecordRef::File(file) => {
@@ -700,11 +757,10 @@ fn scrub_record(
             )
             .to_string();
             let checked = (|| {
-                let block = raw.map_err(Clone::clone)?;
-                let body = pack::record_body(block, file_record.location, FILE_KIND, &loaded.path)?;
+                let body = body?;
                 let (file_id, chunk_id) = loaded.alias_ids(file)?;
-                validate_file_record_chunk(chunk_id, body, file_record.recipe)?;
-                if FileId::from_bytes(body) != file_id {
+                validate_file_record_chunk(chunk_id, &body, file_record.recipe)?;
+                if FileId::from_bytes(&body) != file_id {
                     return Err(pack::pack_corruption(
                         &loaded.path,
                         "file record bytes differ from its FileId",

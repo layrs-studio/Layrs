@@ -12,8 +12,9 @@
 //!    the stored bytes, truncated). A record never spans blocks;
 //! 3. metadata: the block table, the explicit records sorted by (kind, id),
 //!    the file records with their ChunkId and manifest aliases, the FileId
-//!    section of the explicit manifests, and the history section (each
-//!    Operation's and StepObservation's ordinal, sequence and Space);
+//!    section of the explicit manifests, the history section (each
+//!    Operation's and StepObservation's ordinal, sequence and Space), and the
+//!    Trees stored as deltas, each with its base (`tree_delta`);
 //! 4. footer: offset and size of the metadata, counts, blake3 of header and
 //!    metadata, end magic.
 //!
@@ -36,6 +37,9 @@
 //! (`explicit + 2f`) and its recipe manifest (`explicit + 2f + 1`).
 use super::super::varint::{Reader, put_varint};
 use super::*;
+use tree_delta::TreeDeltas;
+
+pub(super) mod tree_delta;
 
 pub(super) const PACK_SUFFIX: &str = ".lp2";
 const HEADER_MAGIC: &[u8; 8] = b"LYRSPAK2";
@@ -146,10 +150,12 @@ const CODEC_CANONICAL: u8 = 0;
 /// A record in its binary form (`codec::encode_tree_binary` for Trees,
 /// `value_codec` for Steps, Views and history records).
 pub(super) const CODEC_BINARY: u8 = 1;
+/// A Tree as a delta against another of its pack (`tree_delta`).
+const CODEC_TREE_DELTA: u8 = 2;
 
-/// The one codec a record of kind `code` has: binary for Trees, Steps,
-/// RepositoryViews, Operations and StepObservations; canonical JCS (or raw
-/// bytes) for everything else.
+/// The one codec a record of kind `code` stored in full has: binary for Trees,
+/// Steps, RepositoryViews, Operations and StepObservations; canonical JCS (or
+/// raw bytes) for everything else.
 pub(super) fn record_codec(code: u8) -> u8 {
     let binary = code == kind_code(StoreObjectKind::Tree)
         || code == kind_code(StoreObjectKind::Step)
@@ -319,6 +325,7 @@ pub(super) struct PackIndex {
     /// Each explicit record's entry in `history`, by ordinal (`NO_HISTORY`
     /// for the others).
     history_by_ordinal: Vec<u32>,
+    tree_deltas: TreeDeltas,
 }
 
 /// A history record's section entry: its explicit ordinal, its sequence in
@@ -392,11 +399,29 @@ impl PackIndex {
             .map(String::as_str)
     }
 
+    /// The ordinal of the base of the Tree at explicit `ordinal`, when it is
+    /// stored as a delta; `None` for every record stored in full.
+    pub(super) fn delta_base(&self, ordinal: usize) -> Option<usize> {
+        let first = self.kind_range(kind_code(StoreObjectKind::Tree)).start;
+        let base = self.tree_deltas.base_of(ordinal.checked_sub(first)?)?;
+        Some(first + base)
+    }
+
     /// The decompressed bytes of every block.
     pub(super) fn raw_len(&self) -> u64 {
         self.blocks
             .iter()
             .map(|block| u64::from(block.raw_len))
+            .sum()
+    }
+
+    /// The bytes of the bases of every delta, counted once per delta: about
+    /// what rebuilding each of them writes.
+    pub(super) fn rebuilt_len(&self) -> u64 {
+        let first = self.kind_range(kind_code(StoreObjectKind::Tree)).start;
+        self.tree_deltas
+            .bases()
+            .map(|base| u64::from(self.locations[first + base].length))
             .sum()
     }
 
@@ -950,6 +975,11 @@ fn decode_checked(
         });
     }
     let (history, history_by_ordinal, spaces) = decode_history(&mut reader, &runs)?;
+    let trees = runs
+        .iter()
+        .find(|run| run.kind == kind_code(StoreObjectKind::Tree))
+        .map_or(0, |run| run.end - run.start);
+    let tree_deltas = TreeDeltas::read(&mut reader, trees)?;
     if reader.reader.remaining() != 0 {
         return Err(pack_corruption(path, "pack metadata has trailing bytes"));
     }
@@ -969,6 +999,7 @@ fn decode_checked(
         history,
         spaces,
         history_by_ordinal,
+        tree_deltas,
     })
 }
 
@@ -1245,15 +1276,35 @@ pub(super) fn read_block_from(
     Ok(raw)
 }
 
-/// The body of the record at `location` in decompressed `block`, after
-/// checking its header against the index (kind, its codec, length).
+/// The body of the record at `location` in decompressed `block`, stored in
+/// full, after checking its header against the index (kind, its codec, length).
 pub(super) fn record_body<'a>(
     block: &'a [u8],
     location: Location,
     kind: u8,
     path: &Path,
 ) -> CasResult<&'a [u8]> {
-    let expected = record_header(kind, record_codec(kind), location.length as usize);
+    stored_body(block, location, kind, record_codec(kind), path)
+}
+
+/// `record_body`, for a Tree stored as a delta: the delta.
+pub(super) fn tree_delta_body<'a>(
+    block: &'a [u8],
+    location: Location,
+    path: &Path,
+) -> CasResult<&'a [u8]> {
+    let tree = kind_code(StoreObjectKind::Tree);
+    stored_body(block, location, tree, CODEC_TREE_DELTA, path)
+}
+
+fn stored_body<'a>(
+    block: &'a [u8],
+    location: Location,
+    kind: u8,
+    codec: u8,
+    path: &Path,
+) -> CasResult<&'a [u8]> {
+    let expected = record_header(kind, codec, location.length as usize);
     let start = location.offset as usize;
     let body_start = start + expected.len();
     let end = body_start + location.length as usize;
@@ -1290,11 +1341,10 @@ impl EncodedBlock {
         })
     }
 
-    /// One record alone in its block (bodies larger than a shared block).
+    /// One record alone in its block (bodies larger than a shared block),
+    /// stored in full.
     pub(super) fn single_record(kind: u8, body: &[u8]) -> io::Result<Self> {
-        let mut raw = record_header(kind, record_codec(kind), body.len());
-        raw.extend_from_slice(body);
-        Self::encode(&raw)
+        Self::encode(&[&record_header(kind, record_codec(kind), body.len()), body].concat())
     }
 }
 
@@ -1337,6 +1387,8 @@ pub(super) struct PackBuilder {
     /// Each history record's sequence, body digest and Space, by (code,
     /// key): a second copy must equal the first (consolidation).
     history_copies: HistoryCopies,
+    /// The Trees written as deltas: (id, base's id).
+    tree_deltas: Vec<([u8; 32], [u8; 32])>,
 }
 
 /// A history record of a pack being built: (code, key, sequence, Space,
@@ -1375,6 +1427,7 @@ impl PackBuilder {
             fileid: Vec::new(),
             history: Vec::new(),
             history_copies: std::collections::HashMap::new(),
+            tree_deltas: Vec::new(),
         })
     }
 
@@ -1421,7 +1474,7 @@ impl PackBuilder {
                 "two copies of a history record differ",
             ));
         }
-        let location = self.place(out, code, &stored, None)?;
+        let location = self.place(out, code, record_codec(code), &stored, None)?;
         self.explicit.push((code, key, location));
         self.history
             .push((code, key, sequence, space.clone(), digest));
@@ -1518,6 +1571,7 @@ impl PackBuilder {
         &mut self,
         out: &mut impl Write,
         kind: u8,
+        codec: u8,
         body: &[u8],
         encoded: Option<EncodedBlock>,
     ) -> io::Result<Location> {
@@ -1525,18 +1579,18 @@ impl PackBuilder {
             return Err(io::Error::other("record exceeds the pack record limit"));
         }
         let length = body.len() as u32;
+        let header = record_header(kind, codec, body.len());
         if self.alone(body.len()) {
             // Flushing first keeps every block index final once assigned.
             self.flush(out)?;
             let block = match encoded {
                 Some(block) => block,
-                None => EncodedBlock::single_record(kind, body)?,
+                None => EncodedBlock::encode(&[&header, body].concat())?,
             };
             let index = self.close_index()?;
             self.append_encoded(out, index, block)?;
             return Ok(location_of(index, 0, length));
         }
-        let header = record_header(kind, record_codec(kind), body.len());
         if self.block.len() + header.len() + body.len() > self.block_target {
             self.flush(out)?;
         }
@@ -1555,8 +1609,24 @@ impl PackBuilder {
         encoded: Option<EncodedBlock>,
     ) -> io::Result<()> {
         let code = kind_code(kind);
-        let location = self.place(out, code, body, encoded)?;
+        let location = self.place(out, code, record_codec(code), body, encoded)?;
         self.explicit.push((code, id, location));
+        Ok(())
+    }
+
+    /// The Tree `id` as `delta` against the Tree `base`, which this pack holds
+    /// in full.
+    pub(super) fn add_tree_delta(
+        &mut self,
+        out: &mut impl Write,
+        id: [u8; 32],
+        base: [u8; 32],
+        delta: &[u8],
+    ) -> io::Result<()> {
+        let code = kind_code(StoreObjectKind::Tree);
+        let location = self.place(out, code, CODEC_TREE_DELTA, delta, None)?;
+        self.explicit.push((code, id, location));
+        self.tree_deltas.push((id, base));
         Ok(())
     }
 
@@ -1587,7 +1657,7 @@ impl PackBuilder {
                 "a whole file record is named by its FileId",
             ));
         }
-        let location = self.place(out, FILE_KIND, body, encoded)?;
+        let location = self.place(out, FILE_KIND, record_codec(FILE_KIND), body, encoded)?;
         let manifest_id = identity.manifest_id;
         self.files.push((
             FileRecord {
@@ -1751,6 +1821,7 @@ impl PackBuilder {
                 entry.space.map_or(0, |space| u64::from(space) + 1),
             );
         }
+        self.tree_delta_section()?.write(&mut metadata);
         let keys = self.keys(&section, &history, &spaces, &digests)?;
 
         let mut hasher = blake3::Hasher::new();
@@ -1774,6 +1845,27 @@ impl PackBuilder {
             block_hashes: self.block_hashes,
             keys,
         })
+    }
+
+    /// The delta section of the sealed pack (explicit records sorted).
+    fn tree_delta_section(&self) -> io::Result<TreeDeltas> {
+        let code = kind_code(StoreObjectKind::Tree);
+        let trees: Vec<&[u8; 32]> = self
+            .explicit
+            .iter()
+            .filter(|entry| entry.0 == code)
+            .map(|entry| &entry.1)
+            .collect();
+        let position = |id: &[u8; 32]| trees.binary_search(&id).ok().map(|found| found as u32);
+        let mut deltas = self
+            .tree_deltas
+            .iter()
+            .map(|(id, base)| Some((position(id)?, position(base)?)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| io::Error::other("a Tree delta or its base is not in the pack"))?;
+        deltas.sort_unstable();
+        TreeDeltas::new(deltas, trees.len())
+            .ok_or_else(|| io::Error::other("the base of a Tree delta is itself a delta"))
     }
 
     /// The history section of the sealed pack (explicit records sorted):
@@ -2422,11 +2514,11 @@ mod tests {
         assert!(decode_with(missing, 1).is_err());
         // A non-minimal varint.
         assert!(decode_with(vec![0x80, 0x00, 0, 0, 0, 0, 0], 0).is_err());
-        // Empty but well formed: no block, kind, file, FileId, Space or
-        // history record.
-        assert!(decode_with(vec![0; 6], 0).is_ok());
+        // Empty but well formed: no block, kind, file, FileId, Space, history
+        // record or Tree delta.
+        assert!(decode_with(vec![0; 7], 0).is_ok());
         // Trailing bytes.
-        assert!(decode_with(vec![0; 7], 0).is_err());
+        assert!(decode_with(vec![0; 8], 0).is_err());
     }
 
     /// `written`'s metadata decoded after `patch`, with a checksum that
@@ -2466,6 +2558,54 @@ mod tests {
                 assert!(found.contains(reason), "{found}")
             }
             other => panic!("expected {reason:?}, got {other:?}"),
+        }
+    }
+
+    /// The base of a delta is another Tree its pack holds in full: a chain, a
+    /// cycle, a missing Tree or a repeated one is neither read nor written.
+    #[test]
+    fn a_delta_is_against_a_full_tree_of_its_pack() {
+        let build = |builder: &mut PackBuilder, sink: &mut dyn Write, base: u8| {
+            let mut sink = sink;
+            builder
+                .add_record(&mut sink, StoreObjectKind::Tree, [1; 32], b"base", None)
+                .unwrap();
+            for (id, base) in [(2, 1), (3, base)] {
+                builder
+                    .add_tree_delta(&mut sink, [id; 32], [base; 32], b"delta")
+                    .unwrap();
+            }
+        };
+        let written = write("deltas", |builder, file| build(builder, file, 1));
+        let index = verify_written(&written.file, &written.path, &written.sealed).unwrap();
+        assert_eq!(
+            [0, 1, 2].map(|ordinal| index.delta_base(ordinal)),
+            [None, Some(0), Some(0)]
+        );
+        // The section ends the metadata: each delta's position, then its base's.
+        let with_deltas = |deltas: [u8; 4]| {
+            resealed(&written, |metadata| {
+                let at = metadata.len() - 4;
+                assert_eq!(metadata[at..], [1, 0, 2, 0]);
+                metadata[at..].copy_from_slice(&deltas);
+            })
+        };
+        assert!(with_deltas([1, 0, 2, 0]).is_ok());
+        for deltas in [
+            [1, 0, 2, 1],
+            [1, 2, 2, 1],
+            [1, 1, 2, 0],
+            [1, 0, 2, 3],
+            [1, 0, 3, 0],
+            [1, 0, 1, 0],
+        ] {
+            refused(with_deltas(deltas), "Tree deltas are invalid");
+        }
+        for base in [2, 9] {
+            let mut sink = Vec::new();
+            let mut builder = PackBuilder::start(&mut sink).unwrap();
+            build(&mut builder, &mut sink, base);
+            assert!(builder.finish(&mut sink).is_err());
         }
     }
 
