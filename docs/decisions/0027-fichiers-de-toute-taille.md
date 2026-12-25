@@ -40,7 +40,7 @@ Les tailles de fichier et de capture ne sont plus bornées : seul le disque les
 borne.
 
 - Les nombres d'objets restent bornés :
-  - 100 000 entrées par checkout ;
+  - 4 000 000 d'entrées par checkout ;
   - 262 144 objets par lot ;
   - 2^24 morceaux par fichier.
 - La taille maximale d'un objet canonique reste 64 Mio, ce qui donne environ
@@ -123,8 +123,8 @@ fusion à 5 Gio.
 ## Risques et suites
 
 - **Serveur** : la vérification d'un fichier coûte sa taille logique. Les
-  quotas d'envoi bornent les octets uniques, pas l'amplification d'un
-  manifeste qui répète un morceau. Il faudra un budget d'amplification.
+  quotas d'envoi bornent les octets uniques ; un budget de 4 Gio par
+  transaction borne les manifestes qui répètent leurs morceaux plus de 64 fois.
 - **Mémoire de capture** : jusqu'à 16 Mio par morceau, multipliés par les
   4 workers et le canal, soit environ 200 Mio au pire.
 - **Spool sur TEMP** : il est encore dans le dossier temporaire, et non sur le

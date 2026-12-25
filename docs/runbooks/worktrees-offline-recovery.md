@@ -452,10 +452,9 @@ zeros or substitutes the immutable source for private work. If hydration fails,
 retain the root, ticket, journal and incomplete output; the diagnostic includes
 the actual path and native failure. Retry only after the verified backing content
 is available. Partial files whose size differs from their backing remain refused.
-The streaming export has explicit logical limits of 1 GiB per file, 4 GiB total,
-100,000 checkpoint paths and the existing snapshot depth bound. It preflights
-these limits before creating output; it does not retain whole-file payloads in
-memory. Capture keeps its separate 64 MiB per-file and 256 MiB dirty-byte limits.
+The streaming export takes at most 100,000 checkpoint paths, and the snapshot depth
+bound. It checks both before creating output; it does not retain whole-file
+payloads in memory. Only the disk limits the size of a file, exported or captured.
 Export destinations must have ordinary directories throughout their ancestor chain.
 OneDrive and other cloud/reparse destinations are refused. A process already holding
 DELETE access on an ancestor can cause a sharing-violation refusal (Windows error

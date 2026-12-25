@@ -19,7 +19,7 @@ Le périmètre livré est dans [l’état courant](../STATUS.md) et le
 | Desktop limité | `node scripts/test-native-ui-ci.mjs desktop-partial` | Projection et synchronisation sous droits restreints |
 | Collaboration Desktop ciblée | `node scripts/test-native-ui-ci.mjs desktop-team` | Appareil, revues, versions, équipe et administration |
 | Web réel | `pnpm test:web:ci` | Web construit, HTTPS/PostgreSQL, création de projet, installation et affichage dynamique des lenses |
-| Upgrade des migrations | `pnpm test:migrations:upgrade` | Baseline fournie par le harness CI |
+| Migrations du serveur | `pnpm test:migrations:upgrade` | Base jetable obligatoire : base vide, base sans les extensions, refus d'un ancien schéma sans le modifier |
 | Contrat SCM | `pnpm test:scm-contracts` | Fixtures canoniques SCM |
 
 `pnpm test` orchestre les gates statiques, packages, modèles ciblés, workspace

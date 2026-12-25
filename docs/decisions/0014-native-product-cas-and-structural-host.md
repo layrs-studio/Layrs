@@ -21,12 +21,9 @@ CAS bytes are installed first; failed transactions may leave unreachable bytes,
 never published metadata pointing to missing bytes. All admitted Products are
 retained as GC roots independently of Operations.
 
-This requires native FORMAT version 2, minimum reader version 2 and SQLite
-baseline `native_scm_v2_products_baseline` (schema version 2). New
-stores use `scm-v2.sql`; older native
-stores are explicitly refused without modification. There is no automatic
-upgrade, no legacy compatibility and no converter in this change. Opening an
-existing user project must never initialize or replace it after this refusal.
+[ADR 0029](0029-store-format.md) describes the Store that holds them. A Store of
+another format is refused without modification, and nothing converts it. Opening
+an existing user project must never initialize or replace it after this refusal.
 The Rust module name `scm_v1` remains an API name, not a format-version claim.
 
 The admitted Product subset is root Layer, Marker, Release and ungated Weave

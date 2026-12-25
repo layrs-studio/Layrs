@@ -189,6 +189,9 @@ Before modifying user-visible paths, Layrs:
 A crash before finalization restores the previous bytes or reports
 `needs_repair`; it never guesses that a side effect completed.
 
+A Room merge that fast-forwards the project folder keeps no backup and no journal:
+[ADR 0025](../decisions/0025-rooms.md) says what an interruption leaves.
+
 ## Conflicts and Weaves
 
 A Weave always produces a Step when it has a material result. If reconciliation

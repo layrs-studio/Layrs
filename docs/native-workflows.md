@@ -62,7 +62,7 @@ et la publication vers le serveur dans **Synchronisation**.
 
 Le fichier racine `.layrsignore` ignore les fichiers non suivis : une règle par ligne, commentaires `#`, jokers `*` et `?`, composant `**`, suffixe `/` pour les dossiers, préfixe `/` pour ancrer à la racine et `!` pour réinclure. Les règles sont appliquées dans l'ordre ; la dernière correspondance prévaut. Les motifs avec `/` sont relatifs à la racine. Les classes `[...]` et les échappements `\` sont refusés explicitement. Le fichier est limité à 64 KiB UTF-8 et 512 règles ; il reste toujours capturé. Un fichier déjà suivi reste suivi même si une règle l'exclut. Une restauration qui écraserait un fichier ignoré non suivi est refusée avant écriture.
 
-Le chemin peut être sélectionné avec `--space DOSSIER`. `--json` retourne une enveloppe structurée. Le format disque natif courant est la version 2 ; un format incompatible est refusé sans conversion ni suppression. Conserver les anciens stores pour une reprise/conversion explicite.
+Le chemin peut être sélectionné avec `--space DOSSIER`. `--json` retourne une enveloppe structurée. Un Store d'un autre [format](decisions/0029-store-format.md) est refusé sans être modifié, avec la marche à suivre.
 
 ## Restaurer et explorer
 
@@ -149,7 +149,7 @@ Recopiez `lastEventObjectId` fourni par `release-events` dans `--expected-last` 
 
 ## Vérifier l’intégrité locale
 
-`layrs doctor --json` inspecte le store en lecture seule, même lorsque l’ouverture habituelle échoue. Desktop propose la même action dans « Diagnostic du projet », sous le choix du dossier. Le rapport contient les objets/lignes vérifiés, les racines de rétention et les anomalies identifiées. Aucune réparation implicite : conservez le dépôt et ses preuves avant toute intervention.
+`layrs doctor --json` inspecte le store en lecture seule, même lorsque l’ouverture habituelle échoue. Desktop propose la même action dans **Diagnostic**, parmi les pages du projet. Le rapport contient les objets/lignes vérifiés, les racines de rétention et les anomalies identifiées. Aucune réparation implicite : conservez le dépôt et ses preuves avant toute intervention.
 
 La CLI retourne 0 pour un diagnostic complet sans erreur, 1 pour une corruption, une inspection incomplète ou une erreur d’exécution. Un rapport d’intégrité valide peut donc avoir `ok: true` et `data.clean: false` : le diagnostic a fonctionné, mais le dépôt présente des erreurs. `layrs recover` reste la reprise explicite d’une écriture interrompue.
 
@@ -211,8 +211,8 @@ Le scan/export Git dispose de 60 secondes par défaut, réglables par `--timeout
 La liste complète est dans le [travail ouvert](plans/open-work.md).
 
 - Changements fichier/dossier et symlinks Linux matérialisés avec sauvegarde et reprise, y compris après interruption. Modifications de symlinks refusées sous Windows/macOS ; bit exécutable non matérialisable sous Windows.
-- Capture et restauration en flux bornées à 100 000 entrées, dossiers compris, 1 GiB par fichier et 4 GiB de contenu par projection. Les parcours locaux de 1 GiB sont qualifiés Windows/Linux ; les parcours HTTPS complets de 100 MiB et 1 GiB sont qualifiés sous Windows, avec modification incrémentale et restauration exactes. Le [guide de tests](development/testing.md#large-files-over-https) décrit la recette ; les temps observés ne garantissent pas ceux d'une installation en production.
-- Les budgets de vérification du contenu historique restent bornés : 4 GiB logiques par parcours, 256 MiB de métadonnées, 64 MiB par objet. Les versions distinctes et reconstructions répétées consomment ce budget même si leurs chunks sont dédupliqués ; le dépasser entraîne un refus explicite. Ce ne sont pas des quotas de disque ni une garantie pour un historique arbitrairement volumineux.
+- Capture et restauration en flux bornées à 4 000 000 d'entrées, dossiers compris ; seul le disque borne la taille des fichiers. Un checkout partiel garde ses [propres bornes](contracts/partial-projections.md#local-operations). Les parcours locaux de 1 GiB sont qualifiés Windows/Linux ; les parcours HTTPS complets de 100 MiB et 1 GiB sont qualifiés sous Windows, avec modification incrémentale et restauration exactes. Le [guide de tests](development/testing.md#large-files-over-https) décrit la recette ; les temps observés ne garantissent pas ceux d'une installation en production.
+- Le serveur borne ce qu'il vérifie pour une publication : 64 MiB par objet, 256 MiB de métadonnées, et 4 GiB de contenu relu pour des fichiers qui répètent les mêmes chunks plus de 64 fois. Dépasser entraîne un refus explicite. Ce ne sont pas des quotas de disque.
 - Les gros diffs affichent chemins, identités, tailles et modes sans charger tout le texte ; le rendu détaillé est conservé tant que les fichiers changés totalisent au plus 8 MiB, quelle que soit la taille du projet. Les API historiques retournant tous les octets et la résolution sémantique gardent leurs propres limites de 64/256 MiB.
 - Lens WASM isolée et reçus testés sous Windows et Linux x86_64 ; distribution signée, recette macOS et pilote PME externe restent à effectuer.
 - Les accès limités gardent leurs composants et commandes spécifiques ; les vues complètes Web/Desktop partagent les composants de collaboration et d’administration. Le pilote Compose HTTPS local est documenté dans `deploy/selfhost/LOCAL-PILOT.md`. La recette visuelle Web reste distincte de la recette Desktop native.
@@ -228,7 +228,7 @@ options. Desktop transmet ce contrôle automatiquement après son aperçu.
 
 `layrs marker show MARKER_ID` rétablit la visibilité de l'objet immuable masqué,
 sans déplacer les Layers ni capturer les fichiers présents. Desktop propose
-« Rétablir un marker masqué » avec son identifiant exact. Les noms de markers
+« Rétablir un repère masqué » avec son identifiant exact. Les noms de markers
 peuvent être ambigus : dans ce cas, utilisez l'identifiant. Une Release corrigée
 utilise un nouvel objet et un nouveau numéro de version ; la révocation conserve
 l'ancien manifeste.
