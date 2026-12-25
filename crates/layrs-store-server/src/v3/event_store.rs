@@ -179,20 +179,26 @@ impl PgEventStore {
             && scanned < authority.watermark_sequence
             && remaining_scan > 0
         {
-            let batch = remaining_scan.min(max_events.saturating_mul(4).max(64));
+            let batch = remaining_scan.min((max_events - visible.len()).max(64));
             let rows = self
                 .stored(space_id, scanned, authority.watermark_sequence, batch)
                 .await?;
             remaining_scan -= rows.len();
-            for row in rows {
-                let event = verified(&row, scanned + 1)?;
-                scanned = event.sequence();
-                let read_event = AuthorizationTarget::Event {
+            let events = (scanned + 1..).zip(&rows);
+            let events: Vec<_> = events
+                .map(|(sequence, row)| verified(row, sequence))
+                .collect::<V3StoreResult<_>>()?;
+            let checks = events.iter().map(|event| {
+                read_events.at(AuthorizationTarget::Event {
                     space_id: space_id.clone(),
                     event_kind: event.kind().to_owned(),
-                };
-                let authorizer = self.repository.authorizer();
-                if (authorizer.authorize(&read_events.at(read_event)).await?).allowed {
+                })
+            });
+            let checks: Vec<_> = checks.collect();
+            let decisions = self.repository.authorizer().authorize_all(&checks).await?;
+            for (event, decision) in events.into_iter().zip(decisions) {
+                scanned = event.sequence();
+                if decision.allowed {
                     visible.push(event);
                     if visible.len() == max_events {
                         break;

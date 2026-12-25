@@ -481,21 +481,24 @@ async fn real_service_provision_upload_advance_replay_concurrency_fetch_and_revo
         )
         .await
         .unwrap();
-    let events = facade
-        .events(
-            &principal,
-            SpaceEventPageRequest {
-                client_id: ClientId::parse("client:desktop-b").unwrap(),
-                protocol: SyncV3Protocol::V3,
-                message_type: EventPageRequestType::Request,
-                space_id: initial.space_id.clone(),
-                cursor: initial.watermark_cursor,
-                max_events: 100,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(events.events.len(), 6);
+    let events = async |max_events| {
+        let page = SpaceEventPageRequest {
+            client_id: ClientId::parse("client:desktop-b").unwrap(),
+            protocol: SyncV3Protocol::V3,
+            message_type: EventPageRequestType::Request,
+            space_id: initial.space_id.clone(),
+            cursor: initial.watermark_cursor.clone(),
+            max_events,
+        };
+        let read = rows_read(pool, &["policy_set_entries"]).await;
+        let page = facade.events(&principal, page).await.unwrap();
+        let read = rows_read(pool, &["policy_set_entries"]).await - read;
+        (page.events.len(), read)
+    };
+    // The Policy is read once for a page, however many events it has.
+    let (one, read) = events(1).await;
+    assert_eq!(one, 1);
+    assert_eq!(events(100).await, (6, read));
     published_observations::verify(
         &facade,
         &principal,

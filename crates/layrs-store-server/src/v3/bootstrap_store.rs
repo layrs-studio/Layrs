@@ -1,5 +1,7 @@
 //! Transactionally coherent Sync V3 bootstrap projection.
 
+use std::collections::BTreeMap;
+
 use layrs_core::scm::{
     ObjectId, RepoPath, RepositoryView, RepositoryViewId, SpaceId, StepId, TreeId,
 };
@@ -164,7 +166,7 @@ where
             ));
         }
 
-        let layers = load_layers(&mut tx, &authority).await?;
+        let layers = load_layers(&mut tx, &authority, &view).await?;
         let markers = load_markers(&mut tx, &authority).await?;
         let releases = load_releases(&mut tx, &authority).await?;
         let policy_roots = load_policy_roots(&mut tx, &authority).await?;
@@ -259,6 +261,7 @@ fn parse_authority(space_id: &SpaceId, row: Option<PgRow>) -> V3StoreResult<Spac
 async fn load_layers(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     authority: &SpaceAuthority,
+    view: &RepositoryView,
 ) -> V3StoreResult<Vec<LayerProjection>> {
     let rows = sqlx::query(
         r#"
@@ -274,6 +277,8 @@ async fn load_layers(
     .bind(authority.space_id.as_str())
     .fetch_all(&mut **tx)
     .await?;
+    let heads = view.layer_heads().iter();
+    let heads: BTreeMap<_, _> = heads.map(|h| (h.layer_id(), h.step_ids())).collect();
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
         let object_id = parse_object_id(&row, "product_object_id")?;
@@ -292,25 +297,7 @@ async fn load_layers(
         if claimed != object_id || record.space_id() != &authority.space_id {
             return Err(V3StoreError::CorruptObject("Layer Product mismatch".into()));
         }
-        let head_rows = sqlx::query_scalar::<_, String>(
-            r#"
-            SELECT step_id FROM repository_view_layer_heads
-            WHERE space_id = $1 AND repository_view_id = $2 AND layer_id = $3
-            ORDER BY step_id COLLATE "C"
-            "#,
-        )
-        .bind(authority.space_id.as_str())
-        .bind(authority.repository_view_id.as_str())
-        .bind(record.id().as_str())
-        .fetch_all(&mut **tx)
-        .await?;
-        let head_step_ids = head_rows
-            .into_iter()
-            .map(|value| {
-                StepId::parse(value)
-                    .map_err(|_| V3StoreError::CorruptObject("invalid StepId".into()))
-            })
-            .collect::<V3StoreResult<Vec<_>>>()?;
+        let head_step_ids = heads.get(record.id()).map_or(vec![], |ids| ids.to_vec());
         result.push(LayerProjection {
             product_object_id: object_id,
             record,
