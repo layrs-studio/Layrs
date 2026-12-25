@@ -25,7 +25,7 @@ impl ObjectBuffer {
     pub(crate) fn extend_from_slice(&mut self, bytes: &[u8]) -> Result<()> {
         self.0.write_all(bytes).map_err(|error| {
             if error.kind() == io::ErrorKind::FileTooLarge {
-                BridgeError::Limit("Git rebuilt object bytes")
+                BridgeError::Limit("Git rebuilt object bytes".into())
             } else {
                 error.into()
             }
@@ -51,7 +51,7 @@ impl Pack {
             .max_total_bytes
             .checked_sub(20)
             .filter(|cap| *cap >= 12)
-            .ok_or(BridgeError::Limit("Git pack bytes"))?;
+            .ok_or_else(|| BridgeError::Limit("Git pack bytes".into()))?;
         let mut output = BoundedBytes {
             bytes: Vec::new(),
             cap,
@@ -73,7 +73,7 @@ impl Pack {
             _ => return Err(invalid("unsupported pack object kind")),
         };
         if bytes.len() > MAX_OBJECT_BYTES {
-            return Err(BridgeError::Limit("Git pack object bytes"));
+            return Err(BridgeError::Limit("Git pack object bytes".into()));
         }
         let header = format!("{kind} {}\0", bytes.len());
         let mut hash = Sha1::new();
@@ -93,14 +93,14 @@ impl Pack {
         }
         if self.objects.len() >= self.limits.max_objects || self.objects.len() >= u32::MAX as usize
         {
-            return Err(BridgeError::Limit("Git pack objects"));
+            return Err(BridgeError::Limit("Git pack objects".into()));
         }
         let total = self
             .raw_bytes
             .checked_add(bytes.len())
-            .ok_or(BridgeError::Limit("Git pack input bytes"))?;
+            .ok_or_else(|| BridgeError::Limit("Git pack input bytes".into()))?;
         if total > self.limits.max_total_bytes {
-            return Err(BridgeError::Limit("Git pack input bytes"));
+            return Err(BridgeError::Limit("Git pack input bytes".into()));
         }
         let mut size = bytes.len();
         let mut byte = (tag << 4) | (size as u8 & 15);
@@ -128,7 +128,7 @@ impl Pack {
 }
 fn pack_error(error: io::Error) -> BridgeError {
     if error.kind() == io::ErrorKind::FileTooLarge {
-        BridgeError::Limit("Git pack bytes")
+        BridgeError::Limit("Git pack bytes".into())
     } else {
         error.into()
     }

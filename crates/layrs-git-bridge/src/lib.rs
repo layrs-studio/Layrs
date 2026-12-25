@@ -33,7 +33,10 @@ pub enum BridgeError {
     Io(std::io::Error),
     Invalid(String),
     Unsupported(String),
-    Limit(&'static str),
+    /// Which limit was passed, and what may help when something does.
+    Limit(String),
+    /// The time the caller gave.
+    Timeout,
     Git(String),
     Cancelled,
 }
@@ -41,12 +44,12 @@ impl std::fmt::Display for BridgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(error) => error.fmt(f),
-            Self::Invalid(reason) | Self::Unsupported(reason) | Self::Git(reason) => {
-                f.write_str(reason)
-            }
-            Self::Limit(what) => write!(
-                f,
-                "{what}: over a limit of the Git bridge; select fewer references (--ref) or allow more time (--timeout-seconds)"
+            Self::Invalid(reason)
+            | Self::Unsupported(reason)
+            | Self::Limit(reason)
+            | Self::Git(reason) => f.write_str(reason),
+            Self::Timeout => f.write_str(
+                "the Git bridge ran out of time: `layrs git` takes more with --timeout-seconds",
             ),
             Self::Cancelled => f.write_str("cancelled"),
         }
@@ -57,6 +60,23 @@ impl From<std::io::Error> for BridgeError {
     fn from(value: std::io::Error) -> Self {
         Self::Io(value)
     }
+}
+impl BridgeError {
+    /// Adds to a limit the smaller selection that may stay under it.
+    fn or_select(self, smaller: Option<&str>) -> Self {
+        match (self, smaller) {
+            (Self::Limit(limit), Some(smaller)) => {
+                Self::Limit(format!("{limit}; {smaller} may pass"))
+            }
+            (error, _) => error,
+        }
+    }
+}
+/// The error of a limit that takes `most` of `what`.
+fn more_than(most: usize, what: &str) -> BridgeError {
+    BridgeError::Limit(format!(
+        "more than {most} {what}, the most the Git bridge takes"
+    ))
 }
 pub type Result<T> = std::result::Result<T, BridgeError>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -126,23 +146,29 @@ const MAX_OBJECT_BYTES: usize = MAX_FIXED_CHUNK_BYTES as usize;
 
 #[derive(Debug, Clone, Copy)]
 pub struct GitBridgeLimits {
+    /// Steps. An import counts the first one of its Space, so that one
+    /// publication carries them all.
     pub max_commits: usize,
+    /// Branches and tags of an import: a publication carries as many Layers
+    /// and Markers, the first Layer of the Space among them.
+    pub max_references: usize,
+    /// Native objects. An import counts the first two of its Space.
     pub max_objects: usize,
     pub max_paths: usize,
     pub max_depth: usize,
-    /// Commits, tags and Trees of an import, which stay in memory until its
-    /// batch is written.
+    /// Commits, tags and Trees, which stay in memory.
     pub max_history_bytes: usize,
-    /// File contents of an import, which pass through a private file.
+    /// File contents, which pass through a private file.
     pub max_content_bytes: usize,
-    /// Any single list or report, and everything an export writes.
+    /// Any single list or report.
     pub max_total_bytes: usize,
     pub max_duration_ms: u64,
 }
 impl Default for GitBridgeLimits {
     fn default() -> Self {
         Self {
-            max_commits: 10_000,
+            max_commits: layrs_sync::v3::MAX_TRANSACTION_STEPS,
+            max_references: 10_000,
             max_objects: 100_000,
             max_paths: layrs_core::scm::MAX_CHECKOUT_ENTRIES,
             max_depth: 64,
@@ -209,15 +235,31 @@ fn hex_id(text: &str) -> Result<&str> {
     }
     Ok(text)
 }
-/// Whether an import or an export may name this reference.
 fn is_branch_or_tag(name: &str) -> bool {
     name.starts_with("refs/heads/") || name.starts_with("refs/tags/")
 }
+/// Refuses what is not the full name of a branch or a tag, by the rules of
+/// `git check-ref-format`.
+fn valid_reference(name: &str) -> Result<()> {
+    if !is_branch_or_tag(name)
+        || name.ends_with('.')
+        || name.contains("..")
+        || name.contains("@{")
+        || name
+            .bytes()
+            .any(|b| b <= 32 || b == 127 || b"~^:?*[\\".contains(&b))
+        || name
+            .split('/')
+            .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
+    {
+        return Err(invalid(format!(
+            "{name:?} is not the full name of a Git branch or tag"
+        )));
+    }
+    Ok(())
+}
 /// The raw commit or tag that a report keeps.
 fn decode_provenance(encoded: &str) -> Result<Vec<u8>> {
-    if encoded.len() > MAX_OBJECT_BYTES.div_ceil(3) * 4 {
-        return Err(BridgeError::Limit("Git provenance bytes"));
-    }
     STANDARD.decode(encoded).map_err(invalid)
 }
 fn utf8(bytes: &[u8]) -> Result<&str> {

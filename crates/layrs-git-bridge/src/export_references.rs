@@ -133,7 +133,7 @@ impl Plan<'_> {
             return Ok(false);
         }
         if self.references.len() >= self.limits.max_objects {
-            return Err(BridgeError::Limit("export references"));
+            return Err(BridgeError::Limit("export references".into()));
         }
         self.load_import(metadata, true)?;
         Ok(true)

@@ -10,12 +10,9 @@ pub(super) fn validate(
     objects: &mut impl ObjectSource,
     limits: GitBridgeLimits,
 ) -> Result<()> {
-    if metadata.references.len() > limits.max_objects
-        || metadata.commits.len() > limits.max_commits
-        || metadata.references.is_empty()
-        || metadata.commits.is_empty()
-    {
-        return Err(BridgeError::Limit("scan checkpoint graph"));
+    metadata.require_publishable(limits)?;
+    if metadata.references.is_empty() || metadata.commits.is_empty() {
+        return Err(invalid("scan checkpoint without a reference or a commit"));
     }
     let mut parents = BTreeMap::<String, Vec<String>>::new();
     for id in &metadata.commits {
@@ -37,7 +34,7 @@ pub(super) fn validate(
     let mut prior = None;
     let mut tag_bytes = 0usize;
     for (name, commit, annotation) in &metadata.references {
-        validate_ref(name)?;
+        valid_reference(name)?;
         if prior.is_some_and(|prior: &String| prior >= name) || !parents.contains_key(commit) {
             return Err(invalid("checkpoint reference order or target mismatch"));
         }
@@ -48,12 +45,7 @@ pub(super) fn validate(
                 return Err(invalid("checkpoint branch cannot be an annotated tag"));
             }
             let raw = decode_provenance(encoded)?;
-            tag_bytes = tag_bytes
-                .checked_add(raw.len())
-                .ok_or(BridgeError::Limit("checkpoint tag bytes"))?;
-            if tag_bytes > limits.max_total_bytes {
-                return Err(BridgeError::Limit("checkpoint tag bytes"));
-            }
+            tag_bytes += raw.len();
             objects.object("tag", &git_id("tag", &raw, commit.len()))?;
             if STANDARD.encode(&raw) != *encoded {
                 return Err(invalid("noncanonical checkpoint annotation"));
@@ -77,25 +69,6 @@ pub(super) fn validate(
     }
     if reached.len() != parents.len() {
         return Err(invalid("checkpoint commits outside selected ancestry"));
-    }
-    Ok(())
-}
-
-fn validate_ref(name: &str) -> Result<()> {
-    if !is_branch_or_tag(name)
-        || name.ends_with('.')
-        || name.contains("..")
-        || name.contains("@{")
-        || name
-            .bytes()
-            .any(|b| b <= 32 || b == 127 || b"~^:?*[\\".contains(&b))
-        || name
-            .split('/')
-            .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
-    {
-        return Err(invalid(
-            "checkpoint reference is not a full valid local Git ref",
-        ));
     }
     Ok(())
 }

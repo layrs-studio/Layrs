@@ -795,7 +795,58 @@ fn an_import_streams_contents_larger_than_what_it_keeps_in_memory() {
         ..limits
     };
     let refused = scan_git(&source, bounded).err().unwrap().to_string();
-    assert!(refused.contains("--ref"), "{refused}");
+    assert!(refused.contains("100000 bytes of file"), "{refused}");
+}
+
+#[test]
+fn what_an_import_takes_leaves_with_the_first_step_of_its_space() {
+    let temp = Temp::new();
+    let source = temp.directory("source");
+    let git = bare(&source);
+    let commit_of = |content: &[u8], parents: &[&str]| {
+        let root = tree(&git, &[(b"file", content, "100644")]);
+        commit(&git, &root, parents, "one file")
+    };
+    let first = commit_of(b"first", &[]);
+    let second = commit_of(b"second", &[&first]);
+    reference(&git, "refs/heads/main", &second);
+    // Two Steps, Trees, manifests and contents; the first Step and its Tree.
+    let limits = GitBridgeLimits {
+        max_commits: 3,
+        max_references: 2,
+        max_objects: 10,
+        ..GitBridgeLimits::default()
+    };
+    let native = NativeWorkspace::initialize(temp.directory("native"), "limits").unwrap();
+    scan_git(&source, limits).unwrap().install(&native).unwrap();
+    let report = export(&native, temp.0.join("export"), ExportMode::History, limits).unwrap();
+    assert_eq!(report.commits.len(), 3);
+    let refused = |limits: GitBridgeLimits, reason: &str| {
+        let error = scan_git(&source, limits).err().unwrap();
+        assert!(matches!(error, BridgeError::Limit(_)), "{error}");
+        assert_eq!(error.to_string(), reason);
+    };
+    let fewer = |change: fn(&mut GitBridgeLimits)| {
+        let mut limits = limits;
+        change(&mut limits);
+        limits
+    };
+    let most = "the most the Git bridge takes";
+    let refused_one =
+        |limits, most_of: &str| refused(limits, &format!("more than {most_of}, {most}"));
+    refused_one(fewer(|l| l.max_commits = 2), "1 commits");
+    refused_one(fewer(|l| l.max_objects = 9), "7 objects");
+    refused_one(fewer(|l| l.max_references = 1), "0 branches and tags");
+    // Only several references leave something to take off.
+    reference(&git, "refs/heads/old", &first);
+    let limits = fewer(|l| (l.max_commits, l.max_references) = (2, 3));
+    let advice = "fewer references (--ref) may pass";
+    refused(limits, &format!("more than 1 commits, {most}; {advice}"));
+    let old = ImportSelection::References(vec!["refs/heads/old".into()]);
+    scan_git_selected(&source, &old, limits).unwrap();
+    let late = scan_git(&source, fewer(|l| l.max_duration_ms = 0));
+    let late = late.err().unwrap().to_string();
+    assert!(late.contains("--timeout-seconds"), "{late}");
 }
 
 #[test]

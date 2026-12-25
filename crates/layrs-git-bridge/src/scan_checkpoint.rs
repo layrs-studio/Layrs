@@ -3,7 +3,7 @@
 //! native object or claimed import report is trusted as an installation plan.
 use super::*;
 use crate::Result;
-use import::{FrozenMetadata, ReadBytes};
+use import::{FrozenMetadata, GitBytes};
 use objects::{KINDS, ObjectReader, ObjectSource, git_id, verify_git_id};
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,7 +16,6 @@ use std::{
 mod validation;
 
 const MAGIC: &[u8] = b"LAYRS-GIT-SCAN\0\x01";
-const MAX_HEADER: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,10 +62,12 @@ pub fn prepare_git_scan_checkpoint(
     let (metadata, references) =
         import::acquire(&source_git, &mut objects, selection, limits, &mut progress)?;
     validation::validate(&metadata, &mut objects, limits)?;
-    let ids = source_git.reachable(&references.tips, limits)?;
+    let smaller = metadata.smaller();
+    let ids = source_git.reachable(&references.tips, limits);
+    let ids = ids.map_err(|error| error.or_select(smaller))?;
     let header = canonical_json(&metadata).map_err(invalid)?;
-    if header.len() > MAX_HEADER.min(limits.max_total_bytes) {
-        return Err(BridgeError::Limit("scan checkpoint header"));
+    if header.len() > limits.max_total_bytes {
+        return Err(header_too_long(limits).or_select(smaller));
     }
     // Amortize the retained-parent verification across serialized fragments;
     // the underlying writer still guards every physical write and publication.
@@ -81,10 +82,11 @@ pub fn prepare_git_scan_checkpoint(
     emit(&(header.len() as u64).to_be_bytes())?;
     emit(&header)?;
     emit(&(ids.len() as u64).to_be_bytes())?;
-    let mut read = ReadBytes::default();
+    let mut read = GitBytes::default();
     let asked: Vec<_> = ids.iter().map(String::as_str).collect();
     objects.read_each(&asked, |id, kind, bytes| {
-        read.add(kind, bytes.len(), limits)?;
+        let added = read.add(kind, bytes.len(), limits);
+        added.map_err(|error| error.or_select(smaller))?;
         let code = KINDS.iter().position(|known| *known == kind);
         let code = code.ok_or_else(|| invalid("checkpoint object kind"))? as u8 + 1;
         emit(&[code, id.len() as u8])?;
@@ -143,6 +145,10 @@ impl ObjectSource for PinnedObjects {
     }
 }
 
+fn header_too_long(limits: GitBridgeLimits) -> BridgeError {
+    more_than(limits.max_total_bytes, "bytes of references and tags")
+}
+
 /// Reads the whole file once against its pin, and keeps where objects are.
 fn open(
     path: &Path,
@@ -165,12 +171,12 @@ fn open(
     let max = limits
         .max_history_bytes
         .checked_add(limits.max_content_bytes)
-        .and_then(|n| n.checked_add(MAX_HEADER.min(limits.max_total_bytes)))
+        .and_then(|n| n.checked_add(limits.max_total_bytes))
         .and_then(|n| n.checked_add(limits.max_objects.checked_mul(74)?))
         .and_then(|n| n.checked_add(128))
-        .ok_or(BridgeError::Limit("scan checkpoint size"))?;
+        .unwrap_or(usize::MAX);
     if metadata.len() > max as u64 {
-        return Err(BridgeError::Limit("scan checkpoint size"));
+        return Err(more_than(max, "bytes in a scan cache"));
     }
     let mut file = HashedFile {
         file: BufReader::with_capacity(1024 * 1024, File::open(path)?),
@@ -181,8 +187,8 @@ fn open(
         return Err(invalid("scan checkpoint magic/version"));
     }
     let size = file.number()?;
-    if size > MAX_HEADER.min(limits.max_total_bytes) {
-        return Err(BridgeError::Limit("scan checkpoint header"));
+    if size > limits.max_total_bytes {
+        return Err(header_too_long(limits));
     }
     let header = file.take(size)?;
     let metadata: FrozenMetadata = serde_json::from_slice(&header).map_err(invalid)?;
@@ -191,7 +197,7 @@ fn open(
     }
     let count = file.number()?;
     if count > limits.max_objects {
-        return Err(BridgeError::Limit("scan checkpoint objects"));
+        return Err(more_than(limits.max_objects, "Git objects"));
     }
     let width = match metadata.format.as_str() {
         "sha1" => 40,
@@ -219,7 +225,7 @@ fn open(
         }
         let size = file.number()?;
         if size > MAX_OBJECT_BYTES {
-            return Err(BridgeError::Limit("scan checkpoint bytes"));
+            return Err(more_than(MAX_OBJECT_BYTES, "bytes in a Git object"));
         }
         index.insert(id, (*kind, file.position, size));
         file.take(size)?;

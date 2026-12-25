@@ -38,6 +38,25 @@ pub(crate) struct FrozenMetadata {
     pub(crate) warnings: Vec<String>,
 }
 impl FrozenMetadata {
+    /// What a smaller scan would leave out, when there is something: a
+    /// reference comes with its whole history.
+    pub(crate) fn smaller(&self) -> Option<&'static str> {
+        (self.references.len() > 1).then_some("fewer references (--ref)")
+    }
+
+    /// Refuses more than one publication carries with the first Step and the
+    /// first Layer of a Space.
+    pub(crate) fn require_publishable(&self, limits: GitBridgeLimits) -> Result<()> {
+        if self.references.len() >= limits.max_references {
+            let most = limits.max_references.saturating_sub(1);
+            return Err(more_than(most, "branches and tags"));
+        }
+        if self.commits.len() >= limits.max_commits {
+            return Err(more_than(limits.max_commits.saturating_sub(1), "commits"));
+        }
+        Ok(())
+    }
+
     /// Takes the branches and commit tags of `listing`, or only the `requested`
     /// ones. Returns the objects they name, a line each.
     fn select(
@@ -60,9 +79,6 @@ impl FrozenMetadata {
                 self.warnings
                     .push(format!("Reference not imported: {name}"));
                 continue;
-            }
-            if self.references.len() >= limits.max_objects {
-                return Err(BridgeError::Limit("Git references"));
             }
             let oid = hex_id(utf8(oid)?)?;
             tips.push_str(oid);
@@ -106,7 +122,7 @@ impl FrozenMetadata {
             .tag_bytes
             .checked_add(raw.len())
             .filter(|total| *total <= limits.max_total_bytes)
-            .ok_or(BridgeError::Limit("tag bytes"))?;
+            .ok_or_else(|| more_than(limits.max_total_bytes, "bytes of annotated tags"))?;
         let headers = parse_headers(raw)?;
         if header(&headers, "type")? != b"commit" {
             return Err(BridgeError::Unsupported(
@@ -150,7 +166,7 @@ pub(crate) fn acquire(
     limits: GitBridgeLimits,
     progress: &mut Progress<'_, '_>,
 ) -> Result<(FrozenMetadata, SourceReferences)> {
-    let requested = requested_names(selection, limits)?;
+    let requested = requested_names(selection)?;
     progress.tell(BridgePhase::ScanReferences, 0, None, 0, 0)?;
     refuse_incomplete(git)?;
     let format = utf8(&git.run(&["rev-parse", "--show-object-format"], None, 16)?)?
@@ -167,38 +183,28 @@ pub(crate) fn acquire(
         tag_bytes: 0,
         warnings: vec!["Selection includes local branches and commit tags only; detached-only commits, reflogs and remote-tracking references are not imported".into()],
     };
-    let tips = scan.select(&listing, requested.as_ref(), objects, limits)?;
+    let tips = scan.select(&listing, requested.as_ref(), objects, limits);
+    let tips = tips.map_err(|error| error.or_select(scan.smaller()))?;
     scan.commits = ancestry(git, &scan.references, limits)?;
+    let publishable = scan.require_publishable(limits);
+    publishable.map_err(|error| error.or_select(scan.smaller()))?;
     progress.git_processes = git.processes();
     Ok((scan, SourceReferences { listing, tips }))
 }
 
 /// The names a selection asks for; `None` when it takes them all.
-fn requested_names(
-    selection: &ImportSelection,
-    limits: GitBridgeLimits,
-) -> Result<Option<BTreeSet<&str>>> {
+fn requested_names(selection: &ImportSelection) -> Result<Option<BTreeSet<&str>>> {
     let ImportSelection::References(names) = selection else {
         return Ok(None);
     };
     if names.is_empty() {
         return Err(invalid("empty Git reference selection"));
     }
-    if names.len() > limits.max_objects {
-        return Err(BridgeError::Limit("Git selected references"));
-    }
-    let mut total = 0usize;
     let mut unique = BTreeSet::new();
     for name in names {
-        total = total
-            .checked_add(name.len())
-            .filter(|total| *total <= limits.max_total_bytes)
-            .ok_or(BridgeError::Limit("Git selection bytes"))?;
-        if !is_branch_or_tag(name)
-            || name.bytes().any(|b| b < 32 || b == 127)
-            || !unique.insert(name.as_str())
-        {
-            return Err(invalid("select unique full local branch or tag names"));
+        valid_reference(name)?;
+        if !unique.insert(name.as_str()) {
+            return Err(invalid(format!("{name} is selected twice")));
         }
     }
     Ok(Some(unique))
@@ -231,7 +237,8 @@ fn refuse_incomplete(git: &process::Git) -> Result<()> {
     Ok(())
 }
 
-/// The commits the references reach, parents first.
+/// The commits the references reach, parents first; no more than say that there
+/// are too many.
 fn ancestry(
     git: &process::Git,
     references: &[(String, String, Option<String>)],
@@ -243,40 +250,39 @@ fn ancestry(
         input.push_str(id);
         input.push('\n');
     }
+    let enough = format!("--max-count={}", limits.max_commits);
     let order = git.run(
-        &["rev-list", "--topo-order", "--reverse", "--stdin"],
+        &["rev-list", "--topo-order", "--reverse", &enough, "--stdin"],
         Some(input.as_bytes()),
         limits.max_commits.saturating_mul(65),
     )?;
-    let commits: Vec<_> = utf8(&order)?.lines().map(str::to_owned).collect();
-    if commits.len() > limits.max_commits {
-        return Err(BridgeError::Limit("Git commits"));
-    }
-    Ok(commits)
+    Ok(utf8(&order)?.lines().map(str::to_owned).collect())
 }
 
-/// The bytes read from Git, by where they wait for the import to be written.
+/// The bytes of the Git objects read or written, by where they wait.
 #[derive(Default)]
-pub(crate) struct ReadBytes {
+pub(crate) struct GitBytes {
     /// Commits, tags and Trees: in memory.
     history: usize,
     /// Blobs: on disk.
     contents: usize,
 }
-impl ReadBytes {
+impl GitBytes {
     pub(crate) fn add(&mut self, kind: &str, size: usize, limits: GitBridgeLimits) -> Result<()> {
         let (total, limit, what) = if kind == "blob" {
-            (&mut self.contents, limits.max_content_bytes, "Git contents")
+            let what = "bytes of file contents";
+            (&mut self.contents, limits.max_content_bytes, what)
         } else {
-            (&mut self.history, limits.max_history_bytes, "Git history")
+            let what = "bytes of commits, tags and folders";
+            (&mut self.history, limits.max_history_bytes, what)
         };
         *total = total
             .checked_add(size)
             .filter(|total| *total <= limit)
-            .ok_or(BridgeError::Limit(what))?;
+            .ok_or_else(|| more_than(limit, what))?;
         Ok(())
     }
-    fn total(&self) -> usize {
+    pub(crate) fn total(&self) -> usize {
         self.history + self.contents
     }
 }
@@ -290,15 +296,18 @@ pub(crate) fn convert(
     progress: &mut Progress<'_, '_>,
     verify_source: impl FnOnce() -> Result<()>,
 ) -> Result<ImportPlan> {
+    let smaller = scan.smaller();
     let mut native = Converted::new(limits, scan.warnings)?;
     native.bytes.add("tag", scan.tag_bytes, limits)?;
     let count = scan.commits.len();
     let phase = BridgePhase::ImportCommits;
     progress.tell(phase, 0, Some(count), 0, native.bytes.total())?;
     let mut commits = Vec::with_capacity(count);
-    let raw_commits = native.raw_commits(git, &scan.commits)?;
+    let raw_commits = native.raw_commits(git, &scan.commits);
+    let raw_commits = raw_commits.map_err(|error| error.or_select(smaller))?;
     for (oid, raw) in scan.commits.iter().zip(raw_commits) {
-        commits.push(native.commit(git, oid, &raw)?);
+        let commit = native.commit(git, oid, &raw);
+        commits.push(commit.map_err(|error| error.or_select(smaller))?);
         let (objects, bytes) = (native.count, native.bytes.total());
         progress.tell(phase, commits.len(), Some(count), objects, bytes)?;
     }
@@ -330,7 +339,8 @@ pub(crate) fn convert(
     };
     let bytes = canonical_json(&report).map_err(invalid)?;
     if bytes.len() > limits.max_total_bytes {
-        return Err(BridgeError::Limit("import provenance"));
+        let error = more_than(limits.max_total_bytes, "bytes in the report of an import");
+        return Err(error.or_select(smaller));
     }
     report.import_id = blake3::hash(&bytes).to_hex().to_string();
     let phase = BridgePhase::ImportComplete;
@@ -421,6 +431,10 @@ pub(crate) fn header<'a>(headers: &'a [(String, Vec<u8>)], name: &str) -> Result
     Ok(&values[0].1)
 }
 
+/// What a Space holds before an import: its first Step and the Tree of it. One
+/// publication carries them all.
+const FIRST_OBJECTS: usize = 2;
+
 /// The native form of what was read so far.
 struct Converted {
     limits: GitBridgeLimits,
@@ -436,7 +450,7 @@ struct Converted {
     /// Git blobs already converted, as a File and as a Symlink.
     files: HashMap<String, TreeEntryTarget>,
     links: HashMap<String, TreeEntryTarget>,
-    bytes: ReadBytes,
+    bytes: GitBytes,
     paths: usize,
     warnings: Vec<String>,
 }
@@ -452,14 +466,15 @@ impl Converted {
             blobs: HashSet::new(),
             files: HashMap::new(),
             links: HashMap::new(),
-            bytes: ReadBytes::default(),
+            bytes: GitBytes::default(),
             paths: 0,
             warnings,
         })
     }
     fn count_native(&mut self) -> Result<()> {
-        if self.count >= self.limits.max_objects {
-            return Err(BridgeError::Limit("native objects"));
+        let most = self.limits.max_objects.saturating_sub(FIRST_OBJECTS);
+        if self.count >= most {
+            return Err(more_than(most, "objects"));
         }
         self.count += 1;
         Ok(())
@@ -545,9 +560,6 @@ impl Converted {
         if !self.blobs.insert(id.to_owned()) {
             return Ok(());
         }
-        if self.blobs.len() > self.limits.max_objects {
-            return Err(BridgeError::Limit("Git blobs"));
-        }
         self.bytes.add("blob", bytes.len(), self.limits)?;
         if bytes.starts_with(b"version https://git-lfs.github.com/spec/v1") {
             return Err(BridgeError::Unsupported(
@@ -590,7 +602,7 @@ impl Converted {
     }
     fn tree(&mut self, git: &mut impl ObjectSource, id: &str, depth: usize) -> Result<TreeId> {
         if depth > self.limits.max_depth {
-            return Err(BridgeError::Limit("Git tree depth"));
+            return Err(more_than(self.limits.max_depth, "levels of folders"));
         }
         if let Some(tree) = self.trees.get(id) {
             return Ok(tree.clone());
@@ -600,7 +612,7 @@ impl Converted {
         let rows = raw_entries(&raw, id.len() / 2)?;
         self.paths += rows.len();
         if self.paths > self.limits.max_paths {
-            return Err(BridgeError::Limit("Git paths"));
+            return Err(more_than(self.limits.max_paths, "folder entries"));
         }
         let mut asked = HashSet::new();
         let new_files: Vec<_> = rows

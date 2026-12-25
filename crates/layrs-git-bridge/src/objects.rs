@@ -110,7 +110,7 @@ impl<'a> ObjectReader<'a> {
         let answer = self.read_answer(id);
         // The process is stopped there: what broke is only the consequence.
         if answer.is_err() && Instant::now() >= self.git.deadline {
-            return Err(BridgeError::Limit("Git deadline"));
+            return Err(BridgeError::Timeout);
         }
         answer
     }
@@ -136,7 +136,7 @@ impl<'a> ObjectReader<'a> {
         }
         let size: usize = size.parse().map_err(invalid)?;
         if size > MAX_OBJECT_BYTES {
-            return Err(BridgeError::Limit("Git object bytes"));
+            return Err(BridgeError::Limit("Git object bytes".into()));
         }
         let mut bytes = vec![0; size + 1];
         self.answers.read_exact(&mut bytes)?;

@@ -78,7 +78,7 @@ impl Git {
             import_source: None,
             deadline: Instant::now()
                 .checked_add(Duration::from_millis(limits.max_duration_ms))
-                .ok_or(BridgeError::Limit("duration"))?,
+                .ok_or_else(|| BridgeError::Limit("duration".into()))?,
         })
     }
     pub fn processes(&self) -> usize {
@@ -163,7 +163,7 @@ impl Git {
         }
         self.verify_anchors()?;
         if let Some(limit) = limit {
-            return Err(BridgeError::Limit(limit));
+            return Err(BridgeError::Limit(limit.into()));
         }
         if !status.success() {
             return Err(BridgeError::Git(
@@ -185,7 +185,7 @@ impl Git {
     /// Starts Git on this repository, without the caller's Git configuration.
     pub(super) fn spawn(&self, args: &[&str], reads_input: bool) -> Result<Running> {
         if Instant::now() >= self.deadline {
-            return Err(BridgeError::Limit("Git deadline"));
+            return Err(BridgeError::Timeout);
         }
         let mut command = Command::new("git");
         for (key, _) in std::env::vars_os() {
@@ -270,7 +270,7 @@ impl Git {
         ids.sort_unstable();
         ids.dedup();
         if ids.len() > limits.max_objects {
-            return Err(BridgeError::Limit("Git objects"));
+            return Err(BridgeError::Limit("Git objects".into()));
         }
         Ok(ids)
     }

@@ -1104,6 +1104,7 @@ dependencies = [
  "layrs-graph",
  "layrs-store",
  "layrs-store-local",
+ "layrs-sync",
  "layrs-weave",
  "serde",
  "serde_json",

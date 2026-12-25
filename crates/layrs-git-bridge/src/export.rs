@@ -164,7 +164,7 @@ fn checkpoint(state: &WorkspaceState, mode: &ExportMode) -> Result<Vec<u8>> {
     let checkpoint = serde_json::json!({"schemaVersion":"layrs.git-export-checkpoint.v1","spaceId":state.space.id(),"operationId":state.operation.id(),"viewId":state.view.id(),"mode":mode});
     let bytes = canonical_json(&checkpoint).map_err(invalid)?;
     if bytes.len() > 16_384 {
-        return Err(BridgeError::Limit("export checkpoint bytes"));
+        return Err(BridgeError::Limit("export checkpoint bytes".into()));
     }
     Ok(bytes)
 }
@@ -339,7 +339,7 @@ fn validate_resume_directory(root: &Path, limits: GitBridgeLimits) -> Result<boo
     while let Some(path) = pending.pop() {
         visited += 1;
         if visited > limits.max_objects.saturating_mul(2).saturating_add(1024) {
-            return Err(BridgeError::Limit("export resume entries"));
+            return Err(BridgeError::Limit("export resume entries".into()));
         }
         let metadata = std::fs::symlink_metadata(&path)?;
         if metadata.file_type().is_symlink() {
@@ -442,7 +442,7 @@ impl<'a> Loader<'a> {
                 continue;
             }
             if self.steps.len() >= self.limits.max_commits {
-                return Err(BridgeError::Limit("export Steps"));
+                return Err(BridgeError::Limit("export Steps".into()));
             }
             self.admitted(StoreObjectId::Step(id.clone()))?;
             let step = self
@@ -474,7 +474,7 @@ impl<'a> Loader<'a> {
     fn count(&mut self, id: &StoreObjectId) -> Result<()> {
         self.admitted_objects.insert(id.clone());
         if self.admitted_objects.len() > self.limits.max_objects {
-            return Err(BridgeError::Limit("export objects"));
+            return Err(BridgeError::Limit("export objects".into()));
         }
         Ok(())
     }
@@ -493,20 +493,20 @@ impl<'a> Loader<'a> {
     }
     fn charge(&mut self, n: usize) -> Result<()> {
         if n > MAX_OBJECT_BYTES {
-            return Err(BridgeError::Limit("export object bytes"));
+            return Err(BridgeError::Limit("export object bytes".into()));
         }
         self.bytes = self
             .bytes
             .checked_add(n)
-            .ok_or(BridgeError::Limit("export bytes"))?;
+            .ok_or_else(|| BridgeError::Limit("export bytes".into()))?;
         if self.bytes > self.limits.max_total_bytes {
-            return Err(BridgeError::Limit("export bytes"));
+            return Err(BridgeError::Limit("export bytes".into()));
         }
         Ok(())
     }
     fn tree(&mut self, id: &TreeId, depth: usize) -> Result<bool> {
         if depth > self.limits.max_depth {
-            return Err(BridgeError::Limit("export depth"));
+            return Err(BridgeError::Limit("export depth".into()));
         }
         if let Some((_, conflicted)) = self.trees.get(id) {
             return Ok(*conflicted);
@@ -522,7 +522,7 @@ impl<'a> Loader<'a> {
         for entry in tree.entries() {
             self.paths += 1;
             if self.paths > self.limits.max_paths {
-                return Err(BridgeError::Limit("export paths"));
+                return Err(BridgeError::Limit("export paths".into()));
             }
             match entry.target() {
                 TreeEntryTarget::File { file_id } => self.file(file_id)?,
@@ -585,7 +585,7 @@ impl<'a> Loader<'a> {
         self.charge(manifest.canonical_payload().map_err(invalid)?.len())?;
         let size = usize::try_from(manifest.byte_length()).map_err(invalid)?;
         if size > MAX_OBJECT_BYTES {
-            return Err(BridgeError::Limit("export file bytes"));
+            return Err(BridgeError::Limit("export file bytes".into()));
         }
         self.charge(size)?;
         let mut bytes = Vec::with_capacity(size);
@@ -773,9 +773,9 @@ impl<'a, 'b> Writer<'a, 'b> {
                 sum.checked_add(e.name().as_str().len())
                     .and_then(|n| n.checked_add(28))
             })
-            .ok_or(BridgeError::Limit("Git tree bytes"))?;
+            .ok_or_else(|| BridgeError::Limit("Git tree bytes".into()))?;
         if length > MAX_OBJECT_BYTES {
-            return Err(BridgeError::Limit("Git tree bytes"));
+            return Err(BridgeError::Limit("Git tree bytes".into()));
         }
         let mut input = Vec::with_capacity(length);
         for entry in entries {

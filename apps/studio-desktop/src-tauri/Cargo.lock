@@ -1760,6 +1760,7 @@ dependencies = [
  "layrs-graph",
  "layrs-store",
  "layrs-store-local",
+ "layrs-sync",
  "serde",
  "serde_json",
  "sha1",
