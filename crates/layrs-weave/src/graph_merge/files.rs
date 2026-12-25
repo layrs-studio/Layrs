@@ -1,8 +1,7 @@
 //! Resident File content for one planning call.
 //!
-//! In-memory callers keep supplying every closure File in `MergeObjects.files`
-//! and observe the historical behavior: each such File is verified against its
-//! FileId and charged to `max_input_bytes` once, during closure validation.
+//! A File in `MergeObjects.files` is verified against its FileId and charged to
+//! `max_input_bytes` once, during closure validation.
 //!
 //! A lazy [`MergeFileSource`] instead proves presence without reading content
 //! (for a local Store: the File is reachable from an admitted Tree, and durable
@@ -90,8 +89,7 @@ impl<'a> Files<'a> {
     }
 
     /// Closure validation of a File entry. In-memory content is verified and
-    /// charged exactly as before; source-only content is proven present
-    /// without being read or charged.
+    /// charged; source-only content is proven present without being read.
     pub(crate) fn require(&self, id: &FileId, mismatch: &'static str) -> MergeResult<()> {
         if let Some(bytes) = self.memory.get(id) {
             return self.admit_memory(id, bytes, mismatch);

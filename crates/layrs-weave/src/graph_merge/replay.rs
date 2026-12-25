@@ -13,9 +13,7 @@ pub fn plan_replay(
     file_policy: FileMergePolicy,
     limits: GraphMergeLimits,
 ) -> MergeResult<InstallationBundle> {
-    if objects.steps.len() > limits.max_steps {
-        return Err(GraphMergeError::Limit("replay steps"));
-    }
+    let files = checked_input(objects, file_source, limits)?;
     let parent = match (objects.step(source)?.parent_step_ids(), selected_parent) {
         ([], None) if !inverse => None,
         ([parent], None) => Some(parent),
@@ -42,20 +40,6 @@ pub fn plan_replay(
     let mut sides = vec![incoming.clone(), target.clone()];
     sides.sort();
     sides.dedup();
-    let mut input_bytes = 0usize;
-    for (id, step) in &objects.steps {
-        if id != step.id() {
-            return Err(invalid("Step map key mismatch"));
-        }
-        input_bytes = input_bytes
-            .checked_add(step.identity_bytes().len())
-            .ok_or(GraphMergeError::Limit("replay bytes"))?;
-    }
-    if input_bytes > limits.max_input_bytes {
-        return Err(GraphMergeError::Limit("replay bytes"));
-    }
-    let files = Files::new(&objects.files, file_source, limits.max_input_bytes);
-    files.charge(input_bytes)?;
     let mut validator = InputValidator::new(objects, &files, limits);
     for id in sides.iter().chain(&bases) {
         validator.tree(objects.step(id)?.root_tree_id(), &mut String::new(), 0)?;
@@ -65,35 +49,21 @@ pub fn plan_replay(
         objects.steps[target].root_tree_id().clone(),
     )
     .map_err(invalid)?;
-    let mut planner = Planner {
-        objects,
-        files: &files,
-        executor: None,
-        plan: GraphMergePlan {
-            source_heads: vec![incoming],
-            target_heads: vec![target.clone()],
-            merge_bases: bases.clone(),
-            step: placeholder,
-            trees: BTreeMap::new(),
-            files: BTreeMap::new(),
-            conflicts: BTreeMap::new(),
-            executions: vec![],
-            file_policy,
-            limits,
-            semantic_execution: true,
-            enforced_host: None,
-        },
-        paths: 0,
-        output_bytes: 0,
-        retained_trees: BTreeSet::new(),
-        rename_overrides: BTreeMap::new(),
-        ahead: None,
+    let plan = GraphMergePlan {
+        source_heads: vec![incoming],
+        target_heads: vec![target.clone()],
+        merge_bases: bases.clone(),
+        step: placeholder,
+        trees: BTreeMap::new(),
+        files: BTreeMap::new(),
+        conflicts: BTreeMap::new(),
+        executions: vec![],
+        file_policy,
+        limits,
+        semantic_execution: true,
+        enforced_host: None,
     };
-    let roots = |ids: &[StepId]| {
-        ids.iter()
-            .map(|id| (id.clone(), Some(objects.steps[id].root_tree_id().clone())))
-            .collect::<Vec<_>>()
-    };
+    let mut planner = Planner::new(objects, &files, None, plan);
     // A replay delta base need not be the sides' DAG merge base. Do not emit
     // a rename Conflict claiming Weave ancestry for that different operation.
     // The validator above already checked exactly this base/side closure and
@@ -108,7 +78,7 @@ pub fn plan_replay(
             "resolve coupled movements in a Weave before replay".into(),
         ));
     }
-    let root = planner.tree("", &roots(&bases), &roots(&sides), 0)?;
+    let root = planner.tree("", &objects.roots(&bases), &objects.roots(&sides), 0)?;
     planner.plan.step = Step::new(vec![target.clone()], root.clone()).map_err(invalid)?;
     planner.retain_conflicts(&root, 0)?;
     let bundle = planner.plan.installation_bundle()?;

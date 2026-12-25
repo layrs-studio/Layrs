@@ -41,17 +41,11 @@ impl<F: Fn(&str, usize, &Calls, &AtomicBool) -> MergeResult<()> + Sync> Fake<F> 
             ..GraphMergeLimits::default()
         };
         let heads = [a, b].map(std::slice::from_ref);
-        let plan = plan_with(
-            &without,
-            Some(&source),
-            heads[0],
-            heads[1],
-            policy(),
-            limits,
-            true,
-            Some(self),
-            None,
-        );
+        let engine = Engine {
+            executor: Some(self),
+            ..Engine::default()
+        };
+        let plan = plan_with(engine, &without, Some(&source), heads, policy(), limits);
         assert_eq!(
             self.calls.running.load(SeqCst),
             0,

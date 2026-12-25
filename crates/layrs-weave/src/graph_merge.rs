@@ -5,7 +5,8 @@ use crate::reconciliation::{self, FailureAction, FileMergeOutcome, FileMergePoli
 use layrs_core::scm::*;
 use layrs_graph::scm::Ancestry;
 use layrs_lens_sdk::{
-    LensReconcileLabelsContract, LensReconcileRequest, LensReconcileSideContract,
+    LensReconcileLabelsContract, LensReconcileRequest, LensReconcileResult,
+    LensReconcileSideContract,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -53,9 +54,8 @@ fn invalid(error: impl std::fmt::Display) -> GraphMergeError {
 }
 
 /// Verified immutable input closure, independent of any checkout or SQL order.
-/// With the plain entry points every closure File must be in `files`. The
-/// `*_with_source` entry points accept a partial `files` map: any other File
-/// must be proven present by a [`MergeFileSource`] and is loaded only if read.
+/// A closure File that is not in `files` must be proven present by a
+/// [`MergeFileSource`], and is loaded only if read.
 #[derive(Debug, Default, Clone)]
 pub struct MergeObjects {
     pub steps: BTreeMap<StepId, Step>,
@@ -74,6 +74,14 @@ impl MergeObjects {
     }
     fn parents(&self, id: &StepId) -> MergeResult<Vec<StepId>> {
         Ok(self.step(id)?.parent_step_ids().to_vec())
+    }
+    /// The root Trees of present Steps.
+    fn roots(&self, steps: &[StepId]) -> Vec<TermTree> {
+        let root = |id: &StepId| self.steps[id].root_tree_id().clone();
+        steps
+            .iter()
+            .map(|id| (id.clone(), Some(root(id))))
+            .collect()
     }
 }
 
@@ -322,42 +330,75 @@ pub fn plan_graph_merge(
     limits: GraphMergeLimits,
     mode: MergeMode<'_>,
 ) -> MergeResult<GraphMergePlan> {
-    let (executor, enforced_host) = match mode {
-        MergeMode::Sandboxed(host) => (
-            Some(host as &dyn FileExecutor),
-            Some(serde_json::to_value(host.profile()).map_err(invalid)?),
-        ),
-        _ => (None, None),
+    let engine = match mode {
+        MergeMode::Structural => Engine {
+            semantic: false,
+            ..Engine::default()
+        },
+        MergeMode::Native => Engine::default(),
+        MergeMode::Sandboxed(host) => Engine {
+            executor: Some(host),
+            host: Some(serde_json::to_value(host.profile()).map_err(invalid)?),
+            ..Engine::default()
+        },
     };
-    let semantic = !matches!(mode, MergeMode::Structural);
     plan_with(
+        engine,
         objects,
         source,
-        source_heads,
-        target_heads,
+        [source_heads, target_heads],
         file_policy,
         limits,
-        semantic,
-        executor,
-        enforced_host,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn plan_with(
-    objects: &MergeObjects,
-    source: Option<&dyn MergeFileSource>,
-    source_heads: &[StepId],
-    target_heads: &[StepId],
-    file_policy: FileMergePolicy,
+/// What reconciles the files changed on both sides: the Lens engine of this
+/// process unless told otherwise.
+struct Engine<'a> {
+    /// Whether any Lens is called.
+    semantic: bool,
+    executor: Option<&'a dyn FileExecutor>,
+    /// The profile of a constrained host, for the plan.
+    host: Option<Value>,
+}
+impl Default for Engine<'_> {
+    fn default() -> Self {
+        Self {
+            semantic: true,
+            executor: None,
+            host: None,
+        }
+    }
+}
+
+/// The File content of `objects`, with their Steps checked and charged.
+fn checked_input<'a>(
+    objects: &'a MergeObjects,
+    source: Option<&'a dyn MergeFileSource>,
     limits: GraphMergeLimits,
-    semantic_execution: bool,
-    executor: Option<&dyn FileExecutor>,
-    enforced_host: Option<Value>,
-) -> MergeResult<GraphMergePlan> {
+) -> MergeResult<Files<'a>> {
     if objects.steps.len() > limits.max_steps {
         return Err(GraphMergeError::Limit("steps"));
     }
+    let files = Files::new(&objects.files, source, limits.max_input_bytes);
+    for (id, step) in &objects.steps {
+        if id != step.id() {
+            return Err(invalid("Step map key mismatch"));
+        }
+        files.charge(step.identity_bytes().len())?;
+    }
+    Ok(files)
+}
+
+fn plan_with(
+    engine: Engine<'_>,
+    objects: &MergeObjects,
+    source: Option<&dyn MergeFileSource>,
+    [source_heads, target_heads]: [&[StepId]; 2],
+    file_policy: FileMergePolicy,
+    limits: GraphMergeLimits,
+) -> MergeResult<GraphMergePlan> {
+    let files = checked_input(objects, source, limits)?;
     let sources = checked_heads(source_heads)?;
     let targets = checked_heads(target_heads)?;
     let heads: Vec<_> = sources
@@ -369,18 +410,6 @@ fn plan_with(
         .collect();
     if heads.len() > 64 {
         return Err(GraphMergeError::Limit("conflict sides"));
-    }
-    let mut step_bytes = 0usize;
-    for (id, step) in &objects.steps {
-        if id != step.id() {
-            return Err(invalid("Step map key mismatch"));
-        }
-        step_bytes = step_bytes
-            .checked_add(step.identity_bytes().len())
-            .ok_or(GraphMergeError::Limit("input bytes"))?;
-        if step_bytes > limits.max_input_bytes {
-            return Err(GraphMergeError::Limit("input bytes"));
-        }
     }
     let ancestry = Ancestry::read(&heads, |id| objects.parents(id))?;
     let related = |set: &[StepId]| {
@@ -402,8 +431,6 @@ fn plan_with(
     if bases.len() > 64 {
         return Err(GraphMergeError::Limit("conflict bases"));
     }
-    let files = Files::new(&objects.files, source, limits.max_input_bytes);
-    files.charge(step_bytes)?;
     let mut validator = InputValidator::new(objects, &files, limits);
     // Validate the complete selected closure before planning, including objects
     // a trivial rule would otherwise reuse without examining their contents.
@@ -412,41 +439,28 @@ fn plan_with(
     }
     let empty = Tree::new(vec![]).map_err(invalid)?;
     let placeholder = Step::new(heads.clone(), empty.id().clone()).map_err(invalid)?;
-    let mut planner = Planner {
-        objects,
-        files: &files,
-        executor,
-        plan: GraphMergePlan {
-            source_heads: sources,
-            target_heads: targets,
-            merge_bases: bases.clone(),
-            step: placeholder,
-            trees: BTreeMap::new(),
-            files: BTreeMap::new(),
-            conflicts: BTreeMap::new(),
-            executions: vec![],
-            file_policy,
-            limits,
-            semantic_execution,
-            enforced_host,
-        },
-        paths: 0,
-        output_bytes: 0,
-        retained_trees: BTreeSet::new(),
-        rename_overrides: BTreeMap::new(),
-        ahead: None,
+    let executor = engine.executor;
+    let plan = GraphMergePlan {
+        source_heads: sources,
+        target_heads: targets,
+        merge_bases: bases.clone(),
+        step: placeholder,
+        trees: BTreeMap::new(),
+        files: BTreeMap::new(),
+        conflicts: BTreeMap::new(),
+        executions: vec![],
+        file_policy,
+        limits,
+        semantic_execution: engine.semantic,
+        enforced_host: engine.host,
     };
-    let roots = |ids: &[StepId]| {
-        ids.iter()
-            .map(|id| (id.clone(), Some(objects.steps[id].root_tree_id().clone())))
-            .collect::<Vec<_>>()
-    };
+    let mut planner = Planner::new(objects, &files, executor, plan);
     planner.install_renames(&bases, &heads)?;
     let lens_files = match (executor, &bases[..], &heads[..]) {
         (Some(_), [base], [a, b]) => planner.lens_files([base, a, b]),
         _ => Default::default(),
     };
-    let (bases, sides) = (roots(&bases), roots(&heads));
+    let (bases, sides) = (objects.roots(&bases), objects.roots(&heads));
     // The walk owns the planner, so that a panic drops the calls ahead too.
     let (mut planner, root) = ahead::beside(executor, file_policy, lens_files, move |ahead| {
         planner.ahead = ahead;
@@ -693,7 +707,25 @@ struct Planner<'a> {
     rename_overrides: BTreeMap<String, ConflictId>,
     ahead: Option<ahead::Ahead>,
 }
-impl Planner<'_> {
+impl<'a> Planner<'a> {
+    fn new(
+        objects: &'a MergeObjects,
+        files: &'a Files<'a>,
+        executor: Option<&'a dyn FileExecutor>,
+        plan: GraphMergePlan,
+    ) -> Self {
+        Self {
+            objects,
+            files,
+            executor,
+            plan,
+            paths: 0,
+            output_bytes: 0,
+            retained_trees: BTreeSet::new(),
+            rename_overrides: BTreeMap::new(),
+            ahead: None,
+        }
+    }
     fn charge(&mut self, bytes: usize) -> MergeResult<()> {
         self.output_bytes = self
             .output_bytes
@@ -801,16 +833,12 @@ impl Planner<'_> {
             e.as_ref()
                 .is_none_or(|e| matches!(e.target(), TreeEntryTarget::Tree { .. }))
         }) {
-            let roots = |terms: &[TermEntry]| {
-                terms
-                    .iter()
-                    .map(|(step, entry)| {
-                        (
-                            step.clone(),
-                            entry.as_ref().and_then(|e| e.target().tree_id().cloned()),
-                        )
-                    })
-                    .collect::<Vec<_>>()
+            let roots = |terms: &[TermEntry]| -> Vec<TermTree> {
+                let root = |entry: &TreeEntry| entry.target().tree_id().cloned();
+                let steps = terms.iter().map(|(step, _)| step.clone());
+                steps
+                    .zip(terms.iter().map(|(_, entry)| entry.as_ref().and_then(root)))
+                    .collect()
             };
             let id = self.tree(path, &roots(bases), &roots(sides), depth + 1)?;
             return Ok(Some(TreeEntry::new(
@@ -819,93 +847,82 @@ impl Planner<'_> {
                 false,
             )));
         }
-        let is_file =
-            |e: &Option<TreeEntry>| e.as_ref().is_some_and(|e| e.target().file_id().is_some());
-        let mut execution = None;
-        let mut semantic_conflict = None;
-        if self.plan.semantic_execution
-            && bases.len() == 1
-            && sides.len() == 2
-            && bases.iter().chain(sides).all(|(_, e)| is_file(e))
-        {
-            let base_mode = bases[0].1.as_ref().unwrap().executable();
-            let mode_a = sides[0].1.as_ref().unwrap().executable();
-            let mode_b = sides[1].1.as_ref().unwrap().executable();
-            let mode = if mode_a == mode_b || mode_b == base_mode {
-                mode_a
-            } else {
-                mode_b
-            };
-            let steps = [&sides[0].0, &sides[1].0];
-            let ids = [&bases[0].1, &sides[0].1, &sides[1].1]
-                .map(|entry| entry.as_ref().unwrap().target().file_id().unwrap());
-            if let Some(request) = self.lens_call(path, ids, steps)? {
-                let pin = request.lens.clone();
-                let implementation_digest = self
-                    .executor
-                    .and_then(|executor| executor.implementation_digest(&pin))
-                    .unwrap_or_else(|| pin.digest.clone());
-                // Only a content leaf changed on several sides reaches here;
-                // content of Files unchanged by a side is never read.
-                let content = |id| -> MergeResult<_> {
-                    Ok(self.files.get(id, "File content ID mismatch")?.to_vec())
-                };
-                let [base, existing, incoming] = ids;
-                let contents = [content(base)?, content(existing)?, content(incoming)?];
-                let request = with_contents(request, contents);
-                let ahead = self.ahead.as_mut();
-                let result = match self.executor {
-                    Some(executor) => {
-                        match ahead.and_then(|ahead| ahead.take(&request, self.files)) {
-                            Some(result) => result,
-                            None => executor.reconcile(
-                                &request,
-                                self.plan.file_policy,
-                                &AtomicBool::new(false),
-                            )?,
-                        }
-                    }
-                    None => reconciliation::reconcile_file(&request, self.plan.file_policy)
-                        .map_err(|e| invalid(format!("{e:?}")))?,
-                };
-                execution = Some((pin, implementation_digest));
-                if let FileMergeOutcome::Semantic(result) = result.outcome {
-                    if let Some(ref resolved) = result.resolved {
-                        let file_id = FileId::from_bytes(&resolved.bytes);
-                        if !self.plan.files.contains_key(&file_id) {
-                            self.charge(resolved.bytes.len())?;
-                            self.plan
-                                .files
-                                .insert(file_id.clone(), resolved.bytes.clone());
-                        }
-                        let (pin, implementation_digest) = execution.take().unwrap();
-                        self.record_execution(
-                            path,
-                            bases,
-                            sides,
-                            pin,
-                            implementation_digest,
-                            None,
-                        )?;
-                        return Ok(Some(TreeEntry::new(
-                            name.clone(),
-                            TreeEntryTarget::file(file_id),
-                            mode,
-                        )));
-                    }
-                    semantic_conflict = Some(result);
-                }
+        let execution = match (bases, sides) {
+            ([base], [a, b]) if self.plan.semantic_execution => {
+                self.reconcile(path, [base, a, b])?
             }
+            _ => None,
+        };
+        if let Some(bytes) = execution.as_ref().and_then(LensCall::merged) {
+            let file = FileId::from_bytes(bytes);
+            self.output_file(&file, bytes)?;
+            self.record_execution(path, bases, sides, execution.as_ref(), None)?;
+            return Ok(Some(TreeEntry::new(
+                name.clone(),
+                TreeEntryTarget::file(file),
+                merged_mode([&bases[0], &sides[0], &sides[1]]),
+            )));
         }
-        let mut conflict = conflict(
-            path,
-            bases,
-            sides,
-            execution
-                .as_ref()
-                .map(|(pin, digest)| (pin, digest.as_str())),
-        )?;
-        if let Some(result) = semantic_conflict {
+        let id = self.file_conflict(path, bases, sides, execution.as_ref())?;
+        self.record_execution(path, bases, sides, execution.as_ref(), Some(&id))?;
+        Ok(Some(TreeEntry::new(
+            name.clone(),
+            TreeEntryTarget::conflict(id),
+            false,
+        )))
+    }
+    /// Hands a file changed on both sides to its Lens. `None` when no Lens reads
+    /// it.
+    fn reconcile(&mut self, path: &str, terms: [&TermEntry; 3]) -> MergeResult<Option<LensCall>> {
+        let files = terms.map(|(_, entry)| entry.as_ref().and_then(|e| e.target().file_id()));
+        let [Some(base), Some(a), Some(b)] = files else {
+            return Ok(None);
+        };
+        let Some(request) = self.lens_call(path, [base, a, b], [&terms[1].0, &terms[2].0])? else {
+            return Ok(None);
+        };
+        let pin = request.lens.clone();
+        let implementation_digest = self
+            .executor
+            .and_then(|executor| executor.implementation_digest(&pin))
+            .unwrap_or_else(|| pin.digest.clone());
+        // Only a content leaf changed on several sides reaches here; content of
+        // Files unchanged by a side is never read.
+        let content =
+            |id| -> MergeResult<_> { Ok(self.files.get(id, "File content ID mismatch")?.to_vec()) };
+        let request = with_contents(request, [content(base)?, content(a)?, content(b)?]);
+        let ahead = self.ahead.as_mut();
+        let started = ahead.and_then(|ahead| ahead.take(&request, self.files));
+        let policy = self.plan.file_policy;
+        let plan = match (started, self.executor) {
+            (Some(plan), _) => plan,
+            (None, Some(executor)) => {
+                executor.reconcile(&request, policy, &AtomicBool::new(false))?
+            }
+            (None, None) => reconciliation::reconcile_file(&request, policy)
+                .map_err(|error| invalid(format!("{error:?}")))?,
+        };
+        Ok(Some(LensCall {
+            pin,
+            implementation_digest,
+            result: match plan.outcome {
+                FileMergeOutcome::Semantic(result) => Some(result),
+                FileMergeOutcome::Structural(_) => None,
+            },
+        }))
+    }
+    /// Adds the Conflict of an entry that nothing merged, by blocks when a Lens
+    /// found them.
+    fn file_conflict(
+        &mut self,
+        path: &str,
+        bases: &[TermEntry],
+        sides: &[TermEntry],
+        execution: Option<&LensCall>,
+    ) -> MergeResult<ConflictId> {
+        let pin = execution.map(|call| (&call.pin, call.implementation_digest.as_str()));
+        let mut conflict = conflict(path, bases, sides, pin)?;
+        if let Some(result) = execution.and_then(|call| call.result.as_ref()) {
             let p = placement(path)?;
             let terms = [
                 term("base", &bases[0].0, &bases[0].1, &p)?,
@@ -913,40 +930,25 @@ impl Planner<'_> {
                 term("side", &sides[1].0, &sides[1].1, &p)?,
             ];
             let ordered = terms.each_ref().map(|t| t["termId"].as_str().unwrap());
-            let (upgraded, files) = semantic_blocks::upgrade(
-                conflict,
-                &result,
-                ordered,
-                self.files,
-                self.plan.limits.max_output_bytes,
-            )?;
+            let max_bytes = self.plan.limits.max_output_bytes;
+            let (upgraded, files) =
+                semantic_blocks::upgrade(conflict, result, ordered, self.files, max_bytes)?;
             conflict = upgraded;
             for (id, bytes) in files {
-                if self.plan.files.contains_key(&id) {
-                    continue;
-                }
-                self.charge(bytes.len())?;
-                self.plan.files.insert(id, bytes);
+                self.output_file(&id, &bytes)?;
             }
         }
         let id = conflict.id();
         self.charge(conflict.canonical_bytes()?.len())?;
         self.plan.conflicts.insert(id.clone(), conflict);
-        if let Some((pin, implementation_digest)) = execution {
-            self.record_execution(
-                path,
-                bases,
-                sides,
-                pin,
-                implementation_digest,
-                Some(id.clone()),
-            )?;
+        Ok(id)
+    }
+    fn output_file(&mut self, id: &FileId, bytes: &[u8]) -> MergeResult<()> {
+        if !self.plan.files.contains_key(id) {
+            self.charge(bytes.len())?;
+            self.plan.files.insert(id.clone(), bytes.to_vec());
         }
-        Ok(Some(TreeEntry::new(
-            name.clone(),
-            TreeEntryTarget::conflict(id),
-            false,
-        )))
+        Ok(())
     }
     /// The call that reconciles a file changed on both sides, without the
     /// contents. `None` keeps the file whole: no Lens is for it, or it is more
@@ -1001,10 +1003,12 @@ impl Planner<'_> {
         path: &str,
         bases: &[TermEntry],
         sides: &[TermEntry],
-        pin: layrs_lens_sdk::LensPin,
-        implementation_digest: String,
-        conflict: Option<ConflictId>,
+        execution: Option<&LensCall>,
+        conflict: Option<&ConflictId>,
     ) -> MergeResult<()> {
+        let Some(execution) = execution else {
+            return Ok(());
+        };
         let placement = placement(path)?;
         let mut roles = vec![];
         for (kind, entries) in [("base", bases), ("side", sides)] {
@@ -1025,16 +1029,36 @@ impl Planner<'_> {
         roles.sort_by(|a, b| (&a.term_id, a.role).cmp(&(&b.term_id, b.role)));
         self.plan.executions.push(PendingExecution {
             path: RepoPath::parse(path).map_err(invalid)?,
-            pin,
-            implementation_digest,
+            pin: execution.pin.clone(),
+            implementation_digest: execution.implementation_digest.clone(),
             term_roles: roles,
-            conflict,
+            conflict: conflict.cloned(),
         });
         Ok(())
     }
 }
 
-/// `contents` are the base's, then those of the two `sides`.
+/// One Lens call of the plan. No `result` when its file is kept whole.
+struct LensCall {
+    pin: layrs_lens_sdk::LensPin,
+    implementation_digest: String,
+    result: Option<LensReconcileResult>,
+}
+impl LensCall {
+    /// The content of the file, if nothing in it conflicts.
+    fn merged(&self) -> Option<&[u8]> {
+        let resolved = self.result.as_ref()?.resolved.as_ref()?;
+        Some(&resolved.bytes)
+    }
+}
+
+/// The executable bit of a base and its two sides once merged: the one a side
+/// changed.
+fn merged_mode(terms: [&TermEntry; 3]) -> bool {
+    let [base, a, b] = terms.map(|(_, entry)| entry.as_ref().is_some_and(TreeEntry::executable));
+    if b == base { a } else { b }
+}
+
 fn lens_request(
     pin: layrs_lens_sdk::LensPin,
     path: &str,
