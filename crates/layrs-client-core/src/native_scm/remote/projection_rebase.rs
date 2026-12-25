@@ -58,18 +58,33 @@ struct MergeInputs<'a> {
     /// The number of the capture to merge.
     sequence: u64,
     downloads: Downloads<'a>,
-    copies: BTreeMap<FileId, File>,
+    spool: File,
+    /// Where the copy of a file starts in `spool`, and its size.
+    copies: BTreeMap<FileId, (u64, u64)>,
 }
 
 impl MergeInputs<'_> {
     fn write(&mut self, file: &FileId, out: &mut dyn Write) -> RemoteResult<()> {
-        if let Some(copy) = self.copies.get_mut(file) {
-            copy.seek(SeekFrom::Start(0))?;
-            std::io::copy(copy, out)?;
+        if let Some((start, bytes)) = self.copies.get(file) {
+            self.spool.seek(SeekFrom::Start(*start))?;
+            std::io::copy(&mut (&self.spool).take(*bytes), out)?;
         } else {
             self.downloads.graph.write_file(file, out)?;
         }
         Ok(())
+    }
+
+    /// Keeps what `read` writes as the copy of `file`, and gives its size.
+    fn keep_copy(
+        &mut self,
+        file: &FileId,
+        read: impl FnOnce(&ProjectionStore, &mut File) -> layrs_store_local::projection::Result<()>,
+    ) -> RemoteResult<u64> {
+        let start = self.spool.seek(SeekFrom::End(0))?;
+        read(self.store, &mut self.spool).map_err(local)?;
+        let bytes = self.spool.stream_position()? - start;
+        self.copies.insert(file.clone(), (start, bytes));
+        Ok(bytes)
     }
 
     /// The file that `entry` has in `step`.
@@ -107,13 +122,10 @@ impl MergeInputs<'_> {
             generation: before.generation,
             digest: before.digest.clone(),
         };
-        let mut copy = layrs_store_local::private_spool_file()?;
-        self.store
-            .read_version_file(&version, path, &mut copy)
-            .map_err(local)?;
-        let bytes = copy.seek(SeekFrom::End(0))?;
+        let bytes = self.keep_copy(file, |store, spool| {
+            store.read_version_file(&version, path, spool)
+        })?;
         self.downloads.count(bytes)?;
-        self.copies.insert(file.clone(), copy);
         Ok(Some(CapturedFile {
             file_id: file.clone(),
             executable: entry.executable,
@@ -124,11 +136,10 @@ impl MergeInputs<'_> {
     /// The file that the capture left at the path of `change`.
     fn captured(&mut self, change: &CapturedChange) -> RemoteResult<Option<CapturedFile>> {
         if let Some(file) = &change.replacement {
-            let mut copy = layrs_store_local::private_spool_file()?;
-            self.store
-                .write_captured_file(self.sequence, &change.path, &mut copy)
-                .map_err(local)?;
-            self.copies.insert(file.file_id.clone(), copy);
+            let sequence = self.sequence;
+            self.keep_copy(&file.file_id, |store, spool| {
+                store.write_captured_file(sequence, &change.path, spool)
+            })?;
         }
         Ok(change.replacement.clone())
     }
@@ -276,6 +287,7 @@ impl NativeRemote {
             store,
             sequence,
             downloads: Downloads::new(self, &base),
+            spool: layrs_store_local::private_spool_file()?,
             copies: BTreeMap::new(),
         };
         let theirs = match historical {
