@@ -597,7 +597,7 @@ fn save_binding(workspace: &NativeWorkspace, binding: &Binding) -> RemoteResult<
     file.write_all(&serde_json::to_vec(binding)?)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(temp, path)?;
+    layrs_store_local::rename(&temp, &path)?;
     #[cfg(unix)]
     File::open(workspace.store_root())?.sync_all()?;
     Ok(())

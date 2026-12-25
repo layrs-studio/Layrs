@@ -76,4 +76,3 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Incremental Room capture, only with an observer proven complete.
 - `diff`, `revert`, `replay` and `squash` of old Steps take 5 to 19 s at 99,000
   files.
-- Retry a rename refused by Windows with error 5.

@@ -139,7 +139,7 @@ pub fn retire_worktree(
         io::Write::write_all(&mut file, &bytes)?;
         file.sync_all()?;
     }
-    fs::rename(&staged, metadata.join(RETIRED))?;
+    crate::rename(&staged, &metadata.join(RETIRED))?;
     PinnedDirectory::open(&metadata)?.sync()?;
     drop(store);
     Ok(())

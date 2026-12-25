@@ -100,7 +100,7 @@ pub(super) fn write(path: &Path, bytes: &[u8], limit: u64) -> io::Result<()> {
         file.sync_all()?;
         drop(file);
         check(path)?;
-        fs::rename(&staging, path)?;
+        layrs_store_local::rename(&staging, path)?;
         sync_parent(path)
     })();
     if result.is_err() {

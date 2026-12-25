@@ -880,7 +880,7 @@ fn drop_room(
         // Stopped with a physical Room's folder set aside: back to its
         // path, then dropped as usual.
         if let Some((aside, _)) = aside {
-            std::fs::rename(&aside, &room.path).map_err(error)?;
+            layrs_store_local::rename(&aside, Path::new(&room.path)).map_err(error)?;
         }
     }
     // Whatever the folder holds is captured first: dropping never loses work
@@ -945,7 +945,8 @@ fn drop_room(
                 .as_deref()
                 .ok_or_else(|| CliError::runtime("the Room's folder identity is unknown"))?;
             let aside = set_aside(&path, identity)?;
-            let put_back = |aside: &Path, e: CliError| match std::fs::rename(aside, &path) {
+            let put_back = |aside: &Path, e: CliError| match layrs_store_local::rename(aside, &path)
+            {
                 Ok(()) => e,
                 Err(_) => CliError::runtime(format!(
                     "{}; the Room's folder was left at {} (rename it back to {})",
@@ -1148,27 +1149,18 @@ fn set_aside(path: &Path, identity: &str) -> Result<Option<PathBuf>, CliError> {
         .and_then(|name| name.to_str())
         .ok_or_else(|| CliError::runtime("Room folder has no UTF-8 name"))?;
     let aside = path.with_file_name(format!(".{name}{DROPPED_MARK}{}", unix_millis()));
-    // A VFS host that just acknowledged Stop may still be closing its handles
-    // on the folder: retry the rename briefly before deleting in place.
-    let mut renamed = std::fs::rename(path, &aside).is_ok();
-    for attempt in 0..30 {
-        if renamed || !path.exists() {
-            break;
+    match layrs_store_local::rename(path, &aside) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(CliError::runtime(format!(
+                "Room folder {} is still in use (a program holds a file or folder open in it): {error}. Close it and drop again. Nothing was deleted.",
+                path.display()
+            )));
         }
-        std::thread::sleep(std::time::Duration::from_millis(20 + 10 * attempt));
-        renamed = std::fs::rename(path, &aside).is_ok();
-    }
-    if !renamed {
-        if !path.exists() {
-            return Ok(None);
-        }
-        return Err(CliError::runtime(format!(
-            "Room folder {} is still in use (a program holds a file or folder open in it); close it and drop again. Nothing was deleted.",
-            path.display()
-        )));
     }
     if !same_folder(&aside, identity) {
-        let _ = std::fs::rename(&aside, path);
+        let _ = layrs_store_local::rename(&aside, path);
         return Err(CliError::runtime(format!(
             "Room folder {} changed before it was deleted (another folder took its place). Nothing was deleted.",
             path.display()

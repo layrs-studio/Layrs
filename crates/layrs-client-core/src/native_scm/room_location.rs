@@ -157,7 +157,7 @@ fn write_setting(path: &Path, parent: Option<&Path>) -> Result<Option<PathBuf>> 
         file.sync_all()?;
     }
     // A setting, not history: replacing the previous choice is intended.
-    if let Err(error) = std::fs::rename(&staged, path) {
+    if let Err(error) = layrs_store_local::rename(&staged, path) {
         let _ = std::fs::remove_file(&staged);
         return Err(error.into());
     }

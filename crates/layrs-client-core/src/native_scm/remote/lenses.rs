@@ -179,7 +179,7 @@ fn store_module(root: &Path, digest: &str, bytes: &[u8]) -> RemoteResult<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(temp, path)?;
+    layrs_store_local::rename(&temp, &path)?;
     Ok(())
 }
 
@@ -193,7 +193,7 @@ fn store_cache(workspace: &NativeWorkspace, cache: &ProjectLensCache) -> RemoteR
     file.write_all(&serde_jcs::to_vec(cache)?)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(temp, cache_path(root))?;
+    layrs_store_local::rename(&temp, &cache_path(root))?;
     #[cfg(unix)]
     File::open(root)?.sync_all()?;
     Ok(())

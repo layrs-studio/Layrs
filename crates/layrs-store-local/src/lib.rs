@@ -10,6 +10,8 @@ mod layout;
 mod lock;
 pub mod perf;
 pub mod projection;
+mod rename;
+pub use rename::rename;
 pub mod scm_v1;
 #[cfg(unix)]
 pub use secure_fs::empty_folder;

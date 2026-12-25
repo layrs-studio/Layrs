@@ -734,19 +734,21 @@ pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()
     }
     let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
     let destination: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: both path buffers are NUL-terminated and live for the native call.
-    if unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } == 0
-    {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    crate::rename::retry_while_held(|| {
+        // SAFETY: both path buffers are NUL-terminated and live for the native call.
+        let moved = unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    })
 }
 
 #[cfg(not(windows))]

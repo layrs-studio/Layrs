@@ -427,17 +427,18 @@ pub(super) fn rename_at(source: &PinnedFile, destination: &File, name: &OsStr) -
             name.len(),
         );
     }
-    let status = set_information(
-        &source.file,
-        buffer.as_mut_ptr().cast(),
-        u32::try_from(total).map_err(|_| io::Error::other("rename buffer too large"))?,
-        FILE_RENAME_INFORMATION,
-    );
-    if status == STATUS_OBJECT_NAME_COLLISION {
-        Ok(true)
-    } else {
-        nt_result(status).map(|()| false)
-    }
+    let length = u32::try_from(total).map_err(|_| io::Error::other("rename buffer too large"))?;
+    crate::rename::retry_while_held(|| {
+        match set_information(
+            &source.file,
+            buffer.as_mut_ptr().cast(),
+            length,
+            FILE_RENAME_INFORMATION,
+        ) {
+            STATUS_OBJECT_NAME_COLLISION => Ok(true),
+            status => nt_result(status).map(|()| false),
+        }
+    })
 }
 
 pub(super) fn unlink_file(source: &PinnedFile) -> io::Result<()> {
