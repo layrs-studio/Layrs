@@ -48,11 +48,11 @@ pub(super) fn capture_new_checkout(root: &Path) -> Result<(String, IndexedCaptur
     let snapshot =
         PreparedSnapshot::from_streaming(&captured.entries, captured.manifests, chunks, limits)?;
     let capture = IndexedCapture {
-        next: Some(NextIndex::Deferred {
+        next: Some(NextIndex::Deferred(ScanProof {
             hashed: captured.hashed,
             trusted: captured.trusted,
             verified_at,
-        }),
+        })),
         pending: Some(PendingProjection {
             root: snapshot.root_tree_id().clone(),
             entries: captured.entries,
@@ -264,44 +264,23 @@ impl super::NativeWorkspace {
             self.scan_trusting(state, &base, index, damaged, listings, single_pass)?;
         layrs_store_local::perf::count("capture.index_trusted", captured.trusted as u64);
         layrs_store_local::perf::count("capture.index_hashed", captured.hashed.len() as u64);
-        let hashed = captured.hashed;
-        let trusted = captured.trusted;
-        // Exactly the base projection (paths, FileIds, modes): its Tree is
-        // the base projection's own, memoized when the projection was read,
-        // whether or not some files were read again (a racy entry hashed to
-        // its base content). Building and hashing the Trees again would give
-        // the same id. Only when that Tree is the base Step's root: a root
-        // holding what a checkout cannot represent (Tombstones, empty
-        // directories) projects to another Tree, which a capture must build
-        // and carry. A Store with an unreadable registered pack gets the
-        // full snapshot: what it cannot prove goes back in.
-        if captured.entries == base && !damaged {
-            let root = match &base_tree {
-                Some(tree) => tree.clone(),
-                None => scm_v1::checkout::projection_tree_id(&base)?,
-            };
-            if *base_root == root {
-                // Every entry trusted and bound to this very projection: the
-                // index built here would be this one.
-                let same = bound
-                    && hashed.is_empty()
-                    && trusted == index.len()
-                    && index.bound_tree() == Some(base_root)
-                    && index.every_entry_bound();
-                let next = (!same).then(|| {
-                    let mut next = build_next_index(index, &base, &hashed, trusted, verified_at);
-                    next.bind(base_root, &base);
-                    NextIndex::Ready(next)
-                });
-                // What follows an unchanged capture often reads its base
-                // again (`room new`, `room drop`).
-                let step = super::references::base_step(state)?;
-                self.memoize_projection(state.space.id(), &step, base);
-                return Ok(IndexedCapture {
-                    next,
-                    ..IndexedCapture::unchanged(root)
-                });
-            }
+        let proof = ScanProof {
+            hashed: captured.hashed,
+            trusted: captured.trusted,
+            verified_at,
+        };
+        // A Store with an unreadable registered pack gets the full snapshot:
+        // what it cannot prove goes back in.
+        if captured.entries == base && !damaged && holds_projection(base_root, &base, &base_tree)? {
+            let next = proof.next_of_unchanged(index, base_root, &base, bound);
+            // What follows an unchanged capture often reads its base again
+            // (`room new`, `room drop`).
+            let step = super::references::base_step(state)?;
+            self.memoize_projection(state.space.id(), &step, base);
+            return Ok(IndexedCapture {
+                next: next.map(NextIndex::Ready),
+                ..IndexedCapture::unchanged(base_root.clone())
+            });
         }
         // Only the changed folders are built when the base is exactly its
         // root Tree as a projection (no Tombstone, Conflict or empty folder),
@@ -310,41 +289,50 @@ impl super::NativeWorkspace {
         // projection cache: trusted as git trusts its index, and checked in
         // debug builds.
         let incremental = !damaged && base_tree.as_ref() == Some(base_root);
-        let (snapshot, session) = if incremental {
-            let store = self.open_store()?;
-            let snapshot = incremental_snapshot(
-                &store,
+        let session = incremental.then(|| self.open_store()).transpose()?;
+        let entries = captured.entries;
+        let snapshot = match &session {
+            Some(store) => incremental_snapshot(
+                store,
                 &base,
                 base_root,
-                &captured.entries,
+                &entries,
                 captured.manifests,
                 chunks,
-            )?;
-            (snapshot, Some(store))
-        } else {
-            let snapshot = PreparedSnapshot::from_streaming_referencing(
-                &captured.entries,
+            )?,
+            None => PreparedSnapshot::from_streaming_referencing(
+                &entries,
                 captured.manifests,
                 chunks,
                 SnapshotLimits::streaming(),
-            )?;
-            (snapshot, None)
+            )?,
         };
         Ok(IndexedCapture {
-            next: Some(NextIndex::Deferred {
-                hashed,
-                trusted,
-                verified_at,
-            }),
+            next: Some(NextIndex::Deferred(proof)),
             pending: Some(PendingProjection {
                 root: snapshot.root_tree_id().clone(),
-                entries: captured.entries,
+                entries,
                 refs,
             }),
             snapshot,
             session,
         })
     }
+}
+
+/// Whether `root` is the Tree of its own projection, `base`. A root holding
+/// what a checkout cannot represent (Tombstones, empty directories) projects to
+/// another Tree, which a capture must build and carry. `known` is that Tree,
+/// memoized when the projection was read: building it again would give the same.
+fn holds_projection(
+    root: &TreeId,
+    base: &[CheckoutProjectionEntry],
+    known: &Option<TreeId>,
+) -> Result<bool> {
+    Ok(match known {
+        Some(tree) => tree == root,
+        None => scm_v1::checkout::projection_tree_id(base)? == *root,
+    })
 }
 
 /// The files of a projection, with their lengths.
@@ -441,64 +429,87 @@ impl PendingProjection {
     }
 }
 
-/// The next change index: an entry for each file of the captured `entries`,
-/// proven now (`hashed`, at `verified_at`) or kept from `index` when it still
-/// names the same content.
-fn build_next_index(
-    index: &ChangeIndex,
-    entries: &[CheckoutProjectionEntry],
-    hashed: &[(String, Metadata)],
+/// What a scan proved of the files: those it read, with the metadata observed
+/// since `verified_at`, and how many the index vouched for.
+pub(super) struct ScanProof {
+    hashed: Vec<(String, Metadata)>,
     trusted: usize,
     verified_at: i64,
-) -> ChangeIndex {
-    let _span = layrs_store_local::perf::span("capture.next_index");
-    let mut next = index.clone();
-    // Nothing read and every entry of the index trusted: each file came
-    // from its own entry (same FileId), so the next index holds exactly these
-    // entries.
-    if hashed.is_empty() && trusted == index.len() {
-        return next;
+}
+
+impl ScanProof {
+    /// The next change index: an entry for each file of the captured `entries`,
+    /// proven now or kept from `index` when it still names the same content.
+    fn next_index(&self, index: &ChangeIndex, entries: &[CheckoutProjectionEntry]) -> ChangeIndex {
+        let _span = layrs_store_local::perf::span("capture.next_index");
+        let mut next = index.clone();
+        // Nothing read and every entry of the index trusted: each file came
+        // from its own entry (same FileId), so these entries are the next ones.
+        if self.hashed.is_empty() && self.trusted == index.len() {
+            return next;
+        }
+        // Both in path order.
+        let mut files = entries.iter().peekable();
+        next.retain(|path, old| {
+            while files.next_if(|entry| entry.path.as_str() < path).is_some() {}
+            files
+                .next_if(|entry| entry.path == path)
+                .is_some_and(|entry| {
+                    matches!(&entry.content, CheckoutProjectionContent::File { file_id, .. }
+                    if *file_id == old.file_id)
+                })
+        });
+        for (path, listed) in &self.hashed {
+            next.remove_path(path);
+            let captured = entries
+                .binary_search_by(|entry| entry.path.cmp(path))
+                .map(|at| &entries[at].content);
+            let (
+                Ok(CheckoutProjectionContent::File {
+                    file_id,
+                    byte_length,
+                    executable,
+                }),
+                Some(stat),
+            ) = (captured, StatKey::of(listed))
+            else {
+                continue;
+            };
+            next.insert(
+                path.clone(),
+                IndexEntry {
+                    file_id: file_id.clone(),
+                    length: *byte_length,
+                    executable: *executable,
+                    stat,
+                    verified_at: self.verified_at,
+                    native: None,
+                },
+            );
+        }
+        next
     }
-    // Both in path order.
-    let mut files = entries.iter().peekable();
-    next.retain(|path, old| {
-        while files.next_if(|entry| entry.path.as_str() < path).is_some() {}
-        files
-            .next_if(|entry| entry.path == path)
-            .is_some_and(|entry| {
-                matches!(&entry.content, CheckoutProjectionContent::File { file_id, .. }
-                if *file_id == old.file_id)
-            })
-    });
-    for (path, listed) in hashed {
-        next.remove_path(path);
-        let captured = entries
-            .binary_search_by(|entry| entry.path.cmp(path))
-            .map(|at| &entries[at].content);
-        let (
-            Ok(CheckoutProjectionContent::File {
-                file_id,
-                byte_length,
-                executable,
-            }),
-            Some(stat),
-        ) = (captured, StatKey::of(listed))
-        else {
-            continue;
-        };
-        next.insert(
-            path.clone(),
-            IndexEntry {
-                file_id: file_id.clone(),
-                length: *byte_length,
-                executable: *executable,
-                stat,
-                verified_at,
-                native: None,
-            },
-        );
+
+    /// The next index of a folder that holds `base`, whose Tree is `root`; none
+    /// when every entry was trusted and is already bound to that projection.
+    fn next_of_unchanged(
+        &self,
+        index: &ChangeIndex,
+        root: &TreeId,
+        base: &[CheckoutProjectionEntry],
+        bound: bool,
+    ) -> Option<ChangeIndex> {
+        let same = bound
+            && self.hashed.is_empty()
+            && self.trusted == index.len()
+            && index.bound_tree() == Some(root)
+            && index.every_entry_bound();
+        (!same).then(|| {
+            let mut next = self.next_index(index, base);
+            next.bind(root, base);
+            next
+        })
     }
-    next
 }
 
 /// The change index a capture records next: built (no new projection), or
@@ -506,11 +517,7 @@ fn build_next_index(
 /// projection while it accepts the capture.
 pub(super) enum NextIndex {
     Ready(ChangeIndex),
-    Deferred {
-        hashed: Vec<(String, Metadata)>,
-        trusted: usize,
-        verified_at: i64,
-    },
+    Deferred(ScanProof),
 }
 
 impl NextIndex {
@@ -522,18 +529,9 @@ impl NextIndex {
     ) -> ChangeIndex {
         match self {
             Self::Ready(next) => next,
-            Self::Deferred {
-                hashed,
-                trusted,
-                verified_at,
-            } => {
-                let mut next = build_next_index(
-                    index,
-                    pending.map_or(&[][..], |pending| &pending.entries[..]),
-                    &hashed,
-                    trusted,
-                    verified_at,
-                );
+            Self::Deferred(proof) => {
+                let entries = pending.map_or(&[][..], |pending| &pending.entries[..]);
+                let mut next = proof.next_index(index, entries);
                 if let Some(pending) = pending {
                     pending.bind(&mut next);
                 }
