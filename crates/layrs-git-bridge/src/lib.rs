@@ -20,9 +20,7 @@ pub use export::{
     ExportMode, ExportReport, export_workspace, export_workspace_reviewed,
     review_export_destination,
 };
-pub use import::{
-    scan_git, scan_git_selected, scan_git_selected_with_progress, scan_git_with_progress,
-};
+pub use import::{scan_git_selected, scan_git_selected_with_progress};
 pub use install::ImportOutcome;
 pub use layrs_store_local::anchored_export::ExportDestination;
 pub use scan_checkpoint::{
@@ -173,6 +171,7 @@ pub struct ImportReport {
 }
 pub struct ImportPlan {
     pub(crate) report: ImportReport,
+    /// What the import writes, but the file contents: their ids are in here.
     pub(crate) objects: Vec<CanonicalObject>,
     pub(crate) contents: SnapshotChunkSpool,
 }
@@ -185,10 +184,6 @@ pub enum ImportSelection {
 impl ImportPlan {
     pub fn report(&self) -> &ImportReport {
         &self.report
-    }
-    /// What the import writes, but the file contents: their ids are in here.
-    pub fn canonical_objects(&self) -> &[CanonicalObject] {
-        &self.objects
     }
 }
 

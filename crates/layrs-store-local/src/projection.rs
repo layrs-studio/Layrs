@@ -132,8 +132,7 @@ impl ProjectionStore {
         target: &ProjectionSnapshot,
         write_file: &mut dyn FnMut(&str, &mut dyn io::Write) -> io::Result<()>,
     ) -> Result<VersionedProjection> {
-        install::install(
-            self,
+        self.install_projection_with_faults(
             expected_generation,
             target,
             write_file,

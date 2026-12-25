@@ -203,10 +203,7 @@ fn import_requires_the_explicit_repo_root_and_accepts_a_linked_worktree() {
     assert!(linked.join(".git").is_file());
     let original = scan_git(&source, GitBridgeLimits::default()).unwrap();
     let linked_plan = scan_git(&linked, GitBridgeLimits::default()).unwrap();
-    assert_eq!(
-        original.canonical_objects(),
-        linked_plan.canonical_objects()
-    );
+    assert_eq!(original.objects, linked_plan.objects);
     assert_eq!(
         canonical_json(original.report()).unwrap(),
         canonical_json(linked_plan.report()).unwrap()
@@ -219,10 +216,7 @@ fn import_requires_the_explicit_repo_root_and_accepts_a_linked_worktree() {
     )
     .unwrap();
     let relative_plan = scan_git(&linked, GitBridgeLimits::default()).unwrap();
-    assert_eq!(
-        original.canonical_objects(),
-        relative_plan.canonical_objects()
-    );
+    assert_eq!(original.objects, relative_plan.objects);
 
     let mut changed = false;
     assert!(

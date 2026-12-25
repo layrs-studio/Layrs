@@ -137,7 +137,6 @@ fn killed_owner_spill_refuses_recovery_without_losing_claims() {
     );
     assert_unchanged_database(&fs::read(&path).unwrap(), &spilled);
     assert!(ProjectionStore::recover_databases(store.checkout_root(), &discovery.binding).is_err());
-    assert!(family.reconcile_retention().is_err());
     assert!(family.evict_unretained().is_err());
     assert_unchanged_database(&fs::read(&path).unwrap(), &spilled);
     assert_unchanged_database(&fs::read(&journal).unwrap(), &spilled_journal);

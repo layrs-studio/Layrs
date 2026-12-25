@@ -2,12 +2,6 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 impl PartialStoreFamily {
-    /// No TTL. Every owner must be readable and identity-valid before removing
-    /// any excess protection. Durable private claims include completed journals.
-    pub fn reconcile_retention(&self) -> Result<u64> {
-        let lease = self.lease(SessionMode::Exclusive)?;
-        reconcile(&lease)
-    }
     /// Explicit bounded reclamation; no capture, state, recovery or manual pin
     /// is removed. A Windows sharing violation leaves a durable sweep intent.
     pub fn evict_unretained(&self) -> Result<u64> {
@@ -93,7 +87,9 @@ impl PartialStoreFamily {
     }
 }
 
-fn reconcile(lease: &Lease) -> Result<u64> {
+/// No TTL. Every owner must be readable and identity-valid before removing
+/// any excess protection. Durable private claims include completed journals.
+fn reconcile(lease: &Lease) -> Result<()> {
     let catalog = lease.catalog(false)?;
     let mut query=catalog.connection.prepare("SELECT id,metadata_path,database_identity,marker,state FROM worktrees ORDER BY id LIMIT 16385")?;
     let owners = query
@@ -234,7 +230,6 @@ fn reconcile(lease: &Lease) -> Result<u64> {
     let tx = catalog
         .connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let mut removed = 0;
     for (root, owner, digest) in roots {
         if let Some((claimed_owner, claimed_digest)) = claims.get(&root) {
             if claimed_owner != &owner || claimed_digest != &digest {
@@ -242,9 +237,8 @@ fn reconcile(lease: &Lease) -> Result<u64> {
             }
         } else {
             tx.execute("DELETE FROM roots WHERE id=?1", [root])?;
-            removed += 1;
         }
     }
     tx.commit()?;
-    Ok(removed)
+    Ok(())
 }

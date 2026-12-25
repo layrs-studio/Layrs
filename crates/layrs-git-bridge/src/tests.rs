@@ -26,6 +26,21 @@ fn export(
 ) -> Result<ExportReport> {
     export_workspace(workspace, destination, mode, limits, false, &mut |_| true)
 }
+fn scan_git(source: impl AsRef<Path>, limits: GitBridgeLimits) -> Result<ImportPlan> {
+    scan_git_selected(source, &ImportSelection::AllLocalReferences, limits)
+}
+fn scan_git_with_progress(
+    source: impl AsRef<Path>,
+    limits: GitBridgeLimits,
+    callback: &mut ProgressCallback<'_>,
+) -> Result<ImportPlan> {
+    scan_git_selected_with_progress(
+        source,
+        &ImportSelection::AllLocalReferences,
+        limits,
+        callback,
+    )
+}
 impl Temp {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!("layrs-git-bridge-{}", uuid::Uuid::new_v4()));
@@ -300,7 +315,7 @@ fn volume_and_read_only_pilot_measurements() {
     .unwrap();
     let scan_ms = start.elapsed().as_millis();
     assert_eq!(plan.report().commits.len(), count);
-    let objects = plan.canonical_objects().len();
+    let objects = plan.objects.len();
     let native = NativeWorkspace::initialize(temp.directory("scale-native"), "Scale").unwrap();
     let start = std::time::Instant::now();
     plan.install(&native).unwrap();
@@ -363,7 +378,7 @@ fn volume_and_read_only_pilot_measurements() {
             git.run(&["show-ref"], None, limits.max_total_bytes)
                 .unwrap()
         );
-        pilot = serde_json::json!({"commits":plan.report().commits.len(),"canonicalObjects":plan.canonical_objects().len(),"sourceBytes":plan.report().source_bytes,"scanMs":start.elapsed().as_millis(),"progress":last});
+        pilot = serde_json::json!({"commits":plan.report().commits.len(),"canonicalObjects":plan.objects.len(),"sourceBytes":plan.report().source_bytes,"scanMs":start.elapsed().as_millis(),"progress":last});
     }
     let metrics = serde_json::json!({"schemaVersion":"layrs.git-bridge.measurement.v1","synthetic":{"commits":count,"canonicalObjects":objects,"scanMs":scan_ms,"installMs":install_ms,"exportMs":export_ms,"scan":scan_metrics,"export":export_metrics},"pilot":pilot,"peakWorkingSetBytes":peak_working_set()});
     if let Some(path) = std::env::var_os("LAYRS_BRIDGE_MEASURE_PATH") {

@@ -20,7 +20,7 @@ fn missing_marker_bootstrap_abandon_preserves_data_and_unblocks_other_worktree_g
         let family = family(&f);
         let other = member(&f, &family, "other", false);
         let p = other
-            .prepare_offline(&request(&other, "a.txt"), &mut |_, _, out| {
+            .prepare_offline_at_generation(0, &request(&other, "a.txt"), &mut |_, _, out| {
                 out.write_all(b"alpha")
             })
             .unwrap();

@@ -8,7 +8,7 @@ fn small_preparation_charges_actual_bytes_and_quota_failure_resumes() {
     let store = member(&f, &family, "a", false);
     family.set_quota(SharedQuota { bytes: 128 * 1024 }).unwrap();
     store
-        .prepare_offline(&request(&store, "a.txt"), &mut |_, _, out| {
+        .prepare_offline_at_generation(0, &request(&store, "a.txt"), &mut |_, _, out| {
             out.write_all(b"alpha")
         })
         .unwrap();
@@ -21,7 +21,7 @@ fn small_preparation_charges_actual_bytes_and_quota_failure_resumes() {
         .unwrap()
         .target = Some(TreeEntryTarget::file(FileId::from_bytes(&large)));
     let version = store
-        .record_version_observation(&observed, &ProjectionSelection::All)
+        .record_version_observation_at_generation(0, &observed, &ProjectionSelection::All)
         .unwrap();
     let req = AvailabilityRequest {
         version,
@@ -29,11 +29,11 @@ fn small_preparation_charges_actual_bytes_and_quota_failure_resumes() {
         paths: vec![RepoPath::parse("nested/b.txt").unwrap()],
         operation: OfflineOperation::Read,
     };
-    let prep = store.begin_preparation(&req).unwrap();
+    let prep = store.begin_preparation_at_generation(0, &req).unwrap();
     let before = family.usage().unwrap();
     assert!(
         store
-            .resume_preparation(&prep.id, &mut |_, _, out| out.write_all(&large))
+            .resume_preparation_at_generation(0, &prep.id, &mut |_, _, out| out.write_all(&large))
             .unwrap_err()
             .to_string()
             .contains("partial_store_quota")
@@ -55,7 +55,7 @@ fn small_preparation_charges_actual_bytes_and_quota_failure_resumes() {
         .set_quota(SharedQuota { bytes: 1024 * 1024 })
         .unwrap();
     store
-        .resume_preparation(&prep.id, &mut |_, _, out| out.write_all(&large))
+        .resume_preparation_at_generation(0, &prep.id, &mut |_, _, out| out.write_all(&large))
         .unwrap();
     assert!(store.availability(&req).unwrap().prepared);
 }
@@ -67,10 +67,12 @@ fn failed_multi_file_preparation_keeps_successful_progress_pinned() {
     let store = member(&f, &family, "a", false);
     let mut req = request(&store, "a.txt");
     req.paths.push(RepoPath::parse("nested/b.txt").unwrap());
-    let p = store.begin_preparation(&req).unwrap();
+    let p = store.begin_preparation_at_generation(0, &req).unwrap();
     assert!(
         store
-            .resume_preparation(&p.id, &mut |_, path, out| if path.as_str() == "a.txt" {
+            .resume_preparation_at_generation(0, &p.id, &mut |_, path, out| if path.as_str()
+                == "a.txt"
+            {
                 out.write_all(b"alpha")
             } else {
                 Err(io::Error::other("transport failed"))
@@ -79,7 +81,7 @@ fn failed_multi_file_preparation_keeps_successful_progress_pinned() {
     );
     family.evict_unretained().unwrap();
     store
-        .resume_preparation(&p.id, &mut |_, path, out| {
+        .resume_preparation_at_generation(0, &p.id, &mut |_, path, out| {
             assert_eq!(path.as_str(), "nested/b.txt");
             out.write_all(b"beta")
         })
@@ -93,11 +95,11 @@ fn more_than_1024_preparation_cycles_keep_history_bounded_and_exact_active_looku
     let family = family(&f);
     let store = member(&f, &family, "a", false);
     let req = request(&store, "a.txt");
-    let active = store.begin_preparation(&req).unwrap();
-    let first = store.begin_preparation(&req).unwrap();
+    let active = store.begin_preparation_at_generation(0, &req).unwrap();
+    let first = store.begin_preparation_at_generation(0, &req).unwrap();
     store.release_preparation(&first.id).unwrap();
     for _ in 0..1025 {
-        let p = store.begin_preparation(&req).unwrap();
+        let p = store.begin_preparation_at_generation(0, &req).unwrap();
         store.release_preparation(&p.id).unwrap();
     }
     assert!(store.preparation(&first.id).unwrap().is_none());
@@ -116,7 +118,7 @@ fn more_than_1024_preparation_cycles_keep_history_bounded_and_exact_active_looku
         assert_eq!(count, 65);
     }
     store
-        .resume_preparation(&active.id, &mut |_, _, out| out.write_all(b"alpha"))
+        .resume_preparation_at_generation(0, &active.id, &mut |_, _, out| out.write_all(b"alpha"))
         .unwrap();
     store.release_preparation(&active.id).unwrap();
     assert_eq!(family.usage().unwrap().reserved_bytes, 0);
@@ -159,14 +161,14 @@ fn a_preparation_beyond_the_active_limit_is_refused_before_any_reservation() {
     let usage = family.usage().unwrap();
     assert!(
         store
-            .begin_preparation(&req)
+            .begin_preparation_at_generation(0, &req)
             .unwrap_err()
             .to_string()
             .contains("active preparation limit")
     );
     assert_eq!(family.usage().unwrap(), usage);
     store.release_preparation("active-0000").unwrap();
-    store.begin_preparation(&req).unwrap();
+    store.begin_preparation_at_generation(0, &req).unwrap();
 }
 
 fn change_b(store: &ProjectionStore) {
@@ -197,7 +199,9 @@ fn retired_generation_releases_old_b_preserving_exact_active_subset_and_pin() {
         let pin = if pinned {
             Some(
                 store
-                    .prepare_offline(&old, &mut |_, _, _| panic!("already retained"))
+                    .prepare_offline_at_generation(1, &old, &mut |_, _, _| {
+                        panic!("already retained")
+                    })
                     .unwrap(),
             )
         } else {
@@ -245,12 +249,12 @@ fn ready_deleted_checkout_preserves_accepted_capture_without_blocking_family_gc(
     let mut observed = other.state().unwrap().snapshot;
     observed.entries[0].target = Some(TreeEntryTarget::file(FileId::from_bytes(b"temporary")));
     let version = other
-        .record_version_observation(&observed, &ProjectionSelection::All)
+        .record_version_observation_at_generation(0, &observed, &ProjectionSelection::All)
         .unwrap();
     let mut req = request(&other, "a.txt");
     req.version = version;
     let p = other
-        .prepare_offline(&req, &mut |_, _, out| out.write_all(b"temporary"))
+        .prepare_offline_at_generation(0, &req, &mut |_, _, out| out.write_all(b"temporary"))
         .unwrap();
     other.release_preparation(&p.id).unwrap();
     fs::remove_dir_all(store.checkout_root()).unwrap();

@@ -19,7 +19,9 @@ l’export peuvent laisser une destination incomplète, dont la reprise explicit
 reste disponible via CLI. Voir le [parcours utilisateur](../../docs/native-workflows.md).
 
 ```rust,ignore
-let plan = scan_git(source, GitBridgeLimits::default())?;
+let plan = scan_git_selected(
+    source, &ImportSelection::AllLocalReferences, GitBridgeLimits::default(),
+)?;
 // Dry-run : rapport et métadonnées en mémoire, contenus dans un fichier privé
 // temporaire, source inchangée.
 println!("{:?}", plan.report());

@@ -122,7 +122,7 @@ fn an_owner_with_another_schema_prevents_all_family_reclamation() {
     let other = member(&f, &family, "a-valid", false);
     let req = request(&other, "a.txt");
     let prepared = other
-        .prepare_offline(&req, &mut |_, _, out| out.write_all(b"alpha"))
+        .prepare_offline_at_generation(0, &req, &mut |_, _, out| out.write_all(b"alpha"))
         .unwrap();
     other.release_preparation(&prepared.id).unwrap();
     let path = family.root().join("metadata/catalog.sqlite3");

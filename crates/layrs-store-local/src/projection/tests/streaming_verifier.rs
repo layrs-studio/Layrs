@@ -25,18 +25,12 @@ fn chunk_reader_rejects_self_consistent_row_for_another_file() {
     .unwrap();
     drop(db);
     assert!(store.captured_patch(captured.sequence).is_err());
-    let mut output = Vec::new();
     assert!(
         store
-            .read_captured_chunk(
-                captured.sequence,
-                &RepoPath::parse("a.txt").unwrap(),
-                0,
-                &mut output,
-            )
+            .verify_captured_file(captured.sequence, &RepoPath::parse("a.txt").unwrap())
             .is_err()
     );
-    assert!(output.is_empty());
+    let mut output = Vec::new();
     assert!(
         store
             .read_verified_captured_chunk(&verified, 0, &mut output)

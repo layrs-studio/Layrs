@@ -195,16 +195,6 @@ impl ProjectionStore {
             })
         })
     }
-    pub fn read_captured_chunk(
-        &self,
-        sequence: u64,
-        path: &RepoPath,
-        ordinal: usize,
-        out: &mut dyn io::Write,
-    ) -> Result<()> {
-        let verified = self.verify_captured_file(sequence, path)?;
-        self.read_verified_captured_chunk(&verified, ordinal, out)
-    }
     pub fn read_verified_captured_chunk(
         &self,
         verified: &VerifiedCapturedFile,

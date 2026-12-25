@@ -184,10 +184,11 @@ fn preparation_is_ready_only_after_exact_content_and_private_claim_acceptance() 
         let store = member(&f, &family, "a", false);
         let req = request(&store, "a.txt");
         assert!(!store.availability(&req).unwrap().available);
-        let intent = store.begin_preparation(&req).unwrap();
+        let intent = store.begin_preparation_at_generation(0, &req).unwrap();
         assert!(
             store
                 .resume_preparation_with_faults(
+                    0,
                     &intent.id,
                     &mut |_, _, out| out.write_all(b"alpha"),
                     &PreparationStop(point)
@@ -204,7 +205,9 @@ fn preparation_is_ready_only_after_exact_content_and_private_claim_acceptance() 
             }
         );
         store
-            .resume_preparation(&intent.id, &mut |_, _, out| out.write_all(b"alpha"))
+            .resume_preparation_at_generation(0, &intent.id, &mut |_, _, out| {
+                out.write_all(b"alpha")
+            })
             .unwrap();
         assert!(store.availability(&req).unwrap().prepared);
         store.fsck().unwrap();
@@ -217,7 +220,7 @@ fn reader_lease_blocks_reclamation_through_final_output_and_released_pin_can_be_
     let store = member(&f, &family, "a", false);
     let req = request(&store, "a.txt");
     let pin = store
-        .prepare_offline(&req, &mut |_, _, out| out.write_all(b"alpha"))
+        .prepare_offline_at_generation(0, &req, &mut |_, _, out| out.write_all(b"alpha"))
         .unwrap();
     store.release_preparation(&pin.id).unwrap();
     struct Inspect<'a> {
@@ -648,10 +651,9 @@ fn interrupted_sweep_readmission_cannot_delete_newly_retained_content() {
     let store = member(&f, &family, "a", false);
     let req = request(&store, "a.txt");
     let pin = store
-        .prepare_offline(&req, &mut |_, _, out| out.write_all(b"alpha"))
+        .prepare_offline_at_generation(0, &req, &mut |_, _, out| out.write_all(b"alpha"))
         .unwrap();
     store.release_preparation(&pin.id).unwrap();
-    family.reconcile_retention().unwrap();
     {
         // Reproduce the durable state after sweep's index commit but before
         // unlink (process interruption or a Windows sharing violation).
@@ -661,13 +663,13 @@ fn interrupted_sweep_readmission_cannot_delete_newly_retained_content() {
         tx.execute_batch(
             "INSERT INTO sweep SELECT 'manifests',id,length(payload) FROM manifests;
             INSERT INTO sweep SELECT 'chunks',id,bytes FROM chunks;
-            DELETE FROM manifest_chunks; DELETE FROM manifests; DELETE FROM chunks;",
+            DELETE FROM roots; DELETE FROM manifest_chunks; DELETE FROM manifests; DELETE FROM chunks;",
         )
         .unwrap();
         tx.commit().unwrap();
     }
     store
-        .prepare_offline(&req, &mut |_, _, out| out.write_all(b"alpha"))
+        .prepare_offline_at_generation(0, &req, &mut |_, _, out| out.write_all(b"alpha"))
         .unwrap();
     assert_eq!(family.evict_unretained().unwrap(), 0);
     let mut actual = Vec::new();
@@ -694,7 +696,9 @@ fn preparation_dependencies_follow_operation_and_explicit_acquisition_cancel_rel
             ..read.clone()
         };
         let prepared = store
-            .prepare_offline(&req, &mut |_, _, _| panic!("comparison requires no bytes"))
+            .prepare_offline_at_generation(0, &req, &mut |_, _, _| {
+                panic!("comparison requires no bytes")
+            })
             .unwrap();
         assert_eq!(prepared.status, "ready");
         assert!(store.availability(&req).unwrap().prepared);
@@ -708,21 +712,21 @@ fn preparation_dependencies_follow_operation_and_explicit_acquisition_cancel_rel
         };
         assert!(
             store
-                .begin_preparation(&req)
+                .begin_preparation_at_generation(0, &req)
                 .unwrap_err()
                 .to_string()
                 .contains("offline_preparation_unsupported")
         );
     }
-    let intent = store.begin_preparation(&read).unwrap();
+    let intent = store.begin_preparation_at_generation(0, &read).unwrap();
     let before = family.usage().unwrap().reserved_bytes;
-    family.reconcile_retention().unwrap();
+    family.evict_unretained().unwrap();
     assert_eq!(family.usage().unwrap().reserved_bytes, before);
     store.release_preparation(&intent.id).unwrap();
     assert_eq!(family.usage().unwrap().reserved_bytes, 0);
     assert!(
         store
-            .resume_preparation(&intent.id, &mut |_, _, _| panic!(
+            .resume_preparation_at_generation(0, &intent.id, &mut |_, _, _| panic!(
                 "released preparation must not acquire"
             ))
             .is_err()

@@ -288,12 +288,10 @@ fn require_shared(store: &ProjectionStore) -> Result<()> {
         Ok(())
     }
 }
-fn require_generation(c: &Connection, expected: Option<u64>) -> Result<()> {
-    if let Some(expected) = expected {
-        let actual = database::current(c)?.generation;
-        if actual != expected {
-            return Err(ProjectionStoreError::Stale { expected, actual });
-        }
+fn require_generation(c: &Connection, expected: u64) -> Result<()> {
+    let actual = database::current(c)?.generation;
+    if actual != expected {
+        return Err(ProjectionStoreError::Stale { expected, actual });
     }
     Ok(())
 }
@@ -623,28 +621,12 @@ impl ProjectionStore {
             })
         })
     }
-    /// Caller must supply a complete correlated server observation. This API
-    /// records evidence only; it cannot authorize acquisition or publication.
-    pub fn record_version_observation(
-        &self,
-        snapshot: &ProjectionSnapshot,
-        selection: &ProjectionSelection,
-    ) -> Result<ProjectionVersion> {
-        self.record_version_observation_inner(None, snapshot, selection)
-    }
-    /// Accept server evidence only while the caller's private generation remains
-    /// current. The caller must separately validate fresh acquisition authority.
+    /// Accept a complete correlated server observation only while the caller's
+    /// private generation remains current. It is evidence: acquisition and
+    /// publication need fresh authority of their own.
     pub fn record_version_observation_at_generation(
         &self,
         expected_generation: u64,
-        snapshot: &ProjectionSnapshot,
-        selection: &ProjectionSelection,
-    ) -> Result<ProjectionVersion> {
-        self.record_version_observation_inner(Some(expected_generation), snapshot, selection)
-    }
-    fn record_version_observation_inner(
-        &self,
-        expected_generation: Option<u64>,
         snapshot: &ProjectionSnapshot,
         selection: &ProjectionSelection,
     ) -> Result<ProjectionVersion> {
@@ -768,19 +750,9 @@ impl ProjectionStore {
             })
         })
     }
-    pub fn begin_preparation(&self, request: &AvailabilityRequest) -> Result<OfflinePreparation> {
-        self.begin_preparation_inner(None, request)
-    }
     pub fn begin_preparation_at_generation(
         &self,
         expected_generation: u64,
-        request: &AvailabilityRequest,
-    ) -> Result<OfflinePreparation> {
-        self.begin_preparation_inner(Some(expected_generation), request)
-    }
-    fn begin_preparation_inner(
-        &self,
-        expected_generation: Option<u64>,
         request: &AvailabilityRequest,
     ) -> Result<OfflinePreparation> {
         require_shared(self)?;
@@ -847,14 +819,6 @@ impl ProjectionStore {
             })
         })
     }
-    pub fn prepare_offline(
-        &self,
-        request: &AvailabilityRequest,
-        write_file: &mut dyn FnMut(&ProjectionVersion, &RepoPath, &mut dyn Write) -> io::Result<()>,
-    ) -> Result<OfflinePreparation> {
-        let preparation = self.begin_preparation(request)?;
-        self.resume_preparation(&preparation.id, write_file)
-    }
     /// The writer must only copy already authorized, verified local input. Both
     /// intent creation and ready acceptance reject an intervening generation change.
     pub fn prepare_offline_at_generation(
@@ -866,13 +830,6 @@ impl ProjectionStore {
         let preparation = self.begin_preparation_at_generation(expected_generation, request)?;
         self.resume_preparation_at_generation(expected_generation, &preparation.id, write_file)
     }
-    pub fn resume_preparation(
-        &self,
-        id: &str,
-        write_file: &mut dyn FnMut(&ProjectionVersion, &RepoPath, &mut dyn Write) -> io::Result<()>,
-    ) -> Result<OfflinePreparation> {
-        self.resume_preparation_with_faults(id, write_file, &NoPreparationFaults)
-    }
     /// Uses the stored immutable request, never a caller-supplied replacement.
     /// Fresh remote authorization belongs to the caller on every resume attempt.
     pub fn resume_preparation_at_generation(
@@ -881,8 +838,8 @@ impl ProjectionStore {
         id: &str,
         write_file: &mut dyn FnMut(&ProjectionVersion, &RepoPath, &mut dyn Write) -> io::Result<()>,
     ) -> Result<OfflinePreparation> {
-        self.resume_preparation_inner(
-            Some(expected_generation),
+        self.resume_preparation_with_faults(
+            expected_generation,
             id,
             write_file,
             &NoPreparationFaults,
@@ -890,15 +847,7 @@ impl ProjectionStore {
     }
     pub fn resume_preparation_with_faults(
         &self,
-        id: &str,
-        write_file: &mut dyn FnMut(&ProjectionVersion, &RepoPath, &mut dyn Write) -> io::Result<()>,
-        faults: &dyn PreparationFaults,
-    ) -> Result<OfflinePreparation> {
-        self.resume_preparation_inner(None, id, write_file, faults)
-    }
-    fn resume_preparation_inner(
-        &self,
-        expected_generation: Option<u64>,
+        expected_generation: u64,
         id: &str,
         write_file: &mut dyn FnMut(&ProjectionVersion, &RepoPath, &mut dyn Write) -> io::Result<()>,
         faults: &dyn PreparationFaults,

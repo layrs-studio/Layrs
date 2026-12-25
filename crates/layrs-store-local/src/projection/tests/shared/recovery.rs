@@ -84,7 +84,7 @@ fn acquiring_cancel_finishes_verified_owned_staging_without_network_or_checkout_
     let family = family(&f);
     let store = member(&f, &family, "a", false);
     let req = request(&store, "a.txt");
-    let intent = store.begin_preparation(&req).unwrap();
+    let intent = store.begin_preparation_at_generation(0, &req).unwrap();
     let access = format::access(&store, SessionMode::Exclusive).unwrap();
     let reservation: String = access
         .connection
@@ -138,17 +138,19 @@ fn orphan_reservation_reconciles_and_cached_begin_pins_against_eviction() {
             .unwrap();
     }
     assert_eq!(family.usage().unwrap().reserved_bytes, 123456);
-    family.reconcile_retention().unwrap();
+    family.evict_unretained().unwrap();
     assert_eq!(family.usage().unwrap().reserved_bytes, 0);
     let pin = a
-        .prepare_offline(&request(&a, "a.txt"), &mut |_, _, out| {
+        .prepare_offline_at_generation(0, &request(&a, "a.txt"), &mut |_, _, out| {
             out.write_all(b"alpha")
         })
         .unwrap();
-    let intent = b.begin_preparation(&request(&b, "a.txt")).unwrap();
+    let intent = b
+        .begin_preparation_at_generation(0, &request(&b, "a.txt"))
+        .unwrap();
     a.release_preparation(&pin.id).unwrap();
     assert_eq!(family.evict_unretained().unwrap(), 0);
-    b.resume_preparation(&intent.id, &mut |_, _, _| {
+    b.resume_preparation_at_generation(0, &intent.id, &mut |_, _, _| {
         panic!("begin retained exact resident bytes")
     })
     .unwrap();
@@ -263,7 +265,7 @@ fn abandoning_unready_conversion_keeps_physical_data_and_unblocks_other_family_g
     let family = family(&f);
     let other = member(&f, &family, "other", false);
     let pin = other
-        .prepare_offline(&request(&other, "a.txt"), &mut |_, _, out| {
+        .prepare_offline_at_generation(0, &request(&other, "a.txt"), &mut |_, _, out| {
             out.write_all(b"alpha")
         })
         .unwrap();

@@ -275,7 +275,7 @@ fn preparation_release_quota_and_eviction_preserve_required_content() {
         operation: OfflineOperation::Read,
     };
     let preparation = store
-        .prepare_offline(&request, &mut |_, _, _| panic!("already retained"))
+        .prepare_offline_at_generation(1, &request, &mut |_, _, _| panic!("already retained"))
         .unwrap();
     let listed = f.run(&["partial", "offline", "preparations"], true);
     assert_eq!(listed["data"]["preparations"][0]["id"], preparation.id);

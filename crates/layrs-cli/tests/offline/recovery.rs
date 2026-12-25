@@ -10,7 +10,7 @@ fn releasing_an_acquiring_preparation_cancels_its_reservation_without_touching_f
         paths: vec![RepoPath::parse("a.bin").unwrap()],
         operation: OfflineOperation::Read,
     };
-    let preparation = store.begin_preparation(&request).unwrap();
+    let preparation = store.begin_preparation_at_generation(1, &request).unwrap();
     assert_eq!(preparation.status, "acquiring");
     let family = store.shared_family().unwrap().unwrap();
     assert!(family.usage().unwrap().reserved_bytes > 0);

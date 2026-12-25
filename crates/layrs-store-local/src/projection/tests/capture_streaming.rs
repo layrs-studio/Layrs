@@ -50,8 +50,11 @@ fn large_capture_streams_immutable_chunks_and_rolls_back_atomically() {
     assert_eq!(manifest.byte_length(), 17 * CAPTURE_CHUNK_BYTES as u64 + 4);
     assert_eq!(manifest.chunks().len(), 18);
     let mut chunk = Vec::new();
+    let verified = store
+        .verify_captured_file(captured.sequence, &repo_path)
+        .unwrap();
     store
-        .read_captured_chunk(captured.sequence, &repo_path, 17, &mut chunk)
+        .read_verified_captured_chunk(&verified, 17, &mut chunk)
         .unwrap();
     assert_eq!(chunk, b"tail");
     fs::write(&path, b"subsequent edit").unwrap();
@@ -71,13 +74,11 @@ fn large_capture_streams_immutable_chunks_and_rolls_back_atomically() {
     .unwrap();
     drop(db);
     assert!(reopened.captured_patch(captured.sequence).is_err());
-    let mut out = Vec::new();
     assert!(
         reopened
-            .read_captured_chunk(captured.sequence, &repo_path, 0, &mut out)
+            .verify_captured_file(captured.sequence, &repo_path)
             .is_err()
     );
-    assert!(out.is_empty());
 }
 
 #[test]

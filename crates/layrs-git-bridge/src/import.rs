@@ -3,22 +3,6 @@ use crate::objects::{ObjectReader, ObjectSource};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-pub fn scan_git(source: impl AsRef<Path>, limits: GitBridgeLimits) -> Result<ImportPlan> {
-    scan_git_with_progress(source, limits, &mut |_| true)
-}
-pub fn scan_git_with_progress(
-    source: impl AsRef<Path>,
-    limits: GitBridgeLimits,
-    callback: &mut ProgressCallback<'_>,
-) -> Result<ImportPlan> {
-    scan_git_selected_with_progress(
-        source,
-        &ImportSelection::AllLocalReferences,
-        limits,
-        callback,
-    )
-}
-
 pub fn scan_git_selected(
     source: impl AsRef<Path>,
     selection: &ImportSelection,
