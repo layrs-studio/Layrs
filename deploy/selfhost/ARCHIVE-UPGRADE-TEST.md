@@ -1,20 +1,16 @@
 # Recette de mise à jour des archives CLI
 
-Exécutée sous Windows entre `qualified2` et `qualified3` le 20 septembre 2026 :
-lecture de l'historique exact, nouvelle capture, refus d'un binaire altéré et
-retour au snapshot sauvegardé au même emplacement réussis. Rapport conservé :
-`tmp/archive-upgrade-windows-qualified3/report.json`. La nouvelle capture reste
-dans l'état d'incident préservé ; elle ne fait pas partie du retour arrière.
-Une nouvelle paire d'archives et l'exécution Linux doivent être qualifiées
-séparément ; ce résultat ne vaut pas validation de tout successeur.
-Elle qualifie uniquement deux snapshots distincts utilisant déjà le Store natif
-format2 et V3 ; elle ne qualifie ni migration PostgreSQL, ni conversion de format,
+Elle vérifie, entre deux archives distinctes du même format de Store et du même
+protocole V3 : lecture de l'historique exact, nouvelle capture, refus d'un binaire
+altéré et retour au snapshot sauvegardé au même emplacement. Une archive d'un autre
+format de Store est refusée, car aucune conversion n'existe. Chaque paire et chaque
+système se qualifient séparément ; la recette ne couvre ni migration PostgreSQL,
 ni installation MSI, ni environnement de production.
 
 La commande est identique sous Windows x64 et Linux x64 avec Node disponible :
 
 ```text
-node scripts/test-native-upgrade.mjs --old CHEMIN_QUALIFIED2.tar.gz --old-sha256 SHA256_ANCIENNE_ARCHIVE --new CHEMIN_NOUVELLE_ARCHIVE.tar.gz --new-sha256 SHA256_NOUVELLE_ARCHIVE --output DOSSIER_NEUF
+node scripts/test-native-upgrade.mjs --old CHEMIN_ANCIENNE_ARCHIVE.tar.gz --old-sha256 SHA256_ANCIENNE_ARCHIVE --new CHEMIN_NOUVELLE_ARCHIVE.tar.gz --new-sha256 SHA256_NOUVELLE_ARCHIVE --output DOSSIER_NEUF
 ```
 
 Obtenir les digests depuis le canal de livraison de confiance. Le script exige
@@ -60,9 +56,7 @@ Debian Bookworm/glibc x64 disposant de Node, `--network none --pull never`, sour
 et deux archives montées en lecture seule, sortie de fixture dédiée en écriture.
 Aucun volume Cargo ni installation persistante n'est nécessaire : seuls les
 exécutables extraits s'exécutent. Le nom/digest de l'image doit figurer dans la
-preuve finale. La qualification attend une nouvelle archive issue du gel des
-sources ; les archives existantes `qualified2` ne sont pas réétiquetées.
+preuve finale.
 
-Validation préparatoire : `node --test scripts/native-upgrade-input.test.mjs`
-**4tests PASS**, et lecteur validé sur les deux véritables archives qualified2
-(22artifacts chacune), sans lancer leurs exécutables.
+La lecture des archives a ses propres tests :
+`node --test scripts/native-upgrade-input.test.mjs`.

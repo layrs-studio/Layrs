@@ -14,7 +14,7 @@ function header(name, bytes, type = "0", link = "", declaredSize = bytes.length)
   return Buffer.concat([h, bytes, Buffer.alloc((512 - bytes.length % 512) % 512)]);
 }
 function archive(extra = [], mutate = (m) => m, text = "old") {
-  const cli = Buffer.from(text), manifest = mutate({ schema: "layrs.native-distribution.v1", protocol: "V3", localStore: "native-format-2", target: "x86_64-unknown-linux-gnu", profile: "release", source: { treeSha256: sha256(cli) }, files: [{ path: "layrs", bytes: cli.length, sha256: sha256(cli) }] });
+  const cli = Buffer.from(text), manifest = mutate({ schema: "layrs.native-distribution.v1", protocol: "V3", localStore: "native-format-8", target: "x86_64-unknown-linux-gnu", profile: "release", source: { treeSha256: sha256(cli) }, files: [{ path: "layrs", bytes: cli.length, sha256: sha256(cli) }] });
   return gzipSync(Buffer.concat([header("pkg/", Buffer.alloc(0), "5"), header("pkg/layrs", cli), header("pkg/manifest.json", Buffer.from(JSON.stringify(manifest))), ...extra, Buffer.alloc(1024)]));
 }
 const read = (bytes) => readDistributionBytes(bytes, sha256(bytes));

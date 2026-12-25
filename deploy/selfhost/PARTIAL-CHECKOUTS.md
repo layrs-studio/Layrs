@@ -146,7 +146,8 @@ layrs remote migrate-partial layer:IDENTIFIANT nouveau-dossier-vide --endpoint h
 
 La migration crée un dossier distinct ; le checkout complet d'origine conserve
 toutes ses Operations et son historique. Elle ne convertit pas les anciens objets
-en structures incomplètes. Le nouveau format3 est refusé par les lecteurs format2.
+en structures incomplètes. Un checkout partiel a son propre format de Store, que les
+commandes d'un checkout complet refusent.
 Garder la source jusqu'à vérification du nouveau dossier et des sauvegardes.
 
 ## Périmètre

@@ -62,7 +62,7 @@ export function readDistributionBytes(archive, expectedSha256) {
   assert.ok(manifestBytes.length <= 64 * 1024, "manifest size limit");
   const manifest = JSON.parse(manifestBytes.toString("utf8"));
   assert.equal(manifest.schema, "layrs.native-distribution.v1");
-  assert.equal(manifest.protocol, "V3"); assert.equal(manifest.localStore, "native-format-2");
+  assert.equal(manifest.protocol, "V3"); assert.equal(manifest.localStore, "native-format-8");
   assert.match(manifest.source?.treeSha256 ?? "", /^[a-f0-9]{64}$/, "source fingerprint required");
   assert.ok(Array.isArray(manifest.files) && manifest.files.length > 0 && manifest.files.length < 128);
   const declared = new Set(["manifest.json"]);

@@ -79,7 +79,7 @@ add("verify-native-package.mjs", readFileSync(join(root, "scripts/verify-native-
 const manifest = {
   schema: "layrs.native-distribution.v1", createdAt: new Date().toISOString(),
   source: { commit, dirty, treeSha256: sourcesBeforeBuild, cargoLockSha256: sha256(readFileSync(join(root, "Cargo.lock"))) },
-  target, profile: options.profile, rust, signature: "unsigned", protocol: "V3", localStore: "native-format-2",
+  target, profile: options.profile, rust, signature: "unsigned", protocol: "V3", localStore: "native-format-8",
   partialLocalStore: "native-format-3",
   semanticLensHost: process.platform === "win32" ? "windows-job-object-wasmi" : "linux-seccomp-rlimit-wasmi",
   files,
