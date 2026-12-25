@@ -156,6 +156,21 @@ fn edits_after_type_change_interruption_are_preserved_instead_of_removed() {
     assert!(w.needs_repair().unwrap());
 }
 
+/// The write had not touched it: the edit is a working change like any other.
+#[test]
+fn an_edit_of_a_file_that_the_write_never_moved_does_not_block_recovery() {
+    let f = Fixture::new();
+    let (w, file, _) = f.prepare();
+    let stop = Stop::at(MaterializationPoint::AfterBackup);
+    w.restore_step_with_faults(&file, None, &stop).unwrap_err();
+    assert!(!f.0.join("p/a").exists(), "moved first");
+    fs::write(f.0.join("p/deep/b"), b"edited since").unwrap();
+    assert_eq!(w.recover().unwrap(), 1);
+    assert_eq!(fs::read(f.0.join("p/a")).unwrap(), b"first child\0");
+    assert_eq!(fs::read(f.0.join("p/deep/b")).unwrap(), b"edited since");
+    assert!(w.is_dirty().unwrap());
+}
+
 #[test]
 fn unexpected_directory_children_block_recovery_without_recursive_deletion() {
     let f = Fixture::new();

@@ -1,8 +1,8 @@
 //! Recovery of an interrupted checkout write, from its journal. The new
 //! metadata and the end of the journal commit together: an unfinished journal
 //! means that the Worktree never moved, and its folder gets the old content
-//! back. What the write had installed is moved aside, never deleted, and an edit
-//! made since the interruption refuses.
+//! back. What the write had installed is moved aside, never deleted. An edit
+//! made to it since refuses; one made to an original that never moved stays.
 use super::*;
 use leaves::{current, has_mode};
 
@@ -152,19 +152,23 @@ impl Replaced<'_, '_> {
         )?;
         self.faults
             .check(MaterializationPoint::AfterDirectoryRemoval)?;
+        let mut restored = Vec::new();
         for (index, path) in self.paths.iter().enumerate() {
-            self.restore(index, &path.path)?;
+            if self.restore(index, &path.path)? || path.evidence.before.is_none() {
+                restored.push(path);
+            }
         }
-        for path in self.paths {
+        for path in restored {
             self.lease.tick()?;
             if self.opens_old_name(path)? {
                 continue;
             }
             let current = current(&self.checkout, &path.path)?;
             if !self.holds(current.as_ref(), path.evidence.before.as_ref())? {
-                return Err(error(
-                    "recovered checkout differs from original; backup retained",
-                ));
+                return Err(error(format!(
+                    "{} changed during its recovery: run `layrs recover` again",
+                    path.path
+                )));
             }
         }
         Ok(())
@@ -192,15 +196,15 @@ impl Replaced<'_, '_> {
         let original = self.original(index)?;
         if original.is_some() {
             if !self.holds(original.as_ref(), evidence.before.as_ref())? {
-                return Err(error("original backup changed; manual inspection required"));
+                let folder = self.backup.display_path().display();
+                return Err(error(format!(
+                    "the original of {path} was edited, in {folder}/old-{index}: move it \
+                     elsewhere, then run `layrs recover` again"
+                )));
             }
         } else if evidence.before.is_some() {
-            // Never moved, or put back already by an interrupted recovery.
-            if !self.holds(current.as_ref(), evidence.before.as_ref())? {
-                return Err(error(
-                    "original checkout changed during recovery; manual inspection required",
-                ));
-            }
+            // Never moved, or put back already by an interrupted recovery: what
+            // is there is the user's.
             return Ok(());
         }
         let Some(current) = current else {
@@ -217,9 +221,10 @@ impl Replaced<'_, '_> {
         if !self.holds(Some(&current), installed.after.as_ref())?
             && !written_by_us(&current, installed)
         {
-            return Err(error(
-                "checkout edited after interruption; both current and backup preserved",
-            ));
+            return Err(error(format!(
+                "{path} was edited since the write was interrupted: move it out of the \
+                 folder, then run `layrs recover` again"
+            )));
         }
         if current.rename_to(&self.backup, format!("aborted-new-{index}").as_ref())? {
             return Err(error("recovery quarantine already occupied"));
@@ -229,10 +234,11 @@ impl Replaced<'_, '_> {
         self.faults.check(MaterializationPoint::AfterBackup)
     }
 
-    fn restore(&mut self, index: usize, path: &str) -> io::Result<()> {
+    /// Whether an original was in the attempt folder, and is back at its path.
+    fn restore(&mut self, index: usize, path: &str) -> io::Result<bool> {
         self.tick()?;
         let Some(original) = self.original(index)? else {
-            return Ok(());
+            return Ok(false);
         };
         let (parent, name) = self.checkout.components_to_parent(Path::new(path))?;
         if original.rename_to(&parent, &name)? {
@@ -240,7 +246,8 @@ impl Replaced<'_, '_> {
         }
         parent.sync()?;
         self.backup.sync()?;
-        self.faults.check(MaterializationPoint::AfterPath)
+        self.faults.check(MaterializationPoint::AfterPath)?;
+        Ok(true)
     }
 
     fn original(&self, index: usize) -> io::Result<Option<PinnedLeaf>> {
