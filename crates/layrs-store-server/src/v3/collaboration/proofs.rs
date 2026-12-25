@@ -17,19 +17,7 @@ impl PgCollaborationStore {
             .authority(principal, space, V3Action::ReadReviews)
             .await?;
         let policies = self.policy_products(&authority).await?;
-        let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await?;
-        self.repository.lock_cas_budget(&mut tx).await?;
-        let locked = super::gates::lock_reviewers(&mut tx, space).await?;
-        super::super::transaction_store::lock_identity(&mut tx, principal, space).await?;
-        let row=sqlx::query("SELECT current_repository_view_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR UPDATE").bind(space.as_str()).fetch_one(&mut *tx).await?;
-        if row.get::<String, _>("current_repository_view_id")
-            != authority.repository_view_id.as_str()
-            || row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
+        let (mut tx, locked) = self.locked_with_reviewers(principal, &authority).await?;
         let raw:Option<String>=sqlx::query_scalar("SELECT canonical_document_jcs FROM layrs_collaboration.layer_protections WHERE space_id=$1 AND layer_id=$2").bind(space.as_str()).bind(layer.as_str()).fetch_optional(&mut *tx).await?;
         let protection: LayerProtection =
             serde_json::from_str(&raw.ok_or(V3StoreError::NotFound)?).map_err(bad)?;

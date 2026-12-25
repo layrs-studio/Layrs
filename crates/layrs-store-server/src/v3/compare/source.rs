@@ -104,18 +104,7 @@ impl Source for PgSource<'_> {
     }
 
     async fn admitted(&self, id: &StepId) -> V3StoreResult<()> {
-        let admitted: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM space_steps WHERE space_id=$1 AND step_id=$2)",
-        )
-        .bind(self.space().as_str())
-        .bind(id.as_str())
-        .fetch_one(self.repo.pool())
-        .await?;
-        if admitted {
-            Ok(())
-        } else {
-            Err(V3StoreError::NotFound)
-        }
+        self.repo.require_step(self.space(), id).await
     }
 
     async fn manifest(&self, id: &FileId) -> V3StoreResult<String> {

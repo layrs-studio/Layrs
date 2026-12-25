@@ -167,13 +167,9 @@ async fn company_organisation_and_personal_options_are_independent() {
             // personal access, including if a policy grants the principal.
             sqlx::query("INSERT INTO workspace_memberships(workspace_id,principal_id,role) VALUES($1,$2,'member')")
                 .bind(&personal_id).bind(alice.principal_id.as_str()).execute(pool).await.unwrap();
-            let authority = PgBootstrapStore::new(
-                repo.clone(),
-                EventCursorCodec::new(&config.signing_key).unwrap(),
-            )
-            .load_authority(&private.space_id)
-            .await
-            .unwrap();
+            let authority = load_authority(repo.pool(), &private.space_id)
+                .await
+                .unwrap();
             let decision = repo
                 .authorizer()
                 .authorize(&AuthorizationCheck {

@@ -92,16 +92,10 @@ impl PgCollaborationStore {
     }
     /// Current authority tuple of a ready Space; no authorization is implied.
     async fn current_authority(&self, space: &SpaceId) -> V3StoreResult<SpaceAuthority> {
-        let row=sqlx::query("SELECT current_repository_view_id,current_repository_view_generation,current_policy_set_id,authorization_epoch,next_event_sequence FROM spaces WHERE space_id=$1 AND lifecycle_state='ready'").bind(space.as_str()).fetch_optional(self.repository.pool()).await?.ok_or(V3StoreError::NotFound)?;
-        Ok(SpaceAuthority {
-            space_id: space.clone(),
-            repository_view_id: parse(row.get::<String, _>("current_repository_view_id"))?,
-            repository_view_generation: row.get::<i64, _>("current_repository_view_generation")
-                as u64,
-            policy_set_id: parse(row.get::<String, _>("current_policy_set_id"))?,
-            authorization_epoch: row.get::<i64, _>("authorization_epoch") as u64,
-            watermark_sequence: row.get::<i64, _>("next_event_sequence") as u64 - 1,
-        })
+        match load_authority(self.repository.pool(), space).await {
+            Err(V3StoreError::InvalidCapability) => Err(V3StoreError::NotFound),
+            authority => authority,
+        }
     }
     /// The injected policy authorizer's Space-level decision for `action`.
     async fn decide(
@@ -115,24 +109,41 @@ impl PgCollaborationStore {
             .authorize(&authority.check(principal, action))
             .await
     }
-    async fn locked<'a>(
-        &'a self,
+    /// A transaction in which the Space stays as `authority` says.
+    async fn locked(
+        &self,
         principal: &PrincipalContext,
         authority: &SpaceAuthority,
-    ) -> V3StoreResult<Transaction<'a, Postgres>> {
+    ) -> V3StoreResult<Transaction<'_, Postgres>> {
+        Ok(self.lock(principal, authority, false).await?.0)
+    }
+    /// As `locked`, and the reviewers of the Space stay what they are too.
+    async fn locked_with_reviewers(
+        &self,
+        principal: &PrincipalContext,
+        authority: &SpaceAuthority,
+    ) -> V3StoreResult<(Transaction<'_, Postgres>, BTreeSet<String>)> {
+        self.lock(principal, authority, true).await
+    }
+    async fn lock(
+        &self,
+        principal: &PrincipalContext,
+        authority: &SpaceAuthority,
+        reviewers: bool,
+    ) -> V3StoreResult<(Transaction<'_, Postgres>, BTreeSet<String>)> {
         let _budget_writer = self.repository.cas_budget_writer().await;
         let mut tx = self.repository.pool().begin().await?;
         self.repository.lock_cas_budget(&mut tx).await?;
-        super::transaction_store::lock_identity(&mut tx, principal, &authority.space_id).await?;
-        let row=sqlx::query("SELECT current_repository_view_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR UPDATE").bind(authority.space_id.as_str()).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::InvalidCapability)?;
-        if row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
-            || row.get::<String, _>("current_repository_view_id")
-                != authority.repository_view_id.as_str()
-        {
+        let reviewers = if reviewers {
+            gates::lock_reviewers(&mut tx, &authority.space_id).await?
+        } else {
+            BTreeSet::new()
+        };
+        let current = lock_authority(&mut tx, principal, &authority.space_id).await?;
+        if !current.is_still(authority) {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
-        Ok(tx)
+        Ok((tx, reviewers))
     }
     async fn evidence<T: Serialize>(&self, value: &T) -> V3StoreResult<PreparedCasObject> {
         let bytes = serde_jcs::to_vec(value).map_err(bad)?;

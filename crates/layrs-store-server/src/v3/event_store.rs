@@ -2,7 +2,7 @@
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
-use layrs_core::scm::{ObjectId, SpaceId};
+use layrs_core::scm::SpaceId;
 use layrs_sync::v3::{
     ActorKind, Cursor, EventPageResponseType, PrincipalId, SpaceEvent, SpaceEventPage,
     SyncV3Protocol,
@@ -12,8 +12,8 @@ use sha2::Sha256;
 use sqlx::{Row, postgres::PgRow};
 
 use super::{
-    AuthorizationCheck, AuthorizationDecision, AuthorizationTarget, PgV3Repository,
-    PrincipalContext, V3Action, V3StoreError, V3StoreResult, require_allowed,
+    AuthorizationTarget, PgV3Repository, PrincipalContext, V3Action, V3StoreError, V3StoreResult,
+    load_authority,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -158,7 +158,7 @@ impl PgEventStore {
                 limit: 10_000,
             });
         }
-        let authority = load_event_authority(self.repository.pool(), space_id).await?;
+        let authority = load_authority(self.repository.pool(), space_id).await?;
         let start = self.cursors.verify(
             cursor,
             space_id,
@@ -168,8 +168,8 @@ impl PgEventStore {
         if start > authority.watermark_sequence {
             return Err(V3StoreError::InvalidCursor);
         }
-        let read_space = AuthorizationTarget::Space(space_id.clone());
-        require_allowed(self.authorize(principal, &authority, read_space).await?)?;
+        let read_events = authority.check(principal, V3Action::ReadEvents);
+        self.repository.require(&read_events).await?;
 
         let max_events = usize::from(max_events);
         let mut visible = Vec::with_capacity(max_events);
@@ -191,8 +191,8 @@ impl PgEventStore {
                     space_id: space_id.clone(),
                     event_kind: event.kind().to_owned(),
                 };
-                let decision = self.authorize(principal, &authority, read_event).await?;
-                if decision.allowed {
+                let authorizer = self.repository.authorizer();
+                if (authorizer.authorize(&read_events.at(read_event)).await?).allowed {
                     visible.push(event);
                     if visible.len() == max_events {
                         break;
@@ -201,7 +201,7 @@ impl PgEventStore {
             }
         }
 
-        let final_authority = load_event_authority(self.repository.pool(), space_id).await?;
+        let final_authority = load_authority(self.repository.pool(), space_id).await?;
         if final_authority.authorization_epoch != authority.authorization_epoch
             || final_authority.policy_set_id != authority.policy_set_id
         {
@@ -226,22 +226,6 @@ impl PgEventStore {
             next_cursor,
             has_more,
         })
-    }
-
-    async fn authorize(
-        &self,
-        principal: &PrincipalContext,
-        authority: &EventAuthority,
-        target: AuthorizationTarget,
-    ) -> V3StoreResult<AuthorizationDecision> {
-        let check = AuthorizationCheck {
-            principal: principal.clone(),
-            action: V3Action::ReadEvents,
-            target,
-            policy_set_id: authority.policy_set_id.clone(),
-            authorization_epoch: authority.authorization_epoch,
-        };
-        self.repository.authorizer().authorize(&check).await
     }
 
     /// The events after `scanned`, never none: sequences have no gap up to the
@@ -305,39 +289,6 @@ fn verified(row: &PgRow, sequence: u64) -> V3StoreResult<SpaceEvent> {
         return Err(corrupt("stored SpaceEvent is not canonical JCS"));
     }
     Ok(event)
-}
-
-#[derive(Debug)]
-struct EventAuthority {
-    policy_set_id: ObjectId,
-    authorization_epoch: u64,
-    watermark_sequence: u64,
-}
-
-async fn load_event_authority(
-    pool: &sqlx::PgPool,
-    space_id: &SpaceId,
-) -> V3StoreResult<EventAuthority> {
-    let row = sqlx::query(
-        r#"
-        SELECT current_policy_set_id, authorization_epoch,
-               next_event_sequence - 1 AS watermark
-        FROM spaces
-        WHERE space_id=$1 AND lifecycle_state='ready'
-        "#,
-    )
-    .bind(space_id.as_str())
-    .fetch_optional(pool)
-    .await?
-    .ok_or(V3StoreError::InvalidCapability)?;
-    Ok(EventAuthority {
-        policy_set_id: ObjectId::parse(row.get::<String, _>("current_policy_set_id"))
-            .map_err(|_| corrupt("invalid PolicySet ID"))?,
-        authorization_epoch: u64::try_from(row.get::<i64, _>("authorization_epoch"))
-            .map_err(|_| corrupt("invalid epoch"))?,
-        watermark_sequence: u64::try_from(row.get::<i64, _>("watermark"))
-            .map_err(|_| corrupt("invalid watermark"))?,
-    })
 }
 
 fn actor_kind(kind: ActorKind) -> &'static str {

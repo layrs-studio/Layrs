@@ -7,7 +7,6 @@ use layrs_sync::v3::{
     ObjectKind, ProjectionEntry, ProjectionPage, ProjectionPageRequest, ProjectionSchema,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
 
 mod access;
 
@@ -74,11 +73,8 @@ impl PgV3Repository {
         {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
-        require_allowed(
-            self.authorizer()
-                .authorize(&authority.check(principal, V3Action::ReadProjection))
-                .await?,
-        )?;
+        self.require(&authority.check(principal, V3Action::ReadProjection))
+            .await?;
         let mut byte_count = 0;
         let step = self
             .admitted_step(authority, &request.step_id, &mut byte_count)
@@ -136,16 +132,7 @@ impl PgV3Repository {
         id: &StepId,
         byte_count: &mut u64,
     ) -> V3StoreResult<Step> {
-        let admitted: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM space_steps WHERE space_id=$1 AND step_id=$2)",
-        )
-        .bind(authority.space_id.as_str())
-        .bind(id.as_str())
-        .fetch_one(self.pool())
-        .await?;
-        if !admitted {
-            return Err(V3StoreError::NotFound);
-        }
+        self.require_step(&authority.space_id, id).await?;
         let bytes = self
             .projection_metadata(authority, id.as_str(), ObjectKind::Step, byte_count)
             .await?;
@@ -215,18 +202,11 @@ impl PgV3Repository {
         step: &Step,
         paths: impl Iterator<Item = &RepoPath>,
     ) -> V3StoreResult<Vec<[bool; 2]>> {
-        let grants = [V3Action::ReadProjection, V3Action::ScopedPathWrite]
-            .map(|action| authority.check(principal, action));
+        let grants = [V3Action::ReadProjection, V3Action::ScopedPathWrite];
+        let base = (step.id(), step.root_tree_id());
         let checks: Vec<_> = paths
             .flat_map(|path| {
-                grants.each_ref().map(|check| {
-                    check.at(AuthorizationTarget::ScopedPath {
-                        space_id: authority.space_id.clone(),
-                        base_step_id: step.id().clone(),
-                        root_tree_id: step.root_tree_id().clone(),
-                        repo_path: path.clone(),
-                    })
-                })
+                grants.map(|action| authority.check_path(principal, action, base, path))
             })
             .collect();
         let decisions = self.authorizer().authorize_all(&checks).await?;

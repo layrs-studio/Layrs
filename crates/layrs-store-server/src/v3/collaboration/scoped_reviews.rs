@@ -42,7 +42,9 @@ impl PgCollaborationStore {
         // Unlike `authority`, content-restricted principals pass: every scoped
         // operation then checks the candidate's exact paths.
         let authority = self.current_authority(space).await?;
-        require_allowed(self.decide(principal, &authority, action).await?)?;
+        self.repository
+            .require(&authority.check(principal, action))
+            .await?;
         Ok(authority)
     }
 
@@ -63,28 +65,15 @@ impl PgCollaborationStore {
         {
             return Err(V3StoreError::InvalidCapability);
         }
+        let action = if write {
+            V3Action::ScopedPathWrite
+        } else {
+            V3Action::ReadProjection
+        };
+        let base = (&candidate.base_step_id, &candidate.base_root_tree_id);
         for path in &candidate.changed_paths {
-            require_allowed(
-                self.repository
-                    .authorizer()
-                    .authorize(&AuthorizationCheck {
-                        principal: principal.clone(),
-                        action: if write {
-                            V3Action::ScopedPathWrite
-                        } else {
-                            V3Action::ReadProjection
-                        },
-                        target: AuthorizationTarget::ScopedPath {
-                            space_id: authority.space_id.clone(),
-                            base_step_id: candidate.base_step_id.clone(),
-                            root_tree_id: candidate.base_root_tree_id.clone(),
-                            repo_path: path.clone(),
-                        },
-                        policy_set_id: authority.policy_set_id.clone(),
-                        authorization_epoch: authority.authorization_epoch,
-                    })
-                    .await?,
-            )?;
+            let check = authority.check_path(principal, action, base, path);
+            self.repository.require(&check).await?;
         }
         Ok(())
     }
@@ -566,7 +555,7 @@ impl PgCollaborationStore {
         };
         if &candidate.candidate_step_id != step_id
             || &candidate.layer_id != layer_id
-            || !candidate.is_current(&authority)
+            || !candidate.is_current(authority)
         {
             return Err(gates::closed(
                 "scoped candidate root, view or policy changed",

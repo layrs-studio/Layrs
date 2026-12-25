@@ -68,8 +68,7 @@ impl ProductionV3Facade {
             .map_err(map_error)
     }
     async fn authority(&self, space: &SpaceId) -> Result<store::SpaceAuthority, V3ServiceError> {
-        store::PgBootstrapStore::new(self.repository.clone(), self.cursors.clone())
-            .load_authority(space)
+        store::load_authority(self.repository.pool(), space)
             .await
             .map_err(map_error)
     }
@@ -149,22 +148,8 @@ impl ProductionV3Facade {
         authority: &store::SpaceAuthority,
         action: store::V3Action,
     ) -> Result<(), V3ServiceError> {
-        let decision = self
-            .repository
-            .authorizer()
-            .authorize(&store::AuthorizationCheck {
-                principal: principal.clone(),
-                action,
-                target: store::AuthorizationTarget::Space(authority.space_id.clone()),
-                policy_set_id: authority.policy_set_id.clone(),
-                authorization_epoch: authority.authorization_epoch,
-            })
-            .await
-            .map_err(map_error)?;
-        if !decision.allowed {
-            return Err(V3ServiceError::Forbidden);
-        }
-        Ok(())
+        let check = authority.check(principal, action);
+        self.repository.require(&check).await.map_err(map_error)
     }
 }
 

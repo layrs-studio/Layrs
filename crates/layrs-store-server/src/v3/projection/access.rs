@@ -20,16 +20,8 @@ impl PgV3Repository {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
         self.check_readable(principal, authority).await?;
-        let admitted: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM space_steps WHERE space_id=$1 AND step_id=$2)",
-        )
-        .bind(authority.space_id.as_str())
-        .bind(request.step_id.as_str())
-        .fetch_one(self.pool())
-        .await?;
-        if !admitted {
-            return Err(V3StoreError::NotFound);
-        }
+        self.require_step(&authority.space_id, &request.step_id)
+            .await?;
         let mut bytes = 0;
         let step: Step = serde_json::from_slice(
             &self
@@ -122,16 +114,8 @@ impl PgV3Repository {
         let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready'")
             .bind(authority.space_id.as_str()).fetch_optional(self.pool()).await?
             .ok_or(V3StoreError::NotFound)?;
-        if row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch")
-                != i64_from_u64(authority.authorization_epoch)?
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-        require_allowed(
-            self.authorizer()
-                .authorize(&authority.check(principal, V3Action::ReadProjection))
-                .await?,
-        )
+        authority.recheck(&row)?;
+        self.require(&authority.check(principal, V3Action::ReadProjection))
+            .await
     }
 }

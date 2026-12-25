@@ -15,10 +15,9 @@ use sqlx::Row;
 use std::collections::BTreeMap;
 
 use super::{
-    AuthorizationCheck, AuthorizationTarget, CapabilityActor, DeniedCode, FetchClaim, FetchPlan,
-    ObjectPlan, ObjectPlanBuilder, PgCatalogStore, PgV3Repository, PlanContext, PlanLimits,
-    PrincipalContext, UploadCapability, V3Action, V3StoreError, V3StoreResult, compression,
-    i64_from_u64, object_kind, require_allowed,
+    CapabilityActor, DeniedCode, FetchClaim, FetchPlan, ObjectPlan, ObjectPlanBuilder,
+    PgCatalogStore, PgV3Repository, PlanContext, PlanLimits, PrincipalContext, UploadCapability,
+    V3Action, V3StoreError, V3StoreResult, compression, i64_from_u64, load_authority, object_kind,
 };
 
 #[derive(Clone)]
@@ -44,33 +43,8 @@ impl PgPlanStore {
         context: &PlanContext,
         requested: Vec<ObjectDescriptor>,
     ) -> V3StoreResult<ObjectPlan> {
-        if context.actor.plan_id
-            != deterministic_plan_id(
-                &context.actor.space_id,
-                &context.actor.client_id,
-                &context.actor.request_id,
-            )?
-        {
-            return Err(V3StoreError::InvalidCapability);
-        }
-        let (policy_set_id, epoch) = self.space_authority(&context.actor).await?;
-        if principal.principal_id != context.actor.principal_id
-            || epoch != context.actor.authorization_epoch
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-        require_allowed(
-            self.repository
-                .authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: principal.clone(),
-                    action: V3Action::PlanUpload,
-                    target: AuthorizationTarget::Space(context.actor.space_id.clone()),
-                    policy_set_id,
-                    authorization_epoch: epoch,
-                })
-                .await?,
-        )?;
+        self.authorize(principal, context, V3Action::PlanUpload)
+            .await?;
 
         let request_digest =
             super::capability::digest_json("layrs.sync.v3/object-plan-request", &requested)?;
@@ -204,33 +178,8 @@ impl PgPlanStore {
         request_claims: &[FetchClaim],
         plan: &FetchPlan,
     ) -> V3StoreResult<()> {
-        if context.actor.plan_id
-            != deterministic_plan_id(
-                &context.actor.space_id,
-                &context.actor.client_id,
-                &context.actor.request_id,
-            )?
-        {
-            return Err(V3StoreError::InvalidCapability);
-        }
-        let (policy_set_id, epoch) = self.space_authority(&context.actor).await?;
-        if principal.principal_id != context.actor.principal_id
-            || epoch != context.actor.authorization_epoch
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-        require_allowed(
-            self.repository
-                .authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: principal.clone(),
-                    action: V3Action::PlanFetch,
-                    target: AuthorizationTarget::Space(context.actor.space_id.clone()),
-                    policy_set_id,
-                    authorization_epoch: epoch,
-                })
-                .await?,
-        )?;
+        self.authorize(principal, context, V3Action::PlanFetch)
+            .await?;
         let request_digest =
             super::capability::digest_json("layrs.sync.v3/fetch-claims", &request_claims)?;
         let mut tx = self.repository.pool().begin().await?;
@@ -342,23 +291,27 @@ impl PgPlanStore {
         })
     }
 
-    async fn space_authority(&self, actor: &CapabilityActor) -> V3StoreResult<(ObjectId, u64)> {
-        let row = sqlx::query(
-            r#"
-            SELECT current_policy_set_id, authorization_epoch
-            FROM spaces
-            WHERE space_id = $1 AND lifecycle_state = 'ready'
-            "#,
-        )
-        .bind(actor.space_id.as_str())
-        .fetch_optional(self.repository.pool())
-        .await?
-        .ok_or(V3StoreError::InvalidCapability)?;
-        let policy = ObjectId::parse(row.get::<String, _>("current_policy_set_id"))
-            .map_err(|_| V3StoreError::CorruptObject("invalid PolicySet ID".into()))?;
-        let epoch = u64::try_from(row.get::<i64, _>("authorization_epoch"))
-            .map_err(|_| V3StoreError::CorruptObject("invalid authorization epoch".into()))?;
-        Ok((policy, epoch))
+    /// Refuses a plan that is not the one of its request, or not allowed now.
+    async fn authorize(
+        &self,
+        principal: &PrincipalContext,
+        context: &PlanContext,
+        action: V3Action,
+    ) -> V3StoreResult<()> {
+        let actor = &context.actor;
+        let plan = deterministic_plan_id(&actor.space_id, &actor.client_id, &actor.request_id)?;
+        if actor.plan_id != plan {
+            return Err(V3StoreError::InvalidCapability);
+        }
+        let authority = load_authority(self.repository.pool(), &actor.space_id).await?;
+        if principal.principal_id != actor.principal_id
+            || authority.authorization_epoch != actor.authorization_epoch
+        {
+            return Err(V3StoreError::AuthorizationEpochChanged);
+        }
+        self.repository
+            .require(&authority.check(principal, action))
+            .await
     }
 
     async fn insert_object_plan(

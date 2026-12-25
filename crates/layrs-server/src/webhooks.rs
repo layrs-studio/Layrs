@@ -231,28 +231,9 @@ impl WebhookService {
         let creator = layrs_sync::v3::PrincipalId::parse(row.get::<String, _>("created_by"))?;
         let authorization = async {
             let principal = load_principal_context(pool, &creator).await?;
-            let row = sqlx::query(
-                "SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1",
-            )
-            .bind(space.as_str())
-            .fetch_one(pool)
-            .await
-            .map_err(|e| V3StoreError::Backend(e.to_string()))?;
-            let policy =
-                layrs_core::scm::ObjectId::parse(row.get::<String, _>("current_policy_set_id"))
-                    .map_err(|e| V3StoreError::Backend(e.to_string()))?;
-            let decision = self
-                .repository
-                .authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal,
-                    action: V3Action::AdministerPolicy,
-                    target: AuthorizationTarget::Space(space.clone()),
-                    policy_set_id: policy,
-                    authorization_epoch: row.get::<i64, _>("authorization_epoch") as u64,
-                })
-                .await?;
-            Ok::<AuthorizationDecision, V3StoreError>(decision)
+            let authority = load_authority(pool, &space).await?;
+            let check = authority.check(&principal, V3Action::AdministerPolicy);
+            self.repository.authorizer().authorize(&check).await
         }
         .await
         .ok();

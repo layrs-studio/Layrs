@@ -225,12 +225,7 @@ async fn lock_administered_space(
     {
         return Err(V3StoreError::InvalidCapability);
     }
-    if current.get::<&str, _>("current_policy_set_id") != authority.policy_set_id.as_str()
-        || current.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
-    {
-        return Err(V3StoreError::AuthorizationEpochChanged);
-    }
-    Ok(())
+    authority.recheck(&current)
 }
 
 /// The answer already given to this change.

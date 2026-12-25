@@ -189,11 +189,7 @@ impl PgCollaborationStore {
         if row.get::<String, _>("workspace_id") != workspace {
             return Err(V3StoreError::InvalidCapability);
         }
-        if row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
+        authority.recheck(&row)?;
         let (policy_set_id, _) = self
             .install_team_policy(tx, &authority, team, role, members)
             .await?;
@@ -475,12 +471,10 @@ impl PgCollaborationStore {
                 .await?;
         }
         let row=sqlx::query("SELECT workspace_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR UPDATE").bind(space.as_str()).fetch_one(&mut *tx).await?;
-        if row.get::<String, _>("workspace_id") != workspace
-            || row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
-        {
+        if row.get::<String, _>("workspace_id") != workspace {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
+        authority.recheck(&row)?;
         let role = request.role.unwrap_or(TeamRole::Member);
         let (policy_set_id, _) = self
             .install_team_policy(

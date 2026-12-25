@@ -5,12 +5,12 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream;
-use layrs_core::scm::ObjectId;
+use layrs_core::scm::{ObjectId, SpaceId, StepId};
 use layrs_sync::v3::{ObjectDescriptor, ObjectKind};
 
 use super::{
-    CapabilityCodec, PolicyAuthorizer, PrincipalContext, ServerCas, SpaceAuthority, V3StoreError,
-    V3StoreResult, schema,
+    AuthorizationCheck, CapabilityCodec, PolicyAuthorizer, PrincipalContext, ServerCas,
+    SpaceAuthority, V3StoreError, V3StoreResult, require_allowed, schema,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +86,23 @@ impl PgV3Repository {
         &self.pool
     }
 
+    pub async fn require(&self, check: &AuthorizationCheck) -> V3StoreResult<()> {
+        require_allowed(self.authorizer.authorize(check).await?)
+    }
+
+    /// Refuses a Step the Space does not have.
+    pub(crate) async fn require_step(&self, space: &SpaceId, step: &StepId) -> V3StoreResult<()> {
+        let admitted = "SELECT EXISTS(SELECT 1 FROM space_steps WHERE space_id=$1 AND step_id=$2)";
+        let admitted = sqlx::query_scalar(admitted)
+            .bind(space.as_str())
+            .bind(step.as_str());
+        if admitted.fetch_one(&self.pool).await? {
+            Ok(())
+        } else {
+            Err(V3StoreError::NotFound)
+        }
+    }
+
     /// A transaction during which neither the account of `principal` nor what
     /// `authority` says can change. It locks in the order the writers do.
     pub(crate) async fn begin_current(
@@ -97,11 +114,7 @@ impl PgV3Repository {
         super::transaction_store::lock_identity(&mut tx, principal, &authority.space_id).await?;
         let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR SHARE")
             .bind(authority.space_id.as_str()).fetch_one(&mut *tx).await?;
-        if row.get::<&str, _>("current_policy_set_id") != authority.policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
+        authority.recheck(&row)?;
         Ok(tx)
     }
 

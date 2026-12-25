@@ -48,20 +48,10 @@ impl ScopedPatch {
         let mut decisions = Vec::new();
         for change in &self.source.changes {
             let decision = if epoch_matches {
-                repo.authorizer()
-                    .authorize(&AuthorizationCheck {
-                        principal: principal.clone(),
-                        action: V3Action::ScopedPathWrite,
-                        target: AuthorizationTarget::ScopedPath {
-                            space_id: self.source.space_id.clone(),
-                            base_step_id: self.source.base_step_id.clone(),
-                            root_tree_id: self.root.clone(),
-                            repo_path: change.path.clone(),
-                        },
-                        policy_set_id: authority.policy_set_id.clone(),
-                        authorization_epoch: authority.authorization_epoch,
-                    })
-                    .await?
+                let base = (&self.source.base_step_id, &self.root);
+                let action = V3Action::ScopedPathWrite;
+                let check = authority.check_path(principal, action, base, &change.path);
+                repo.authorizer().authorize(&check).await?
             } else {
                 super::AuthorizationDecision::deny("authorization_epoch_changed")
             };

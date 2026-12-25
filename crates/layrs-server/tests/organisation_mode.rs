@@ -119,13 +119,9 @@ async fn reversible_mode_preserves_projects_roles_and_personal_access() {
         .create_project(&alice, &project(&sibling.id, "operations-project"))
         .await
         .unwrap();
-    let sibling_authority = PgBootstrapStore::new(
-        repo.clone(),
-        EventCursorCodec::new(&config.signing_key).unwrap(),
-    )
-    .load_authority(&sibling_project.space_id)
-    .await
-    .unwrap();
+    let sibling_authority = load_authority(repo.pool(), &sibling_project.space_id)
+        .await
+        .unwrap();
     let memberships_before: Vec<(String,String,String)> = sqlx::query_as("SELECT workspace_id,principal_id,role FROM workspace_memberships WHERE workspace_id=ANY($1) ORDER BY workspace_id,principal_id")
         .bind(vec![company.as_str(),org.id.as_str(),sibling.id.as_str()]).fetch_all(pool).await.unwrap();
     let before = repo.organisation_mode_settings(&alice).await.unwrap();
@@ -175,13 +171,9 @@ async fn reversible_mode_preserves_projects_roles_and_personal_access() {
             .default_context_id,
         org.id
     );
-    let company_authority = PgBootstrapStore::new(
-        repo.clone(),
-        EventCursorCodec::new(&config.signing_key).unwrap(),
-    )
-    .load_authority(&company_project.space_id)
-    .await
-    .unwrap();
+    let company_authority = load_authority(repo.pool(), &company_project.space_id)
+        .await
+        .unwrap();
     let hidden_decision = repo
         .authorizer()
         .authorize(&AuthorizationCheck {
@@ -277,13 +269,9 @@ async fn reversible_mode_preserves_projects_roles_and_personal_access() {
         .await
         .unwrap();
     assert!(sibling_restored.allowed);
-    let sibling_authority_after = PgBootstrapStore::new(
-        repo.clone(),
-        EventCursorCodec::new(&config.signing_key).unwrap(),
-    )
-    .load_authority(&sibling_project.space_id)
-    .await
-    .unwrap();
+    let sibling_authority_after = load_authority(repo.pool(), &sibling_project.space_id)
+        .await
+        .unwrap();
     assert_eq!(
         sibling_authority_after.policy_set_id,
         sibling_authority.policy_set_id

@@ -58,24 +58,15 @@ impl PgCollaborationStore {
         let raw=sqlx::query("SELECT p.product_object_id,p.canonical_envelope_jcs FROM products p JOIN space_object_availability a ON a.space_id=p.space_id AND a.object_id=p.product_object_id WHERE p.space_id=$1 AND p.product_kind='release' AND p.logical_id=$2 AND a.availability_state='available'")
             .bind(authority.space_id.as_str()).bind(release.as_str()).fetch_optional(self.repository.pool()).await?.ok_or(V3StoreError::NotFound)?;
         let object_id: ObjectId = parse(raw.get("product_object_id"))?;
-        require_allowed(
-            self.repository
-                .authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: principal.clone(),
-                    action,
-                    target: AuthorizationTarget::Product {
-                        space_id: authority.space_id.clone(),
-                        product: ProductRoot::Release {
-                            logical_id: release.clone(),
-                            object_id: object_id.clone(),
-                        },
-                    },
-                    policy_set_id: authority.policy_set_id.clone(),
-                    authorization_epoch: authority.authorization_epoch,
-                })
-                .await?,
-        )?;
+        let check = authority.check(principal, action);
+        let check = check.at(AuthorizationTarget::Product {
+            space_id: authority.space_id.clone(),
+            product: ProductRoot::Release {
+                logical_id: release.clone(),
+                object_id: object_id.clone(),
+            },
+        });
+        self.repository.require(&check).await?;
         let descriptor =
             load_space_descriptor(self.repository.pool(), &authority.space_id, &object_id).await?;
         let bytes =
@@ -103,46 +94,10 @@ impl PgCollaborationStore {
         {
             return Err(V3StoreError::IdentityMismatch);
         }
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM space_steps WHERE space_id=$1 AND step_id=$2)",
-        )
-        .bind(authority.space_id.as_str())
-        .bind(record.target_step_id().as_str())
-        .fetch_one(self.repository.pool())
-        .await?;
-        if !exists {
-            return Err(V3StoreError::NotFound);
-        }
-        Ok((object_id, record))
-    }
-    async fn release_lock<'a>(
-        &'a self,
-        principal: &PrincipalContext,
-        authority: &SpaceAuthority,
-        require_reviewers: bool,
-    ) -> V3StoreResult<(
-        Transaction<'a, Postgres>,
-        std::collections::BTreeSet<String>,
-    )> {
-        let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await?;
-        self.repository.lock_cas_budget(&mut tx).await?;
-        let reviewers = if require_reviewers {
-            gates::lock_reviewers(&mut tx, &authority.space_id).await?
-        } else {
-            Default::default()
-        };
-        super::super::transaction_store::lock_identity(&mut tx, principal, &authority.space_id)
+        self.repository
+            .require_step(&authority.space_id, record.target_step_id())
             .await?;
-        let row=sqlx::query("SELECT current_repository_view_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR UPDATE").bind(authority.space_id.as_str()).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::InvalidCapability)?;
-        if row.get::<String, _>("current_repository_view_id")
-            != authority.repository_view_id.as_str()
-            || row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-        Ok((tx, reviewers))
+        Ok((object_id, record))
     }
     async fn pin_release_objects(
         &self,
@@ -267,7 +222,7 @@ impl PgCollaborationStore {
         let (manifest, record) = self
             .release_manifest(principal, &authority, release, V3Action::ReadReleases)
             .await?;
-        let (mut tx, _) = self.release_lock(principal, &authority, false).await?;
+        let mut tx = self.locked(principal, &authority).await?;
         let history = self
             .release_history_locked(&mut tx, space, release, &manifest, record.target_step_id())
             .await?;
@@ -381,7 +336,7 @@ impl PgCollaborationStore {
             .release_manifest(principal, &authority, release, action)
             .await?;
         let (mut tx, reviewers) = self
-            .release_lock(principal, &authority, revocation.is_none())
+            .lock(principal, &authority, revocation.is_none())
             .await?;
         let history = self
             .release_history_locked(&mut tx, space, release, &manifest, record.target_step_id())

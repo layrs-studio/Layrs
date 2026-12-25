@@ -1,17 +1,30 @@
 //! Transactionally coherent Sync V3 bootstrap projection.
 
-use layrs_core::scm::{ObjectId, RepositoryView, RepositoryViewId, SpaceId, StepId};
+use layrs_core::scm::{
+    ObjectId, RepoPath, RepositoryView, RepositoryViewId, SpaceId, StepId, TreeId,
+};
 use layrs_sync::v3::{
     BootstrapType, DecisionId, GateDefinitionId, GateEvaluationId, LayerProjection,
     MarkerProjection, PolicyId, PolicySet, PolicySetProjection, ProductEnvelope, ProductRoot,
     ReleaseProjection, RepositoryViewProjection, SpaceBootstrap, SyncV3Protocol, WeaveLogicalId,
 };
-use sqlx::Row;
+use sqlx::{Row, postgres::PgRow};
 
 use super::{
     AuthorizationCheck, AuthorizationTarget, BootstrapCursorIssuer, PgV3Repository,
     PrincipalContext, V3Action, V3StoreError, V3StoreResult, require_allowed,
 };
+
+macro_rules! authority {
+    ($lock:literal) => {
+        concat!(
+            "SELECT current_repository_view_id,current_repository_view_generation,",
+            "current_policy_set_id,authorization_epoch,next_event_sequence-1 AS watermark ",
+            "FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' ",
+            $lock
+        )
+    };
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceAuthority {
@@ -25,17 +38,49 @@ pub struct SpaceAuthority {
 
 impl SpaceAuthority {
     /// The check of `action` on the whole Space, under this authority.
-    pub(crate) fn check(
-        &self,
-        principal: &PrincipalContext,
-        action: V3Action,
-    ) -> AuthorizationCheck {
+    pub fn check(&self, principal: &PrincipalContext, action: V3Action) -> AuthorizationCheck {
         AuthorizationCheck {
             principal: principal.clone(),
             action,
             target: AuthorizationTarget::Space(self.space_id.clone()),
             policy_set_id: self.policy_set_id.clone(),
             authorization_epoch: self.authorization_epoch,
+        }
+    }
+
+    /// The check of `action` on a path of the Step `base`, whose Tree is `root`.
+    pub(crate) fn check_path(
+        &self,
+        principal: &PrincipalContext,
+        action: V3Action,
+        (base, root): (&StepId, &TreeId),
+        path: &RepoPath,
+    ) -> AuthorizationCheck {
+        self.check(principal, action)
+            .at(AuthorizationTarget::ScopedPath {
+                space_id: self.space_id.clone(),
+                base_step_id: base.clone(),
+                root_tree_id: root.clone(),
+                repo_path: path.clone(),
+            })
+    }
+
+    /// Refuses once the Space, whose locked row is `space`, has another Policy
+    /// or epoch.
+    pub(crate) fn recheck(&self, space: &PgRow) -> V3StoreResult<()> {
+        if space.get::<&str, _>("current_policy_set_id") != self.policy_set_id.as_str()
+            || space.get::<i64, _>("authorization_epoch") != self.authorization_epoch as i64
+        {
+            return Err(V3StoreError::AuthorizationEpochChanged);
+        }
+        Ok(())
+    }
+
+    /// Whether only events were added since `earlier`.
+    pub(crate) fn is_still(&self, earlier: &SpaceAuthority) -> bool {
+        self == &Self {
+            watermark_sequence: self.watermark_sequence,
+            ..earlier.clone()
         }
     }
 }
@@ -62,17 +107,11 @@ where
         principal: &PrincipalContext,
         space_id: &SpaceId,
     ) -> V3StoreResult<SpaceBootstrap> {
-        let initial = self.load_authority(space_id).await?;
+        let initial = load_authority(self.repository.pool(), space_id).await?;
         let bootstrap_decision = self
             .repository
             .authorizer()
-            .authorize(&AuthorizationCheck {
-                principal: principal.clone(),
-                action: V3Action::Bootstrap,
-                target: AuthorizationTarget::Space(space_id.clone()),
-                policy_set_id: initial.policy_set_id.clone(),
-                authorization_epoch: initial.authorization_epoch,
-            })
+            .authorize(&initial.check(principal, V3Action::Bootstrap))
             .await?;
         let content_access =
             bootstrap_decision
@@ -184,28 +223,31 @@ where
             product_roots,
         })
     }
-
-    pub async fn load_authority(&self, space_id: &SpaceId) -> V3StoreResult<SpaceAuthority> {
-        load_authority(self.repository.pool(), space_id).await
-    }
 }
 
+/// The authority of a ready Space.
 pub async fn load_authority(
     db: impl sqlx::PgExecutor<'_>,
     space_id: &SpaceId,
 ) -> V3StoreResult<SpaceAuthority> {
-    let row = sqlx::query(
-        r#"
-        SELECT current_repository_view_id, current_repository_view_generation,
-               current_policy_set_id, authorization_epoch, next_event_sequence - 1 AS watermark
-        FROM spaces
-        WHERE space_id = $1 AND lifecycle_state = 'ready'
-        "#,
-    )
-    .bind(space_id.as_str())
-    .fetch_optional(db)
-    .await?
-    .ok_or(V3StoreError::InvalidCapability)?;
+    let space = sqlx::query(authority!("")).bind(space_id.as_str());
+    parse_authority(space_id, space.fetch_optional(db).await?)
+}
+
+/// As `load_authority`, and nothing changes it, nor the account of
+/// `principal`, before the end of `tx`. It locks in the order all writers do.
+pub(crate) async fn lock_authority(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    principal: &PrincipalContext,
+    space_id: &SpaceId,
+) -> V3StoreResult<SpaceAuthority> {
+    super::transaction_store::lock_identity(tx, principal, space_id).await?;
+    let space = sqlx::query(authority!("FOR UPDATE")).bind(space_id.as_str());
+    parse_authority(space_id, space.fetch_optional(&mut **tx).await?)
+}
+
+fn parse_authority(space_id: &SpaceId, row: Option<PgRow>) -> V3StoreResult<SpaceAuthority> {
+    let row = row.ok_or(V3StoreError::InvalidCapability)?;
     Ok(SpaceAuthority {
         space_id: space_id.clone(),
         repository_view_id: RepositoryViewId::parse(

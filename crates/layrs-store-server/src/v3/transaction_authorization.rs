@@ -17,13 +17,7 @@ pub(crate) async fn snapshot(
     let decision = if scope.is_none() {
         repository
             .authorizer()
-            .authorize(&AuthorizationCheck {
-                principal: principal.clone(),
-                action: V3Action::ApplyTransaction,
-                target: AuthorizationTarget::Space(request.space_id.clone()),
-                policy_set_id: authority.policy_set_id.clone(),
-                authorization_epoch: authority.authorization_epoch,
-            })
+            .authorize(&authority.check(principal, V3Action::ApplyTransaction))
             .await?
     } else {
         super::AuthorizationDecision::deny("scoped_authorization_required")

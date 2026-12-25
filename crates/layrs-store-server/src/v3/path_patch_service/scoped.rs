@@ -40,17 +40,28 @@ fn manifest_record(file: &ScopedPatchFile) -> V3StoreResult<(ObjectDescriptor, V
     record(ObjectKind::FileManifest, manifest.id().as_str(), manifest)
 }
 
+fn is_stale(request: &ScopedPathPatchRequest, authority: &SpaceAuthority) -> bool {
+    authority.repository_view_id != request.expected_repository_view_id
+        || authority.repository_view_generation != request.expected_generation
+        || authority.policy_set_id != request.expected_policy_set_id
+        || authority.authorization_epoch != request.expected_authorization_epoch
+}
+
 impl PgPathPatchService {
     async fn scoped_is_stale(&self, request: &ScopedPathPatchRequest) -> V3StoreResult<bool> {
-        let authority = PgBootstrapStore::new(self.repository.clone(), self.cursors.clone())
-            .load_authority(&request.space_id)
-            .await?;
-        Ok(
-            authority.repository_view_id != request.expected_repository_view_id
-                || authority.repository_view_generation != request.expected_generation
-                || authority.policy_set_id != request.expected_policy_set_id
-                || authority.authorization_epoch != request.expected_authorization_epoch,
-        )
+        let authority = load_authority(self.repository.pool(), &request.space_id).await?;
+        Ok(is_stale(request, &authority))
+    }
+
+    async fn expected_authority(
+        &self,
+        request: &ScopedPathPatchRequest,
+    ) -> V3StoreResult<SpaceAuthority> {
+        let authority = load_authority(self.repository.pool(), &request.space_id).await?;
+        if is_stale(request, &authority) {
+            return Err(V3StoreError::AuthorizationEpochChanged);
+        }
+        Ok(authority)
     }
 
     pub(super) async fn scoped_replay_authority(
@@ -58,39 +69,14 @@ impl PgPathPatchService {
         principal: &PrincipalContext,
         request: &ScopedPathPatchRequest,
     ) -> V3StoreResult<()> {
-        let authority = PgBootstrapStore::new(self.repository.clone(), self.cursors.clone())
-            .load_authority(&request.space_id)
-            .await?;
-        require_allowed(
-            self.repository
-                .authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: principal.clone(),
-                    action: V3Action::ReadProjection,
-                    target: AuthorizationTarget::Space(request.space_id.clone()),
-                    policy_set_id: authority.policy_set_id.clone(),
-                    authorization_epoch: authority.authorization_epoch,
-                })
-                .await?,
-        )?;
+        let authority = load_authority(self.repository.pool(), &request.space_id).await?;
+        let read = V3Action::ReadProjection;
+        let space = authority.check(principal, read);
+        self.repository.require(&space).await?;
+        let base = (&request.base_step_id, &request.base_root_tree_id);
         for change in &request.changes {
-            require_allowed(
-                self.repository
-                    .authorizer()
-                    .authorize(&AuthorizationCheck {
-                        principal: principal.clone(),
-                        action: V3Action::ReadProjection,
-                        target: AuthorizationTarget::ScopedPath {
-                            space_id: request.space_id.clone(),
-                            base_step_id: request.base_step_id.clone(),
-                            root_tree_id: request.base_root_tree_id.clone(),
-                            repo_path: change.path.clone(),
-                        },
-                        policy_set_id: authority.policy_set_id.clone(),
-                        authorization_epoch: authority.authorization_epoch,
-                    })
-                    .await?,
-            )?;
+            let path = authority.check_path(principal, read, base, &change.path);
+            self.repository.require(&path).await?;
         }
         Ok(())
     }
@@ -121,33 +107,10 @@ impl PgPathPatchService {
         request: &ScopedPathPatchRequest,
         path: &RepoPath,
     ) -> V3StoreResult<()> {
-        let authority = PgBootstrapStore::new(self.repository.clone(), self.cursors.clone())
-            .load_authority(&request.space_id)
-            .await?;
-        if authority.repository_view_id != request.expected_repository_view_id
-            || authority.repository_view_generation != request.expected_generation
-            || authority.policy_set_id != request.expected_policy_set_id
-            || authority.authorization_epoch != request.expected_authorization_epoch
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-        require_allowed(
-            self.repository
-                .authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: principal.clone(),
-                    action: V3Action::ScopedPathWrite,
-                    target: AuthorizationTarget::ScopedPath {
-                        space_id: request.space_id.clone(),
-                        base_step_id: request.base_step_id.clone(),
-                        root_tree_id: request.base_root_tree_id.clone(),
-                        repo_path: path.clone(),
-                    },
-                    policy_set_id: authority.policy_set_id,
-                    authorization_epoch: authority.authorization_epoch,
-                })
-                .await?,
-        )
+        let authority = self.expected_authority(request).await?;
+        let base = (&request.base_step_id, &request.base_root_tree_id);
+        let write = authority.check_path(principal, V3Action::ScopedPathWrite, base, path);
+        self.repository.require(&write).await
     }
 
     async fn scoped_authority(
@@ -155,28 +118,9 @@ impl PgPathPatchService {
         principal: &PrincipalContext,
         request: &ScopedPathPatchRequest,
     ) -> V3StoreResult<()> {
-        let authority = PgBootstrapStore::new(self.repository.clone(), self.cursors.clone())
-            .load_authority(&request.space_id)
-            .await?;
-        if authority.repository_view_id != request.expected_repository_view_id
-            || authority.repository_view_generation != request.expected_generation
-            || authority.policy_set_id != request.expected_policy_set_id
-            || authority.authorization_epoch != request.expected_authorization_epoch
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-        require_allowed(
-            self.repository
-                .authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: principal.clone(),
-                    action: V3Action::ReadProjection,
-                    target: AuthorizationTarget::Space(request.space_id.clone()),
-                    policy_set_id: authority.policy_set_id.clone(),
-                    authorization_epoch: authority.authorization_epoch,
-                })
-                .await?,
-        )?;
+        let authority = self.expected_authority(request).await?;
+        let read = authority.check(principal, V3Action::ReadProjection);
+        self.repository.require(&read).await?;
         let (transaction, scope, _) = self.prepare_session(request).await?;
         if scope
             .decisions(&self.repository, principal, &authority, &transaction, &[])
@@ -265,17 +209,8 @@ impl PgPathPatchService {
         let _writer = self.repository.cas_budget_writer().await;
         let mut tx = self.repository.pool().begin().await?;
         self.repository.lock_cas_budget(&mut tx).await?;
-        transaction_store::lock_identity(&mut tx, principal, &request.space_id).await?;
-        let row = sqlx::query("SELECT current_repository_view_id,current_repository_view_generation,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR UPDATE")
-            .bind(request.space_id.as_str()).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::InvalidCapability)?;
-        let stale_locked = row.get::<String, _>("current_repository_view_id")
-            != request.expected_repository_view_id.as_str()
-            || row.get::<i64, _>("current_repository_view_generation")
-                != i64_from_u64(request.expected_generation)?
-            || row.get::<String, _>("current_policy_set_id")
-                != request.expected_policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch")
-                != i64_from_u64(request.expected_authorization_epoch)?;
+        let current = lock_authority(&mut tx, principal, &request.space_id).await?;
+        let stale_locked = is_stale(request, &current);
         if let Some(row) = sqlx::query("SELECT session_id,principal_id,request_digest,request_jcs FROM layrs_collaboration.scoped_patch_sessions WHERE space_id=$1 AND client_id=$2 AND idempotency_key=$3")
             .bind(request.space_id.as_str()).bind(request.client_id.as_str()).bind(request.idempotency_key.as_str()).fetch_optional(&mut *tx).await? {
             if row.get::<String,_>("session_id") != id || row.get::<String,_>("principal_id") != principal.principal_id.as_str()
@@ -404,18 +339,8 @@ impl PgPathPatchService {
         let _writer = self.repository.cas_budget_writer().await;
         let mut tx = self.repository.pool().begin().await?;
         self.repository.lock_cas_budget(&mut tx).await?;
-        transaction_store::lock_identity(&mut tx, principal, space).await?;
-        let row = sqlx::query("SELECT current_repository_view_id,current_repository_view_generation,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR UPDATE")
-            .bind(space.as_str()).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::InvalidCapability)?;
-        if row.get::<String, _>("current_repository_view_id")
-            != request.expected_repository_view_id.as_str()
-            || row.get::<i64, _>("current_repository_view_generation")
-                != i64_from_u64(request.expected_generation)?
-            || row.get::<String, _>("current_policy_set_id")
-                != request.expected_policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch")
-                != i64_from_u64(request.expected_authorization_epoch)?
-        {
+        let current = lock_authority(&mut tx, principal, space).await?;
+        if is_stale(&request, &current) {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
         let row = sqlx::query("SELECT object_id,byte_length FROM layrs_collaboration.scoped_patch_chunks WHERE session_id=$1 AND repo_path=$2 AND ordinal=$3 FOR UPDATE")

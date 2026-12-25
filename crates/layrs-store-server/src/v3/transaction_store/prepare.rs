@@ -5,7 +5,7 @@ use crate::v3::observations::assertions;
 use crate::v3::space_steps::SpaceSteps;
 use crate::v3::transaction_plan::ViewChange;
 use crate::v3::transaction_products::{PreparedProduct, prepare_products};
-use crate::v3::{PgBootstrapStore, load_space_descriptors, transaction_authorization};
+use crate::v3::{load_authority, load_space_descriptors, transaction_authorization};
 use V3StoreError::{
     CorruptObject, IdentityMismatch, InvalidCapability, InvalidDescriptor, NotFound,
 };
@@ -49,9 +49,7 @@ impl PgTransactionStore {
             request,
             scope,
         } = submission;
-        let authority = PgBootstrapStore::new(self.repository.clone(), self.cursors.clone())
-            .load_authority(&request.space_id)
-            .await?;
+        let authority = load_authority(self.repository.pool(), &request.space_id).await?;
         let cursor_is_current = self.check_cursor(principal, request, &authority)?;
         let policy: PolicySet = read_json(
             self.repository.pool(),

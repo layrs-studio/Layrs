@@ -353,9 +353,7 @@ async fn restored_observation_pages(
     target_config: &ServerConfig,
 ) {
     use layrs_core::scm::{ActorId, SpaceId, StepId};
-    use layrs_store_server::v3::{
-        EventCursorCodec, PgBootstrapStore, PrincipalContext, StepHistoryRequest,
-    };
+    use layrs_store_server::v3::{PrincipalContext, StepHistoryRequest, load_authority};
     use layrs_sync::v3::PrincipalId;
     let candidate:Option<(String,String,String,String,String,String)>=sqlx::query_as("SELECT o.space_id,o.step_id,p.principal_id,p.actor_id,p.deployment_id,p.subject_digest FROM layrs_collaboration.published_step_observations o JOIN spaces s ON s.space_id=o.space_id JOIN workspace_memberships m ON m.workspace_id=s.workspace_id AND m.state='active' AND m.role='owner' JOIN principals p ON p.principal_id=m.principal_id AND p.status='active' ORDER BY (o.provenance='client_assertion') DESC,o.space_id,o.ordinal DESC LIMIT 1").fetch_optional(source).await.unwrap();
     let Some((space, step, principal, actor, deployment, subject)) = candidate else {
@@ -375,13 +373,7 @@ async fn restored_observation_pages(
     let mut continuation = None;
     for (pool, config) in [(source, source_config), (target, target_config)] {
         let repository = repository(pool, config).await;
-        let authority = PgBootstrapStore::new(
-            repository.clone(),
-            EventCursorCodec::new(&config.signing_key).unwrap(),
-        )
-        .load_authority(&space)
-        .await
-        .unwrap();
+        let authority = load_authority(repository.pool(), &space).await.unwrap();
         let page = repository
             .step_history(
                 &principal,
