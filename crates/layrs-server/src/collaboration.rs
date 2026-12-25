@@ -1,5 +1,5 @@
 //! HTTP boundary for versioned collaboration services, never legacy Web state.
-use crate::identity::BearerVerifier;
+use crate::{identity::BearerVerifier, v3::V3ServiceError};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -250,7 +250,10 @@ impl CollaborationHttpState {
             .identity
             .verify_bearer(token)
             .await
-            .map_err(|_| Error(V3StoreError::InvalidCapability))?;
+            .map_err(|error| match error {
+                V3ServiceError::Unauthorized => V3StoreError::InvalidCapability,
+                _ => V3StoreError::Backend("identity is unavailable".into()),
+            })?;
         Ok(load_principal_context(&self.pool, &id).await?)
     }
 }

@@ -1,11 +1,16 @@
 use super::*;
+use async_trait::async_trait;
 use axum::{
     Router,
     extract::State,
     http::{HeaderMap, StatusCode},
     routing::post,
 };
-use layrs_server::webhooks::{WebhookPolicy, WebhookService, sign};
+use layrs_server::{
+    collaboration::{self, CollaborationHttpState},
+    identity::BearerVerifier,
+    webhooks::{WebhookPolicy, WebhookService, sign},
+};
 use layrs_store_server::v3::{PgCollaborationStore, ReviewProposalRequest};
 use serde_json::{Value, json};
 use std::{
@@ -15,6 +20,17 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+/// A database that does not answer.
+struct Unreachable;
+#[async_trait]
+impl BearerVerifier for Unreachable {
+    async fn verify_bearer(
+        &self,
+        _token: &str,
+    ) -> std::result::Result<PrincipalId, V3ServiceError> {
+        Err(V3ServiceError::Unavailable)
+    }
+}
 #[derive(Clone)]
 struct Receiver {
     secret: Arc<Mutex<Vec<u8>>>,
@@ -88,6 +104,23 @@ pub async fn run(
         key.clone(),
     )
     .unwrap();
+    let down = Arc::new(Unreachable);
+    let silent = WebhookService::new(
+        repository.clone(),
+        down.clone(),
+        policy.clone(),
+        key.clone(),
+    );
+    let collaboration = CollaborationHttpState::new(repository.clone(), down.clone());
+    for (router, route) in [
+        (silent.unwrap().router(), "webhooks"),
+        (collaboration::router(collaboration), "reviews"),
+    ] {
+        // Not a refused token: the client must not forget its session.
+        let route = format!("/v3/spaces/{space}/{route}");
+        let answer = alice.on(&router).get(&route).await;
+        answer.expect(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let admin = alice.on(&service.clone().router());
     let base = format!("/v3/spaces/{space}/webhooks");
     admin

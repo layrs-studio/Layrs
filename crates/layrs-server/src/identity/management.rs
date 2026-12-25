@@ -68,10 +68,7 @@ pub(super) async fn create_account(
 ) -> Result<impl IntoResponse> {
     identity.check_origin(&headers)?;
     // Authenticate before expensive password work; revalidate under lock afterward.
-    identity
-        .verify_bearer(bearer(&headers)?)
-        .await
-        .map_err(|_| IdentityError::Unauthorized)?;
+    identity.verify_bearer(bearer(&headers)?).await?;
     let login = normalize_login(&request.login)?;
     validate_label(&request.display_name)?;
     let hash = identity.password_hash(request.password).await?;
@@ -163,10 +160,7 @@ pub(super) async fn list_tokens(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>> {
     identity.check_origin(&headers)?;
-    let principal = identity
-        .verify_bearer(bearer(&headers)?)
-        .await
-        .map_err(|_| IdentityError::Unauthorized)?;
+    let principal = identity.verify_bearer(bearer(&headers)?).await?;
     let rows=sqlx::query("SELECT token_digest,token_kind,label,expires_at::text AS expires_at,revoked_at IS NOT NULL AS revoked FROM layrs_identity.tokens WHERE principal_id=$1 ORDER BY created_at DESC LIMIT 100")
         .bind(principal.as_str()).fetch_all(&identity.pool).await.map_err(db)?;
     let values:Vec<_>=rows.iter().map(|row|serde_json::json!({"tokenId":row.get::<String,_>("token_digest"),"kind":row.get::<String,_>("token_kind"),"label":row.get::<String,_>("label"),"expiresAt":row.get::<String,_>("expires_at"),"revoked":row.get::<bool,_>("revoked")})).collect();

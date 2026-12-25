@@ -1,5 +1,5 @@
 //! Persistent at-least-once webhooks. No destination is permitted by default.
-use crate::identity::BearerVerifier;
+use crate::{identity::BearerVerifier, v3::V3ServiceError};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, State},
@@ -210,7 +210,10 @@ impl WebhookService {
             .identity
             .verify_bearer(token)
             .await
-            .map_err(|_| HttpError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+            .map_err(|error| match error {
+                V3ServiceError::Unauthorized => HttpError(StatusCode::UNAUTHORIZED, "unauthorized"),
+                _ => HttpError(StatusCode::SERVICE_UNAVAILABLE, "identity_unavailable"),
+            })?;
         load_principal_context(self.repository.pool(), &id)
             .await
             .map_err(store_error)
