@@ -629,65 +629,7 @@ impl PgPlanStore {
         .execute(&mut **tx)
         .await?;
 
-        let mut claims = FetchClaimRows::default();
-        let mut objects = FetchObjectRows::default();
-        for (claim_ordinal, claim, decision) in processed {
-            let ordinal =
-                i32::try_from(claim_ordinal).map_err(|_| V3StoreError::InvalidCapability)?;
-            claims.ordinals.push(ordinal);
-            claims.kinds.push(claim_kind(claim));
-            claims.canonical.push(
-                serde_jcs::to_string(claim)
-                    .map_err(|error| V3StoreError::Backend(error.to_string()))?,
-            );
-            let (decision_name, denied_code) = match decision {
-                ProcessedDecision::Allowed => ("allowed", None),
-                ProcessedDecision::Denied(code) => ("denied", Some(denied_code(code))),
-            };
-            claims.decisions.push(decision_name);
-            claims.denied_codes.push(denied_code);
-            claims.manifests.push(
-                plan.file_manifest_selections
-                    .iter()
-                    .find(|selection| match claim {
-                        FetchClaim::File { file_id, .. } => selection.file_id == *file_id,
-                        _ => false,
-                    })
-                    .map(|selection| selection.file_manifest_id.as_str()),
-            );
-            if decision != ProcessedDecision::Allowed {
-                continue;
-            }
-            let capabilities = plan
-                .download_capabilities
-                .iter()
-                .filter(|capability| capability.claim == *claim);
-            for (object_ordinal, capability) in capabilities.enumerate() {
-                objects.claim_ordinals.push(ordinal);
-                objects.ordinals.push(
-                    i32::try_from(object_ordinal).map_err(|_| V3StoreError::InvalidCapability)?,
-                );
-                objects
-                    .object_ids
-                    .push(capability.descriptor.object_id.as_str());
-                objects.digests.push(
-                    super::capability::digest_json(
-                        "layrs.sync.v3/descriptor",
-                        &capability.descriptor,
-                    )?
-                    .to_string(),
-                );
-                objects.capability_ids.push(capability_id(
-                    "fetch",
-                    &context.actor.plan_id,
-                    claim_ordinal.saturating_mul(10_001) + object_ordinal,
-                ));
-                objects.tokens.push(token_digest(&capability.token));
-                objects
-                    .resume_tokens
-                    .push(token_digest(&capability.resume_token));
-            }
-        }
+        let (claims, objects) = fetch_rows(&context.actor.plan_id, processed, plan)?;
         sqlx::query(
             r#"
             INSERT INTO fetch_plan_claims (
@@ -890,6 +832,71 @@ struct FetchObjectRows<'a> {
     capability_ids: Vec<String>,
     tokens: Vec<String>,
     resume_tokens: Vec<String>,
+}
+
+/// The rows of a fetch plan: each processed claim, then the objects that the
+/// allowed ones may download.
+fn fetch_rows<'a>(
+    plan_id: &layrs_sync::v3::PlanId,
+    processed: Vec<(usize, &FetchClaim, ProcessedDecision)>,
+    plan: &'a FetchPlan,
+) -> V3StoreResult<(FetchClaimRows<'a>, FetchObjectRows<'a>)> {
+    let mut claims = FetchClaimRows::default();
+    let mut objects = FetchObjectRows::default();
+    for (claim_ordinal, claim, decision) in processed {
+        let ordinal = i32::try_from(claim_ordinal).map_err(|_| V3StoreError::InvalidCapability)?;
+        claims.ordinals.push(ordinal);
+        claims.kinds.push(claim_kind(claim));
+        claims.canonical.push(
+            serde_jcs::to_string(claim)
+                .map_err(|error| V3StoreError::Backend(error.to_string()))?,
+        );
+        let (decision_name, denied_code) = match decision {
+            ProcessedDecision::Allowed => ("allowed", None),
+            ProcessedDecision::Denied(code) => ("denied", Some(denied_code(code))),
+        };
+        claims.decisions.push(decision_name);
+        claims.denied_codes.push(denied_code);
+        claims.manifests.push(
+            plan.file_manifest_selections
+                .iter()
+                .find(|selection| match claim {
+                    FetchClaim::File { file_id, .. } => selection.file_id == *file_id,
+                    _ => false,
+                })
+                .map(|selection| selection.file_manifest_id.as_str()),
+        );
+        if decision != ProcessedDecision::Allowed {
+            continue;
+        }
+        let capabilities = plan
+            .download_capabilities
+            .iter()
+            .filter(|capability| capability.claim == *claim);
+        for (object_ordinal, capability) in capabilities.enumerate() {
+            objects.claim_ordinals.push(ordinal);
+            objects
+                .ordinals
+                .push(i32::try_from(object_ordinal).map_err(|_| V3StoreError::InvalidCapability)?);
+            objects
+                .object_ids
+                .push(capability.descriptor.object_id.as_str());
+            objects.digests.push(
+                super::capability::digest_json("layrs.sync.v3/descriptor", &capability.descriptor)?
+                    .to_string(),
+            );
+            objects.capability_ids.push(capability_id(
+                "fetch",
+                plan_id,
+                claim_ordinal.saturating_mul(10_001) + object_ordinal,
+            ));
+            objects.tokens.push(token_digest(&capability.token));
+            objects
+                .resume_tokens
+                .push(token_digest(&capability.resume_token));
+        }
+    }
+    Ok((claims, objects))
 }
 
 pub fn deterministic_plan_id(

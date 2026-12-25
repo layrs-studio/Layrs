@@ -488,6 +488,60 @@ impl PgRootedFetchResolver {
             .collect();
 
         let mut db = self.repository.pool().acquire().await?;
+        self.refuse_unreachable(&mut db, space_id, claims, &mut refused)
+            .await?;
+
+        let (file_indexes, files): (Vec<_>, Vec<_>) = claims
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| refused[*index].is_none())
+            .filter_map(|(index, claim)| match claim {
+                FetchClaim::File {
+                    file_id,
+                    preferred_manifest_ids,
+                    ..
+                } => Some((index, (file_id.as_str(), preferred_manifest_ids.as_slice()))),
+                _ => None,
+            })
+            .unzip();
+        let manifests: BTreeMap<_, _> = Self::select_manifests(&mut db, space_id, &files)
+            .await?
+            .into_iter()
+            .map(|(position, manifest)| (file_indexes[position], manifest))
+            .collect();
+        let manifest_ids: Vec<_> = manifests.values().map(|id| id.as_str()).collect();
+        let mut wanted = manifest_ids.clone();
+        wanted.extend(claims.iter().filter_map(|claim| match claim {
+            FetchClaim::Object { object, .. } => Some(object.object_id.as_str()),
+            FetchClaim::AuthorizationSnapshot {
+                authorization_snapshot_id,
+                ..
+            } => Some(authorization_snapshot_id.as_str()),
+            FetchClaim::File { .. } => None,
+        }));
+        let descriptors = super::load_space_descriptors(&mut *db, space_id, &wanted).await?;
+        let chunks = chunks::descriptors(&mut db, space_id, &manifest_ids).await?;
+
+        let resolutions = claims
+            .iter()
+            .enumerate()
+            .map(|(index, claim)| match refused[index] {
+                Some(code) => Ok(ClaimResolution::Denied(code)),
+                None => resolution(claim, manifests.get(&index), &descriptors, &chunks),
+            })
+            .collect::<V3StoreResult<_>>()?;
+        Ok((space_allowed, resolutions))
+    }
+
+    /// Refuses the claims not yet refused whose object is not under the root,
+    /// or not at the path, that they name.
+    async fn refuse_unreachable(
+        &self,
+        db: &mut sqlx::PgConnection,
+        space_id: &SpaceId,
+        claims: &[FetchClaim],
+        refused: &mut [Option<DeniedCode>],
+    ) -> V3StoreResult<()> {
         let mut roots = BTreeMap::new();
         let mut paths = BTreeMap::<ObjectId, Vec<(usize, PathClaim)>>::new();
         let mut anywhere = BTreeMap::<ObjectId, Vec<(usize, &str)>>::new();
@@ -500,10 +554,7 @@ impl PgRootedFetchResolver {
             }
             let key = serde_json::to_vec(root).map_err(|e| V3StoreError::Backend(e.to_string()))?;
             if !roots.contains_key(&key) {
-                roots.insert(
-                    key.clone(),
-                    self.resolve_root(&mut db, space_id, root).await?,
-                );
+                roots.insert(key.clone(), self.resolve_root(db, space_id, root).await?);
             }
             let Some(root) = &roots[&key] else {
                 refused[index] = Some(DeniedCode::InvalidRoot);
@@ -542,7 +593,7 @@ impl PgRootedFetchResolver {
         }
         for (root, claimed) in anywhere {
             let targets: Vec<_> = claimed.iter().map(|(_, target)| *target).collect();
-            let found = rooted_reachable(&mut db, space_id, &root, &targets).await?;
+            let found = rooted_reachable(db, space_id, &root, &targets).await?;
             for (index, target) in claimed {
                 if !found.contains(target) {
                     refused[index] = Some(DeniedCode::NotReachable);
@@ -551,92 +602,60 @@ impl PgRootedFetchResolver {
         }
         for (root, claimed) in paths {
             let (indexes, claimed): (Vec<_>, Vec<_>) = claimed.into_iter().unzip();
-            let found = rooted_reachable_paths(&mut db, space_id, &root, &claimed).await?;
+            let found = rooted_reachable_paths(db, space_id, &root, &claimed).await?;
             for (position, index) in indexes.into_iter().enumerate() {
                 if !found.contains(&position) {
                     refused[index] = Some(DeniedCode::NotReachable);
                 }
             }
         }
+        Ok(())
+    }
+}
 
-        let (file_indexes, files): (Vec<_>, Vec<_>) = claims
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| refused[*index].is_none())
-            .filter_map(|(index, claim)| match claim {
-                FetchClaim::File {
-                    file_id,
-                    preferred_manifest_ids,
-                    ..
-                } => Some((index, (file_id.as_str(), preferred_manifest_ids.as_slice()))),
-                _ => None,
-            })
-            .unzip();
-        let manifests: BTreeMap<_, _> = Self::select_manifests(&mut db, space_id, &files)
-            .await?
-            .into_iter()
-            .map(|(position, manifest)| (file_indexes[position], manifest))
-            .collect();
-        let manifest_ids: Vec<_> = manifests.values().map(|id| id.as_str()).collect();
-        let mut wanted = manifest_ids.clone();
-        wanted.extend(claims.iter().filter_map(|claim| match claim {
-            FetchClaim::Object { object, .. } => Some(object.object_id.as_str()),
-            FetchClaim::AuthorizationSnapshot {
-                authorization_snapshot_id,
-                ..
-            } => Some(authorization_snapshot_id.as_str()),
-            FetchClaim::File { .. } => None,
-        }));
-        let descriptors = super::load_space_descriptors(&mut *db, space_id, &wanted).await?;
-        let chunks = chunks::descriptors(&mut db, space_id, &manifest_ids).await?;
-
-        let mut resolutions = Vec::with_capacity(claims.len());
-        for (index, claim) in claims.iter().enumerate() {
-            if let Some(code) = refused[index] {
-                resolutions.push(ClaimResolution::Denied(code));
-                continue;
-            }
-            let (object_id, kind) = match claim {
-                FetchClaim::Object { object, .. } => (&object.object_id, object.kind),
-                FetchClaim::AuthorizationSnapshot {
-                    authorization_snapshot_id,
-                    ..
-                } => (authorization_snapshot_id, ObjectKind::AuthorizationSnapshot),
-                FetchClaim::File { file_id, .. } => {
-                    let Some(manifest) = manifests.get(&index) else {
-                        resolutions.push(ClaimResolution::Denied(DeniedCode::NoVerifiedManifest));
-                        continue;
-                    };
-                    let manifest_descriptor = descriptors
-                        .get(manifest.as_str())
-                        .cloned()
-                        .ok_or_else(|| V3StoreError::CorruptObject("missing manifest".into()))?;
-                    let chunk_descriptors =
-                        chunks.get(manifest.as_str()).cloned().unwrap_or_default();
-                    let mut descriptors = vec![manifest_descriptor.clone()];
-                    descriptors.extend(chunk_descriptors.iter().cloned());
-                    resolutions.push(ClaimResolution::Available {
-                        descriptors,
-                        file_manifest_selection: Some(FileManifestSelection {
-                            file_id: file_id.clone(),
-                            file_manifest_id: manifest.clone(),
-                            manifest_descriptor,
-                            chunk_descriptors,
-                        }),
-                    });
-                    continue;
-                }
+/// What a claim that is not refused gives: the objects of its file through
+/// `manifest`, or the object it names.
+fn resolution(
+    claim: &FetchClaim,
+    manifest: Option<&FileManifestId>,
+    descriptors: &BTreeMap<String, ObjectDescriptor>,
+    chunks: &BTreeMap<String, Vec<ObjectDescriptor>>,
+) -> V3StoreResult<ClaimResolution> {
+    let (object_id, kind) = match claim {
+        FetchClaim::Object { object, .. } => (&object.object_id, object.kind),
+        FetchClaim::AuthorizationSnapshot {
+            authorization_snapshot_id,
+            ..
+        } => (authorization_snapshot_id, ObjectKind::AuthorizationSnapshot),
+        FetchClaim::File { file_id, .. } => {
+            let Some(manifest) = manifest else {
+                return Ok(ClaimResolution::Denied(DeniedCode::NoVerifiedManifest));
             };
-            resolutions.push(match descriptors.get(object_id.as_str()) {
-                Some(descriptor) if descriptor.kind == kind => ClaimResolution::Available {
-                    descriptors: vec![descriptor.clone()],
-                    file_manifest_selection: None,
-                },
-                _ => ClaimResolution::Denied(DeniedCode::NotAvailable),
+            let manifest_descriptor = descriptors
+                .get(manifest.as_str())
+                .cloned()
+                .ok_or_else(|| V3StoreError::CorruptObject("missing manifest".into()))?;
+            let chunk_descriptors = chunks.get(manifest.as_str()).cloned().unwrap_or_default();
+            let mut descriptors = vec![manifest_descriptor.clone()];
+            descriptors.extend(chunk_descriptors.iter().cloned());
+            return Ok(ClaimResolution::Available {
+                descriptors,
+                file_manifest_selection: Some(FileManifestSelection {
+                    file_id: file_id.clone(),
+                    file_manifest_id: manifest.clone(),
+                    manifest_descriptor,
+                    chunk_descriptors,
+                }),
             });
         }
-        Ok((space_allowed, resolutions))
-    }
+    };
+    Ok(match descriptors.get(object_id.as_str()) {
+        Some(descriptor) if descriptor.kind == kind => ClaimResolution::Available {
+            descriptors: vec![descriptor.clone()],
+            file_manifest_selection: None,
+        },
+        _ => ClaimResolution::Denied(DeniedCode::NotAvailable),
+    })
 }
 
 fn denied(claim: &FetchClaim) -> DeniedCode {

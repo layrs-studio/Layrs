@@ -117,13 +117,108 @@ impl PgCatalogStore {
         } = uploads[0];
         let descriptors: Vec<_> = uploads.iter().map(|u| u.descriptor.clone()).collect();
         let object_ids: Vec<_> = descriptors.iter().map(|d| d.object_id.as_str()).collect();
-        let descriptor_digests = descriptors
+        let mut tx = self.repository.pool().begin().await?;
+        self.repository.lock_cas_budget(&mut tx).await?;
+        super::super::transaction_store::lock_identity(&mut tx, principal, &actor.space_id).await?;
+        sqlx::query("SELECT space_id FROM spaces WHERE space_id=$1 FOR UPDATE")
+            .bind(actor.space_id.as_str())
+            .execute(&mut *tx)
+            .await?;
+
+        let binding = self.verify_capabilities(&mut tx, uploads).await?;
+        let check = AuthorizationCheck {
+            principal: principal.clone(),
+            action: V3Action::CompleteUpload,
+            target: AuthorizationTarget::Space(actor.space_id.clone()),
+            policy_set_id: binding.policy_set_id,
+            authorization_epoch: actor.authorization_epoch,
+        };
+        let checks: Vec<_> = descriptors
             .iter()
-            .map(|d| {
-                Ok(
-                    super::super::capability::digest_json("layrs.sync.v3/descriptor", d)?
-                        .to_string(),
-                )
+            .map(|descriptor| {
+                check.at(AuthorizationTarget::Object {
+                    space_id: actor.space_id.clone(),
+                    object_id: descriptor.object_id.clone(),
+                })
+            })
+            .collect();
+        let authorizer = self.repository.authorizer();
+        for decision in authorizer.authorize_all(&checks).await? {
+            require_allowed(decision)?;
+        }
+
+        for space in [None, Some(&actor.space_id)] {
+            self.repository
+                .check_cas_budget(&mut tx, space, &descriptors)
+                .await?;
+        }
+        let cas = self.repository.cas();
+        let prepared: Vec<_> = stream::iter(&descriptors)
+            .map(|descriptor| cas.verify_existing(descriptor))
+            .buffered(VERIFIED_TOGETHER)
+            .boxed()
+            .try_collect()
+            .await?;
+        for (descriptor, prepared) in descriptors.iter().zip(&prepared) {
+            if prepared.descriptor != *descriptor
+                || prepared.storage_key.is_empty()
+                || prepared.store_id.is_empty()
+                || prepared.store_id != binding.store_id
+            {
+                return Err(V3StoreError::InvalidCapability);
+            }
+        }
+        install_objects(&mut tx, &prepared)
+            .await
+            .map_err(|error| match error {
+                V3StoreError::CorruptObject(_) => V3StoreError::InvalidCapability,
+                error => error,
+            })?;
+
+        let manifests: Vec<_> = descriptors
+            .iter()
+            .filter(|descriptor| descriptor.kind == ObjectKind::FileManifest)
+            .collect();
+        let (manifests, _) =
+            verified_manifests(&self.repository, &actor.space_id, &manifests, &mut 0).await?;
+        let manifests: Vec<_> = manifests.into_iter().collect::<V3StoreResult<_>>()?;
+        insert_manifests(&mut tx, &manifests.iter().collect::<Vec<_>>()).await?;
+
+        let admitted = admit_to_space(&mut tx, &actor.space_id, &object_ids).await?;
+        tx.commit().await?;
+
+        Ok(object_ids
+            .iter()
+            .map(|id| {
+                if admitted.contains(*id) {
+                    CompleteUploadOutcome::Admitted
+                } else {
+                    CompleteUploadOutcome::AlreadyAdmitted
+                }
+            })
+            .collect())
+    }
+
+    /// Locks the plan and the capabilities of `uploads`, and refuses them all
+    /// unless each one is still valid for its object.
+    async fn verify_capabilities(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        uploads: &[&CompleteUploadRequest],
+    ) -> V3StoreResult<PlanBinding> {
+        let actor = &uploads[0].actor;
+        let object_ids: Vec<_> = uploads
+            .iter()
+            .map(|u| u.descriptor.object_id.as_str())
+            .collect();
+        let descriptor_digests = uploads
+            .iter()
+            .map(|u| {
+                Ok(super::super::capability::digest_json(
+                    "layrs.sync.v3/descriptor",
+                    &u.descriptor,
+                )?
+                .to_string())
             })
             .collect::<V3StoreResult<Vec<_>>>()?;
         let token_digests: Vec<_> = uploads
@@ -134,14 +229,6 @@ impl PgCatalogStore {
             .iter()
             .map(|u| i64_from_u64(u.now_unix_seconds))
             .collect::<V3StoreResult<Vec<_>>>()?;
-        let mut tx = self.repository.pool().begin().await?;
-        self.repository.lock_cas_budget(&mut tx).await?;
-        super::super::transaction_store::lock_identity(&mut tx, principal, &actor.space_id).await?;
-        sqlx::query("SELECT space_id FROM spaces WHERE space_id=$1 FOR UPDATE")
-            .bind(actor.space_id.as_str())
-            .execute(&mut *tx)
-            .await?;
-
         let bindings = sqlx::query(
             r#"
             SELECT u.ordinal,
@@ -199,7 +286,7 @@ impl PgCatalogStore {
         .bind(&descriptor_digests)
         .bind(&token_digests)
         .bind(&now)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
         let bound = bindings.iter().map(|row| row.get::<i64, _>("ordinal"));
         if !bound.eq(1..=uploads.len() as i64) {
@@ -229,116 +316,63 @@ impl PgCatalogStore {
                 upload.now_unix_seconds,
             )?;
         }
-
-        let check = AuthorizationCheck {
-            principal: principal.clone(),
-            action: V3Action::CompleteUpload,
-            target: AuthorizationTarget::Space(actor.space_id.clone()),
+        Ok(PlanBinding {
             policy_set_id: ObjectId::parse(bindings[0].get::<String, _>("current_policy_set_id"))
                 .map_err(|_| V3StoreError::InvalidCapability)?,
-            authorization_epoch: actor.authorization_epoch,
-        };
-        let checks: Vec<_> = descriptors
-            .iter()
-            .map(|descriptor| {
-                check.at(AuthorizationTarget::Object {
-                    space_id: actor.space_id.clone(),
-                    object_id: descriptor.object_id.clone(),
-                })
-            })
-            .collect();
-        let authorizer = self.repository.authorizer();
-        for decision in authorizer.authorize_all(&checks).await? {
-            require_allowed(decision)?;
-        }
+            store_id: bindings[0].get("expected_store_id"),
+        })
+    }
+}
 
-        for space in [None, Some(&actor.space_id)] {
-            self.repository
-                .check_cas_budget(&mut tx, space, &descriptors)
-                .await?;
-        }
-        let cas = self.repository.cas();
-        let prepared: Vec<_> = stream::iter(&descriptors)
-            .map(|descriptor| cas.verify_existing(descriptor))
-            .buffered(VERIFIED_TOGETHER)
-            .boxed()
-            .try_collect()
-            .await?;
-        let expected_store: String = bindings[0].get("expected_store_id");
-        for (descriptor, prepared) in descriptors.iter().zip(&prepared) {
-            if prepared.descriptor != *descriptor
-                || prepared.storage_key.is_empty()
-                || prepared.store_id.is_empty()
-                || prepared.store_id != expected_store
-            {
-                return Err(V3StoreError::InvalidCapability);
-            }
-        }
-        install_objects(&mut tx, &prepared)
-            .await
-            .map_err(|error| match error {
-                V3StoreError::CorruptObject(_) => V3StoreError::InvalidCapability,
-                error => error,
-            })?;
+/// What the Space of a plan requires of its uploads.
+struct PlanBinding {
+    policy_set_id: ObjectId,
+    store_id: String,
+}
 
-        let manifests: Vec<_> = descriptors
-            .iter()
-            .filter(|descriptor| descriptor.kind == ObjectKind::FileManifest)
-            .collect();
-        let (manifests, _) =
-            verified_manifests(&self.repository, &actor.space_id, &manifests, &mut 0).await?;
-        let manifests: Vec<_> = manifests.into_iter().collect::<V3StoreResult<_>>()?;
-        insert_manifests(&mut tx, &manifests.iter().collect::<Vec<_>>()).await?;
-
-        let mut admitted: BTreeSet<String> = sqlx::query_scalar(
+/// Makes objects available to `space`. Returns those that were not yet.
+async fn admit_to_space(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    space: &SpaceId,
+    object_ids: &[&str],
+) -> V3StoreResult<BTreeSet<String>> {
+    let mut admitted: BTreeSet<String> = sqlx::query_scalar(
+        r#"
+        INSERT INTO space_object_availability (space_id, object_id, availability_state)
+        SELECT $1, UNNEST($2::TEXT[]), 'available'
+        ON CONFLICT (space_id, object_id) DO NOTHING
+        RETURNING object_id
+        "#,
+    )
+    .bind(space.as_str())
+    .bind(object_ids)
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .collect();
+    if admitted.len() < object_ids.len() {
+        let promoted: Vec<String> = sqlx::query_scalar(
             r#"
-            INSERT INTO space_object_availability (space_id, object_id, availability_state)
-            SELECT $1, UNNEST($2::TEXT[]), 'available'
-            ON CONFLICT (space_id, object_id) DO NOTHING
+            UPDATE space_object_availability SET availability_state='available'
+            WHERE space_id=$1 AND object_id=ANY($2) AND availability_state='leased_orphan'
             RETURNING object_id
             "#,
         )
-        .bind(actor.space_id.as_str())
-        .bind(&object_ids)
-        .fetch_all(&mut *tx)
-        .await?
-        .into_iter()
-        .collect();
-        if admitted.len() < uploads.len() {
-            let promoted: Vec<String> = sqlx::query_scalar(
-                r#"
-                UPDATE space_object_availability SET availability_state='available'
-                WHERE space_id=$1 AND object_id=ANY($2) AND availability_state='leased_orphan'
-                RETURNING object_id
-                "#,
-            )
-            .bind(actor.space_id.as_str())
-            .bind(&object_ids)
-            .fetch_all(&mut *tx)
-            .await?;
-            admitted.extend(promoted);
-            let available: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM space_object_availability WHERE space_id=$1 AND object_id=ANY($2) AND availability_state='available'",
-            )
-            .bind(actor.space_id.as_str())
-            .bind(&object_ids)
-            .fetch_one(&mut *tx)
-            .await?;
-            if available != uploads.len() as i64 {
-                return Err(V3StoreError::InvalidCapability);
-            }
+        .bind(space.as_str())
+        .bind(object_ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        admitted.extend(promoted);
+        let available: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM space_object_availability WHERE space_id=$1 AND object_id=ANY($2) AND availability_state='available'",
+        )
+        .bind(space.as_str())
+        .bind(object_ids)
+        .fetch_one(&mut **tx)
+        .await?;
+        if available != object_ids.len() as i64 {
+            return Err(V3StoreError::InvalidCapability);
         }
-        tx.commit().await?;
-
-        Ok(object_ids
-            .iter()
-            .map(|id| {
-                if admitted.contains(*id) {
-                    CompleteUploadOutcome::Admitted
-                } else {
-                    CompleteUploadOutcome::AlreadyAdmitted
-                }
-            })
-            .collect())
     }
+    Ok(admitted)
 }
