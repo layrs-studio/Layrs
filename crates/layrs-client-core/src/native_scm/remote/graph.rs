@@ -359,7 +359,8 @@ impl GraphObjects {
     fn check_room(&self) -> RemoteResult<()> {
         if self.objects.len() + self.chunks.len() >= MAX_OBJECTS {
             return Err(NativeRemoteError::Invalid(
-                "this history has more than 100000 objects, the most a transfer carries",
+                "this history has more than 100000 objects, the most a transfer carries: publish \
+                 it in parts, or take some of its paths with `layrs remote clone-partial`",
             ));
         }
         Ok(())
@@ -381,7 +382,8 @@ impl GraphObjects {
             .checked_add(encode(&object)?.1.len())
             .filter(|bytes| *bytes <= MAX_TOTAL)
             .ok_or(NativeRemoteError::Invalid(
-                "closure metadata exceeds limits",
+                "the folders of this history take more than 256 MiB, the most a transfer carries: \
+                 publish it in parts, or take some of its paths with `layrs remote clone-partial`",
             ))?;
         if let CanonicalObject::Step(step) = &object {
             self.steps.insert(step.id().clone(), step.clone());

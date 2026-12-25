@@ -139,9 +139,10 @@ fn closure_and_materialization_limits_fail_before_unbounded_allocation() {
         .unwrap();
     assert_eq!(graph.file_bytes(manifest.file_id()).unwrap(), b"content");
     graph.metadata_bytes = MAX_TOTAL;
-    assert!(graph
+    let full = graph
         .insert(CanonicalObject::Tree(Tree::new(vec![]).unwrap()))
-        .is_err());
+        .unwrap_err();
+    assert!(full.to_string().contains("clone-partial"), "{full}");
     let mut graph = GraphObjects::default();
     let mut tree = Tree::new(vec![]).unwrap();
     graph.insert(CanonicalObject::Tree(tree.clone())).unwrap();
