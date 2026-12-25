@@ -132,13 +132,14 @@ fn glob(pattern: &str, value: &str) -> bool {
     let v: Vec<_> = value.chars().collect();
     let (mut i, mut j, mut star, mut retry) = (0, 0, None, 0);
     while j < v.len() {
-        if i < p.len() && (p[i] == '?' || p[i] == v[j]) {
-            i += 1;
-            j += 1;
-        } else if i < p.len() && p[i] == '*' {
+        // The star first: a name may hold one.
+        if i < p.len() && p[i] == '*' {
             star = Some(i);
             i += 1;
             retry = j;
+        } else if i < p.len() && (p[i] == '?' || p[i] == v[j]) {
+            i += 1;
+            j += 1;
         } else if let Some(s) = star {
             retry += 1;
             j = retry;
@@ -164,6 +165,7 @@ mod tests {
         for p in [
             "a/node_modules/x",
             "x.tmp",
+            "*x.tmp",
             "root-only/a",
             "logs/cache1.bin",
             "logs/a/b/cache2.bin",
