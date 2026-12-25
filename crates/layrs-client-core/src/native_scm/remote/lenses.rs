@@ -3,9 +3,11 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use layrs_lens_sdk::{sha256_digest, LensManifest, LensPin};
+use layrs_store_local::scm_v1::durable_file;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+const CACHE: &str = "native-lenses.json";
 const MAX_LENSES: usize = 32;
 const MAX_MODULE: usize = 2 * 1024 * 1024;
 
@@ -67,15 +69,12 @@ struct RemotePacketFile {
     bytes_base64: String,
 }
 
-fn cache_path(root: &Path) -> PathBuf {
-    root.join("native-lenses.json")
-}
-fn module_path(root: &Path, digest: &str) -> RemoteResult<PathBuf> {
+fn module_name(digest: &str) -> RemoteResult<String> {
     let suffix = digest
         .strip_prefix("sha256:")
         .filter(|suffix| suffix.len() == 64 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or(NativeRemoteError::Invalid("invalid Lens module digest"))?;
-    Ok(root.join(format!("native-lens-{suffix}.wasm")))
+    Ok(format!("native-lens-{suffix}.wasm"))
 }
 
 fn verify_manifest(
@@ -119,7 +118,7 @@ fn verify_manifest_identity(manifest: &LensManifest, pin: &LensPin) -> RemoteRes
 }
 
 pub(crate) fn read_cache(workspace: &NativeWorkspace) -> RemoteResult<Option<ProjectLensCache>> {
-    let path = cache_path(workspace.store_root());
+    let path = workspace.store_root().join(CACHE);
     if !path.try_exists()? {
         return Ok(None);
     }
@@ -158,43 +157,27 @@ pub(crate) fn read_cache(workspace: &NativeWorkspace) -> RemoteResult<Option<Pro
 }
 
 pub(crate) fn read_module(root: &Path, digest: &str) -> RemoteResult<Vec<u8>> {
-    let bytes = bounded_file(&module_path(root, digest)?, MAX_MODULE as u64)?;
+    let bytes = bounded_file(&root.join(module_name(digest)?), MAX_MODULE as u64)?;
     layrs_weave::wasm_host::validate_guest_module(&bytes, digest)
         .map_err(|_| NativeRemoteError::Invalid("cached Lens module failed validation"))?;
     Ok(bytes)
 }
 
 fn store_module(root: &Path, digest: &str, bytes: &[u8]) -> RemoteResult<()> {
-    let path = module_path(root, digest)?;
-    if path.try_exists()? && read_module(root, digest).is_ok() {
+    let name = module_name(digest)?;
+    if root.join(&name).try_exists()? && read_module(root, digest).is_ok() {
         return Ok(());
     }
-    let temp = root.join(format!("native-lens-{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    layrs_store_local::rename(&temp, &path)?;
-    Ok(())
+    Ok(durable_file::replace(root, &name, bytes)?)
 }
 
 fn store_cache(workspace: &NativeWorkspace, cache: &ProjectLensCache) -> RemoteResult<()> {
-    let root = workspace.store_root();
-    let temp = root.join(format!("native-lenses-{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temp)?;
-    file.write_all(&serde_jcs::to_vec(cache)?)?;
-    file.sync_all()?;
-    drop(file);
-    layrs_store_local::rename(&temp, &cache_path(root))?;
-    #[cfg(unix)]
-    File::open(root)?.sync_all()?;
-    Ok(())
+    let bytes = serde_jcs::to_vec(cache)?;
+    Ok(durable_file::replace(
+        workspace.store_root(),
+        CACHE,
+        &bytes,
+    )?)
 }
 
 impl NativeRemote {
@@ -355,6 +338,6 @@ mod tests {
             .sync_project_lenses(&workspace)
             .unwrap_err();
         assert!(error.to_string().contains("needs a newer Layrs"), "{error}");
-        assert!(!cache_path(workspace.store_root()).exists());
+        assert!(!workspace.store_root().join(CACHE).exists());
     }
 }

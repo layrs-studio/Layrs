@@ -8,7 +8,7 @@ use std::path::Path;
 /// Replaces `name` in `directory`, durably, with a new file renamed over it:
 /// whatever the entry was (a link included), it is replaced, never written
 /// through.
-pub(super) fn replace(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub fn replace(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let staged = directory.join(format!(".{name}.{}", staging_name()));
     let mut file = create_new_file_no_follow(&staged)?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());

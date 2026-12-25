@@ -1,6 +1,7 @@
 //! What a Store keeps of its Space on a server: the last state it observed there
 //! and the request whose outcome it does not know yet.
 use super::*;
+use layrs_store_local::scm_v1::durable_file;
 
 const FILE: &str = "native-remote.json";
 
@@ -115,11 +116,8 @@ pub(super) fn remote_lock(workspace: &NativeWorkspace) -> RemoteResult<File> {
 }
 
 pub(super) fn save_binding(workspace: &NativeWorkspace, binding: &Binding) -> RemoteResult<()> {
-    let written = write_beside(workspace, binding)?;
-    layrs_store_local::rename(&written, &binding_path(workspace))?;
-    #[cfg(unix)]
-    File::open(workspace.store_root())?.sync_all()?;
-    Ok(())
+    let bytes = serde_json::to_vec(binding)?;
+    Ok(durable_file::replace(workspace.store_root(), FILE, &bytes)?)
 }
 
 /// Saves the first binding of a Store, and refuses when it has one already.
@@ -127,21 +125,11 @@ pub(super) fn save_first_binding(
     workspace: &NativeWorkspace,
     binding: &Binding,
 ) -> RemoteResult<()> {
-    let written = write_beside(workspace, binding)?;
-    let linked = std::fs::hard_link(&written, binding_path(workspace));
-    let _ = std::fs::remove_file(&written);
+    let staged = format!("native-remote-{}.tmp", uuid::Uuid::new_v4());
+    let bytes = serde_json::to_vec(binding)?;
+    durable_file::replace(workspace.store_root(), &staged, &bytes)?;
+    let staged = workspace.store_root().join(staged);
+    let linked = std::fs::hard_link(&staged, binding_path(workspace));
+    let _ = std::fs::remove_file(&staged);
     Ok(linked?)
-}
-
-fn write_beside(workspace: &NativeWorkspace, binding: &Binding) -> RemoteResult<PathBuf> {
-    let path = workspace
-        .store_root()
-        .join(format!("native-remote-{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&path)?;
-    file.write_all(&serde_json::to_vec(binding)?)?;
-    file.sync_all()?;
-    Ok(path)
 }

@@ -1,8 +1,9 @@
 //! Bounded administrative intent journal. Its caller holds the remote lock.
+use layrs_store_local::scm_v1::durable_file;
 use std::{
     fs,
     fs::OpenOptions,
-    io::{self, Read, Write},
+    io::{self, Read},
     path::Path,
 };
 
@@ -89,24 +90,9 @@ pub(super) fn write(path: &Path, bytes: &[u8], limit: u64) -> io::Result<()> {
         return Err(denied());
     }
     check(path)?;
-    let parent = path.parent().ok_or_else(denied)?;
-    let staging = parent.join(format!("native-policy-{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        no_follow(&mut options);
-        let mut file = options.open(&staging)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        check(path)?;
-        layrs_store_local::rename(&staging, path)?;
-        sync_parent(path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&staging);
-    }
-    result
+    let folder = path.parent().ok_or_else(denied)?;
+    let name = path.file_name().and_then(|name| name.to_str());
+    durable_file::replace(folder, name.ok_or_else(denied)?, bytes)
 }
 pub(super) fn remove(path: &Path) -> io::Result<()> {
     check(path)?;

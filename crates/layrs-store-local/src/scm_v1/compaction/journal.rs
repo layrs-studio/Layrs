@@ -4,12 +4,12 @@ use crate::{
         create_dir_all_durable, create_new_file_no_follow, open_read_no_follow,
         reject_reparse_components, sync_directory,
     },
-    scm_v1::NativeStoreLayout,
+    scm_v1::{NativeStoreLayout, durable_file},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -94,16 +94,13 @@ fn write_new(path: &Path, bytes: &[u8]) -> CompactionResult<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
     }
-    let parent = path.parent().ok_or("journal parent")?;
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let staged = parent.join(format!(".record-{nonce:032x}.tmp"));
-    let mut file = create_new_file_no_follow(&staged)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    super::super::format::atomic_replace(&staged, path)?;
-    sync_directory(parent)?;
-    Ok(())
+    let folder = path.parent().ok_or("journal parent")?;
+    let name = path.file_name().and_then(|name| name.to_str());
+    Ok(durable_file::replace(
+        folder,
+        name.ok_or("journal name")?,
+        bytes,
+    )?)
 }
 fn read_bytes(path: &Path) -> CompactionResult<Vec<u8>> {
     reject_reparse_components(path)?;
