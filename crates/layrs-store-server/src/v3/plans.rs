@@ -431,29 +431,7 @@ impl<'a> FetchPlanBuilder<'a> {
             });
         }
 
-        let mut seen = BTreeSet::new();
-        for claim in &claims {
-            let canonical = serde_json::to_vec(claim)
-                .map_err(|error| V3StoreError::Backend(error.to_string()))?;
-            if !seen.insert(canonical) {
-                return Err(V3StoreError::DuplicateRequestObject);
-            }
-            if let FetchClaim::File {
-                preferred_manifest_ids,
-                ..
-            } = claim
-            {
-                if preferred_manifest_ids.len() > 128
-                    || preferred_manifest_ids
-                        .windows(2)
-                        .any(|pair| pair[0] >= pair[1])
-                {
-                    return Err(V3StoreError::InvalidDescriptor(
-                        "preferred manifests are not canonical".into(),
-                    ));
-                }
-            }
-        }
+        check_claims(&claims)?;
         let claims_digest = digest_json("layrs.sync.v3/fetch-claims", &claims)?;
         let start = match page_cursor {
             Some(cursor) => {
@@ -504,61 +482,22 @@ impl<'a> FetchPlanBuilder<'a> {
                 }
                 break;
             }
-
             match resolution {
                 ClaimResolution::Denied(code) => denied_claims.push(DeniedClaim {
                     claim: claim.clone(),
                     code,
                 }),
                 ClaimResolution::Available {
-                    mut descriptors,
+                    descriptors,
                     file_manifest_selection,
                 } => {
-                    descriptors.sort();
-                    if descriptors.windows(2).any(|pair| {
-                        pair[0].kind == pair[1].kind && pair[0].object_id == pair[1].object_id
-                    }) {
-                        return Err(V3StoreError::DuplicateRequestObject);
-                    }
-                    if descriptors.is_empty() {
-                        return Err(V3StoreError::InvalidDescriptor(
-                            "authorized claim has no descriptors".into(),
-                        ));
-                    }
-                    if let Some(selection) = file_manifest_selection {
-                        file_manifest_selections.push(selection);
-                    }
-                    let claim_digest = digest_json("layrs.sync.v3/fetch-claim", claim)?;
-                    for (descriptor_index, descriptor) in descriptors.into_iter().enumerate() {
-                        let range = ByteRange::full(descriptor.encoded_byte_len)?;
-                        let resume_token = format!(
-                            "resume:{}:{claim_index}:{descriptor_index}",
-                            context.actor.plan_id.as_str()
-                        );
-                        let token = self.capabilities.issue_download(
-                            context.actor.clone(),
-                            descriptor.clone(),
-                            claim_digest.clone(),
-                            range,
-                            resume_token.clone(),
-                            context.expires_at_unix_seconds,
-                        )?;
-                        download_capabilities.push(DownloadCapability {
-                            actor: context.actor.clone(),
-                            claim: claim.clone(),
-                            claim_digest: claim_digest.clone(),
-                            descriptor,
-                            method: "GET",
-                            download_url: format!(
-                                "{}/v3/transfers/downloads",
-                                context.transfer_base_url.as_str()
-                            ),
-                            token,
-                            resume_token,
-                            range,
-                            expires_at_unix_seconds: context.expires_at_unix_seconds,
-                        });
-                    }
+                    download_capabilities.extend(self.downloads(
+                        context,
+                        claim_index,
+                        claim,
+                        descriptors,
+                    )?);
+                    file_manifest_selections.extend(file_manifest_selection);
                 }
             }
             next_index = claim_index + 1;
@@ -583,4 +522,80 @@ impl<'a> FetchPlanBuilder<'a> {
             has_more,
         })
     }
+
+    fn downloads(
+        &self,
+        context: &PlanContext,
+        claim_index: usize,
+        claim: &FetchClaim,
+        mut descriptors: Vec<ObjectDescriptor>,
+    ) -> V3StoreResult<Vec<DownloadCapability>> {
+        descriptors.sort();
+        if (descriptors.windows(2))
+            .any(|pair| pair[0].kind == pair[1].kind && pair[0].object_id == pair[1].object_id)
+        {
+            return Err(V3StoreError::DuplicateRequestObject);
+        }
+        if descriptors.is_empty() {
+            return Err(V3StoreError::InvalidDescriptor(
+                "authorized claim has no descriptors".into(),
+            ));
+        }
+        let actor = &context.actor;
+        let expires_at_unix_seconds = context.expires_at_unix_seconds;
+        let claim_digest = digest_json("layrs.sync.v3/fetch-claim", claim)?;
+        let download_url = format!(
+            "{}/v3/transfers/downloads",
+            context.transfer_base_url.as_str()
+        );
+        let mut downloads = Vec::with_capacity(descriptors.len());
+        for (index, descriptor) in descriptors.into_iter().enumerate() {
+            let range = ByteRange::full(descriptor.encoded_byte_len)?;
+            let resume_token = format!("resume:{}:{claim_index}:{index}", actor.plan_id.as_str());
+            let token = self.capabilities.issue_download(
+                actor.clone(),
+                descriptor.clone(),
+                claim_digest.clone(),
+                range,
+                resume_token.clone(),
+                expires_at_unix_seconds,
+            )?;
+            downloads.push(DownloadCapability {
+                actor: actor.clone(),
+                claim: claim.clone(),
+                claim_digest: claim_digest.clone(),
+                descriptor,
+                method: "GET",
+                download_url: download_url.clone(),
+                token,
+                resume_token,
+                range,
+                expires_at_unix_seconds,
+            });
+        }
+        Ok(downloads)
+    }
+}
+
+fn check_claims(claims: &[FetchClaim]) -> V3StoreResult<()> {
+    let mut seen = BTreeSet::new();
+    for claim in claims {
+        let canonical =
+            serde_json::to_vec(claim).map_err(|error| V3StoreError::Backend(error.to_string()))?;
+        if !seen.insert(canonical) {
+            return Err(V3StoreError::DuplicateRequestObject);
+        }
+        if let FetchClaim::File {
+            preferred_manifest_ids: ids,
+            ..
+        } = claim
+        {
+            if ids.len() > 128 || ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(V3StoreError::InvalidDescriptor(
+                    "preferred manifests are not canonical".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }

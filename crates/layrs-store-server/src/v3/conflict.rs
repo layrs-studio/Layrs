@@ -430,6 +430,27 @@ impl ConflictObject {
         if self.schema_version != "layrs.scm.conflict.v1" {
             return Err("unsupported ConflictObject schemaVersion".into());
         }
+        self.validate_kind()?;
+        let names = self.names()?;
+        self.validate_terms(&names)?;
+        self.validate_lens()?;
+        self.validate_placement_resolutions(&names)?;
+        self.validate_blocks(&names)?;
+        self.validate_origins()?;
+        let resolved = !self.placement_resolutions.is_empty()
+            || self.blocks.iter().any(|block| block.resolution.is_some());
+        match (self.resolution_state, resolved) {
+            (ResolutionState::Unresolved, true) => {
+                Err("unresolved ConflictObject contains a resolution".into())
+            }
+            (ResolutionState::Partial, false) => {
+                Err("partial ConflictObject contains no resolution".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn validate_kind(&self) -> Result<(), String> {
         match (self.kind, self.custom_kind.as_deref()) {
             (ConflictKind::Custom, Some(value)) => identifier(value, 128, "customKind")?,
             (ConflictKind::Custom, None) => {
@@ -438,41 +459,33 @@ impl ConflictObject {
             (_, Some(_)) => return Err("customKind is forbidden for non-custom conflict".into()),
             (_, None) => {}
         }
+        Ok(())
+    }
 
+    fn names(&self) -> Result<Names<'_>, String> {
         bounded(&self.placements, 1, 4_096, "placements")?;
-        sorted_by(
-            &self.placements,
-            |value| value.placement_id.as_str(),
-            "placements",
-        )?;
-        let placement_ids = self
-            .placements
-            .iter()
-            .map(|value| value.placement_id.as_str())
-            .collect::<BTreeSet<_>>();
-
+        sorted_by(&self.placements, |v| v.placement_id.as_str(), "placements")?;
         bounded(&self.bases, 0, 64, "bases")?;
-        sorted_by(&self.bases, |value| value.term_id.as_str(), "bases")?;
+        sorted_by(&self.bases, |v| v.term_id.as_str(), "bases")?;
         bounded(&self.sides, 2, 64, "sides")?;
-        sorted_by(&self.sides, |value| value.term_id.as_str(), "sides")?;
-
-        let base_ids = self
-            .bases
-            .iter()
-            .map(|value| value.term_id.as_str())
-            .collect::<BTreeSet<_>>();
-        let side_ids = self
-            .sides
-            .iter()
-            .map(|value| value.term_id.as_str())
-            .collect::<BTreeSet<_>>();
-        if !base_ids.is_disjoint(&side_ids) {
+        sorted_by(&self.sides, |v| v.term_id.as_str(), "sides")?;
+        let placements = self.placements.iter().map(|v| v.placement_id.as_str());
+        let bases: BTreeSet<_> = self.bases.iter().map(|v| v.term_id.as_str()).collect();
+        let sides: BTreeSet<_> = self.sides.iter().map(|v| v.term_id.as_str()).collect();
+        if !bases.is_disjoint(&sides) {
             return Err("a termId occurs in both bases and sides".into());
         }
-        let term_ids = base_ids.union(&side_ids).copied().collect::<BTreeSet<_>>();
+        Ok(Names {
+            placements: placements.collect(),
+            terms: bases.union(&sides).copied().collect(),
+            bases,
+            sides,
+        })
+    }
 
+    fn validate_terms(&self, names: &Names<'_>) -> Result<(), String> {
         for base in &self.bases {
-            validate_values(&base.values, &placement_ids, "bases.values")?;
+            validate_values(&base.values, &names.placements, "bases.values")?;
             if let BaseProvenance::Virtual {
                 source_step_ids,
                 algorithm,
@@ -495,9 +508,12 @@ impl ConflictObject {
             }
         }
         for side in &self.sides {
-            validate_values(&side.values, &placement_ids, "sides.values")?;
+            validate_values(&side.values, &names.placements, "sides.values")?;
         }
+        Ok(())
+    }
 
+    fn validate_lens(&self) -> Result<(), String> {
         match (&self.lens_pin, &self.lens_implementation_digest) {
             (None, None) => {}
             (Some(pin), Some(digest)) => {
@@ -514,7 +530,10 @@ impl ConflictObject {
                 );
             }
         }
+        Ok(())
+    }
 
+    fn validate_placement_resolutions(&self, names: &Names<'_>) -> Result<(), String> {
         bounded(
             &self.placement_resolutions,
             0,
@@ -527,20 +546,17 @@ impl ConflictObject {
             "placementResolutions",
         )?;
         for resolution in &self.placement_resolutions {
-            if !placement_ids.contains(resolution.placement_id.as_str()) {
+            if !names.placements.contains(resolution.placement_id.as_str()) {
                 return Err("placement resolution references an unknown placementId".into());
             }
-            validate_resolution(&resolution.resolution, &term_ids, "placementResolutions")?;
+            validate_resolution(&resolution.resolution, &names.terms, "placementResolutions")?;
         }
+        Ok(())
+    }
 
+    fn validate_blocks(&self, names: &Names<'_>) -> Result<(), String> {
         bounded(&self.blocks, 0, 100_000, "blocks")?;
         sorted_by(&self.blocks, |value| value.block_id.as_str(), "blocks")?;
-        let block_ids = self
-            .blocks
-            .iter()
-            .map(|value| value.block_id.as_str())
-            .collect::<BTreeSet<_>>();
-        let mut resolved_blocks = 0_usize;
         for block in &self.blocks {
             bounded(&block.base_values, 0, 64, "blocks.baseValues")?;
             sorted_by(
@@ -548,30 +564,31 @@ impl ConflictObject {
                 |value| value.term_id.as_str(),
                 "blocks.baseValues",
             )?;
-            validate_block_values(&block.base_values, &base_ids, "blocks.baseValues")?;
+            validate_block_values(&block.base_values, &names.bases, "blocks.baseValues")?;
             bounded(&block.side_values, 2, 64, "blocks.sideValues")?;
             sorted_by(
                 &block.side_values,
                 |value| value.term_id.as_str(),
                 "blocks.sideValues",
             )?;
-            validate_block_values(&block.side_values, &side_ids, "blocks.sideValues")?;
+            validate_block_values(&block.side_values, &names.sides, "blocks.sideValues")?;
             bounded(&block.supported_methods, 1, 4, "blocks.supportedMethods")?;
             sorted_by(
                 &block.supported_methods,
                 |method| method.as_str(),
                 "blocks.supportedMethods",
             )?;
-            validate_anchor(&block.occurrence_anchor, &placement_ids, &term_ids)?;
+            validate_anchor(&block.occurrence_anchor, &names.placements, &names.terms)?;
             if let Some(resolution) = &block.resolution {
-                resolved_blocks += 1;
                 if !block.supported_methods.contains(&resolution.method) {
                     return Err("block resolution method is not supported".into());
                 }
-                validate_resolution(resolution, &term_ids, "blocks.resolution")?;
+                validate_resolution(resolution, &names.terms, "blocks.resolution")?;
             }
         }
 
+        let blocks = self.blocks.iter().map(|block| block.block_id.as_str());
+        let block_ids: BTreeSet<_> = blocks.collect();
         bounded(&self.segments, 0, 200_000, "segments")?;
         for segment in &self.segments {
             if let Segment::Block { block_id } = segment {
@@ -580,51 +597,39 @@ impl ConflictObject {
                 }
             }
         }
+        Ok(())
+    }
 
+    fn validate_origins(&self) -> Result<(), String> {
         bounded(&self.origin_step_ids, 1, 128, "originStepIds")?;
         sorted_by(&self.origin_step_ids, StepId::as_str, "originStepIds")?;
-        let origins = self
-            .origin_step_ids
-            .iter()
-            .map(StepId::as_str)
-            .collect::<BTreeSet<_>>();
-        for side in &self.sides {
-            if !origins.contains(side.provenance.step_id.as_str()) {
-                return Err("side provenance stepId is absent from originStepIds".into());
-            }
+        let origins: BTreeSet<_> = self.origin_step_ids.iter().collect();
+        if (self.sides.iter()).any(|side| !origins.contains(&side.provenance.step_id)) {
+            return Err("side provenance stepId is absent from originStepIds".into());
         }
         for base in &self.bases {
             match &base.provenance {
-                BaseProvenance::Step { step_id } => {
-                    if !origins.contains(step_id.as_str()) {
-                        return Err("base provenance stepId is absent from originStepIds".into());
-                    }
+                BaseProvenance::Step { step_id } if !origins.contains(step_id) => {
+                    return Err("base provenance stepId is absent from originStepIds".into());
                 }
                 BaseProvenance::Virtual {
                     source_step_ids, ..
-                } => {
-                    if source_step_ids
-                        .iter()
-                        .any(|step_id| !origins.contains(step_id.as_str()))
-                    {
-                        return Err("virtual base sourceStepId is absent from originStepIds".into());
-                    }
+                } if !source_step_ids.iter().all(|id| origins.contains(id)) => {
+                    return Err("virtual base sourceStepId is absent from originStepIds".into());
                 }
+                _ => {}
             }
-        }
-
-        let has_resolution = !self.placement_resolutions.is_empty() || resolved_blocks > 0;
-        match (self.resolution_state, has_resolution) {
-            (ResolutionState::Unresolved, true) => {
-                return Err("unresolved ConflictObject contains a resolution".into());
-            }
-            (ResolutionState::Partial, false) => {
-                return Err("partial ConflictObject contains no resolution".into());
-            }
-            _ => {}
         }
         Ok(())
     }
+}
+
+/// The ids that the parts of a conflict refer to.
+struct Names<'a> {
+    placements: BTreeSet<&'a str>,
+    bases: BTreeSet<&'a str>,
+    sides: BTreeSet<&'a str>,
+    terms: BTreeSet<&'a str>,
 }
 
 pub(crate) fn verify_conflict_object(
