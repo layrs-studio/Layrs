@@ -80,8 +80,8 @@ impl NativeWorkspace {
         if current.status() == WorktreeStatus::Conflicted {
             // A conflicted Layer has no writable projection of its result Tree.
             // Restoring is safe only while the retained old projection is exact.
-            let (_, snapshot) =
-                self.capture_projection_streaming(&initial, restore_projection::limits())?;
+            let snapshot =
+                self.capture_projection_streaming(&initial, SnapshotLimits::streaming())?;
             if current.materialized_tree_id() != Some(snapshot.root_tree_id()) {
                 return Err(NativeClientError::InvalidState(
                     "capture or preserve local edits before restoring a conflicted Worktree",
@@ -220,16 +220,16 @@ impl NativeWorkspace {
     /// performs a full Weave) when the target moved since `expected_head`,
     /// or when `step` does not descend from it.
     ///
-    /// The folder is not captured first (council s10, Q2: git's merge): its
-    /// working changes are neither recorded nor touched. Every path the
-    /// merge writes must still hold its base content, which the materializer
+    /// Like git's merge, the folder is not captured first: its working changes
+    /// are neither recorded nor touched. Every path the merge writes must
+    /// still hold its base content, which the materializer
     /// proves right before replacing it; one that does not refuses the merge
     /// before anything is written.
     ///
     /// Another Store write between the read and the commit (a capture in
     /// another Room, say) makes the batch stale: it refuses at validation,
     /// before any file is written, and the fast-forward is prepared again
-    /// from the new state (council s21 r1).
+    /// from the new state.
     pub fn fast_forward_layer(
         &self,
         target: &LayerId,
@@ -289,8 +289,8 @@ impl NativeWorkspace {
     ) -> Result<bool> {
         // The state and the Step's admission, in one session.
         let span = layrs_store_local::perf::span("ff.state");
-        // From here to the batch, every read uses one held session (council
-        // s4, Q2), released before the materialization writes.
+        // From here to the batch, every read uses one held session, released
+        // before the materialization writes.
         let session = HeldSessionGuard::hold(self)?;
         let source = {
             let store = self.session_store()?;
@@ -481,12 +481,11 @@ impl NativeWorkspace {
         step: &StepId,
         selected: Option<&BTreeSet<String>>,
     ) -> Result<Vec<CheckoutEntry>> {
-        // Content is read from a verified copy: one readable pack suffices
-        // (council s17, B1a).
+        // Content is read from a verified copy: one readable pack suffices.
         let reader = NativeScmReader::new(store)?.with_positive_evidence();
         if !reader.object_admitted_to_space(&StoreObjectId::Step(step.clone()), space)? {
             // Beside an unreadable pack it may be there, unreadable: never
-            // "not admitted" then (council s18 r3).
+            // "not admitted" then.
             return Err(
                 self.explain_unreadable(NativeClientError::Missing("Step admitted to this Space"))
             );

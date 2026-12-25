@@ -111,7 +111,8 @@ impl NativeWorkspace {
             None
         };
         if active {
-            let (_, captured) = self.capture_projection(source, SnapshotLimits::default())?;
+            let captured =
+                self.capture_projection_streaming(source, SnapshotLimits::streaming())?;
             if worktree.materialized_tree_id() != Some(captured.root_tree_id()) {
                 return Err(NativeClientError::StaleCapture);
             }
@@ -173,8 +174,7 @@ impl NativeWorkspace {
         let mut canonical = preview.canonical_objects()?;
         canonical.push(CanonicalObject::RepositoryView(view.clone()));
         // Only new objects, and no second form of a File the Space already
-        // holds: a resolution taking one side rebuilds that side's File
-        // (council s16 r3).
+        // holds: a resolution taking one side rebuilds that side's File.
         let canonical = prepare::new_objects(&reader, source.space.id(), canonical)?.in_one_form();
         let admissions = prepare::admissions(source.space.id(), &canonical);
         let batch = WriteBatch::new(

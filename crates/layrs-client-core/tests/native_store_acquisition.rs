@@ -1,6 +1,6 @@
 mod worktree_support;
 use layrs_client_core::native_scm::*;
-use layrs_core::scm::{OperationId, StepId};
+use layrs_core::scm::{OperationId, RepoPath, StepId};
 use layrs_store::scm::{ScmReader, ScmRepository, StoreError, StoreObjectId};
 use layrs_store_local::scm_v1::{
     NativeScmReader, NativeScmRepository, RepositoryFaultInjector, RepositoryFaultPoint,
@@ -79,14 +79,18 @@ fn held_acceptance_worker() {
         .client()
         .capture_base(workspace.worktree_id())
         .unwrap();
-    // In-memory snapshot keeps every Chunk in the batch so the real repository
-    // writer, with its AfterAllCas seam, performs the complete acceptance.
-    let (_, snapshot) = capture_checkout(
-        &root,
-        Some(state.worktree.filesystem_identity()),
-        SnapshotLimits::default(),
-    )
-    .unwrap();
+    // An in-memory snapshot keeps every Chunk in the batch, so the real
+    // repository writer, with its AfterAllCas seam, performs the complete
+    // acceptance. A checkout capture spools them outside the batch.
+    let mut folder = SnapshotBuilder::new(SnapshotLimits::default());
+    folder
+        .add_file(
+            RepoPath::parse("same.txt").unwrap(),
+            &fs::read(root.join("same.txt")).unwrap(),
+            false,
+        )
+        .unwrap();
+    let snapshot = folder.finish().unwrap();
     let CapturePlan::Change(change) = workspace
         .client()
         .prepare_capture(&base, snapshot, MutationStamp::fresh().unwrap())

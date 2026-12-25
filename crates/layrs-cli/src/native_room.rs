@@ -1400,7 +1400,7 @@ fn verify_all(
                 drop(session);
                 workspace.capture_verifying_all(reason)
             } else {
-                workspace.capture_before_deletion_in(reason, session, state)
+                workspace.capture_before_deletion(reason, session, state)
             }
             .map_err(error)?;
             // What the capture kept out is listed by the drop, once the

@@ -7,16 +7,8 @@ use layrs_store_local::scm_v1::checkout::{CheckoutProjectionContent, CheckoutPro
 use layrs_store_local::scm_v1::materialize::StageContent;
 use std::collections::BTreeMap;
 
-pub(super) fn limits() -> SnapshotLimits {
-    SnapshotLimits {
-        max_entries: layrs_core::scm::MAX_CHECKOUT_ENTRIES,
-        max_depth: 128,
-        max_file_bytes: usize::MAX,
-        max_total_bytes: usize::MAX,
-    }
-}
 pub(super) fn snapshot(entries: &[CheckoutProjectionEntry]) -> Result<PreparedSnapshot> {
-    let mut builder = SnapshotBuilder::new(limits());
+    let mut builder = SnapshotBuilder::new(SnapshotLimits::streaming());
     for entry in entries {
         let path = RepoPath::parse(&entry.path)?;
         match &entry.content {

@@ -4,8 +4,8 @@ pub use layrs_core::scm::{NativeDiffLine, NativeFileChange};
 use layrs_store::scm::ScmReader;
 use layrs_store_local::scm_v1::{
     checkout::{
-        CheckoutContent, CheckoutEntry, CheckoutLimits, CheckoutProjectionContent,
-        CheckoutProjectionEntry, CheckoutReader,
+        CheckoutContent, CheckoutEntry, CheckoutProjectionContent, CheckoutProjectionEntry,
+        CheckoutReader,
     },
     NativeScmReader,
 };
@@ -67,11 +67,10 @@ impl NativeWorkspace {
 
     /// Everything `layrs status` reports, reading the Store in one session
     /// before the folder scan: whether a repair is pending, else whether the
-    /// folder changed, and the Workspace state. An observation as of that
-    /// session (council s7, Q3): the base is not read again after the scan,
-    /// as git status does not; a status racing a merge may report what the
-    /// merge was writing. Nothing may act on it: every write checks its own
-    /// base, and `is_dirty` still rechecks.
+    /// folder changed, and the Workspace state. Like git, it does not read the
+    /// base again after the scan, so a status racing a merge may report what
+    /// the merge was writing. Nothing may act on it: every write checks its
+    /// own base, and so does `is_dirty`.
     pub fn status_report(&self, trust_index: bool) -> Result<StatusReport> {
         let store = self.open_store()?;
         let state = self.state_with(&store)?;
@@ -102,8 +101,7 @@ impl NativeWorkspace {
                         state,
                     });
                 }
-                // The status view (council s20): bound to the base Step, or
-                // to its root Tree when the Step was not recorded.
+                // A view without a Step is bound to its root Tree.
                 let step = base_step(&state)?;
                 let bound = match view.step() {
                     Some(bound) => bound == step.as_str(),
@@ -221,10 +219,10 @@ impl NativeWorkspace {
         )
     }
 
-    /// The Worktree's change index (`loaded`) with its bound projection supplied
-    /// (council s3, D1), the base Step's root Tree, and whether the index is
-    /// bound to the base projection; `None` when the index is not trusted
-    /// (`--full`) or not enabled.
+    /// The Worktree's change index (`loaded`) with its bound projection
+    /// supplied, the base Step's root Tree, and whether the index is bound to
+    /// the base projection; `None` when the index is not trusted (`--full`) or
+    /// not enabled.
     fn resolved_change_index(
         &self,
         store: &layrs_store_local::scm_v1::NativeStoreOpen,
@@ -263,12 +261,7 @@ impl NativeWorkspace {
             state.worktree.checkout_root(),
             Some(state.worktree.filesystem_identity()),
         )?;
-        let limits = CheckoutLimits {
-            max_entries: layrs_core::scm::MAX_CHECKOUT_ENTRIES,
-            max_depth: 128,
-            max_file_bytes: usize::MAX,
-            max_total_bytes: usize::MAX,
-        };
+        let limits = super::SnapshotLimits::streaming().into();
         let span = layrs_store_local::perf::span("status.tracked");
         let tracked: std::collections::BTreeSet<String> =
             before.iter().map(|e| e.path.clone()).collect();
@@ -307,13 +300,7 @@ impl NativeWorkspace {
                 };
                 let stand_in = layrs_core::scm::FileId::from_bytes(&[]);
                 let trust = |path: &str, listed: &std::fs::Metadata| {
-                    let trusted = layrs_store_local::scm_v1::change_index::StatKey::of(listed)
-                        .and_then(|stat| index.trusted(path, &stat))
-                        .map(|entry| layrs_store_local::scm_v1::checkout::TrustedFile {
-                            file_id: entry.file_id.clone(),
-                            length: entry.length,
-                            executable: entry.executable,
-                        });
+                    let trusted = super::filesystem::trusted_file(index, path, listed);
                     if trusted.is_some() || !decide_only {
                         return trusted;
                     }
@@ -333,7 +320,7 @@ impl NativeWorkspace {
                 // Taken before the listing: no hashed content is credited
                 // later than the metadata observed for it.
                 let verified_at = layrs_store_local::scm_v1::change_index::now();
-                // Read-only: one pass, as git status (council r5, D4).
+                // Read-only: one pass, as git status.
                 let captured =
                     checkout.observe_streaming_trusting(limits, &tracked, Some(&before), &trust)?;
                 refresh_racy_entries(
@@ -626,8 +613,7 @@ pub(super) fn diff_entries(
 ///
 /// An index bound to another projection than the base's (after a
 /// materialization, or a crash before a capture saved it) is bound again to
-/// the base's, so the next command needs no other projection (council s3,
-/// D1).
+/// the base's, so the next command needs no other projection.
 fn refresh_racy_entries(
     store_root: &std::path::Path,
     index: &layrs_store_local::scm_v1::change_index::ChangeIndex,
@@ -664,9 +650,8 @@ fn refresh_racy_entries(
             changed = true;
         }
     }
-    // Bound again (and so its status view rebuilt, council s20) when it was
-    // bound to another projection or a proof was refreshed: otherwise the
-    // next `status` would read the refreshed files again.
+    // Binding also rebuilds the status view: without it, the next `status`
+    // would read the refreshed files again.
     if !bound || changed {
         refreshed.bind(root, base);
         if let Some(step) = base_step {
@@ -684,6 +669,6 @@ fn refresh_racy_entries(
 enum Recheck {
     /// Required wherever an answer may lead to a write (`is_dirty`, diffs).
     Base,
-    /// The informational `status` (council s7, Q3).
+    /// For `status`, on which nothing acts.
     No,
 }

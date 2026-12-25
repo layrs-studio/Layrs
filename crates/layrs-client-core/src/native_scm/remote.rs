@@ -492,8 +492,7 @@ fn projection_dirty(workspace: &NativeWorkspace, state: &WorkspaceState) -> Remo
     if workspace.needs_repair()? {
         return Err(NativeRemoteError::Local(NativeClientError::NeedsRepair));
     }
-    let (_, snapshot) =
-        workspace.capture_projection_streaming(state, super::restore_projection::limits())?;
+    let snapshot = workspace.capture_projection_streaming(state, SnapshotLimits::streaming())?;
     let expected = state
         .view
         .worktrees()
@@ -628,8 +627,9 @@ fn identity_descriptor(kind: ObjectKind, id: &str, length: u64) -> RemoteResult<
         compression: Compression::Identity,
     })
 }
-/// The wire carries v1 files only (council s13 Q5, s16 r2): a `whole` chunk
-/// or manifest never leaves or enters through it, whatever a peer sends.
+/// `whole` is the Store's own form of a small file: servers name chunks in the
+/// chunk domain, so such a chunk or manifest never leaves or enters through
+/// the wire, whatever a peer sends.
 fn refuse_whole(object: &CanonicalObject) -> RemoteResult<()> {
     let whole = match object {
         CanonicalObject::ChunkRaw(chunk) => chunk.is_whole(),

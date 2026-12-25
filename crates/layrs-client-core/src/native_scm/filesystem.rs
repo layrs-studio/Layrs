@@ -1,13 +1,14 @@
-use super::{
-    CapturePlan, MutationStamp, NativeClient, PreparedSnapshot, Result, SnapshotBuilder,
-    SnapshotLimits,
-};
-use layrs_core::scm::{RepoPath, WorktreeId};
+use super::capture::BeforeScan;
+use super::snapshot::SnapshotChunkSpool;
+use super::{CapturePlan, MutationStamp, NativeClient, PreparedSnapshot, Result, SnapshotLimits};
+use layrs_core::scm::{ChunkId, FileId, SpaceId, TreeId, WorktreeId};
 use layrs_store_local::scm_v1;
+use layrs_store_local::scm_v1::change_index::{ChangeIndex, IndexEntry, StatKey};
 use layrs_store_local::scm_v1::checkout::{
-    CheckoutContent, CheckoutLimits, CheckoutProjectionContent, CheckoutProjectionEntry,
-    CheckoutReader,
+    CheckoutProjectionContent, CheckoutProjectionEntry, CheckoutReader, TrustedFile,
 };
+use std::collections::BTreeSet;
+use std::fs::Metadata;
 use std::path::Path;
 
 /// Captures regular files and symlink targets; reserved metadata is excluded.
@@ -17,213 +18,174 @@ pub fn capture_checkout(
     expected_identity: Option<&str>,
     limits: SnapshotLimits,
 ) -> Result<(String, PreparedSnapshot)> {
-    capture_checkout_tracked(
-        root,
-        expected_identity,
-        limits,
-        &std::collections::BTreeSet::new(),
-    )
-}
-fn capture_checkout_tracked(
-    root: impl AsRef<Path>,
-    expected_identity: Option<&str>,
-    limits: SnapshotLimits,
-    tracked: &std::collections::BTreeSet<String>,
-) -> Result<(String, PreparedSnapshot)> {
     let checkout = CheckoutReader::open(root, expected_identity)?;
-    let captured = checkout.capture_tracked(
-        CheckoutLimits {
-            max_entries: limits.max_entries,
-            max_depth: limits.max_depth,
-            max_file_bytes: limits.max_file_bytes,
-            max_total_bytes: limits.max_total_bytes,
-        },
-        tracked,
+    let mut chunks = SnapshotChunkSpool::new()?;
+    let (entries, manifests) = checkout.capture_streaming(
+        limits.into(),
+        &BTreeSet::new(),
+        &mut |chunk| chunks.insert(chunk),
+        &mut || Ok(()),
     )?;
-    let mut builder = SnapshotBuilder::new(limits);
-    for entry in captured {
-        let path = RepoPath::parse(entry.path)?;
-        match entry.content {
-            CheckoutContent::File { bytes, executable } => {
-                builder.add_file(path, &bytes, executable)?
-            }
-            CheckoutContent::Symlink { target } => builder.add_symlink(path, &target)?,
-        }
-    }
-    Ok((checkout.identity(), builder.finish()?))
+    let snapshot = PreparedSnapshot::from_streaming(&entries, manifests, chunks, limits)?;
+    Ok((checkout.identity(), snapshot))
 }
 
-/// A first capture (nothing tracked; content spooled, never a whole-file Vec)
-/// also returning the change-index entries (ADR 0025) it proves: each hashed
-/// file with the listing metadata observed before it was read.
-#[allow(clippy::type_complexity)]
-pub(super) fn capture_checkout_streaming_indexed(
-    root: &Path,
-    limits: SnapshotLimits,
-) -> Result<(
-    String,
-    PreparedSnapshot,
-    Vec<(String, scm_v1::change_index::IndexEntry)>,
-    Vec<CheckoutProjectionEntry>,
-)> {
-    use scm_v1::change_index::{IndexEntry, StatKey};
+/// The first capture of a folder without a Store, and the folder's identity.
+pub(super) fn capture_new_checkout(root: &Path) -> Result<(String, IndexedCapture)> {
+    let limits = SnapshotLimits::streaming();
     let checkout = CheckoutReader::open(root, None)?;
-    let mut chunks = super::snapshot::SnapshotChunkSpool::new()?;
+    let mut chunks = SnapshotChunkSpool::new()?;
     let verified_at = scm_v1::change_index::now();
-    // A first capture only records content: one stable pass (council r5, D4).
+    // It only records content, and decides no deletion: one pass is enough.
     let captured = checkout.capture_streaming_trusting_single_pass(
-        CheckoutLimits {
-            max_entries: limits.max_entries,
-            max_depth: limits.max_depth,
-            max_file_bytes: limits.max_file_bytes,
-            max_total_bytes: limits.max_total_bytes,
-        },
-        &std::collections::BTreeSet::new(),
+        limits.into(),
+        &BTreeSet::new(),
         None,
         &|_, _| None,
         &mut |chunk| chunks.insert(chunk),
         &mut || Ok(()),
     )?;
-    let listed: std::collections::BTreeMap<&str, &std::fs::Metadata> = captured
-        .hashed
-        .iter()
-        .map(|(path, metadata)| (path.as_str(), metadata))
-        .collect();
-    let mut proven = Vec::new();
-    for entry in &captured.entries {
-        if let CheckoutProjectionContent::File {
-            file_id,
-            byte_length,
-            executable,
-        } = &entry.content
-        {
-            if let Some(stat) = listed.get(entry.path.as_str()).and_then(|m| StatKey::of(m)) {
-                proven.push((
-                    entry.path.clone(),
-                    IndexEntry {
-                        file_id: file_id.clone(),
-                        length: *byte_length,
-                        executable: *executable,
-                        stat,
-                        verified_at,
-                        native: None,
-                    },
-                ));
-            }
-        }
-    }
     let snapshot =
         PreparedSnapshot::from_streaming(&captured.entries, captured.manifests, chunks, limits)?;
-    Ok((checkout.identity(), snapshot, proven, captured.entries))
+    let capture = IndexedCapture {
+        next: Some(NextIndex::Deferred {
+            hashed: captured.hashed,
+            trusted: captured.trusted,
+            verified_at,
+        }),
+        pending: Some(PendingProjection {
+            root: snapshot.root_tree_id().clone(),
+            entries: captured.entries,
+            refs: None,
+        }),
+        snapshot,
+        session: None,
+    };
+    Ok((checkout.identity(), capture))
 }
 
-/// A streaming capture (content spooled, never a whole-file Vec) where chunks in `known` (already admitted to
-/// the target Space: durable, verified, closed) are not spooled, so a capture
-/// carries only new content instead of every chunk of the checkout.
-pub(super) fn capture_checkout_streaming_known(
-    root: &Path,
-    expected_identity: Option<&str>,
-    limits: SnapshotLimits,
-    tracked: &std::collections::BTreeSet<String>,
-    known: Option<&std::collections::BTreeSet<layrs_core::scm::ChunkId>>,
-    expected: Option<&[CheckoutProjectionEntry]>,
-    cache: Option<&Path>,
-) -> Result<(String, PreparedSnapshot)> {
-    let checkout = CheckoutReader::open(root, expected_identity)?;
-    let mut chunks = super::snapshot::SnapshotChunkSpool::new()?;
-    let (entries, manifests) = checkout.capture_streaming_expecting(
-        CheckoutLimits {
-            max_entries: limits.max_entries,
-            max_depth: limits.max_depth,
-            max_file_bytes: limits.max_file_bytes,
-            max_total_bytes: limits.max_total_bytes,
-        },
-        tracked,
-        expected,
-        &mut |chunk| {
-            if known.is_some_and(|known| known.contains(chunk.id())) {
-                Ok(())
-            } else {
-                chunks.insert(chunk)
-            }
-        },
-        &mut || Ok(()),
-    )?;
-    let snapshot = PreparedSnapshot::from_streaming(&entries, manifests, chunks, limits)?;
-    if let Some(cache) = cache {
-        scm_v1::projection_cache::save(
-            cache,
-            snapshot.root_tree_id(),
-            snapshot.root_tree_id(),
-            &entries,
-            None,
-        );
+/// What `index` proves of a listed file, which then need not be read.
+pub(super) fn trusted_file(
+    index: &ChangeIndex,
+    path: &str,
+    listed: &Metadata,
+) -> Option<TrustedFile> {
+    let entry = index.trusted(path, &StatKey::of(listed)?)?;
+    Some(TrustedFile {
+        file_id: entry.file_id.clone(),
+        length: entry.length,
+        executable: entry.executable,
+    })
+}
+
+/// A capture made with a change index, and what to record with it.
+pub(super) struct IndexedCapture {
+    pub(super) snapshot: PreparedSnapshot,
+    /// The index to record once the capture is accepted; none when the loaded
+    /// one already says all of it.
+    pub(super) next: Option<NextIndex>,
+    /// The projection of a new Tree.
+    pub(super) pending: Option<PendingProjection>,
+    /// The session the new Trees were read in after the scan, for the plan's
+    /// own reads.
+    pub(super) session: Option<scm_v1::NativeStoreOpen>,
+}
+
+impl IndexedCapture {
+    pub(super) fn unchanged(root: TreeId) -> Self {
+        Self {
+            snapshot: PreparedSnapshot::unchanged(root),
+            next: None,
+            pending: None,
+            session: None,
+        }
     }
-    Ok((checkout.identity(), snapshot))
 }
 
 impl super::NativeWorkspace {
+    /// Reads every file. Chunks of the base's files (already admitted to the
+    /// Space: durable, verified, closed) are not spooled, so the capture
+    /// carries only new content instead of every chunk of the checkout.
     pub(super) fn capture_projection_streaming(
         &self,
         state: &super::WorkspaceState,
         limits: SnapshotLimits,
-    ) -> Result<(String, PreparedSnapshot)> {
+    ) -> Result<PreparedSnapshot> {
         let base = self.read_step_projection(&super::references::base_step(state)?)?;
-        // Loaded before hashing; no Store lock is held during the scan. Only
-        // the base files' chunks: unchanged content is what a capture re-reads.
-        let known = {
-            let store = self.open_store()?;
-            let reader =
-                layrs_store_local::scm_v1::NativeScmReader::new(&store)?.with_positive_evidence();
-            reader.admitted_chunk_ids_of_files(
-                state.space.id(),
-                base.iter().filter_map(|entry| match &entry.content {
-                    CheckoutProjectionContent::File { file_id, .. } => Some(file_id),
-                    CheckoutProjectionContent::Symlink { .. } => None,
-                }),
-                1_000_000,
-            )?
-        };
-        let tracked = base.iter().map(|e| e.path.clone()).collect();
-        // A clean checkout equal to its base is accepted after one pass.
-        capture_checkout_streaming_known(
-            Path::new(state.worktree.checkout_root()),
+        // Loaded before hashing; no Store lock is held during the scan.
+        let known = self.admitted_chunks(state.space.id(), files(&base).map(|(id, _)| id))?;
+        let tracked: BTreeSet<String> = base.iter().map(|e| e.path.clone()).collect();
+        let checkout = CheckoutReader::open(
+            state.worktree.checkout_root(),
             Some(state.worktree.filesystem_identity()),
-            limits,
+        )?;
+        let mut chunks = SnapshotChunkSpool::new()?;
+        // A clean checkout equal to its base is accepted after one pass.
+        let (entries, manifests) = checkout.capture_streaming_expecting(
+            limits.into(),
             &tracked,
-            known.as_ref(),
             Some(&base),
-            Some(self.store_root()),
-        )
+            &mut |chunk| chunks.insert_unknown(chunk, known.as_ref()),
+            &mut || Ok(()),
+        )?;
+        let snapshot = PreparedSnapshot::from_streaming(&entries, manifests, chunks, limits)?;
+        let root = snapshot.root_tree_id();
+        scm_v1::projection_cache::save(self.store_root(), root, root, &entries, None);
+        Ok(snapshot)
     }
-    /// A capture recognising unchanged files from the Worktree's change
-    /// index (ADR 0025) without opening them, from the base Step's projection
-    /// (and, if known, its root Tree), read by the caller before the scan.
-    /// Returns the index to record once this capture is accepted: entries of
-    /// trusted files are kept, every hashed file gets a fresh proven entry,
-    /// and paths that are no longer files are forgotten; none when `index`
-    /// already says all of it. The projection of a new Tree is returned for
-    /// the caller to record (`PendingProjection::save`), possibly while it
-    /// accepts the capture. Last comes the session the new Trees were read in
-    /// after the scan, for the plan's own reads.
-    #[allow(clippy::type_complexity)]
-    pub(super) fn capture_projection_indexed_from(
+
+    /// The chunks of `files` admitted to `space`; `None` when they are too
+    /// many to load.
+    fn admitted_chunks<'a>(
+        &self,
+        space: &SpaceId,
+        files: impl Iterator<Item = &'a FileId>,
+    ) -> Result<Option<BTreeSet<ChunkId>>> {
+        let store = self.open_store()?;
+        let reader = scm_v1::NativeScmReader::new(&store)?.with_positive_evidence();
+        Ok(reader.admitted_chunk_ids_of_files(space, files, 1_000_000)?)
+    }
+
+    /// The admitted chunks a capture with an index of `indexed` entries need
+    /// not spool. With an index covering most of the base, few files are read:
+    /// their chunks are spooled and the batch keeps only what is new, so
+    /// loading every base chunk id first costs more than it saves. Large base
+    /// files are the exception: a small edit must not spool the whole file
+    /// again (ADR 0027).
+    fn chunks_not_to_spool(
+        &self,
+        space: &SpaceId,
+        base: &[CheckoutProjectionEntry],
+        indexed: usize,
+    ) -> Result<Option<BTreeSet<ChunkId>>> {
+        const LARGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+        let all = indexed * 2 < files(base).count();
+        let mut selected = files(base)
+            .filter(|(_, length)| all || *length >= LARGE_FILE_BYTES)
+            .map(|(id, _)| id)
+            .peekable();
+        if selected.peek().is_none() {
+            return Ok(None);
+        }
+        self.admitted_chunks(space, selected)
+    }
+
+    /// A capture recognising unchanged files from the Worktree's change index
+    /// (ADR 0025) without opening them. `read` was read by the caller before
+    /// the scan: the projection of the base Step, whose root Tree is
+    /// `base_root`. Trusted files keep their entry in the next index, every
+    /// hashed file gets a fresh proven entry, and the other paths are
+    /// forgotten.
+    pub(super) fn capture_projection_indexed(
         &self,
         state: &super::WorkspaceState,
-        base_root: &layrs_core::scm::TreeId,
-        read: super::workspace::BeforeScan,
-        limits: SnapshotLimits,
-        index: &mut scm_v1::change_index::ChangeIndex,
+        base_root: &TreeId,
+        read: BeforeScan,
+        index: &mut ChangeIndex,
         single_pass: bool,
-    ) -> Result<(
-        PreparedSnapshot,
-        Option<NextIndex>,
-        Option<PendingProjection>,
-        Option<scm_v1::NativeStoreOpen>,
-    )> {
-        use scm_v1::change_index::StatKey;
+    ) -> Result<IndexedCapture> {
         let _span = layrs_store_local::perf::span("capture.indexed");
-        let super::workspace::BeforeScan {
+        let BeforeScan {
             projection: base,
             tree: base_tree,
             refs,
@@ -232,7 +194,7 @@ impl super::NativeWorkspace {
             ..
         } = read;
         // Entries written against a projection trust nothing until it is
-        // supplied again (council s3, D1).
+        // supplied again.
         let bound = self.resolve_change_index(
             None,
             index,
@@ -241,42 +203,12 @@ impl super::NativeWorkspace {
                 .map(|refs| refs as &dyn scm_v1::projection_cache::FileRefs),
         );
         let index = &*index;
-        // The base's admitted chunks only avoid spooling bytes the Store has.
-        // With an index covering most of the base, few files are read: their
-        // chunks are spooled and the batch keeps only what is new, so loading
-        // every base chunk id first costs more than it saves.
-        let files = base
-            .iter()
-            .filter(|entry| matches!(entry.content, CheckoutProjectionContent::File { .. }))
-            .count();
-        // Large base files are the exception: re-hashing one after a small
-        // edit must not spool its every unchanged chunk (a 1-byte edit to a
-        // 200 GiB file would write 200 GiB to TEMP). Their few admitted chunk
-        // ids are loaded so the observer skips them (ADR 0027).
-        const LARGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
-        let wanted = |entry: &CheckoutProjectionEntry, all: bool| match &entry.content {
-            CheckoutProjectionContent::File {
-                file_id,
-                byte_length,
-                ..
-            } if all || *byte_length >= LARGE_FILE_BYTES => Some(file_id.clone()),
-            _ => None,
-        };
-        let all = index.len() * 2 < files;
-        let selected: Vec<_> = base.iter().filter_map(|entry| wanted(entry, all)).collect();
-        let known = if selected.is_empty() {
-            None
-        } else {
-            let store = self.open_store()?;
-            let reader =
-                layrs_store_local::scm_v1::NativeScmReader::new(&store)?.with_positive_evidence();
-            reader.admitted_chunk_ids_of_files(state.space.id(), selected.iter(), 1_000_000)?
-        };
+        let known = self.chunks_not_to_spool(state.space.id(), &base, index.len())?;
         let tracked_span = layrs_store_local::perf::span("capture.tracked");
         // The base's own paths, searched in place when sorted (a projection
         // is); else copied into a set.
         let sorted = scm_v1::checkout::SortedPaths::new(&base);
-        let copied: std::collections::BTreeSet<String>;
+        let copied: BTreeSet<String>;
         let tracked: &dyn scm_v1::checkout::Tracked = match &sorted {
             Some(sorted) => sorted,
             None => {
@@ -291,7 +223,7 @@ impl super::NativeWorkspace {
             .as_ref()
             .map_or_else(scm_v1::change_index::now, |listings| listings.since());
         let checkout = CheckoutReader::open(
-            Path::new(state.worktree.checkout_root()),
+            state.worktree.checkout_root(),
             Some(state.worktree.filesystem_identity()),
         )?
         .with_listings(listings)
@@ -299,18 +231,7 @@ impl super::NativeWorkspace {
         // What is read goes back in beside an unreadable pack, and with an
         // empty index (`step --full`).
         .with_expected_stored(!damaged && !index.is_empty());
-        let mut chunks = super::snapshot::SnapshotChunkSpool::new()?;
-        let trust =
-            |path: &str, listed: &std::fs::Metadata| -> Option<scm_v1::checkout::TrustedFile> {
-                let stat = StatKey::of(listed)?;
-                index
-                    .trusted(path, &stat)
-                    .map(|entry| scm_v1::checkout::TrustedFile {
-                        file_id: entry.file_id.clone(),
-                        length: entry.length,
-                        executable: entry.executable,
-                    })
-            };
+        let mut chunks = SnapshotChunkSpool::new()?;
         let capture = if single_pass {
             CheckoutReader::capture_streaming_trusting_single_pass
         } else {
@@ -318,25 +239,11 @@ impl super::NativeWorkspace {
         };
         let captured = capture(
             &checkout,
-            CheckoutLimits {
-                max_entries: limits.max_entries,
-                max_depth: limits.max_depth,
-                max_file_bytes: limits.max_file_bytes,
-                max_total_bytes: limits.max_total_bytes,
-            },
+            SnapshotLimits::streaming().into(),
             tracked,
             Some(&base),
-            &trust,
-            &mut |chunk| {
-                if known
-                    .as_ref()
-                    .is_some_and(|known| known.contains(chunk.id()))
-                {
-                    Ok(())
-                } else {
-                    chunks.insert(chunk)
-                }
-            },
+            &|path, listed| trusted_file(index, path, listed),
+            &mut |chunk| chunks.insert_unknown(chunk, known.as_ref()),
             &mut || Ok(()),
         )?;
         layrs_store_local::perf::count("capture.index_trusted", captured.trusted as u64);
@@ -351,7 +258,7 @@ impl super::NativeWorkspace {
         // holding what a checkout cannot represent (Tombstones, empty
         // directories) projects to another Tree, which a capture must build
         // and carry. A Store with an unreadable registered pack gets the
-        // full snapshot: what it can no longer prove goes back in.
+        // full snapshot: what it cannot prove goes back in.
         if captured.entries == base && !damaged {
             let root = match &base_tree {
                 Some(tree) => tree.clone(),
@@ -374,85 +281,92 @@ impl super::NativeWorkspace {
                 // again (`room new`, `room drop`).
                 let step = super::references::base_step(state)?;
                 self.memoize_projection(state.space.id(), &step, base);
-                return Ok((PreparedSnapshot::unchanged(root), next, None, None));
+                return Ok(IndexedCapture {
+                    next,
+                    ..IndexedCapture::unchanged(root)
+                });
             }
         }
-        // Only the changed folders are built (council s20) when the base is
-        // exactly its root Tree as a projection (no Tombstone, Conflict or
-        // empty folder), known without computing it; else every folder.
-        // The memo is this process's own record (a BLAKE3 fingerprint of the
-        // entries, written once their Tree was computed, or read back from
-        // the projection cache Layrs wrote with that computed Tree, as git
-        // trusts its index): release builds trust it, debug builds check it
-        // against `projection_tree_id` (council s21 r1).
+        // Only the changed folders are built when the base is exactly its
+        // root Tree as a projection (no Tombstone, Conflict or empty folder),
+        // known without computing it; else every folder. `base_tree` was
+        // recorded when that Tree was computed, by this process or in the
+        // projection cache: trusted as git trusts its index, and checked in
+        // debug builds.
         let incremental = !damaged && base_tree.as_ref() == Some(base_root);
         let (snapshot, session) = if incremental {
             let store = self.open_store()?;
-            let reader = layrs_store_local::scm_v1::NativeScmReader::new(&store)?;
-            let snapshot = PreparedSnapshot::incremental(
+            let snapshot = incremental_snapshot(
+                &store,
                 &base,
                 base_root,
                 &captured.entries,
                 captured.manifests,
                 chunks,
-                &mut |id| {
-                    layrs_store::scm::ScmReader::get_tree(&reader, id)?
-                        .ok_or(super::NativeClientError::Missing("base Tree"))
-                },
             )?;
-            if cfg!(debug_assertions) {
-                assert_eq!(
-                    &scm_v1::checkout::projection_tree_id(&captured.entries)?,
-                    snapshot.root_tree_id(),
-                    "an incremental capture builds the Tree of its projection"
-                );
-            }
             (snapshot, Some(store))
         } else {
             let snapshot = PreparedSnapshot::from_streaming_referencing(
                 &captured.entries,
                 captured.manifests,
                 chunks,
-                limits,
+                SnapshotLimits::streaming(),
             )?;
             (snapshot, None)
         };
-        // `next` is bound by the caller to `pending`'s projection, the Tree
-        // this capture builds (council s3, D1), while it accepts the capture.
-        let pending = PendingProjection {
-            root: snapshot.root_tree_id().clone(),
-            entries: captured.entries,
-            refs,
-        };
-        Ok((
-            snapshot,
-            Some(NextIndex::Deferred {
+        Ok(IndexedCapture {
+            next: Some(NextIndex::Deferred {
                 hashed,
                 trusted,
                 verified_at,
             }),
-            Some(pending),
+            pending: Some(PendingProjection {
+                root: snapshot.root_tree_id().clone(),
+                entries: captured.entries,
+                refs,
+            }),
+            snapshot,
             session,
-        ))
+        })
     }
+}
 
-    pub(super) fn capture_projection(
-        &self,
-        state: &super::WorkspaceState,
-        limits: SnapshotLimits,
-    ) -> Result<(String, PreparedSnapshot)> {
-        let tracked = self
-            .read_step_files(&super::references::base_step(state)?)?
-            .into_iter()
-            .map(|e| e.path)
-            .collect();
-        capture_checkout_tracked(
-            state.worktree.checkout_root(),
-            Some(state.worktree.filesystem_identity()),
-            limits,
-            &tracked,
-        )
+/// The files of a projection, with their lengths.
+fn files(entries: &[CheckoutProjectionEntry]) -> impl Iterator<Item = (&FileId, u64)> {
+    entries.iter().filter_map(|entry| match &entry.content {
+        CheckoutProjectionContent::File {
+            file_id,
+            byte_length,
+            ..
+        } => Some((file_id, *byte_length)),
+        CheckoutProjectionContent::Symlink { .. } => None,
+    })
+}
+
+/// The snapshot of `entries`, building only the folders that differ from
+/// `base`.
+fn incremental_snapshot(
+    store: &scm_v1::NativeStoreOpen,
+    base: &[CheckoutProjectionEntry],
+    base_root: &TreeId,
+    entries: &[CheckoutProjectionEntry],
+    manifests: Vec<layrs_core::scm::FileManifest>,
+    chunks: SnapshotChunkSpool,
+) -> Result<PreparedSnapshot> {
+    let reader = scm_v1::NativeScmReader::new(store)?;
+    let snapshot =
+        PreparedSnapshot::incremental(base, base_root, entries, manifests, chunks, &mut |id| {
+            layrs_store::scm::ScmReader::get_tree(&reader, id)?
+                .ok_or(super::NativeClientError::Missing("base Tree"))
+        })?;
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            &scm_v1::checkout::projection_tree_id(entries)?,
+            snapshot.root_tree_id(),
+            "an incremental capture builds the Tree of its projection"
+        );
     }
+    Ok(snapshot)
 }
 
 impl NativeClient {
@@ -498,7 +412,7 @@ impl NativeClient {
             worktree_id: worktree_id.clone(),
             held: Default::default(),
         };
-        let (_, snapshot) = workspace.capture_projection_streaming(&workspace.state()?, limits)?;
+        let snapshot = workspace.capture_projection_streaming(&workspace.state()?, limits)?;
         self.prepare_capture_recovering(None, &base, snapshot, stamp, reason, recovery_required)
     }
 }
@@ -511,13 +425,12 @@ pub(super) struct PendingProjection {
     entries: Vec<CheckoutProjectionEntry>,
     /// File record positions of the catalog the capture read its base from
     /// (files new in this capture are named by id).
-    refs: Option<scm_v1::FileRecordRefs>,
+    pub(super) refs: Option<scm_v1::FileRecordRefs>,
 }
 
 impl PendingProjection {
-    /// Binds `index` to this projection, the Tree the capture builds (the
-    /// next base; council s3, D1).
-    pub(super) fn bind(&self, index: &mut scm_v1::change_index::ChangeIndex) {
+    /// Binds `index` to this projection, the next capture's base.
+    fn bind(&self, index: &mut ChangeIndex) {
         index.bind(&self.root, &self.entries);
     }
 
@@ -539,15 +452,14 @@ impl PendingProjection {
 
 /// The next change index: an entry for each file of the captured `entries`,
 /// proven now (`hashed`, at `verified_at`) or kept from `index` when it still
-/// names the same content. Built while the capture is accepted (council s22).
-pub(super) fn build_next_index(
-    index: &scm_v1::change_index::ChangeIndex,
+/// names the same content.
+fn build_next_index(
+    index: &ChangeIndex,
     entries: &[CheckoutProjectionEntry],
-    hashed: &[(String, std::fs::Metadata)],
+    hashed: &[(String, Metadata)],
     trusted: usize,
     verified_at: i64,
-) -> scm_v1::change_index::ChangeIndex {
-    use scm_v1::change_index::{IndexEntry, StatKey};
+) -> ChangeIndex {
     let _span = layrs_store_local::perf::span("capture.next_index");
     let mut next = index.clone();
     // Nothing read and every entry of the index trusted: each file came
@@ -602,9 +514,9 @@ pub(super) fn build_next_index(
 /// left to the caller, who builds it from the base index and the pending
 /// projection while it accepts the capture.
 pub(super) enum NextIndex {
-    Ready(scm_v1::change_index::ChangeIndex),
+    Ready(ChangeIndex),
     Deferred {
-        hashed: Vec<(String, std::fs::Metadata)>,
+        hashed: Vec<(String, Metadata)>,
         trusted: usize,
         verified_at: i64,
     },
@@ -614,9 +526,9 @@ impl NextIndex {
     /// The index, built now if it was left to the caller.
     pub(super) fn build(
         self,
-        index: &scm_v1::change_index::ChangeIndex,
+        index: &ChangeIndex,
         pending: Option<&PendingProjection>,
-    ) -> scm_v1::change_index::ChangeIndex {
+    ) -> ChangeIndex {
         match self {
             Self::Ready(next) => next,
             Self::Deferred {

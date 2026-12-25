@@ -4,11 +4,7 @@ use super::Result;
 use super::*;
 use layrs_core::scm::*;
 use layrs_store::scm::{CanonicalObject, EntityRecord, ScmReader};
-use layrs_store_local::scm_v1::{
-    self,
-    checkout::{CheckoutLimits, CheckoutReader},
-    NativeScmReader,
-};
+use layrs_store_local::scm_v1::{self, checkout::CheckoutReader, NativeScmReader};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -146,15 +142,7 @@ impl NativeWorkspace {
             state.worktree.checkout_root(),
             Some(state.worktree.filesystem_identity()),
         )?;
-        let limits = restore_projection::limits();
-        let limits = CheckoutLimits {
-            max_entries: limits.max_entries,
-            max_depth: limits.max_depth,
-            max_file_bytes: limits.max_file_bytes,
-            max_total_bytes: limits.max_total_bytes,
-        };
-        let (_, snapshot) =
-            self.capture_projection_streaming(&state, restore_projection::limits())?;
+        let snapshot = self.capture_projection_streaming(&state, SnapshotLimits::streaming())?;
         let before = restore_projection::captured(&snapshot)?;
         let mut after = self.read_step_projection(&step)?;
         if let Some(path) = &path {
@@ -188,8 +176,12 @@ impl NativeWorkspace {
             .chain(&after)
             .map(|e| e.path.clone())
             .collect();
-        let (physical, _) =
-            checkout.capture_streaming(limits, &union, &mut |_| Ok(()), &mut || Ok(()))?;
+        let (physical, _) = checkout.capture_streaming(
+            SnapshotLimits::streaming().into(),
+            &union,
+            &mut |_| Ok(()),
+            &mut || Ok(()),
+        )?;
         let before_paths: BTreeSet<_> = before.iter().map(|e| e.path.as_str()).collect();
         let before_by_path: BTreeMap<_, _> = before
             .iter()
@@ -207,7 +199,11 @@ impl NativeWorkspace {
             .iter()
             .map(|collision| collision.path.clone())
             .collect();
-        for path in checkout.untracked_obstructions_projection(&before, &after, limits)? {
+        for path in checkout.untracked_obstructions_projection(
+            &before,
+            &after,
+            SnapshotLimits::streaming().into(),
+        )? {
             if collision_paths.insert(path.clone()) {
                 collisions.push(RestoreCollision {
                     path,

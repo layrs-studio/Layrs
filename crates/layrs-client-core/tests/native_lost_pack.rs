@@ -1,7 +1,7 @@
-//! A registered pack that cannot be read no longer refuses the whole Store
-//! (council s17, B1a): readers answer what a readable copy proves, writers
-//! act only on that, and a full capture brings back from the working tree
-//! the content only the lost pack held.
+//! A registered pack that cannot be read does not refuse the whole Store:
+//! readers answer what a readable copy proves, writers act only on that, and a
+//! full capture brings back from the working tree the content only the lost
+//! pack held.
 mod temp_dir;
 
 use layrs_client_core::native_scm::{CapturePlan, NativeWorkspace};
@@ -33,7 +33,7 @@ fn file_bytes(workspace: &NativeWorkspace, path: &str) -> Vec<u8> {
 }
 
 /// How the pack is lost: deleted, then seen by a new process; or deleted or
-/// truncated while this process holds its cached index (council s23 r3).
+/// truncated while this process holds its cached index.
 #[derive(Clone, Copy)]
 enum Loss {
     DeletedFresh,
@@ -115,11 +115,13 @@ fn lost_pack(loss: Loss) {
         CapturePlan::Unchanged { .. }
     ));
     // The capture before a folder is deleted reads every file beside an
-    // unreadable pack, and stores again what the Store can no longer prove
-    // (council s18 r2): the lost content is readable again.
+    // unreadable pack, and stores again what the Store can no longer prove:
+    // the lost content is readable again.
+    let store = workspace.open_store().unwrap();
+    let state = workspace.state_with(&store).unwrap();
     assert!(matches!(
         workspace
-            .capture_before_deletion(CaptureReason::ManualSnapshot)
+            .capture_before_deletion(CaptureReason::ManualSnapshot, store, state)
             .unwrap(),
         CapturePlan::Unchanged { .. }
     ));
@@ -142,7 +144,7 @@ fn lost_pack(loss: Loss) {
     let refused = workspace.capture().unwrap_err().to_string();
     assert!(refused.contains("Step parent"), "{refused}");
     // The refusal names the remedy: a lost Step needs repair, a full
-    // capture cannot bring it back (council s18 r3).
+    // capture cannot bring it back.
     assert!(refused.contains("needs repair"), "{refused}");
     drop(root);
 }

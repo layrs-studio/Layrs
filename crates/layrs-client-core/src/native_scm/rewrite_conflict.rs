@@ -6,7 +6,7 @@ use layrs_store::scm::*;
 impl NativeWorkspace {
     pub(super) fn apply_conflicted_rewrite(&self, plan: &NativeRewritePlan) -> Result<StepId> {
         let source = &plan.state;
-        let (_, snapshot) = self.capture_projection(source, SnapshotLimits::default())?;
+        let snapshot = self.capture_projection_streaming(source, SnapshotLimits::streaming())?;
         let active = source
             .view
             .worktrees()

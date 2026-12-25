@@ -1,11 +1,12 @@
-//! Native SCM preparation/admission boundary shared by future CLI/Desktop flows.
+//! Native SCM preparation and admission, shared by the CLI and Desktop.
 //!
 //! Disk capture verifies checkout identity and bounded reads before preparing
 //! a mutation. Materialization requires a separate recoverable write protocol.
-//! No legacy store migration or direct SQL is performed here. Prepared changes
-//! carry exact expectations and remain retryable after a lost commit response.
+//! No direct SQL is performed here. Prepared changes carry exact expectations
+//! and remain retryable after a lost commit response.
 
 mod admin;
+mod capture;
 mod commands;
 mod credentials;
 mod filesystem;

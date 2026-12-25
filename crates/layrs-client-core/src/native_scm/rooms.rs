@@ -329,14 +329,9 @@ impl NativeWorkspace {
         step: &layrs_core::scm::StepId,
         report: usize,
     ) -> Result<Vec<String>> {
-        use layrs_store_local::scm_v1::checkout::{CheckoutLimits, CheckoutReader};
+        use layrs_store_local::scm_v1::checkout::CheckoutReader;
         let kept = self.read_step_projection(step)?;
-        let limits = CheckoutLimits {
-            max_entries: layrs_core::scm::MAX_CHECKOUT_ENTRIES,
-            max_depth: 128,
-            max_file_bytes: usize::MAX,
-            max_total_bytes: usize::MAX,
-        };
+        let limits = super::SnapshotLimits::streaming().into();
         Ok(CheckoutReader::open(root, Some(identity))?.entries_outside(&kept, limits, report)?)
     }
 

@@ -74,6 +74,18 @@ impl SnapshotChunkSpool {
         self.length = next;
         Ok(())
     }
+    /// `insert`, unless the chunk is one of `known` (already admitted to the
+    /// target Space).
+    pub(crate) fn insert_unknown(
+        &mut self,
+        chunk: &Chunk,
+        known: Option<&std::collections::BTreeSet<ChunkId>>,
+    ) -> io::Result<()> {
+        if known.is_some_and(|known| known.contains(chunk.id())) {
+            return Ok(());
+        }
+        self.insert(chunk)
+    }
     pub(crate) fn descriptors(&self) -> Vec<(ChunkId, u64)> {
         self.entries
             .iter()

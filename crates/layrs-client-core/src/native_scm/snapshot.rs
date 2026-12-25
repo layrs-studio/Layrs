@@ -39,6 +39,16 @@ impl SnapshotLimits {
         }
     }
 }
+impl From<SnapshotLimits> for layrs_store_local::scm_v1::checkout::CheckoutLimits {
+    fn from(limits: SnapshotLimits) -> Self {
+        Self {
+            max_entries: limits.max_entries,
+            max_depth: limits.max_depth,
+            max_file_bytes: limits.max_file_bytes,
+            max_total_bytes: limits.max_total_bytes,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct PreparedSnapshot {
@@ -137,9 +147,9 @@ impl PreparedSnapshot {
     /// `entries` differs from `base` (and their ancestors): every other
     /// folder keeps its base Tree, read from the base Tree of its parent
     /// (`read_tree`), so a capture costs its changed folders, not the whole
-    /// checkout (council s20). `base_root` is the Tree of `base` as a
-    /// projection (no Tombstone, Conflict or empty folder: the caller
-    /// checked it). The same Trees as the full construction.
+    /// checkout. `base_root` is the Tree of `base` as a projection (no
+    /// Tombstone, Conflict or empty folder: the caller checked it). The same
+    /// Trees as the full construction.
     pub(super) fn incremental(
         base: &[layrs_store_local::scm_v1::checkout::CheckoutProjectionEntry],
         base_root: &TreeId,
