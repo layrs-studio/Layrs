@@ -434,46 +434,23 @@ impl NativeWorkspace {
 }
 
 /// Creates the Store of a new project, which holds no Step until `first` is
-/// accepted: on any failure it is removed, so the folder is as it was. An
-/// existing `.layrs` is never removed, nor one that replaced this call's own
-/// meanwhile.
+/// accepted: one that could not be finished is left to the next `init`.
 fn create_store(
     store_path: &Path,
     store_id: &StoreId,
     first: &PreparedMutation,
 ) -> Result<NativeClient> {
-    let absent = matches!(
-        std::fs::symlink_metadata(store_path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    );
-    let mut identity = None;
     let created = (|| {
         drop(scm_v1::init(store_path, store_id.clone())?);
-        identity = scm_v1::checkout::CheckoutReader::open(store_path, None)
-            .map(|store| store.identity())
-            .ok();
         let client = NativeClient::open(store_path)?;
         client.accept(first)?;
         Ok(client)
     })();
-    if created.is_err() && absent {
-        remove_created_store(store_path, store_id, identity.as_deref());
-    }
-    created
-}
-
-/// Removes the Store a refused `initialize` created, through pinned handles
-/// only (`remove_owned_folder`): the same folder, when its identity was read,
-/// once `withdraw` proved that it still holds nothing; when creation stopped
-/// before the marker, only an empty folder.
-fn remove_created_store(store_path: &Path, store_id: &StoreId, identity: Option<&str>) {
-    let (Some(parent), Some(name)) = (store_path.parent(), store_path.file_name()) else {
-        return;
-    };
-    let _ = scm_v1::remove_owned_folder(parent, name, identity, |folder| {
-        match scm_v1::inspect(folder).ok()? {
-            scm_v1::NativeStoreInspection::AbsentOrEmpty { .. } => Some(false),
-            _ => scm_v1::withdraw(folder, store_id).ok()?.then_some(true),
+    created.map_err(|cause| {
+        if scm_v1::abandon_creation(store_path, store_id).unwrap_or(false) {
+            NativeClientError::CreationStopped(Box::new(cause))
+        } else {
+            cause
         }
-    });
+    })
 }

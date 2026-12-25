@@ -233,7 +233,7 @@ pub fn inspect(root: impl AsRef<Path>) -> Result<NativeStoreInspection, NativeSt
     }
     // A creation stopped before it published its marker leaves only its stage.
     for entry in fs::read_dir(layout.root())? {
-        if !is_staged_marker(&entry?.file_name()) {
+        if !is_staged_marker(&entry?) {
             return Ok(NativeStoreInspection::Unrecognized { layout });
         }
     }
@@ -328,73 +328,39 @@ fn holds_a_space(layout: &NativeStoreLayout) -> Result<bool, NativeStoreError> {
 /// the exclusive Store lock, whose file stays.
 fn take_over(layout: &NativeStoreLayout, marker: &FormatMarker) -> Result<(), NativeStoreError> {
     publish_marker(layout, marker)?;
-    let named = |path: &Path, name: &std::ffi::OsStr| path.file_name() == Some(name);
-    remove_pinned_contents(&PinnedDirectory::open(layout.root())?, |name| {
-        !named(layout.format_path(), name) && !named(layout.metadata_dir(), name)
+    let named = |path: &Path, entry: &fs::DirEntry| path.file_name() == Some(&entry.file_name());
+    remove_pinned_contents(&PinnedDirectory::open(layout.root())?, |entry| {
+        !named(layout.format_path(), entry) && !named(layout.metadata_dir(), entry)
     })?;
-    remove_pinned_contents(&PinnedDirectory::open(layout.metadata_dir())?, |name| {
-        !named(layout.lock_path(), name)
+    remove_pinned_contents(&PinnedDirectory::open(layout.metadata_dir())?, |entry| {
+        !named(layout.lock_path(), entry)
     })?;
     Ok(())
 }
 
-/// Gives up the Store `store_id`, which its creator could not finish: without
-/// its marker, no other creation takes it over while its files are removed.
-/// `false`, and nothing changed, for another Store or one that holds a Space.
-pub fn withdraw(root: impl AsRef<Path>, store_id: &StoreId) -> Result<bool, NativeStoreError> {
-    let own = |found: &NativeStoreInspection| {
-        matches!(
-            found,
-            NativeStoreInspection::NativeInitializing { marker, .. }
-                | NativeStoreInspection::NativeReady { marker, .. }
-                if marker.store_id() == store_id
-        )
+/// Gives up the creation of the Store `store_id`: its files go, and its marker
+/// stays for the next `init` to take over. `false`, and nothing changed, for
+/// another Store or one that holds a Space.
+pub fn abandon_creation(
+    root: impl AsRef<Path>,
+    store_id: &StoreId,
+) -> Result<bool, NativeStoreError> {
+    let initializing = FormatMarker::new(store_id.clone(), FormatState::Initializing);
+    let layout = match inspect(root)? {
+        NativeStoreInspection::NativeReady { layout, marker } if marker.store_id() == store_id => {
+            layout
+        }
+        NativeStoreInspection::NativeInitializing { marker, .. } => {
+            return Ok(marker == initializing);
+        }
+        _ => return Ok(false),
     };
-    let found = inspect(root)?;
-    if !own(&found) {
-        return Ok(false);
-    }
-    let layout = found.layout();
-    layout.ensure_lock_boundary()?;
     let _store_lock = StoreLock::acquire_existing(layout.lock_path(), SessionMode::Exclusive)?;
-    let found = inspect(layout.root())?;
-    let ready = matches!(found, NativeStoreInspection::NativeReady { .. });
-    if !own(&found) || (ready && holds_a_space(layout)?) {
+    ready_under_lock(&layout, store_id)?;
+    if holds_a_space(&layout)? {
         return Ok(false);
     }
-    fs::remove_file(layout.format_path())?;
-    sync_directory(layout.root())?;
-    Ok(true)
-}
-
-/// Removes the folder `parent/name`, which the caller created and gives up (a
-/// refused `init`), through pinned handles only. The folder is pinned and must
-/// have identity `identity` when one is given; `owned` then reads it at its
-/// path (checked afterwards to still name the pinned folder) and answers `None`
-/// (not the caller's: kept), `Some(false)` (removed only while empty) or
-/// `Some(true)` (its contents removed through that very handle). The name
-/// itself is only ever removed once empty, so whatever replaces the folder
-/// meanwhile is never removed. Returns whether it is gone.
-pub fn remove_owned_folder(
-    parent: &Path,
-    name: &std::ffi::OsStr,
-    identity: Option<&str>,
-    owned: impl FnOnce(&Path) -> Option<bool>,
-) -> io::Result<bool> {
-    let parent = PinnedDirectory::open(parent)?;
-    let folder = parent.open_child(name)?;
-    if identity.is_some_and(|identity| identity != folder.identity_token()) {
-        return Ok(false);
-    }
-    let Some(contents) = owned(folder.display_path()) else {
-        return Ok(false);
-    };
-    folder.verify_path_identity()?;
-    if contents {
-        remove_pinned_contents(&folder, |_| true)?;
-    }
-    drop(folder);
-    parent.remove_empty_child(name)?;
+    take_over(&layout, &initializing)?;
     Ok(true)
 }
 
@@ -716,10 +682,16 @@ fn unique_marker_temp(root: &Path) -> PathBuf {
     ))
 }
 
-fn is_staged_marker(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(|name| {
-        name.starts_with(STAGED_MARKER_PREFIX) && name.ends_with(STAGED_MARKER_SUFFIX)
-    })
+/// Whether `entry` is a file that `unique_marker_temp` named.
+fn is_staged_marker(entry: &fs::DirEntry) -> bool {
+    let name = entry.file_name();
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    name.to_str()
+        .and_then(|name| name.strip_prefix(STAGED_MARKER_PREFIX))
+        .and_then(|name| name.strip_suffix(STAGED_MARKER_SUFFIX))
+        .and_then(|name| name.split_once('-'))
+        .is_some_and(|(process, time)| number(process) && number(time))
+        && entry.file_type().is_ok_and(|kind| kind.is_file())
 }
 
 #[cfg(windows)]
@@ -818,30 +790,10 @@ mod tests {
         assert_eq!(
             fs::read_dir(&root)
                 .unwrap()
-                .filter(|entry| { is_staged_marker(&entry.as_ref().unwrap().file_name()) })
+                .filter(|entry| is_staged_marker(entry.as_ref().unwrap()))
                 .count(),
             0
         );
         fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// A refused `init` removes only its own Store, through pinned handles.
-    #[test]
-    fn only_an_owned_folder_is_removed() {
-        let parent = temporary("owned-folder");
-        fs::create_dir_all(parent.join("a/sub")).unwrap();
-        fs::write(parent.join("a/x"), b"x").unwrap();
-        fs::write(parent.join("a/sub/y"), b"y").unwrap();
-        let name = std::ffi::OsStr::new("a");
-        // Not the caller's, or another folder: kept.
-        assert!(!remove_owned_folder(&parent, name, None, |_| None).unwrap());
-        assert!(!remove_owned_folder(&parent, name, Some("fs:v1:0:0"), |_| Some(true)).unwrap());
-        // Only while empty: refused, kept.
-        assert!(remove_owned_folder(&parent, name, None, |_| Some(false)).is_err());
-        assert!(parent.join("a/sub/y").exists());
-        // The caller's: removed with its contents.
-        assert!(remove_owned_folder(&parent, name, None, |_| Some(true)).unwrap());
-        assert!(!parent.join("a").exists());
-        fs::remove_dir_all(&parent).unwrap();
     }
 }

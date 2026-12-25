@@ -124,17 +124,17 @@ fn remove_pinned_tree(parent: &PinnedDirectory, name: &std::ffi::OsStr) -> io::R
     parent.remove_empty_child(name)
 }
 
-/// Removes the entries of `directory` whose name is `chosen`, through its
-/// pinned handle: each one is named relative to that handle, never by a path
-/// that could lead elsewhere.
+/// Removes the `chosen` entries of `directory` through its pinned handle: each
+/// one is named relative to that handle, never by a path that could lead
+/// elsewhere.
 pub(super) fn remove_pinned_contents(
     directory: &PinnedDirectory,
-    chosen: impl Fn(&std::ffi::OsStr) -> bool,
+    chosen: impl Fn(&std::fs::DirEntry) -> bool,
 ) -> io::Result<()> {
     directory.verify_path_identity()?;
     for entry in std::fs::read_dir(directory.display_path())? {
         let entry = entry?;
-        if !chosen(&entry.file_name()) {
+        if !chosen(&entry) {
             continue;
         }
         let kind = entry.file_type()?;

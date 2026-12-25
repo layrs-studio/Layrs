@@ -67,8 +67,8 @@ pub use fsck::{
 
 pub use format::{
     FORMAT_MAGIC, FORMAT_SCHEMA, FORMAT_VERSION, FormatMarker, FormatState, INTERRUPTED_CREATION,
-    NativeStoreError, NativeStoreInspection, init, inspect, open, open_audit, open_exclusive,
-    other_format_message, remove_owned_folder, withdraw,
+    NativeStoreError, NativeStoreInspection, abandon_creation, init, inspect, open, open_audit,
+    open_exclusive, other_format_message,
 };
 pub use layout::{
     FORMAT_FILE_NAME, LOCK_FILE_NAME, METADATA_DIR_NAME, NativeStoreAudit, NativeStoreExclusive,

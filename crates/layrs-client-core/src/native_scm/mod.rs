@@ -134,6 +134,8 @@ pub enum NativeClientError {
     NeedsRepair,
     InvalidState(&'static str),
     Selector(layrs_graph::scm::SelectorError),
+    /// A new project whose Store holds nothing yet, and why.
+    CreationStopped(Box<Self>),
 }
 
 pub type Result<T> = std::result::Result<T, NativeClientError>;
@@ -152,6 +154,7 @@ impl NativeClientError {
             Self::NeedsRepair => "worktree_needs_repair",
             Self::InvalidState(_) => "invalid_worktree_state",
             Self::Selector(_) => "invalid_selector",
+            Self::CreationStopped(cause) => cause.code(),
         }
     }
 }
@@ -179,6 +182,13 @@ impl fmt::Display for NativeClientError {
                 "Worktree has an interrupted write; run layrs recover before continuing"
             ),
             Self::Selector(error) => error.fmt(f),
+            Self::CreationStopped(cause) => {
+                write!(
+                    f,
+                    "{cause}; {}",
+                    layrs_store_local::scm_v1::INTERRUPTED_CREATION
+                )
+            }
         }
     }
 }

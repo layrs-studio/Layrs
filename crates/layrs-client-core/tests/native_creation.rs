@@ -63,6 +63,18 @@ fn init_starts_over_where_a_creation_stopped_before_its_first_step() {
 }
 
 #[test]
+fn init_refuses_what_only_looks_like_a_staged_marker() {
+    for name in [".FORMAT-1-1.tmp/mine", ".FORMAT-notes.tmp"] {
+        let root = folder("creation-lookalike");
+        let kept = root.join(".layrs").join(name);
+        fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        fs::write(&kept, b"mine").unwrap();
+        assert!(NativeWorkspace::initialize(&*root, "Lookalike").is_err());
+        assert_eq!(fs::read(&kept).unwrap(), b"mine");
+    }
+}
+
+#[test]
 fn of_two_creations_at_once_the_acknowledged_one_stays() {
     for _ in 0..10 {
         let root = folder("creation-race");
