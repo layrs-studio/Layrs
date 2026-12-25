@@ -1,6 +1,5 @@
 use super::{
-    BackendObjectBinding, ByteRange, CasByteStream, CasHead, CasLimits, PutOutcome, ScrubOutcome,
-    ServerCas, V3StoreError, V3StoreResult,
+    ByteRange, CasByteStream, CasLimits, PutOutcome, ServerCas, V3StoreError, V3StoreResult,
 };
 use crate::v3::cas::{
     file_stream, spool_encoded, validate_descriptor, verify_and_hold, verify_file,
@@ -63,34 +62,7 @@ impl FsServerCas {
     }
 
     fn object_path(&self, descriptor: &ObjectDescriptor) -> PathBuf {
-        self.root.join(self.storage_key(descriptor))
-    }
-
-    fn storage_key(&self, descriptor: &ObjectDescriptor) -> PathBuf {
-        let hex = &descriptor.object_id.as_str()[7..];
-        PathBuf::from("objects")
-            .join(kind_name(descriptor.kind))
-            .join(&hex[..2])
-            .join(hex)
-    }
-
-    pub(crate) async fn backend_binding(
-        &self,
-        descriptor: &ObjectDescriptor,
-    ) -> V3StoreResult<BackendObjectBinding> {
-        let path = self.object_path(descriptor);
-        if !tokio::fs::try_exists(&path).await? {
-            return Err(V3StoreError::NotFound);
-        }
-        let storage_key = self
-            .storage_key(descriptor)
-            .to_str()
-            .ok_or_else(|| V3StoreError::Backend("filesystem CAS key is not UTF-8".into()))?
-            .replace('\\', "/");
-        Ok(BackendObjectBinding {
-            storage_key,
-            backend_etag: None,
-        })
+        self.root.join(storage_key(descriptor))
     }
 
     fn temp_path(&self) -> PathBuf {
@@ -142,16 +114,14 @@ impl ServerCas for FsServerCas {
         }
     }
 
-    async fn head(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<Option<CasHead>> {
+    async fn holds(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<bool> {
         validate_descriptor(descriptor, self.limits)?;
         let path = self.object_path(descriptor);
         if !tokio::fs::try_exists(&path).await? {
-            return Ok(None);
+            return Ok(false);
         }
         verify_file(path, descriptor.clone(), self.limits).await?;
-        Ok(Some(CasHead {
-            descriptor: descriptor.clone(),
-        }))
+        Ok(true)
     }
 
     async fn verified_stream(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<CasByteStream> {
@@ -184,17 +154,6 @@ impl ServerCas for FsServerCas {
             None => file_stream(path, range).await?,
         };
         Ok(self.retain_fence(stream))
-    }
-
-    async fn scrub(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<ScrubOutcome> {
-        let path = self.object_path(descriptor);
-        if !tokio::fs::try_exists(&path).await? {
-            return Err(V3StoreError::NotFound);
-        }
-        match verify_file(path, descriptor.clone(), self.limits).await {
-            Ok(()) => Ok(ScrubOutcome::Healthy),
-            Err(error) => Ok(ScrubOutcome::Corrupt(error.to_string())),
-        }
     }
 }
 
@@ -229,6 +188,13 @@ fn open_directory_for_sync(path: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(not(windows))]
 fn open_directory_for_sync(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
+}
+
+/// Where the CAS keeps an object, below its root.
+pub(crate) fn storage_key(descriptor: &ObjectDescriptor) -> String {
+    let hex = &descriptor.object_id.as_str()[7..];
+    let kind = kind_name(descriptor.kind);
+    format!("objects/{kind}/{}/{hex}", &hex[..2])
 }
 
 fn kind_name(kind: ObjectKind) -> &'static str {

@@ -31,8 +31,7 @@ The supported deployment contains:
 - an OCI image or server-packaged static Studio Web build;
 - PostgreSQL on a documented persistent volume for mutable metadata,
   transactions, receipts and event logs;
-- one actually used durable CAS backend: a documented persistent filesystem
-  volume or S3-compatible storage such as MinIO;
+- one durable CAS backend: a documented persistent filesystem volume;
 - local account authentication with password hashing, session/token revocation
   and recovery as the mandatory baseline; OIDC is optional;
 - a one-shot first-administrator bootstrap that consumes a single-use secret,
@@ -82,7 +81,9 @@ bytes.
 - Migration code moves forward only from the new baseline.
 - Tests create fresh V3 fixtures rather than upgrade V2 data.
 - Self-hosting needs no proprietary service and no Git forge.
-- Filesystem CAS supports one durable node; S3/MinIO is the scalable backend.
+- Filesystem CAS supports one durable node. A scalable backend, such as S3, must
+  create an object only where none is, verify it as strictly, and take part in
+  the same backup, GC and fsck.
 - A deployer can create the first administrator without a vendor control plane or
   permanent bootstrap secret.
 - Release gates include restore drills, manifest closure and DB/CAS integrity

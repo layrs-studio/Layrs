@@ -11,7 +11,7 @@ use layrs_store_server::v3::{
     PgV3Repository, PlanContext, PlanLimits, PolicyAuthorizer, PreparedCasObject, PrincipalContext,
     ServerCas, TransferUrlPolicy, V3StoreError, V3StoreResult, deterministic_plan_id,
 };
-use layrs_store_server::v3::{ByteRange, CasByteStream, CasHead, PutOutcome, ScrubOutcome};
+use layrs_store_server::v3::{ByteRange, CasByteStream, PutOutcome};
 use layrs_sync::v3::{ClientId, Compression, ObjectDescriptor, ObjectKind, PrincipalId, RequestId};
 use sqlx::{Executor, PgPool};
 use std::sync::Arc;
@@ -41,10 +41,8 @@ impl ServerCas for BoundTestCas {
         Ok(PutOutcome::AlreadyPresent)
     }
 
-    async fn head(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<Option<CasHead>> {
-        Ok(Some(CasHead {
-            descriptor: descriptor.clone(),
-        }))
+    async fn holds(&self, _descriptor: &ObjectDescriptor) -> V3StoreResult<bool> {
+        Ok(true)
     }
 
     async fn verified_stream(
@@ -61,10 +59,6 @@ impl ServerCas for BoundTestCas {
     ) -> V3StoreResult<CasByteStream> {
         Ok(Box::pin(stream::once(async { Ok(Bytes::new()) })))
     }
-
-    async fn scrub(&self, _descriptor: &ObjectDescriptor) -> V3StoreResult<ScrubOutcome> {
-        Ok(ScrubOutcome::Healthy)
-    }
 }
 
 #[async_trait]
@@ -77,16 +71,7 @@ impl CatalogedCas for BoundTestCas {
             descriptor: descriptor.clone(),
             store_id: self.store_id.clone(),
             storage_key: format!("test/{}", descriptor.object_id),
-            backend_etag: None,
         })
-    }
-
-    async fn prepare_generated(
-        &self,
-        _kind: ObjectKind,
-        _canonical_bytes: Bytes,
-    ) -> V3StoreResult<PreparedCasObject> {
-        Err(V3StoreError::UnsupportedUploadKind)
     }
 }
 

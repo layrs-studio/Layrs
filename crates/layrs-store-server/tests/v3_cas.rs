@@ -8,12 +8,13 @@ use layrs_sync::v3::{Compression, ObjectDescriptor, ObjectKind};
 use serde_json::json;
 use std::{
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 static TEMP: AtomicU64 = AtomicU64::new(1);
-#[path = "support/cas_upload_possession.rs"]
-mod cas_upload_possession;
 
 #[tokio::test]
 async fn existing_filesystem_object_requires_full_verified_upload_body() {
@@ -21,9 +22,67 @@ async fn existing_filesystem_object_requires_full_verified_upload_body() {
     let cas = FsServerCas::open(&root.0, CasLimits::default())
         .await
         .unwrap();
-    let bytes = b"possession-object";
+    let bytes: &[u8] = b"possession-object";
     let descriptor = descriptor(ObjectKind::Chunk, bytes, bytes, Compression::Identity);
-    cas_upload_possession::check(&cas, &descriptor, bytes).await;
+    assert_eq!(
+        cas.put_if_absent(&descriptor, body(bytes)).await.unwrap(),
+        PutOutcome::Installed
+    );
+    let exhausted = Arc::new(AtomicBool::new(false));
+    let observed = exhausted.clone();
+    let input = Bytes::copy_from_slice(bytes);
+    let stream = stream::unfold(Some(input), move |state| {
+        let observed = observed.clone();
+        async move {
+            match state {
+                Some(bytes) => Some((Ok(bytes), None)),
+                None => {
+                    observed.store(true, Ordering::SeqCst);
+                    None
+                }
+            }
+        }
+    });
+    assert_eq!(
+        cas.put_if_absent(&descriptor, Box::pin(stream))
+            .await
+            .unwrap(),
+        PutOutcome::AlreadyPresent
+    );
+    assert!(
+        exhausted.load(Ordering::SeqCst),
+        "existing object still requires consuming the body through EOF"
+    );
+    for wrong in [
+        Vec::new(),
+        bytes[..bytes.len() - 1].to_vec(),
+        vec![b'x'; bytes.len()],
+        [bytes, b"extra"].concat(),
+    ] {
+        assert!(
+            cas.put_if_absent(&descriptor, body(&wrong)).await.is_err(),
+            "empty, truncated, wrong-content or oversized retry cannot prove possession"
+        );
+    }
+    let failing = stream::iter(vec![
+        Ok(Bytes::copy_from_slice(bytes)),
+        Err(V3StoreError::Backend("simulated late read failure".into())),
+    ]);
+    assert!(
+        cas.put_if_absent(&descriptor, Box::pin(failing))
+            .await
+            .is_err(),
+        "a read failure after the declared bytes cannot be silently ignored"
+    );
+    let mut stored = cas.verified_stream(&descriptor).await.unwrap();
+    let mut restored = Vec::new();
+    while let Some(chunk) = stored.next().await {
+        restored.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(
+        restored, bytes,
+        "failed retries preserve the immutable stored object"
+    );
 }
 struct TestDir(PathBuf);
 impl TestDir {
@@ -174,7 +233,7 @@ async fn zstd_is_bounded_and_malformed_input_is_rejected() {
 }
 
 #[tokio::test]
-async fn scrub_and_reads_detect_tampering() {
+async fn every_check_and_read_detects_tampering() {
     let root = TestDir::new();
     let cas = FsServerCas::open(&root.0, CasLimits::default())
         .await
@@ -185,10 +244,7 @@ async fn scrub_and_reads_detect_tampering() {
     let hex = &descriptor.object_id.as_str()[7..];
     let path = root.0.join("objects/chunk").join(&hex[..2]).join(hex);
     std::fs::write(path, b"tampered").unwrap();
-    assert!(matches!(
-        cas.scrub(&descriptor).await.unwrap(),
-        ScrubOutcome::Corrupt(_)
-    ));
+    assert!(cas.holds(&descriptor).await.is_err());
     assert!(cas.verified_stream(&descriptor).await.is_err());
 }
 

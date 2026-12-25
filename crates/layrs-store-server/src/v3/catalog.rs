@@ -199,32 +199,26 @@ async fn install_chunks(
         .map(|o| o.descriptor.object_id.as_str())
         .collect();
     let lengths = lengths(chunks, |d| d.canonical_byte_len)?;
-    let etags: Vec<_> = chunks.iter().map(|o| o.backend_etag.as_deref()).collect();
     sqlx::query(
         r#"
-        INSERT INTO chunks (chunk_id, raw_byte_length, backend_etag)
-        SELECT * FROM UNNEST($1::TEXT[],$2::BIGINT[],$3::TEXT[])
+        INSERT INTO chunks (chunk_id, raw_byte_length)
+        SELECT * FROM UNNEST($1::TEXT[],$2::BIGINT[])
         ON CONFLICT (chunk_id) DO NOTHING
         "#,
     )
     .bind(&ids)
     .bind(&lengths)
-    .bind(&etags)
     .execute(&mut **tx)
     .await?;
     let exact: i64 = sqlx::query_scalar(
         r#"
         SELECT COUNT(*)
-        FROM UNNEST($1::TEXT[],$2::BIGINT[],$3::TEXT[]) AS i(chunk_id,byte_length,etag)
-        WHERE (
-            SELECT raw_byte_length=i.byte_length AND backend_etag IS NOT DISTINCT FROM i.etag
-            FROM chunks WHERE chunk_id=i.chunk_id
-        )
+        FROM UNNEST($1::TEXT[],$2::BIGINT[]) AS i(chunk_id,byte_length)
+        WHERE (SELECT raw_byte_length=i.byte_length FROM chunks WHERE chunk_id=i.chunk_id)
         "#,
     )
     .bind(ids)
     .bind(lengths)
-    .bind(etags)
     .fetch_one(&mut **tx)
     .await?;
     if exact != chunks.len() as i64 {

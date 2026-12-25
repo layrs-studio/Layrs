@@ -391,9 +391,10 @@ impl PgTransactionStore {
     }
 
     async fn view_object(&self, view: &RepositoryView) -> V3StoreResult<PreparedCasObject> {
-        let bytes = Bytes::from(serde_jcs::to_vec(view).map_err(json_error)?);
+        let id = ObjectId::parse(view.id().as_str()).expect("typed RepositoryViewId");
+        let bytes = serde_jcs::to_vec(view).map_err(json_error)?;
         let cas = self.repository.cas();
-        cas.prepare_generated(ObjectKind::RepositoryView, bytes)
+        cas.store_canonical(ObjectKind::RepositoryView, id, bytes)
             .await
     }
 

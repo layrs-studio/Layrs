@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use database::Database;
 use futures_util::stream;
-use layrs_core::scm::{ActorId, ObjectId, SpaceId, StoreId};
+use layrs_core::scm::{ActorId, ObjectId, RepositoryView, SpaceId, StoreId};
 use layrs_store_server::v3::*;
 use layrs_sync::v3::{ClientId, Compression, ObjectDescriptor, ObjectKind, PrincipalId, RequestId};
 use sqlx::{Executor, PgPool};
@@ -244,23 +244,11 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
         CompleteUploadOutcome::AlreadyAdmitted
     );
     // Server-generated catalogue admissions obey the same serialized budget.
+    let view = RepositoryView::new(space.clone(), vec![], vec![], vec![], vec![]).unwrap();
+    let id = ObjectId::parse(view.id().as_str()).unwrap();
+    let bytes = serde_jcs::to_vec(&view).unwrap();
     let generated = cas
-        .prepare_generated(
-            ObjectKind::RepositoryView,
-            Bytes::from(
-                serde_jcs::to_vec(
-                    &layrs_core::scm::RepositoryView::new(
-                        space.clone(),
-                        vec![],
-                        vec![],
-                        vec![],
-                        vec![],
-                    )
-                    .unwrap(),
-                )
-                .unwrap(),
-            ),
-        )
+        .store_canonical(ObjectKind::RepositoryView, id, bytes)
         .await
         .unwrap();
     let mut tx = pool.begin().await.unwrap();

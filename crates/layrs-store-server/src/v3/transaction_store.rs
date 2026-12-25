@@ -13,7 +13,6 @@ use super::{
     V3StoreError, V3StoreResult, collaboration, i64_from_u64, lock_authority, transaction_choose,
     transaction_policy,
 };
-use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use layrs_core::scm::{ObjectId, RepositoryView, SpaceId, Step, Timestamp};
 use layrs_sync::v3::*;

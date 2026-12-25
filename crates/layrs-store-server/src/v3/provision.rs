@@ -7,7 +7,6 @@ use super::transaction_products::{
 };
 use super::transaction_store::insert_view;
 use super::*;
-use bytes::Bytes;
 use layrs_core::scm::{
     Layer, LayerHeadSet, LayerId, LayerKind, LayerSettings, LayerStatus, Metadata, ObjectId,
     RepositoryView, SpaceId,
@@ -292,9 +291,10 @@ impl PgV3Repository {
         let heads = LayerHeadSet::new(layer_id.clone(), vec![]).map_err(bad)?;
         let view = RepositoryView::new(space_id.clone(), vec![heads], vec![], vec![], vec![])
             .map_err(bad)?;
-        let bytes = Bytes::from(serde_jcs::to_vec(&view).map_err(bad)?);
+        let id = ObjectId::parse(view.id().as_str()).map_err(bad)?;
+        let bytes = serde_jcs::to_vec(&view).map_err(bad)?;
         let view_object = cas
-            .prepare_generated(ObjectKind::RepositoryView, bytes)
+            .store_canonical(ObjectKind::RepositoryView, id, bytes)
             .await?;
         Ok(FirstRecords {
             space_id,

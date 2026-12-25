@@ -120,7 +120,7 @@ Avant `restore`, configurer **une base PostgreSQL vide et un nouveau chemin CAS*
 
 Premier exercice local réel du 20 septembre 2026 : 24 objets, 3 Steps, sauvegarde/restauration en 2 111 ms, fichiers et pointeurs d'histoire identiques ; scénarios de corruption/refus vérifiés. Ce petit fixture ne constitue ni un benchmark PME, ni un engagement RPO/RTO. Une mesure plus complète est dans le [runbook de sauvegardes](BACKUPS.md).
 
-Le [runbook de sauvegardes](BACKUPS.md) fournit le profil Compose, le script vérifié et des exemples de timer ; aucun timer n'est installé automatiquement. Les quotas globaux/par Space et les [alertes stockage](STORAGE-BUDGET.md) sont disponibles, leurs variables optionnelles sont transmises par Compose lorsqu'elles sont définies dans l'environnement. S3 reste non supporté dans le serveur normal.
+Le [runbook de sauvegardes](BACKUPS.md) fournit le profil Compose, le script vérifié et des exemples de timer ; aucun timer n'est installé automatiquement. Les quotas globaux/par Space et les [alertes stockage](STORAGE-BUDGET.md) sont disponibles, leurs variables optionnelles sont transmises par Compose lorsqu'elles sont définies dans l'environnement. Le CAS filesystem est le seul stockage d'objets.
 
 ## Entreprise, organisations et projets personnels
 

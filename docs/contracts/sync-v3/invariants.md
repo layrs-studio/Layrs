@@ -404,8 +404,9 @@ authorization, compare-and-swap behavior and replay.
     fallback and per-row store selection are outside V3.
 67. V3 rejects V1/V2 and pre-baseline stores. Git is not a canonical identity,
     storage or required service.
-68. Filesystem and S3 backends implement identical streaming, verification,
-    lease, quota and fsck semantics. PostgreSQL `BYTEA` is not production chunks.
+68. The filesystem is the only CAS backend. Another one must keep its streaming,
+    verification, lease, quota, GC fence and fsck semantics, and never replace an
+    object it holds. PostgreSQL `BYTEA` is not production chunks.
 69. Backup uses CAS-before-reference admission, a transaction-consistent DB/event
     watermark, a CAS snapshot at or after it, and a manifest covering Steps,
     RepositoryViews, FileManifests/Chunks, products, PolicySets,

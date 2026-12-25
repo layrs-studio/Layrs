@@ -1,6 +1,5 @@
 //! Authorization evidence shared by ordinary and administrative transactions.
 use super::*;
-use bytes::Bytes;
 use layrs_core::scm::Timestamp;
 use layrs_sync::v3::*;
 
@@ -109,9 +108,10 @@ pub(crate) async fn snapshot(
     snapshot.authorization_snapshot_id = snapshot.computed_id().map_err(json_error)?;
     let snapshot_object = repository
         .cas()
-        .prepare_generated(
+        .store_canonical(
             ObjectKind::AuthorizationSnapshot,
-            Bytes::from(serde_jcs::to_vec(&snapshot).map_err(json_error)?),
+            snapshot.authorization_snapshot_id.clone(),
+            serde_jcs::to_vec(&snapshot).map_err(json_error)?,
         )
         .await?;
     Ok((snapshot, snapshot_object, authorized && choose_allowed))

@@ -88,7 +88,7 @@ async fn maintenance_excludes_processes_clones_and_outstanding_read_streams() {
     let cas = FsServerCas::open(&root, CasLimits::default())
         .await
         .unwrap();
-    assert!(cas.head(&object).await.unwrap().is_some());
+    assert!(cas.holds(&object).await.unwrap());
     drop(cas);
     assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
     std::fs::remove_dir_all(root).unwrap();

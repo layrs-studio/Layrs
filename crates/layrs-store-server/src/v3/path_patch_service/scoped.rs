@@ -349,8 +349,6 @@ impl PgPathPatchService {
         PgCatalogStore::new(self.repository.clone())
             .install(&mut tx, space, &[&object])
             .await?;
-        sqlx::query("INSERT INTO chunks(chunk_id,raw_byte_length,backend_etag) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
-            .bind(descriptor.object_id.as_str()).bind(i64_from_u64(descriptor.canonical_byte_len)?).bind(&object.backend_etag).execute(&mut *tx).await?;
         sqlx::query("UPDATE layrs_collaboration.scoped_patch_chunks SET supplied_at=COALESCE(supplied_at,transaction_timestamp()) WHERE session_id=$1 AND repo_path=$2 AND ordinal=$3")
             .bind(id).bind(path.as_str()).bind(ordinal as i32).execute(&mut *tx).await?;
         tx.commit().await?;

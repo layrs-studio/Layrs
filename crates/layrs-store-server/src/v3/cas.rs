@@ -65,17 +65,6 @@ pub enum PutOutcome {
     AlreadyPresent,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CasHead {
-    pub descriptor: ObjectDescriptor,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ScrubOutcome {
-    Healthy,
-    Corrupt(String),
-}
-
 #[async_trait]
 pub trait ServerCas: Send + Sync {
     async fn put_if_absent(
@@ -83,14 +72,14 @@ pub trait ServerCas: Send + Sync {
         descriptor: &ObjectDescriptor,
         body: CasByteStream,
     ) -> V3StoreResult<PutOutcome>;
-    async fn head(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<Option<CasHead>>;
+    /// Whether the object is there. One that is there is verified whole.
+    async fn holds(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<bool>;
     async fn verified_stream(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<CasByteStream>;
     async fn verified_range(
         &self,
         descriptor: &ObjectDescriptor,
         range: ByteRange,
     ) -> V3StoreResult<CasByteStream>;
-    async fn scrub(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<ScrubOutcome>;
 }
 
 pub(crate) fn validate_descriptor(

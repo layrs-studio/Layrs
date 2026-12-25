@@ -1,6 +1,6 @@
 # Sauvegardes planifiées et alertes
 
-Cette recette concerne le serveur natif avec **CAS filesystem**. Le démarrage normal ne propose pas de backend S3 ; les composants S3 de la bibliothèque ne constituent pas une installation ni une restauration S3 supportée. Ne pas appliquer ce script à un bucket en supposant sa cohérence garantie.
+Cette recette concerne le serveur natif et son seul stockage d'objets, le **CAS filesystem**.
 
 Le profil Compose `backup` utilise le même binaire que le serveur, le CAS en lecture seule et les credentials de maintenance injectés par fichiers secrets. `scheduled-backup.sh` crée une destination neuve, lance `backup` puis `verify-backup`, garde les logs privés et publie un statut seulement après vérification. Un verrou `flock` refuse les exécutions simultanées. Un échec conserve les éléments partiels pour diagnostic et retourne un code non nul ; il ne met pas à jour la dernière réussite.
 

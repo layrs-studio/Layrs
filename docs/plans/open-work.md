@@ -54,8 +54,8 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Sous Windows, liens symboliques et mode exécutable ne sont pas matérialisés.
 - Le pont Git refuse LFS, les sous-modules et les historiques non
   représentables. Voir son [README](../../crates/layrs-git-bridge/README.md).
-- Pas de stockage S3, de GC en ligne, de suppression d'historique ni
-  d'ordonnanceur CI hébergé.
+- Pas de stockage S3 : un second stockage doit tenir l'[invariant 68](../contracts/sync-v3/invariants.md).
+- Pas de GC en ligne, de suppression d'historique ni d'ordonnanceur CI hébergé.
 
 ## Interface
 

@@ -18,7 +18,6 @@ pub struct PreparedCasObject {
     pub descriptor: ObjectDescriptor,
     pub store_id: String,
     pub storage_key: String,
-    pub backend_etag: Option<String>,
 }
 
 /// Backend-specific CAS/catalog bridge. The CAS implementation must finish
@@ -29,12 +28,6 @@ pub trait CatalogedCas: ServerCas + Send + Sync {
     async fn verify_existing(
         &self,
         descriptor: &ObjectDescriptor,
-    ) -> V3StoreResult<PreparedCasObject>;
-
-    async fn prepare_generated(
-        &self,
-        kind: ObjectKind,
-        canonical_bytes: Bytes,
     ) -> V3StoreResult<PreparedCasObject>;
 
     /// Makes an object durable as its canonical bytes, which `id` names.
