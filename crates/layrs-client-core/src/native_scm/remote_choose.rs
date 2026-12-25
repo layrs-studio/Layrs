@@ -81,6 +81,8 @@ impl NativeRemote {
             if steps.contains_key(&anchor) {
                 continue;
             }
+            // The rest of its history is known once every parent is.
+            let mut missing = BTreeSet::from([anchor.clone()]);
             let mut cursor = None;
             let mut cursors = BTreeSet::new();
             loop {
@@ -102,6 +104,9 @@ impl NativeRemote {
                     if bytes > 64 * 1024 * 1024 {
                         return Err(invalid("choose graph byte limit exceeded"));
                     }
+                    missing.remove(step.id());
+                    let parents = step.parent_step_ids().iter();
+                    missing.extend(parents.filter(|id| !steps.contains_key(*id)).cloned());
                     if let Some(old) = steps.insert(step.id().clone(), step.clone()) {
                         if old != step {
                             return Err(invalid("inconsistent immutable Step"));
@@ -110,6 +115,9 @@ impl NativeRemote {
                     if steps.len() > 100_000 {
                         return Err(invalid("choose graph node limit exceeded"));
                     }
+                }
+                if missing.is_empty() {
+                    break;
                 }
                 match page.next {
                     None => break,

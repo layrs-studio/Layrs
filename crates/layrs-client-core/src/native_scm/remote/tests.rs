@@ -198,3 +198,60 @@ fn manifest_lookup_is_order_independent_and_does_not_hide_missing_chunks() {
         assert_eq!(graph.file_bytes(single.file_id()).unwrap(), chunk.bytes());
     }
 }
+
+#[test]
+fn a_choose_reads_the_shared_history_of_two_heads_once() {
+    use super::test_server::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let tree = Tree::new(vec![]).unwrap();
+    let step = |parents| Step::new(parents, tree.id().clone()).unwrap();
+    let mut trunk = vec![step(vec![])];
+    for _ in 0..4 {
+        trunk.insert(0, step(vec![trunk[0].id().clone()]));
+    }
+    let entry = TreeEntry::new(
+        RepoPathComponent::parse("other").unwrap(),
+        TreeEntryTarget::tree(tree.id().clone()),
+        false,
+    );
+    let other = Tree::new(vec![entry]).unwrap();
+    let old = step(vec![trunk[0].id().clone()]);
+    let new = Step::new(vec![trunk[0].id().clone()], other.id().clone()).unwrap();
+    let (space, layer) = (
+        SpaceId::parse("space:demo").unwrap(),
+        LayerId::parse("layer:test").unwrap(),
+    );
+    let base = bootstrap(&view(&space, &layer, old.id()), old.id());
+    let pages = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let (pages, heads) = (pages.clone(), [old.clone(), new.clone()]);
+        TestServer::start(false, move |request| {
+            let answer = if request.path.ends_with("/whoami") {
+                serde_json::json!({"principal_id": base["principalId"], "actor_id": "actor:alice"})
+            } else if request.path.ends_with("/bootstrap") {
+                base.clone()
+            } else {
+                pages.fetch_add(1, Ordering::Relaxed);
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let head = heads
+                    .iter()
+                    .find(|step| body["anchor"] == step.id().as_str());
+                let at: usize = body["cursor"].as_str().map_or(0, |at| at.parse().unwrap());
+                let page = head.into_iter().chain(&trunk).nth(at).unwrap();
+                let next = (at < trunk.len()).then(|| (at + 1).to_string());
+                serde_json::json!({"anchor": body["anchor"], "steps": [page], "next": next})
+            };
+            ok(answer.to_string().into_bytes())
+        })
+    };
+    let remote =
+        NativeRemote::with_trusted_ca(&server.origin, "token", server.ca.as_bytes()).unwrap();
+    let chosen = [new.id().clone()];
+    let preview = remote
+        .preview_choose(&space, &layer, &chosen, "newer")
+        .unwrap();
+    assert_eq!(preview.discarded_heads, [old.id().clone()]);
+    // A page has one Step: the seven Steps, each read once.
+    assert_eq!(pages.load(Ordering::Relaxed), 7);
+}
