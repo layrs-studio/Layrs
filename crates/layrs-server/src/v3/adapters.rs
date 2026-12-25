@@ -2,8 +2,8 @@ use layrs_core::scm::SpaceId;
 use layrs_sync::v3::{
     ClientId, FetchPlanRequest, FetchPlanResponse, ObjectPlanRequest, ObjectPlanResponse,
     PrincipalId, RequestId, SpaceBootstrap, SpaceEventPage, SpaceEventPageRequest,
-    SyncTransactionReceipt, SyncTransactionRequest, SyncV3Protocol, TransactionReference,
-    TransactionRequestType, ValidateV3,
+    StepClosureRequest, SyncTransactionReceipt, SyncTransactionRequest, SyncV3Protocol,
+    TransactionReference, TransactionRequestType, ValidateV3,
 };
 
 use super::{error::V3HttpError, state::AuthenticatedPrincipal};
@@ -19,6 +19,12 @@ impl SpaceBoundWireRequest for ObjectPlanRequest {
 }
 
 impl SpaceBoundWireRequest for FetchPlanRequest {
+    fn space_id(&self) -> &SpaceId {
+        &self.space_id
+    }
+}
+
+impl SpaceBoundWireRequest for StepClosureRequest {
     fn space_id(&self) -> &SpaceId {
         &self.space_id
     }

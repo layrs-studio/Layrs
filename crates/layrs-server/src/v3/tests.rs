@@ -9,8 +9,8 @@ use futures_util::{StreamExt, stream};
 use layrs_core::scm::SpaceId;
 use layrs_sync::v3::{
     FetchPlanRequest, FetchPlanResponse, ObjectPlanRequest, ObjectPlanResponse, PrincipalId,
-    SpaceBootstrap, SpaceEventPage, SpaceEventPageRequest, SyncTransactionReceipt,
-    SyncTransactionRequest, TransactionReference, ValidateV3,
+    SpaceBootstrap, SpaceEventPage, SpaceEventPageRequest, StepClosureRequest,
+    SyncTransactionReceipt, SyncTransactionRequest, TransactionReference, ValidateV3,
 };
 use std::sync::{
     Arc, Mutex,
@@ -26,6 +26,8 @@ const FETCH_PLAN_REQUEST: &str =
     include_str!("../../../../docs/contracts/sync-v3/examples/fetch-plan-request.json");
 const FETCH_PLAN_RESPONSE: &str =
     include_str!("../../../../docs/contracts/sync-v3/examples/fetch-plan-response.json");
+const STEP_CLOSURE_REQUEST: &str =
+    include_str!("../../../../docs/contracts/sync-v3/examples/step-closure-request.json");
 const EVENT_REQUEST: &str =
     include_str!("../../../../docs/contracts/sync-v3/examples/event-page-request.json");
 const EVENT_RESPONSE: &str =
@@ -98,6 +100,14 @@ impl V3Facade for MockFacade {
         _request: FetchPlanRequest,
     ) -> Result<FetchPlanResponse, V3ServiceError> {
         serde_json::from_str(FETCH_PLAN_RESPONSE).map_err(|_| V3ServiceError::Internal)
+    }
+
+    async fn step_closure(
+        &self,
+        _principal: &AuthenticatedPrincipal,
+        _request: StepClosureRequest,
+    ) -> Result<DownloadStream, V3ServiceError> {
+        Ok(Box::pin(stream::iter([Ok(Bytes::from_static(b"records"))])))
     }
 
     async fn transact(
@@ -273,7 +283,7 @@ async fn response_body(response: axum::response::Response) -> Bytes {
 }
 
 #[tokio::test]
-async fn all_seven_routes_have_exact_methods_and_no_v1_mount() {
+async fn every_route_has_its_exact_method_and_no_v1_mount() {
     let facade = Arc::new(MockFacade::default());
     let app = test_router(facade, V3HttpLimits::default());
     let transaction = serde_json::to_vec(&transaction_request()).unwrap();
@@ -292,6 +302,11 @@ async fn all_seven_routes_have_exact_methods_and_no_v1_mount() {
             "/v3/spaces/space:demo/fetch-plans",
             FETCH_PLAN_REQUEST,
         ),
+        json_request(
+            "POST",
+            "/v3/spaces/space:demo/step-closures",
+            STEP_CLOSURE_REQUEST,
+        ),
         json_request("POST", "/v3/spaces/space:demo/transactions", transaction),
         json_request("POST", "/v3/spaces/space:demo/events/page", EVENT_REQUEST),
         upload_request(Body::from("abcd"), Some(4)),
@@ -302,6 +317,7 @@ async fn all_seven_routes_have_exact_methods_and_no_v1_mount() {
     ];
     let expected_statuses = [
         StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::OK,
         StatusCode::OK,
         StatusCode::OK,
         StatusCode::OK,
@@ -319,6 +335,7 @@ async fn all_seven_routes_have_exact_methods_and_no_v1_mount() {
         "/v3/spaces/space:demo/bootstrap",
         "/v3/spaces/space:demo/object-plans",
         "/v3/spaces/space:demo/fetch-plans",
+        "/v3/spaces/space:demo/step-closures",
         "/v3/spaces/space:demo/transactions",
         "/v3/spaces/space:demo/events/page",
         "/v3/transfers/uploads",
@@ -339,13 +356,42 @@ async fn all_seven_routes_have_exact_methods_and_no_v1_mount() {
             .status(),
         StatusCode::NOT_FOUND
     );
+    // A newer client recognises a route this server does not have.
+    let unknown = app
+        .oneshot(request("GET", "/v3/unknown", Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    let body = to_bytes(unknown.into_body(), 4096).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn a_step_closure_is_answered_in_its_media_type_within_its_limits() {
+    let app = test_router(Arc::new(MockFacade::default()), V3HttpLimits::default());
+    let path = "/v3/spaces/space:demo/step-closures";
+    let answer = app
+        .clone()
+        .oneshot(json_request("POST", path, STEP_CLOSURE_REQUEST))
+        .await
+        .unwrap();
     assert_eq!(
-        app.oneshot(request("GET", "/v3/unknown", Body::empty()))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
+        answer.headers()[header::CONTENT_TYPE],
+        layrs_sync::v3::STEP_CLOSURE_MEDIA_TYPE
     );
+    let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body, "records");
+
+    let mut request: StepClosureRequest = serde_json::from_str(STEP_CLOSURE_REQUEST).unwrap();
+    let id = request.wanted_step_ids[0].clone();
+    request.wanted_step_ids = vec![id; layrs_sync::v3::MAX_CLOSURE_STEP_IDS + 1];
+    let too_many = serde_json::to_vec(&request).unwrap();
+    let refused = app
+        .oneshot(json_request("POST", path, too_many))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

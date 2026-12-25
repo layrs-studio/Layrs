@@ -221,6 +221,7 @@ fn contract_examples_decode_into_v3_types() {
     let _: ObjectPlanResponse = parses("object-plan-response.json");
     let _: FetchPlanRequest = parses("fetch-plan-request.json");
     let _: FetchPlanResponse = parses("fetch-plan-response.json");
+    let _: StepClosureRequest = parses("step-closure-request.json");
     let _: SpaceEventPageRequest = parses("event-page-request.json");
     let _: SpaceEventPage = parses("event-page-response.json");
     let _: SpaceEventPage = parses("event-page-policy-response.json");

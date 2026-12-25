@@ -8,7 +8,7 @@ mod operation_dag;
 mod selectors;
 mod step_dag;
 
-pub use ancestry::Ancestry;
+pub use ancestry::{Ancestry, FEW_STEPS, steps_beyond};
 pub use error::{GraphObjectKind, ScmGraphError};
 pub use heads::{NormalizedHeads, normalize_heads, validate_heads, validate_repository_view};
 pub use operation_dag::OperationDag;

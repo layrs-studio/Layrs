@@ -40,6 +40,7 @@ rcgen = "0.13"
 layrs-client-core = { path = "../layrs-client-core" }
 layrs-store-local = { path = "../layrs-store-local", features = ["test-support"] }
 tower = { version = "0.5", features = ["util"] }
+zstd = "0.13"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

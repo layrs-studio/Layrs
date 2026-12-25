@@ -50,6 +50,10 @@ pub fn router(state: V3HttpState) -> Router {
             post(endpoints::fetch_plan),
         )
         .route(
+            "/v3/spaces/:space_id/step-closures",
+            post(endpoints::step_closure),
+        )
+        .route(
             "/v3/spaces/:space_id/transactions",
             post(endpoints::transact),
         )

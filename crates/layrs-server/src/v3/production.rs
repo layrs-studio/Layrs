@@ -1,7 +1,8 @@
 //! Real V3 adapter over PostgreSQL, native CAS, policy and authenticated identity.
 use super::{
-    AuthenticatedPrincipal, ByteRange, DownloadResult, RequestedRange, StoredTransactionReceipt,
-    UploadDisposition, UploadResult, UploadStream, V3Facade, V3ServiceError, resolve_range,
+    AuthenticatedPrincipal, ByteRange, DownloadResult, DownloadStream, RequestedRange,
+    StoredTransactionReceipt, UploadDisposition, UploadResult, UploadStream, V3Facade,
+    V3ServiceError, resolve_range,
 };
 use crate::identity::BearerVerifier;
 use async_trait::async_trait;
@@ -414,6 +415,20 @@ impl V3Facade for ProductionV3Facade {
         plans
             .object_plan_response(&context, &plan)
             .map_err(map_error)
+    }
+    async fn step_closure(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        request: StepClosureRequest,
+    ) -> Result<DownloadStream, V3ServiceError> {
+        let principal = self.principal(principal).await?;
+        let authority = self.authority(&request.space_id).await?;
+        let records = self
+            .repository
+            .step_closure(&principal, &authority, request)
+            .await
+            .map_err(map_error)?;
+        Ok(Box::pin(records.map(|piece| piece.map_err(map_error))))
     }
     async fn fetch_plan(
         &self,

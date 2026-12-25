@@ -8,7 +8,7 @@ use layrs_sync::v3::*;
 use reqwest::blocking::Response;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{io::BufReader, path::Path};
 #[path = "path_patch_drill.rs"]
 mod path_patch_drill;
 #[path = "projection_drill.rs"]
@@ -44,6 +44,32 @@ impl Http {
             max_objects: 10000,
         };
         ok(self.post("fetch-plans", request))
+    }
+    fn ask_closure(&self, epoch: u64, held: &[StepId], received: u64, step: &StepId) -> Response {
+        let request = StepClosureRequest {
+            protocol: SyncV3Protocol::V3,
+            message_type: StepClosureRequestType::Request,
+            space_id: self.space.clone(),
+            authorization_epoch: epoch,
+            wanted_step_ids: vec![step.clone()],
+            held_step_ids: held.to_vec(),
+            received_objects: received,
+        };
+        self.post("step-closures", request)
+    }
+    /// The objects of the answer after the `received` first ones.
+    fn closure(
+        &self,
+        epoch: u64,
+        held: &[StepId],
+        received: u64,
+        step: &StepId,
+    ) -> Vec<(ObjectKind, Vec<u8>)> {
+        let answer = self.ask_closure(epoch, held, received, step);
+        assert_eq!(answer.headers()["content-type"], STEP_CLOSURE_MEDIA_TYPE);
+        let records = zstd::stream::read::Decoder::new(answer).unwrap();
+        let mut records = ClosureReader::new(BufReader::new(records), received);
+        std::iter::from_fn(|| records.object(1024 * 1024).unwrap()).collect()
     }
     fn object(&self, step: &StepId, id: &str, kind: ObjectKind) -> Vec<u8> {
         let plan = self.plan(object_claim(step, id, kind, None));
@@ -193,6 +219,38 @@ fn denied(plan: FetchPlanResponse) {
     assert_eq!(plan.denied_claims.len(), 1);
 }
 
+/// The answer goes on after what was received, and leaves out what the client
+/// holds. `step` is a merge.
+fn closures_carry_what_is_not_held(read: &Http, epoch: u64, step: &StepId) {
+    let whole = read.closure(epoch, &[], 0, step);
+    let merge: Step = serde_json::from_slice(&whole[0].1).unwrap();
+    assert_eq!(merge.id(), step);
+    for received in [1, whole.len() - 1, whole.len()] {
+        assert_eq!(
+            read.closure(epoch, &[], received as u64, step),
+            whole[received..]
+        );
+    }
+    let new = read.closure(epoch, merge.parent_step_ids(), 0, step);
+    let steps = |objects: &[(ObjectKind, Vec<u8>)]| {
+        let steps = objects.iter().filter(|(kind, _)| *kind == ObjectKind::Step);
+        steps.count()
+    };
+    assert_eq!((steps(&whole), steps(&new)), (4, 1));
+    // The merged file alone differs: two Trees lead to its Conflict, which
+    // names the three versions that were merged.
+    let kinds: Vec<_> = new.iter().map(|(kind, _)| *kind).collect();
+    let mut expected = vec![
+        ObjectKind::Step,
+        ObjectKind::Tree,
+        ObjectKind::Tree,
+        ObjectKind::Conflict,
+    ];
+    expected.extend([ObjectKind::FileManifest, ObjectKind::Chunk].repeat(3));
+    assert_eq!(kinds, expected);
+    assert!(read.closure(epoch, &[step.clone()], 0, step).is_empty());
+}
+
 pub fn run(
     remote: &NativeRemote,
     root: &Path,
@@ -280,6 +338,8 @@ pub fn run(
     assert_eq!(file, read.file_id(&step, "private.txt"));
     let old = read.plan(file_claim(&step, &file, "private.txt"));
     assert!(old.denied_claims.is_empty());
+    let epoch = bootstrap.authorization_epoch;
+    closures_carry_what_is_not_held(&read, epoch, &step);
     let (set, product, receipt) = admin.activate(&bootstrap, &principal, false);
     let restricted = reader.bootstrap(&provision.space_id).unwrap();
     assert!(restricted.content_access.is_some());
@@ -291,6 +351,10 @@ pub fn run(
             .content_access
             .is_none()
     );
+    let stale = admin.ask_closure(epoch, &[], 0, &step);
+    assert_eq!(stale.status().as_u16(), 409);
+    let closed = read.ask_closure(restricted.authorization_epoch, &[], 0, &step);
+    assert_eq!(closed.status().as_u16(), 403);
     // Old capabilities, including Range, cannot survive the changed epoch.
     assert!(
         !read

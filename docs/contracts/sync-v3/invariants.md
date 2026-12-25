@@ -168,7 +168,8 @@ authorization, compare-and-swap behavior and replay.
 ## 5. Fetch, reachability and audit objects
 
 26. CAS bytes and canonical records are downloaded only through a fetch plan and
-    GET capability. Direct digest GET endpoints are forbidden.
+    GET capability, or as part of a step closure (28a). Direct digest GET
+    endpoints are forbidden.
 27. Normal object/file claims identify a visible root and normalized RepoPath;
     the server independently traverses closure and evaluates exact path policy.
     It follows at most 256 edges below a root: a deeper object is claimed from a
@@ -178,6 +179,24 @@ authorization, compare-and-swap behavior and replay.
 28. AuthorizationSnapshot is fetchable only through its dedicated claim and an
     explicit `audit` or `administration` authorization. It is not reachable to a
     normal repository reader merely because its ID appears in a receipt.
+28a. `POST /v3/spaces/{spaceId}/step-closures` answers, in one response, all that
+    `wantedStepIds` and their ancestors name beyond what `heldStepIds` and theirs
+    name. It serves only a principal who may fetch every path of the Space, at
+    the `authorizationEpoch` of the request; both are checked again while the
+    answer is sent, and an access that ends cuts it short. A wanted or held Step
+    that the Space does not know is ignored.
+    The answer is one Zstandard frame of records: a JSON line
+    `{"object":{"kind":…,"byteLength":N}}` and the N canonical bytes of the
+    object, then the line `{"end":{"objects":N}}`, without which the answer was
+    cut short. The same request with `receivedObjects` goes on after so many
+    records. A File whose Chunks weigh more than 1 MiB, and an object that is not
+    available, are left out: they are claimed through a fetch plan. A few objects
+    the client holds may be sent again.
+    The client takes no completeness from the answer. It verifies every object
+    against its ID, follows what the wanted Steps name down to objects its Store
+    admits, claims what is missing and drops what nothing names, before it admits
+    anything. A server without this route answers 404 `not_found`, as for any
+    unknown route: the client then claims every object.
 29. Every GET capability binds principal, epoch, Space, client, request, plan,
     claim, descriptor/digest, method, expiry and resume token. Epoch change or
     revocation invalidates upload, fetch and cursor capabilities.

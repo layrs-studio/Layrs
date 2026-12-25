@@ -4,8 +4,8 @@ use futures_core::Stream;
 use layrs_core::scm::SpaceId;
 use layrs_sync::v3::{
     FetchPlanRequest, FetchPlanResponse, ObjectPlanRequest, ObjectPlanResponse, PrincipalId,
-    SpaceBootstrap, SpaceEventPage, SpaceEventPageRequest, SyncTransactionReceipt,
-    SyncTransactionRequest, TransactionReference, ValidateV3,
+    SpaceBootstrap, SpaceEventPage, SpaceEventPageRequest, StepClosureRequest,
+    SyncTransactionReceipt, SyncTransactionRequest, TransactionReference, ValidateV3,
 };
 use serde::Serialize;
 use std::{pin::Pin, sync::Arc};
@@ -264,6 +264,15 @@ pub trait V3Facade: Send + Sync {
         request: FetchPlanRequest,
     ) -> Result<FetchPlanResponse, V3ServiceError>;
 
+    /// The records of a step closure, in the media type of its contract.
+    async fn step_closure(
+        &self,
+        _principal: &AuthenticatedPrincipal,
+        _request: StepClosureRequest,
+    ) -> Result<DownloadStream, V3ServiceError> {
+        Err(V3ServiceError::Unavailable)
+    }
+
     async fn transact(
         &self,
         principal: &AuthenticatedPrincipal,
@@ -303,6 +312,7 @@ pub trait V3Facade: Send + Sync {
 pub struct V3HttpLimits {
     pub object_plan_json_bytes: usize,
     pub fetch_plan_json_bytes: usize,
+    pub step_closure_json_bytes: usize,
     pub transaction_json_bytes: usize,
     pub events_json_bytes: usize,
     pub upload_encoded_bytes: u64,
@@ -313,6 +323,7 @@ impl Default for V3HttpLimits {
         Self {
             object_plan_json_bytes: 4 * 1024 * 1024,
             fetch_plan_json_bytes: 4 * 1024 * 1024,
+            step_closure_json_bytes: 1024 * 1024,
             transaction_json_bytes: 16 * 1024 * 1024,
             events_json_bytes: 64 * 1024,
             upload_encoded_bytes: 64 * 1024 * 1024,

@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://layrs.dev/schemas/sync-v3/step-closure.schema.json",
+  "title": "Layrs Sync V3 step closure",
+  "description": "What Steps and their history name beyond the Steps a client holds. The answer is one Zstandard frame of records: a Record line, then the bytes of the object it introduces.",
+  "oneOf": [{ "$ref": "#/$defs/Request" }, { "$ref": "#/$defs/Record" }],
+  "$defs": {
+    "StepIds": {
+      "type": "array", "maxItems": 4096,
+      "items": { "$ref": "common.schema.json#/$defs/StepId" }
+    },
+    "Request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "type", "spaceId", "authorizationEpoch", "wantedStepIds", "heldStepIds", "receivedObjects"],
+      "properties": {
+        "protocol": { "const": "layrs.sync.v3" },
+        "type": { "const": "stepClosureRequest" },
+        "spaceId": { "$ref": "common.schema.json#/$defs/SpaceId" },
+        "authorizationEpoch": { "type": "integer", "minimum": 1 },
+        "wantedStepIds": { "$ref": "#/$defs/StepIds" },
+        "heldStepIds": { "$ref": "#/$defs/StepIds" },
+        "receivedObjects": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "Record": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["object"],
+          "properties": {
+            "object": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "byteLength"],
+              "properties": {
+                "kind": { "enum": ["step", "tree", "file_manifest", "chunk", "conflict", "symlink", "tombstone"] },
+                "byteLength": { "type": "integer", "minimum": 0, "maximum": 67108864 }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["end"],
+          "properties": {
+            "end": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["objects"],
+              "properties": { "objects": { "type": "integer", "minimum": 0 } }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

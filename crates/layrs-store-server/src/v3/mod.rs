@@ -47,6 +47,7 @@ mod sealed_cursor;
 pub use sealed_cursor::SEALED_CURSOR_MAX_CHARS;
 mod service_io;
 mod space_access;
+mod step_closure;
 mod transaction_authorization;
 mod transaction_choose;
 mod transaction_plan;

@@ -182,6 +182,7 @@ const cases = [
   ["policy-set.json", "authorization.schema.json"],
   ["receipt.json", "receipt.schema.json"],
   ["rejected-receipt.json", "receipt.schema.json"],
+  ["step-closure-request.json", "step-closure.schema.json"],
   ["transaction.json", "transaction.schema.json"],
   ["transaction-error.json", "transaction-error.schema.json"],
 ];

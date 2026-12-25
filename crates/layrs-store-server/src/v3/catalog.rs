@@ -457,6 +457,26 @@ impl PgRootedFetchResolver {
             .collect()
     }
 
+    /// The Manifest and the Chunks of each File this Space can rebuild.
+    pub(super) async fn file_objects(
+        repository: &PgV3Repository,
+        space_id: &SpaceId,
+        files: &[String],
+    ) -> V3StoreResult<Vec<(FileManifestId, Vec<ObjectDescriptor>)>> {
+        let files: Vec<_> = files.iter().map(|id| (id.as_str(), &[][..])).collect();
+        let mut db = repository.pool().acquire().await?;
+        let manifests = Self::select_manifests(&mut db, space_id, &files).await?;
+        let ids: Vec<_> = manifests.values().map(FileManifestId::as_str).collect();
+        let mut chunks = chunks::descriptors(&mut db, space_id, &ids).await?;
+        Ok(manifests
+            .into_values()
+            .map(|id| {
+                let chunks = chunks.remove(id.as_str()).unwrap_or_default();
+                (id, chunks)
+            })
+            .collect())
+    }
+
     /// Resolves the claim of one transfer, refused as a whole when the Space
     /// itself is no longer allowed.
     pub async fn resolve_transfer(

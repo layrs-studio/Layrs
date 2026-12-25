@@ -10,8 +10,8 @@ use axum::{
 };
 use futures_util::TryStreamExt;
 use layrs_sync::v3::{
-    FetchPlanRequest, ObjectPlanRequest, SpaceEventPageRequest, SyncTransactionRequest,
-    TransactionReference,
+    FetchPlanRequest, ObjectPlanRequest, STEP_CLOSURE_MEDIA_TYPE, SpaceEventPageRequest,
+    StepClosureRequest, SyncTransactionRequest, TransactionReference,
 };
 
 use std::time::Duration;
@@ -27,7 +27,7 @@ use super::{
     error::V3HttpError,
     range::{RequestedRange, parse_range_header, resolve_range},
     running::TransactionOutcome,
-    state::{AuthenticatedPrincipal, DownloadResult, V3HttpState, V3ServiceError},
+    state::{AuthenticatedPrincipal, DownloadResult, DownloadStream, V3HttpState, V3ServiceError},
 };
 
 pub async fn provision_space(
@@ -387,6 +387,20 @@ pub async fn fetch_plan(
     Ok(Json(response).into_response())
 }
 
+pub async fn step_closure(
+    State(state): State<V3HttpState>,
+    Path(space): Path<String>,
+    request: Request,
+) -> Result<Response, V3HttpError> {
+    let principal = authenticate(&state, json_token(&request)?).await?;
+    let limit = state.limits().step_closure_json_bytes;
+    let body: StepClosureRequest = limited_json(request, limit).await?;
+    validate_wire_request(&space, &body)?;
+    let records = state.facade().step_closure(&principal, body).await?;
+    let media_type = HeaderValue::from_static(STEP_CLOSURE_MEDIA_TYPE);
+    Ok(([(CONTENT_TYPE, media_type)], streamed(records)).into_response())
+}
+
 pub async fn transact(
     State(state): State<V3HttpState>,
     Path(space): Path<String>,
@@ -605,6 +619,10 @@ fn requested_range(headers: &axum::http::HeaderMap) -> Result<Option<RequestedRa
         .map_err(|_| V3HttpError::invalid_request("invalid_range"))
 }
 
+fn streamed(body: DownloadStream) -> Body {
+    Body::from_stream(body.map_err(|_| std::io::Error::other("download stream failed")))
+}
+
 fn download_response(
     result: DownloadResult,
     requested_range: Option<RequestedRange>,
@@ -628,12 +646,7 @@ fn download_response(
         StatusCode::OK
     };
     let length = result.served_range.len();
-    let body = Body::from_stream(
-        result
-            .body
-            .map_err(|_| std::io::Error::other("download stream failed")),
-    );
-    let mut response = Response::new(body);
+    let mut response = Response::new(streamed(result.body));
     *response.status_mut() = status;
     response
         .headers_mut()
