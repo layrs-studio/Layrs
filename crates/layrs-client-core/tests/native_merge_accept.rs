@@ -632,6 +632,45 @@ fn a_conflict_is_resolved_beside_files_larger_than_the_output_budget() {
     assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"a\nb\nc\n");
 }
 
+/// Admission reads a merge's history up to its base: what lies below it may be
+/// of any length.
+#[test]
+fn a_merge_above_a_long_history_is_admitted() {
+    let f = Fixture::new();
+    let w = f.workspace();
+    let base = head(&w);
+    let store = scm_v1::open(w.store_root()).unwrap();
+    let reader = NativeScmReader::new(&store).unwrap();
+    let tree = reader
+        .get_step(&base)
+        .unwrap()
+        .unwrap()
+        .root_tree_id()
+        .clone();
+    drop(reader);
+    drop(store);
+    let mut top = base.clone();
+    let mut steps = Vec::new();
+    for _ in 0..16_385 {
+        let step = Step::new(vec![top], tree.clone()).unwrap();
+        top = step.id().clone();
+        steps.push(CanonicalObject::Step(step));
+    }
+    let space = w.state().unwrap().space.id().clone();
+    let admissions = steps
+        .iter()
+        .map(|step| SpaceObjectAdmission::new(space.clone(), step.object_id()))
+        .collect();
+    let transaction = MutationStamp::fresh().unwrap().transaction_id;
+    let history = WriteBatch::new(transaction, steps, vec![], admissions, vec![]).unwrap();
+    scm_v1::plant_records(w.store_root(), &history).unwrap();
+    assert!(w.fast_forward_layer(&layer(&w), &base, &top).unwrap());
+    let preview = clean(&f, &w);
+    w.accept_merge(&preview).unwrap();
+    assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"A\nb\nc\n");
+    assert_eq!(fs::read(f.0.join("b")).unwrap(), b"new\n");
+}
+
 #[test]
 fn store_refuses_a_local_weave_operation_without_canonical_receipt() {
     let f = Fixture::new();

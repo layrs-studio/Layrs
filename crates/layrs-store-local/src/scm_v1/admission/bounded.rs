@@ -9,8 +9,8 @@
 //! {o}`, or `H' = {o}` for an integration of exactly `H`. Ancestry is asked
 //! only where a rule needs it, by walking parents from the descendant (the
 //! durable frontier's membership is walked once, from the heads, and
-//! remembered). The complete resolver stays for a Store with an unreadable pack
-//! and for Weave Products, whose merge bases need the whole Step DAG.
+//! remembered), and a merge's history only up to its base. The complete
+//! resolver stays for a Store with an unreadable pack.
 use super::*;
 use std::collections::VecDeque;
 

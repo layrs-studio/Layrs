@@ -1,6 +1,7 @@
 //! Contextual receipt checks within the single native write transaction.
 use super::*;
 use layrs_core::scm::TreeEntryTarget;
+use layrs_graph::scm::Ancestry;
 use layrs_store::scm::CanonicalProduct;
 use layrs_sync::v3::{MergeBase, ProductEnvelope};
 use layrs_weave::graph_merge::PlannedConflict;
@@ -91,18 +92,14 @@ impl CompositeAdmissionResolver<'_> {
                 _ => Err(rejected("virtual base unsupported by native admission")),
             })
             .collect::<Result<Vec<_>>>()?;
-        if self.step_dag.merge_bases(&heads).map_err(rejected)? != bases {
+        let ancestry = Ancestry::read(&heads, |id| self.step_parents(id))?;
+        if ancestry.merge_bases(|id| self.step_parents(id))? != bases {
             return Err(rejected("receipt bases differ from graph"));
         }
         for set in [&record.source_heads, &record.target_heads_before] {
-            for (i, a) in set.iter().enumerate() {
-                for b in set.iter().skip(i + 1) {
-                    if self.step_dag.is_ancestor(a, b).map_err(rejected)?
-                        || self.step_dag.is_ancestor(b, a).map_err(rejected)?
-                    {
-                        return Err(rejected("receipt head set is not antichain"));
-                    }
-                }
+            let related = |head| set.iter().any(|other| ancestry.precedes(head, other));
+            if set.iter().any(related) {
+                return Err(rejected("receipt head set is not antichain"));
             }
         }
         let walked = self.memo_scope().map(|scope| {

@@ -113,11 +113,11 @@ pub struct CompositeAdmissionResolver<'a> {
 /// The new Steps below a new Step, and the durable Steps they rest on.
 type NewBelow = (HashSet<StepId>, Vec<StepId>);
 
-/// The memo scope of the Store `store_id` at `root` (`with_memo_scope`).
 /// The Steps one Operation's observations reached from its resulting
 /// heads, and those still to walk.
 type ObservationWalk = (HashSet<StepId>, Vec<StepId>);
 
+/// The memo scope of the Store `store_id` at `root` (`with_memo_scope`).
 pub(crate) fn memo_scope_of(store_id: &StoreId, root: &std::path::Path) -> String {
     format!(
         "{store_id}
@@ -137,19 +137,9 @@ impl<'a> CompositeAdmissionResolver<'a> {
     /// carries and the durable records it names (`bounded.rs`), so a write
     /// costs the same however long the history is, with no bound on it. The
     /// complete resolver stays where history must be read: beside an unreadable
-    /// pack and for a batch carrying a Weave Product (merge bases need the Step
-    /// DAG).
+    /// pack.
     pub fn bounded(reader: &'a dyn ScmReader, batch: &'a WriteBatch) -> Result<Self> {
-        // A Product carried or admitted by id: its context needs the Step DAG.
-        let products = batch
-            .canonical_objects()
-            .iter()
-            .any(|object| matches!(object, CanonicalObject::Product(_)))
-            || batch
-                .admissions()
-                .iter()
-                .any(|admission| matches!(admission.object_id(), StoreObjectId::Product(_)));
-        let bounded = !products && reader.durable_admission_proves_closure()?;
+        let bounded = reader.durable_admission_proves_closure()?;
         let result = Self::with_mode(reader, batch, bounded).map(|resolver| Self {
             trusts_bases: true,
             ..resolver
@@ -419,9 +409,7 @@ impl<'a> CompositeAdmissionResolver<'a> {
                         );
                     }
                 }
-                // History beyond the complete resolver's bounds, history its
-                // graph replay rejects (the integration order of
-                // `OperationDag::from_history`, a known defect), or durable
+                // History beyond the complete resolver's bounds, or durable
                 // history it cannot load (damage bounded admission trusts by
                 // design): no verdict.
                 Err(
@@ -1531,24 +1519,35 @@ impl<'a> CompositeAdmissionResolver<'a> {
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let relations = self.ancestor_relations.fetch_add(1, Ordering::Relaxed) + 1;
-            require_budget("ancestor relations", relations, MAX_ANCESTOR_RELATIONS)?;
-            let step = self
-                .reader
-                .get_step(&id)?
-                .ok_or_else(|| StoreError::Corruption {
-                    message: format!("Step DAG references Step {id} that cannot be read"),
-                })?;
-            for parent in step.parent_step_ids() {
-                if parent == ancestor {
+            for parent in self.step_parents(&id)? {
+                if parent == *ancestor {
                     return Ok(true);
                 }
-                if !seen.contains(parent) {
-                    pending.push(parent.clone());
+                if !seen.contains(&parent) {
+                    pending.push(parent);
                 }
             }
         }
         Ok(false)
+    }
+
+    /// The parents of a Step of the batch or the Store, a visit charged to the
+    /// ancestor relations budget. A Step it cannot read is corruption.
+    fn step_parents(&self, id: &StepId) -> Result<Vec<StepId>> {
+        let relations = self.ancestor_relations.fetch_add(1, Ordering::Relaxed) + 1;
+        require_budget("ancestor relations", relations, MAX_ANCESTOR_RELATIONS)?;
+        if let Some(CanonicalObject::Step(step)) =
+            self.overlay_object(&StoreObjectId::Step(id.clone()))
+        {
+            return Ok(step.parent_step_ids().to_vec());
+        }
+        let step = self
+            .reader
+            .get_step(id)?
+            .ok_or_else(|| StoreError::Corruption {
+                message: format!("Step DAG references Step {id} that cannot be read"),
+            })?;
+        Ok(step.parent_step_ids().to_vec())
     }
 
     /// `operation_reaches_step` without the Step DAG: equality with a head
@@ -1595,26 +1594,8 @@ impl<'a> CompositeAdmissionResolver<'a> {
             if !reached.insert(next.clone()) {
                 continue;
             }
-            let relations = self.ancestor_relations.fetch_add(1, Ordering::Relaxed) + 1;
-            require_budget("ancestor relations", relations, MAX_ANCESTOR_RELATIONS)?;
-            let parents = match self.new_steps.get(&next) {
-                Some(step) => step.parent_step_ids().to_vec(),
-                // A durable Step it cannot read is corruption, as the complete
-                // resolver reports it.
-                None => self
-                    .reader
-                    .get_step(&next)?
-                    .ok_or_else(|| StoreError::Corruption {
-                        message: format!("Step DAG references Step {next} that cannot be read"),
-                    })?
-                    .parent_step_ids()
-                    .to_vec(),
-            };
-            pending.extend(
-                parents
-                    .into_iter()
-                    .filter(|parent| !reached.contains(parent)),
-            );
+            let parents = self.step_parents(&next)?.into_iter();
+            pending.extend(parents.filter(|parent| !reached.contains(parent)));
         }
     }
 
