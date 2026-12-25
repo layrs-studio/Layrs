@@ -107,10 +107,10 @@ impl Drop for FullDisk {
         fs::remove_file(&self.path).unwrap();
     }
 }
-/// Fills the disk at `at`, leaving 64 KiB: before staging, a 2 MiB target
-/// cannot be staged; after the journal, the metadata commit cannot be written.
+/// Fills the disk at `at`, but for `left` bytes.
 struct FillAt {
     at: MaterializationPoint,
+    left: u64,
     root: PathBuf,
     hit: AtomicBool,
     pressure: Mutex<Option<FullDisk>>,
@@ -118,7 +118,7 @@ struct FillAt {
 impl MaterializationFaults for FillAt {
     fn check(&self, point: MaterializationPoint) -> io::Result<()> {
         if point == self.at && !self.hit.swap(true, Ordering::SeqCst) {
-            *self.pressure.lock().unwrap() = Some(FullDisk::fill(&self.root, 64 * 1024));
+            *self.pressure.lock().unwrap() = Some(FullDisk::fill(&self.root, self.left));
         }
         Ok(())
     }
@@ -215,6 +215,8 @@ fn actual_disk_full_cas_capture_and_checkout_recover_without_lost_heads() {
         let before = workspace.state().unwrap();
         let hook = FillAt {
             at: MaterializationPoint::BeforeStaging,
+            // Room for a journal, not for the 2 MiB target.
+            left: 64 * 1024,
             root: fixture.0.clone(),
             hit: AtomicBool::new(false),
             pressure: Mutex::new(None),
@@ -264,6 +266,8 @@ fn actual_disk_full_cas_capture_and_checkout_recover_without_lost_heads() {
         let before = workspace.state().unwrap();
         let hook = FillAt {
             at: MaterializationPoint::AfterJournal,
+            // The metadata commit takes less than 64 KiB.
+            left: 0,
             root: fixture.0.clone(),
             hit: AtomicBool::new(false),
             pressure: Mutex::new(None),
