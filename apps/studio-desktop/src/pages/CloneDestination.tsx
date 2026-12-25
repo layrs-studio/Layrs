@@ -61,10 +61,7 @@ const blockedReasons: Record<string, string> = {
   projectAccessUnavailable: "Ce compte ne permet pas de lier ce projet sur le serveur choisi.",
   projectContextUnavailable: "L’organisation de ce projet n’est pas accessible avec cette connexion.",
   boundProjectUnavailable: "Le projet lié à ce dossier n’est pas accessible sur le serveur. Vérifiez le compte et la connexion du projet existant.",
-  notEmpty: "Ce dossier contient des fichiers qui ne font pas partie d’un projet Layrs reconnu. Choisissez un autre dossier.",
   notLayrsProject: "Ce dossier contient des fichiers, mais aucun projet Layrs valide. Le clonage ne peut pas les remplacer.",
-  otherServer: "Ce projet est lié à un autre serveur. Ouvrez-le depuis Vos projets pour retrouver sa connexion.",
-  pendingPublication: "Ce projet a une publication en attente. Ouvrez-le pour reprendre cette publication avant de modifier son lien.",
   projection: "Ce dossier contient un projet à accès limité. Ouvrez-le depuis Vos projets pour le synchroniser.",
 };
 

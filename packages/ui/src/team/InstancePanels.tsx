@@ -20,8 +20,6 @@ const resources: Record<string, string> = {
   global_cas_objects: "Objets de l’instance",
   space_cas_bytes: "Stockage logique du projet",
   space_cas_objects: "Objets du projet",
-  cas_volume_used: "Occupation du disque de stockage",
-  database_bytes: "Base PostgreSQL",
   postgres_database: "Base PostgreSQL",
   cas_volume_unavailable: "Disque de stockage occupé ou indisponible",
 };

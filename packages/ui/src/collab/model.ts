@@ -282,12 +282,16 @@ export function historyFilterRequest(filters: HistoryFilters): HistoryFilterRequ
 
 export function captureReasonLabel(reason: string) {
   const labels: Record<string, string> = {
+    automatic_idle: "capture automatique",
+    before_layer_switch: "avant un changement de Layer",
+    before_worktree_switch: "avant un changement de Worktree",
+    before_operation: "avant une opération",
     manual_snapshot: "capture manuelle",
-    automatic_snapshot: "capture automatique",
-    auto_snapshot: "capture automatique",
-    merge: "fusion",
-    restore: "restauration",
-    import: "import",
+    weave_result: "fusion",
+    conflict_resolution: "résolution de conflit",
+    rewrite: "réécriture de l’historique",
+    received: "réception",
+    automation: "automatisation",
   };
   return labels[reason] ?? "motif non détaillé";
 }
