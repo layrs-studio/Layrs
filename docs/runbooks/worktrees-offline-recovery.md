@@ -435,10 +435,10 @@ all history. `stop` disconnects the host and retains the root/work. Restart with
 `serve`/`start`, or use exact-ID `resume` for retained creation.
 
 `captureBlockedReason` distinguishes an acknowledgment still pending from an
-unproven historical activation or a Worktree advanced outside provider-owned
-acceptance. An external advance is never adopted by a later capture or restart.
-Keep the accepted history and export unaccepted work; a legacy root without a
-proven activation or accepted provider receipt requires export and recreation.
+activation without its accepted receipt or a Worktree advanced outside
+provider-owned acceptance. An external advance is never adopted by a later
+capture or restart. Keep the accepted history, export unaccepted work, then
+recreate the root.
 Status and export remain available for these lineage refusals. An interrupted
 registration without its ticket, incomplete population or a missing registered
 root can still conservatively block other creation in that Store until repaired;

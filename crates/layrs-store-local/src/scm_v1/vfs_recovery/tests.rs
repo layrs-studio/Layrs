@@ -1,4 +1,7 @@
+use super::super::write_batch::receipt_key;
 use super::*;
+
+const OTHER_DIGEST: [u8; 32] = [0; 32];
 
 fn digest_bytes(digest: &str) -> Vec<u8> {
     let hex = digest.strip_prefix("blake3:").unwrap();
@@ -7,60 +10,18 @@ fn digest_bytes(digest: &str) -> Vec<u8> {
         .collect()
 }
 
-use super::super::write_batch::receipt_key;
-
-/// Seeds an accepted receipt.
-fn insert_receipt(
-    connection: &rusqlite::Connection,
-    transaction_id: &str,
-    request_digest: &str,
-    receipt: &super::super::write_batch::ApplyBatchReceipt,
-) {
-    connection
-        .execute(
-            "INSERT INTO applied_transactions(transaction_key,request_digest,receipt) VALUES(?1,?2,?3)",
-            rusqlite::params![receipt_key(transaction_id), digest_bytes(request_digest), receipt.to_bytes()],
-        )
-        .unwrap();
-}
-
-fn set_receipt_digest(
-    connection: &rusqlite::Connection,
-    transaction_id: &str,
-    request_digest: &str,
-) {
-    connection
-        .execute(
-            "UPDATE applied_transactions SET request_digest=?1 WHERE transaction_key=?2",
-            rusqlite::params![digest_bytes(request_digest), receipt_key(transaction_id)],
-        )
-        .unwrap();
-}
-
-fn set_receipt(
-    connection: &rusqlite::Connection,
-    transaction_id: &str,
-    receipt: &super::super::write_batch::ApplyBatchReceipt,
-) {
-    connection
-        .execute(
-            "UPDATE applied_transactions SET receipt=?1 WHERE transaction_key=?2",
-            rusqlite::params![receipt.to_bytes(), receipt_key(transaction_id)],
-        )
-        .unwrap();
-}
-
-fn capture_batch(id: &WorktreeId) -> WriteBatch {
+/// A batch that moves the Worktree from one Operation to another.
+fn batch(id: &WorktreeId, transaction: &str, before: &str, after: &str) -> WriteBatch {
     WriteBatch::new(
-        layrs_store::scm::TransactionId::new("transaction:journal-boundary").unwrap(),
+        layrs_store::scm::TransactionId::new(transaction).unwrap(),
         vec![],
         vec![],
         vec![],
         vec![StoreMutation::WorktreeActiveOperation(
             layrs_store::scm::WorktreeActiveOperationCas::new(
                 id.clone(),
-                OperationId::parse("operation:before").unwrap(),
-                OperationId::parse("operation:after").unwrap(),
+                OperationId::parse(before).unwrap(),
+                OperationId::parse(after).unwrap(),
             )
             .unwrap(),
         )],
@@ -68,388 +29,255 @@ fn capture_batch(id: &WorktreeId) -> WriteBatch {
     .unwrap()
 }
 
-fn capture_intent(id: &WorktreeId) -> VfsCaptureIntent {
-    let batch = capture_batch(id);
-    VfsCaptureIntent {
-        transaction_id: batch.transaction_id().to_string(),
-        request_digest: batch.request_digest().to_string(),
-        operation_id: OperationId::parse("operation:after").unwrap(),
-        step_id: StepId::parse(format!("blake3:{}", "0".repeat(64))).unwrap(),
-        receipt: ApplyBatchReceipt::new(&batch),
+fn activation_batch(id: &WorktreeId) -> WriteBatch {
+    let transaction = "transaction:journal-activation";
+    batch(id, transaction, "operation:before", "operation:active")
+}
+
+fn capture_batch(id: &WorktreeId) -> WriteBatch {
+    let transaction = "transaction:journal-boundary";
+    batch(id, transaction, "operation:active", "operation:after")
+}
+
+fn step() -> StepId {
+    StepId::parse(format!("blake3:{}", "0".repeat(64))).unwrap()
+}
+
+fn registration() -> OperationId {
+    OperationId::parse("operation:before").unwrap()
+}
+
+/// A Store of its own, whose journal takes `limit` records.
+struct Fixture {
+    root: PathBuf,
+    store_root: PathBuf,
+    identity: String,
+    metadata: String,
+    store_id: StoreId,
+    worktree_id: WorktreeId,
+    limit: usize,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
-fn activation_intent(id: &WorktreeId) -> VfsActivationIntent {
-    let capture = capture_intent(id);
-    VfsActivationIntent {
-        transaction_id: capture.transaction_id,
-        request_digest: capture.request_digest,
-        operation_id: capture.operation_id,
-        step_id: capture.step_id,
-        expected_registration_operation_id: OperationId::parse("operation:before").unwrap(),
-        receipt: capture.receipt,
+impl Fixture {
+    fn new(name: &str, limit: usize) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("layrs-vfs-{name}-{}-{next}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let store_root = root.join("store");
+        let store_id = StoreId::parse(format!("store:{name}")).unwrap();
+        drop(super::super::init(&store_root, store_id.clone()).unwrap());
+        let identity = |path: &Path| PinnedDirectory::open(path).unwrap().identity_token();
+        Self {
+            identity: identity(&store_root),
+            metadata: identity(&store_root.join("metadata")),
+            worktree_id: WorktreeId::parse(format!("worktree:{name}")).unwrap(),
+            root,
+            store_root,
+            store_id,
+            limit,
+        }
     }
-}
 
-#[test]
-fn production_capacity_reserves_ack_and_allows_only_one_legacy_terminal_event() {
-    let intent = capture_intent(&WorktreeId::parse("worktree:capacity").unwrap());
-    let prepared = VfsEvent::CapturePrepared {
-        intent: intent.clone(),
-    };
-    let resolved = VfsEvent::CaptureResolved {
-        transaction_id: intent.transaction_id,
-        accepted: true,
-    };
-    assert!(require_append_capacity(65_534, MAX_RECORDS, &prepared).is_ok());
-    assert!(require_append_capacity(65_535, MAX_RECORDS, &prepared).is_err());
-    assert!(require_append_capacity(65_535, MAX_RECORDS, &resolved).is_ok());
-    assert!(require_append_capacity(65_536, MAX_RECORDS, &resolved).is_ok());
-    assert!(
-        require_append_capacity(
-            65_536,
-            MAX_RECORDS,
-            &VfsEvent::CaptureResolved {
-                transaction_id: "absent".into(),
-                accepted: false,
-            }
-        )
-        .is_err()
-    );
-    assert!(require_append_capacity(65_536, MAX_RECORDS, &VfsEvent::Ready).is_err());
-    assert!(require_append_capacity(65_537, MAX_RECORDS, &resolved).is_err());
-    let activation = activation_intent(&WorktreeId::parse("worktree:capacity").unwrap());
-    let prepared = VfsEvent::ActivationPrepared {
-        intent: activation.clone(),
-    };
-    assert!(require_append_capacity(65_534, MAX_RECORDS, &prepared).is_ok());
-    assert!(require_append_capacity(65_535, MAX_RECORDS, &prepared).is_err());
-    for accepted in [false, true] {
-        let resolved = VfsEvent::ActivationResolved {
-            transaction_id: activation.transaction_id.clone(),
-            accepted,
-        };
-        assert!(require_append_capacity(65_535, MAX_RECORDS, &resolved).is_ok());
-        assert!(require_append_capacity(65_536, MAX_RECORDS, &resolved).is_err());
-        assert!(require_replay_capacity(65_536, MAX_RECORDS, &resolved).is_err());
-    }
-}
-
-#[test]
-fn activation_replay_requires_exact_receipt_and_never_infers_legacy_baseline() {
-    let root = std::env::temp_dir().join(format!(
-        "layrs-vfs-activation-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&root).unwrap();
-    let store_root = root.join("store");
-    let store_id = StoreId::parse("store:activation").unwrap();
-    let worktree_id = WorktreeId::parse("worktree:activation").unwrap();
-    drop(super::super::init(&store_root, store_id.clone()).unwrap());
-    let identity = PinnedDirectory::open(&store_root).unwrap().identity_token();
-    let metadata = PinnedDirectory::open(&store_root.join("metadata"))
-        .unwrap()
-        .identity_token();
-    let open = |create| {
+    fn open_from(&self, identity: &str, create: bool) -> io::Result<VfsRecovery> {
         VfsRecovery::acquire_bounded(
-            &store_root,
-            &identity,
-            &metadata,
-            &store_id,
-            &worktree_id,
+            &self.store_root,
+            identity,
+            &self.metadata,
+            &self.store_id,
+            &self.worktree_id,
             create,
-            12,
+            self.limit,
         )
-    };
-    let mut journal = open(true).unwrap();
-    for event in [
-        VfsEvent::Reserved { locator: vec![1] },
-        VfsEvent::Registered,
-        VfsEvent::ProviderPrepared { ticket: vec![2] },
-        VfsEvent::ProviderPopulated,
-        VfsEvent::ControlPrepared { control: vec![3] },
-        VfsEvent::LocatorPublished { control: vec![3] },
-    ] {
-        journal.append(event, &NoVfsJournalFaults).unwrap();
     }
-    let legacy = transition(Some(journal.state()), &VfsEvent::Ready).unwrap();
-    assert!(legacy.provider_capture_baseline().is_none());
-    let batch = capture_batch(&worktree_id);
-    let expected = activation_intent(&worktree_id);
-    assert!(
+
+    fn open(&self) -> io::Result<VfsRecovery> {
+        self.open_from(&self.identity, false)
+    }
+
+    /// A journal of 6 records, up to the published locator.
+    fn published(&self) -> VfsRecovery {
+        let mut journal = self.open_from(&self.identity, true).unwrap();
+        for event in [
+            VfsEvent::Reserved { locator: vec![1] },
+            VfsEvent::Registered,
+            VfsEvent::ProviderPrepared { ticket: vec![2] },
+            VfsEvent::ProviderPopulated,
+            VfsEvent::ControlPrepared { control: vec![3] },
+            VfsEvent::LocatorPublished { control: vec![3] },
+        ] {
+            journal.append(event, &NoVfsJournalFaults).unwrap();
+        }
         journal
-            .prepare_activation(
-                &batch,
-                &expected.step_id,
-                &OperationId::parse("operation:foreign").unwrap(),
-                &NoVfsJournalFaults
+    }
+
+    /// A journal of 8 records, whose activation the Store accepted.
+    fn activated(&self) -> VfsRecovery {
+        let mut journal = self.published();
+        let batch = activation_batch(&self.worktree_id);
+        journal
+            .prepare_activation(&batch, &step(), &registration(), &NoVfsJournalFaults)
+            .unwrap();
+        self.accept(&batch);
+        let resolved = journal.resolve_activation(&NoVfsJournalFaults).unwrap();
+        assert_eq!(resolved, Some(true));
+        journal
+    }
+
+    fn prepare_capture(&self, journal: &mut VfsRecovery) -> io::Result<VfsCaptureIntent> {
+        let batch = capture_batch(&self.worktree_id);
+        journal.prepare_capture(&batch, &step(), &NoVfsJournalFaults)
+    }
+
+    /// The receipt of `batch`, as its acceptance leaves it.
+    fn accept(&self, batch: &WriteBatch) {
+        self.write(
+            "INSERT INTO applied_transactions(request_digest,receipt,transaction_key) VALUES(?1,?2,?3)",
+            &batch.transaction_id().to_string(),
+            &digest_bytes(&batch.request_digest().to_string()),
+            &ApplyBatchReceipt::new(batch).to_bytes(),
+        );
+    }
+
+    fn replace_receipt(&self, transaction_id: &str, digest: &[u8], receipt: &[u8]) {
+        self.write(
+            "UPDATE applied_transactions SET request_digest=?1,receipt=?2 WHERE transaction_key=?3",
+            transaction_id,
+            digest,
+            receipt,
+        );
+    }
+
+    fn write(&self, statement: &str, transaction_id: &str, digest: &[u8], receipt: &[u8]) {
+        let store = super::super::open_exclusive(&self.store_root).unwrap();
+        let connection = store.begin_write_connection().unwrap();
+        let changed = connection
+            .execute(
+                statement,
+                rusqlite::params![digest, receipt, receipt_key(transaction_id)],
             )
-            .is_err()
-    );
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+}
+
+#[test]
+fn a_prepared_transaction_leaves_room_for_its_acknowledgment() {
+    let id = WorktreeId::parse("worktree:capacity").unwrap();
+    let capture = capture_batch(&id);
+    let transaction_id = capture.transaction_id().to_string();
+    let intent = VfsCaptureIntent {
+        transaction_id: transaction_id.clone(),
+        request_digest: capture.request_digest().to_string(),
+        operation_id: registration(),
+        step_id: step(),
+        receipt: ApplyBatchReceipt::new(&capture),
+    };
+    let activation = VfsActivationIntent {
+        transaction_id: transaction_id.clone(),
+        request_digest: capture.request_digest().to_string(),
+        operation_id: registration(),
+        step_id: step(),
+        expected_registration_operation_id: registration(),
+        receipt: ApplyBatchReceipt::new(&capture),
+    };
+    for prepared in [
+        VfsEvent::CapturePrepared { intent },
+        VfsEvent::ActivationPrepared { intent: activation },
+    ] {
+        assert!(require_capacity(65_534, MAX_RECORDS, &prepared).is_ok());
+        assert!(require_capacity(65_535, MAX_RECORDS, &prepared).is_err());
+    }
+    for accepted in [false, true] {
+        let transaction_id = transaction_id.clone();
+        for resolved in [
+            VfsEvent::CaptureResolved {
+                transaction_id: transaction_id.clone(),
+                accepted,
+            },
+            VfsEvent::ActivationResolved {
+                transaction_id,
+                accepted,
+            },
+        ] {
+            assert!(require_capacity(65_535, MAX_RECORDS, &resolved).is_ok());
+            assert!(require_capacity(65_536, MAX_RECORDS, &resolved).is_err());
+        }
+    }
+}
+
+#[test]
+fn an_activation_needs_its_exact_receipt_at_each_replay() {
+    let fixture = Fixture::new("activation", 12);
+    let mut journal = fixture.published();
+    let batch = activation_batch(&fixture.worktree_id);
+    let prepare = |journal: &mut VfsRecovery, registration: &OperationId| {
+        journal.prepare_activation(&batch, &step(), registration, &NoVfsJournalFaults)
+    };
+    let foreign = OperationId::parse("operation:foreign").unwrap();
+    assert!(prepare(&mut journal, &foreign).is_err());
     assert_eq!(journal.next_sequence, 6);
     journal.record_limit = 7;
-    assert!(
-        journal
-            .prepare_activation(
-                &batch,
-                &expected.step_id,
-                &expected.expected_registration_operation_id,
-                &NoVfsJournalFaults
-            )
-            .is_err()
-    );
+    assert!(prepare(&mut journal, &registration()).is_err());
     assert_eq!(journal.next_sequence, 6);
     journal.record_limit = 12;
-    journal
-        .prepare_activation(
-            &batch,
-            &expected.step_id,
-            &expected.expected_registration_operation_id,
-            &NoVfsJournalFaults,
-        )
-        .unwrap();
+    prepare(&mut journal, &registration()).unwrap();
     drop(journal); // Before acceptance: replay may only return to the original registration.
-    let mut journal = open(false).unwrap();
-    assert_eq!(
-        journal.resolve_activation(&NoVfsJournalFaults).unwrap(),
-        Some(false)
-    );
+    let mut journal = fixture.open().unwrap();
+    let resolved = journal.resolve_activation(&NoVfsJournalFaults).unwrap();
+    assert_eq!(resolved, Some(false));
     assert_eq!(journal.state().phase, VfsPhase::LocatorPublished);
     assert!(journal.state().provider_capture_baseline().is_none());
-    journal
-        .prepare_activation(
-            &batch,
-            &expected.step_id,
-            &expected.expected_registration_operation_id,
-            &NoVfsJournalFaults,
-        )
-        .unwrap();
-    let committed = super::super::open_exclusive(&store_root).unwrap();
-    let connection = committed.begin_write_connection().unwrap();
-    insert_receipt(
-        &connection,
-        &expected.transaction_id,
-        &expected.request_digest,
-        &expected.receipt,
-    );
-    drop(connection);
-    drop(committed);
+    let expected = prepare(&mut journal, &registration()).unwrap();
+    fixture.accept(&batch);
     drop(journal); // After acceptance, before acknowledgment: exact Operation survives.
-    let mut journal = open(false).unwrap();
-    assert_eq!(
-        journal.resolve_activation(&NoVfsJournalFaults).unwrap(),
-        Some(true)
-    );
-    assert_eq!(
-        journal.state().provider_capture_baseline(),
-        Some((&expected.operation_id, &expected.step_id))
-    );
+    let baseline = Some((&expected.operation_id, &expected.step_id));
+    let mut journal = fixture.open().unwrap();
+    let resolved = journal.resolve_activation(&NoVfsJournalFaults).unwrap();
+    assert_eq!(resolved, Some(true));
+    assert_eq!(journal.state().provider_capture_baseline(), baseline);
     let sequence = journal.next_sequence;
-    assert_eq!(
-        journal.resolve_activation(&NoVfsJournalFaults).unwrap(),
-        None
-    );
+    let resolved = journal.resolve_activation(&NoVfsJournalFaults).unwrap();
+    assert_eq!(resolved, None);
     assert_eq!(journal.next_sequence, sequence);
     drop(journal);
-    let journal = open(false).unwrap();
-    assert_eq!(
-        journal.state().provider_capture_baseline(),
-        Some((&expected.operation_id, &expected.step_id))
-    );
+    let journal = fixture.open().unwrap();
+    assert_eq!(journal.state().provider_capture_baseline(), baseline);
     drop(journal);
-    let committed = super::super::open_exclusive(&store_root).unwrap();
-    let connection = committed.begin_write_connection().unwrap();
-    assert_ne!(
-        expected.request_digest,
-        format!("blake3:{}", "0".repeat(64))
-    );
-    set_receipt_digest(
-        &connection,
-        &expected.transaction_id,
-        &format!("blake3:{}", "0".repeat(64)),
-    );
-    drop(connection);
-    drop(committed);
+    let receipt = expected.receipt.to_bytes();
+    fixture.replace_receipt(&expected.transaction_id, &OTHER_DIGEST, &receipt);
     assert!(
-        open(false).is_err(),
+        fixture.open().is_err(),
         "acknowledged activation still requires the exact receipt on reopen"
     );
-    assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn legacy_capture_below_capacity_requires_receipt_for_replayed_lineage() {
-    let root = std::env::temp_dir().join(format!(
-        "layrs-vfs-legacy-receipt-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&root).unwrap();
-    let store_root = root.join("store");
-    let store_id = StoreId::parse("store:legacy-receipt").unwrap();
-    let worktree_id = WorktreeId::parse("worktree:legacy-receipt").unwrap();
-    drop(super::super::init(&store_root, store_id.clone()).unwrap());
-    let identity = PinnedDirectory::open(&store_root).unwrap().identity_token();
-    let metadata = PinnedDirectory::open(&store_root.join("metadata"))
-        .unwrap()
-        .identity_token();
-    let open = |create| {
-        VfsRecovery::acquire_bounded(
-            &store_root,
-            &identity,
-            &metadata,
-            &store_id,
-            &worktree_id,
-            create,
-            12,
-        )
-    };
-    let mut journal = open(true).unwrap();
-    for event in [
-        VfsEvent::Reserved { locator: vec![1] },
-        VfsEvent::Registered,
-        VfsEvent::ProviderPrepared { ticket: vec![2] },
-        VfsEvent::ProviderPopulated,
-        VfsEvent::ControlPrepared { control: vec![3] },
-        VfsEvent::LocatorPublished { control: vec![3] },
-    ] {
-        journal.append(event, &NoVfsJournalFaults).unwrap();
-    }
-    assert!(
-        journal
-            .append(VfsEvent::Ready, &NoVfsJournalFaults)
-            .is_err()
-    );
-    journal
-        .append_checked(VfsEvent::Ready, &NoVfsJournalFaults)
-        .unwrap();
-    assert!(journal.state().provider_capture_baseline().is_none());
-    let expected = capture_intent(&worktree_id);
-    journal
-        .prepare_capture(
-            &capture_batch(&worktree_id),
-            &expected.step_id,
-            &NoVfsJournalFaults,
-        )
-        .unwrap();
-    assert!(journal.state().provider_capture_baseline().is_none());
-    let committed = super::super::open_exclusive(&store_root).unwrap();
-    let connection = committed.begin_write_connection().unwrap();
-    insert_receipt(
-        &connection,
-        &expected.transaction_id,
-        &expected.request_digest,
-        &expected.receipt,
-    );
-    drop(connection);
-    drop(committed);
-    assert_eq!(
-        journal.resolve_capture(&NoVfsJournalFaults).unwrap(),
-        Some(true)
-    );
-    assert_eq!(journal.next_sequence, 9);
-    drop(journal);
-    let journal = open(false).unwrap();
-    assert!(journal.state().activation.is_none());
-    assert_eq!(
-        journal.state().provider_capture_baseline(),
-        Some((&expected.operation_id, &expected.step_id))
-    );
-    drop(journal);
-    let committed = super::super::open_exclusive(&store_root).unwrap();
-    let connection = committed.begin_write_connection().unwrap();
-    assert_ne!(
-        expected.request_digest,
-        format!("blake3:{}", "0".repeat(64))
-    );
-    set_receipt_digest(
-        &connection,
-        &expected.transaction_id,
-        &format!("blake3:{}", "0".repeat(64)),
-    );
-    drop(connection);
-    drop(committed);
-    assert!(
-        open(false).is_err(),
-        "legacy capture below capacity needs its exact accepted receipt"
-    );
-    let committed = super::super::open_exclusive(&store_root).unwrap();
-    let connection = committed.begin_write_connection().unwrap();
-    set_receipt_digest(
-        &connection,
-        &expected.transaction_id,
-        &expected.request_digest,
-    );
-    drop(connection);
-    drop(committed);
-    assert_eq!(
-        open(false).unwrap().state().provider_capture_baseline(),
-        Some((&expected.operation_id, &expected.step_id))
-    );
-    assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A receipt that does not decode exactly fails closed and leaves the capture
-/// pending; the exact one resolves it.
+/// pending; the exact one resolves it, and each replay asks for it again.
 #[test]
-fn a_damaged_receipt_keeps_a_capture_pending() {
-    let root = std::env::temp_dir().join(format!(
-        "layrs-vfs-compact-receipt-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&root).unwrap();
-    let store_root = root.join("store");
-    let store_id = StoreId::parse("store:compact-receipt").unwrap();
-    let worktree_id = WorktreeId::parse("worktree:compact-receipt").unwrap();
-    drop(super::super::init(&store_root, store_id.clone()).unwrap());
-    let identity = PinnedDirectory::open(&store_root).unwrap().identity_token();
-    let metadata = PinnedDirectory::open(&store_root.join("metadata"))
-        .unwrap()
-        .identity_token();
-    let mut journal = VfsRecovery::acquire_bounded(
-        &store_root,
-        &identity,
-        &metadata,
-        &store_id,
-        &worktree_id,
-        true,
-        64,
-    )
-    .unwrap();
-    for event in [
-        VfsEvent::Reserved { locator: vec![1] },
-        VfsEvent::Registered,
-        VfsEvent::ProviderPrepared { ticket: vec![2] },
-        VfsEvent::ProviderPopulated,
-        VfsEvent::ControlPrepared { control: vec![3] },
-        VfsEvent::LocatorPublished { control: vec![3] },
-    ] {
-        journal.append(event, &NoVfsJournalFaults).unwrap();
-    }
-    journal
-        .append_checked(VfsEvent::Ready, &NoVfsJournalFaults)
-        .unwrap();
-    let expected = capture_intent(&worktree_id);
-    journal
-        .prepare_capture(
-            &capture_batch(&worktree_id),
-            &expected.step_id,
-            &NoVfsJournalFaults,
-        )
-        .unwrap();
+fn a_capture_needs_its_exact_receipt() {
+    let fixture = Fixture::new("receipt", 12);
+    let mut journal = fixture.activated();
+    let activated = journal.state().provider_capture_baseline();
+    assert_eq!(
+        activated.map(|(operation, _)| operation.as_str()),
+        Some("operation:active")
+    );
+    let expected = fixture.prepare_capture(&mut journal).unwrap();
+    let pending = journal.state().provider_capture_baseline();
+    assert_eq!(
+        pending.map(|(operation, _)| operation.as_str()),
+        Some("operation:active")
+    );
+    let id = &expected.transaction_id;
+    let digest = digest_bytes(&expected.request_digest);
     let exact = expected.receipt.to_bytes();
     // The counts end 8 bytes before the end (the tag follows them).
     let head = exact.len() - 8;
@@ -459,191 +287,70 @@ fn a_damaged_receipt_keeps_a_capture_pending() {
     padded.extend_from_slice(&exact[head..]);
     let mut versioned = exact.clone();
     versioned[0] = 2;
-    let committed = super::super::open_exclusive(&store_root).unwrap();
-    let connection = committed.begin_write_connection().unwrap();
-    insert_receipt(
-        &connection,
-        &expected.transaction_id,
-        &expected.request_digest,
-        &expected.receipt,
-    );
-    drop(connection);
-    drop(committed);
-    for damaged in [padded, versioned] {
-        let committed = super::super::open_exclusive(&store_root).unwrap();
-        committed
-            .begin_write_connection()
-            .unwrap()
-            .execute(
-                "UPDATE applied_transactions SET receipt=?1 WHERE transaction_key=?2",
-                rusqlite::params![damaged, receipt_key(&expected.transaction_id)],
-            )
-            .unwrap();
-        drop(committed);
+    let mut other = serde_json::to_value(&expected.receipt).unwrap();
+    other["mutationCount"] = serde_json::json!(99);
+    let other: ApplyBatchReceipt = serde_json::from_value(other).unwrap();
+    fixture.accept(&capture_batch(&fixture.worktree_id));
+    for (digest, damaged) in [
+        (&digest[..], &padded),
+        (&digest, &versioned),
+        (&digest, &other.to_bytes()),
+        (&OTHER_DIGEST, &exact),
+    ] {
+        fixture.replace_receipt(id, digest, damaged);
         assert!(
             journal.resolve_capture(&NoVfsJournalFaults).is_err(),
             "{damaged:?}"
         );
+        assert_eq!(journal.next_sequence, 9);
         assert!(journal.state().pending_capture.is_some());
     }
-    // An exact receipt under another request digest fails closed too.
-    let committed = super::super::open_exclusive(&store_root).unwrap();
-    committed
-        .begin_write_connection()
-        .unwrap()
-        .execute(
-            "UPDATE applied_transactions SET request_digest=?1,receipt=?2 WHERE transaction_key=?3",
-            rusqlite::params![vec![0_u8; 32], exact, receipt_key(&expected.transaction_id)],
-        )
-        .unwrap();
-    drop(committed);
-    assert!(journal.resolve_capture(&NoVfsJournalFaults).is_err());
-    assert!(journal.state().pending_capture.is_some());
-    let committed = super::super::open_exclusive(&store_root).unwrap();
-    committed
-        .begin_write_connection()
-        .unwrap()
-        .execute(
-            "UPDATE applied_transactions SET request_digest=?1,receipt=?2 WHERE transaction_key=?3",
-            rusqlite::params![
-                digest_bytes(&expected.request_digest),
-                exact,
-                receipt_key(&expected.transaction_id)
-            ],
-        )
-        .unwrap();
-    drop(committed);
-    assert_eq!(
-        journal.resolve_capture(&NoVfsJournalFaults).unwrap(),
-        Some(true)
-    );
+    fixture.replace_receipt(id, &digest, &exact);
+    let resolved = journal.resolve_capture(&NoVfsJournalFaults).unwrap();
+    assert_eq!(resolved, Some(true));
     assert!(journal.state().pending_capture.is_none());
     drop(journal);
-    assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
-    std::fs::remove_dir_all(root).unwrap();
+    let baseline = Some((&expected.operation_id, &expected.step_id));
+    let mut journal = fixture.open().unwrap();
+    assert_eq!(journal.state().provider_capture_baseline(), baseline);
+    let resolved = journal.resolve_capture(&NoVfsJournalFaults).unwrap();
+    assert_eq!(resolved, None);
+    drop(journal);
+    fixture.replace_receipt(id, &OTHER_DIGEST, &exact);
+    assert!(
+        fixture.open().is_err(),
+        "an acknowledged capture still requires the exact receipt on reopen"
+    );
+    fixture.replace_receipt(id, &digest, &exact);
+    let journal = fixture.open().unwrap();
+    assert_eq!(journal.state().provider_capture_baseline(), baseline);
 }
 
 #[test]
-fn exhausted_legacy_pending_journal_reopens_and_resolves_exact_receipt_once() {
-    let root = std::env::temp_dir().join(format!(
-        "layrs-vfs-terminal-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&root).unwrap();
-    let store_root = root.join("store");
-    let store_id = StoreId::parse("store:vfs-terminal").unwrap();
-    let worktree_id = WorktreeId::parse("worktree:vfs-terminal").unwrap();
-    drop(super::super::init(&store_root, store_id.clone()).unwrap());
-    let identity = PinnedDirectory::open(&store_root).unwrap().identity_token();
-    let metadata = PinnedDirectory::open(&store_root.join("metadata"))
-        .unwrap()
-        .identity_token();
-    // Same parser/writer at a smaller physical limit: seven creation records
-    // leave exactly one slot, which is insufficient for a new capture.
-    let open = |create| {
-        VfsRecovery::acquire_bounded(
-            &store_root,
-            &identity,
-            &metadata,
-            &store_id,
-            &worktree_id,
-            create,
-            8,
-        )
-    };
-    let mut journal = open(true).unwrap();
-    for event in [
-        VfsEvent::Reserved { locator: vec![1] },
-        VfsEvent::Registered,
-        VfsEvent::ProviderPrepared { ticket: vec![2] },
-        VfsEvent::ProviderPopulated,
-        VfsEvent::ControlPrepared { control: vec![3] },
-        VfsEvent::LocatorPublished { control: vec![3] },
-        VfsEvent::Ready,
-    ] {
-        if matches!(event, VfsEvent::Ready) {
-            assert!(journal.append(event.clone(), &NoVfsJournalFaults).is_err());
-            // Test-only old-producer fixture; public writers cannot emit Ready.
-            journal.append_checked(event, &NoVfsJournalFaults).unwrap();
-        } else {
-            journal.append(event, &NoVfsJournalFaults).unwrap();
-        }
-    }
-    let intent = capture_intent(&worktree_id);
-    assert!(
-        journal
-            .prepare_capture(
-                &capture_batch(&worktree_id),
-                &intent.step_id,
-                &NoVfsJournalFaults
-            )
-            .is_err()
-    );
-    assert_eq!(journal.next_sequence, 7);
+fn a_full_journal_refuses_captures_and_keeps_its_way_out() {
+    // One slot is left: not enough for a capture and its acknowledgment.
+    let fixture = Fixture::new("full", 9);
+    let mut journal = fixture.activated();
+    assert!(fixture.prepare_capture(&mut journal).is_err());
+    assert_eq!(journal.next_sequence, 8);
     assert!(journal.state().pending_capture.is_none());
-    // Reproduce an old writer's durable final-slot intent without weakening
-    // the current append path. All later replay/resolution uses real methods.
-    let record = Record {
-        schema: SCHEMA.into(),
-        sequence: 7,
-        previous_digest: journal.previous_digest.clone(),
-        store_id: store_id.clone(),
-        worktree_id: worktree_id.clone(),
-        event: VfsEvent::CapturePrepared {
-            intent: intent.clone(),
-        },
-    };
-    journal
-        .publish(
-            "00000000007.json",
-            &serde_json::to_vec(&record).unwrap(),
-            &NoVfsJournalFaults,
-        )
-        .unwrap();
     drop(journal);
-    let mut journal = open(false).unwrap();
-    assert_eq!(journal.next_sequence, 8);
-    assert_eq!(
-        journal.resolve_capture(&NoVfsJournalFaults).unwrap(),
-        Some(false)
-    );
-    assert_eq!(journal.next_sequence, 8);
-    assert!(journal.state().pending_capture.is_some());
-    assert!(journal.state().last_accepted.is_none());
-    assert!(
-        journal
-            .ensure_capture_capacity()
-            .unwrap_err()
-            .to_string()
-            .contains("recovery export")
-    );
-    assert!(
-        journal
-            .append(VfsEvent::Ready, &NoVfsJournalFaults)
-            .is_err()
-    );
+    let mut journal = fixture.open().unwrap();
+    assert!(fixture.prepare_capture(&mut journal).is_err());
+    let error = journal.ensure_capture_capacity().unwrap_err();
+    assert!(error.to_string().contains("recovery export"));
+    // Endpoint renewal is not an event and must remain available to recovery.
     journal
         .publish_endpoint("00000000-0000-0000-0000-000000000001", b"recovery endpoint")
         .unwrap();
-    drop(journal);
-    let mut journal = open(false).unwrap();
-    assert_eq!(
-        journal.resolve_capture(&NoVfsJournalFaults).unwrap(),
-        Some(false)
-    );
-    assert!(journal.state().pending_capture.is_some());
     // Exhaustion never prevents the independent verified-copy export path
     // or changes unaccepted dirty bytes. Native tests separately cover the
     // provider checkpoint feeding this same export writer.
     let dirty = b"unaccepted dirty bytes must survive a full journal";
-    let dirty_path = root.join("dirty.txt");
+    let dirty_path = fixture.root.join("dirty.txt");
     std::fs::write(&dirty_path, dirty).unwrap();
     let mut export =
-        VfsExportWriter::create(&root, "00000000-0000-0000-0000-000000000003").unwrap();
+        VfsExportWriter::create(&fixture.root, "00000000-0000-0000-0000-000000000003").unwrap();
     export
         .write_file(
             &layrs_core::scm::RepoPath::parse("dirty.txt").unwrap(),
@@ -655,95 +362,23 @@ fn exhausted_legacy_pending_journal_reopens_and_resolves_exact_receipt_once() {
     let exported = export.finish(br#"{"complete":true}"#).unwrap();
     assert_eq!(std::fs::read(exported.join("dirty.txt")).unwrap(), dirty);
     assert_eq!(std::fs::read(&dirty_path).unwrap(), dirty);
-    // Emulate the independently committed acceptance receipt. An altered
-    // receipt must refuse resolution and leave the pending intent untouched.
-    let committed = super::super::open_exclusive(&store_root).unwrap();
-    let connection = committed.begin_write_connection().unwrap();
-    let mut bad_receipt = intent.receipt.clone();
-    let mut bad_value = serde_json::to_value(&bad_receipt).unwrap();
-    bad_value["mutationCount"] = serde_json::json!(99);
-    bad_receipt = serde_json::from_value(bad_value).unwrap();
-    insert_receipt(
-        &connection,
-        &intent.transaction_id,
-        &intent.request_digest,
-        &bad_receipt,
-    );
-    drop(connection);
-    drop(committed);
-    assert!(journal.resolve_capture(&NoVfsJournalFaults).is_err());
-    assert_eq!(journal.next_sequence, 8);
-    assert!(journal.state().pending_capture.is_some());
-    let committed = super::super::open_exclusive(&store_root).unwrap();
-    let connection = committed.begin_write_connection().unwrap();
-    set_receipt(&connection, &intent.transaction_id, &intent.receipt);
-    drop(connection);
-    drop(committed);
-    assert_eq!(
-        journal.resolve_capture(&NoVfsJournalFaults).unwrap(),
-        Some(true)
-    );
-    assert_eq!(journal.next_sequence, 9);
-    assert!(
-        journal
-            .append(VfsEvent::Ready, &NoVfsJournalFaults)
-            .is_err()
-    );
-    assert!(
-        journal
-            .prepare_capture(
-                &capture_batch(&worktree_id),
-                &intent.step_id,
-                &NoVfsJournalFaults
-            )
-            .is_err()
-    );
-    // Endpoint renewal is not an event and must remain available to recovery.
-    journal
-        .publish_endpoint("00000000-0000-0000-0000-000000000002", b"endpoint")
-        .unwrap();
     drop(journal);
-    let mut reopened = open(false).unwrap();
-    assert_eq!(reopened.next_sequence, 9);
-    assert!(reopened.state().pending_capture.is_none());
-    assert_eq!(
-        reopened
-            .state()
-            .last_accepted
-            .as_ref()
-            .unwrap()
-            .operation_id,
-        intent.operation_id
-    );
-    assert_eq!(reopened.resolve_capture(&NoVfsJournalFaults).unwrap(), None);
-    drop(reopened);
-    // Replay of the exceptional terminal slot rechecks the committed receipt,
-    // rather than trusting only a self-consistent journal digest chain.
-    let committed = super::super::open_exclusive(&store_root).unwrap();
-    let connection = committed.begin_write_connection().unwrap();
-    assert_ne!(intent.request_digest, format!("blake3:{}", "0".repeat(64)));
-    set_receipt_digest(
-        &connection,
-        &intent.transaction_id,
-        &format!("blake3:{}", "0".repeat(64)),
-    );
-    drop(connection);
-    drop(committed);
-    assert!(open(false).is_err());
-    assert!(
-        VfsRecovery::acquire_bounded(
-            &store_root,
-            "foreign-root",
-            &metadata,
-            &store_id,
-            &worktree_id,
-            false,
-            8
-        )
-        .is_err()
-    );
-    assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
-    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(fixture.open().unwrap().next_sequence, 8);
+    assert!(fixture.open_from("foreign-root", false).is_err());
+}
+
+#[test]
+fn a_capture_without_a_receipt_is_given_up() {
+    let fixture = Fixture::new("abandoned", 12);
+    let mut journal = fixture.activated();
+    fixture.prepare_capture(&mut journal).unwrap();
+    drop(journal);
+    let mut journal = fixture.open().unwrap();
+    assert!(journal.state().pending_capture.is_some());
+    let resolved = journal.resolve_capture(&NoVfsJournalFaults).unwrap();
+    assert_eq!(resolved, Some(false));
+    assert!(journal.state().pending_capture.is_none());
+    assert!(journal.state().last_accepted.is_none());
 }
 
 #[test]
@@ -821,43 +456,41 @@ fn metadata_read_waits_for_typed_writer_contention_and_rechecks_identity() {
 }
 
 #[test]
-fn creation_cannot_skip_population_or_publish_ready_early() {
-    assert!(transition(None, &VfsEvent::Ready).is_err());
-    let mut state = transition(None, &VfsEvent::Reserved { locator: vec![1] }).unwrap();
-    assert!(transition(Some(&state), &VfsEvent::Ready).is_err());
-    for event in [
+fn a_creation_skips_no_event() {
+    let creation = [
+        VfsEvent::Reserved { locator: vec![1] },
         VfsEvent::Registered,
         VfsEvent::ProviderPrepared { ticket: vec![2] },
         VfsEvent::ProviderPopulated,
         VfsEvent::ControlPrepared { control: vec![3] },
         VfsEvent::LocatorPublished { control: vec![3] },
-        VfsEvent::Ready,
-    ] {
-        state = transition(Some(&state), &event).unwrap();
-        if state.phase == VfsPhase::ControlPrepared {
+    ];
+    let mut state = None;
+    for (at, event) in creation.iter().enumerate() {
+        for skipped in &creation[at + 1..] {
+            assert!(transition(state.as_ref(), skipped).is_err(), "{skipped:?}");
+        }
+        let next = transition(state.as_ref(), event).unwrap();
+        if next.phase == VfsPhase::ControlPrepared {
+            let other = VfsEvent::LocatorPublished { control: vec![4] };
             assert!(
-                transition(
-                    Some(&state),
-                    &VfsEvent::LocatorPublished { control: vec![4] }
-                )
-                .is_err(),
+                transition(Some(&next), &other).is_err(),
                 "publication must retain the prepared native identity"
             );
         }
+        state = Some(next);
     }
-    assert_eq!(state.phase, VfsPhase::Ready);
+    let state = state.unwrap();
+    assert_eq!(state.phase, VfsPhase::LocatorPublished);
     assert_eq!(state.ticket, Some(vec![2]));
-    assert!(transition(Some(&state), &VfsEvent::ProviderPopulated).is_err());
-    assert!(
-        transition(
-            Some(&state),
-            &VfsEvent::CaptureResolved {
-                transaction_id: "foreign".into(),
-                accepted: true
-            }
-        )
-        .is_err()
-    );
+    let (transaction_id, accepted) = ("foreign".to_owned(), true);
+    let resolved = VfsEvent::CaptureResolved {
+        transaction_id,
+        accepted,
+    };
+    for event in [VfsEvent::ProviderPopulated, resolved] {
+        assert!(transition(Some(&state), &event).is_err());
+    }
 }
 
 #[test]

@@ -60,7 +60,7 @@ fn accept_test_image(
         vec![active.id().clone()],
         &view,
         OperationKind::Restore,
-        "Legacy VFS fixture canonical image",
+        "VFS fixture canonical image",
     )
     .unwrap();
     let current = reader
@@ -140,7 +140,7 @@ fn the_ignored_files_reported_before_a_deletion_are_few_and_not_captured() {
     assert_eq!(lost[..2], ["build", "x-0.tmp"]);
 }
 
-struct LegacyMount {
+struct Mount {
     parent: PathBuf,
     workspace: NativeWorkspace,
     locator: VfsWorktreeLocator,
@@ -149,59 +149,21 @@ struct LegacyMount {
     journal: VfsRecovery,
 }
 
-fn append_legacy_ready_fixture(
-    mut journal: VfsRecovery,
-    locator: &VfsWorktreeLocator,
-) -> VfsRecovery {
-    assert!(journal
-        .append(VfsEvent::Ready, &scm_v1::vfs_recovery::NoVfsJournalFaults)
-        .is_err());
-    let directory = journal.staging_root().unwrap();
-    drop(journal);
-    // Construct one old-producer record only in this fresh private fixture.
-    // There is deliberately no production writer for legacy readiness.
-    let previous = std::fs::read(directory.join("00000000005.json")).unwrap();
-    let mut record: serde_json::Value = serde_json::from_slice(&previous).unwrap();
-    assert_eq!(record["sequence"], 5);
-    assert_eq!(record["event"]["type"], "locator_published");
-    record["sequence"] = serde_json::json!(6);
-    record["previousDigest"] = serde_json::json!(blake3::hash(&previous).to_hex().to_string());
-    record["event"] = serde_json::json!({ "type": "ready" });
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(directory.join("00000000006.json"))
-        .unwrap();
-    output
-        .write_all(&serde_json::to_vec(&record).unwrap())
-        .unwrap();
-    output.sync_all().unwrap();
-    drop(output);
-    VfsRecovery::open(
-        &locator.source.store_root,
-        &locator.source.store_identity,
-        &locator.source.store_metadata_identity,
-        &locator.source.store_id,
-        locator.worktree_id(),
-    )
-    .unwrap()
-}
-
-fn legacy_mount(unsupported: bool) -> LegacyMount {
+fn mount(unsupported: bool) -> Mount {
     let parent = PathBuf::from(
         std::env::var_os("LAYRS_VFS_TEST_PARENT")
             .expect("explicit disposable LAYRS_VFS_TEST_PARENT required"),
     );
     assert!(parent.is_absolute() && parent.is_dir());
-    let parent = parent.join(format!("legacy-vfs-{}", uuid::Uuid::new_v4()));
+    let parent = parent.join(format!("vfs-fixture-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&parent).unwrap();
-    eprintln!("retained legacy VFS fixture {}", parent.display());
+    eprintln!("retained VFS fixture {}", parent.display());
     let ordinary = parent.join("ordinary");
     let root = parent.join("virtual");
     std::fs::create_dir(&ordinary).unwrap();
     std::fs::create_dir(&root).unwrap();
     std::fs::write(ordinary.join("file"), b"immutable source").unwrap();
-    let workspace = NativeWorkspace::initialize(&ordinary, "Legacy VFS fixture").unwrap();
+    let workspace = NativeWorkspace::initialize(&ordinary, "VFS fixture").unwrap();
     let state = workspace.state().unwrap();
     let own = state
         .view
@@ -275,8 +237,8 @@ fn legacy_mount(unsupported: bool) -> LegacyMount {
     locator.register(&client, &lease).unwrap();
     let faults = scm_v1::vfs_recovery::NoVfsJournalFaults;
     journal.append(VfsEvent::Registered, &faults).unwrap();
-    // The supported source has exactly the historical flattened catalog.
-    // It is used solely to construct this old on-disk/native fixture.
+    // The catalog of the supported source has no empty directory: it stands for
+    // both images.
     let mut session =
         Session::create_with_registration_hook(&root, locator.root_id, source, |ticket| {
             journal
@@ -319,16 +281,11 @@ fn legacy_mount(unsupported: bool) -> LegacyMount {
             &faults,
         )
         .unwrap();
-    if unsupported {
-        locator
-            .mark_ready(&client, &mut journal, &NoVfsWorktreeFaults)
-            .unwrap();
-    } else {
-        accept_test_image(&client, locator.worktree_id(), &layer, &step, vec![]);
-        journal = append_legacy_ready_fixture(journal, &locator);
-    }
+    locator
+        .mark_ready(&client, &mut journal, &NoVfsWorktreeFaults)
+        .unwrap();
     drop(lease);
-    LegacyMount {
+    Mount {
         parent,
         workspace,
         locator,
@@ -341,7 +298,7 @@ fn legacy_mount(unsupported: bool) -> LegacyMount {
 #[test]
 #[ignore = "real CFAPI retained export-parent guards; explicit disposable parent required"]
 fn export_parent_retains_sharing_guards_until_drop() {
-    let mount = legacy_mount(false);
+    let mount = mount(false);
     let outer = mount.parent.join("ordinary-exports");
     let parent = outer.join("parent");
     std::fs::create_dir(&outer).unwrap();
@@ -383,7 +340,7 @@ fn export_parent_retains_sharing_guards_until_drop() {
 #[test]
 #[ignore = "real CFAPI export-parent identity interleave; explicit disposable parent required"]
 fn export_parent_rejects_replacement_between_ordinary_pin_and_guard() {
-    let mount = legacy_mount(false);
+    let mount = mount(false);
     let parent = mount.parent.join("replaceable-export-parent");
     let retained = mount.parent.join("retained-original-parent");
     std::fs::create_dir(&parent).unwrap();
@@ -435,106 +392,10 @@ fn export_parent_rejects_replacement_between_ordinary_pin_and_guard() {
     std::fs::rename(&moved, &parent).unwrap();
 }
 
-fn write_legacy_user_bytes(root: &Path) {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--ignored",
-            "--exact",
-            "native_scm::vfs_worktree::tests::legacy_child_write",
-            "--nocapture",
-        ])
-        .env("LAYRS_VFS_LEGACY_WRITE_ROOT", root)
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "legacy writer child exited with {status}");
-            return;
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("legacy writer child timed out");
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
 #[test]
-#[ignore = "helper invoked only by exact legacy activation recipe"]
-fn legacy_child_write() {
-    let root = PathBuf::from(std::env::var_os("LAYRS_VFS_LEGACY_WRITE_ROOT").unwrap());
-    // The actual placeholder is opened by an external process; no ordinary
-    // replacement or pre-filled source substitutes for this private write.
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(root.join("file"))
-        .unwrap();
-    output.write_all(b"legacy unaccepted user bytes").unwrap();
-    output.sync_all().unwrap();
-}
-
-#[test]
-#[ignore = "real CFAPI legacy activation fixture; explicit disposable parent required"]
-fn legacy_ready_without_activation_allows_reopen_export_but_refuses_capture() {
-    let mount = legacy_mount(false);
-    let root = mount.locator.checkout_root().to_path_buf();
-    let operation = {
-        let store = mount.workspace.open_store().unwrap();
-        NativeScmReader::new(&store)
-            .unwrap()
-            .worktree_active_operation(mount.locator.worktree_id())
-            .unwrap()
-            .unwrap()
-    };
-    write_legacy_user_bytes(&root);
-    drop(mount.session);
-    drop(mount.journal);
-    for _ in 0..2 {
-        let mut reopened = VfsWorktree::open(&root).unwrap();
-        let status = reopened.status().unwrap();
-        assert_eq!(status.active_operation_id, operation);
-        assert_eq!(
-            status.capture_blocked_reason,
-            Some(VfsCaptureBlockedReason::UnprovenActivation)
-        );
-        assert_eq!(
-            inspect_vfs_checkout(&root)
-                .unwrap()
-                .unwrap()
-                .capture_blocked_reason,
-            Some(VfsCaptureBlockedReason::UnprovenActivation)
-        );
-        assert!(
-            matches!(reopened.capture_quiesced(), Err(NativeClientError::InvalidState(cause))
-            if cause.contains("NeedsRepair"))
-        );
-        assert!(reopened.journal.state().pending_capture.is_none());
-        assert!(reopened.journal.state().last_accepted.is_none());
-        let exported = reopened.export_quiesced(&mount.parent).unwrap();
-        assert_eq!(
-            std::fs::read(exported.tree_root.join("file")).unwrap(),
-            b"legacy unaccepted user bytes"
-        );
-    }
-    assert_eq!(
-        std::fs::read(root.join("file")).unwrap(),
-        b"legacy unaccepted user bytes"
-    );
-}
-
-#[test]
-#[ignore = "real CFAPI historical unsupported source; explicit disposable parent required"]
-fn unsupported_legacy_source_keeps_identity_overlap_checks_without_poisoning_creation() {
-    let mount = legacy_mount(true);
+#[ignore = "real CFAPI unsupported source; explicit disposable parent required"]
+fn an_unsupported_source_keeps_identity_overlap_checks_without_poisoning_creation() {
+    let mount = mount(true);
     let root = mount.locator.checkout_root().to_path_buf();
     assert!(
         matches!(VerifiedVfsSnapshot::reopen(&mount.locator.source, &Cancellation::default()),

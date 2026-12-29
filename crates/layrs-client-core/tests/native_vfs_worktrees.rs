@@ -1279,7 +1279,6 @@ impl VfsJournalFaults for FailEvent {
             VfsEvent::LocatorPublished { .. } => "locator",
             VfsEvent::ActivationPrepared { .. } => "activation_prepared",
             VfsEvent::ActivationResolved { accepted: true, .. } => "ready",
-            VfsEvent::Ready => "ready",
             _ => "capture",
         };
         if name == self.phase {

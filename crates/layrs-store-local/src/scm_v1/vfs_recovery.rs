@@ -23,7 +23,7 @@ const SCHEMA: &str = "layrs.vfs-journal.v1";
 const MAX_RECORD_BYTES: u64 = 256 * 1024;
 const MAX_RECORDS: usize = 65_536;
 
-fn require_append_capacity(sequence: usize, limit: usize, event: &VfsEvent) -> io::Result<()> {
+fn require_capacity(sequence: usize, limit: usize, event: &VfsEvent) -> io::Result<()> {
     if matches!(
         event,
         VfsEvent::CapturePrepared { .. } | VfsEvent::ActivationPrepared { .. }
@@ -31,7 +31,10 @@ fn require_append_capacity(sequence: usize, limit: usize, event: &VfsEvent) -> i
         // The accepted transaction must always have room for its acknowledgment.
         require_capture_slots(sequence, limit)?;
     }
-    require_replay_capacity(sequence, limit, event)
+    if sequence >= limit {
+        return Err(invalid("VFS journal record limit exceeded"));
+    }
+    Ok(())
 }
 
 fn require_capture_slots(sequence: usize, limit: usize) -> io::Result<()> {
@@ -39,18 +42,6 @@ fn require_capture_slots(sequence: usize, limit: usize) -> io::Result<()> {
         return Err(invalid(
             "VFS journal capacity exhausted; capture is disabled, preserve work with recovery export",
         ));
-    }
-    Ok(())
-}
-
-fn require_replay_capacity(sequence: usize, limit: usize, event: &VfsEvent) -> io::Result<()> {
-    // A previous reader could accept a final-slot CapturePrepared. Permit one
-    // terminal resolution only; transition() still requires its exact pending
-    // transaction, and resolve_capture() verifies the committed receipt first.
-    if sequence > limit
-        || (sequence == limit && !matches!(event, VfsEvent::CaptureResolved { accepted: true, .. }))
-    {
-        return Err(invalid("VFS journal record limit exceeded"));
     }
     Ok(())
 }
@@ -255,10 +246,6 @@ pub enum VfsEvent {
         transaction_id: String,
         accepted: bool,
     },
-    /// Replay-only legacy readiness has no provider-owned activation proof.
-    /// Status/export remain available; a later exact accepted capture receipt
-    /// is required before the legacy history can establish a capture baseline.
-    Ready,
     CapturePrepared {
         intent: VfsCaptureIntent,
     },
@@ -293,9 +280,8 @@ pub struct VfsRecoveryState {
 }
 
 impl VfsRecoveryState {
-    /// Replayed accepted receipts establish the last provider-owned acceptance,
-    /// including for legacy Ready journals. Pending intents and current Store
-    /// state never confer lineage authority.
+    /// Replayed accepted receipts establish the last provider-owned acceptance.
+    /// Pending intents and current Store state never confer lineage authority.
     pub fn provider_capture_baseline(&self) -> Option<(&OperationId, &StepId)> {
         self.last_accepted
             .as_ref()
@@ -527,18 +513,12 @@ impl VfsRecovery {
     }
 
     /// Check before hashing/checkpoint work as well as before writing the intent.
-    /// An exhausted legacy pending attempt stays visible for recovery/export.
     pub fn ensure_capture_capacity(&self) -> io::Result<()> {
         self.verify()?;
         require_capture_slots(self.next_sequence, self.record_limit)
     }
 
     pub fn append(&mut self, event: VfsEvent, faults: &dyn VfsJournalFaults) -> io::Result<()> {
-        if matches!(event, VfsEvent::Ready) {
-            return Err(invalid(
-                "legacy VFS Ready is replay-only; use receipt-backed activation",
-            ));
-        }
         if matches!(
             event,
             VfsEvent::CapturePrepared { .. }
@@ -555,14 +535,7 @@ impl VfsRecovery {
 
     fn append_checked(&mut self, event: VfsEvent, faults: &dyn VfsJournalFaults) -> io::Result<()> {
         self.verify()?;
-        if matches!(event, VfsEvent::LocatorPublished { .. })
-            && self.state().phase != VfsPhase::ControlPrepared
-        {
-            return Err(invalid(
-                "VFS locator publication requires durable control preparation",
-            ));
-        }
-        require_append_capacity(self.next_sequence, self.record_limit, &event)?;
+        require_capacity(self.next_sequence, self.record_limit, &event)?;
         let next = transition(self.state.as_ref(), &event)?;
         let record = Record {
             schema: SCHEMA.into(),
@@ -694,9 +667,7 @@ impl VfsRecovery {
     }
 
     /// Returns Some(true) for an accepted capture, Some(false) for an attempt
-    /// without a commit, and None when no acknowledgment was pending. A legacy
-    /// full journal without a receipt retains its pending intent: it can reopen
-    /// and export, but ensure_capture_capacity() refuses every new capture.
+    /// without a commit, and None when no acknowledgment was pending.
     pub fn resolve_capture(&mut self, faults: &dyn VfsJournalFaults) -> io::Result<Option<bool>> {
         let Some(intent) = self.state().pending_capture.clone() else {
             return Ok(None);
@@ -706,11 +677,6 @@ impl VfsRecovery {
             &intent.request_digest,
             &intent.receipt,
         )?;
-        if !accepted && self.next_sequence >= self.record_limit {
-            // Do not invent an acknowledgment or consume the one repair slot
-            // without evidence of acceptance. Status must keep reporting pending.
-            return Ok(Some(false));
-        }
         self.append_checked(
             VfsEvent::CaptureResolved {
                 transaction_id: intent.transaction_id,
@@ -975,7 +941,7 @@ fn read_records_bounded(
             return Err(invalid("unrecognized VFS journal entry"));
         }
         names.push(name);
-        if names.len() > record_limit + 1 {
+        if names.len() > record_limit {
             return Err(invalid("VFS journal record limit exceeded"));
         }
     }
@@ -990,7 +956,6 @@ fn read_records_bounded(
         let file = directory.open_file(name.as_ref())?;
         let bytes = read_bounded(file.file(), MAX_RECORD_BYTES)?;
         let record: Record = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-        require_replay_capacity(sequence, record_limit, &record.event)?;
         if record.schema != SCHEMA
             || record.sequence != sequence
             || record.previous_digest != previous_digest
@@ -1000,9 +965,8 @@ fn read_records_bounded(
             return Err(invalid("VFS journal binding or digest chain mismatch"));
         }
         let next = transition(state.as_ref(), &record.event)?;
-        // Every accepted batch, legacy records below capacity included, must
-        // keep its exact receipt before it can confer lineage. This also
-        // validates the single bounded terminal repair exception.
+        // Every accepted batch must keep its exact receipt before it can confer
+        // lineage.
         let pending = state.as_ref();
         let accepted = match &record.event {
             VfsEvent::CaptureResolved { accepted: true, .. } => pending
@@ -1103,16 +1067,6 @@ fn transition(state: Option<&VfsRecoveryState>, event: &VfsEvent) -> io::Result<
         {
             next.phase = VfsPhase::LocatorPublished;
         }
-        // Existing prototype journals already bind the published file's native
-        // identity. Keep those receipts readable; append_checked forbids newly
-        // publishing without ControlPrepared, and resume never adopts by bytes.
-        (VfsPhase::ProviderPopulated, VfsEvent::LocatorPublished { control })
-            if !control.is_empty() && control.len() <= 32_768 =>
-        {
-            next.phase = VfsPhase::LocatorPublished;
-            next.control = Some(control.clone());
-        }
-        (VfsPhase::LocatorPublished, VfsEvent::Ready) => next.phase = VfsPhase::Ready,
         (VfsPhase::LocatorPublished, VfsEvent::ActivationPrepared { intent })
             if previous.pending_activation.is_none() && previous.activation.is_none() =>
         {
