@@ -642,7 +642,10 @@ fn an_interrupted_room_drop_finishes_again() {
     // A program at work in the folder goes on there: what it wrote is kept.
     fs::write(aside.join("late.txt"), b"late").unwrap();
     let refused = run(&project, &["room", "drop", "agent"], false).to_string();
-    assert!(refused.contains("late.txt"), "{refused}");
+    assert!(
+        refused.contains("late.txt") && refused.contains("dropped-2"),
+        "{refused}"
+    );
     assert_eq!(fs::read(aside.join("late.txt")).unwrap(), b"late");
     fs::remove_file(aside.join("late.txt")).unwrap();
     let resumed = run(&project, &["room", "drop", "agent"], true);

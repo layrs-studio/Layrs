@@ -438,13 +438,15 @@ fn own_base_step(workspace: &NativeWorkspace) -> Result<String, CliError> {
 }
 
 /// The Step a Room's own Layer ends at: its last capture, once retired.
-fn layer_head(project: &NativeWorkspace, room: &RoomRecord) -> Result<String, CliError> {
+/// `None` when others were merged into it since, and left it several.
+fn layer_head(project: &NativeWorkspace, room: &RoomRecord) -> Result<Option<StepId>, CliError> {
     let view = project.state().map_err(error)?.view;
     let mut layers = view.layer_heads().iter();
-    match layers.find(|heads| heads.layer_id().as_str() == room.layer_id) {
-        Some(heads) if heads.step_ids().len() == 1 => Ok(heads.step_ids()[0].to_string()),
-        _ => Err(CliError::runtime("the Room's Layer has no single head")),
-    }
+    let heads = layers.find(|heads| heads.layer_id().as_str() == room.layer_id);
+    Ok(heads.and_then(|heads| match heads.step_ids() {
+        [head] => Some(head.clone()),
+        _ => None,
+    }))
 }
 
 /// Sends a command to a virtual Room's VFS host, starting the host first
@@ -925,7 +927,7 @@ fn drop_room(
     // unless the drop is told to delete them. A virtual Room's host listed
     // them; a physical Room's folder is listed once set aside.
     if !discard_ignored {
-        refuse_ignored(&room, &outside)?;
+        refuse_ignored(&room, &outside, &room.path)?;
     }
     let purging = match room.kind {
         #[cfg(windows)]
@@ -980,14 +982,26 @@ fn finish_interrupted_drop(
     // again, as a program at work in it goes on there, then deleted, then the
     // record, once the retirement is durable (its first sync may have failed).
     if let Some((aside, identity)) = &aside {
-        let head = layer_head(project, room)?;
-        refuse_to_lose(project, room, aside, identity, &head, discard_ignored).map_err(|e| {
+        let folder = aside.display();
+        let head = layer_head(project, room)?.ok_or_else(|| {
             CliError::runtime(format!(
-                "{} The folder is at {}: move out what you keep, and delete it to finish.",
-                e.message,
-                aside.display()
+                "Layer {} has no single head to check the folder of the dropped Room {} against. Move what you keep out of {folder}, delete that folder, then drop the Room again.",
+                room.layer_name, room.name
             ))
         })?;
+        let lost = project
+            .lost_with_folder(room, aside, identity, &head)
+            .map_err(error)?;
+        if !lost.changed.is_empty() {
+            return Err(CliError::runtime(format!(
+                "The folder of the dropped Room {} changed since: {}. Move them out of {folder}, then drop the Room again.",
+                room.name,
+                first_paths(&lost.changed)
+            )));
+        }
+        if !discard_ignored {
+            refuse_ignored(room, &lost.left_out, &folder)?;
+        }
     }
     project.retire_worktree(worktree).map_err(error)?;
     let purging = match &aside {
@@ -1077,7 +1091,7 @@ fn drop_physical_folder(
     purge_aside(&aside, identity)
 }
 
-/// Refuses to delete a Room's folder, set aside at `aside`, that holds more
+/// Refuses to delete a Room's folder, just set aside at `aside`, that holds more
 /// than its capture as `head` keeps.
 fn refuse_to_lose(
     project: &NativeWorkspace,
@@ -1101,7 +1115,7 @@ fn refuse_to_lose(
     if discard_ignored {
         return Ok(());
     }
-    refuse_ignored(room, &lost.left_out)
+    refuse_ignored(room, &lost.left_out, &room.path)
 }
 
 /// Paths a refusal names.
@@ -1117,9 +1131,13 @@ fn first_paths(paths: &[String]) -> String {
     format!("{}{more}", paths[..shown].join(", "))
 }
 
-/// Refuses to delete a Room's folder holding the files `outside` no Step
+/// Refuses to delete a Room's `folder` holding the files `outside` no Step
 /// keeps.
-fn refuse_ignored(room: &RoomRecord, outside: &[String]) -> Result<(), CliError> {
+fn refuse_ignored(
+    room: &RoomRecord,
+    outside: &[String],
+    folder: &dyn std::fmt::Display,
+) -> Result<(), CliError> {
     if outside.is_empty() {
         return Ok(());
     }
@@ -1127,7 +1145,7 @@ fn refuse_ignored(room: &RoomRecord, outside: &[String]) -> Result<(), CliError>
         "Room {} holds files no Step keeps (ignored): {}. Move them out of {}, or drop it with --discard-ignored to delete them with the folder.",
         room.name,
         first_paths(outside),
-        room.path
+        folder
     )))
 }
 
