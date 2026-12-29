@@ -200,10 +200,15 @@ impl<'a> Walk<'a> {
     pub(super) fn steps(mut self, wanted: BTreeSet<StepId>) -> RemoteResult<GraphObjects> {
         let wanted = self.missing_steps(wanted)?;
         if !wanted.is_empty() {
-            let held = self.known_steps()?;
-            let wanted = Vec::from_iter(wanted.iter().cloned());
-            for wanted in wanted.chunks(MAX_CLOSURE_STEP_IDS) {
-                self.receive_closure(wanted, &held)?;
+            let mut held = self.known_steps()?;
+            let mut left = Vec::from_iter(wanted.iter().cloned());
+            while !left.is_empty() {
+                let asked = left.split_off(left.len().saturating_sub(MAX_CLOSURE_STEP_IDS));
+                self.receive_closure(&asked, &held)?;
+                // The next answer goes on from this one: their histories meet.
+                left.retain(|id| !self.graph.steps.contains_key(id));
+                held.splice(0..0, asked);
+                held.truncate(MAX_CLOSURE_STEP_IDS);
             }
         }
         self.history(wanted)?;
@@ -240,8 +245,9 @@ impl<'a> Walk<'a> {
     }
 
     /// Asks for all that `wanted` and their history name beyond the Steps
-    /// `held`. An answer cut short goes on where it stopped. A server without
-    /// this answer is asked for each object.
+    /// `held`. An answer cut short goes on where it stopped. What a server
+    /// without this answer, or that cannot finish it, leaves out is then asked
+    /// object by object, which names the one it cannot give.
     fn receive_closure(&mut self, wanted: &[StepId], held: &[StepId]) -> RemoteResult<()> {
         let mut request = StepClosureRequest {
             protocol: SyncV3Protocol::V3,
@@ -267,7 +273,7 @@ impl<'a> Walk<'a> {
                         failures + 1
                     };
                     if failures > MAX_FAILURES {
-                        return Err(NativeRemoteError::Transport);
+                        return Ok(());
                     }
                 }
                 result => return result,

@@ -161,8 +161,8 @@ fn an_answer_cut_short_goes_on_where_it_stopped() {
     };
     let before = fixture.workspace.state().unwrap().operation;
     cut_after(Some(0));
-    let error = fixture.remote.receive(&fixture.workspace).unwrap_err();
-    assert!(matches!(error, NativeRemoteError::Transport), "{error}");
+    fixture.state.lock().unwrap().deny_download = true;
+    fixture.remote.receive(&fixture.workspace).unwrap_err();
     assert_eq!(fixture.workspace.state().unwrap().operation, before);
     cut_after(Some(3));
     fixture.remote.receive(&fixture.workspace).unwrap();
@@ -170,6 +170,47 @@ fn an_answer_cut_short_goes_on_where_it_stopped() {
     let requests = &state.step_closures.as_ref().unwrap().requests;
     let received = requests.iter().map(|request| request.received_objects);
     assert_eq!(received.collect::<Vec<_>>(), [0, 0, 0, 0, 0, 3, 6]);
+}
+
+#[test]
+fn what_an_answer_never_brings_is_asked_object_by_object() {
+    let fixture = ahead(0);
+    let mut state = fixture.state.lock().unwrap();
+    state.step_closures.as_mut().unwrap().cut_after = Some(0);
+    drop(state);
+    fixture.remote.receive(&fixture.workspace).unwrap();
+    let root = fixture.workspace.checkout_root().unwrap();
+    assert_eq!(received(&root), RECEIVED);
+    assert!(!fixture.counts().claims.is_empty());
+}
+
+/// More Steps than a request names, each on one the others stand on too.
+#[test]
+fn an_answer_does_not_repeat_the_one_before() {
+    let fixture = ahead(3);
+    let bootstrap = fixture.bootstrap();
+    let head = &bootstrap.graph_root_step_ids[0];
+    let empty = Tree::new(vec![]).unwrap();
+    let mut wanted = BTreeSet::new();
+    let mut added = vec![CanonicalObject::Tree(empty.clone())];
+    for n in 0..MAX_CLOSURE_STEP_IDS + 10 {
+        let name = RepoPathComponent::parse(format!("folder-{n}")).unwrap();
+        let folder = TreeEntryTarget::tree(empty.id().clone());
+        let tree = Tree::new(vec![TreeEntry::new(name, folder, false)]).unwrap();
+        let step = Step::new(vec![head.clone()], tree.id().clone()).unwrap();
+        wanted.insert(step.id().clone());
+        added.extend([CanonicalObject::Tree(tree), CanonicalObject::Step(step)]);
+    }
+    let all = {
+        let mut state = fixture.state.lock().unwrap();
+        state.objects.extend(by_id(added));
+        closure(&state.objects, &Vec::from_iter(wanted.iter().cloned())).len()
+    };
+    let walk = Walk::new(&fixture.remote, &fixture.binding, &bootstrap, None).unwrap();
+    walk.steps(wanted).unwrap();
+    let state = fixture.state.lock().unwrap();
+    let closures = state.step_closures.as_ref().unwrap();
+    assert_eq!((closures.requests.len(), closures.objects_sent), (2, all));
 }
 
 #[test]
