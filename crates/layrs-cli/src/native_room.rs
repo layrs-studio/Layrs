@@ -496,7 +496,6 @@ fn host_request(
             command: command.clone(),
         }) {
             Ok(value) => return Ok(value),
-            Err(message) if message.starts_with("invalid_vfs_control_request") => {}
             Err(message) if connected(recorded) => return Err(error(message)),
             Err(_) => {}
         }
@@ -530,27 +529,7 @@ fn host_request(
         );
     }
     let ticket = ticket.expect("ticket set above");
-    match execute_vfs_control(VfsControlRequest {
-        ticket: ticket.clone(),
-        command: command.clone(),
-    }) {
-        // A host started by an older layrs does not know this request: stop
-        // it (its work stays in the folder), start one from this executable
-        // and retry once.
-        Err(message) if message.starts_with("invalid_vfs_control_request") => {
-            let _ = execute_vfs_control(VfsControlRequest {
-                ticket,
-                command: VfsHostCommand::Stop {},
-            });
-            let data = crate::native_vfs::start_room_host(cli, Path::new(&room.path))?;
-            room.ticket = Some(data["ticket"].clone());
-            project.update_room(room).map_err(error)?;
-            let ticket: VfsHostTicket = serde_json::from_value(data["ticket"].clone())
-                .map_err(|_| CliError::runtime("VFS host returned an invalid ticket"))?;
-            execute_vfs_control(VfsControlRequest { ticket, command }).map_err(error)
-        }
-        other => other.map_err(error),
-    }
+    execute_vfs_control(VfsControlRequest { ticket, command }).map_err(error)
 }
 
 fn status(cli: &Cli, project: &NativeWorkspace, room: &mut RoomRecord) -> Result<Value, CliError> {
@@ -982,26 +961,15 @@ fn finish_interrupted_drop(
     // again, as a program at work in it goes on there, then deleted, then the
     // record, once the retirement is durable (its first sync may have failed).
     if let Some((aside, identity)) = &aside {
-        let folder = aside.display();
         let head = layer_head(project, room)?.ok_or_else(|| {
             CliError::runtime(format!(
                 "Layer {} has no single head to check the folder of the dropped Room {} against. Move what you keep out of {folder}, delete that folder, then drop the Room again.",
-                room.layer_name, room.name
+                room.layer_name,
+                room.name,
+                folder = aside.display()
             ))
         })?;
-        let lost = project
-            .lost_with_folder(room, aside, identity, &head)
-            .map_err(error)?;
-        if !lost.changed.is_empty() {
-            return Err(CliError::runtime(format!(
-                "The folder of the dropped Room {} changed since: {}. Move them out of {folder}, then drop the Room again.",
-                room.name,
-                first_paths(&lost.changed)
-            )));
-        }
-        if !discard_ignored {
-            refuse_ignored(room, &lost.left_out, &folder)?;
-        }
+        refuse_to_lose(project, room, aside, identity, &head, discard_ignored, true)?;
     }
     project.retire_worktree(worktree).map_err(error)?;
     let purging = match &aside {
@@ -1070,7 +1038,17 @@ fn drop_physical_folder(
             path.display()
         )),
     };
-    refuse_to_lose(project, room, &aside, identity, head, discard_ignored).map_err(put_back)?;
+    let head = StepId::parse(head).map_err(error).map_err(put_back)?;
+    refuse_to_lose(
+        project,
+        room,
+        &aside,
+        identity,
+        &head,
+        discard_ignored,
+        false,
+    )
+    .map_err(put_back)?;
     if let Err(e) = retire(project, room) {
         // Once published, the retirement stands even if it failed after: the
         // folder stays set aside for a new drop to finish.
@@ -1091,31 +1069,43 @@ fn drop_physical_folder(
     purge_aside(&aside, identity)
 }
 
-/// Refuses to delete a Room's folder, just set aside at `aside`, that holds more
-/// than its capture as `head` keeps.
+/// Refuses to delete a Room's folder, set aside at `aside`, that holds more
+/// than its capture as `head` keeps. Of a drop `resumed`, the folder stays
+/// there; else its caller puts it back.
 fn refuse_to_lose(
     project: &NativeWorkspace,
     room: &RoomRecord,
     aside: &Path,
     identity: &str,
-    head: &str,
+    head: &StepId,
     discard_ignored: bool,
+    resumed: bool,
 ) -> Result<(), CliError> {
-    let head = StepId::parse(head).map_err(error)?;
     let lost = project
-        .lost_with_folder(room, aside, identity, &head)
+        .lost_with_folder(room, aside, identity, head)
         .map_err(error)?;
+    let folder = if resumed {
+        aside
+    } else {
+        Path::new(&room.path)
+    }
+    .display();
     if !lost.changed.is_empty() {
-        return Err(CliError::runtime(format!(
-            "Room {} changed while it was being dropped: {}. Nothing was deleted; stop what writes there, then drop it again.",
-            room.name,
-            first_paths(&lost.changed)
-        )));
+        let (name, changed) = (&room.name, first_paths(&lost.changed));
+        return Err(CliError::runtime(if resumed {
+            format!(
+                "The folder of the dropped Room {name} changed since: {changed}. Move them out of {folder}, then drop the Room again."
+            )
+        } else {
+            format!(
+                "Room {name} changed while it was being dropped: {changed}. Nothing was deleted; stop what writes there, then drop it again."
+            )
+        }));
     }
     if discard_ignored {
         return Ok(());
     }
-    refuse_ignored(room, &lost.left_out, &room.path)
+    refuse_ignored(room, &lost.left_out, &folder)
 }
 
 /// Paths a refusal names.
@@ -1178,22 +1168,13 @@ fn discard_virtual_folder(path: &Path) -> Result<Option<String>, CliError> {
     } else {
         path.to_path_buf()
     };
-    let mut command = std::process::Command::new(std::env::current_exe().map_err(error)?);
-    command
-        .arg(PURGE_VIRTUAL_COMMAND)
-        .arg(&target)
-        .arg(&identity)
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: outlives this console.
-        command.creation_flags(0x0800_0000 | 0x0000_0200);
-    }
-    layrs_store_local::keep_standard_handles_private();
-    if command.spawn().is_err() {
+    let arguments = [
+        PURGE_VIRTUAL_COMMAND.as_ref(),
+        target.as_os_str(),
+        identity.as_ref(),
+        path.as_os_str(),
+    ];
+    if spawn_detached(&arguments).is_err() {
         if layrs_client_core::native_scm::unregister_virtual_room(path).is_err() {
             layrs_client_core::native_scm::unregister_virtual_room(&target).map_err(error)?;
         }
@@ -1293,21 +1274,15 @@ fn set_aside(path: &Path, identity: &str) -> Result<Option<PathBuf>, CliError> {
     Ok(Some(aside))
 }
 
-/// Deletes a folder `set_aside` by a detached process (here, when none can
-/// start), only while it is still the folder of `identity` (`purge_dropped`
-/// either way). Returns the folder being deleted, if any. A folder neither
-/// handed to that process nor deleted here is an error: the Room's record
-/// then stays, and dropping it again resumes the purge.
-fn purge_aside(aside: &Path, identity: &str) -> Result<Option<String>, CliError> {
-    let aside_text = aside.to_string_lossy().into_owned();
-    let mut command = std::process::Command::new(std::env::current_exe().map_err(error)?);
+/// Starts this executable for `arguments`, to go on once this command ended.
+fn spawn_detached(arguments: &[&std::ffi::OsStr]) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(std::env::current_exe()?);
     command
-        .arg(PURGE_COMMAND)
-        .arg(aside)
-        .arg(identity)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1315,7 +1290,18 @@ fn purge_aside(aside: &Path, identity: &str) -> Result<Option<String>, CliError>
         command.creation_flags(0x0800_0000 | 0x0000_0200);
     }
     layrs_store_local::keep_standard_handles_private();
-    if command.spawn().is_err() {
+    command.spawn().map(drop)
+}
+
+/// Deletes a folder `set_aside` by a detached process (here, when none can
+/// start), only while it is still the folder of `identity` (`purge_dropped`
+/// either way). Returns the folder being deleted, if any. A folder neither
+/// handed to that process nor deleted here is an error: the Room's record
+/// then stays, and dropping it again resumes the purge.
+fn purge_aside(aside: &Path, identity: &str) -> Result<Option<String>, CliError> {
+    let aside_text = aside.to_string_lossy().into_owned();
+    let arguments = [PURGE_COMMAND.as_ref(), aside.as_os_str(), identity.as_ref()];
+    if spawn_detached(&arguments).is_err() {
         if purge_dropped(&[aside_text.clone(), identity.to_owned()]) != 0 {
             return Err(CliError::runtime(format!(
                 "The Room's folder, set aside at {aside_text}, could not be deleted; its record stays: drop the Room again to finish"
