@@ -258,9 +258,10 @@ impl NativeWorkspace {
             ));
         }
         let locator = scm_v1::worktrees::resume_locator(&root)?;
-        let store = prepare::open_store_for_read(&locator.store_root)?
-            .with_filesystem_identity(&locator.store_filesystem_identity)?
-            .with_metadata_identity(&locator.store_metadata_identity)?;
+        let store = prepare::open_store_for_read(&locator.store_root)?.with_identities(
+            &locator.store_filesystem_identity,
+            &locator.store_metadata_identity,
+        )?;
         if store.store_id() != &locator.store_id {
             return Err(NativeClientError::InvalidState(
                 "reservation Store ID mismatch",

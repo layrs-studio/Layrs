@@ -194,10 +194,8 @@ fn open_bound_store_wait(
         match super::open(root) {
             Ok(store) => {
                 return store
-                    .with_filesystem_identity(identity)
-                    .journal_context("bind Store directory")?
-                    .with_metadata_identity(metadata_identity)
-                    .journal_context("bind Store metadata");
+                    .with_identities(identity, metadata_identity)
+                    .journal_context("bind Store directories");
             }
             Err(super::NativeStoreError::Lock(
                 crate::StoreError::LockBusy(_) | crate::StoreError::ReentrantLock(_),

@@ -463,8 +463,7 @@ fn import_guard_rechecks_policy_at_commit_and_rolls_back_references() {
                 workspace.store_root().join("native-remote.json"),
             )),
         )
-        .with_store_identity(workspace.store_identity())
-        .with_metadata_identity(workspace.metadata_identity())
+        .with_identities(workspace.store_identity(), workspace.metadata_identity())
         .with_store_id(expected.state().worktree.store_id().clone())
         .apply_batch_with_chunks_guarded(
             batch,

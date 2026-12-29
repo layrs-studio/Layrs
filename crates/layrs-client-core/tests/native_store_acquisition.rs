@@ -102,8 +102,7 @@ fn held_acceptance_worker() {
         workspace.store_root(),
         Arc::new(HoldAfterCas(control.clone())),
     )
-    .with_store_identity(workspace.store_identity())
-    .with_metadata_identity(workspace.metadata_identity())
+    .with_identities(workspace.store_identity(), workspace.metadata_identity())
     .with_store_id(state.worktree.store_id().clone());
     repository.apply_batch(change.batch()).unwrap();
     fs::write(

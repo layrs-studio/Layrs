@@ -650,9 +650,7 @@ fn open_for_range(
         match scm_v1::open(root) {
             Ok(store) => {
                 cancelled(cancel)?;
-                return Ok(store
-                    .with_filesystem_identity(identity)?
-                    .with_metadata_identity(metadata_identity)?);
+                return Ok(store.with_identities(identity, metadata_identity)?);
             }
             Err(scm_v1::NativeStoreError::Lock(
                 layrs_store_local::StoreError::LockBusy(_)

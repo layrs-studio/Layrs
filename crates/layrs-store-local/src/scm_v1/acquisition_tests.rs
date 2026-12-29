@@ -240,17 +240,22 @@ fn existing_store_root_and_metadata_binding_refusals_are_not_retried() {
         std::env::temp_dir().join(format!("layrs-acquisition-{}-{nonce}", std::process::id()));
     let id = layrs_core::scm::StoreId::parse(format!("store:acquisition-{nonce}")).unwrap();
     drop(super::super::init(&root, id).unwrap());
+    let identity = |path: &Path| {
+        let directory = crate::secure_fs::PinnedDirectory::open(path);
+        directory.unwrap().identity_token()
+    };
+    let (store_identity, metadata_identity) = (identity(&root), identity(&root.join("metadata")));
     for metadata in [false, true] {
         let mut calls = 0;
         let error = acquire("bound read refusal", ORDINARY_WAIT, || {
             calls += 1;
             let store = super::super::open(&root)?;
-            if metadata {
-                store.with_metadata_identity("fs:v1:wrong")
+            let bound = if metadata {
+                store.with_identities(&store_identity, "fs:v1:wrong")
             } else {
-                store.with_filesystem_identity("fs:v1:wrong")
-            }
-            .map_err(NativeStoreError::Io)
+                store.with_identities("fs:v1:wrong", &metadata_identity)
+            };
+            bound.map_err(NativeStoreError::Io)
         })
         .unwrap_err();
         assert_eq!(calls, 1);

@@ -14,6 +14,7 @@ use crate::layout::{
     reject_reparse_components, sync_directory,
 };
 use crate::lock::StoreLock;
+use crate::secure_fs::PinnedDirectory;
 
 pub const FORMAT_FILE_NAME: &str = "FORMAT";
 pub const OBJECTS_DIR_NAME: &str = "objects";
@@ -96,7 +97,6 @@ impl NativeStoreLayout {
             metadata_dir,
             root,
         };
-        layout.validate_containment()?;
         if !validated {
             layout.validate_existing_boundaries()?;
         }
@@ -136,7 +136,6 @@ impl NativeStoreLayout {
     }
 
     pub(crate) fn ensure_bootstrap_directories(&self) -> io::Result<()> {
-        self.validate_containment()?;
         for directory in [
             &self.root,
             &self.objects_dir,
@@ -153,7 +152,6 @@ impl NativeStoreLayout {
     /// Establishes the minimal lock boundary needed before bootstrap may mutate
     /// any subordinate Store state. No SQLite or CAS path is created here.
     pub(crate) fn ensure_lock_boundary(&self) -> io::Result<()> {
-        self.validate_containment()?;
         create_dir_all_durable(&self.root)?;
         create_dir_all_durable(&self.metadata_dir)?;
         ensure_regular_file_durable(&self.lock_path, &self.metadata_dir)?;
@@ -161,12 +159,11 @@ impl NativeStoreLayout {
     }
 
     pub(crate) fn validate_ready_boundaries(&self) -> io::Result<()> {
-        self.validate_containment()?;
         // One walk pins the root, refusing a link or reparse point at every
         // component (its ancestors included); every boundary is then opened
         // through its pinned parent, which refuses the same and checks the
         // object's type: no path is walked again per boundary.
-        let root = crate::secure_fs::PinnedDirectory::open(&self.root)?;
+        let root = PinnedDirectory::open(&self.root)?;
         let name = |path: &Path| {
             path.file_name()
                 .map(std::ffi::OsStr::to_os_string)
@@ -177,10 +174,9 @@ impl NativeStoreLayout {
                     )
                 })
         };
-        let child = |parent: &crate::secure_fs::PinnedDirectory, path: &Path| {
-            parent.open_child_for_traversal(&name(path)?)
-        };
-        let file = |parent: &crate::secure_fs::PinnedDirectory, path: &Path| -> io::Result<()> {
+        let child =
+            |parent: &PinnedDirectory, path: &Path| parent.open_child_for_traversal(&name(path)?);
+        let file = |parent: &PinnedDirectory, path: &Path| -> io::Result<()> {
             #[cfg(windows)]
             let opened = parent.open_readonly_file(&name(path)?);
             #[cfg(not(windows))]
@@ -207,34 +203,6 @@ impl NativeStoreLayout {
             &self.lock_path,
             &self.repair_backups_dir,
         ])
-    }
-
-    fn validate_containment(&self) -> io::Result<()> {
-        for path in [
-            &self.format_path,
-            &self.objects_dir,
-            &self.staging_dir,
-            &self.metadata_dir,
-        ] {
-            if path.parent() != Some(self.root.as_path()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("native store path escapes root: {}", path.display()),
-                ));
-            }
-        }
-        for path in [&self.sqlite_path, &self.lock_path, &self.repair_backups_dir] {
-            if path.parent() != Some(self.metadata_dir.as_path()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "native metadata path escapes metadata root: {}",
-                        path.display()
-                    ),
-                ));
-            }
-        }
-        Ok(())
     }
 }
 
@@ -277,8 +245,7 @@ pub struct NativeStoreOpen {
     _store_lock: StoreLock,
     layout: NativeStoreLayout,
     store_id: StoreId,
-    bound_directory: Option<crate::secure_fs::PinnedDirectory>,
-    bound_metadata: Option<crate::secure_fs::PinnedDirectory>,
+    bound: Option<BoundDirectories>,
     /// Last successful implicit identity check made by `connection()`.
     implicit_verified: Mutex<Option<std::time::Instant>>,
     /// The registered CAS catalog of this immutable snapshot, loaded once by
@@ -324,8 +291,7 @@ impl NativeStoreOpen {
             _store_lock: store_lock,
             layout,
             store_id,
-            bound_directory: None,
-            bound_metadata: None,
+            bound: None,
             implicit_verified: Mutex::new(None),
             registered: std::sync::OnceLock::new(),
             verified_trees: SessionMemo::default(),
@@ -385,34 +351,10 @@ impl NativeStoreOpen {
         })
     }
 
-    /// Bind this shared capability to an identity retained by its caller.
-    pub fn with_filesystem_identity(mut self, expected: &str) -> io::Result<Self> {
-        self.bound_directory = Some(bind_directory(self.layout.root(), expected)?);
-        self.bound_metadata = Some(crate::secure_fs::PinnedDirectory::open(
-            self.layout.metadata_dir(),
-        )?);
-        Ok(self)
-    }
-
-    pub fn with_metadata_identity(mut self, expected: &str) -> io::Result<Self> {
-        self.bound_metadata = Some(bind_directory(self.layout.metadata_dir(), expected)?);
-        self.verify_filesystem_identity()?;
-        Ok(self)
-    }
-
-    /// `with_filesystem_identity` then `with_metadata_identity` in one pass:
-    /// the root is pinned from the volume root, then `metadata` is opened
-    /// through that pinned handle (no second walk of the path), and each must
-    /// have its expected identity.
+    /// Binds this capability to the root and metadata identities its caller
+    /// retained.
     pub fn with_identities(mut self, store: &str, metadata: &str) -> io::Result<Self> {
-        let root = bind_directory(self.layout.root(), store)?;
-        let pinned = root.open_child_for_traversal(std::ffi::OsStr::new(METADATA_DIR_NAME))?;
-        if pinned.identity_token() != metadata {
-            return Err(io::Error::other("Store filesystem identity changed"));
-        }
-        self.bound_directory = Some(root);
-        self.bound_metadata = Some(pinned);
-        self.verify_filesystem_identity()?;
+        self.bound = Some(BoundDirectories::open(&self.layout, store, metadata)?);
         Ok(self)
     }
 
@@ -428,32 +370,23 @@ impl NativeStoreOpen {
         let directory = if root.root() == self.layout.root() {
             root.pinned().try_clone()?
         } else {
-            bind_directory(self.layout.root(), &root.identity())?
+            let directory = PinnedDirectory::open(self.layout.root())?;
+            expect_identity(&directory, &root.identity())?;
+            directory
         };
-        let metadata =
-            directory.open_child_for_traversal(std::ffi::OsStr::new(METADATA_DIR_NAME))?;
-        let identities = (directory.identity_token(), metadata.identity_token());
-        self.bound_directory = Some(directory);
-        self.bound_metadata = Some(metadata);
-        self.verify_filesystem_identity()?;
+        let bound = BoundDirectories::below(directory)?;
+        let identities = (bound.root.identity_token(), bound.metadata.identity_token());
+        self.bound = Some(bound);
         Ok((self, identities.0, identities.1))
     }
 
     /// The identity of the Store root this session is bound to, if bound.
     pub(crate) fn bound_root_identity(&self) -> Option<String> {
-        self.bound_directory
-            .as_ref()
-            .map(crate::secure_fs::PinnedDirectory::identity_token)
+        self.bound.as_ref().map(|bound| bound.root.identity_token())
     }
 
     pub fn verify_filesystem_identity(&self) -> io::Result<()> {
-        if let Some(directory) = &self.bound_directory {
-            directory.verify_path_identity()?;
-        }
-        if let Some(directory) = &self.bound_metadata {
-            directory.verify_path_identity()?;
-        }
-        Ok(())
+        self.bound.as_ref().map_or(Ok(()), BoundDirectories::verify)
     }
 }
 
@@ -497,8 +430,7 @@ pub struct NativeStoreExclusive {
     _store_lock: StoreLock,
     layout: NativeStoreLayout,
     store_id: StoreId,
-    bound_directory: Option<crate::secure_fs::PinnedDirectory>,
-    bound_metadata: Option<crate::secure_fs::PinnedDirectory>,
+    bound: Option<BoundDirectories>,
 }
 
 impl NativeStoreExclusive {
@@ -507,8 +439,7 @@ impl NativeStoreExclusive {
             _store_lock: store_lock,
             layout,
             store_id,
-            bound_directory: None,
-            bound_metadata: None,
+            bound: None,
         }
     }
 
@@ -545,28 +476,15 @@ impl NativeStoreExclusive {
         )
     }
 
-    pub fn with_filesystem_identity(mut self, expected: &str) -> io::Result<Self> {
-        self.bound_directory = Some(bind_directory(self.layout.root(), expected)?);
-        self.bound_metadata = Some(crate::secure_fs::PinnedDirectory::open(
-            self.layout.metadata_dir(),
-        )?);
-        Ok(self)
-    }
-
-    pub fn with_metadata_identity(mut self, expected: &str) -> io::Result<Self> {
-        self.bound_metadata = Some(bind_directory(self.layout.metadata_dir(), expected)?);
-        self.verify_filesystem_identity()?;
+    /// Binds this capability to the root and metadata identities its caller
+    /// retained.
+    pub fn with_identities(mut self, store: &str, metadata: &str) -> io::Result<Self> {
+        self.bound = Some(BoundDirectories::open(&self.layout, store, metadata)?);
         Ok(self)
     }
 
     pub fn verify_filesystem_identity(&self) -> io::Result<()> {
-        if let Some(directory) = &self.bound_directory {
-            directory.verify_path_identity()?;
-        }
-        if let Some(directory) = &self.bound_metadata {
-            directory.verify_path_identity()?;
-        }
-        Ok(())
+        self.bound.as_ref().map_or(Ok(()), BoundDirectories::verify)
     }
 }
 
@@ -599,12 +517,43 @@ impl SharedReadLocks {
     }
 }
 
-fn bind_directory(root: &Path, expected: &str) -> io::Result<crate::secure_fs::PinnedDirectory> {
-    let directory = crate::secure_fs::PinnedDirectory::open(root)?;
+/// The Store root and its `metadata`, opened once, that a capability is bound
+/// to: its paths must still lead to them.
+#[derive(Debug)]
+struct BoundDirectories {
+    root: PinnedDirectory,
+    metadata: PinnedDirectory,
+}
+
+impl BoundDirectories {
+    /// Refuses directories other than those of the expected identities.
+    fn open(layout: &NativeStoreLayout, store: &str, metadata: &str) -> io::Result<Self> {
+        let root = PinnedDirectory::open(layout.root())?;
+        expect_identity(&root, store)?;
+        let bound = Self::below(root)?;
+        expect_identity(&bound.metadata, metadata)?;
+        Ok(bound)
+    }
+
+    /// `metadata` is opened through the pinned `root`: its path is not walked.
+    fn below(root: PinnedDirectory) -> io::Result<Self> {
+        let metadata = root.open_child_for_traversal(std::ffi::OsStr::new(METADATA_DIR_NAME))?;
+        let bound = Self { root, metadata };
+        bound.verify()?;
+        Ok(bound)
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        self.root.verify_path_identity()?;
+        self.metadata.verify_path_identity()
+    }
+}
+
+fn expect_identity(directory: &PinnedDirectory, expected: &str) -> io::Result<()> {
     if directory.identity_token() != expected {
         return Err(io::Error::other("Store filesystem identity changed"));
     }
-    Ok(directory)
+    Ok(())
 }
 
 fn ensure_regular_file_durable(path: &Path, parent: &Path) -> io::Result<()> {

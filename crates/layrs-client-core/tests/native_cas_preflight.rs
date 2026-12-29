@@ -129,8 +129,7 @@ fn stale_independent_capture_installs_nothing_then_fresh_capture_preserves_both_
     let checks = Arc::new(InstallationChecks::default());
     let mut repository =
         NativeScmRepository::with_fault_injectors(a.store_root(), checks.clone(), checks.clone())
-            .with_store_identity(a.store_identity())
-            .with_metadata_identity(a.metadata_identity())
+            .with_identities(a.store_identity(), a.metadata_identity())
             .with_store_id(before_a.worktree.store_id().clone());
     let before = inventory(a.store_root());
     let mut chunk_reads = 0;

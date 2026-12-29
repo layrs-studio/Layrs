@@ -141,8 +141,7 @@ fn publish_canonical_trees(
         .map(|object| SpaceObjectAdmission::new(state.space.id().clone(), object.object_id()))
         .collect();
     let mut repository = NativeScmRepository::new(workspace.store_root())
-        .with_store_identity(workspace.store_identity())
-        .with_metadata_identity(workspace.metadata_identity())
+        .with_identities(workspace.store_identity(), workspace.metadata_identity())
         .with_store_id(state.worktree.store_id().clone());
     let current = repository
         .current_repository_view(state.space.id())

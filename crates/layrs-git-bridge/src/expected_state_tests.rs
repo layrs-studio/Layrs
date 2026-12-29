@@ -51,7 +51,7 @@ fn reviewed_import_prepared_batch_keeps_original_cas_expectations() {
             .create_marker("raced-after-preparation", "")
             .unwrap();
         NativeScmRepository::new(workspace.store_root())
-            .with_store_identity(workspace.store_identity())
+            .with_identities(workspace.store_identity(), workspace.metadata_identity())
             .with_store_id(expected.state().worktree.store_id().clone())
             .apply_batch_with_chunks(batch, contents, |id| plan.contents.read(id))
             .map_err(invalid)
@@ -110,7 +110,7 @@ fn prepared_import_refuses_replaced_store_at_same_path() {
         let replacement = NativeWorkspace::initialize(&checkout, "replacement").unwrap();
         let before = serde_json::to_value(replacement.state().unwrap()).unwrap();
         let outcome = NativeScmRepository::new(workspace.store_root())
-            .with_store_identity(workspace.store_identity())
+            .with_identities(workspace.store_identity(), workspace.metadata_identity())
             .with_store_id(expected.state().worktree.store_id().clone())
             .apply_batch_with_chunks(batch, contents, |id| plan.contents.read(id))
             .map_err(invalid);

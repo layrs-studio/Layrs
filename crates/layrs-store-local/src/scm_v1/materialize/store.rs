@@ -36,16 +36,17 @@ impl<'a> BoundStore<'a> {
 
     /// `store`, opened by the caller, bound to these directories.
     pub fn bind(&self, store: NativeStoreOpen) -> io::Result<NativeStoreOpen> {
-        store
-            .with_filesystem_identity(&self.directory.identity_token())?
-            .with_metadata_identity(&self.metadata.identity_token())
+        store.with_identities(
+            &self.directory.identity_token(),
+            &self.metadata.identity_token(),
+        )
     }
 
     pub fn open_exclusive(&self) -> io::Result<NativeStoreExclusive> {
-        open_exclusive(self.root)
-            .map_err(error)?
-            .with_filesystem_identity(&self.directory.identity_token())?
-            .with_metadata_identity(&self.metadata.identity_token())
+        open_exclusive(self.root).map_err(error)?.with_identities(
+            &self.directory.identity_token(),
+            &self.metadata.identity_token(),
+        )
     }
 
     /// A repository, which opens the Store by itself, bound to these
@@ -53,8 +54,10 @@ impl<'a> BoundStore<'a> {
     pub fn repository(&self) -> NativeScmRepository {
         NativeScmRepository::new(self.root)
             .with_short_acquisition()
-            .with_store_identity(self.directory.identity_token())
-            .with_metadata_identity(self.metadata.identity_token())
+            .with_identities(
+                &self.directory.identity_token(),
+                &self.metadata.identity_token(),
+            )
     }
 }
 

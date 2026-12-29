@@ -47,9 +47,8 @@ impl WorktreeCreationLease {
             return Err(invalid("creation checkout identity changed"));
         }
         let (store, metadata, private) = {
-            let capability = open_store(store_root)?
-                .with_filesystem_identity(store_identity)?
-                .with_metadata_identity(metadata_identity)?;
+            let capability =
+                open_store(store_root)?.with_identities(store_identity, metadata_identity)?;
             if capability.store_id() != store_id {
                 return Err(invalid("creation lease Store ID changed"));
             }

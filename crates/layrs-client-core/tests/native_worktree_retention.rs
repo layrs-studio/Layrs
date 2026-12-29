@@ -110,8 +110,7 @@ fn publish_state(
     drop(reader);
     drop(store);
     NativeScmRepository::new(workspace.store_root())
-        .with_store_identity(workspace.store_identity())
-        .with_metadata_identity(workspace.metadata_identity())
+        .with_identities(workspace.store_identity(), workspace.metadata_identity())
         .with_store_id(before.worktree.store_id().clone())
         .apply_batch(&batch)
         .unwrap();

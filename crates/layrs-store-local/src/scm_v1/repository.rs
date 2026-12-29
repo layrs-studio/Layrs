@@ -58,8 +58,8 @@ pub struct NativeScmRepository {
     root: PathBuf,
     faults: Arc<dyn RepositoryFaultInjector>,
     cas_faults: Arc<dyn CasFaultInjector>,
-    expected_identity: Option<String>,
-    expected_metadata_identity: Option<String>,
+    /// The identities of the Store root and of its `metadata`.
+    expected_identities: Option<(String, String)>,
     expected_store_id: Option<StoreId>,
     acquisition_budget: Duration,
 }
@@ -136,19 +136,16 @@ impl NativeScmRepository {
             root: root.as_ref().to_path_buf(),
             faults: no_faults(),
             cas_faults: Arc::new(NoFaults),
-            expected_identity: None,
-            expected_metadata_identity: None,
+            expected_identities: None,
             expected_store_id: None,
             acquisition_budget: super::acquisition::ordinary_wait(),
         }
     }
 
-    pub fn with_store_identity(mut self, identity: impl Into<String>) -> Self {
-        self.expected_identity = Some(identity.into());
-        self
-    }
-    pub fn with_metadata_identity(mut self, identity: impl Into<String>) -> Self {
-        self.expected_metadata_identity = Some(identity.into());
+    /// Refuses a Store other than the one of these root and metadata
+    /// identities.
+    pub fn with_identities(mut self, store: &str, metadata: &str) -> Self {
+        self.expected_identities = Some((store.to_owned(), metadata.to_owned()));
         self
     }
 
@@ -239,15 +236,9 @@ impl NativeScmRepository {
 
     fn with_reader<T>(&self, f: impl FnOnce(&NativeScmReader<'_>) -> Result<T>) -> Result<T> {
         let store = open_read_retry(&self.root)?;
-        let store = match &self.expected_identity {
-            Some(identity) => store
-                .with_filesystem_identity(identity)
-                .map_err(native_backend)?,
-            None => store,
-        };
-        let store = match &self.expected_metadata_identity {
-            Some(identity) => store
-                .with_metadata_identity(identity)
+        let store = match &self.expected_identities {
+            Some((store_root, metadata)) => store
+                .with_identities(store_root, metadata)
                 .map_err(native_backend)?,
             None => store,
         };
@@ -305,15 +296,9 @@ impl NativeScmRepository {
         // none can claim a materialization lease: one valid now stays ours
         // however long the import below takes (a receive of any size).
         let locked_at_ms = wall_time_ms();
-        let store = match &self.expected_identity {
-            Some(identity) => store
-                .with_filesystem_identity(identity)
-                .map_err(native_backend)?,
-            None => store,
-        };
-        let store = match &self.expected_metadata_identity {
-            Some(identity) => store
-                .with_metadata_identity(identity)
+        let store = match &self.expected_identities {
+            Some((store_root, metadata)) => store
+                .with_identities(store_root, metadata)
                 .map_err(native_backend)?,
             None => store,
         };

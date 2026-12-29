@@ -239,8 +239,7 @@ impl NativeClient {
 
     pub(super) fn repository(&self) -> NativeScmRepository {
         NativeScmRepository::new(&self.root)
-            .with_store_identity(self.store_identity.clone())
-            .with_metadata_identity(self.metadata_identity.clone())
+            .with_identities(&self.store_identity, &self.metadata_identity)
             .with_store_id(self.store_id.clone())
     }
 

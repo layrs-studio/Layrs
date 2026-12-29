@@ -93,8 +93,7 @@ impl ExpectedBridgeState {
         read_content: impl FnMut(&ChunkId) -> layrs_store::scm::Result<Vec<u8>>,
     ) -> Result<layrs_store::scm::ApplyBatchOutcome> {
         layrs_store_local::scm_v1::NativeScmRepository::new(workspace.store_root())
-            .with_store_identity(&self.store_identity)
-            .with_metadata_identity(&self.metadata_identity)
+            .with_identities(&self.store_identity, &self.metadata_identity)
             .with_store_id(self.state.worktree.store_id().clone())
             .apply_batch_with_chunks_guarded(batch, contents, read_content, || self.accept_guard())
             .map_err(invalid)

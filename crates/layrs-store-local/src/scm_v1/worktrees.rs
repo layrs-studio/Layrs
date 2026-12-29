@@ -119,8 +119,7 @@ pub fn retire_worktree(
 ) -> io::Result<()> {
     let store = super::repository::open_exclusive_retry(store_root)
         .map_err(io::Error::other)?
-        .with_filesystem_identity(store_identity)?
-        .with_metadata_identity(metadata_identity)?;
+        .with_identities(store_identity, metadata_identity)?;
     let metadata = store.layout().metadata_dir().to_path_buf();
     let mut retired = retired_worktrees(&metadata)?;
     if !retired.insert(id.as_str().to_owned()) {
@@ -145,8 +144,7 @@ pub fn write_locator_bound_metadata(
     let worktree = &creation.worktree;
     let capability = super::repository::open_read_retry(store_root)
         .map_err(io::Error::other)?
-        .with_filesystem_identity(store_identity)?
-        .with_metadata_identity(metadata_identity)?;
+        .with_identities(store_identity, metadata_identity)?;
     if capability.store_id() != worktree.store_id() {
         return Err(invalid("Worktree reservation Store ID changed"));
     }
