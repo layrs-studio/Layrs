@@ -118,11 +118,10 @@ fn verify_manifest_identity(manifest: &LensManifest, pin: &LensPin) -> RemoteRes
 }
 
 pub(crate) fn read_cache(workspace: &NativeWorkspace) -> RemoteResult<Option<ProjectLensCache>> {
-    let path = workspace.store_root().join(CACHE);
-    if !path.try_exists()? {
+    let Some(bytes) = durable_file::read(workspace.store_root(), CACHE, 1024 * 1024)? else {
         return Ok(None);
-    }
-    let cache: ProjectLensCache = serde_json::from_slice(&bounded_file(&path, 1024 * 1024)?)?;
+    };
+    let cache: ProjectLensCache = serde_json::from_slice(&bytes)?;
     if cache.space_id != *workspace.state()?.space.id()
         || cache.pins.len() > MAX_LENSES
         || cache.modules.len() > MAX_LENSES
@@ -131,8 +130,8 @@ pub(crate) fn read_cache(workspace: &NativeWorkspace) -> RemoteResult<Option<Pro
     {
         return Err(NativeRemoteError::Invalid("invalid cached project Lenses"));
     }
-    let binding: Binding =
-        serde_json::from_slice(&bounded_file(&binding_path(workspace), MAX_OBJECT)?)?;
+    let binding = binding_bytes(workspace)?.ok_or(NativeClientError::Missing("remote binding"))?;
+    let binding: Binding = serde_json::from_slice(&binding)?;
     if binding.space_id != cache.space_id || binding.origin != cache.origin {
         return Err(NativeRemoteError::Invalid(
             "cached project Lens origin mismatch",
@@ -157,7 +156,8 @@ pub(crate) fn read_cache(workspace: &NativeWorkspace) -> RemoteResult<Option<Pro
 }
 
 pub(crate) fn read_module(root: &Path, digest: &str) -> RemoteResult<Vec<u8>> {
-    let bytes = bounded_file(&root.join(module_name(digest)?), MAX_MODULE as u64)?;
+    let bytes = durable_file::read(root, &module_name(digest)?, MAX_MODULE as u64)?
+        .ok_or(NativeClientError::Missing("cached Lens module"))?;
     layrs_weave::wasm_host::validate_guest_module(&bytes, digest)
         .map_err(|_| NativeRemoteError::Invalid("cached Lens module failed validation"))?;
     Ok(bytes)
@@ -165,7 +165,7 @@ pub(crate) fn read_module(root: &Path, digest: &str) -> RemoteResult<Vec<u8>> {
 
 fn store_module(root: &Path, digest: &str, bytes: &[u8]) -> RemoteResult<()> {
     let name = module_name(digest)?;
-    if root.join(&name).try_exists()? && read_module(root, digest).is_ok() {
+    if read_module(root, digest).is_ok() {
         return Ok(());
     }
     Ok(durable_file::replace(root, &name, bytes)?)

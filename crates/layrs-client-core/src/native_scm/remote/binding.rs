@@ -90,17 +90,12 @@ impl NativeRemote {
     }
 }
 
-pub(super) fn binding_path(workspace: &NativeWorkspace) -> PathBuf {
-    workspace.store_root().join(FILE)
-}
-
 pub(super) fn binding_bytes(workspace: &NativeWorkspace) -> RemoteResult<Option<Vec<u8>>> {
-    let path = binding_path(workspace);
-    if path.try_exists()? {
-        Ok(Some(bounded_file(&path, MAX_OBJECT)?))
-    } else {
-        Ok(None)
-    }
+    Ok(durable_file::read(
+        workspace.store_root(),
+        FILE,
+        MAX_OBJECT,
+    )?)
 }
 
 /// Held by whoever reads the binding in order to replace it.

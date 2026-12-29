@@ -17,7 +17,6 @@ pub(crate) mod lenses;
 mod observations;
 mod overlap;
 mod policy;
-mod policy_journal;
 mod projection;
 mod projection_clone;
 mod projection_directory;
@@ -64,7 +63,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     time::Duration,
 };
 
@@ -600,14 +599,6 @@ fn json<T: DeserializeOwned>(response: Response) -> RemoteResult<T> {
 }
 fn new_request_id() -> RequestId {
     RequestId::parse(format!("request:{}", uuid::Uuid::new_v4())).expect("UUID")
-}
-fn bounded_file(path: &Path, max: u64) -> RemoteResult<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?.take(max + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max {
-        return Err(NativeRemoteError::Invalid("journal exceeds limit"));
-    }
-    Ok(bytes)
 }
 fn union<T: Ord + Clone>(ours: &[T], theirs: &[T]) -> Vec<T> {
     let all: BTreeSet<_> = ours.iter().chain(theirs).cloned().collect();

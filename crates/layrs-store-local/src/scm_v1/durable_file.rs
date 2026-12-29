@@ -1,11 +1,30 @@
 //! Small files that are written whole: a reader finds the old one or the new
 //! one, also after a crash.
 use super::cas::{is_staging_name, staging_name};
-use crate::layout::{create_new_file_no_follow, sync_directory};
+use crate::layout::{create_new_file_no_follow, open_read_no_follow, sync_directory};
 use crate::rename::atomic_replace;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+
+/// The bytes of `name` in `directory`, `None` when it is not there. Refuses a
+/// link, on the way included, and a file of more than `limit` bytes.
+pub fn read(directory: &Path, name: &str, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    let file = match open_read_no_follow(&directory.join(name)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{name} holds more than {limit} bytes"),
+        ));
+    }
+    Ok(Some(bytes))
+}
 
 /// Replaces `name` in `directory`, durably: whatever the entry was (a link
 /// included), it is replaced, never written through.
@@ -99,6 +118,26 @@ mod tests {
         fs::write(left, "half a no").unwrap();
         replace(&directory, "note", b"whole note").unwrap();
         assert_eq!(fs::read(directory.join("note")).unwrap(), b"whole note");
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_read_refuses_a_link_and_more_than_its_limit() {
+        let directory = std::env::temp_dir().join(staging_name());
+        fs::create_dir(&directory).unwrap();
+        assert_eq!(read(&directory, "note", 5).unwrap(), None);
+        replace(&directory, "note", b"first").unwrap();
+        assert_eq!(read(&directory, "note", 5).unwrap().unwrap(), b"first");
+        let refused = read(&directory, "note", 4).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(directory.join("note"), directory.join("link")).unwrap();
+            assert!(read(&directory, "link", 5).is_err());
+            symlink(&directory, directory.join("parent")).unwrap();
+            assert!(read(&directory.join("parent"), "note", 5).is_err());
+        }
         fs::remove_dir_all(&directory).unwrap();
     }
 

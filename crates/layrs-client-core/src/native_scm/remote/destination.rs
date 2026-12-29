@@ -311,22 +311,13 @@ fn inspect_local(root: &Path) -> std::result::Result<Option<LocalInspection>, &'
     if workspace.needs_repair().map_err(|_| "invalidLayrsStore")? {
         return Err("repairRequired");
     }
-    let path = binding_path(&workspace);
-    let binding = match std::fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return Err("invalidRemoteBinding"),
-        Ok(metadata) => {
-            if reparse(&metadata) || !metadata.is_file() {
-                return Err("invalidRemoteBinding");
-            }
-            Some(
-                serde_json::from_slice(
-                    &bounded_file(&path, MAX_OBJECT).map_err(|_| "invalidRemoteBinding")?,
-                )
-                .map_err(|_| "invalidRemoteBinding")?,
-            )
-        }
-    };
+    let binding = binding_bytes(&workspace)
+        .and_then(|bytes| {
+            Ok(bytes
+                .map(|bytes| serde_json::from_slice(&bytes))
+                .transpose()?)
+        })
+        .map_err(|_| "invalidRemoteBinding")?;
     Ok(Some((workspace, state, binding)))
 }
 
