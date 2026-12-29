@@ -21,7 +21,6 @@ pub enum FileSource<'a> {
 }
 
 /// All callbacks are local prepared I/O, never network operations.
-#[allow(clippy::type_complexity)]
 pub struct CheckoutSources<'a> {
     pub files: FileSource<'a>,
     /// The Chunks that the batch brings, and how to read them.
