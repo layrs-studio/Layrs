@@ -165,19 +165,7 @@ fn default_rooms_base() -> Result<PathBuf> {
             .map(|base| PathBuf::from(base).join("Layrs").join("rooms"))
             .ok_or_else(missing)
     }
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME")
-            .map(|home| {
-                PathBuf::from(home)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("Layrs")
-                    .join("rooms")
-            })
-            .ok_or_else(missing)
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(unix)]
     {
         std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)

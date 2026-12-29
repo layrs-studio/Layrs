@@ -315,14 +315,11 @@ fn anchor_command(
     {
         use std::os::{fd::AsRawFd, unix::process::CommandExt};
         let directory = directory.duplicate_handle()?;
-        unsafe extern "C" {
-            fn fchdir(fd: std::ffi::c_int) -> std::ffi::c_int;
-        }
         // SAFETY: fchdir is async-signal-safe; the captured owned descriptor
         // stays open through pre_exec. Git receives --git-dir=. afterward.
         unsafe {
             command.pre_exec(move || {
-                if fchdir(directory.as_raw_fd()) == 0 {
+                if libc::fchdir(directory.as_raw_fd()) == 0 {
                     Ok(())
                 } else {
                     Err(io::Error::last_os_error())

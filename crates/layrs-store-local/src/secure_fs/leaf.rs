@@ -126,36 +126,24 @@ pub(crate) struct PinnedSymlink {
 mod linux {
     use super::*;
     use std::{
-        ffi::{CString, c_char, c_int},
+        ffi::CString,
         os::{
             fd::{AsRawFd, FromRawFd},
             unix::ffi::OsStrExt,
         },
     };
-    unsafe extern "C" {
-        fn openat(dir: c_int, name: *const c_char, flags: c_int, ...) -> c_int;
-        fn readlinkat(dir: c_int, name: *const c_char, bytes: *mut c_char, size: usize) -> isize;
-        fn symlinkat(target: *const c_char, dir: c_int, name: *const c_char) -> c_int;
-        fn renameat2(
-            old_dir: c_int,
-            old_name: *const c_char,
-            new_dir: c_int,
-            new_name: *const c_char,
-            flags: u32,
-        ) -> c_int;
-    }
     fn cstring(bytes: &[u8]) -> io::Result<CString> {
         CString::new(bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "symlink contains NUL"))
     }
     pub(super) fn open_link(parent: &File, name: &OsStr) -> io::Result<File> {
         let name = cstring(name.as_bytes())?;
-        // O_PATH | O_NOFOLLOW | O_CLOEXEC pins the directory entry itself.
+        // Pins the directory entry itself.
         let fd = unsafe {
-            openat(
+            libc::openat(
                 parent.as_raw_fd(),
                 name.as_ptr(),
-                0o10_000_000 | 0o400_000 | 0o2_000_000,
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
         };
         if fd < 0 {
@@ -168,7 +156,7 @@ mod linux {
         let mut bytes = vec![0u8; 4096];
         // Linux AT_EMPTY_PATH behavior reads the link pinned by its O_PATH fd.
         let n = unsafe {
-            readlinkat(
+            libc::readlinkat(
                 file.as_raw_fd(),
                 c"".as_ptr(),
                 bytes.as_mut_ptr().cast(),
@@ -191,7 +179,7 @@ mod linux {
     pub(super) fn create_link(parent: &File, name: &OsStr, target: &str) -> io::Result<()> {
         let name = cstring(name.as_bytes())?;
         let target = cstring(target.as_bytes())?;
-        if unsafe { symlinkat(target.as_ptr(), parent.as_raw_fd(), name.as_ptr()) } == 0 {
+        if unsafe { libc::symlinkat(target.as_ptr(), parent.as_raw_fd(), name.as_ptr()) } == 0 {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
@@ -212,12 +200,12 @@ mod linux {
         let old = cstring(link.name.as_bytes())?;
         let new = cstring(name.as_bytes())?;
         if unsafe {
-            renameat2(
+            libc::renameat2(
                 link.parent.as_raw_fd(),
                 old.as_ptr(),
                 destination.as_raw_fd(),
                 new.as_ptr(),
-                1,
+                libc::RENAME_NOREPLACE,
             )
         } != 0
         {

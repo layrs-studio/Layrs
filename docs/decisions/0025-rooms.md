@@ -32,7 +32,7 @@ particulier une par agent :
 - **Emplacement par défaut hors de l'arbre du projet** : sous Windows
   `%LOCALAPPDATA%\Layrs\rooms\<Space>\<Room>` (hors OneDrive, chemin court, pas
   d'imbrication de racines de synchronisation) ; Linux
-  `$XDG_DATA_HOME/layrs/rooms/…` ; macOS `~/Library/Application Support/Layrs/rooms/…`.
+  `$XDG_DATA_HOME/layrs/rooms/…`.
   Le registre des Rooms vit dans `.layrs/rooms/`. Les outils qui parcourent le
   projet principal ne voient donc jamais les Rooms.
 - **Commandes** : `layrs room new NOM [--virtual]` (affiche le chemin), `room list`,

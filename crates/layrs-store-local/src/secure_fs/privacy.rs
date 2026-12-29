@@ -167,12 +167,9 @@ impl PinnedDirectory {
 #[cfg(unix)]
 fn verify_owner_only(file: &File) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
     let metadata = file.metadata()?;
     // SAFETY: geteuid has no arguments or mutable output.
-    if metadata.uid() != unsafe { geteuid() } || metadata.mode() & 0o777 != 0o700 {
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o777 != 0o700 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "transfer cache directory must be owned by current user and mode0700",
@@ -358,14 +355,11 @@ mod spool_tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            unsafe extern "C" {
-                fn geteuid() -> u32;
-            }
             let metadata = first.metadata().unwrap();
             assert_eq!(metadata.mode() & 0o777, 0o600);
             assert_eq!(metadata.nlink(), 0);
             // SAFETY: geteuid has no arguments or mutable output.
-            assert_eq!(metadata.uid(), unsafe { geteuid() });
+            assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
         }
         #[cfg(windows)]
         windows::verify(&first).unwrap();

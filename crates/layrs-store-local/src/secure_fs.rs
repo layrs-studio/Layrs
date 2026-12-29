@@ -796,13 +796,9 @@ pub(crate) fn raise_open_file_limit() {
             if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
                 return;
             }
-            #[cfg(target_os = "macos")]
-            let wanted = limit.rlim_max.min(libc::OPEN_MAX as libc::rlim_t);
-            #[cfg(not(target_os = "macos"))]
-            let wanted = limit.rlim_max;
-            if wanted > limit.rlim_cur {
+            if limit.rlim_max > limit.rlim_cur {
                 let raised = libc::rlimit {
-                    rlim_cur: wanted,
+                    rlim_cur: limit.rlim_max,
                     rlim_max: limit.rlim_max,
                 };
                 // SAFETY: setrlimit reads one rlimit through a valid pointer.

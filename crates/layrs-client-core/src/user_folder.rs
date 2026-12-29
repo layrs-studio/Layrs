@@ -10,8 +10,6 @@ pub(crate) fn user_configuration_folder() -> Option<PathBuf> {
     };
     if cfg!(windows) {
         folder("APPDATA").map(|base| base.join("Layrs"))
-    } else if cfg!(target_os = "macos") {
-        folder("HOME").map(|home| home.join("Library/Application Support/Layrs"))
     } else {
         folder("XDG_CONFIG_HOME")
             .or_else(|| folder("HOME").map(|home| home.join(".config")))
