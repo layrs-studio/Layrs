@@ -9,9 +9,6 @@ use layrs_weave::graph_merge::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-/// The most entries of input Trees a merge loads: four whole checkouts.
-const MERGE_INPUT_PATHS: usize = 4 * MAX_CHECKOUT_ENTRIES;
-
 /// Which Step root Trees the loader reads. So are, recursively, those of the
 /// Steps that a loaded rename Conflict comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,16 +27,6 @@ pub(in crate::native_scm) enum TreeScope {
 pub(in crate::native_scm) struct NativeMergeInput<'r> {
     pub(in crate::native_scm) objects: MergeObjects,
     pub(in crate::native_scm) files: NativeFileSource<'r>,
-}
-
-impl NativeMergeInput<'_> {
-    /// Verified content from resident objects or the admitted Store closure.
-    pub(in crate::native_scm) fn file_bytes(&self, id: &FileId) -> Result<Vec<u8>> {
-        match self.objects.files.get(id) {
-            Some(bytes) => Ok(bytes.clone()),
-            None => self.files.read(id),
-        }
-    }
 }
 
 /// Lazy File content of an admitted local Store closure.
@@ -248,7 +235,7 @@ impl Loader<'_> {
             // Entries of every distinct input Tree: a base and each head may
             // hold a whole checkout. Not the receipt's `max_paths` (the paths
             // the planner visits, bounded by the server).
-            if self.paths > MERGE_INPUT_PATHS {
+            if self.paths > self.limits.max_input_paths {
                 return Err(merge_error("tree path limit"));
             }
             self.target(entry.target(), depth + 1)?;

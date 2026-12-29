@@ -99,7 +99,7 @@ impl NativeWorkspace {
             .find(|v| v["termId"].as_str() == Some(term.as_str()))
             .ok_or(NativeClientError::Missing("Conflict block term"))?;
         let id = FileId::parse(value["value"]["objectId"].as_str().unwrap())?;
-        let bytes = input.file_bytes(&id)?;
+        let bytes = input.files.read(&id)?;
         if bytes.len() > 1024 * 1024 {
             return Err(NativeClientError::InvalidState(
                 "block display exceeds 1 MiB",

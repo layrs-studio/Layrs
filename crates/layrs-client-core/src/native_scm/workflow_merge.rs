@@ -63,7 +63,7 @@ impl NativeWorkspace {
         )?;
         let length = input.files.length(&file)?;
         let text = if length <= 1024 * 1024 {
-            let text = String::from_utf8(input.file_bytes(&file)?).ok();
+            let text = String::from_utf8(input.files.read(&file)?).ok();
             text.filter(|text| !text.contains('\0'))
         } else {
             None
