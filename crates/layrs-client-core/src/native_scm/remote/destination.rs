@@ -250,14 +250,12 @@ fn matching_base(state: &WorkspaceState, remote: &SpaceBootstrap) -> bool {
     let local: Vec<_> = state
         .layers
         .iter()
-        .filter(|layer| layer.kind() == LayerKind::Base && layer.parent_layer_ids().is_empty())
+        .filter(|layer| layer.is_root_base())
         .collect();
     let server: Vec<_> = remote
         .layers
         .iter()
-        .filter(|layer| {
-            layer.record.kind() == LayerKind::Base && layer.record.parent_layer_ids().is_empty()
-        })
+        .filter(|layer| layer.record.is_root_base())
         .collect();
     local.len() == 1 && server.len() == 1 && local[0] == &server[0].record
 }

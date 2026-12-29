@@ -329,6 +329,10 @@ impl Layer {
     pub fn parent_layer_ids(&self) -> &[LayerId] {
         &self.parent_layer_ids
     }
+    /// Whether it is a Layer that a project starts from.
+    pub fn is_root_base(&self) -> bool {
+        self.kind == LayerKind::Base && self.parent_layer_ids.is_empty()
+    }
     pub fn metadata(&self) -> &Metadata {
         &self.metadata
     }

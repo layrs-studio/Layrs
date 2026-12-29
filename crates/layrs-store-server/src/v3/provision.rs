@@ -80,11 +80,11 @@ impl ProvisionSpaceRequest {
                 "invalid display name".into(),
             ));
         }
-        if self.initial_layer.as_ref().is_some_and(|layer| {
-            !layer.parent_layer_ids().is_empty()
-                || layer.kind() != LayerKind::Base
-                || layer.status() != LayerStatus::Active
-        }) {
+        if self
+            .initial_layer
+            .as_ref()
+            .is_some_and(|layer| !layer.is_root_base() || layer.status() != LayerStatus::Active)
+        {
             return Err(V3StoreError::InvalidDescriptor(
                 "initial Layer must be an active base without parents".into(),
             ));

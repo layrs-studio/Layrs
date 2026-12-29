@@ -28,8 +28,7 @@ pub(super) fn is_empty_project(bootstrap: &SpaceBootstrap) -> bool {
         return false;
     };
     bootstrap.current_repository_view_generation == 0
-        && layer.record.kind() == LayerKind::Base
-        && layer.record.parent_layer_ids().is_empty()
+        && layer.record.is_root_base()
         && layer.head_step_ids.is_empty()
         && heads.layer_id() == layer.record.id()
         && heads.step_ids().is_empty()
@@ -183,9 +182,7 @@ impl NativeRemote {
         let bases: Vec<_> = bootstrap
             .layers
             .iter()
-            .filter(|p| {
-                p.record.kind() == LayerKind::Base && p.record.parent_layer_ids().is_empty()
-            })
+            .filter(|layer| layer.record.is_root_base())
             .collect();
         if bases.len() != 1 || (bases[0].head_step_ids.len() != 1 && !is_empty_project(&bootstrap))
         {

@@ -33,8 +33,8 @@ impl NativeRemote {
         space_slug: &str,
         context_id: Option<&str>,
     ) -> RemoteResult<RemoteProvisionedSpace> {
-        let root = |l: &&Layer| l.kind() == LayerKind::Base && l.parent_layer_ids().is_empty();
-        let bases: Vec<_> = state.layers.iter().filter(root).collect();
+        let layers = state.layers.iter();
+        let bases: Vec<_> = layers.filter(|layer| layer.is_root_base()).collect();
         let [base] = bases[..] else {
             return Err(NativeRemoteError::Invalid(
                 "initial publication requires one base Layer",
