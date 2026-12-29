@@ -512,16 +512,6 @@ fn new_content(
     Vec<CanonicalObject>,
     Option<Arc<super::snapshot::SnapshotChunkSpool>>,
 )> {
-    // Spooled chunks already admitted to the Space (unchanged parts of a
-    // changed file) are durable, verified and closed, like the objects
-    // `new_objects` drops: the batch carries only new content.
-    if snapshot
-        .chunks
-        .as_ref()
-        .is_some_and(|spool| Arc::strong_count(spool) > 1)
-    {
-        layrs_store_local::perf::count("capture.forget_admitted_skipped_shared", 1);
-    }
     // Only new objects, and no second form of a File the Space already
     // holds, if its chunks can leave the spool with it.
     let mut chunks = snapshot.chunks.take();
@@ -529,6 +519,9 @@ fn new_content(
     let mut new = new_objects(reader, space, objects(snapshot, step, view))?;
     if let Some(spool) = chunks.as_mut().and_then(Arc::get_mut) {
         let _span = layrs_store_local::perf::span("capture.forget_admitted_chunks");
+        // Spooled chunks already admitted to the Space (unchanged parts of a
+        // changed file) are durable, verified and closed, like the objects
+        // `new_objects` drops: the batch carries only new content.
         spool.forget_known(|id| {
             if new.redundant_chunks.contains(id) {
                 return Ok(true);
@@ -536,6 +529,7 @@ fn new_content(
             reader.object_admitted_metadata(&StoreObjectId::ChunkRaw(id.clone()), space)
         })?;
     } else if chunks.is_some() {
+        layrs_store_local::perf::count("capture.forget_admitted_skipped_shared", 1);
         new.redundant.clear();
         new.redundant_chunks.clear();
     }
@@ -669,7 +663,7 @@ fn admissions_with_chunks(
 /// which the admitted manifest already closes.
 pub(super) struct NewObjects {
     pub(super) objects: Vec<CanonicalObject>,
-    pub(super) redundant: BTreeSet<StoreObjectId>,
+    redundant: BTreeSet<StoreObjectId>,
     pub(super) redundant_chunks: BTreeSet<ChunkId>,
 }
 
@@ -751,7 +745,7 @@ pub(super) fn new_objects(
 }
 
 /// Whether `object` is one of the redundant ones of `NewObjects`.
-pub(super) fn redundant_object(
+fn redundant_object(
     object: &CanonicalObject,
     manifests: &BTreeSet<StoreObjectId>,
     chunks: &BTreeSet<ChunkId>,
