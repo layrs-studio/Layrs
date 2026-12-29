@@ -150,11 +150,7 @@ struct PlacedValue {
     value: ConflictValue,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
-struct NullableExecutable(Option<bool>);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "snake_case",
@@ -165,87 +161,22 @@ enum ConflictValue {
     Absent,
     File {
         object_id: ObjectId,
-        executable: NullableExecutable,
+        #[serde(deserialize_with = "deserialize_nullable")]
+        executable: Option<bool>,
     },
     Tree {
         object_id: ObjectId,
-        executable: NullableExecutable,
+        #[serde(deserialize_with = "deserialize_nullable")]
+        executable: Option<bool>,
     },
     Symlink {
         object_id: ObjectId,
-        executable: NullableExecutable,
+        #[serde(deserialize_with = "deserialize_nullable")]
+        executable: Option<bool>,
     },
 }
 
-#[derive(Deserialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-enum ConflictValueWire {
-    Absent,
-    File {
-        object_id: ObjectId,
-        #[serde(default, deserialize_with = "deserialize_present_nullable")]
-        executable: Option<Option<bool>>,
-    },
-    Tree {
-        object_id: ObjectId,
-        #[serde(default, deserialize_with = "deserialize_present_nullable")]
-        executable: Option<Option<bool>>,
-    },
-    Symlink {
-        object_id: ObjectId,
-        #[serde(default, deserialize_with = "deserialize_present_nullable")]
-        executable: Option<Option<bool>>,
-    },
-}
-
-impl<'de> Deserialize<'de> for ConflictValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = ConflictValueWire::deserialize(deserializer)?;
-        let required = |value: Option<Option<bool>>| {
-            value
-                .map(NullableExecutable)
-                .ok_or_else(|| serde::de::Error::missing_field("executable"))
-        };
-        match wire {
-            ConflictValueWire::Absent => Ok(Self::Absent),
-            ConflictValueWire::File {
-                object_id,
-                executable,
-            } => Ok(Self::File {
-                object_id,
-                executable: required(executable)?,
-            }),
-            ConflictValueWire::Tree {
-                object_id,
-                executable,
-            } => Ok(Self::Tree {
-                object_id,
-                executable: required(executable)?,
-            }),
-            ConflictValueWire::Symlink {
-                object_id,
-                executable,
-            } => Ok(Self::Symlink {
-                object_id,
-                executable: required(executable)?,
-            }),
-        }
-    }
-}
-
-fn deserialize_present_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
-
+/// A field that may be null, and must be there.
 fn deserialize_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -699,9 +630,9 @@ fn validate_block_values(
 fn validate_conflict_value(value: &ConflictValue, field: &str) -> Result<(), String> {
     match value {
         ConflictValue::Absent => Ok(()),
-        ConflictValue::File { executable, .. } if executable.0.is_some() => Ok(()),
+        ConflictValue::File { executable, .. } if executable.is_some() => Ok(()),
         ConflictValue::Tree { executable, .. } | ConflictValue::Symlink { executable, .. }
-            if executable.0.is_none() =>
+            if executable.is_none() =>
         {
             Ok(())
         }
@@ -833,9 +764,7 @@ fn valid_semver(value: &str) -> bool {
     let (without_build, build) = value
         .split_once('+')
         .map_or((value, None), |(left, right)| (left, Some(right)));
-    if build.is_some_and(|part| part.is_empty() || !semver_suffix(part))
-        || without_build.matches('+').count() > 0
-    {
+    if build.is_some_and(|part| part.is_empty() || !semver_suffix(part)) {
         return false;
     }
     let (core, prerelease) = without_build
