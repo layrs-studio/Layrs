@@ -252,7 +252,7 @@ impl NativeWorkspace {
     /// Records a Room; refuses to replace an existing record of that name.
     pub fn record_room(&self, record: &RoomRecord) -> Result<()> {
         validate_room_name(&record.name)?;
-        layrs_store_local::create_dir_all_durable(&self.rooms_registry())?;
+        self.create_rooms_registry()?;
         match self.stage_record(record)?.create() {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(
                 NativeClientError::InvalidState("a Room with this name already exists"),
@@ -277,6 +277,13 @@ impl NativeWorkspace {
             directory: self.rooms_registry(),
             room: record.clone(),
         })
+    }
+
+    /// The folder of the Room records, durable before anything is put there.
+    pub(super) fn create_rooms_registry(&self) -> Result<PathBuf> {
+        let directory = self.rooms_registry();
+        layrs_store_local::create_dir_all_durable(&directory)?;
+        Ok(directory)
     }
 
     fn stage_record(&self, record: &RoomRecord) -> Result<durable_file::Staged> {
@@ -388,8 +395,7 @@ impl NativeWorkspace {
     /// once it holds the lock.
     pub fn lock_room(&self, name: &str) -> Result<std::fs::File> {
         validate_room_name(name)?;
-        let directory = self.rooms_registry();
-        std::fs::create_dir_all(&directory)?;
+        let directory = self.create_rooms_registry()?;
         lock_file(&directory.join(format!(".{name}.lock")))
     }
 
@@ -453,14 +459,14 @@ impl NativeWorkspace {
     }
 }
 
-/// Held by every replacement or removal of a Room record, so that checking
-/// which Room a record is and writing it are one step: a delayed update
-/// never resurrects a dropped Room or replaces a later one of the same name.
-/// A creation needs no lock: it never replaces a record.
 fn record_name(room: &str) -> String {
     format!("{room}.json")
 }
 
+/// Held by every replacement or removal of a Room record, so that checking
+/// which Room a record is and writing it are one step: a delayed update
+/// never resurrects a dropped Room or replaces a later one of the same name.
+/// A creation needs no lock: it never replaces a record.
 fn lock_registry(directory: &Path) -> Result<std::fs::File> {
     lock_file(&directory.join(".lock"))
 }

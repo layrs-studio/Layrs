@@ -74,6 +74,7 @@ impl NativeWorkspace {
     /// Sets (or with `None` clears) this project's Rooms location; returns the
     /// absolute folder now set.
     pub fn set_project_rooms_location(&self, parent: Option<&Path>) -> Result<Option<PathBuf>> {
+        self.create_rooms_registry()?;
         write_setting(&self.project_rooms_location_file(), parent)
     }
 
