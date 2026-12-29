@@ -443,10 +443,7 @@ fn cli_weave_conflict_resolution_and_history_keep_both_parents() {
             .unwrap();
         assert!(!output.status.success());
         let message = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            message.contains("resolve-term") || message.contains("restore-view"),
-            "{message}"
-        );
+        assert!(message.contains("resolve-term"), "{message}");
     }
     assert_eq!(checkout.run(&["timeline"]), previous);
     assert_eq!(fs::read(checkout.0.join("hello")).unwrap(), b"main\n");

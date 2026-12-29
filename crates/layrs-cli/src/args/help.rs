@@ -202,12 +202,8 @@ Commands:
   layrs resolve-block CONFLICT BLOCK --layer LAYER --term TERM [--preview]
   layrs resolve-block CONFLICT BLOCK --layer LAYER --file FILE --sources TERM,... [--preview]
     Apply a prior preview with --expected-operation OP --expected-step STEP.
-  layrs weave continue
-  layrs weave abort
   layrs conflict list
   layrs conflict status
-  layrs conflict continue
-  layrs conflict abort
 
 Remote commands handle HTTPS collaboration.
 Use resolve-term/resolve-file/resolve-block and undo with immutable conflict history.

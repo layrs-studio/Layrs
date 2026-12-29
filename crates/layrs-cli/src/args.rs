@@ -194,14 +194,7 @@ pub enum CliCommand {
         target: String,
         preview: bool,
     },
-    WeaveStatus,
-    WeaveConflicts,
-    WeaveContinue,
-    WeaveAbort,
-    ConflictList,
-    ConflictStatus,
-    ConflictContinue,
-    ConflictAbort,
+    Conflicts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -478,21 +471,20 @@ fn take_restore_options(args: &mut Vec<String>) -> Result<(bool, Option<String>)
     Ok((preview, expected))
 }
 
+/// The answer to `continue` and `abort`, which other tools need after a conflict.
+const NO_CONFLICT_SESSION: &str = "A conflict is a Step, not a session to continue or abort. List it with weave conflicts, then use resolve-term, resolve-file or resolve-block: the last resolution installs the result. To leave it, use undo.";
+
 fn parse_conflict(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     let Some(subcommand) = args.first().cloned() else {
-        return Err(CliParseError::new(
-            "usage: layrs conflict list | status | continue | abort",
-        ));
+        return Err(CliParseError::new("usage: layrs conflict list | status"));
     };
     args.remove(0);
 
     match subcommand.as_str() {
-        "list" => parse_no_extra(args, CliCommand::ConflictList),
-        "status" => parse_no_extra(args, CliCommand::ConflictStatus),
-        "continue" => parse_no_extra(args, CliCommand::ConflictContinue),
-        "abort" => parse_no_extra(args, CliCommand::ConflictAbort),
+        "list" | "status" => parse_no_extra(args, CliCommand::Conflicts),
+        "continue" | "abort" => Err(CliParseError::new(NO_CONFLICT_SESSION)),
         _ => Err(CliParseError::new(format!(
-            "unknown conflict command `{subcommand}`; expected list, status, continue, or abort"
+            "unknown conflict command `{subcommand}`; expected list or status"
         ))),
     }
 }
@@ -500,16 +492,14 @@ fn parse_conflict(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
 fn parse_weave(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     let Some(first) = args.first().cloned() else {
         return Err(CliParseError::new(
-            "usage: layrs weave SOURCE --target TARGET [--preview] | status | conflicts | continue | abort",
+            "usage: layrs weave SOURCE --target TARGET [--preview] | status | conflicts",
         ));
     };
     args.remove(0);
 
     match first.as_str() {
-        "status" => parse_no_extra(args, CliCommand::WeaveStatus),
-        "conflicts" => parse_no_extra(args, CliCommand::WeaveConflicts),
-        "continue" => parse_no_extra(args, CliCommand::WeaveContinue),
-        "abort" => parse_no_extra(args, CliCommand::WeaveAbort),
+        "status" | "conflicts" => parse_no_extra(args, CliCommand::Conflicts),
+        "continue" | "abort" => Err(CliParseError::new(NO_CONFLICT_SESSION)),
         _ => {
             let preview = take_bool_flag(&mut args, "--preview")?;
             let target = take_string_option(&mut args, "--target")?

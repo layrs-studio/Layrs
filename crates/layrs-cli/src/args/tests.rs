@@ -63,18 +63,6 @@ fn account_commands_alias_remote() {
 }
 
 #[test]
-fn parses_conflict_continue_and_abort() {
-    assert_eq!(
-        parse_args(["conflict", "continue"]).expect("parse").command,
-        CliCommand::ConflictContinue
-    );
-    assert_eq!(
-        parse_args(["conflict", "abort"]).expect("parse").command,
-        CliCommand::ConflictAbort
-    );
-}
-
-#[test]
 fn parses_compact() {
     let cli = parse_args(["compact"]).expect("parse");
     assert_eq!(cli.command, CliCommand::Compact { resume: false });

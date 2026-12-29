@@ -277,20 +277,7 @@ fn execute(
             term,
             against,
         } => conflicts::variant(workspace, layer, conflict, term, against.as_deref())?,
-        CliCommand::WeaveContinue | CliCommand::ConflictContinue => {
-            return Err(CliError::usage(
-                "Native conflicts are immutable Steps, not an active session. Use weave conflicts, then resolve-term or resolve-file. The last resolution installs the result automatically; no continue is required.",
-            ));
-        }
-        CliCommand::WeaveAbort | CliCommand::ConflictAbort => {
-            return Err(CliError::usage(
-                "Native conflicts have no session to abort. Use operation-history then restore-view OPERATION --preview to inspect a historical View, or undo to return to the preceding Operation. These append history; they do not erase the conflict Step.",
-            ));
-        }
-        CliCommand::WeaveConflicts
-        | CliCommand::ConflictList
-        | CliCommand::ConflictStatus
-        | CliCommand::WeaveStatus => conflicts::list(workspace)?,
+        CliCommand::Conflicts => conflicts::list(workspace)?,
         CliCommand::OperationHistory {
             search,
             actor,
