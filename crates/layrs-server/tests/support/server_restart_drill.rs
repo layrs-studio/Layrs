@@ -454,7 +454,6 @@ fn download_restart(
     assert_eq!(header["end"], offset);
     assert_eq!(saved.len() as u64, offset);
     assert_eq!(header["digest"], blake3::hash(saved).to_hex().to_string());
-    assert_eq!(header["capability_digest"], boundary["tokenDigest"]);
     assert!(
         !record
             .windows(token.len())

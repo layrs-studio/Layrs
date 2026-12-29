@@ -19,14 +19,12 @@ struct Header {
     end: u64,
     previous: String,
     digest: String,
-    capability_digest: String,
 }
 
 pub(super) struct Resume {
     lease: Option<DownloadCacheLease>,
     root: PathBuf,
     binding: String,
-    capability_digest: String,
     previous: String,
     count: usize,
     pub offset: u64,
@@ -73,7 +71,6 @@ impl NativeRemote {
             lease,
             root,
             binding,
-            capability_digest: hash(cap.token.as_bytes()),
             previous: hash(b"layrs.download-prefix.v1"),
             count: 0,
             offset: 0,
@@ -119,9 +116,6 @@ fn invalid() -> NativeRemoteError {
     NativeRemoteError::Invalid("durable download checkpoint integrity mismatch")
 }
 impl Resume {
-    pub(super) fn renewed(&mut self, cap: &DownloadCapability) {
-        self.capability_digest = hash(cap.token.as_bytes());
-    }
     fn load(&mut self, spool: &mut File, total: u64) -> RemoteResult<()> {
         let Some(lease) = &self.lease else {
             return Ok(());
@@ -157,11 +151,6 @@ impl Resume {
                 || data.len() > SEGMENT_LIMIT
                 || header.previous != self.previous
                 || header.digest != hash(data)
-                || header.capability_digest.len() != 64
-                || !header
-                    .capability_digest
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit())
             {
                 return Err(invalid());
             }
@@ -202,7 +191,6 @@ impl Resume {
                 end,
                 previous: self.previous.clone(),
                 digest: hash(&data),
-                capability_digest: self.capability_digest.clone(),
             })?;
             if header.len() > HEADER_LIMIT {
                 return Err(invalid());

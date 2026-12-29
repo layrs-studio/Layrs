@@ -148,9 +148,6 @@ impl Transfer {
                 "download renewal changed capability binding",
             ));
         }
-        if let Some(resume) = &mut self.resume {
-            resume.renewed(&next);
-        }
         self.cap = next;
         Ok(())
     }
