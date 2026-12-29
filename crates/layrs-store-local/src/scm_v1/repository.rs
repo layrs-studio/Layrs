@@ -394,7 +394,7 @@ impl NativeScmRepository {
             .and_then(|outcome| {
                 store.verify_filesystem_identity().map_err(native_backend)?;
                 guard(GuardPoint::BeforeCommit {
-                    replay: matches!(outcome, ApplyBatchOutcome::AlreadyApplied { .. }),
+                    replay: outcome.was_replay(),
                 })?;
                 store.verify_filesystem_identity().map_err(native_backend)?;
                 Ok(outcome)
