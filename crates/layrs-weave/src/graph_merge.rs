@@ -1061,8 +1061,8 @@ fn file_contents(terms: [&TermEntry; 3]) -> Option<[&FileId; 3]> {
     Some([base?, a?, b?])
 }
 
-/// The content of a file that one side at most changed, or both alike. No Lens
-/// is asked: the sides differ by the executable bit alone.
+/// The content of a file that one side at most changed, or both alike: no Lens
+/// is asked for it.
 fn merged_content([base, a, b]: [&FileId; 3]) -> Option<&FileId> {
     if a == b || b == base {
         Some(a)
