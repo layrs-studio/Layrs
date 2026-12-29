@@ -200,17 +200,20 @@ impl<'a> Walk<'a> {
     pub(super) fn steps(mut self, wanted: BTreeSet<StepId>) -> RemoteResult<GraphObjects> {
         let wanted = self.missing_steps(wanted)?;
         if !wanted.is_empty() {
-            let mut held = self.known_steps()?;
+            let mut known = self.known_steps()?;
+            let mut held = known.clone();
+            known.truncate(MAX_CLOSURE_STEP_IDS / 2);
             let mut left = Vec::from_iter(wanted.iter().cloned());
             while !left.is_empty() {
-                let asked = left.split_off(left.len().saturating_sub(MAX_CLOSURE_STEP_IDS));
+                let mut asked = left.split_off(left.len().saturating_sub(MAX_CLOSURE_STEP_IDS));
                 if !self.receive_closure(&asked, &held)? {
                     break;
                 }
-                // The next answer goes on from this one: their histories meet.
+                // The next answer goes on from this one, whose history it
+                // meets, and still from what the Store has.
                 left.retain(|id| !self.graph.steps.contains_key(id));
-                held.splice(0..0, asked);
-                held.truncate(MAX_CLOSURE_STEP_IDS);
+                asked.truncate(MAX_CLOSURE_STEP_IDS - known.len());
+                held = [known.as_slice(), &asked].concat();
             }
         }
         self.history(wanted)?;
