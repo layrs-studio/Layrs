@@ -124,6 +124,6 @@ pub(super) fn run(
             .is_empty()
     );
     eprintln!(
-        "HTTPS Store3 streaming: {mib}MiB exact upload, lost finalize/reopen/replay, preserved later edits, candidate without View advance PASS"
+        "HTTPS partial checkout streaming: {mib}MiB exact upload, lost finalize/reopen/replay, preserved later edits, candidate without View advance PASS"
     );
 }

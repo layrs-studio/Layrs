@@ -1,4 +1,4 @@
-//! Resumable metadata-only Store3 publications; each upload carries at most 1MiB.
+//! Resumable metadata-only publications of a partial checkout; each upload carries at most 1MiB.
 use super::projection::*;
 use super::projection_publish::completed_projection_publication;
 use super::*;

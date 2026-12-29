@@ -15,7 +15,8 @@ pub struct ProjectionMigrationOutcome {
 }
 impl NativeRemote {
     /// Select an already published local Layer head, and create its authorized
-    /// projection in an empty sibling directory. Never rewrite or discard Store2.
+    /// projection in an empty sibling directory. The complete checkout is
+    /// neither rewritten nor discarded.
     pub fn migrate_projection_into(
         &self,
         workspace: &NativeWorkspace,

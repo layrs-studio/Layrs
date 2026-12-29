@@ -29,7 +29,7 @@ fn invalid(message: &'static str) -> NativeRemoteError {
     NativeRemoteError::Invalid(message)
 }
 
-/// Find candidates only among observed writable leaves. Store3 subsequently
+/// Find candidates only among observed writable leaves. Its Store subsequently
 /// scans the entire pinned checkout, including unknown files and directories.
 fn move_paths(
     store: &ProjectionStore,

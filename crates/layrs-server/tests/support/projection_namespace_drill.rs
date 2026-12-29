@@ -173,7 +173,7 @@ pub(super) fn run(
     assert_eq!(published.receipt.receipt.status, ReceiptStatus::Applied);
     assert!(!published.pending_local_acceptance);
     eprintln!(
-        "HTTPS Store3 directory move: current per-leaf authority, unknown-file refusal, exact publication PASS"
+        "HTTPS partial checkout directory move: current per-leaf authority, unknown-file refusal, exact publication PASS"
     );
 
     let preview = reader
