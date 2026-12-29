@@ -924,6 +924,8 @@ fn native_child_io() {
             std::fs::read(root.join("notes.txt")).unwrap(),
             b"immutable notes\n"
         ),
+        // Read by another process than the provider's: Windows hydrates it.
+        "full-pattern" => assert_eq!(std::fs::read(root.join(value)).unwrap(), pattern()),
         "write" => {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
@@ -1104,9 +1106,7 @@ fn native_child_io() {
             let source = Arc::new(Fixture::new());
             let session = Session::reconnect(ticket, source.clone()).unwrap();
             child(&root, "verify-write", "private A\n");
-            session
-                .hydrate_for_hash(&RepoPath::parse("untouched.bin").unwrap())
-                .unwrap();
+            child(&root, "full-pattern", "untouched.bin");
             assert_eq!(
                 std::fs::read(root.join("untouched.bin")).unwrap(),
                 pattern()
@@ -1451,9 +1451,7 @@ fn two_roots_real_cfapi() {
         Session::reconnect(Registration::decode(&ticket_b).unwrap(), source.clone()).unwrap();
     child(&a, "verify-write", "private A\n");
     child(&b, "verify-write", "private B\n");
-    first
-        .hydrate_for_hash(&RepoPath::parse("untouched.bin").unwrap())
-        .unwrap();
+    child(&a, "full-pattern", "untouched.bin");
     assert_eq!(std::fs::read(a.join("untouched.bin")).unwrap(), pattern());
     child(&a, "delete", "zero.bin");
     assert!(matches!(

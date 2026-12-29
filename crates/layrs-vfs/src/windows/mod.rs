@@ -717,25 +717,6 @@ impl Session {
         budget.finish(self.control.is_some())?;
         Ok(files.into_iter().collect())
     }
-
-    /// Explicit full hydration for a hashing consumer in this process, which is
-    /// blocked from implicitly hydrating. No publication/capture is performed.
-    pub fn hydrate_for_hash(&self, path: &RepoPath) -> Result<()> {
-        let inspected = self.inspect(path)?;
-        if inspected.placeholder.is_some() {
-            let file = inspected._guard.as_ref().unwrap();
-            check("CfHydratePlaceholder", unsafe {
-                (self.api.hydrate)(
-                    fs::handle(file),
-                    0,
-                    -1,
-                    CF_HYDRATE_FLAG_NONE,
-                    std::ptr::null_mut(),
-                )
-            })?;
-        }
-        Ok(())
-    }
 }
 
 impl Drop for Session {
