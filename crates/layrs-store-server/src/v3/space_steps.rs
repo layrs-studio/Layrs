@@ -3,7 +3,7 @@
 use super::{V3StoreError, V3StoreResult};
 use layrs_core::scm::{SpaceId, Step, StepId};
 use layrs_graph::scm::Ancestry;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use std::{
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
@@ -15,6 +15,35 @@ pub(super) const MAX_SPACE_STEPS: usize = 100_000;
 const NEAREST: usize = 64;
 
 type ReadParents<'a> = &'a mut (dyn FnMut(&StepId) -> Result<Vec<StepId>, Infallible> + 'a);
+
+/// Refuses `brought` Steps past [`MAX_SPACE_STEPS`]. Under the lock of the Space:
+/// no other transaction adds Steps meanwhile.
+pub(crate) async fn check_room(
+    tx: &mut Transaction<'_, Postgres>,
+    space: &SpaceId,
+    brought: impl Iterator<Item = &StepId>,
+) -> V3StoreResult<()> {
+    let brought: Vec<_> = brought.map(StepId::as_str).collect();
+    if brought.is_empty() {
+        return Ok(());
+    }
+    let steps: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM space_steps WHERE space_id=$1)
+              + (SELECT count(*) FROM UNNEST($2::TEXT[]) AS brought(step_id) WHERE NOT EXISTS
+                    (SELECT FROM space_steps s WHERE s.space_id=$1 AND s.step_id=brought.step_id))",
+    )
+    .bind(space.as_str())
+    .bind(brought)
+    .fetch_one(&mut **tx)
+    .await?;
+    if steps as usize > MAX_SPACE_STEPS {
+        return Err(V3StoreError::LimitExceeded {
+            resource: "Steps of a Space",
+            limit: MAX_SPACE_STEPS as u64,
+        });
+    }
+    Ok(())
+}
 
 pub(crate) struct SpaceSteps {
     pool: PgPool,
@@ -44,28 +73,7 @@ impl SpaceSteps {
                 steps.new.insert(step.id().clone());
             }
         }
-        steps.check_room().await?;
         Ok(steps)
-    }
-
-    async fn check_room(&self) -> V3StoreResult<()> {
-        if self.new.is_empty() {
-            return Ok(());
-        }
-        let held: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM (SELECT FROM space_steps WHERE space_id=$1 LIMIT $2) held",
-        )
-        .bind(self.space.as_str())
-        .bind(MAX_SPACE_STEPS as i64)
-        .fetch_one(&self.pool)
-        .await?;
-        if held as usize + self.new.len() > MAX_SPACE_STEPS {
-            return Err(V3StoreError::LimitExceeded {
-                resource: "Steps of a Space",
-                limit: MAX_SPACE_STEPS as u64,
-            });
-        }
-        Ok(())
     }
 
     /// Whether the transaction brings this Step to the Space.

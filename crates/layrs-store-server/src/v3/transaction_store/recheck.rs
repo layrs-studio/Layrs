@@ -3,7 +3,7 @@ use super::prepare::{Content, Prepared};
 use super::*;
 use crate::v3::collaboration::{PgCollaborationStore, gates};
 use crate::v3::observations::assertions;
-use crate::v3::{lock_available, space_access, transaction_products};
+use crate::v3::{lock_available, space_access, space_steps, transaction_products};
 
 impl PgTransactionStore {
     /// Refuses content that another transaction made invalid, and holds every
@@ -55,6 +55,7 @@ impl PgTransactionStore {
         } = submission;
         let space = &request.space_id;
         check_administrator(tx, principal, request).await?;
+        space_steps::check_room(tx, space, content.steps.iter().map(|(step, _)| step.id())).await?;
         assertions::recheck(tx, principal, space, &mut content.assertions).await?;
         transaction_products::recheck_products(&self.repository, tx, space, &mut content.products)
             .await?;
