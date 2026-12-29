@@ -869,19 +869,27 @@ impl<'a> Planner<'a> {
                 false,
             )));
         }
-        let execution = match (bases, sides) {
-            ([base], [a, b]) => self.reconcile(path, [base, a, b])?,
+        let merged = |file| {
+            let target = TreeEntryTarget::file(file);
+            let mode = merged_mode([&bases[0], &sides[0], &sides[1]]);
+            Ok(Some(TreeEntry::new(name.clone(), target, mode)))
+        };
+        let contents = match (bases, sides) {
+            ([base], [a, b]) => file_contents([base, a, b]),
             _ => None,
+        };
+        if let Some(file) = contents.and_then(merged_content) {
+            return merged(file.clone());
+        }
+        let execution = match contents {
+            Some(contents) => self.reconcile(path, contents, [&sides[0].0, &sides[1].0])?,
+            None => None,
         };
         if let Some(bytes) = execution.as_ref().and_then(LensCall::merged) {
             let file = FileId::from_bytes(bytes);
             self.output_file(&file, bytes)?;
             self.record_execution(path, bases, sides, execution.as_ref(), None)?;
-            return Ok(Some(TreeEntry::new(
-                name.clone(),
-                TreeEntryTarget::file(file),
-                merged_mode([&bases[0], &sides[0], &sides[1]]),
-            )));
+            return merged(file);
         }
         let id = self.file_conflict(path, bases, sides, execution.as_ref())?;
         self.record_execution(path, bases, sides, execution.as_ref(), Some(&id))?;
@@ -891,24 +899,26 @@ impl<'a> Planner<'a> {
             false,
         )))
     }
-    /// Hands a file changed on both sides to its Lens. `None` when no Lens reads
-    /// it.
-    fn reconcile(&mut self, path: &str, terms: [&TermEntry; 3]) -> MergeResult<Option<LensCall>> {
-        let files = terms.map(|(_, entry)| entry.as_ref().and_then(|e| e.target().file_id()));
-        let (Some(executor), [Some(base), Some(a), Some(b)]) = (self.executor, files) else {
-            return Ok(None);
-        };
-        let Some(request) = self.lens_call(path, [base, a, b], [&terms[1].0, &terms[2].0])? else {
+    /// Hands a file whose content both sides changed to its Lens. `None` when no
+    /// Lens reads it.
+    fn reconcile(
+        &mut self,
+        path: &str,
+        contents: [&FileId; 3],
+        sides: [&StepId; 2],
+    ) -> MergeResult<Option<LensCall>> {
+        let (Some(executor), Some(request)) =
+            (self.executor, self.lens_call(path, contents, sides)?)
+        else {
             return Ok(None);
         };
         let pin = request.lens.clone();
         let implementation_digest = executor
             .implementation_digest(&pin)
             .ok_or_else(|| invalid("the host has no implementation of this Lens"))?;
-        // Only a content leaf changed on several sides reaches here; content of
-        // Files unchanged by a side is never read.
         let content =
             |id| -> MergeResult<_> { Ok(self.files.get(id, "File content ID mismatch")?.to_vec()) };
+        let [base, a, b] = contents;
         let request = with_contents(request, [content(base)?, content(a)?, content(b)?]);
         let ahead = self.ahead.as_mut();
         let started = ahead.and_then(|ahead| ahead.take(&request, self.files));
@@ -1042,6 +1052,22 @@ impl LensCall {
     fn merged(&self) -> Option<&[u8]> {
         let resolved = self.result.as_ref()?.resolved.as_ref()?;
         Some(&resolved.bytes)
+    }
+}
+
+/// The contents of a base and its two sides, if all three are files.
+fn file_contents(terms: [&TermEntry; 3]) -> Option<[&FileId; 3]> {
+    let [base, a, b] = terms.map(|(_, entry)| entry.as_ref()?.target().file_id());
+    Some([base?, a?, b?])
+}
+
+/// The content of a file that one side at most changed, or both alike. No Lens
+/// is asked: the sides differ by the executable bit alone.
+fn merged_content([base, a, b]: [&FileId; 3]) -> Option<&FileId> {
+    if a == b || b == base {
+        Some(a)
+    } else {
+        (a == base).then_some(b)
     }
 }
 

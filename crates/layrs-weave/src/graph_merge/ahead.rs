@@ -189,9 +189,13 @@ impl Planner<'_> {
             if let [Some(base), Some(a), Some(b)] = targets.map(TreeEntryTarget::tree_id) {
                 self.find_lens_files(&path, [base, a, b], sides, found);
             } else if let [Some(base), Some(a), Some(b)] = targets.map(TreeEntryTarget::file_id) {
+                let contents = [base, a, b];
+                if merged_content(contents).is_some() {
+                    continue;
+                }
                 // The walk meets the same error, and reports it.
-                if let Ok(Some(request)) = self.lens_call(&path, [base, a, b], sides) {
-                    let contents = [base, a, b].map(FileId::clone);
+                if let Ok(Some(request)) = self.lens_call(&path, contents, sides) {
+                    let contents = contents.map(FileId::clone);
                     found.push_back(LensFile { request, contents });
                 }
             }

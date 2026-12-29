@@ -237,6 +237,25 @@ fn graph_join_is_not_noop_when_tree_is_identical_but_parents_differ() {
 }
 
 #[test]
+fn a_bit_and_a_content_changed_apart_merge_without_a_lens() {
+    let (name, before, after) = ("tool", b"\0before", b"\0after");
+    let mut objects = MergeObjects::default();
+    let entry = file(&mut objects, name, before);
+    let runs = TreeEntry::new(entry.name().clone(), entry.target().clone(), true);
+    let base = step(&mut objects, vec![entry], &[]);
+    let bit = step(&mut objects, vec![runs], std::slice::from_ref(&base));
+    let entry = file(&mut objects, name, after);
+    let content = step(&mut objects, vec![entry.clone()], &[base]);
+    let expected = TreeEntry::new(entry.name().clone(), entry.target().clone(), true);
+    for heads in [[&bit, &content], [&content, &bit]] {
+        let [source, target] = heads.map(std::slice::from_ref);
+        let merged = plan(&objects, source, target);
+        assert!(merged.conflicts.is_empty() && merged.executions.is_empty());
+        let root = &merged.trees[merged.step.root_tree_id()];
+        assert_eq!(root.entries(), std::slice::from_ref(&expected));
+    }
+}
+#[test]
 fn directory_file_symlink_and_binary_conflicts_keep_object_kinds() {
     for kind in ["directory_file", "type", "binary"] {
         let mut objects = MergeObjects::default();
