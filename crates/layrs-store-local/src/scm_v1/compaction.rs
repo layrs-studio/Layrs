@@ -182,8 +182,7 @@ fn finish(
     journal::complete(record)?;
     faults.check(CompactionFaultPoint::CompletionDurable)?;
     audit.validate(layout, &record.report.store_id)?;
-    fs::remove_file(layout.metadata_dir().join(ACTIVE))?;
-    sync_directory(layout.metadata_dir())?;
+    super::durable_file::remove(layout.metadata_dir(), ACTIVE)?;
     Ok(record.report.clone())
 }
 

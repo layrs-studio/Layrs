@@ -18,6 +18,12 @@ pub fn create(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     Staged::write(directory, name, bytes)?.create()
 }
 
+/// Removes `name` from `directory`, durably.
+pub fn remove(directory: &Path, name: &str) -> io::Result<()> {
+    fs::remove_file(directory.join(name))?;
+    sync_directory(directory)
+}
+
 /// The bytes of a file, synced beside the name they are for. Dropped before
 /// they have it, they are removed. Those of a killed writer stay: no reader
 /// opens them.
@@ -57,7 +63,10 @@ impl Staged {
     /// replaces an entry.
     pub fn create(self) -> io::Result<()> {
         fs::hard_link(&self.path, &self.target)?;
-        sync_directory(&self.directory)
+        let directory = self.directory.clone();
+        // Its own name goes in the same sync.
+        drop(self);
+        sync_directory(&directory)
     }
 }
 

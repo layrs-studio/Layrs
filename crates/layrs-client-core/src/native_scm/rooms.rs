@@ -451,11 +451,10 @@ impl NativeWorkspace {
     pub fn forget_room(&self, room: &RoomRecord) -> Result<()> {
         validate_room_name(&room.name)?;
         let directory = self.rooms_registry();
-        let target = directory.join(record_name(&room.name));
+        let record = record_name(&room.name);
         let _lock = lock_registry(&directory)?;
-        check_same_room(&target, room)?;
-        std::fs::remove_file(&target)?;
-        Ok(())
+        check_same_room(&directory.join(&record), room)?;
+        Ok(durable_file::remove(&directory, &record)?)
     }
 }
 
