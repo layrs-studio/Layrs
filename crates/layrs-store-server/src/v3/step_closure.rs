@@ -208,10 +208,10 @@ impl Closure {
     async fn require_access(&self) -> V3StoreResult<()> {
         let authorizer = self.repository.authorizer();
         let decisions = authorizer.authorize_all(&self.checks).await?;
-        match decisions.iter().all(full_access) {
-            true => Ok(()),
-            false => Err(V3StoreError::InvalidCapability),
+        if !decisions.iter().all(full_access) {
+            return Err(V3StoreError::InvalidCapability);
         }
+        Ok(())
     }
 
     /// The `wanted` Steps of this Space and their ancestors, without the `held`
@@ -356,10 +356,10 @@ impl Closure {
     /// The principal may still read, and somebody still listens.
     async fn require_listener(&self) -> V3StoreResult<()> {
         self.require_access().await?;
-        match self.pieces.is_closed() {
-            true => Err(client_gone()),
-            false => Ok(()),
+        if self.pieces.is_closed() {
+            return Err(client_gone());
         }
+        Ok(())
     }
 
     /// Adds objects, but for those that turned out to be held, and returns what
@@ -451,11 +451,10 @@ impl Closure {
         let reads = stream::iter(found.into_iter().enumerate()).map(move |(place, descriptor)| {
             let cas = cas.clone();
             async move {
-                let bytes = match place < known && descriptor.kind != ObjectKind::Tree {
-                    true => Vec::new(),
-                    false => {
-                        read_canonical_object(cas.as_ref(), &descriptor, MAX_OBJECT_BYTES).await?
-                    }
+                let bytes = if place < known && descriptor.kind != ObjectKind::Tree {
+                    Vec::new()
+                } else {
+                    read_canonical_object(cas.as_ref(), &descriptor, MAX_OBJECT_BYTES).await?
                 };
                 Ok((descriptor, bytes))
             }

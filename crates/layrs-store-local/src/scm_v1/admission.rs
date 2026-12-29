@@ -111,11 +111,7 @@ fn explain_long_history(reader: &dyn ScmReader, error: StoreError) -> StoreError
 
 /// The memo scope of the Store `store_id` at `root` (`with_memo_scope`).
 pub(crate) fn memo_scope_of(store_id: &StoreId, root: &std::path::Path) -> String {
-    format!(
-        "{store_id}
-{}",
-        root.display()
-    )
+    format!("{store_id}\n{}", root.display())
 }
 
 impl<'a> CompositeAdmissionResolver<'a> {

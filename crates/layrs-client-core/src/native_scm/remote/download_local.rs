@@ -23,9 +23,12 @@ impl Admitted<'_> {
         let store = self.workspace.open_store()?;
         let reader = NativeScmReader::new(&store)?;
         caps.iter()
-            .map(|cap| match current && !download_refresh::expired(cap) {
-                true => read_one(&reader, cap),
-                false => Ok(None),
+            .map(|cap| {
+                if current && !download_refresh::expired(cap) {
+                    read_one(&reader, cap)
+                } else {
+                    Ok(None)
+                }
             })
             .collect()
     }

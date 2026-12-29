@@ -149,9 +149,11 @@ fn finish(
     audit: &AuditedWorktreeStore,
     checked: bool,
 ) -> CompactionResult<MetadataCompactionReport> {
-    let verify_rows = |path: &Path| match checked {
-        true => Ok(()),
-        false => database::verify(path, &record.report),
+    let verify_rows = |path: &Path| {
+        if checked {
+            return Ok(());
+        }
+        database::verify(path, &record.report)
     };
     audit.validate(layout, &record.report.store_id)?;
     journal::validate(layout, record)?;

@@ -261,9 +261,10 @@ impl<'a> Walk<'a> {
                 }
                 Err(NativeRemoteError::Transport) => {
                     self.remote.transfer_check()?;
-                    failures = match request.received_objects > before {
-                        true => 0,
-                        false => failures + 1,
+                    failures = if request.received_objects > before {
+                        0
+                    } else {
+                        failures + 1
                     };
                     if failures > MAX_FAILURES {
                         return Err(NativeRemoteError::Transport);
@@ -379,9 +380,10 @@ impl<'a> Walk<'a> {
                 if !seen.add(&placed.target) {
                     continue;
                 }
-                match self.graph.has(&placed.target) {
-                    true => self.follow(&placed, &mut pending)?,
-                    false => missing.push(placed),
+                if self.graph.has(&placed.target) {
+                    self.follow(&placed, &mut pending)?;
+                } else {
+                    missing.push(placed);
                 }
             }
             let mut names = Names::default();

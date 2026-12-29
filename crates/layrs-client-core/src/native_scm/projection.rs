@@ -363,14 +363,12 @@ type ProjectionKey = (String, String, SpaceId, StepId);
 
 /// Last few admitted Step projections read by this process (see
 /// `read_step_projection`).
-#[allow(clippy::type_complexity)]
-fn projection_cache(
-) -> &'static std::sync::Mutex<Vec<(ProjectionKey, std::sync::Arc<Vec<CheckoutProjectionEntry>>)>> {
-    #[allow(clippy::type_complexity)]
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<Vec<(ProjectionKey, std::sync::Arc<Vec<CheckoutProjectionEntry>>)>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+type ProjectionCache = Vec<(ProjectionKey, std::sync::Arc<Vec<CheckoutProjectionEntry>>)>;
+
+fn projection_cache() -> &'static std::sync::Mutex<ProjectionCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ProjectionCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
 }
 
 /// After a maintenance, reads the projection of each Step a Worktree or Room

@@ -232,9 +232,12 @@ impl<'a> TextMerge<'a> {
 
     fn push_conflict(&mut self, base: String, ours: String, theirs: String) {
         let [ours_label, theirs_label] = self.labels;
-        let line_end = |text: &str| match text.is_empty() || text.ends_with('\n') {
-            true => "",
-            false => "\n",
+        let line_end = |text: &str| {
+            if text.is_empty() || text.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            }
         };
         self.merged.push_str(&format!(
             "<<<<<<< target:{ours_label}\n{ours}{}=======\n{theirs}{}>>>>>>> source:{theirs_label}\n",

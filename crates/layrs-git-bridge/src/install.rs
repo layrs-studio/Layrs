@@ -330,9 +330,10 @@ impl NativeImport<'_> {
         }
         for reference in &self.report.references {
             let name = native_name(reference)?;
-            let (kind, taken) = match reference.git_ref.starts_with("refs/heads/") {
-                true => ("Layer", &layers),
-                false => ("Marker", &markers),
+            let (kind, taken) = if reference.git_ref.starts_with("refs/heads/") {
+                ("Layer", &layers)
+            } else {
+                ("Marker", &markers)
             };
             if taken.contains(&name) {
                 return Err(invalid(format!("native {kind} name collision: {name}")));

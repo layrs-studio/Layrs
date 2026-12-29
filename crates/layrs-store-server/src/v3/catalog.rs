@@ -184,10 +184,10 @@ async fn install_objects(
     let chunks: Vec<_> = chunks
         .filter(|o| o.descriptor.kind == ObjectKind::Chunk)
         .collect();
-    match chunks.is_empty() {
-        true => Ok(()),
-        false => install_chunks(tx, &chunks).await,
+    if chunks.is_empty() {
+        return Ok(());
     }
+    install_chunks(tx, &chunks).await
 }
 
 async fn install_chunks(

@@ -348,9 +348,10 @@ impl GraphObjects {
         let mut lengths = BTreeMap::new();
         let mut absent = Vec::new();
         for id in tree.entries().iter().filter_map(|e| e.target().file_id()) {
-            match self.manifests.contains_key(id) {
-                true => drop(lengths.insert(id.clone(), self.manifest(id)?.byte_length())),
-                false => absent.push(id),
+            if self.manifests.contains_key(id) {
+                lengths.insert(id.clone(), self.manifest(id)?.byte_length());
+            } else {
+                absent.push(id);
             }
         }
         if let Some(reader) = held {
@@ -364,16 +365,13 @@ impl GraphObjects {
             && self.metadata_bytes + metadata <= MAX_TOTAL
     }
     fn full(&self) -> NativeRemoteError {
-        NativeRemoteError::Invalid(match self.published {
-            true => {
-                "the unpublished Steps hold more than 100000 objects or 256 MiB of folders, the \
+        NativeRemoteError::Invalid(if self.published {
+            "the unpublished Steps hold more than 100000 objects or 256 MiB of folders, the \
                  most a publication carries: `layrs squash` makes one Step of a linear range, \
                  without what only its older Steps hold"
-            }
-            false => {
-                "this history holds more than 100000 objects or 256 MiB of folders, the most a \
+        } else {
+            "this history holds more than 100000 objects or 256 MiB of folders, the most a \
                  transfer carries: take some of its paths with `layrs remote clone-partial`"
-            }
         })
     }
     pub(super) fn insert(&mut self, object: CanonicalObject) -> RemoteResult<()> {
