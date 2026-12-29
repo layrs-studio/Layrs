@@ -204,7 +204,9 @@ impl<'a> Walk<'a> {
             let mut left = Vec::from_iter(wanted.iter().cloned());
             while !left.is_empty() {
                 let asked = left.split_off(left.len().saturating_sub(MAX_CLOSURE_STEP_IDS));
-                self.receive_closure(&asked, &held)?;
+                if !self.receive_closure(&asked, &held)? {
+                    break;
+                }
                 // The next answer goes on from this one: their histories meet.
                 left.retain(|id| !self.graph.steps.contains_key(id));
                 held.splice(0..0, asked);
@@ -245,10 +247,10 @@ impl<'a> Walk<'a> {
     }
 
     /// Asks for all that `wanted` and their history name beyond the Steps
-    /// `held`. An answer cut short goes on where it stopped. What a server
-    /// without this answer, or that cannot finish it, leaves out is then asked
-    /// object by object, which names the one it cannot give.
-    fn receive_closure(&mut self, wanted: &[StepId], held: &[StepId]) -> RemoteResult<()> {
+    /// `held`. An answer cut short goes on where it stopped. `false` from a
+    /// server without this answer, or that cannot finish it: what is left is
+    /// then asked object by object, which names the one it cannot give.
+    fn receive_closure(&mut self, wanted: &[StepId], held: &[StepId]) -> RemoteResult<bool> {
         let mut request = StepClosureRequest {
             protocol: SyncV3Protocol::V3,
             message_type: StepClosureRequestType::Request,
@@ -263,7 +265,7 @@ impl<'a> Walk<'a> {
             let before = request.received_objects;
             match self.read_closure(&mut request) {
                 Err(NativeRemoteError::Service { status: 404, code }) if code == UNKNOWN_ROUTE => {
-                    return Ok(())
+                    return Ok(false)
                 }
                 Err(NativeRemoteError::Transport) => {
                     self.remote.transfer_check()?;
@@ -273,10 +275,10 @@ impl<'a> Walk<'a> {
                         failures + 1
                     };
                     if failures > MAX_FAILURES {
-                        return Ok(());
+                        return Ok(false);
                     }
                 }
-                result => return result,
+                result => return result.map(|()| true),
             }
         }
     }
