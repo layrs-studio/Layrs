@@ -540,6 +540,43 @@ fn conflicts_are_recorded_and_resolved_beside_a_file_larger_than_64_mib() {
 }
 
 #[test]
+fn a_revert_that_conflicts_says_so_and_names_the_conflict() {
+    let checkout = Checkout::new();
+    let file = checkout.0.join("list.txt");
+    let lines = |second: &str| {
+        let mut lines: Vec<_> = (0..600).map(|line| format!("line {line}")).collect();
+        lines[1] = second.into();
+        lines.join("\n")
+    };
+    let said = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_layrs"));
+        let output = command.current_dir(&checkout.0).args(args).output();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    fs::write(&file, lines("base")).unwrap();
+    checkout.run(&["init", "Large"]);
+    fs::write(&file, lines("first")).unwrap();
+    let first = checkout.run(&["step"])["stepId"].clone();
+    fs::write(&file, lines("second")).unwrap();
+    checkout.run(&["step"]);
+    assert_eq!(said(&["weave", "conflicts"]).trim(), "None.");
+
+    let reverted = said(&["revert", first.as_str().unwrap()]);
+    assert!(reverted.starts_with("1 conflict(s) in Step "), "{reverted}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), lines("second"));
+    let listed = said(&["weave", "conflicts"]);
+    let conflicts = checkout.run(&["weave", "conflicts"]);
+    let conflict = &conflicts["conflicts"][0];
+    assert!(listed.starts_with("list.txt  "), "{listed}");
+    assert!(listed.contains(conflict["conflictId"].as_str().unwrap()));
+    for side in conflict["document"]["sides"].as_array().unwrap() {
+        assert!(listed.contains(side["termId"].as_str().unwrap()));
+    }
+}
+
+#[test]
 fn cli_initializes_captures_switches_restores_and_reopens_native_history() {
     let checkout = Checkout::new();
     fs::write(checkout.0.join("hello"), b"first").unwrap();

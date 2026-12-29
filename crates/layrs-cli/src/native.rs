@@ -632,7 +632,9 @@ fn partial_command(cli: &Cli, args: &[String]) -> Result<Rendered, CliError> {
 }
 
 fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
-    if let Some(output) = preview_output::render(command, data) {
+    if let Some(output) =
+        preview_output::render(command, data).or_else(|| conflicts::render(command, data))
+    {
         return output;
     }
     match command {
