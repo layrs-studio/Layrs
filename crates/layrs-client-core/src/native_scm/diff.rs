@@ -430,29 +430,48 @@ impl NativeWorkspace {
     }
 }
 
-/// The entries of two checkouts (both sorted by path) that the other does not
-/// hold as they are: only they make a difference, so only they are read.
-pub(super) fn differing(
-    before: &[CheckoutProjectionEntry],
-    after: &[CheckoutProjectionEntry],
-) -> (Vec<CheckoutProjectionEntry>, Vec<CheckoutProjectionEntry>) {
+/// What differs between two checkouts, both sorted by path: the entry of each
+/// at a path where the other holds something else, or nothing.
+pub(super) fn changes<'a>(
+    before: &'a [CheckoutProjectionEntry],
+    after: &'a [CheckoutProjectionEntry],
+) -> impl Iterator<
+    Item = (
+        Option<&'a CheckoutProjectionEntry>,
+        Option<&'a CheckoutProjectionEntry>,
+    ),
+> {
     use std::cmp::Ordering;
+    debug_assert!(before.is_sorted_by(|x, y| x.path < y.path));
+    debug_assert!(after.is_sorted_by(|x, y| x.path < y.path));
     let (mut old, mut new) = (before.iter().peekable(), after.iter().peekable());
-    let (mut removed, mut added) = (Vec::new(), Vec::new());
-    loop {
+    std::iter::from_fn(move || loop {
         let order = match (old.peek(), new.peek()) {
             (Some(old), Some(new)) => old.path.cmp(&new.path),
             (Some(_), None) => Ordering::Less,
             (None, Some(_)) => Ordering::Greater,
-            (None, None) => return (removed, added),
+            (None, None) => return None,
         };
         let left = old.next_if(|_| order.is_le());
         let right = new.next_if(|_| order.is_ge());
         if left != right {
-            removed.extend(left.cloned());
-            added.extend(right.cloned());
+            return Some((left, right));
         }
+    })
+}
+
+/// The entries of two checkouts that the other does not hold as they are:
+/// only they make a difference, so only they are read.
+pub(super) fn differing(
+    before: &[CheckoutProjectionEntry],
+    after: &[CheckoutProjectionEntry],
+) -> (Vec<CheckoutProjectionEntry>, Vec<CheckoutProjectionEntry>) {
+    let (mut removed, mut added) = (Vec::new(), Vec::new());
+    for (old, new) in changes(before, after) {
+        removed.extend(old.cloned());
+        added.extend(new.cloned());
     }
+    (removed, added)
 }
 
 fn paths(

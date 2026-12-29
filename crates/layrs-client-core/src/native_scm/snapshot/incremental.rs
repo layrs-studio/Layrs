@@ -2,7 +2,7 @@
 //! changed, and those above them, are built.
 use super::*;
 use layrs_store_local::scm_v1::checkout::{CheckoutProjectionContent, CheckoutProjectionEntry};
-use std::{cmp::Ordering, collections::BTreeSet};
+use std::collections::BTreeSet;
 
 /// The folder of a checkout path (`""` at the root), and its name there.
 fn split(path: &str) -> (&str, &str) {
@@ -15,25 +15,14 @@ fn changed_folders<'a>(
     entries: &'a [CheckoutProjectionEntry],
 ) -> BTreeSet<&'a str> {
     let mut changed = BTreeSet::new();
-    let (mut left, mut right) = (base.iter().peekable(), entries.iter().peekable());
-    loop {
-        let order = match (left.peek(), right.peek()) {
-            (None, None) => return changed,
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (Some(old), Some(new)) => old.path.cmp(&new.path),
-        };
-        let old = order.is_le().then(|| left.next()).flatten();
-        let new = order.is_ge().then(|| right.next()).flatten();
-        if old.map(|entry| &entry.content) == new.map(|entry| &entry.content) {
-            continue;
-        }
+    for (old, new) in super::super::diff::changes(base, entries) {
         let mut path = new.or(old).map_or("", |entry| &entry.path);
         // A folder already there has the ones above it there.
         while !path.is_empty() && changed.insert(split(path).0) {
             path = split(path).0;
         }
     }
+    changed
 }
 
 struct ChangedFolders<'a> {
