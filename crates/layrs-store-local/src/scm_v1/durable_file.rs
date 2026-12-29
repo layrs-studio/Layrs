@@ -28,6 +28,12 @@ pub struct Staged {
     target: PathBuf,
 }
 
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 impl Staged {
     pub fn write(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<Self> {
         let path = directory.join(format!(".{name}.{}", staging_name()));
@@ -68,12 +74,6 @@ pub(crate) fn is_left_of(name: &str, entry: &fs::DirEntry) -> bool {
         })
         .is_some_and(is_staging_name)
         && entry.file_type().is_ok_and(|kind| kind.is_file())
-}
-
-impl Drop for Staged {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
 }
 
 #[cfg(test)]

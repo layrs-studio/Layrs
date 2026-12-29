@@ -10,13 +10,14 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const LONGEST_PAUSE: Duration = Duration::from_millis(100);
 
 /// `std::fs::rename`, tried again for a short while when Windows refuses it
-/// because another program holds one of the files.
+/// because another program holds one of the files. For a folder, or a file whose
+/// new name may be lost in a power cut; else [`atomic_replace`].
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     retry_while_held(|| fs::rename(from, to))
 }
 
-/// Gives `source` the name `destination`, at once in place of the file that has
-/// it. The caller syncs the folder.
+/// Gives the file `source` the name `destination`, at once in place of the file
+/// that has it. The name is durable once the caller synced the folder.
 #[cfg(windows)]
 pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;

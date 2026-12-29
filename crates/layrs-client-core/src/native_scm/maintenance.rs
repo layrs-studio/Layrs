@@ -30,9 +30,8 @@ impl MaintenancePasses {
 }
 
 /// Passes over the Store at `store_root` while they consolidate (or a
-/// candidate moved meanwhile), at most `MAX_PASSES`; `explicit` ones first
-/// consolidate every pack into one while their decompressed total stays small
-/// (`maintain_explicit`).
+/// candidate moved meanwhile), at most `MAX_PASSES`; `explicit` ones are those
+/// of `maintain_explicit`.
 pub fn run_maintenance_passes(
     store_root: &Path,
     explicit: bool,

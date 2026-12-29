@@ -160,12 +160,12 @@ pub fn publish(layout: &NativeStoreLayout, record: &Journal) -> CompactionResult
     validate(layout, record)?;
     let bytes = serde_jcs::to_vec(record)?;
     write_new(&record.report.backup_directory.join("journal.json"), &bytes)?;
-    let staged = record.report.backup_directory.join("active.json");
-    write_new(&staged, &bytes)?;
-    crate::rename::atomic_replace(&staged, &layout.metadata_dir().join(ACTIVE))?;
     sync_directory(&record.report.backup_directory)?;
-    sync_directory(layout.metadata_dir())?;
-    Ok(())
+    Ok(durable_file::replace(
+        layout.metadata_dir(),
+        ACTIVE,
+        &bytes,
+    )?)
 }
 pub fn read(layout: &NativeStoreLayout) -> CompactionResult<Journal> {
     let path = layout.metadata_dir().join(ACTIVE);

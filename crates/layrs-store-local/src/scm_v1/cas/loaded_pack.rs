@@ -71,7 +71,7 @@ pub(super) fn pack_cache() -> &'static PackCache {
     CACHE.get_or_init(Default::default)
 }
 
-/// One gate per pack this process loads: a second reader of a pack being
+/// One gate per pack this process is loading: a second reader of a pack being
 /// loaded (a warm-up thread's, `scm_v1::warm_catalog`) waits for it instead
 /// of decoding it again.
 type PackLoadGates = Mutex<HashMap<(String, OsString), Arc<Mutex<()>>>>;
@@ -82,7 +82,11 @@ fn pack_load_gate(key: &(String, OsString)) -> Option<Arc<Mutex<()>>> {
         .get_or_init(Default::default)
         .lock()
         .ok()
-        .map(|mut gates| Arc::clone(gates.entry(key.clone()).or_default()))
+        .map(|mut gates| {
+            // Those of finished loads, which nobody holds.
+            gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+            Arc::clone(gates.entry(key.clone()).or_default())
+        })
 }
 
 impl LoadedPack {

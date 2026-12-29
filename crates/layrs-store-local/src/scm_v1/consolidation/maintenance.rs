@@ -47,8 +47,8 @@ pub fn maintain(root: impl AsRef<Path>) -> Result<MaintenanceOutcome, String> {
     run(root.as_ref(), &mut || Ok(()), false)
 }
 
-/// An explicit `layrs maintenance` pass: `maintain`, after one consolidation of
-/// what `Candidates::whole_group` picks.
+/// One pass of an explicit `layrs maintenance`: the group that
+/// `Candidates::whole_group` picks is taken before those of `maintain`.
 pub fn maintain_explicit(root: impl AsRef<Path>) -> Result<MaintenanceOutcome, String> {
     run(root.as_ref(), &mut || Ok(()), true)
 }
