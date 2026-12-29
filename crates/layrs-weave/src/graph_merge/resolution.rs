@@ -197,10 +197,14 @@ impl Resolution<'_> {
     ) -> MergeResult<Option<TreeEntry>> {
         let placed = |target, executable| TreeEntry::new(entry.name().clone(), target, executable);
         let one_file = || {
-            match conflict.is_multi_placement() {
-            true => Err(GraphMergeError::Unsupported("multi-placement conflicts require one complete canonical term; single-file/manual replacement is unavailable".into())),
-            false => Ok(()),
-        }
+            if conflict.is_multi_placement() {
+                return Err(GraphMergeError::Unsupported(
+                    "multi-placement conflicts require one complete canonical term; \
+                     single-file/manual replacement is unavailable"
+                        .into(),
+                ));
+            }
+            Ok(())
         };
         let chosen = match self.choices {
             ConflictChoices::Terms(terms) => {

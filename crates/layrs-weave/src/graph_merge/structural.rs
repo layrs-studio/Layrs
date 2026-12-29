@@ -13,7 +13,8 @@ impl PlannedConflict {
         }
         if value["kind"] == "rename" && value["placements"].as_array().is_some_and(|p| p.len() > 1)
         {
-            return Ok(Self(renames::parse_shape(&value)?.document().clone()));
+            renames::check_shape(&value)?;
+            return Ok(Self(value));
         }
         let p = value["placements"]
             .as_array()

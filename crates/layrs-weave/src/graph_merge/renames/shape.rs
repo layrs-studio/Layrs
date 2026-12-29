@@ -2,7 +2,7 @@
 //! exact policy proposal; metadata hashes alone are insufficient evidence.
 use super::*;
 
-pub(in crate::graph_merge) fn parse(value: &Value) -> MergeResult<PlannedRenameConflict> {
+pub(in crate::graph_merge) fn check(value: &Value) -> MergeResult<()> {
     let input = value["placements"]
         .as_array()
         .filter(|p| (2..=MAX_PLACEMENTS).contains(&p.len()))
@@ -94,5 +94,5 @@ pub(in crate::graph_merge) fn parse(value: &Value) -> MergeResult<PlannedRenameC
     if value != &expected {
         return Err(invalid("rename document identity/fields/state"));
     }
-    Ok(PlannedRenameConflict::from_shape(expected))
+    Ok(())
 }

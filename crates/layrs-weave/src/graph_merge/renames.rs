@@ -4,8 +4,8 @@ use super::*;
 
 mod model;
 mod shape;
-pub use model::{PlannedRenameConflict, RenameMerge};
-pub(super) use shape::parse as parse_shape;
+pub use model::RenameMerge;
+pub(super) use shape::check as check_shape;
 
 pub const POLICY_ID: &str = "layrs.exact-value-rename.v1";
 /// Paths one conflict may place.
@@ -37,8 +37,7 @@ impl Planner<'_> {
         if bases.len() != 1 || sides.len() != 2 {
             return Ok(());
         }
-        for proposal in conflicts(self.objects, &bases[0], sides, self.plan.limits)? {
-            let conflict = PlannedConflict::from_canonical_bytes(&proposal.canonical_bytes()?)?;
+        for conflict in conflicts(self.objects, &bases[0], sides, self.plan.limits)? {
             let id = conflict.id();
             for path in conflict.anchor_paths()? {
                 if self
@@ -81,7 +80,7 @@ pub(super) fn conflicts(
     base: &StepId,
     sides: &[StepId],
     limits: GraphMergeLimits,
-) -> MergeResult<Vec<PlannedRenameConflict>> {
+) -> MergeResult<Vec<PlannedConflict>> {
     if !moves_a_value(objects, base, sides, limits)? {
         return Ok(vec![]);
     }
@@ -189,7 +188,7 @@ impl Movements {
         base: &Snapshot,
         sides: &[Snapshot],
         limits: GraphMergeLimits,
-    ) -> MergeResult<Vec<PlannedRenameConflict>> {
+    ) -> MergeResult<Vec<PlannedConflict>> {
         let mut visited = BTreeSet::new();
         let mut output_bytes = 0usize;
         let mut conflicts = vec![];
@@ -210,7 +209,7 @@ impl Movements {
             }
             conflicts.push(conflict);
         }
-        conflicts.sort_by_key(PlannedRenameConflict::id);
+        conflicts.sort_by_key(PlannedConflict::id);
         Ok(conflicts)
     }
 

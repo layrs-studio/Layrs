@@ -1,26 +1,5 @@
 use super::*;
 
-/// A normative multi-placement proposal derived from exact original Trees.
-/// PlannedConflict accepts its canonical shape; readers must additionally
-/// validate its [`RenameMerge`] before planning or resolving it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlannedRenameConflict(Value);
-
-impl PlannedRenameConflict {
-    pub(super) fn from_shape(value: Value) -> Self {
-        Self(value)
-    }
-    pub fn id(&self) -> ConflictId {
-        ConflictId::parse(self.0["conflictId"].as_str().unwrap()).expect("derived Conflict ID")
-    }
-    pub fn document(&self) -> &Value {
-        &self.0
-    }
-    pub fn canonical_bytes(&self) -> MergeResult<Vec<u8>> {
-        canonical_json(&self.0).map_err(invalid)
-    }
-}
-
 /// The merge of two Steps that renames made conflict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenameMerge {
@@ -70,7 +49,7 @@ impl RenameMerge {
             return Err(invalid("rename base does not match original side ancestry"));
         }
         let found = conflicts(objects, &bases[0], &self.sides, limits)?;
-        let found: BTreeSet<_> = found.iter().map(PlannedRenameConflict::id).collect();
+        let found: BTreeSet<_> = found.iter().map(PlannedConflict::id).collect();
         if !self.conflicts.is_subset(&found) {
             return Err(invalid("rename proposal differs from actual source Trees"));
         }
@@ -78,12 +57,14 @@ impl RenameMerge {
     }
 }
 
+/// The Conflict of the `paths` that moves join. A reader of its bytes must also
+/// validate its [`RenameMerge`] before it plans or resolves it.
 pub(super) fn conflict(
     base: &Snapshot,
     sides: &[Snapshot],
     paths: &BTreeSet<&RepoPath>,
     movements: &Movements,
-) -> MergeResult<PlannedRenameConflict> {
+) -> MergeResult<PlannedConflict> {
     let mut placements = vec![];
     for &path in paths {
         let source = movements.sources.contains(path);
@@ -125,5 +106,5 @@ pub(super) fn conflict(
         "bases":bases,"sides":side_terms,"lensPin":null,"lensImplementationDigest":null,"renderedObjectId":null,
         "resolutionState":"unresolved","placementResolutions":[],"blocks":[],"segments":[],"originStepIds":origins});
     value["conflictId"] = json!(digest("layrs-conflict-v1", &value)?);
-    Ok(PlannedRenameConflict(value))
+    Ok(PlannedConflict(value))
 }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::graph_merge::RenameMerge;
-use crate::graph_merge::renames::{PlannedRenameConflict, conflicts as rename_conflicts};
+use crate::graph_merge::renames::conflicts as rename_conflicts;
 
 fn snapshot(objects: &mut MergeObjects, files: &[(&str, &[u8])], parents: &[StepId]) -> StepId {
     let entries = files
@@ -436,7 +436,7 @@ fn symlink_moves_keep_exact_target_objects_and_do_not_become_files() {
 }
 
 /// The paths of a conflict, each with its role.
-fn roles(conflict: &PlannedRenameConflict) -> Vec<(&str, &str)> {
+fn roles(conflict: &PlannedConflict) -> Vec<(&str, &str)> {
     let placements = conflict.document()["placements"].as_array().unwrap();
     let mut roles: Vec<_> = placements
         .iter()
