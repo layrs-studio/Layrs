@@ -428,7 +428,16 @@ impl<S: SecretStore> Session<'_, S> {
     fn execute(&self, action: NativeRemoteAction) -> Answer {
         use NativeRemoteAction::*;
         let (root, remote) = (self.root, &self.remote);
+        let checkout = || NativeWorkspace::discover(root);
+        let mode = |integrate| {
+            if integrate {
+                LayerMutationMode::Integrate
+            } else {
+                LayerMutationMode::Advance
+            }
+        };
         match action {
+            StartLogin | PollLogin => unreachable!("they come before the sign-in"),
             Whoami => {
                 let mut who = remote.whoami()?;
                 if let Some(who) = who.as_object_mut() {
@@ -507,14 +516,6 @@ impl<S: SecretStore> Session<'_, S> {
                 let status = transfer_control::cancel(&transfer_id, origin, root, &self.token)?;
                 Ok(json!({"transferId":transfer_id,"status":status}))
             }
-            action => self.execute_on_projection(action),
-        }
-    }
-
-    fn execute_on_projection(&self, action: NativeRemoteAction) -> Answer {
-        use NativeRemoteAction::*;
-        let (root, remote) = (self.root, &self.remote);
-        match action {
             CloneProjection { space, step } => {
                 let store = remote.clone_projection_into(root, &space, &step)?;
                 Ok(json!({
@@ -636,22 +637,6 @@ impl<S: SecretStore> Session<'_, S> {
             ApplyProjectionRestore { preview } => {
                 answer(remote.apply_projection_restore(&self.projection()?, &preview)?)
             }
-            action => self.execute_on_checkout(action),
-        }
-    }
-
-    fn execute_on_checkout(&self, action: NativeRemoteAction) -> Answer {
-        use NativeRemoteAction::*;
-        let remote = &self.remote;
-        let workspace = &NativeWorkspace::discover(self.root)?;
-        let mode = |integrate| {
-            if integrate {
-                LayerMutationMode::Integrate
-            } else {
-                LayerMutationMode::Advance
-            }
-        };
-        Ok(match action {
             Provision {
                 workspace: team,
                 slug,
@@ -659,66 +644,71 @@ impl<S: SecretStore> Session<'_, S> {
                 expected_space: None,
             } => {
                 let provisioned =
-                    remote.provision(workspace, &team, &slug, context_id.as_deref())?;
-                json!({"provisioned":provisioned})
+                    remote.provision(&checkout()?, &team, &slug, context_id.as_deref())?;
+                Ok(json!({"provisioned":provisioned}))
             }
             Publish { integrate } => {
-                json!({"receipt":remote.publish(workspace, mode(integrate))?})
+                Ok(json!({"receipt":remote.publish(&checkout()?, mode(integrate))?}))
             }
-            PublishCandidates => json!({"receipt":remote.publish_candidates(workspace)?}),
+            PublishCandidates => Ok(json!({"receipt":remote.publish_candidates(&checkout()?)?})),
             PublishCancellable {
                 integrate,
                 transfer_id,
             } => {
                 let transfer = self.register(&transfer_id)?;
                 let receipt =
-                    remote.publish_cancellable(workspace, mode(integrate), &transfer.control)?;
-                json!({"transferId":transfer_id,"receipt":receipt})
+                    remote.publish_cancellable(&checkout()?, mode(integrate), &transfer.control)?;
+                Ok(json!({"transferId":transfer_id,"receipt":receipt}))
             }
             PublishCandidatesCancellable { transfer_id } => {
                 let transfer = self.register(&transfer_id)?;
                 let receipt =
-                    remote.publish_candidates_cancellable(workspace, &transfer.control)?;
-                json!({"transferId":transfer_id,"receipt":receipt})
+                    remote.publish_candidates_cancellable(&checkout()?, &transfer.control)?;
+                Ok(json!({"transferId":transfer_id,"receipt":receipt}))
             }
-            Receive => json!({"received":remote.receive(workspace)?}),
+            Receive => Ok(json!({"received":remote.receive(&checkout()?)?})),
             ReceiveCancellable { transfer_id } => {
                 let transfer = self.register(&transfer_id)?;
-                let received = remote.receive_cancellable(workspace, &transfer.control)?;
-                json!({"transferId":transfer_id,"received":received})
+                let received = remote.receive_cancellable(&checkout()?, &transfer.control)?;
+                Ok(json!({"transferId":transfer_id,"received":received}))
             }
             PreviewChoose {
                 layer,
                 chosen_heads,
                 reason,
             } => {
-                let space = remote.choose_bound_space(workspace)?;
+                let space = remote.choose_bound_space(&checkout()?)?;
                 let preview = remote.preview_choose(&space, &layer, &chosen_heads, &reason)?;
-                json!({"preview":preview})
+                Ok(json!({"preview":preview}))
             }
             ApplyChoose { preview } => {
-                if remote.choose_bound_space(workspace)? != preview.space_id {
+                if remote.choose_bound_space(&checkout()?)? != preview.space_id {
                     return Err("choose preview belongs to another workspace Space".into());
                 }
-                json!({"receipt":remote.apply_choose(&preview)?})
+                Ok(json!({"receipt":remote.apply_choose(&preview)?}))
             }
             PreviewPolicy { policy_set_id } => {
-                json!({"preview":remote.preview_stored_policy(workspace, &policy_set_id)?})
+                Ok(json!({"preview":remote.preview_stored_policy(&checkout()?, &policy_set_id)?}))
             }
             PreviewPolicyRules { rules } => {
                 let rules = rules.to_string();
-                json!({"preview":remote.preview_policy_rules(workspace, rules.as_bytes())?})
+                Ok(json!({"preview":remote.preview_policy_rules(&checkout()?, rules.as_bytes())?}))
             }
             PreviewReplacePolicyRules { policy_id, rules } => {
                 let rules = rules.to_string();
-                let preview =
-                    remote.preview_replace_policy_rules(workspace, &policy_id, rules.as_bytes())?;
-                json!({"preview":preview})
+                let preview = remote.preview_replace_policy_rules(
+                    &checkout()?,
+                    &policy_id,
+                    rules.as_bytes(),
+                )?;
+                Ok(json!({"preview":preview}))
             }
-            ReadPolicyRules {} => return answer(remote.read_policy_rules(workspace)?),
-            ReadPendingPolicy {} => json!({"preview":remote.pending_policy_preview(workspace)?}),
+            ReadPolicyRules {} => answer(remote.read_policy_rules(&checkout()?)?),
+            ReadPendingPolicy {} => {
+                Ok(json!({"preview":remote.pending_policy_preview(&checkout()?)?}))
+            }
             ApplyPolicy { preview } => {
-                json!({"receipt":remote.apply_policy_preview(workspace, &preview)?})
+                Ok(json!({"receipt":remote.apply_policy_preview(&checkout()?, &preview)?}))
             }
             ObserveStep {
                 step,
@@ -727,25 +717,24 @@ impl<S: SecretStore> Session<'_, S> {
                 idempotency_key: key,
             } => {
                 let receipt =
-                    remote.publish_observation(workspace, &step, &observed_at, reason, &key)?;
-                json!({"receipt":receipt})
+                    remote.publish_observation(&checkout()?, &step, &observed_at, reason, &key)?;
+                Ok(json!({"receipt":receipt}))
             }
             ReadFile { step, path, output } => {
                 let (file, length) =
-                    remote.download_remote_file(workspace, &step, &path, &output)?;
-                json!({
+                    remote.download_remote_file(&checkout()?, &step, &path, &output)?;
+                Ok(json!({
                     "fileId": file,
                     "stepId": step,
                     "path": path,
                     "output": output,
                     "byteLength": length
-                })
+                }))
             }
             Collaboration { command } => {
-                remote.collaborate(workspace.state()?.space.id(), command)?
+                Ok(remote.collaborate(checkout()?.state()?.space.id(), command)?)
             }
-            _ => unreachable!("handled without a checkout"),
-        })
+        }
     }
 }
 
