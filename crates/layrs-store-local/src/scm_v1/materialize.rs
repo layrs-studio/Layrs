@@ -43,7 +43,7 @@ mod staging;
 mod store;
 
 use attempt::Attempt;
-pub use attempt::sweep_retired_attempts;
+pub use attempt::{sweep_retired_attempts, undo_stopped_moves};
 use lease::LeaseKeeper;
 use leaves::{matches_content, set_executable, split};
 use paths::{ByPath, Change, left_folders, respelled_folders};

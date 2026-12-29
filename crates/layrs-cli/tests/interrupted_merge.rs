@@ -38,12 +38,12 @@ fn a_weave_the_room_never_recorded_is_found_below_the_target_head() {
     run(&project, &["room", "drop", "side"], true);
 }
 
-/// A fast-forward stopped part way leaves each path it writes missing or
-/// already merged. Run again, it finishes, and still refuses to write over
-/// anything else.
+/// A fast-forward that fails part way leaves each path it writes as it was or
+/// already merged, and says so. Run again, it finishes, and still refuses to
+/// write over anything else.
 #[cfg(unix)]
 #[test]
-fn a_fast_forward_killed_part_way_is_finished_by_the_next_one() {
+fn a_fast_forward_that_fails_part_way_is_finished_by_the_next_one() {
     use std::os::unix::fs::PermissionsExt;
     let root = TempDir::best_effort("interrupted-fast-forward");
     let project = root.directory("project");
@@ -88,10 +88,16 @@ fn a_fast_forward_killed_part_way_is_finished_by_the_next_one() {
         fs::set_permissions(project.join("locked"), locked).unwrap();
     };
     lock(0o555);
-    run(&project, &["room", "merge", "side"], false);
+    let failed = run(&project, &["room", "merge", "side"], false);
     lock(0o755);
+    let message = failed["message"].as_str().unwrap();
+    assert!(
+        message.contains("partly updated: run the operation again"),
+        "{message}"
+    );
     assert_eq!(read(&project, "becomes-a-file"), "merged\n");
-    assert!(!project.join("moved-aside.txt").exists());
+    assert_eq!(read(&project, "moved-aside.txt"), "base\n");
+    assert_eq!(attempts(&project), 0);
 
     write(&project, "untouched.txt", "the user's\n");
     let refused = run(&project, &["room", "merge", "side"], false);
@@ -109,8 +115,13 @@ fn a_fast_forward_killed_part_way_is_finished_by_the_next_one() {
     }
     assert!(!project.join("removed").exists());
     assert_eq!(run(&project, &["status"], true)["dirty"], false);
-    let left = fs::read_dir(project.join(".layrs/metadata/repair-backups")).unwrap();
-    assert_eq!(left.count(), 0);
+    assert_eq!(attempts(&project), 0);
+}
+
+#[cfg(unix)]
+fn attempts(project: &Path) -> usize {
+    let backups = project.join(".layrs/metadata/repair-backups");
+    fs::read_dir(backups).unwrap().count()
 }
 
 /// A tracked file that is missing with no trace of an interrupted fast-forward

@@ -148,6 +148,12 @@ impl AttemptFolder {
         Ok(proven)
     }
 
+    /// `purge` leaves the original `name`, for the Worktree's next write to put
+    /// it back.
+    pub fn keep(&mut self, name: &str) {
+        self.sealed.retain(|(sealed, _)| sealed != name);
+    }
+
     /// Ends a failed attempt that has no journal. Best effort: what stays, an
     /// original that did not go back included, is for the Worktree's next write.
     pub fn discard(self) {
@@ -155,7 +161,7 @@ impl AttemptFolder {
         discard(&self.backups, self.name.as_ref());
     }
 
-    /// Removes the originals of a finished write, then their folder when only
+    /// Removes the originals that a write replaced, then their folder when only
     /// staged files are left there. The Store holds their content, proven
     /// before they moved: keeping them would double the disk use of every
     /// replaced file. Each is checked to be still the sealed one, untouched
@@ -251,6 +257,23 @@ fn originals(folder: &PinnedDirectory) -> io::Result<BTreeSet<String>> {
     Ok(originals)
 }
 
+/// The attempt folders among `left` that hold originals: those of the direct
+/// writes that were stopped part way.
+fn stopped(
+    backups: &PinnedDirectory,
+    left: &[OsString],
+) -> io::Result<Vec<(PinnedDirectory, BTreeSet<String>)>> {
+    let mut stopped = Vec::new();
+    for name in left {
+        let folder = backups.open_child(name)?;
+        let originals = originals(&folder)?;
+        if !originals.is_empty() {
+            stopped.push((folder, originals));
+        }
+    }
+    Ok(stopped)
+}
+
 /// Undoes the moves of a direct write that was stopped part way: each file that
 /// is still tracked as in `before` goes back to its path, unless something is
 /// there now. A tracked file that is missing after that was removed by somebody
@@ -259,18 +282,61 @@ pub(super) fn put_stopped_originals_back(
     write: &CheckoutWrite<'_>,
     checkout: &PinnedDirectory,
 ) -> io::Result<()> {
-    for left in &write.attempt.left {
-        let folder = backups(&write.store)?.open_child(left)?;
-        let originals = originals(&folder)?;
-        if originals.is_empty() {
-            continue;
-        }
-        for CheckoutProjectionEntry { path, content } in write.change.before {
+    let stopped = stopped(&backups(&write.store)?, &write.attempt.left)?;
+    put_originals_back(&stopped, write.change.before, checkout)
+}
+
+fn put_originals_back(
+    stopped: &[(PinnedDirectory, BTreeSet<String>)],
+    before: &[CheckoutProjectionEntry],
+    checkout: &PinnedDirectory,
+) -> io::Result<()> {
+    for (folder, originals) in stopped {
+        for CheckoutProjectionEntry { path, content } in before {
             let original = original_name(path, content);
             if originals.contains(&original) {
-                put_back(&folder, &original, checkout, path)?;
+                put_back(folder, &original, checkout, path)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Before a folder is captured: the originals of a direct write that was
+/// stopped part way go back, which would else be recorded as removed. `before`
+/// reads the projection of the Worktree's base. While another process writes
+/// the folder, there is nothing to undo.
+pub fn undo_stopped_moves<E: From<io::Error>>(
+    target: &CheckoutTarget<'_>,
+    session: &NativeStoreOpen,
+    before: impl FnOnce() -> Result<Vec<CheckoutProjectionEntry>, E>,
+) -> Result<(), E> {
+    let store = BoundStore::pin(target)?;
+    let backups = backups(&store)?;
+    if unjournaled(session, &backups, target.worktree_id)?.is_empty() {
+        return Ok(());
+    }
+    let _checkout_lock = match lock_checkout(session, target.worktree_id) {
+        Err(failure) if failure.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            return Ok(());
+        }
+        lock => lock?,
+    };
+    // Listed again: the write that had just left a folder may have ended.
+    let left = unjournaled(session, &backups, target.worktree_id)?;
+    let stopped = stopped(&backups, &left)?;
+    if stopped.is_empty() {
+        return Ok(());
+    }
+    let worktree = NativeScmReader::new(session)
+        .and_then(|reader| reader.get_worktree(target.worktree_id))
+        .map_err(error)?
+        .ok_or_else(|| error("missing Worktree"))?;
+    let checkout = open_checkout(worktree.checkout_root(), worktree.filesystem_identity())?;
+    put_originals_back(&stopped, &before()?, &checkout)?;
+    drop(stopped);
+    for name in &left {
+        sweep(&store, &backups, name);
     }
     Ok(())
 }
@@ -344,7 +410,8 @@ fn remove_stored_originals(
 }
 
 /// Best effort: removes the files that writes without a journal left staged.
-/// The originals of a direct write stay: the next write puts them back.
+/// The originals of a direct write stay: they go back when the folder is next
+/// written or captured.
 pub(super) fn discard_staged(store: &BoundStore<'_>, worktree: &WorktreeId) -> io::Result<()> {
     let backups = backups(store)?;
     for name in unjournaled(&store.open()?, &backups, worktree)? {

@@ -450,6 +450,42 @@ fn a_swept_folder_keeps_only_the_originals_no_step_holds() {
     assert!(!left.exists());
 }
 
+/// A direct write killed once it had moved its originals: a capture would
+/// record each as removed.
+#[test]
+fn a_capture_puts_back_what_a_killed_write_had_moved() {
+    let checkout = Checkout::new();
+    let workspace = checkout.init();
+    let marker = workspace.create_marker("initial", "").unwrap();
+    fs::write(checkout.0.join("other"), b"saved work").unwrap();
+    workspace.capture().unwrap();
+    assert!(workspace
+        .restore_step_with_faults(marker.target_step_id(), None, &StopAfterStaging)
+        .is_err());
+    let left = workspace
+        .store_root()
+        .join("metadata/repair-backups")
+        .join(&attempts(&workspace)[0]);
+    let content = layrs_core::scm::FileId::from_bytes(b"hello\0world");
+    let name = blake3::hash(format!("hello\0{content}").as_bytes()).to_hex();
+    let original = left.join(format!("old-{}", &name[..32]));
+    fs::rename(checkout.0.join("hello"), &original).unwrap();
+    assert!(workspace.is_dirty().unwrap());
+
+    fs::write(checkout.0.join("other"), b"more work").unwrap();
+    workspace.capture().unwrap();
+    assert_eq!(fs::read(checkout.0.join("hello")).unwrap(), b"hello\0world");
+    let kept = workspace.create_marker("kept", "").unwrap();
+    let files = workspace.read_step_files(kept.target_step_id()).unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(!left.exists());
+
+    // The user's own removal is one.
+    fs::remove_file(checkout.0.join("hello")).unwrap();
+    workspace.capture().unwrap();
+    assert!(!checkout.0.join("hello").exists());
+}
+
 /// The index still names the File; its bytes in the Store are damaged.
 #[test]
 fn a_swept_folder_keeps_the_last_sound_copy_of_a_file() {

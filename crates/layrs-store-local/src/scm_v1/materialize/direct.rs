@@ -6,12 +6,12 @@
 //! there with the exclusive Store held, right before its commit. Each original
 //! is moved aside into the attempt folder and proven there again: one that
 //! changed since the first check refuses the whole write, and every original
-//! goes back, never over another entry. Once files are installed, a crash or a
-//! failure leaves the folder partly at the target while the Worktree's base has
+//! goes back, never over another entry. Once files are installed, a failure or
+//! a crash leaves the folder partly at the target while the Worktree's base has
 //! not moved: `status` shows those paths as changes, as after an interrupted
-//! git. The next write puts back each original that nothing replaced; the same
-//! fast-forward run again leaves out the paths already at the target, and so
-//! finishes it.
+//! git. Each original that nothing replaced goes back, after a crash when the
+//! folder is next written or captured; the same fast-forward run again leaves
+//! out the paths already at the target, and so finishes it.
 use super::attempt::AttemptFolder;
 use super::indexing::{PreparedIndex, Proven};
 use super::staging::Staged;
@@ -77,11 +77,7 @@ pub(super) fn apply(
         drop(staging::close_in_background(staged));
         outcome.map_err(io::Error::other)
     });
-    match &outcome {
-        Ok(_) => attempt.purge(false),
-        // An original that did not go back is there for the next write.
-        Err(_) => attempt.discard(),
-    }
+    attempt.purge(false);
     outcome
 }
 
@@ -100,12 +96,27 @@ impl<'w> DirectWrite<'w> {
         if let Err(failure) = self.move_originals() {
             return Err(self.put_originals_back(failure));
         }
-        self.install(staged)?;
+        self.install(staged)
+            .and_then(|()| self.check_installed(staged))
+            .map_err(|failure| {
+                for (aside, path) in self.moved.iter().rev() {
+                    let folder = &self.attempt.folder;
+                    // Where a new file is, the original stays replaced.
+                    if attempt::put_back(folder, aside, &self.checkout, path).is_err() {
+                        self.attempt.keep(aside);
+                    }
+                }
+                let message = format!(
+                    "{failure}. The folder is partly updated: run the operation again to finish it"
+                );
+                io::Error::new(failure.kind(), message)
+            })
+    }
+
+    fn check_installed(&self, staged: &Staged<'_>) -> io::Result<Proven> {
         let (checkout, root) = (&self.checkout, self.write.root());
         staging::check_installed(&self.write.change, staged, checkout, root, &mut || Ok(()))?
-            .ok_or_else(|| {
-                error("checkout changed during materialization: the folder is partly updated")
-            })
+            .ok_or_else(|| error("The checkout changed while this operation wrote it"))
     }
 
     fn move_originals(&mut self) -> io::Result<()> {
@@ -168,8 +179,11 @@ impl<'w> DirectWrite<'w> {
             match self.put_back(aside, path) {
                 Ok(None) => {}
                 Ok(Some(name)) => beside.push(format!("{path} as {name}")),
-                Err(_) => kept.push(format!("{path} as {aside}")),
+                Err(_) => kept.push((path, aside)),
             }
+        }
+        for (_, aside) in &kept {
+            self.attempt.keep(aside);
         }
         let mut message = failure.to_string();
         if !beside.is_empty() {
@@ -179,6 +193,10 @@ impl<'w> DirectWrite<'w> {
             ));
         }
         if !kept.is_empty() {
+            let kept: Vec<_> = kept
+                .iter()
+                .map(|(path, aside)| format!("{path} as {aside}"))
+                .collect();
             message.push_str(&format!(
                 "; originals that could not be put back are kept in {}: {}",
                 self.attempt.folder.display_path().display(),
@@ -211,8 +229,7 @@ impl<'w> DirectWrite<'w> {
                 leaves::pin_directory(&self.checkout, directory, &mut folders, |_| Ok(()))?;
             if new.leaf.rename_to(folder, name.as_ref())? {
                 return Err(error(format!(
-                    "{path} appeared while this operation wrote it: the folder is partly \
-                     updated. Move it elsewhere, then run the operation again"
+                    "{path} appeared while this operation wrote it: move it elsewhere"
                 )));
             }
         }

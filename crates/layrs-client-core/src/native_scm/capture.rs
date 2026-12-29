@@ -7,6 +7,7 @@ use layrs_store_local::perf;
 use layrs_store_local::scm_v1::{
     change_index::ChangeIndex,
     checkout::{self, CheckoutProjectionEntry, CheckoutReader, Listings},
+    materialize::undo_stopped_moves,
     status_view::StatusView,
     FileRecordRefs, NativeScmReader, NativeStoreOpen,
 };
@@ -270,10 +271,6 @@ impl Capture<'_> {
 
     fn prepare(&mut self, opened: Option<OpenedSession>) -> Result<Attempt> {
         let _span = perf::span("capture.prepare");
-        if matches!(self.index, Index::Unused) {
-            drop(opened);
-            return self.prepare_without_index();
-        }
         let workspace = self.workspace;
         // Everything read before the scan comes from one shared session.
         let (store, state) = match opened {
@@ -284,10 +281,17 @@ impl Capture<'_> {
                 (store, state)
             }
         };
+        let step = super::references::base_step(&state)?;
+        undo_stopped_moves(&workspace.checkout_target(), &store, || {
+            workspace.read_step_projection_with(&store, state.space.id(), &step)
+        })?;
+        if matches!(self.index, Index::Unused) {
+            drop(store);
+            return self.prepare_without_index();
+        }
         let base = workspace
             .client
             .capture_base_with(&store, &workspace.worktree_id)?;
-        let step = super::references::base_step(&state)?;
         let base_root = NativeScmReader::new(&store)?
             .get_step(&step)?
             .ok_or(NativeClientError::Missing("base Step"))?
