@@ -7,7 +7,8 @@ use layrs_store_local::scm_v1::{
     self,
     checkout::{CheckoutProjectionContent, CheckoutProjectionEntry},
     materialize::{
-        self, CheckoutSources, MaterializationFaults, MaterializationPoint, NoMaterializationFaults,
+        self, CheckoutSources, FileSource, MaterializationFaults, MaterializationPoint,
+        NoMaterializationFaults,
     },
 };
 use std::{
@@ -155,11 +156,10 @@ fn exercise(count: usize) {
         write_large(out, count)
     };
     let mut sources = CheckoutSources {
+        files: FileSource::Single(&mut write),
         chunks: &descriptors,
         read_chunk: &mut read,
-        write_file: &mut write,
         end_staging: None,
-        write_file_shared: None,
         session: None,
     };
     // Interrupt after replacing the real large file; recovery must stream its
@@ -175,6 +175,7 @@ fn exercise(count: usize) {
         &before,
         &after,
         prepared.batch(),
+        None,
         &Fault,
         &mut sources
     )
@@ -186,6 +187,7 @@ fn exercise(count: usize) {
         &before,
         &after,
         prepared.batch(),
+        None,
         &NoMaterializationFaults,
         &mut sources,
     )

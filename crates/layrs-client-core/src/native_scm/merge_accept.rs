@@ -186,6 +186,7 @@ impl NativeWorkspace {
             files: files
                 .as_ref()
                 .map(|(before, after, _)| (before.as_slice(), after.as_slice())),
+            fast_forward: None,
             view,
             created,
             kind,

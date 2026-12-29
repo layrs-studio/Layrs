@@ -207,15 +207,8 @@ impl<'w> DirectWrite<'w> {
         let mut folders: BTreeMap<&str, PinnedDirectory> = BTreeMap::new();
         for (path, new) in staged {
             let (directory, name) = split(path);
-            if !folders.contains_key(directory) {
-                // Bounded open handles.
-                if folders.len() >= 64 {
-                    folders.clear();
-                }
-                leaves::ensure_directory(&self.checkout, directory, &mut folders)?;
-            }
-            let folder = &folders[directory];
-            folder.verify_path_identity()?;
+            let folder =
+                leaves::pin_directory(&self.checkout, directory, &mut folders, |_| Ok(()))?;
             if new.leaf.rename_to(folder, name.as_ref())? {
                 return Err(error(format!(
                     "{path} appeared while this operation wrote it: the folder is partly \

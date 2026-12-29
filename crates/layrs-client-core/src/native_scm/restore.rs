@@ -10,7 +10,7 @@ use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{
     self,
     checkout::{projection_tree_id, CheckoutContent, CheckoutEntry, CheckoutProjectionEntry},
-    materialize::{FastForward, MaterializationFaults, NoMaterializationFaults, StageContent},
+    materialize::{FileSource, MaterializationFaults, NoMaterializationFaults, StageContent},
     NativeScmReader,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +21,8 @@ pub(super) struct Transition<'a> {
     /// The projection of the base Step, which the folder holds, and the one it
     /// moves to. `None`: the folder stays as it is.
     pub files: Option<(&'a [CheckoutProjectionEntry], &'a [CheckoutProjectionEntry])>,
+    /// The Step of a fast-forward, whose files are written directly.
+    pub fast_forward: Option<&'a StepId>,
     pub view: RepositoryView,
     /// Objects of the View that the Store may not hold yet.
     pub created: Vec<CanonicalObject>,
@@ -122,6 +124,7 @@ impl NativeWorkspace {
             Transition {
                 stamp: MutationStamp::fresh()?,
                 files: Some((&before, &after)),
+                fast_forward: None,
                 view,
                 created: vec![],
                 kind,
@@ -184,28 +187,20 @@ impl NativeWorkspace {
             let _span = layrs_store_local::perf::span("switch.state");
             self.state()?
         };
-        let matches: Vec<_> = source
-            .layers
-            .iter()
-            .filter(|l| l.id().as_str() == name_or_id || l.name() == name_or_id)
-            .collect();
-        let [layer] = matches.as_slice() else {
-            return Err(NativeClientError::InvalidState(
-                "Layer is missing or ambiguous; use its ID",
-            ));
-        };
-        let [step] = layer_heads(&source, layer.id())? else {
+        let layer = Self::layer_named_in(&source, name_or_id)?;
+        let [step] = layer_heads(&source, &layer)? else {
             return Err(NativeClientError::NeedsIntegration);
         };
         let (before, after) =
             self.read_projections(source.space.id(), &base_step(&source)?, step)?;
         let _span = layrs_store_local::perf::span("switch.apply_transition");
-        let worktree = ready_on(&source, layer.id(), step, &projection_tree_id(&after)?);
+        let worktree = ready_on(&source, &layer, step, &projection_tree_id(&after)?);
         self.apply_transition(
             &source,
             Transition {
                 stamp: MutationStamp::fresh()?,
                 files: Some((&before, &after)),
+                fast_forward: None,
                 view: next_view(&source, source.view.layer_heads().to_vec(), worktree)?,
                 created: vec![],
                 kind: OperationKind::SwitchLayer,
@@ -306,13 +301,14 @@ impl NativeWorkspace {
                 Transition {
                     stamp: MutationStamp::fresh()?,
                     files: Some((&before, &after)),
+                    fast_forward: Some(step),
                     view: next_view(&source, heads, worktree)?,
                     created: vec![],
                     kind: OperationKind::MoveLayerHeads,
                     summary: "Fast-forward Room merge",
                     rewrite_map: vec![],
                 },
-                &FastForward { step: step.clone() },
+                &NoMaterializationFaults,
             )?;
             return Ok(true);
         }
@@ -369,6 +365,7 @@ impl NativeWorkspace {
             Transition {
                 stamp: MutationStamp::fresh()?,
                 files: Some((&before, &target)),
+                fast_forward: None,
                 view: view_on_step(source, layer, &step, false)?,
                 created,
                 kind: OperationKind::Restore,
@@ -446,6 +443,7 @@ impl NativeWorkspace {
         let Transition {
             stamp,
             files,
+            fast_forward,
             view,
             created,
             kind,
@@ -502,7 +500,7 @@ impl NativeWorkspace {
             self.client().repository().apply_batch(&batch)?;
             return Ok(());
         };
-        self.materialize_projection(before, after, &batch, faults, session)
+        self.materialize_projection(before, after, &batch, fast_forward, faults, session)
     }
 
     pub(super) fn checkout_target(&self) -> scm_v1::materialize::CheckoutTarget<'_> {
@@ -522,20 +520,13 @@ impl NativeWorkspace {
         before: &[CheckoutProjectionEntry],
         after: &[CheckoutProjectionEntry],
         batch: &WriteBatch,
+        fast_forward: Option<&StepId>,
         faults: &dyn MaterializationFaults,
         session: Option<scm_v1::NativeStoreOpen>,
     ) -> Result<()> {
-        // `after` by path: searched in place when sorted (a projection is),
-        // else through a map.
-        let sorted = after.windows(2).all(|pair| pair[0].path < pair[1].path);
-        let map: Option<BTreeMap<_, _>> =
-            (!sorted).then(|| after.iter().map(|e| (e.path.as_str(), e)).collect());
-        let find = |path: &str| match &map {
-            Some(map) => map.get(path).copied(),
-            None => after
-                .binary_search_by(|entry| entry.path.as_str().cmp(path))
-                .ok()
-                .map(|index| &after[index]),
+        let find = |path: &str| {
+            let at = after.binary_search_by(|entry| entry.path.as_str().cmp(path));
+            at.ok().map(|index| &after[index])
         };
         // Staging holds the checkout lease but no exclusive Store handle. One
         // shared capability serves the whole (concurrent) staging phase and
@@ -562,18 +553,15 @@ impl NativeWorkspace {
                 .iter()
                 .map(|path| find(path))
                 .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| std::io::Error::other("prepared restore file absent"))?;
+                .ok_or_else(|| std::io::Error::other("prepared checkout file absent"))?;
             staging_store.with_reader(|reader| {
                 let overlay = batch.canonical_objects();
                 restore_projection::write_files(reader, overlay, None, &entries, stage)
             })
         };
-        let mut write_file = |path: &str, output: &mut dyn std::io::Write| {
-            write_shared(&[path], &mut |_, content| content(&mut *output))
-        };
         let mut read_chunk = |_: &ChunkId| {
             Err(StoreError::Corruption {
-                message: "unexpected restore chunk source".into(),
+                message: "a checkout from the Store brings no Chunk".into(),
             })
         };
         let applied = scm_v1::materialize::apply_checkout(
@@ -581,13 +569,13 @@ impl NativeWorkspace {
             before,
             after,
             batch,
+            fast_forward,
             faults,
             &mut scm_v1::materialize::CheckoutSources {
+                files: FileSource::Shared(&write_shared),
                 chunks: &[],
                 read_chunk: &mut read_chunk,
-                write_file: &mut write_file,
                 end_staging: Some(&mut end_staging),
-                write_file_shared: Some(&write_shared),
                 session: Some(&session),
             },
         );

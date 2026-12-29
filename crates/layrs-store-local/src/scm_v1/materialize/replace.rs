@@ -110,10 +110,6 @@ fn stage<'a>(
     Ok(staged)
 }
 
-/// Folders pinned at once, by path, before their changes are made durable and
-/// their handles close.
-const PINNED_FOLDERS: usize = 64;
-
 struct Replacing<'w> {
     write: &'w CheckoutWrite<'w>,
     checkout: PinnedDirectory,
@@ -166,8 +162,9 @@ impl Replacing<'_> {
             };
             let (directory, name) = split(path);
             if !parents.contains_key(directory) {
-                if parents.len() >= PINNED_FOLDERS {
-                    self.moves_durable(&mut parents)?;
+                if parents.len() >= leaves::PINNED_FOLDERS {
+                    self.moves_durable(&parents)?;
+                    parents.clear();
                 }
                 let (parent, _) = self.checkout.existing_parent(Path::new(path))?;
                 parents.insert(directory, parent);
@@ -177,7 +174,7 @@ impl Replacing<'_> {
             }
             self.write.faults.check(MaterializationPoint::AfterBackup)?;
         }
-        self.moves_durable(&mut parents)
+        self.moves_durable(&parents)
     }
 
     /// Whether the original held `content`, before its move and after it.
@@ -203,12 +200,11 @@ impl Replacing<'_> {
 
     /// The attempt folder first: an original's new name is durable before the
     /// loss of the old one is.
-    fn moves_durable(&self, parents: &mut BTreeMap<&str, PinnedDirectory>) -> io::Result<()> {
+    fn moves_durable(&self, parents: &BTreeMap<&str, PinnedDirectory>) -> io::Result<()> {
         if !self.ordered && !parents.is_empty() {
             self.attempt.folder.sync()?;
             sync_all(parents)?;
         }
-        parents.clear();
         Ok(())
     }
 
@@ -222,14 +218,10 @@ impl Replacing<'_> {
             self.checkout.verify_path_identity()?;
             if let Some(new) = staged.get(path) {
                 let (directory, name) = split(path);
-                if !folders.contains_key(directory) {
-                    if folders.len() >= PINNED_FOLDERS {
-                        self.installs_durable(&mut folders)?;
-                    }
-                    leaves::ensure_directory(&self.checkout, directory, &mut folders)?;
-                }
-                let folder = &folders[directory];
-                folder.verify_path_identity()?;
+                let folder =
+                    leaves::pin_directory(&self.checkout, directory, &mut folders, |full| {
+                        self.installs_durable(full)
+                    })?;
                 if new.leaf.rename_to(folder, name.as_ref())? {
                     return Err(changed_meanwhile(path));
                 }
@@ -237,7 +229,7 @@ impl Replacing<'_> {
             self.write.faults.check(MaterializationPoint::AfterPath)?;
         }
         self.lease.tick()?;
-        self.installs_durable(&mut folders)?;
+        self.installs_durable(&folders)?;
         if self.ordered {
             return self.barrier();
         }
@@ -247,11 +239,10 @@ impl Replacing<'_> {
         Ok(())
     }
 
-    fn installs_durable(&self, folders: &mut BTreeMap<&str, PinnedDirectory>) -> io::Result<()> {
+    fn installs_durable(&self, folders: &BTreeMap<&str, PinnedDirectory>) -> io::Result<()> {
         if !self.ordered {
             sync_all(folders)?;
         }
-        folders.clear();
         Ok(())
     }
 

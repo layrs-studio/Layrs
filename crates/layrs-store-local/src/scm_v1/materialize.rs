@@ -48,7 +48,7 @@ use lease::LeaseKeeper;
 use leaves::{matches_content, set_executable, split};
 use paths::{ByPath, Change, left_folders, respelled_folders};
 pub use recover::recover_checkout;
-pub use sources::{CheckoutSources, SharedSource, StageContent, WriteContent};
+pub use sources::{CheckoutSources, FileSource, SharedSource, StageContent, WriteContent};
 use store::{BoundStore, checkout_lock_name, lock_checkout};
 
 /// The Worktree whose checkout is written, in the very Store directories the
@@ -61,7 +61,7 @@ pub struct CheckoutTarget<'a> {
     pub worktree_id: &'a WorktreeId,
 }
 
-/// What a caller decides about a checkout write, and where a test stops it.
+/// Where a test stops a checkout write, and the clock it runs on.
 pub trait MaterializationFaults {
     fn check(&self, point: MaterializationPoint) -> io::Result<()>;
     /// The clock of the journal's lease: wall time, except in tests of its
@@ -74,11 +74,6 @@ pub trait MaterializationFaults {
     /// another process take the Store between phases, answer false.
     fn held_session(&self) -> bool {
         true
-    }
-    /// For a fast-forward, the Step it goes to: it is written directly, without
-    /// a journal (see `direct`), and the change index is bound to that Step.
-    fn fast_forward(&self) -> Option<&StepId> {
-        None
     }
 }
 
@@ -104,19 +99,6 @@ impl MaterializationFaults for NoMaterializationFaults {
     }
 }
 
-/// A fast-forward to `step`.
-pub struct FastForward {
-    pub step: StepId,
-}
-impl MaterializationFaults for FastForward {
-    fn check(&self, _: MaterializationPoint) -> io::Result<()> {
-        Ok(())
-    }
-    fn fast_forward(&self) -> Option<&StepId> {
-        Some(&self.step)
-    }
-}
-
 /// The way out of a refusal to write over local changes.
 const KEEP_THEM: &str = "Keep them with `layrs step` first";
 
@@ -128,12 +110,14 @@ pub fn recovery_pending(store: &NativeStoreOpen, worktree: &WorktreeId) -> io::R
 
 /// Writes the folder of `target` from the projection `before`, which it must
 /// still hold at every path that changes, to `after`, and applies `batch`,
-/// which moves the Worktree there.
+/// which moves the Worktree there. A `fast_forward`, to that Step, is written
+/// directly, without a journal (see `direct`).
 pub fn apply_checkout(
     target: &CheckoutTarget<'_>,
     before: &[CheckoutProjectionEntry],
     after: &[CheckoutProjectionEntry],
     batch: &WriteBatch,
+    fast_forward: Option<&StepId>,
     faults: &dyn MaterializationFaults,
     sources: &mut CheckoutSources<'_>,
 ) -> io::Result<ApplyBatchOutcome> {
@@ -183,10 +167,10 @@ pub fn apply_checkout(
             .apply_batch_with_chunks(batch, sources.chunks, &mut sources.read_chunk)
             .map_err(io::Error::other);
     }
-    if write.check_folder()? {
+    if write.check_folder(fast_forward.is_some())? {
         drop(session);
         fresh::apply(&write, sources)
-    } else if let Some(step) = faults.fast_forward() {
+    } else if let Some(step) = fast_forward {
         // The staging reads through this session, and releases it before the
         // batch takes the Store exclusively.
         sources.hand_back(session);
@@ -241,7 +225,7 @@ impl CheckoutWrite<'_> {
 
     /// Refuses a write that this platform or the folder's content does not
     /// allow, before anything is written. Returns whether the folder is fresh.
-    fn check_folder(&mut self) -> io::Result<bool> {
+    fn check_folder(&mut self, fast_forward: bool) -> io::Result<bool> {
         let _span = crate::perf::span("materialize.precheck");
         self.change.check_writable()?;
         let checkout = self.open_checkout()?;
@@ -250,7 +234,6 @@ impl CheckoutWrite<'_> {
             return Ok(true);
         }
         attempt::put_stopped_originals_back(self, &checkout)?;
-        let fast_forward = self.faults.fast_forward().is_some();
         self.change
             .check_applicable(&checkout, root, fast_forward)?;
         Ok(false)

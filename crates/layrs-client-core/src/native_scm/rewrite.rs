@@ -267,6 +267,7 @@ impl NativeWorkspace {
         let transition = Transition {
             stamp: MutationStamp::fresh()?,
             files: Some((&plan.before, plan.after.as_ref().unwrap_or(&plan.before))),
+            fast_forward: None,
             view: view_on_step(&plan.state, &plan.summary.target_layer_id, step, conflicted)?,
             created: merge::bundle_objects(plan.bundle.clone())?,
             kind: match plan.summary.kind {

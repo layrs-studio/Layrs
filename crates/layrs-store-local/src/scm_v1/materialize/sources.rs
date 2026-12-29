@@ -10,20 +10,27 @@ pub type StageContent<'s> = dyn FnMut(usize, &mut WriteContent<'_>) -> io::Resul
 /// Thread-safe source of several files at once: calls back once per path.
 pub type SharedSource<'a> = dyn Fn(&[&str], &mut StageContent<'_>) -> io::Result<()> + Sync + 'a;
 
+/// The bytes of the new files.
+#[allow(clippy::type_complexity)]
+pub enum FileSource<'a> {
+    /// One file after the other.
+    Single(&'a mut dyn FnMut(&str, &mut dyn Write) -> io::Result<()>),
+    /// A few files at a time, on several threads: reads, verification and
+    /// writes overlap.
+    Shared(&'a SharedSource<'a>),
+}
+
 /// All callbacks are local prepared I/O, never network operations.
 #[allow(clippy::type_complexity)]
 pub struct CheckoutSources<'a> {
+    pub files: FileSource<'a>,
+    /// The Chunks that the batch brings, and how to read them.
     pub chunks: &'a [(ChunkId, u64)],
     pub read_chunk: &'a mut dyn FnMut(&ChunkId) -> layrs_store::scm::Result<Vec<u8>>,
-    pub write_file: &'a mut dyn FnMut(&str, &mut dyn Write) -> io::Result<()>,
-    /// Called once after the last `write_file`, before any journal/commit
-    /// phase: a source may hold a shared Store capability while staging and
-    /// must release it here (never across exclusive phases).
+    /// Called once after the last file, before any journal/commit phase: a
+    /// source may hold a shared Store capability while staging and must
+    /// release it here (never across exclusive phases).
     pub end_staging: Option<&'a mut dyn FnMut()>,
-    /// Optional thread-safe equivalent of `write_file`, for a few files at a
-    /// time. When present, files are staged concurrently (reads, verification
-    /// and writes overlap).
-    pub write_file_shared: Option<&'a SharedSource<'a>>,
     /// A shared session on this Store the caller hands over (the one its
     /// reads for this transition held), or an empty slot: the
     /// materializer's first reads use it instead of opening the Store, and
@@ -141,12 +148,15 @@ pub(super) fn write_files<H: CreatedFile, T: Send>(
         finish(job, file)
     };
     let mut staged = BTreeMap::new();
-    let Some(shared) = sources.write_file_shared else {
-        for job in jobs {
-            let file = stage_one(job, &mut |output| (sources.write_file)(job.path, output))?;
-            staged.insert(job.index, file);
+    let shared = match &mut sources.files {
+        FileSource::Shared(shared) => *shared,
+        FileSource::Single(write_file) => {
+            for job in jobs {
+                let file = stage_one(job, &mut |output| write_file(job.path, output))?;
+                staged.insert(job.index, file);
+            }
+            return Ok(staged);
         }
-        return Ok(staged);
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let batches = batches(jobs);

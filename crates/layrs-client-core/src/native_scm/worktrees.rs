@@ -7,9 +7,9 @@ use layrs_core::scm::*;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{self, NativeScmReader};
 use scm_v1::checkout::{projection_tree_id, CheckoutReader};
-use scm_v1::materialize::{MaterializationFaults, NoMaterializationFaults, StageContent};
+use scm_v1::materialize::{MaterializationFaults, NoMaterializationFaults};
 use scm_v1::worktrees::WorktreeCreationLease;
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 fn validate_root(store: &scm_v1::NativeStoreOpen, root: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
@@ -469,47 +469,7 @@ impl NativeWorkspace {
         )?;
         drop(reader);
         drop(store);
-        let files: BTreeMap<_, _> = after.iter().map(|e| (e.path.as_str(), e)).collect();
-        // One shared Store capability for the whole (concurrent) staging
-        // phase, released by `end_staging` before materialization's exclusive
-        // journal phases. Every byte is proven by the manifest verifier and
-        // by the materializer's `VerifiedWriter`.
-        let staging_store = restore_projection::SharedStagingStore::new(|| self.open_store());
-        let write_shared = |paths: &[&str], stage: &mut StageContent<'_>| {
-            let entries = paths
-                .iter()
-                .map(|path| files.get(path).copied())
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| std::io::Error::other("Worktree file missing"))?;
-            staging_store.with_reader(|reader| {
-                let overlay = batch.canonical_objects();
-                restore_projection::write_files(reader, overlay, None, &entries, stage)
-            })
-        };
-        let mut write_file = |path: &str, output: &mut dyn std::io::Write| {
-            write_shared(&[path], &mut |_, content| content(&mut *output))
-        };
-        let mut end_staging = || staging_store.end();
-        let mut read_chunk = |_: &ChunkId| {
-            Err(StoreError::Corruption {
-                message: "unexpected Worktree chunk source".into(),
-            })
-        };
-        scm_v1::materialize::apply_checkout(
-            &self.checkout_target(),
-            &[],
-            &after,
-            &batch,
-            faults,
-            &mut scm_v1::materialize::CheckoutSources {
-                chunks: &[],
-                read_chunk: &mut read_chunk,
-                write_file: &mut write_file,
-                end_staging: Some(&mut end_staging),
-                write_file_shared: Some(&write_shared),
-                session: None,
-            },
-        )?;
+        self.materialize_projection(&[], &after, &batch, None, faults, None)?;
         lease.verify()?;
         Ok(())
     }

@@ -10,7 +10,7 @@ use layrs_store_local::scm_v1::checkout::{
     projection_tree_id, CheckoutProjectionContent, CheckoutProjectionEntry,
 };
 use layrs_store_local::scm_v1::materialize::{
-    apply_checkout, CheckoutSources, MaterializationFaults,
+    apply_checkout, CheckoutSources, FileSource, MaterializationFaults,
 };
 use layrs_store_local::scm_v1::NativeStoreOpen;
 
@@ -312,11 +312,10 @@ impl Reception<'_> {
         };
         let mut end_staging = || stored.end();
         let mut sources = CheckoutSources {
+            files: FileSource::Single(&mut write_file),
             chunks: &accepted.chunks,
             read_chunk: &mut |id| self.graph.read_chunk(id),
-            write_file: &mut write_file,
             end_staging: Some(&mut end_staging),
-            write_file_shared: None,
             session: None,
         };
         apply_checkout(
@@ -324,6 +323,7 @@ impl Reception<'_> {
             before,
             after,
             &accepted.batch,
+            None,
             faults,
             &mut sources,
         )?;

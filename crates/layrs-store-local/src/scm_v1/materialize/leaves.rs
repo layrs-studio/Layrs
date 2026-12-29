@@ -190,9 +190,33 @@ pub(super) fn remove_empty_folders(checkout: &PinnedDirectory, folders: BTreeSet
     }
 }
 
+/// Folders pinned at once, by path: each holds a handle open.
+pub(super) const PINNED_FOLDERS: usize = 64;
+
+/// The folder `directory` of the checkout, created if missing, kept in `pinned`
+/// for the next files. `full` is called with those of a full `pinned`, before
+/// their handles close.
+pub(super) fn pin_directory<'f, 'p>(
+    checkout: &PinnedDirectory,
+    directory: &'p str,
+    pinned: &'f mut BTreeMap<&'p str, PinnedDirectory>,
+    full: impl FnOnce(&BTreeMap<&'p str, PinnedDirectory>) -> io::Result<()>,
+) -> io::Result<&'f PinnedDirectory> {
+    if !pinned.contains_key(directory) {
+        if pinned.len() >= PINNED_FOLDERS {
+            full(pinned)?;
+            pinned.clear();
+        }
+        ensure_directory(checkout, directory, pinned)?;
+    }
+    let folder = &pinned[directory];
+    folder.verify_path_identity()?;
+    Ok(folder)
+}
+
 /// Pins `directory` (a checkout path, `""` at the root) and its ancestors
 /// in `pinned`, creating those that do not exist, without syncing any.
-pub(super) fn ensure_directory<'p>(
+fn ensure_directory<'p>(
     checkout: &PinnedDirectory,
     directory: &'p str,
     pinned: &mut BTreeMap<&'p str, PinnedDirectory>,
