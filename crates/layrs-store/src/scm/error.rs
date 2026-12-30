@@ -1,5 +1,5 @@
 use super::{EntityKind, StoreObjectKind, TransactionId};
-use layrs_core::scm::{OperationId, SpaceId};
+use layrs_core::scm::{OperationId, SpaceId, WorktreeId};
 use std::error::Error;
 use std::fmt;
 
@@ -84,6 +84,10 @@ pub enum StoreError {
     CasMismatch {
         target: String,
     },
+    /// Another command is writing the folder of the Worktree, or stopped while it did.
+    UnfinishedWrite {
+        worktree_id: WorktreeId,
+    },
     TransactionReplayMismatch {
         transaction_id: TransactionId,
     },
@@ -126,6 +130,7 @@ impl StoreError {
             Self::AdmissionRejected { .. } => "admission_rejected",
             Self::AdmissionBudgetExceeded { .. } => "admission_budget_exceeded",
             Self::CasMismatch { .. } => "cas_mismatch",
+            Self::UnfinishedWrite { .. } => "worktree_needs_repair",
             Self::TransactionReplayMismatch { .. } => "transaction_replay_mismatch",
             Self::Corruption { .. } => "corruption",
             Self::Backend { .. } => "backend_error",
@@ -220,6 +225,9 @@ impl fmt::Display for StoreError {
                     formatter,
                     "another command changed the project meanwhile ({target}): run this one again"
                 )
+            }
+            Self::UnfinishedWrite { worktree_id } => {
+                write!(formatter, "unfinished write to the folder of {worktree_id}")
             }
             Self::TransactionReplayMismatch { transaction_id } => write!(
                 formatter,

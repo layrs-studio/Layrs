@@ -3,15 +3,21 @@
 //! state of its own Worktree alone: unless that one has moved too, the batch is
 //! prepared again on the references as the others left them.
 use super::NativeScmRepository;
+use layrs_core::scm::OperationId;
 use layrs_store::scm::*;
 use std::collections::BTreeSet;
 
-/// `batch` on the references that `reader` sees. Refuses once the Worktree that
-/// it moves is not where the batch left it.
-pub(super) fn on_current_references(
-    batch: &WriteBatch,
+fn stale(target: &str) -> StoreError {
+    let target = target.into();
+    StoreError::CasMismatch { target }
+}
+
+/// The Operation from which `batch` moves its Worktree. Refuses once that one is
+/// elsewhere.
+pub(super) fn left_operation<'b>(
+    batch: &'b WriteBatch,
     reader: &impl ScmReader,
-) -> Result<WriteBatch> {
+) -> Result<&'b OperationId> {
     let own = batch
         .mutations()
         .iter()
@@ -19,9 +25,6 @@ pub(super) fn on_current_references(
             StoreMutation::WorktreeActiveOperation(own) => Some(own),
             _ => None,
         });
-    let stale = |target: &str| StoreError::CasMismatch {
-        target: target.into(),
-    };
     let own = own.ok_or_else(|| stale("a batch of no Worktree"))?;
     let left = own.expected_operation_id();
     if reader
@@ -31,6 +34,15 @@ pub(super) fn on_current_references(
     {
         return Err(stale(own.worktree_id().as_str()));
     }
+    Ok(left)
+}
+
+/// `batch` on the references that `reader` sees. Refuses as `left_operation` does.
+pub(super) fn on_current_references(
+    batch: &WriteBatch,
+    reader: &impl ScmReader,
+) -> Result<WriteBatch> {
+    let left = left_operation(batch, reader)?;
     let again = |mutation: &StoreMutation| {
         Ok(match mutation {
             StoreMutation::RepositoryView(change) => {

@@ -68,7 +68,10 @@ pub(super) fn check_ready(state: &WorktreeViewState) -> Result<()> {
     match state.status() {
         WorktreeStatus::Ready => Ok(()),
         WorktreeStatus::Conflicted => Err(NativeClientError::Refused(ON_A_CONFLICT.into())),
-        _ => Err(NativeClientError::NeedsRepair),
+        WorktreeStatus::Stale => Err(NativeClientError::Refused(
+            "this folder is still being made: if that stopped, `layrs room resume` ends it".into(),
+        )),
+        WorktreeStatus::NeedsRepair => Err(NativeClientError::NeedsRepair),
     }
 }
 

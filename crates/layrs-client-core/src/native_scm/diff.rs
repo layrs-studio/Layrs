@@ -58,16 +58,16 @@ impl NativeWorkspace {
 
     /// `trust_index: false` reads every file (ADR 0025 `--full`).
     pub fn working_diff_with(&self, trust_index: bool) -> Result<Vec<NativeFileChange>> {
-        match self.changed_folder(trust_index)? {
+        self.retry(|| match self.changed_folder(trust_index)? {
             Some(folder) => self.describe_changes(&folder),
             None => Ok(vec![]),
-        }
+        })
     }
 
     /// Whether the folder differs from its base, from the projection
     /// comparison alone (no diff text, no extra content read).
     pub(super) fn working_tree_changed(&self) -> Result<bool> {
-        Ok(self.changed_folder(true)?.is_some())
+        self.retry(|| Ok(self.changed_folder(true)?.is_some()))
     }
 
     /// Everything `layrs status` reports, reading the Store in one session

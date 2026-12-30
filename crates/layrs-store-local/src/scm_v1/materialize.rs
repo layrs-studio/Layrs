@@ -49,8 +49,8 @@ use leaves::{matches_content, set_executable, split};
 use paths::{ByPath, Change, left_folders};
 pub use recover::recover_checkout;
 pub use sources::{CheckoutSources, FileSource, SharedSource, StageContent, WriteContent};
-pub use store::await_writer;
-use store::{BoundStore, checkout_lock_name, lock_checkout};
+pub use store::is_interrupted;
+use store::{BoundStore, await_checkout, checkout_lock_name, lock_checkout};
 
 /// The Worktree whose checkout is written, in the very Store directories the
 /// caller saw.
@@ -134,8 +134,11 @@ pub fn apply_checkout(
             "an interrupted checkout write must be recovered first",
         ));
     }
-    let worktree = NativeScmReader::new(&session)
-        .and_then(|reader| reader.get_worktree(target.worktree_id))
+    let reader = NativeScmReader::new(&session).map_err(error)?;
+    // What another command wrote since the batch was prepared is no local change.
+    rebase::left_operation(batch, &reader).map_err(io::Error::other)?;
+    let worktree = reader
+        .get_worktree(target.worktree_id)
         .map_err(error)?
         .ok_or_else(|| error("missing Worktree"))?;
     let attempt = Attempt::next(&store, &session, target.worktree_id, batch)?;

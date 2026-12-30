@@ -267,10 +267,15 @@ fn a_command_waits_for_the_write_that_another_makes_to_its_folder() {
     let Fixture(root, workspace) = &Fixture::new();
     let first = workspace.last_step(workspace.worktree_id()).unwrap();
     type Command = fn(&NativeWorkspace, &StepId);
-    let commands: [(&str, Command); 7] = [
+    let commands: [(&str, Command); 9] = [
         ("status", |w, _| {
             let status = w.status_report(true).unwrap();
             assert_eq!((status.needs_repair, status.dirty), (false, Some(false)));
+        }),
+        ("diff", |w, _| assert!(w.working_diff().unwrap().is_empty())),
+        ("restore --preview", |w, first| {
+            let preview = w.preview_restore_step(first, None).unwrap();
+            assert!(preview.changes.is_empty());
         }),
         ("recover", |w, _| assert_eq!(w.recover().unwrap(), 0)),
         ("step", |w, _| {

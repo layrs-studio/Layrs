@@ -100,23 +100,30 @@ pub(super) fn lock_checkout(
 /// lasts minutes when the folder is very large.
 const WRITER_WAIT: Duration = Duration::from_secs(600);
 
-/// Waits for the end of the write that another process makes to the folder of
-/// `target`; answers whether there was one. The caller holds no session of the
-/// Store: that write needs it alone to end.
-pub fn await_writer(target: &CheckoutTarget<'_>) -> io::Result<bool> {
-    let store = BoundStore::pin(target)?;
+/// `lock_checkout`, once the write that another process makes to that folder has
+/// ended. The caller holds no session of the Store: that write needs it alone.
+pub(super) fn await_checkout(
+    metadata: &PinnedDirectory,
+    worktree: &WorktreeId,
+) -> io::Result<PinnedFile> {
     let started = Instant::now();
-    let mut waited = false;
     loop {
-        match lock_checkout(&store.metadata, target.worktree_id) {
+        match lock_checkout(metadata, worktree) {
             Err(failure)
                 if failure.kind() == io::ErrorKind::WouldBlock
                     && started.elapsed() < WRITER_WAIT =>
             {
-                waited = true;
                 std::thread::sleep(Duration::from_millis(10));
             }
-            lock => return lock.map(|_| waited),
+            lock => return lock,
         }
     }
+}
+
+/// Whether a write to the folder of `target` stopped part way. Waits as
+/// `await_checkout` does.
+pub fn is_interrupted(target: &CheckoutTarget<'_>) -> io::Result<bool> {
+    let store = BoundStore::pin(target)?;
+    let _checkout_lock = await_checkout(&store.metadata, target.worktree_id)?;
+    recovery_pending(&store.open()?, target.worktree_id)
 }

@@ -307,9 +307,10 @@ impl NativeWorkspace {
         room: &RoomRecord,
     ) -> Result<(NativeWorkspace, NativeStoreOpen, WorkspaceState)> {
         if room.is_gone() {
-            return Err(NativeClientError::Missing(
-                "Room at its path: its folder was moved, replaced or deleted (`room drop` with `--force` lets the Room go)",
-            ));
+            return Err(NativeClientError::Refused(format!(
+                "its folder was moved, replaced or deleted: put it back, or let the Room go with `layrs room drop {} --force`",
+                room.name
+            )));
         }
         let id = room.worktree_id.as_deref();
         let id = id.ok_or(NativeClientError::Missing("Worktree of the Room"))?;
@@ -623,7 +624,7 @@ impl NativeWorkspace {
     /// older version moved off its own Layer, refuses.
     pub fn room_step(&self, room: &RoomRecord, id: &WorktreeId) -> Result<StepId> {
         while materialize::recovery_pending(&*self.session_store()?, id)? {
-            if !self.await_writer_of(id)? {
+            if self.is_interrupted(id)? {
                 return Err(NativeClientError::NeedsRepair);
             }
         }

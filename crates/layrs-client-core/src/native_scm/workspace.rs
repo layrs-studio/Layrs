@@ -441,18 +441,12 @@ impl NativeWorkspace {
         self.working_tree_changed()
     }
 
-    /// Whether a write to this folder was interrupted. Waits for one that another
+    /// Whether a write to this folder stopped part way. Waits for one that another
     /// command makes.
     pub fn needs_repair(&self) -> Result<bool> {
-        loop {
-            if !scm_v1::materialize::recovery_pending(&*self.session_store()?, self.worktree_id())?
-            {
-                return Ok(false);
-            }
-            if !self.await_writer_of(self.worktree_id())? {
-                return Ok(true);
-            }
-        }
+        let id = self.worktree_id();
+        let is_pending = scm_v1::materialize::recovery_pending(&*self.session_store()?, id)?;
+        Ok(is_pending && self.is_interrupted(id)?)
     }
 
     /// Walks Operation ancestry, preserving concurrent parents up to the requested

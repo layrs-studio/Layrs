@@ -66,19 +66,15 @@ impl NativeWorkspace {
     /// Whether a command failed because of another one, whose write to this folder
     /// has then ended.
     pub(super) fn is_overtaken(&self, failure: &NativeClientError) -> Result<bool> {
-        Ok(is_stale(failure) || (is_being_written(failure) && self.await_writer()?))
+        Ok(is_stale(failure)
+            || (is_being_written(failure) && !self.is_interrupted(self.worktree_id())?))
     }
 
-    /// Waits for the end of the write that another command makes to this folder;
-    /// answers whether there was one.
-    fn await_writer(&self) -> Result<bool> {
-        self.await_writer_of(self.worktree_id())
-    }
-
-    /// `await_writer`, for the folder of the Worktree `id`.
-    pub(super) fn await_writer_of(&self, id: &WorktreeId) -> Result<bool> {
+    /// Whether a write to the folder of the Worktree `id` stopped part way. Waits
+    /// for one that another command makes.
+    pub(super) fn is_interrupted(&self, id: &WorktreeId) -> Result<bool> {
         self.release_session();
-        Ok(scm_v1::materialize::await_writer(
+        Ok(scm_v1::materialize::is_interrupted(
             &scm_v1::materialize::CheckoutTarget {
                 worktree_id: id,
                 ..self.checkout_target()
@@ -819,7 +815,8 @@ fn retry_if<T>(
 /// Whether another command was writing the folder, or stopped while it did.
 fn is_being_written(error: &NativeClientError) -> bool {
     match error {
-        NativeClientError::NeedsRepair => true,
+        NativeClientError::NeedsRepair
+        | NativeClientError::Store(StoreError::UnfinishedWrite { .. }) => true,
         NativeClientError::Filesystem(error) => error.kind() == std::io::ErrorKind::WouldBlock,
         _ => false,
     }
@@ -836,5 +833,67 @@ fn is_stale(error: &NativeClientError) -> bool {
             .and_then(|inner| inner.downcast_ref::<StoreError>())
             .is_some_and(|inner| matches!(inner, StoreError::CasMismatch { .. })),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use layrs_store_local::scm_v1::materialize::MaterializationPoint;
+    use std::{cell::Cell, sync::mpsc};
+
+    /// A write that tells when its journal is there, and stays there for a while.
+    struct Slow(mpsc::Sender<()>);
+    impl MaterializationFaults for Slow {
+        fn check(&self, point: MaterializationPoint) -> std::io::Result<()> {
+            if point == MaterializationPoint::AfterJournal {
+                self.0.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Ok(())
+        }
+        fn held_session(&self) -> bool {
+            false
+        }
+    }
+
+    /// Another command writes the folder between the preparation of a change and
+    /// its commit: the change waits, and is prepared again.
+    #[test]
+    fn a_change_that_another_write_overtakes_is_made_again() {
+        let root = std::env::temp_dir().join(format!("layrs-overtaken-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let workspace = NativeWorkspace::initialize(&root, "Overtaken").unwrap();
+        let file = root.join("file");
+        std::fs::write(&file, "one").unwrap();
+        workspace.capture().unwrap();
+        let step = base_step(&workspace.state().unwrap()).unwrap();
+        let side = workspace.create_layer("side").unwrap();
+        workspace.undo().unwrap();
+        std::fs::write(&file, "two").unwrap();
+        workspace.capture().unwrap();
+
+        let prepared = workspace.state().unwrap();
+        let (started, has_journal) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let writer = NativeWorkspace::open(&root).unwrap();
+                writer.restore_step_with_faults(&step, None, &Slow(started))
+            });
+            has_journal.recv().unwrap();
+            let is_first = Cell::new(true);
+            let add = |source: &WorkspaceState| {
+                let stamp = MutationStamp::fresh()?;
+                workspace.add_layer(source, side.id(), &step, vec![], "Show Layer again", stamp)
+            };
+            let added = workspace.retry(|| match is_first.replace(false) {
+                true => add(&prepared),
+                false => add(&workspace.state()?),
+            });
+            added.unwrap();
+        });
+        assert_eq!(std::fs::read(&file).unwrap(), b"one");
+        drop(workspace);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

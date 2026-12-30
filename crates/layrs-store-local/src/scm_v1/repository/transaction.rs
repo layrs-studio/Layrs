@@ -84,8 +84,8 @@ impl BatchTransaction<'_> {
                 None => false,
             };
             if !permitted {
-                return Err(StoreError::Backend {
-                    message: format!("worktree_needs_repair: unfinished checkout of {worktree}"),
+                return Err(StoreError::UnfinishedWrite {
+                    worktree_id: worktree.clone(),
                 });
             }
         }

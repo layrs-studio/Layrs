@@ -101,13 +101,17 @@ impl NativeWorkspace {
     }
 
     fn check_restore(&self, target: Target<'_>) -> Result<Checked> {
+        self.retry(|| self.check_restore_once(&target))
+    }
+
+    fn check_restore_once(&self, target: &Target<'_>) -> Result<Checked> {
         let base = self.client().capture_base(self.worktree_id())?;
         let state = self.state()?;
         let selection = match target {
             Target::Step(step, path) => {
                 let path = path.map(RepoPath::parse).transpose()?;
                 Selection {
-                    step: step.clone(),
+                    step: (*step).clone(),
                     scope: serde_json::json!({"step":step,"path":path}),
                     path,
                 }

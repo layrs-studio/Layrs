@@ -13,8 +13,7 @@ pub fn recover_checkout(
     faults: &dyn MaterializationFaults,
 ) -> io::Result<usize> {
     let store = BoundStore::pin(target)?;
-    await_writer(target)?;
-    let _checkout_lock = lock_checkout(&store.metadata, target.worktree_id)?;
+    let _checkout_lock = await_checkout(&store.metadata, target.worktree_id)?;
     let _ = attempt::discard_staged(&store, target.worktree_id);
     let Some((plan, lease)) = claim(&store, target.worktree_id, faults)? else {
         return Ok(0);
