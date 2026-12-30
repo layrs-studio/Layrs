@@ -6,7 +6,7 @@ use super::{
     projection::proposed_projection,
     references::{admitted_step, base_step, layer_heads},
     restore::Transition,
-    worktree_operations::{own_worktree, view_on_step},
+    worktree_operations::{own_worktree, view_on_step, ON_A_CONFLICT},
     *,
 };
 use layrs_core::scm::*;
@@ -64,8 +64,12 @@ fn reconciliation_error(error: impl std::fmt::Display) -> NativeClientError {
 }
 /// The active Layer and its only head, on which the Worktree stands.
 fn active_head(state: &WorkspaceState) -> Result<(LayerId, StepId)> {
+    let own = own_worktree(state)?;
+    if own.status() == WorktreeStatus::Conflicted {
+        return Err(NativeClientError::InvalidState(ON_A_CONFLICT));
+    }
     let base = base_step(state)?;
-    let layer = own_worktree(state)?
+    let layer = own
         .active_layer_id()
         .ok_or(NativeClientError::InvalidState(
             "rewrite requires an active Layer",

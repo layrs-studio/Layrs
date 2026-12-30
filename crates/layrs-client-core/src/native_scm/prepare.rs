@@ -1,4 +1,4 @@
-use super::worktree_operations::{capture_layer_heads, moved_view, Frontier};
+use super::worktree_operations::{capture_layer_heads, moved_view, Frontier, ON_A_CONFLICT};
 use super::{NativeClientError, PreparedSnapshot, Result};
 use layrs_core::scm::{
     CaptureReason, ChunkId, FileId, FileManifest, Layer, LayerHeadSet, LayerId, Metadata,
@@ -287,9 +287,7 @@ impl NativeClient {
             ));
         }
         let state = view
-            .worktrees()
-            .iter()
-            .find(|w| w.worktree_id() == worktree_id)
+            .worktree(worktree_id)
             .ok_or(NativeClientError::Missing("Worktree View state"))?;
         if state.status() != WorktreeStatus::Ready {
             return Err(NativeClientError::InvalidState(
@@ -448,22 +446,13 @@ fn captured_layer(
     worktree: &Worktree,
 ) -> Result<(LayerId, Step)> {
     let state = view
-        .worktrees()
-        .iter()
-        .find(|state| state.worktree_id() == worktree.id())
+        .worktree(worktree.id())
         .ok_or(NativeClientError::Missing("Worktree View state"))?;
-    match state.status() {
-        WorktreeStatus::Ready => {}
-        WorktreeStatus::Conflicted => {
-            return Err(NativeClientError::InvalidState(
-                "the folder stands on a conflict: resolve it, or undo, before a capture",
-            ))
-        }
-        _ => {
-            return Err(NativeClientError::InvalidState(
-                "capture requires a ready Worktree",
-            ))
-        }
+    if state.status() != WorktreeStatus::Ready {
+        return Err(NativeClientError::InvalidState(match state.status() {
+            WorktreeStatus::Conflicted => ON_A_CONFLICT,
+            _ => "capture requires a ready Worktree",
+        }));
     }
     let layer = state
         .active_layer_id()

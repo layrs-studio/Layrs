@@ -3,14 +3,14 @@
 use crate::{
     args::{Cli, RoomCommand, RoomLocationAction},
     error::{CliError, error},
-    render::Rendered,
+    render::{Rendered, quoted},
 };
 use layrs_client_core::native_scm::{
     NativeClientError, NativeWorkspace, RoomKind, RoomRecord, RoomsLocationSource, WorkspaceState,
     room_layer_name, set_user_rooms_location, user_rooms_location, user_rooms_location_file,
     virtual_room_origin,
 };
-use layrs_core::scm::{LayerId, StepId, WorktreeId};
+use layrs_core::scm::{LayerId, StepId, WorktreeId, WorktreeStatus};
 #[cfg(unix)]
 use layrs_store_local::empty_folder;
 use serde_json::{Value, json};
@@ -227,12 +227,17 @@ pub fn run(cli: &Cli, command: &RoomCommand) -> Result<Rendered, CliError> {
             let status = status(cli, &context.project, &mut room)?;
             Ok(Rendered {
                 human: format!(
-                    "Room {} ({}) on Layer {}\n{}\nStep {}",
+                    "Room {} ({}) on Layer {}\n{}\nStep {}{}",
                     room.name,
                     kind_text(room.kind),
                     room.layer_name,
                     room.path,
-                    status["stepId"].as_str().unwrap_or("?")
+                    status["stepId"].as_str().unwrap_or("?"),
+                    if status["conflicted"] == true {
+                        "\nUnresolved conflict: see `layrs weave conflicts` in the Room"
+                    } else {
+                        ""
+                    }
                 ),
                 data: json!({ "room": room, "status": status }),
             })
@@ -338,10 +343,8 @@ fn new(
     }
     let source_layer_id = state
         .view
-        .worktrees()
-        .iter()
-        .find(|worktree| worktree.worktree_id() == workspace.worktree_id())
-        .and_then(|worktree| worktree.active_layer_id())
+        .worktree(workspace.worktree_id())
+        .and_then(|own| own.active_layer_id())
         .map(|layer| layer.as_str().to_owned());
     let path = match dir {
         Some(dir) => std::path::absolute(dir).map_err(error)?,
@@ -429,10 +432,8 @@ fn own_base_step(workspace: &NativeWorkspace) -> Result<String, CliError> {
         .state()
         .map_err(error)?
         .view
-        .worktrees()
-        .iter()
-        .find(|worktree| worktree.worktree_id() == workspace.worktree_id())
-        .and_then(|worktree| worktree.base_step_id())
+        .worktree(workspace.worktree_id())
+        .and_then(|own| own.base_step_id())
         .map(|step| step.as_str().to_owned())
         .ok_or_else(|| CliError::runtime("folder has no base Step"))
 }
@@ -554,7 +555,11 @@ fn status(cli: &Cli, project: &NativeWorkspace, room: &mut RoomRecord) -> Result
             let (room_workspace, session, _) = project.open_room(room).map_err(error)?;
             drop(session);
             let dirty = room_workspace.is_dirty().map_err(error)?;
-            Ok(json!({ "stepId": own_base_step(&room_workspace)?, "dirty": dirty }))
+            let view = room_workspace.state().map_err(error)?.view;
+            let own = view.worktree(room_workspace.worktree_id());
+            let own = own.ok_or_else(|| CliError::runtime("the Room has no Worktree state"))?;
+            let conflicted = own.status() == WorktreeStatus::Conflicted;
+            Ok(json!({ "stepId": own.base_step_id(), "dirty": dirty, "conflicted": conflicted }))
         }
     }
 }
@@ -829,9 +834,10 @@ impl RoomMerge<'_> {
             .transpose()?;
         let human = if !conflicts.is_empty() {
             format!(
-                "Room {name} conflicts with {target} on {} path(s); nothing was merged. In the project folder, `layrs weave {} --target {target}` records the conflict to resolve.",
+                "Room {name} conflicts with {target} on {} path(s); nothing was merged. In the project folder, `layrs weave {} --target {}` records the conflict to resolve.",
                 conflicts.len(),
                 self.head,
+                quoted(target),
             )
         } else if dirty == Some(true) {
             format!(

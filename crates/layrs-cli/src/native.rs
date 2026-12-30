@@ -370,7 +370,8 @@ fn execute(
                 None => workspace.status_report(!*full),
             }
             .map_err(error)?;
-            json!({"dirty":report.dirty,"needsRepair":report.needs_repair,"state":report.state})
+            let conflicted = conflicts::stands_on_one(workspace, &report.state);
+            json!({"dirty":report.dirty,"needsRepair":report.needs_repair,"conflicted":conflicted,"state":report.state})
         }
         CliCommand::Step { full } => {
             let plan = match opening {
@@ -683,7 +684,7 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
             data["state"]["space"]["name"].as_str().unwrap_or("Project"),
             if data["needsRepair"] == true {
                 "Interrupted write: run layrs recover"
-            } else if conflicts::stands_on_one(&data["state"]) {
+            } else if data["conflicted"] == true {
                 "Unresolved conflict: see `layrs weave conflicts`"
             } else if data["dirty"] == true {
                 "Changes to capture"

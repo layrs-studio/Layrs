@@ -575,23 +575,25 @@ fn a_command_that_conflicts_says_so_and_where_to_see_it() {
         assert!(listed.contains(side["termId"].as_str().unwrap()));
     }
     assert!(said(&["status"]).contains("Unresolved conflict"));
+    assert_eq!(checkout.run(&["status"])["conflicted"], true);
     checkout.run(&["undo"]);
     assert!(said(&["status"]).contains("Working tree clean"));
 
     // The Layer that the conflict lands on need not be the active one.
-    checkout.run(&["layer", "create", "side"]);
+    checkout.run(&["layer", "create", "my side"]);
     fs::write(&file, lines("third")).unwrap();
     checkout.run(&["step"]);
-    checkout.run(&["layer", "use", "side"]);
+    checkout.run(&["layer", "use", "my side"]);
     fs::write(&file, lines("other")).unwrap();
     checkout.run(&["step"]);
-    let woven = said(&["weave", "side", "--target", "main"]);
+    checkout.run(&["layer", "use", "main"]);
+    let woven = said(&["weave", "main", "--target", "my side"]);
     assert!(
-        woven.contains("`layrs weave conflicts --layer main`"),
+        woven.contains("`layrs weave conflicts --layer \"my side\"`"),
         "{woven}"
     );
     assert_eq!(said(&["weave", "conflicts"]).trim(), "None.");
-    let listed = said(&["weave", "conflicts", "--layer", "main"]);
+    let listed = said(&["weave", "conflicts", "--layer", "my side"]);
     assert!(listed.starts_with("list.txt  "), "{listed}");
 }
 

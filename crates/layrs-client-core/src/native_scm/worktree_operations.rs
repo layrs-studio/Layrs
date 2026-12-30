@@ -63,12 +63,13 @@ impl<'s> Frontier<'s> {
     }
 }
 
+pub(super) const ON_A_CONFLICT: &str =
+    "the folder stands on a conflict: resolve it, or undo, first";
+
 /// The state in `source` of its own Worktree.
 pub(super) fn own_worktree(source: &WorkspaceState) -> Result<&WorktreeViewState> {
-    let mut worktrees = source.view.worktrees().iter();
-    worktrees
-        .find(|state| state.worktree_id() == source.worktree.id())
-        .ok_or(NativeClientError::Missing("Worktree state"))
+    let own = source.view.worktree(source.worktree.id());
+    own.ok_or(NativeClientError::Missing("Worktree state"))
 }
 
 /// Its state once it holds the files of `step`, whose root is `tree`.
