@@ -829,7 +829,7 @@ impl RoomMerge<'_> {
             .transpose()?;
         let human = if !conflicts.is_empty() {
             format!(
-                "Room {name} conflicts with {target} on {} path(s); nothing was merged. Resolve with `layrs weave {} --target {target}`.",
+                "Room {name} conflicts with {target} on {} path(s); nothing was merged. In the project folder, `layrs weave {} --target {target}` records the conflict to resolve.",
                 conflicts.len(),
                 self.head,
             )

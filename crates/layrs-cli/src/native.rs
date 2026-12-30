@@ -277,7 +277,7 @@ fn execute(
             term,
             against,
         } => conflicts::variant(workspace, layer, conflict, term, against.as_deref())?,
-        CliCommand::Conflicts => conflicts::list(workspace)?,
+        CliCommand::Conflicts { layer } => conflicts::list(workspace, layer.as_deref())?,
         CliCommand::OperationHistory {
             search,
             actor,
@@ -679,6 +679,8 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
             data["state"]["space"]["name"].as_str().unwrap_or("Project"),
             if data["needsRepair"] == true {
                 "Interrupted write: run layrs recover"
+            } else if conflicts::stands_on_one(&data["state"]) {
+                "Unresolved conflict: see `layrs weave conflicts`"
             } else if data["dirty"] == true {
                 "Changes to capture"
             } else {
@@ -694,7 +696,6 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
             data["stepId"].as_str().unwrap_or("")
         ),
         CliCommand::Layers => rows(data, "layers", "name", "layerId"),
-        CliCommand::ResolveBlock { .. } => blocks::render(data),
         CliCommand::Markers => rows(data, "markers", "name", "targetStepId"),
         CliCommand::Releases => rows(data, "releases", "version", "targetStepId"),
         CliCommand::Timeline { .. } => rows(data, "operations", "summary", "operationId"),

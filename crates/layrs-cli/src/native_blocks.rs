@@ -74,21 +74,3 @@ pub(super) fn execute(
         Ok(json!({"resolution":workspace.accept_conflict_resolution(&plan).map_err(error)?}))
     }
 }
-
-pub(super) fn render(data: &serde_json::Value) -> String {
-    if let Some(step) = data["expectedStep"].as_str() {
-        format!(
-            "Proposed Step: {step}\nRemaining conflicts: {}\nApply guards: --expected-operation {} --expected-step {step}",
-            data["conflicts"].as_array().map_or(0, Vec::len),
-            data["expectedOperation"].as_str().unwrap_or("")
-        )
-    } else {
-        format!(
-            "Resolution saved: {}\nRemaining conflicts: {}",
-            data["resolution"]["stepId"].as_str().unwrap_or(""),
-            data["resolution"]["conflictIds"]
-                .as_array()
-                .map_or(0, Vec::len)
-        )
-    }
-}

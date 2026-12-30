@@ -452,10 +452,18 @@ fn captured_layer(
         .iter()
         .find(|state| state.worktree_id() == worktree.id())
         .ok_or(NativeClientError::Missing("Worktree View state"))?;
-    if state.status() != WorktreeStatus::Ready {
-        return Err(NativeClientError::InvalidState(
-            "capture requires a ready Worktree",
-        ));
+    match state.status() {
+        WorktreeStatus::Ready => {}
+        WorktreeStatus::Conflicted => {
+            return Err(NativeClientError::InvalidState(
+                "the folder stands on a conflict: resolve it, or undo, before a capture",
+            ))
+        }
+        _ => {
+            return Err(NativeClientError::InvalidState(
+                "capture requires a ready Worktree",
+            ))
+        }
     }
     let layer = state
         .active_layer_id()

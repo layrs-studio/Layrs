@@ -217,8 +217,9 @@ fn execute(prepared: PreparedRequest) -> Result<Rendered, CliError> {
     if partial_publication {
         return present_partial_publication(data);
     }
-    if let Some(refusal) = refusal.filter(|_| data["receipt"]["status"] != "applied") {
-        return Err(CliError::runtime(refusal));
+    let receipt = &data["receipt"];
+    if let Some(refusal) = refusal.filter(|_| receipt["status"] != "applied") {
+        return Err(CliError::runtime(format!("{refusal}{}", reasons(receipt))));
     }
     if let Some((path, preview)) = output.zip(preview) {
         write_preview(&path, data.pointer(preview).unwrap_or(&Value::Null))?;
@@ -251,6 +252,16 @@ fn refusal(action: &Action) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// Why the server refused, a line each. Its words are quoted, and so escaped.
+fn reasons(receipt: &Value) -> String {
+    let rejections = receipt["rejections"].as_array().into_iter().flatten();
+    let reason = |rejection: &Value| {
+        let code = rejection["code"].as_str().unwrap_or("");
+        format!("\n{code}: {}", rejection["message"])
+    };
+    rejections.map(reason).collect()
 }
 
 /// A preview as the request file its `apply` command reads.
@@ -336,9 +347,10 @@ fn present_partial_publication(data: Value) -> Result<Rendered, CliError> {
         return Ok(Rendered { human, data });
     }
     if status != Some("applied") {
-        return Err(CliError::runtime(
-            "Partial publication refused; the durable receipt is retained. Receive current state and verify permissions before preparing another capture.",
-        ));
+        return Err(CliError::runtime(format!(
+            "Partial publication refused; the durable receipt is retained. Receive current state and verify permissions before preparing another capture.{}",
+            reasons(receipt)
+        )));
     }
     if data["pendingLocalAcceptance"] == true {
         return Err(CliError::runtime(

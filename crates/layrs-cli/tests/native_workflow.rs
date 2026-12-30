@@ -540,7 +540,7 @@ fn conflicts_are_recorded_and_resolved_beside_a_file_larger_than_64_mib() {
 }
 
 #[test]
-fn a_revert_that_conflicts_says_so_and_names_the_conflict() {
+fn a_command_that_conflicts_says_so_and_where_to_see_it() {
     let checkout = Checkout::new();
     let file = checkout.0.join("list.txt");
     let lines = |second: &str| {
@@ -574,6 +574,25 @@ fn a_revert_that_conflicts_says_so_and_names_the_conflict() {
     for side in conflict["document"]["sides"].as_array().unwrap() {
         assert!(listed.contains(side["termId"].as_str().unwrap()));
     }
+    assert!(said(&["status"]).contains("Unresolved conflict"));
+    checkout.run(&["undo"]);
+    assert!(said(&["status"]).contains("Working tree clean"));
+
+    // The Layer that the conflict lands on need not be the active one.
+    checkout.run(&["layer", "create", "side"]);
+    fs::write(&file, lines("third")).unwrap();
+    checkout.run(&["step"]);
+    checkout.run(&["layer", "use", "side"]);
+    fs::write(&file, lines("other")).unwrap();
+    checkout.run(&["step"]);
+    let woven = said(&["weave", "side", "--target", "main"]);
+    assert!(
+        woven.contains("`layrs weave conflicts --layer main`"),
+        "{woven}"
+    );
+    assert_eq!(said(&["weave", "conflicts"]).trim(), "None.");
+    let listed = said(&["weave", "conflicts", "--layer", "main"]);
+    assert!(listed.starts_with("list.txt  "), "{listed}");
 }
 
 #[test]

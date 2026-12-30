@@ -195,15 +195,13 @@ Commands:
   layrs layer use NAME_OR_ID
   layrs layer create NAME
   layrs weave SOURCE --target TARGET [--preview]
-  layrs weave status
-  layrs weave conflicts
+  layrs weave status | conflicts [--layer LAYER]
   layrs resolve-term CONFLICT_ID TERM_ID --layer LAYER [--preview]
   layrs resolve-file CONFLICT_ID FILE --layer LAYER [--executable] [--preview]
   layrs resolve-block CONFLICT BLOCK --layer LAYER --term TERM [--preview]
   layrs resolve-block CONFLICT BLOCK --layer LAYER --file FILE --sources TERM,... [--preview]
     Apply a prior preview with --expected-operation OP --expected-step STEP.
-  layrs conflict list
-  layrs conflict status
+  layrs conflict list | status [--layer LAYER]
 
 Remote commands handle HTTPS collaboration.
 Use resolve-term/resolve-file/resolve-block and undo with immutable conflict history.

@@ -194,7 +194,9 @@ pub enum CliCommand {
         target: String,
         preview: bool,
     },
-    Conflicts,
+    Conflicts {
+        layer: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -481,12 +483,17 @@ fn parse_conflict(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     args.remove(0);
 
     match subcommand.as_str() {
-        "list" | "status" => parse_no_extra(args, CliCommand::Conflicts),
+        "list" | "status" => parse_conflicts(args),
         "continue" | "abort" => Err(CliParseError::new(NO_CONFLICT_SESSION)),
         _ => Err(CliParseError::new(format!(
             "unknown conflict command `{subcommand}`; expected list or status"
         ))),
     }
+}
+
+fn parse_conflicts(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
+    let layer = take_string_option(&mut args, "--layer")?;
+    parse_no_extra(args, CliCommand::Conflicts { layer })
 }
 
 fn parse_weave(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
@@ -498,7 +505,7 @@ fn parse_weave(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     args.remove(0);
 
     match first.as_str() {
-        "status" | "conflicts" => parse_no_extra(args, CliCommand::Conflicts),
+        "status" | "conflicts" => parse_conflicts(args),
         "continue" | "abort" => Err(CliParseError::new(NO_CONFLICT_SESSION)),
         _ => {
             let preview = take_bool_flag(&mut args, "--preview")?;
