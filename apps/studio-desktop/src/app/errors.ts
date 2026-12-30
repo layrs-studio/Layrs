@@ -51,6 +51,11 @@ export function explainError(cause: unknown, context: ErrorContext = "local"): E
     );
   if (detail.includes("checkout has edits"))
     return make("Des modifications locales empêchent cette opération.", "Capturez-les ou terminez la fusion en cours, puis recommencez. Aucun fichier n’a été remplacé.");
+  if (detail.includes("edits beside its conflict"))
+    return make(
+      "Le dossier contient des modifications en plus du conflit.",
+      "Mettez-les de côté, ou annulez la dernière action : elles restent dans le dossier. Rien n’a été enregistré.",
+    );
   if (detail.includes("remote_transport_failed"))
     return make(
       publication ? "La publication n’a pas été confirmée." : "Le serveur n’a pas répondu.",

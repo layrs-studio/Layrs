@@ -177,7 +177,7 @@ fn block_preview_rejects_dirty_projection_and_stale_operation_without_capture() 
     fs::write(f.0.join("code.ts"), b"unrecorded exact bytes\0\xff").unwrap();
     assert!(matches!(
         w.accept_conflict_resolution(&first),
-        Err(NativeClientError::StaleCapture)
+        Err(NativeClientError::InvalidState(reason)) if reason.contains("has edits")
     ));
     assert_eq!(w.state().unwrap().operation.id(), &before);
     assert_eq!(
