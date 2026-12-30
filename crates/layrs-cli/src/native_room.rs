@@ -436,8 +436,8 @@ fn own_base_step(state: &WorkspaceState) -> Result<String, CliError> {
         .ok_or_else(|| CliError::runtime("folder has no base Step"))
 }
 
-/// The Step a Room's own Layer ends at: its last capture, once retired.
-/// `None` when others were merged into it since, and left it several.
+/// The Step a Room's own Layer ends at in the project. `None` when others were
+/// merged into it since, and left it several.
 fn layer_head(project: &NativeWorkspace, room: &RoomRecord) -> Result<Option<StepId>, CliError> {
     let view = project.state().map_err(error)?.view;
     let mut layers = view.layer_heads().iter();
@@ -446,6 +446,17 @@ fn layer_head(project: &NativeWorkspace, room: &RoomRecord) -> Result<Option<Ste
         [head] => Some(head.clone()),
         _ => None,
     }))
+}
+
+/// The Step that keeps the files of a Room whose drop retired it: the one
+/// merged, unless the drop moved its Layer to later work.
+fn kept_step(project: &NativeWorkspace, room: &RoomRecord) -> Result<Option<StepId>, CliError> {
+    let head = layer_head(project, room)?;
+    let moved = head.as_ref().map(|head| head.as_str()) != Some(&room.base_step_id);
+    match &room.merged_step_id {
+        Some(merged) if !moved => StepId::parse(merged.clone()).map(Some).map_err(error),
+        _ => Ok(head),
+    }
 }
 
 /// Sends a command to a virtual Room's VFS host, starting the host first
@@ -916,7 +927,11 @@ fn drop_room(
     if !discard_ignored {
         refuse_ignored(&room, &outside, &room.path)?;
     }
-    let kept = keep_on_layer(project, &room, &head)?;
+    let kept = if settled {
+        "nothing was left to merge".into()
+    } else {
+        keep_on_layer(project, &room, &head)?
+    };
     let purging = match room.kind {
         #[cfg(windows)]
         RoomKind::Virtual => drop_virtual_folder(cli, project, &mut room)?,
@@ -934,41 +949,38 @@ fn drop_room(
             room.name, room.name
         ))
     })?;
-    let place = if kept.is_some() { "on" } else { "not on" };
-    let files = if kept == Some(true) {
-        "; project files updated"
-    } else {
-        ""
-    };
     Ok(Rendered {
-        human: format!(
-            "Room {} dropped; its last Step is {head}, {place} Layer {}{files}",
-            room.name, room.layer_name
-        ),
-        data: json!({ "room": room, "dropped": true, "stepId": head, "onLayer": kept.is_some(), "unmergedKept": !settled, "purging": purging }),
+        human: format!("Room {} dropped; {kept}", room.name),
+        data: json!({ "room": room, "dropped": true, "stepId": head, "unmergedKept": !settled, "purging": purging }),
     })
 }
 
-/// Moves the Room's Layer to its last Step in the project, which saw that Layer
-/// only as the Room began: with its folder gone, nothing else leads there.
-/// Answers whether the project's files moved with it, `None` when that Step is
-/// on another line than the Layer.
+/// Moves the Room's Layer in the project, which saw it only as the Room began,
+/// to `head`, the Room's last Step: with the folder gone, nothing else leads
+/// there. Answers where that Step is.
 fn keep_on_layer(
     project: &NativeWorkspace,
     room: &RoomRecord,
     head: &str,
-) -> Result<Option<bool>, CliError> {
-    let layer = LayerId::parse(room.layer_id.clone()).map_err(error)?;
-    let head = StepId::parse(head).map_err(error)?;
-    if project.layer_contains_step(&layer, &head).map_err(error)? {
-        return Ok(Some(false));
+) -> Result<String, CliError> {
+    let (layer, name) = (&room.layer_id, &room.layer_name);
+    let layer = LayerId::parse(layer.clone()).map_err(error)?;
+    let step = StepId::parse(head).map_err(error)?;
+    let on_layer = format!("its last Step is {head}, on Layer {name}");
+    if project.layer_contains_step(&layer, &step).map_err(error)? {
+        return Ok(on_layer);
     }
-    let Some(seen) = layer_head(project, room)? else {
-        return Ok(None);
+    let moved = match layer_head(project, room)? {
+        Some(seen) => project.fast_forward_layer(&layer, &seen, &step),
+        None => Err(NativeClientError::NeedsIntegration),
     };
-    match project.fast_forward_layer(&layer, &seen, &head) {
-        Ok(materialized) => Ok(Some(materialized)),
-        Err(NativeClientError::NeedsIntegration) => Ok(None),
+    match moved {
+        Ok(false) => Ok(on_layer),
+        Ok(true) => Ok(on_layer + "; project files updated"),
+        // The Room worked on another line than its own Layer.
+        Err(NativeClientError::NeedsIntegration) => {
+            Ok(format!("its last Step is {head}, not on Layer {name}"))
+        }
         Err(e) => Err(error(e)),
     }
 }
@@ -1000,7 +1012,7 @@ fn finish_interrupted_drop(
     // again, as a program at work in it goes on there, then deleted, then the
     // record, once the retirement is durable (its first sync may have failed).
     if let Some((aside, identity)) = &aside {
-        let head = layer_head(project, room)?.ok_or_else(|| {
+        let head = kept_step(project, room)?.ok_or_else(|| {
             CliError::runtime(format!(
                 "Layer {} has no single head to check the folder of the dropped Room {} against. Move what you keep out of {folder}, delete that folder, then drop the Room again.",
                 room.layer_name,
@@ -1018,10 +1030,7 @@ fn finish_interrupted_drop(
     forget_worktree_caches(project, room);
     project.forget_room(room).map_err(error)?;
     Ok(Some(Rendered {
-        human: format!(
-            "Room {} dropped (an interrupted drop finished); its Steps stay on Layer {}",
-            room.name, room.layer_name
-        ),
+        human: format!("Room {} dropped (an interrupted drop finished)", room.name),
         data: json!({ "room": room, "dropped": true, "resumed": true, "purging": purging }),
     }))
 }

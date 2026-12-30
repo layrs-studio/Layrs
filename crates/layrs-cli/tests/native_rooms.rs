@@ -633,9 +633,11 @@ fn an_interrupted_room_drop_finishes_again() {
     assert!(!aside.exists() && !room.exists());
     assert_eq!(listed(), 0);
 
-    // Stopped once the Worktree was retired, its folder still set aside:
-    // that very folder is deleted, then the record.
+    // Stopped once the Worktree was retired, its folder still set aside, its
+    // work merged: that very folder is deleted, then the record.
     let room = new();
+    fs::write(room.join("merged.txt"), b"merged").unwrap();
+    run(&project, &["room", "merge", "agent", "--capture"], true);
     let worktree = run(&project, &["room", "list"], true)["rooms"][0]["worktreeId"]
         .as_str()
         .unwrap()
