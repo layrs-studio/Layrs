@@ -319,15 +319,14 @@ pub fn undo_stopped_moves<E: From<io::Error>>(
     // Listed again: the write that had just left a folder may have ended.
     let left = unjournaled(session, &backups, target.worktree_id)?;
     let stopped = stopped(&backups, &left)?;
-    if stopped.is_empty() {
-        return Ok(());
+    if !stopped.is_empty() {
+        let worktree = NativeScmReader::new(session)
+            .and_then(|reader| reader.get_worktree(target.worktree_id))
+            .map_err(error)?
+            .ok_or_else(|| error("missing Worktree"))?;
+        let checkout = open_checkout(worktree.checkout_root(), worktree.filesystem_identity())?;
+        put_originals_back(&stopped, &before()?, &checkout)?;
     }
-    let worktree = NativeScmReader::new(session)
-        .and_then(|reader| reader.get_worktree(target.worktree_id))
-        .map_err(error)?
-        .ok_or_else(|| error("missing Worktree"))?;
-    let checkout = open_checkout(worktree.checkout_root(), worktree.filesystem_identity())?;
-    put_originals_back(&stopped, &before()?, &checkout)?;
     drop(stopped);
     for name in &left {
         sweep(&store, &backups, name);
