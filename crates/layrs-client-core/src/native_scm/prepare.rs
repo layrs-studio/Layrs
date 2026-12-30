@@ -271,6 +271,21 @@ impl NativeClient {
         if layrs_store_local::scm_v1::materialize::recovery_pending(store, worktree_id)? {
             return Err(NativeClientError::NeedsRepair);
         }
+        let state = Self::worktree_state_with(store, worktree_id)?;
+        if state.status() != WorktreeStatus::Ready {
+            return Err(NativeClientError::InvalidState(
+                "the Room is not ready: finish or resolve it first",
+            ));
+        }
+        let step = state.base_step_id().cloned();
+        step.ok_or(NativeClientError::Missing("base Step"))
+    }
+
+    /// What the active Operation of `worktree_id` records of it.
+    pub(super) fn worktree_state_with(
+        store: &layrs_store_local::scm_v1::NativeStoreOpen,
+        worktree_id: &WorktreeId,
+    ) -> Result<WorktreeViewState> {
         let reader = NativeScmReader::new(store)?;
         let worktree = reader
             .get_worktree(worktree_id)?
@@ -286,18 +301,9 @@ impl NativeClient {
                 "the Room's Operation or View belongs to another Space",
             ));
         }
-        let state = view
-            .worktree(worktree_id)
-            .ok_or(NativeClientError::Missing("Worktree View state"))?;
-        if state.status() != WorktreeStatus::Ready {
-            return Err(NativeClientError::InvalidState(
-                "the Room is not ready: finish or resolve it first",
-            ));
-        }
-        state
-            .base_step_id()
+        view.worktree(worktree_id)
             .cloned()
-            .ok_or(NativeClientError::Missing("base Step"))
+            .ok_or(NativeClientError::Missing("Worktree View state"))
     }
 
     /// `capture_base` on an already open Store.

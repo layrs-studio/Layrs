@@ -357,6 +357,15 @@ impl NativeWorkspace {
         Ok(lost)
     }
 
+    /// The last Step of the Worktree `id`, which may be retired, not ready, or
+    /// without its folder.
+    pub fn last_step(&self, id: &str) -> Result<layrs_core::scm::StepId> {
+        let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;
+        let state = super::NativeClient::worktree_state_with(&*self.session_store()?, &id)?;
+        let step = state.base_step_id().cloned();
+        step.ok_or(NativeClientError::Missing("base Step"))
+    }
+
     /// Whether the Worktree `id` was retired (its Room dropped).
     pub fn worktree_retired(&self, id: &str) -> Result<bool> {
         let store = self.open_store()?;

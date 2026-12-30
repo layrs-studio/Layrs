@@ -272,18 +272,7 @@ impl ScmReader for NativeScmReader<'_> {
         if ancestor == descendant {
             return Ok(false);
         }
-        let descendant = match self.get_step(descendant)? {
-            Some(value) => value,
-            // A writer's reader cannot tell a Step it cannot read from one
-            // that is not there: never "not an ancestor" from it.
-            None if self.positive => {
-                return Err(corruption(format!(
-                    "Step DAG references Step {descendant} that cannot be read"
-                )));
-            }
-            None => return Ok(false),
-        };
-        self.steps_reach(descendant.parent_step_ids().iter().cloned(), ancestor)
+        self.is_held(ancestor, [descendant])
     }
 
     fn operation_reaches_step(&self, operation_id: &OperationId, step_id: &StepId) -> Result<bool> {

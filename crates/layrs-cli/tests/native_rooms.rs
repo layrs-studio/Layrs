@@ -112,10 +112,38 @@ fn physical_room_new_step_merge_drop_and_recreate() {
     run(&project, &["room", "merge", "agent-a", "--capture"], true);
     run(&project, &["undo"], true);
     let refused = run(&project, &["room", "drop", "agent-a"], false);
-    assert!(refused["message"].as_str().unwrap().contains("not merged"));
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("no Layer holds its work now"), "{message}");
     let dropped = run(&project, &["room", "drop", "agent-a", "--force"], true);
     assert_eq!(dropped["unmergedKept"], true);
     let woven = ["weave", "room/agent-a-2", "--target", "main"];
+    run(&project, &woven, true);
+    assert_eq!(fs::read(project.join("later.txt")).unwrap(), b"later\n");
+}
+
+/// The project may go back to before the Room, and the Room's folder may be
+/// deleted by hand: a drop still leaves its last Step on its Layer.
+#[test]
+fn a_room_without_its_layer_nor_its_folder_drops() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let room = fixture.room_dir("agent");
+    let new = ["room", "new", "agent", "--physical", "--dir", &room];
+    run(&project, &new, true);
+    let first = run(Path::new(&room), &["undo"], false);
+    let message = first["message"].as_str().unwrap();
+    assert!(message.contains("no earlier Operation"), "{message}");
+    fs::write(Path::new(&room).join("later.txt"), b"later\n").unwrap();
+    let step = run(&project, &["room", "step", "agent"], true)["step"]["stepId"].clone();
+    run(&project, &["undo"], true);
+    fs::remove_dir_all(&room).unwrap();
+
+    let refused = run(&project, &["room", "drop", "agent"], false);
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("no longer at"), "{message}");
+    let dropped = run(&project, &["room", "drop", "agent", "--force"], true);
+    assert_eq!(dropped["stepId"], step);
+    let woven = ["weave", "room/agent", "--target", "main"];
     run(&project, &woven, true);
     assert_eq!(fs::read(project.join("later.txt")).unwrap(), b"later\n");
 }

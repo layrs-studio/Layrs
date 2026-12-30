@@ -1,7 +1,7 @@
 use super::Result;
 use super::{
     prepare,
-    references::{admitted_step, base_step, holds_step, layer_heads},
+    references::{admitted_step, base_step, layer_heads},
     worktree_operations::{
         moved_heads, next_view, own_worktree, ready_on, view_on_step, Frontier, EDITS_ON_A_CONFLICT,
     },
@@ -240,7 +240,37 @@ impl NativeWorkspace {
         let store = self.session_store()?;
         let state = self.state_with(&store)?;
         let reader = NativeScmReader::new(&store)?;
-        holds_step(&reader, layer_heads(&state, layer)?, step)
+        Ok(reader.is_held(step, layer_heads(&state, layer)?)?)
+    }
+
+    /// Whether some Layer holds `step`.
+    pub fn is_on_a_layer(&self, step: &StepId) -> Result<bool> {
+        let store = self.session_store()?;
+        let state = self.state_with(&store)?;
+        let layers = state.view.layer_heads().iter();
+        let heads = layers.flat_map(LayerHeadSet::step_ids);
+        Ok(NativeScmReader::new(&store)?.is_held(step, heads)?)
+    }
+
+    /// Shows `layer` again, on `step`: this folder went back to before it had
+    /// that Layer.
+    pub fn show_layer(&self, layer: &LayerId, step: &StepId) -> Result<()> {
+        retry_stale(|| {
+            let source = self.state()?;
+            let mut heads = source.view.layer_heads().to_vec();
+            heads.push(LayerHeadSet::new(layer.clone(), vec![step.clone()])?);
+            let next = next_view(&source, heads, own_worktree(&source)?.clone())?;
+            let change = self.client().prepare_metadata_change(
+                &source,
+                next,
+                vec![],
+                OperationKind::MoveLayerHeads,
+                "Show Layer again",
+                MutationStamp::fresh()?,
+            )?;
+            self.client().accept(&change)?;
+            Ok(())
+        })
     }
 
     fn fast_forward_layer_once(

@@ -18,7 +18,8 @@ Commands:
     Merge the Room's last captured Step into the Layer it came from, or LAYER;
     --capture captures its files first.
   layrs room drop [NAME] [--force] [--full] [--discard-ignored]
-    Capture the Room, then delete its folder; its Layer and history stay.
+    Capture the Room, then delete its folder; its history stays. --force drops
+    a Room whose work is not merged, or whose folder is gone.
   layrs room location [set DIR | reset] [--global]
     Show or choose where new Rooms go: --dir wins, then this project's choice,
     then your choice for every project (--global, one subfolder per project),

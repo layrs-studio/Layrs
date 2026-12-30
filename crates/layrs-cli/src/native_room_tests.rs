@@ -35,7 +35,7 @@ fn a_drop_refuses_what_changed_since_its_capture() {
     fs::write(folder.join("a.txt"), b"two").unwrap();
     fs::write(folder.join("new.txt"), b"new").unwrap();
     for discard_ignored in [false, true] {
-        let identity = identity.as_deref().unwrap();
+        let identity = identity.as_deref();
         let refused = drop_physical_folder(&project, &room, identity, &head, discard_ignored);
         let message = refused.unwrap_err().message;
         assert!(
@@ -50,7 +50,7 @@ fn a_drop_refuses_what_changed_since_its_capture() {
     // here the record names the project's own folder.
     let (head, identity, _) = capture_before_drop(&cli, &project, &mut room, false).unwrap();
     room.worktree_id = Some(project.worktree_id().as_str().to_owned());
-    let refused = drop_physical_folder(&project, &room, &identity.unwrap(), &head, false);
+    let refused = drop_physical_folder(&project, &room, identity.as_deref(), &head, false);
     let message = refused.unwrap_err().message;
     assert!(message.contains("cannot retire"), "{message}");
     assert_eq!(fs::read(folder.join("a.txt")).unwrap(), b"two");

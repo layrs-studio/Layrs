@@ -63,7 +63,9 @@ particulier une par agent :
   fichier y reste.
 - `room drop` refuse une Room dont des changements ne sont ni capturés ni
   fusionnés, sauf `--force` qui capture d'abord : rien de ce que la capture
-  voit n'est effacé sans avoir été conservé dans le Store. Une réécriture qui
+  voit n'est effacé sans avoir été conservé dans le Store. La réponse donne le
+  dernier Step, et le Layer de la Room y mène. Si le dossier a été supprimé à
+  la main, `--force` ferme la Room sur son dernier Step capturé. Une réécriture qui
   garde exactement taille et dates n'est vue, comme dans git, que par
   `room drop --full` (voir « Garde-fous » et « Limites assumées »).
   `--full` ne change que la vérification du contenu capturé : il ne lève

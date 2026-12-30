@@ -29,6 +29,28 @@ impl NativeScmReader<'_> {
         })
     }
 
+    /// Whether `step` is one of `heads` or an ancestor of one. A head that is
+    /// not here holds nothing.
+    pub fn is_held<'h>(
+        &self,
+        step: &StepId,
+        heads: impl IntoIterator<Item = &'h StepId>,
+    ) -> Result<bool> {
+        let mut known = Vec::new();
+        for head in heads {
+            if self.get_step(head)?.is_some() {
+                known.push(head.clone());
+            } else if self.positive {
+                // A writer's reader cannot tell a Step it cannot read from one
+                // that is not there: never "not held" from it.
+                return Err(corruption(format!(
+                    "Step DAG references Step {head} that cannot be read"
+                )));
+            }
+        }
+        self.steps_reach(known, step)
+    }
+
     /// Whether `target` is one of `steps` or an ancestor of one, the nearest
     /// looked at first.
     pub(super) fn steps_reach(

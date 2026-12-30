@@ -1,6 +1,6 @@
 //! Shared immutable preparation and exact durable receipt completion.
 use super::*;
-use crate::native_scm::{references::holds_step, worktree_operations::own_worktree};
+use crate::native_scm::worktree_operations::own_worktree;
 impl NativeRemote {
     /// Publishes the captured state, moving references by `mode`, or the pending
     /// request of an earlier attempt.
@@ -335,7 +335,7 @@ fn includes(
     earlier: &LayerHeadSet,
 ) -> RemoteResult<bool> {
     for head in earlier.step_ids() {
-        if !holds_step(reader, later.step_ids(), head)? {
+        if !reader.is_held(head, later.step_ids())? {
             return Ok(false);
         }
     }

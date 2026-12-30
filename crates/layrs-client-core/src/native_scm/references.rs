@@ -1,6 +1,6 @@
 use super::{
     prepare,
-    worktree_operations::{own_worktree, Frontier},
+    worktree_operations::{next_view, own_worktree, Frontier},
     MutationStamp, NativeClient, NativeClientError, NativeWorkspace, PreparedMutation, Result,
     WorkspaceState,
 };
@@ -99,13 +99,7 @@ impl NativeWorkspace {
             layer.id().clone(),
             vec![base_step(&source)?],
         )?);
-        let next = RepositoryView::new(
-            source.space.id().clone(),
-            heads,
-            source.view.marker_ids().to_vec(),
-            source.view.release_ids().to_vec(),
-            source.view.worktrees().to_vec(),
-        )?;
+        let next = next_view(&source, heads, own_worktree(&source)?.clone())?;
         let change = self.client().prepare_metadata_change(
             &source,
             next,
@@ -332,20 +326,6 @@ pub(super) fn layer_heads<'s>(state: &'s WorkspaceState, layer: &LayerId) -> Res
     Ok(heads
         .ok_or(NativeClientError::Missing("Layer heads"))?
         .step_ids())
-}
-
-/// Whether one of `heads` is `step` or descends from it.
-pub(super) fn holds_step(
-    reader: &NativeScmReader<'_>,
-    heads: &[StepId],
-    step: &StepId,
-) -> Result<bool> {
-    for head in heads {
-        if head == step || reader.is_step_ancestor(step, head)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 pub(super) fn base_step(source: &WorkspaceState) -> Result<StepId> {
