@@ -52,9 +52,9 @@ try {
   cli("layer", "use", "main");
   writeFileSync(join(work, "story.txt"), "alpha\nmiddle\nchanged omega\n");
   cli("step");
-  const preview=cli("weave", "topic", "--target", "main", "--preview");
+  const preview=cli("weave", "topic", "--into", "main", "--preview");
   assert.deepEqual(preview.conflicts,[]);
-  cli("weave", "topic", "--target", "main");
+  cli("weave", "topic", "--into", "main");
   assert.equal(readFileSync(join(work,"story.txt"),"utf8"),"changed alpha\nmiddle\nchanged omega\n");
   assert.equal(cli("status").dirty, false);
   console.log(JSON.stringify({ target: manifest.target, profile: manifest.profile, packageManifestSha256: createHash("sha256").update(readFileSync(join(directory, "manifest.json"))).digest("hex"), passed: ["verify", "init", "capture-binary", "restore", "undo", "weave-preview", "supervised-weave", "clean-status"] }));

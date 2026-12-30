@@ -96,8 +96,8 @@ Pour un Step à plusieurs parents, replay/revert exige `--mainline STEP_PARENT`.
 ## Fusion et résolution
 
 ```text
-layrs weave essai --target main --preview
-layrs weave essai --target main
+layrs weave essai --preview
+layrs weave essai
 layrs weave conflicts --json
 layrs resolve-term CONFLICT_ID TERM_ID --layer main --preview
 layrs resolve-term CONFLICT_ID TERM_ID --layer main
@@ -105,9 +105,11 @@ layrs resolve-file CONFLICT_ID CHEMIN_DU_FICHIER_FINAL --layer main --preview
 layrs resolve-file CONFLICT_ID CHEMIN_DU_FICHIER_FINAL --layer main
 ```
 
+`layrs weave essai` apporte le Layer `essai` dans celui de ce dossier ; `--into LAYER` en choisit un autre. Lancé dans une Room, `layrs weave` fusionne la Room dans son parent. Un conflit donne le code de sortie 3 : voir l'[ADR 0025](decisions/0025-rooms.md).
+
 Le résultat contient les deux ascendances et un reçu Weave atomique. Les conflits restent des objets avec leurs variantes identifiées ; choisissez le `termId` d'un élément `document.sides` du conflit affiché. La résolution crée un descendant et conserve le conflit original dans l'histoire. Une résolution partielle conserve les fichiers de la projection précédente ; la résolution complète installe les fichiers résultants. Desktop expose le même aperçu et le choix des variantes. Une fusion sémantique exécutée sans sandbox complète n'est pas acceptée.
 
-Les aperçus de fusion et de réécriture sont sans écriture. Si le checkout contient des modifications, faites `layrs step` avant de demander l'aperçu. L'application d'un aperçu Desktop devenu périmé est refusée sans capturer de nouvel état.
+Les aperçus de fusion et de réécriture sont sans écriture. Si le checkout contient des modifications, faites `layrs step` avant de demander l'aperçu d'une réécriture, ou celui d'une fusion dans Desktop. L'application d'un aperçu Desktop devenu périmé est refusée sans capturer de nouvel état.
 
 Desktop peut lire le texte d'une variante (UTF-8, sans NUL, au plus 1 MiB), le copier dans un brouillon et prévisualiser un contenu final manuel. Les brouillons restent dans l'écran, séparés du conflit immuable. `resolve-file` accepte les octets exacts d'un fichier texte ou binaire, jusqu'à 64 MiB et dans les budgets globaux de résolution. Enregistrez ce fichier hors du checkout conflictuel pour garder sa projection intacte ; l'application refuse les modifications concurrentes. Un remplacement vide crée un fichier vide ; la suppression se choisit via une variante absente. `--executable` s'applique aux plateformes Unix capables de matérialiser ce mode.
 

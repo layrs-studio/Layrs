@@ -17,6 +17,9 @@ impl Checkout {
     fn run(&self, args: &[&str]) -> Value {
         self.run_env(args, &[])
     }
+    fn conflicted(&self, args: &[&str]) -> Value {
+        conflicted(&mut layrs(&self.0, args))
+    }
     fn run_env(&self, args: &[&str], environment: &[(&str, &str)]) -> Value {
         let mut command = layrs(&self.0, args);
         outcome(command.envs(environment.iter().copied()), true)
@@ -45,7 +48,7 @@ fn cli_configured_wasm_merges_independent_edits_and_rejects_a_wrong_pin() {
     let before = checkout.run(&["status"]);
     let refused = Command::new(env!("CARGO_BIN_EXE_layrs"))
         .current_dir(&checkout.0)
-        .args(["weave", "topic", "--target", "main"])
+        .args(["weave", "topic", "--into", "main"])
         .env("LAYRS_LENS_WORKER", &worker)
         .env(
             "LAYRS_LENS_WORKER_SHA256",
@@ -56,7 +59,7 @@ fn cli_configured_wasm_merges_independent_edits_and_rejects_a_wrong_pin() {
     assert!(!refused.status.success());
     assert_eq!(before, checkout.run(&["status"]));
     let merged = checkout.run_env(
-        &["weave", "topic", "--target", "main"],
+        &["weave", "topic", "--into", "main"],
         &[
             ("LAYRS_LENS_WORKER", worker.to_str().unwrap()),
             ("LAYRS_LENS_WORKER_SHA256", &digest),
@@ -89,12 +92,11 @@ fn cli_resolve_block_guards_preview_and_preserves_manual_fragment_across_command
         });
     let digest =
         layrs_lens_sdk::sha256_digest(&fs::read(&worker).expect("build layrs-lens-worker first"));
-    checkout.run_env(
-        &["weave", "topic", "--target", "main"],
-        &[
-            ("LAYRS_LENS_WORKER", worker.to_str().unwrap()),
-            ("LAYRS_LENS_WORKER_SHA256", &digest),
-        ],
+    let mut weave = layrs(&checkout.0, &["weave", "topic", "--into", "main"]);
+    conflicted(
+        weave
+            .env("LAYRS_LENS_WORKER", &worker)
+            .env("LAYRS_LENS_WORKER_SHA256", &digest),
     );
     let docs = checkout.run(&["weave", "conflicts"]);
     let doc = &docs["conflicts"][0]["document"];
@@ -339,19 +341,26 @@ fn a_preview_or_a_refused_command_leaves_pending_edits_uncaptured() {
     checkout.run(&["layer", "create", "topic"]);
     fs::write(checkout.0.join("a"), "pending edit").unwrap();
     let before = checkout.run(&["status"]);
+    let unchanged = || {
+        assert_eq!(checkout.run(&["status"]), before);
+        assert_eq!(
+            fs::read_to_string(checkout.0.join("a")).unwrap(),
+            "pending edit"
+        );
+    };
+    let woven = checkout.run(&["weave", "topic", "--into", "main", "--preview"]);
+    assert_eq!(woven["merged"], false);
+    unchanged();
     let (preview, missing) = ("read-only preview", "missing");
+    let unnamed = "No Room or Layer is named other";
     let unknown = "operation:00000000-0000-0000-0000-000000000000";
     for (args, why) in [
-        (
-            vec!["weave", "topic", "--target", "main", "--preview"],
-            preview,
-        ),
         (vec!["replay", "@marker:base", "--preview"], preview),
         (vec!["revert", "@marker:base", "--preview"], preview),
         (vec!["squash", "@marker:base", "--preview"], preview),
         (vec!["layer", "use", "other"], missing),
-        (vec!["weave", "other", "--target", "main"], missing),
-        (vec!["weave", "topic", "--target", "other"], missing),
+        (vec!["weave", "other", "--into", "main"], unnamed),
+        (vec!["weave", "topic", "--into", "other"], unnamed),
         (vec!["redo", unknown], missing),
         (vec!["restore-view", unknown], missing),
     ] {
@@ -362,11 +371,7 @@ fn a_preview_or_a_refused_command_leaves_pending_edits_uncaptured() {
             .unwrap();
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains(why));
-        assert_eq!(checkout.run(&["status"]), before);
-        assert_eq!(
-            fs::read_to_string(checkout.0.join("a")).unwrap(),
-            "pending edit"
-        );
+        unchanged();
     }
 }
 
@@ -385,9 +390,9 @@ fn cli_weave_conflict_resolution_and_history_keep_both_parents() {
         .unwrap()
         .to_owned();
     checkout.run(&["layer", "use", "main"]);
-    let preview = checkout.run(&["weave", "topic", "--target", "main", "--preview"]);
+    let preview = checkout.conflicted(&["weave", "topic", "--into", "main", "--preview"]);
     assert_eq!(preview["conflicts"].as_array().unwrap().len(), 1);
-    let accepted = checkout.run(&["weave", "topic", "--target", "main"]);
+    let accepted = checkout.conflicted(&["weave", "topic", "--into", "main"]);
     assert_eq!(accepted["weave"]["materialized"], false);
     assert_eq!(fs::read(checkout.0.join("hello")).unwrap(), b"main\n");
     let conflicts = checkout.run(&["weave", "conflicts"]);
@@ -519,7 +524,7 @@ fn conflicts_are_recorded_and_resolved_beside_a_file_larger_than_64_mib() {
     fs::write(&hello, b"topic\n").unwrap();
     let topic = checkout.run(&["step"])["stepId"].clone();
     checkout.run(&["layer", "use", "main"]);
-    checkout.run(&["weave", "topic", "--target", "main"]);
+    checkout.conflicted(&["weave", "topic", "--into", "main"]);
 
     let conflicts = checkout.run(&["weave", "conflicts"]);
     let conflict = &conflicts["conflicts"][0];
@@ -540,9 +545,9 @@ fn conflicts_are_recorded_and_resolved_beside_a_file_larger_than_64_mib() {
 
     // "main" is no longer there to be taken back: this rewrite conflicts.
     let main = main.as_str().unwrap();
-    let preview = checkout.run(&["revert", main, "--preview"]);
+    let preview = checkout.conflicted(&["revert", main, "--preview"]);
     assert_eq!(preview["preview"]["conflictCount"], 1);
-    checkout.run(&["revert", main]);
+    checkout.conflicted(&["revert", main]);
     let conflicts = checkout.run(&["weave", "conflicts"]);
     assert_eq!(conflicts["conflicts"].as_array().unwrap().len(), 1);
     assert_eq!(fs::read(&hello).unwrap(), b"topic\n");
@@ -558,13 +563,14 @@ fn a_command_that_conflicts_says_so_and_where_to_see_it() {
         lines[1] = second.into();
         lines.join("\n")
     };
-    let said = |args: &[&str]| {
+    let exits = |status: i32, args: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_layrs"));
         let output = command.current_dir(&checkout.0).args(args).output();
         let output = output.unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(output.status.code(), Some(status), "{args:?}: {output:?}");
         String::from_utf8(output.stdout).unwrap()
     };
+    let said = |args: &[&str]| exits(0, args);
     fs::write(&file, lines("base")).unwrap();
     checkout.run(&["init", "Large"]);
     fs::write(&file, lines("first")).unwrap();
@@ -573,7 +579,7 @@ fn a_command_that_conflicts_says_so_and_where_to_see_it() {
     checkout.run(&["step"]);
     assert_eq!(said(&["weave", "conflicts"]).trim(), "None.");
 
-    let reverted = said(&["revert", first.as_str().unwrap()]);
+    let reverted = exits(3, &["revert", first.as_str().unwrap()]);
     assert!(reverted.starts_with("1 conflict(s) in Step "), "{reverted}");
     assert_eq!(fs::read_to_string(&file).unwrap(), lines("second"));
     let listed = said(&["weave", "conflicts"]);
@@ -599,7 +605,7 @@ fn a_command_that_conflicts_says_so_and_where_to_see_it() {
         fs::write(&file, lines("other")).unwrap();
         checkout.run(&["step"]);
         checkout.run(&["layer", "use", "main"]);
-        let woven = said(&["weave", "main", "--target", name]);
+        let woven = exits(3, &["weave", "main", "--into", name]);
         let label = match name {
             "my side" => "\"my side\"",
             _ => created["layer"]["layerId"].as_str().unwrap(),

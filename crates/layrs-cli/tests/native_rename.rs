@@ -37,7 +37,7 @@ fn cli_rename_refuses_single_file_reads_and_resolves_all_coupled_paths() {
     fs::write(checkout.0.join("old"), b"changed").unwrap();
     checkout.run(&["step"]);
     assert_eq!(
-        checkout.run(&["weave", "topic", "--target", "main"])["weave"]["materialized"],
+        conflicted(&mut checkout.command(&["weave", "topic", "--into", "main"]))["weave"]["materialized"],
         false
     );
     let conflicts = checkout.run(&["weave", "conflicts"]);

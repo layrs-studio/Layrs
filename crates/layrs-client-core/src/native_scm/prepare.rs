@@ -1,4 +1,4 @@
-use super::worktree_operations::{capture_layer_heads, moved_view, Frontier, ON_A_CONFLICT};
+use super::worktree_operations::{capture_layer_heads, check_ready, moved_view, Frontier};
 use super::{NativeClientError, PreparedSnapshot, Result};
 use layrs_core::scm::{
     CaptureReason, ChunkId, FileId, FileManifest, Layer, LayerHeadSet, LayerId, Metadata,
@@ -432,12 +432,7 @@ fn captured_layer(
     let state = view
         .worktree(worktree.id())
         .ok_or(NativeClientError::Missing("Worktree View state"))?;
-    if state.status() != WorktreeStatus::Ready {
-        return Err(NativeClientError::InvalidState(match state.status() {
-            WorktreeStatus::Conflicted => ON_A_CONFLICT,
-            _ => "capture requires a ready Worktree",
-        }));
-    }
+    check_ready(state)?;
     let layer = state
         .active_layer_id()
         .ok_or(NativeClientError::Missing("active Layer"))?;

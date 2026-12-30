@@ -28,6 +28,7 @@ pub use history::{
     OperationHistoryCursor, OperationHistoryFilter, OperationHistoryPage, StepHistoryCursor,
     StepHistoryFilter, StepHistoryPage,
 };
+pub use workflow_merge::{NativeMerge, NativeMergePlan};
 mod local_identity;
 pub use local_identity::LocalIdentity;
 mod maintenance;
@@ -132,6 +133,8 @@ pub enum NativeClientError {
     InvalidSnapshot(String),
     Missing(&'static str),
     NeedsIntegration,
+    /// The Layer holds the Steps to merge already.
+    NothingToMerge,
     StaleCapture,
     NeedsRepair,
     InvalidState(&'static str),
@@ -152,6 +155,7 @@ impl NativeClientError {
             Self::InvalidSnapshot(_) => "invalid_snapshot",
             Self::Missing(_) => "missing_native_state",
             Self::NeedsIntegration => "operation_integration_required",
+            Self::NothingToMerge => "nothing_to_merge",
             Self::StaleCapture => "stale_capture_base",
             Self::NeedsRepair => "worktree_needs_repair",
             Self::InvalidState(_) => "invalid_worktree_state",
@@ -174,6 +178,7 @@ impl fmt::Display for NativeClientError {
                 f,
                 "the Layer has several heads: `layrs status` says how to join them"
             ),
+            Self::NothingToMerge => write!(f, "nothing to merge: the Layer holds it already"),
             Self::InvalidState(reason) => write!(f, "invalid Worktree state: {reason}"),
             Self::StaleCapture => write!(
                 f,

@@ -5,6 +5,8 @@ pub enum ExitCode {
     Success = 0,
     Runtime = 1,
     Usage = 2,
+    /// A merge, a replay or a revert that has conflicts, recorded or not.
+    Conflict = 3,
 }
 
 impl ExitCode {

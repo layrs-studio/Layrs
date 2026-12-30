@@ -3,7 +3,7 @@ use crate::native_scm::{
     projection::proposed_projection,
     references::base_step,
     restore::{HeldSessionGuard, Transition},
-    worktree_operations::{own_worktree, view_on_step},
+    worktree_operations::{check_ready, own_worktree, view_on_step},
 };
 use layrs_store_local::scm_v1::materialize::{
     recovery_pending, MaterializationFaults, NoMaterializationFaults,
@@ -123,11 +123,7 @@ impl NativeWorkspace {
     /// right before replacing each one; other working changes stay as they are,
     /// unrecorded. A pending recovery refuses, as a capture would.
     fn check_merge_folder(&self, source: &WorkspaceState, clean: bool) -> Result<()> {
-        if own_worktree(source)?.status() != WorktreeStatus::Ready {
-            return Err(NativeClientError::InvalidState(
-                "merge requires a ready active Worktree",
-            ));
-        }
+        check_ready(own_worktree(source)?)?;
         if recovery_pending(&*self.session_store()?, self.worktree_id())? {
             return Err(NativeClientError::NeedsRepair);
         }

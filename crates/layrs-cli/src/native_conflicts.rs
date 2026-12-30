@@ -123,8 +123,7 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
                 )
             });
         }
-        CliCommand::Weave { preview: true, .. }
-        | CliCommand::ResolveTerm { preview: true, .. }
+        CliCommand::ResolveTerm { preview: true, .. }
         | CliCommand::ResolveFile { preview: true, .. } => {
             return Some(proposed(&text(&data["resultStep"]["stepId"])));
         }
@@ -135,10 +134,6 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
                 proposed(&step),
                 text(&data["expectedOperation"])
             ));
-        }
-        CliCommand::Weave { .. } => {
-            let weave = &data["weave"];
-            (&weave["stepId"], count(&weave["conflictIds"]))
         }
         CliCommand::ResolveTerm { .. }
         | CliCommand::ResolveFile { .. }

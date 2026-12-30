@@ -10,8 +10,8 @@ use layrs_store::scm::*;
 use layrs_store_local::scm_v1::open;
 use layrs_store_local::scm_v1::NativeScmReader;
 use layrs_weave::graph_merge::{
-    self, ConflictChoices, GraphMergeLimits, GraphMergePlan, InstallationBundle, MergeMode,
-    PlannedConflict,
+    self, ConflictChoices, GraphMergeError, GraphMergeLimits, GraphMergePlan, InstallationBundle,
+    MergeMode, PlannedConflict,
 };
 use layrs_weave::reconciliation::FileMergePolicy;
 use std::collections::BTreeMap;
@@ -126,7 +126,10 @@ impl NativeWorkspace {
             limits,
             mode,
         )
-        .map_err(merge_error)?;
+        .map_err(|error| match error {
+            GraphMergeError::NoChanges => NativeClientError::NothingToMerge,
+            error => merge_error(error),
+        })?;
         Ok(NativeMergePreview {
             state,
             target_layer: target_layer.clone(),

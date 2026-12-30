@@ -189,14 +189,24 @@ pub enum CliCommand {
     LayerCreate {
         name: String,
     },
-    Weave {
-        source: String,
-        target: String,
-        preview: bool,
-    },
+    Weave(Weave),
     Conflicts {
         layer: Option<String>,
     },
+}
+
+/// A merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Weave {
+    /// A Room, a Layer or a Step; else the Room it is run in.
+    pub source: Option<String>,
+    /// The Layer to merge into; else that of the parent of the Room, or of the
+    /// folder.
+    pub into: Option<String>,
+    pub preview: bool,
+    /// Capture the files of the Room first; else its last captured Step is
+    /// merged, as git merges the last commit of a branch.
+    pub capture: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -332,6 +342,7 @@ where
         "layers" => parse_no_extra(args, CliCommand::Layers)?,
         "layer" => parse_layer(args)?,
         "weave" => parse_weave(args)?,
+        "merge" => parse_merge(args)?,
         "conflict" => parse_conflict(args)?,
         _ => {
             return Err(CliParseError::new(format!(
@@ -497,30 +508,27 @@ fn parse_conflicts(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
 }
 
 fn parse_weave(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
-    let Some(first) = args.first().cloned() else {
-        return Err(CliParseError::new(
-            "usage: layrs weave SOURCE --target TARGET [--preview] | status | conflicts",
-        ));
-    };
-    args.remove(0);
-
-    match first.as_str() {
-        "status" | "conflicts" => parse_conflicts(args),
-        "continue" | "abort" => Err(CliParseError::new(NO_CONFLICT_SESSION)),
-        _ => {
-            let preview = take_bool_flag(&mut args, "--preview")?;
-            let target = take_string_option(&mut args, "--target")?
-                .ok_or_else(|| CliParseError::new("layrs weave requires --target TARGET."))?;
-            parse_no_extra(
-                args,
-                CliCommand::Weave {
-                    source: first,
-                    target,
-                    preview,
-                },
-            )
+    match args.first().map(String::as_str) {
+        Some("status" | "conflicts") => {
+            args.remove(0);
+            parse_conflicts(args)
         }
+        Some("continue" | "abort") => Err(CliParseError::new(NO_CONFLICT_SESSION)),
+        _ => parse_merge(args),
     }
+}
+
+fn parse_merge(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
+    let preview = take_bool_flag(&mut args, "--preview")?;
+    let capture = take_bool_flag(&mut args, "--capture")?;
+    let into = take_string_option(&mut args, "--into")?;
+    let source = take_optional_positional(args, "ROOM", "weave")?;
+    Ok(CliCommand::Weave(Weave {
+        source,
+        into,
+        preview,
+        capture,
+    }))
 }
 
 fn parse_init(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {

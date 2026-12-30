@@ -63,6 +63,15 @@ impl<'s> Frontier<'s> {
     }
 }
 
+/// Refuses a Worktree whose files are not those of its Step.
+pub(super) fn check_ready(state: &WorktreeViewState) -> Result<()> {
+    match state.status() {
+        WorktreeStatus::Ready => Ok(()),
+        WorktreeStatus::Conflicted => Err(NativeClientError::InvalidState(ON_A_CONFLICT)),
+        _ => Err(NativeClientError::NeedsRepair),
+    }
+}
+
 pub(super) const ON_A_CONFLICT: &str =
     "the folder stands on a conflict: resolve it first, or go back with `layrs undo`, which keeps your edits";
 

@@ -59,7 +59,8 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   relancer. Aucun fichier n'a changé ; les modifications du dossier ont pu être
   capturées.
 - Une commande refuse au lieu d'attendre quand une autre écrit le même dossier :
-  un `room new` pendant qu'un `room merge` de plus de 64 fichiers s'écrit.
+  un `room new` pendant qu'une fusion de plus de 64 fichiers s'écrit.
+- Rien ne se fusionne dans une Room virtuelle : seul son hôte écrit ses fichiers.
 - Un clone partiel demande ses fichiers un par un.
 - Un téléchargement relancé recommence. Seul garde ses octets reçus un objet
   coupé en route, demandé à part (fichier de plus de 1 Mio, clone partiel) et

@@ -42,19 +42,12 @@ fn main() {
         std::process::exit(exit_code.as_i32());
     }
     let json = cli.globals.json;
-    let diagnosis = matches!(cli.command, CliCommand::Doctor);
     let run_span = layrs_store_local::perf::span("cli.run");
-    let result = run(cli);
+    let result = run(&cli);
     drop(run_span);
     let code = match result {
         Ok(rendered) => {
-            let exit_code = if diagnosis
-                && (rendered.data["clean"] != true || rendered.data["complete"] != true)
-            {
-                ExitCode::Runtime
-            } else {
-                ExitCode::Success
-            };
+            let exit_code = exit_code(&cli.command, &rendered.data);
             if json {
                 say(&render::ok_json(rendered.data));
             } else {
@@ -90,14 +83,34 @@ fn say(answer: &str) {
     }
 }
 
-fn run(cli: Cli) -> Result<Rendered, CliError> {
+/// How a command ends that did what it was asked, and answers `data`.
+fn exit_code(command: &CliCommand, data: &serde_json::Value) -> ExitCode {
+    let conflicts = match command {
+        CliCommand::Doctor if data["clean"] != true || data["complete"] != true => {
+            return ExitCode::Runtime;
+        }
+        CliCommand::Weave(_) => data["conflicts"].as_array().map_or(0, Vec::len) as u64,
+        CliCommand::Rewrite { preview, .. } => {
+            let made = if *preview { "preview" } else { "rewrite" };
+            data[made]["conflictCount"].as_u64().unwrap_or(0)
+        }
+        _ => 0,
+    };
+    if conflicts > 0 {
+        ExitCode::Conflict
+    } else {
+        ExitCode::Success
+    }
+}
+
+fn run(cli: &Cli) -> Result<Rendered, CliError> {
     if cli.command == CliCommand::Help {
         return Ok(Rendered {
             human: usage().to_string(),
             data: serde_json::json!({ "usage": usage() }),
         });
     }
-    layrs_cli::native::try_run(&cli).unwrap_or_else(|| {
+    layrs_cli::native::try_run(cli).unwrap_or_else(|| {
         Err(CliError::runtime(
             "No Layrs project found here. Run `layrs init NAME` to create one.",
         ))

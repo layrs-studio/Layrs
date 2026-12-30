@@ -37,6 +37,7 @@ pub fn try_run(cli: &Cli) -> Option<Result<Rendered, CliError>> {
         CliCommand::Offline(command) => crate::native_offline::run(cli, command),
         CliCommand::Vfs(command) => crate::native_vfs::run(cli, command),
         CliCommand::Room(command) => crate::native_room::run(cli, command),
+        CliCommand::Weave(asked) => crate::native_weave::run(cli, asked),
         CliCommand::Partial { args } => partial_command(cli, args),
         CliCommand::Remote { args } => crate::native_remote::run(cli, args),
         CliCommand::GitScanCache {
@@ -269,11 +270,6 @@ fn execute(
             executable,
             preview,
         } => conflicts::resolve_file(workspace, layer, conflict, file, *executable, *preview)?,
-        CliCommand::Weave {
-            source,
-            target,
-            preview,
-        } => weave(workspace, source, target, *preview)?,
         CliCommand::ConflictVariant {
             layer,
             conflict,
@@ -453,6 +449,7 @@ fn execute(
         | CliCommand::Offline(_)
         | CliCommand::Vfs(_)
         | CliCommand::Room(_)
+        | CliCommand::Weave(_)
         | CliCommand::Partial { .. }
         | CliCommand::Remote { .. }
         | CliCommand::GitScanCache { .. }
@@ -463,28 +460,6 @@ fn execute(
         | CliCommand::Maintenance
         | CliCommand::Diff { .. } => unreachable!("answered before it reaches here"),
     })
-}
-
-fn weave(
-    workspace: &NativeWorkspace,
-    source: &str,
-    target: &str,
-    preview: bool,
-) -> Result<Value, CliError> {
-    if !preview {
-        let merge = workspace
-            .prepare_named_weave(source, target)
-            .map_err(error)?;
-        let accepted = workspace.accept_merge(&merge).map_err(error)?;
-        return Ok(json!({"weave":accepted,"layer":merge.target_label()}));
-    }
-    let merge = workspace
-        .preview_named_weave(source, target)
-        .map_err(error)?;
-    let plan = merge.plan();
-    Ok(
-        json!({"resultStep":plan.step(),"sourceHeads":plan.source_heads(),"targetHeads":plan.target_heads(),"conflicts":plan.conflicts().values().collect::<Vec<_>>()}),
-    )
 }
 
 fn rewrite(

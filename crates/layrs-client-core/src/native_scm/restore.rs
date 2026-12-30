@@ -324,8 +324,11 @@ impl NativeWorkspace {
         drop(span);
         let heads = moved_heads(&source, target, step)?;
         let own = own_worktree(&source)?;
-        if own.active_layer_id() == Some(target) && own.base_step_id() == Some(expected_head) {
-            let (before, after) = self.read_projections(source.space.id(), expected_head, step)?;
+        if own.active_layer_id() == Some(target) {
+            // Not always the head: on a conflict, which `step` then resolves,
+            // the folder keeps the files of the Step before.
+            let held = base_step(&source)?;
+            let (before, after) = self.read_projections(source.space.id(), &held, step)?;
             let worktree = ready_on(&source, target, step, &projection_tree_id(&after)?);
             self.apply_transition(
                 &source,
