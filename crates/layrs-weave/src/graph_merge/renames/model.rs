@@ -5,13 +5,13 @@ use super::*;
 pub struct RenameMerge {
     bases: Vec<StepId>,
     sides: Vec<StepId>,
-    conflicts: BTreeSet<ConflictId>,
+    conflicts: Vec<PlannedConflict>,
 }
 
 impl RenameMerge {
     /// The merges that the Conflicts of renames among `conflicts` name.
     pub fn of<'a>(conflicts: impl IntoIterator<Item = &'a PlannedConflict>) -> Vec<Self> {
-        let mut merges = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut merges = BTreeMap::<_, Vec<_>>::new();
         for conflict in conflicts.into_iter().filter(|c| c.is_multi_placement()) {
             let steps = ["bases", "sides"].map(|role| {
                 let terms = conflict.0[role].as_array().unwrap().iter();
@@ -19,7 +19,7 @@ impl RenameMerge {
                 let steps: BTreeSet<_> = ids.map(|id| StepId::parse(id).unwrap()).collect();
                 Vec::from_iter(steps)
             });
-            merges.entry(steps).or_default().insert(conflict.id());
+            merges.entry(steps).or_default().push(conflict.clone());
         }
         let mut found = Vec::with_capacity(merges.len());
         for ([bases, sides], conflicts) in merges {
@@ -40,20 +40,26 @@ impl RenameMerge {
         &self.sides
     }
 
-    /// Finds the Conflicts again in the Steps they name: only their complete
-    /// Trees, and the ancestry of the sides, prove a placement.
+    /// Whether the Conflicts tell the truth: the Steps they name have this base, and
+    /// hold these values at these paths. Not whether a merge would choose the same
+    /// paths today: history keeps the Conflicts that an older Layrs recorded.
     pub fn validate(&self, objects: &MergeObjects, limits: GraphMergeLimits) -> MergeResult<()> {
         let bases = Ancestry::read(&self.sides, |id| objects.parents(id))?
             .merge_bases(|id| objects.parents(id))?;
         if bases != self.bases {
             return Err(invalid("rename base does not match original side ancestry"));
         }
-        let found = conflicts(objects, &bases[0], &self.sides, limits)?;
-        let found: BTreeSet<_> = found.iter().map(PlannedConflict::id).collect();
-        if !self.conflicts.is_subset(&found) {
-            return Err(invalid(
-                "a conflict of moved files is not the one that its merge finds, as when an older Layrs recorded it: go back with `layrs undo`, then merge again",
-            ));
+        let read = |step| Snapshot::read(objects, step, limits);
+        let base = read(&bases[0])?;
+        let sides = self.sides.iter().map(read);
+        let sides = sides.collect::<MergeResult<Vec<_>>>()?;
+        for conflict in &self.conflicts {
+            let placements = conflict.0["placements"].as_array().unwrap();
+            if document(placements, &base, &sides)? != *conflict {
+                return Err(invalid(
+                    "a conflict of moved files is not what its Steps hold",
+                ));
+            }
         }
         Ok(())
     }
@@ -65,7 +71,6 @@ pub(super) fn conflict(
     paths: &BTreeSet<&RepoPath>,
     movements: &Movements,
 ) -> MergeResult<PlannedConflict> {
-    let Movements { base, sides, .. } = movements;
     let mut placements = vec![];
     for &path in paths {
         let source = movements.sources.contains(path);
@@ -79,9 +84,18 @@ pub(super) fn conflict(
         placements.push(value);
     }
     placements.sort_by(|a, b| a["placementId"].as_str().cmp(&b["placementId"].as_str()));
+    document(&placements, &movements.base, &movements.sides)
+}
+
+/// The Conflict that places what each of these Steps holds at `placements`.
+fn document(
+    placements: &[Value],
+    base: &Snapshot,
+    sides: &[Snapshot],
+) -> MergeResult<PlannedConflict> {
     let make_term = |kind: &str, Snapshot { step, entries }: &Snapshot| -> MergeResult<Value> {
         let mut values = vec![];
-        for placement in &placements {
+        for placement in placements {
             let path = RepoPath::parse(placement["path"].as_str().unwrap()).map_err(invalid)?;
             let entry = entries.get(&path).cloned();
             // The common term encoder supplies the sole normative value shape.

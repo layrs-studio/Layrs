@@ -1,5 +1,5 @@
-//! Shape-only ingress. Actual source Trees must subsequently reproduce the
-//! exact policy proposal; metadata hashes alone are insufficient evidence.
+//! Shape-only ingress. The Trees of the Steps that it names must subsequently hold
+//! what it says; metadata hashes alone are insufficient evidence.
 use super::*;
 
 pub(in crate::graph_merge) fn check(value: &Value) -> MergeResult<()> {

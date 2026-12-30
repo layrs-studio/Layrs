@@ -6,7 +6,7 @@ use layrs_weave::graph_merge::{
 };
 
 /// Checks the Conflicts that the new Steps place when one of them comes from a
-/// rename: it is found again in the Steps that it names. As on the server, each
+/// rename: the Steps that it names hold what it says. As on the server, each
 /// limit is for one merge, or one Step, however long the history is. What
 /// `graph` leaves out is read in `held`.
 pub(super) fn validate(

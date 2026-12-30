@@ -346,13 +346,7 @@ fn proposed_rename_rejects_tampered_or_missing_context_and_bounded_output() {
         .find(|v| v["value"]["kind"] == "file")
         .unwrap();
     value["value"]["objectId"] = json!(FileId::from_bytes(b"changed"));
-    forged["bases"][0].as_object_mut().unwrap().remove("termId");
-    forged["bases"][0]["termId"] =
-        json!(digest("layrs-conflict-term-v1", &forged["bases"][0]).unwrap());
-    forged.as_object_mut().unwrap().remove("conflictId");
-    forged["conflictId"] = json!(digest("layrs-conflict-v1", &forged).unwrap());
-    let parsed = PlannedConflict::from_canonical_bytes(&canonical_json(&forged).unwrap()).unwrap();
-    assert!(validate(&objects, &parsed).is_err());
+    assert!(validate(&objects, &rehashed(forged)).is_err());
     let mut tampered = conflict.document().clone();
     tampered["sides"][0]["values"].as_array_mut().unwrap().pop();
     assert!(PlannedConflict::from_canonical_bytes(&canonical_json(&tampered).unwrap()).is_err());
@@ -448,6 +442,76 @@ fn symlink_moves_keep_exact_target_objects_and_do_not_become_files() {
             );
         }
     }
+}
+
+/// The conflict of this content, whatever its hashes were.
+fn rehashed(mut document: Value) -> PlannedConflict {
+    let mut origins = BTreeSet::new();
+    for role in ["bases", "sides"] {
+        let terms = document[role].as_array_mut().unwrap();
+        for term in terms.iter_mut() {
+            origins.insert(term["provenance"]["stepId"].to_string());
+            term.as_object_mut().unwrap().remove("termId");
+            term["termId"] = json!(digest("layrs-conflict-term-v1", term).unwrap());
+        }
+        terms.sort_by_key(|term| term["termId"].to_string());
+    }
+    let origins = origins.iter().map(|id| serde_json::from_str(id).unwrap());
+    document["originStepIds"] = Value::Array(origins.collect());
+    document.as_object_mut().unwrap().remove("conflictId");
+    document["conflictId"] = json!(digest("layrs-conflict-v1", &document).unwrap());
+    PlannedConflict::from_canonical_bytes(&canonical_json(&document).unwrap()).unwrap()
+}
+
+/// Layrs once took into it every file equal to the one moved, one in place too.
+#[test]
+fn a_conflict_that_no_merge_would_make_today_stays_in_the_history() {
+    let limits = GraphMergeLimits::default();
+    let mut objects = MergeObjects::default();
+    let base = snapshot(&mut objects, &[("a", b"x"), ("copy", b"x")], &[]);
+    let origin = std::slice::from_ref(&base);
+    let moved = snapshot(&mut objects, &[("b", b"x"), ("copy", b"x")], origin);
+    let edited = snapshot(&mut objects, &[("a", b"y"), ("copy", b"x")], origin);
+    // That of a side which moved both files, with what `moved` holds instead.
+    let both = snapshot(&mut objects, &[("b", b"x")], origin);
+    let sides = [both.clone(), edited.clone()];
+    let wide = rename_conflicts(&objects, &base, &sides, limits).unwrap();
+    let document = wide[0].document().to_string();
+    let document = document.replace(both.as_str(), moved.as_str());
+    let mut document: Value = serde_json::from_str(&document).unwrap();
+    let mut placements = document["placements"].as_array().unwrap().iter();
+    let copy = placements.position(|placed| placed["path"] == "copy");
+    let is_of = |step: &StepId, term: &Value| term["provenance"]["stepId"] == step.as_str();
+    let mut terms = document["sides"].as_array_mut().unwrap().iter_mut();
+    let term = terms.find(|term| is_of(&moved, term)).unwrap();
+    term["values"][copy.unwrap()]["value"] =
+        json!({"kind": "file", "objectId": FileId::from_bytes(b"x"), "executable": false});
+    let conflict = rehashed(document);
+    validate(&objects, &conflict).unwrap();
+    let sides = [moved, edited.clone()];
+    let today = rename_conflicts(&objects, &base, &sides, limits).unwrap();
+    assert_ne!(today[0], conflict);
+
+    let place = |name| {
+        let name = RepoPathComponent::parse(name).unwrap();
+        TreeEntry::new(name, TreeEntryTarget::conflict(conflict.id()), false)
+    };
+    objects.conflicts.insert(conflict.id(), conflict.clone());
+    let merged = step(&mut objects, ["a", "b", "copy"].map(place).into(), &sides);
+    let mut terms = conflict.document()["sides"].as_array().unwrap().iter();
+    let term = terms.find(|term| is_of(&edited, term)).unwrap();
+    let term = ObjectId::parse(term["termId"].as_str().unwrap()).unwrap();
+    let choice = BTreeMap::from([(conflict.id(), term)]);
+    let resolved = resolve_terms(&objects, &merged, &choice, limits).unwrap();
+    let root = |step: &StepId| objects.steps[step].root_tree_id().clone();
+    assert_eq!(resolved.step.root_tree_id(), &root(&edited));
+    // Two Layers that resolved it alike, one of which went on.
+    let merged = [merged];
+    let files = [("a", &b"y"[..]), ("copy", b"x"), ("more", b"z")];
+    let [one, other] = [&files[..2], &files].map(|files| snapshot(&mut objects, files, &merged));
+    let clean = plan(&objects, &[one], std::slice::from_ref(&other));
+    let expected = objects.steps[&other].root_tree_id();
+    assert_eq!(clean.step.root_tree_id(), expected);
 }
 
 /// The paths of a conflict, each with its role.

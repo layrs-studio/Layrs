@@ -1,4 +1,4 @@
-//! Reproduce exact rename policy from authorized immutable source Trees.
+//! Check the Conflicts of renames against authorized immutable source Trees.
 //! Shape/hash validation alone never permits a coupled placement reference.
 use super::*;
 use layrs_weave::graph_merge::{
