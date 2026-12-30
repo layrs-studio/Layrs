@@ -93,6 +93,13 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &LostResponse, server: &En
         .clone_into(&broot, &project.space_id, "Before published rewrite")
         .unwrap();
     let before = remote.bootstrap(&project.space_id).unwrap();
+    // With nothing new, the server confirms what it has.
+    for receipt in [
+        remote.publish(&a, LayerMutationMode::Advance),
+        remote.publish_candidates(&a),
+    ] {
+        assert!(applied(receipt).view_result.is_none());
+    }
     let plan = a.prepare_squash(&first).unwrap();
     assert_eq!(plan.summary().rewrite_map.len(), 2);
     let rewritten = a.apply_rewrite(&plan).unwrap();

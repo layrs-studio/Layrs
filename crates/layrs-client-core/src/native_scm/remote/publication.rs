@@ -72,7 +72,8 @@ impl NativeRemote {
             None => self.bootstrap(state.space.id())?,
         };
         let products = super::remote_products::prepare(workspace, state, &remote)?;
-        let (steps, mut graph) = GraphObjects::unpublished(workspace, state, &products, &remote)?;
+        let (mut steps, mut graph) =
+            GraphObjects::unpublished(workspace, state, &products, &remote)?;
         if steps.len() > MAX_TRANSACTION_STEPS {
             return Err(NativeRemoteError::Invalid(
                 "this project has more than 10000 unpublished Steps, the most a publication \
@@ -83,6 +84,18 @@ impl NativeRemote {
             Some(mode) => moved_references(state, &remote, mode)?,
             None => None,
         };
+        // The protocol has no empty transaction: with nothing new, the server
+        // confirms a head that it has.
+        if steps.is_empty() && products.is_empty() && view_mutation.is_none() {
+            let store = workspace.open_store()?;
+            let mut heads = state.view.layer_heads().iter().flat_map(|h| h.step_ids());
+            if let Some(head) = heads.next() {
+                steps.push(super::graph::read_step(
+                    &NativeScmReader::new(&store)?,
+                    head,
+                )?);
+            }
+        }
         let mut request = SyncTransactionRequest {
             protocol: SyncV3Protocol::V3,
             message_type: TransactionRequestType::Request,
