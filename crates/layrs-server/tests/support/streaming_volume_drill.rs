@@ -275,7 +275,7 @@ pub fn run(remote: &NativeRemote, root: &Path) {
         });
         if std::env::var_os("LAYRS_TEST_STREAMING_VOLUME_RESTORE").is_some() {
             let restored = report.phase(blocks, "restore-initial-step", || {
-                clone.restore_step(&first_step, None).unwrap()
+                clone.restore_step(&first_step, None).unwrap().step_id
             });
             report.phase(blocks, "verify-restored-bytes-and-file-id", || {
                 assert_eq!(verify(&destination.join(ASSET), blocks, false), original);

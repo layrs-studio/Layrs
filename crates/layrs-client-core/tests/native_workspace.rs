@@ -234,7 +234,7 @@ fn switch_and_restore_keep_original_history_and_exact_bytes() {
     let restored = workspace
         .restore_step(first.target_step_id(), Some("hello"))
         .unwrap();
-    assert_ne!(&restored, first.target_step_id());
+    assert_ne!(&restored.step_id, first.target_step_id());
     assert_eq!(fs::read(checkout.0.join("hello")).unwrap(), b"hello\0world");
     assert!(checkout.0.join("added").exists());
     assert!(!NativeWorkspace::open(&checkout.0)

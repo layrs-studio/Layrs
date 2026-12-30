@@ -77,15 +77,16 @@ impl NativeWorkspace {
         step: &StepId,
         path: Option<&str>,
         expected: &RestoreExpectation,
-    ) -> Result<StepId> {
+    ) -> Result<RestoredStep> {
         let checked = self.check_restore(Target::Step(step, path))?;
+        let before = base_step(&checked.state)?;
         let source = self.accept_restore_capture(checked, expected, false)?;
-        self.restore_step_from_state(
-            &source,
-            step,
-            path,
-            &scm_v1::materialize::NoMaterializationFaults,
-        )
+        let captured = base_step(&source)?;
+        let faults = &scm_v1::materialize::NoMaterializationFaults;
+        Ok(RestoredStep {
+            step_id: self.restore_step_from_state(&source, step, path, faults)?,
+            captured_step_id: (captured != before).then_some(captured),
+        })
     }
     pub fn restore_operation_guarded(
         &self,

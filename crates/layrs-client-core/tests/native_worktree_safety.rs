@@ -158,7 +158,6 @@ fn bound_reads_wait_for_writer_release_and_preserve_own_operation() {
 
 #[test]
 fn staged_reservation_survives_source_restoring_an_older_view() {
-    use layrs_core::scm::OperationKind;
     let fixture = Fixture::new();
     let primary = fixture.primary();
     let initial = primary.state().unwrap().operation.id().clone();
@@ -180,10 +179,7 @@ fn staged_reservation_survives_source_restoring_an_older_view() {
             &BeforePublication
         )
         .is_err());
-    let restore = primary
-        .restore_operation(&initial, OperationKind::Restore)
-        .unwrap()
-        .operation_id;
+    let restore = primary.restore_operation(&initial).unwrap().operation_id;
     assert_eq!(
         primary.state().unwrap().operation.parent_operation_ids(),
         &[source]

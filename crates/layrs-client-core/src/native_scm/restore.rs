@@ -42,6 +42,16 @@ pub struct RestoredView {
     pub captured_step_id: Option<StepId>,
 }
 
+/// What the restore of a Step did.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoredStep {
+    /// The new Step, which holds the restored files.
+    pub step_id: StepId,
+    /// The Step that took the edits of the folder out of it, if it had any.
+    pub captured_step_id: Option<StepId>,
+}
+
 impl NativeWorkspace {
     pub fn recover(&self) -> Result<usize> {
         self.recover_with_faults(&NoMaterializationFaults)
@@ -73,7 +83,7 @@ impl NativeWorkspace {
                 state.operation.id().clone()
             }
         };
-        self.restore_operation(&target, OperationKind::Undo)
+        self.go_to(&target, OperationKind::Undo)
     }
 
     /// Goes to `target`, or back to before the last undo not redone yet.
@@ -85,22 +95,15 @@ impl NativeWorkspace {
         let target = target.ok_or(NativeClientError::InvalidState(
             "nothing to redo since the last work; name an Operation",
         ))?;
-        self.restore_operation(&target, OperationKind::Redo)
+        self.go_to(&target, OperationKind::Redo)
     }
 
-    pub fn restore_operation(
-        &self,
-        target: &OperationId,
-        kind: OperationKind,
-    ) -> Result<RestoredView> {
-        if !matches!(
-            kind,
-            OperationKind::Undo | OperationKind::Redo | OperationKind::Restore
-        ) {
-            return Err(NativeClientError::InvalidState(
-                "invalid restore Operation kind",
-            ));
-        }
+    /// Shows the project as it was after `target`.
+    pub fn restore_operation(&self, target: &OperationId) -> Result<RestoredView> {
+        self.go_to(target, OperationKind::Restore)
+    }
+
+    fn go_to(&self, target: &OperationId, kind: OperationKind) -> Result<RestoredView> {
         let initial = self.state()?;
         let current = own_worktree(&initial)?;
         let before = base_step(&initial)?;
@@ -354,7 +357,7 @@ impl NativeWorkspace {
         Ok(false)
     }
 
-    pub fn restore_step(&self, step: &StepId, path: Option<&str>) -> Result<StepId> {
+    pub fn restore_step(&self, step: &StepId, path: Option<&str>) -> Result<RestoredStep> {
         self.restore_step_with_faults(step, path, &NoMaterializationFaults)
     }
 
@@ -364,10 +367,16 @@ impl NativeWorkspace {
         step: &StepId,
         path: Option<&str>,
         faults: &dyn MaterializationFaults,
-    ) -> Result<StepId> {
-        self.capture_with_reason(CaptureReason::BeforeOperation)?;
-        let source = self.state()?;
-        self.restore_step_from_state(&source, step, path, faults)
+    ) -> Result<RestoredStep> {
+        let captured = match self.capture_with_reason(CaptureReason::BeforeOperation)? {
+            CapturePlan::Change(change) => Some(change.step_id().clone()),
+            CapturePlan::Unchanged { .. } => None,
+        };
+        let step_id = self.restore_step_from_state(&self.state()?, step, path, faults)?;
+        Ok(RestoredStep {
+            step_id,
+            captured_step_id: captured,
+        })
     }
 
     pub(super) fn restore_step_from_state(

@@ -9,9 +9,7 @@ use layrs_client_core::native_scm::{
     OperationHistoryFilter, ProjectionAction, WorkspaceAction, WorkspaceState, diagnose_checkout,
     execute_projection, execute_workspace,
 };
-use layrs_core::scm::{
-    ActorId, CaptureReason, DeviceId, MarkerId, OperationId, OperationKind, StepId, Timestamp,
-};
+use layrs_core::scm::{ActorId, CaptureReason, DeviceId, MarkerId, OperationId, StepId, Timestamp};
 use layrs_store_local::projection::{ProjectionStore, RecoveryBinding};
 use layrs_store_local::scm_v1::NativeStoreOpen;
 use serde_json::{Value, json};
@@ -412,14 +410,14 @@ fn execute(
             if *preview {
                 json!({"preview":workspace.preview_restore_step(&target,path).map_err(error)?})
             } else {
-                let step = match expected {
+                let restored = match expected {
                     Some(expected) => {
                         let guard = serde_json::from_str(expectation(expected)?).map_err(error)?;
                         workspace.restore_step_guarded(&target, path, &guard)
                     }
                     None => workspace.restore_step(&target, path),
                 };
-                json!({"stepId":step.map_err(error)?})
+                json!(restored.map_err(error)?)
             }
         }
         CliCommand::RestoreView {
@@ -539,7 +537,7 @@ fn restore_view(
             let guard = serde_json::from_str(expectation(expected)?).map_err(error)?;
             workspace.restore_operation_guarded(&target, &guard)
         }
-        None => workspace.restore_operation(&target, OperationKind::Restore),
+        None => workspace.restore_operation(&target),
     };
     Ok(json!(restored.map_err(error)?))
 }
@@ -707,8 +705,12 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
             data["status"].as_str().unwrap_or("Captured"),
             data["stepId"].as_str().unwrap_or("")
         ),
-        CliCommand::Undo | CliCommand::Redo { .. } | CliCommand::RestoreView { .. } => {
-            let done = format!("Done. {}", data["operationId"].as_str().unwrap_or(""));
+        CliCommand::Undo
+        | CliCommand::Redo { .. }
+        | CliCommand::RestoreView { .. }
+        | CliCommand::Restore { .. } => {
+            let made = data["operationId"].as_str().or(data["stepId"].as_str());
+            let done = format!("Done. {}", made.unwrap_or(""));
             let back = if matches!(command, CliCommand::Undo) {
                 "redo"
             } else {

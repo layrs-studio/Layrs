@@ -721,7 +721,7 @@ fn undo_and_redo_of_a_conflicted_weave_keep_the_files_and_later_edits() {
     f.write("code.ts", b"local edits\n");
     assert!(w.capture().is_err());
     let first = w.operations(100).unwrap().last().unwrap().id().clone();
-    assert!(w.restore_operation(&first, OperationKind::Restore).is_err());
+    assert!(w.restore_operation(&first).is_err());
     assert_eq!(w.state().unwrap().view, conflicted);
     // The undo of the conflict moves no file: it keeps them, to capture.
     w.undo().unwrap();

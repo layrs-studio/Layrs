@@ -1,8 +1,6 @@
 //! Serializable local application contract shared by interactive surfaces.
 use super::{NativeClientError, NativeResolutionPreview, NativeWorkspace, Result};
-use layrs_core::scm::{
-    CaptureReason, ConflictId, MarkerId, ObjectId, OperationId, OperationKind, StepId,
-};
+use layrs_core::scm::{CaptureReason, ConflictId, MarkerId, ObjectId, OperationId, StepId};
 use layrs_store::scm::ScmReader;
 use layrs_store_local::scm_v1::NativeScmReader;
 use serde_json::{json, Value};
@@ -385,7 +383,7 @@ fn run(workspace: &NativeWorkspace, action: WorkspaceAction) -> Result<Option<Va
             return changed(workspace.restore_step(&step, path.as_deref()));
         }
         WorkspaceAction::RestoreView { operation } => {
-            return changed(workspace.restore_operation(&operation, OperationKind::Restore));
+            return changed(workspace.restore_operation(&operation));
         }
         WorkspaceAction::ApplyRestore {
             step,

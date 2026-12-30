@@ -704,8 +704,11 @@ fn cli_replay_revert_squash_and_named_selection_preserve_points() {
     checkout.run(&["replay", "@marker:one"]);
     assert_eq!(fs::read(checkout.0.join("a")).unwrap(), b"one\n");
     assert!(!checkout.0.join("b").exists());
-    checkout.run(&["restore", "@layer:main", "--path", "b"]);
+    let restore = ["restore", "@layer:main", "--path", "b"];
+    assert!(checkout.run(&restore)["capturedStepId"].is_null());
     assert_eq!(fs::read(checkout.0.join("b")).unwrap(), b"independent");
+    fs::write(checkout.0.join("b"), b"edited").unwrap();
+    assert!(checkout.run(&restore)["capturedStepId"].is_string());
 }
 
 #[test]
@@ -866,8 +869,10 @@ fn restore_preview_refuses_changed_work_and_marker_visibility_preserves_it() {
     );
     let fresh = checkout.run(&["restore", step, "--path", "file.txt", "--preview"]);
     let guard = serde_json::to_string(&fresh["preview"]["expected"]).unwrap();
-    checkout.run(&["restore", step, "--path", "file.txt", "--expected", &guard]);
+    let guarded = ["restore", step, "--path", "file.txt", "--expected", &guard];
+    let restored = checkout.run(&guarded);
     assert_eq!(fs::read(checkout.0.join("file.txt")).unwrap(), b"original");
+    assert!(restored["capturedStepId"].is_string(), "{restored}");
     assert_eq!(checkout.run(&["markers"])["markers"][0], marker);
     checkout.run(&["undo"]);
     assert_eq!(
