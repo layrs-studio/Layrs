@@ -5,7 +5,7 @@ use std::fs::{self, File, Metadata};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
-use std::time::SystemTime;
+use std::{collections::BTreeSet, os::unix::fs::MetadataExt, time::Duration};
 
 mod directory_move;
 mod leaf;
@@ -333,9 +333,10 @@ impl PinnedDirectory {
 
     /// Deletes what is inside this folder, through it, never following a link: a
     /// folder that took its path since only lends names to look for. The files
-    /// written from `since` on stay; answers whether there is none.
+    /// changed from `since` on, a time since the epoch, stay; answers whether there
+    /// is none. `unlinked`: those that had other names, changed by the loss of one.
     #[cfg(unix)]
-    fn empty(&self, since: SystemTime) -> io::Result<bool> {
+    fn empty(&self, since: Duration, unlinked: &mut BTreeSet<(u64, u64)>) -> io::Result<bool> {
         let mut is_empty = true;
         for entry in fs::read_dir(&self.display_path)? {
             let entry = entry?;
@@ -344,16 +345,21 @@ impl PinnedDirectory {
                 let found = entry.metadata()?;
                 if found.is_dir() {
                     let child = self.open_child(&name)?;
-                    if !child.empty(since)? {
+                    if !child.empty(since, unlinked)? {
                         return Ok(false);
                     }
                     platform::remove_empty_directory_at(&self.file, &name)?;
                 } else {
-                    let times = [found.modified(), found.created()];
-                    if times.into_iter().flatten().any(|time| time >= since) {
+                    // No program can set this time back, as it can that of the content.
+                    let changed = Duration::new(found.ctime() as u64, found.ctime_nsec() as u32);
+                    let file = (found.dev(), found.ino());
+                    if changed >= since && !unlinked.contains(&file) {
                         return Ok(false);
                     }
                     self.unlink_file(&name)?;
+                    if found.nlink() > 1 {
+                        unlinked.insert(file);
+                    }
                 }
                 Ok(true)
             };
@@ -652,15 +658,32 @@ pub(crate) fn basic_times(file: &File) -> io::Result<(i64, i64, u32)> {
 }
 
 /// Deletes what is inside the folder of `identity` at `path`, which stays, but
-/// the files written there from `since` on: answers whether there is none.
+/// the files changed there from `since` on, a time since the epoch: answers whether
+/// there is none.
 /// `None`, with nothing deleted, if another folder is there.
 #[cfg(unix)]
-pub fn empty_folder(path: &Path, identity: &str, since: SystemTime) -> io::Result<Option<bool>> {
+pub fn empty_folder(path: &Path, identity: &str, since: Duration) -> io::Result<Option<bool>> {
     let folder = PinnedDirectory::open(path)?;
     if folder.identity_token() != identity {
         return Ok(None);
     }
-    folder.empty(since).map(Some)
+    folder.empty(since, &mut BTreeSet::new()).map(Some)
+}
+
+/// The failure to open `path`, which says of a link that it is not followed.
+pub(crate) fn unopened(path: &Path, error: io::Error) -> io::Error {
+    let is_link = fs::symlink_metadata(path).is_ok_and(|found| found.is_symlink());
+    let path = path.display();
+    io::Error::new(
+        error.kind(),
+        if is_link {
+            format!(
+                "{path} is a link, which Layrs does not follow: put what it leads to in its place"
+            )
+        } else {
+            format!("open {path}: {error}")
+        },
+    )
 }
 
 fn validate_name(name: &OsStr) -> io::Result<()> {
@@ -934,11 +957,8 @@ mod directory_capability_tests {
         let folder = PinnedDirectory::open(&path).unwrap();
         fs::rename(&path, &moved).unwrap();
         fill();
-        let (later, before) = (
-            SystemTime::now() + std::time::Duration::from_secs(9),
-            SystemTime::UNIX_EPOCH,
-        );
-        assert!(folder.empty(later).unwrap());
+        let (later, before) = (Duration::MAX, Duration::ZERO);
+        assert!(folder.empty(later, &mut BTreeSet::new()).unwrap());
         assert_eq!(fs::read(path.join("sub/file")).unwrap(), b"bytes");
         assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
 

@@ -55,12 +55,18 @@ fn a_drop_refuses_what_changed_since_its_capture() {
     assert!(message.contains("cannot retire"), "{message}");
     assert_eq!(fs::read(folder.join("a.txt")).unwrap(), b"two");
 
-    // A program at work in the folder writes on after the last check.
+    // A program at work in the folder writes on after the last check. The date it
+    // gives to a file does not count, nor does the loss of another name.
     #[cfg(unix)]
     {
+        let date = |file: &Path, at| fs::File::open(file).unwrap().set_modified(at).unwrap();
+        fs::hard_link(folder.join("a.txt"), folder.join("twin.txt")).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+        date(&folder.join("new.txt"), later);
         std::thread::sleep(Duration::from_millis(50));
         let aside = set_aside(&folder, &identity).unwrap().unwrap();
         fs::write(aside.join("late.txt"), b"late").unwrap();
+        date(&aside.join("late.txt"), std::time::UNIX_EPOCH);
         let aside = aside.to_str().unwrap().to_owned();
         assert_eq!(purge_dropped(&[aside, identity]), 0);
         let left = fs::read_dir(&folder).unwrap();

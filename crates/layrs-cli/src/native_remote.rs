@@ -220,7 +220,7 @@ fn execute(prepared: PreparedRequest) -> Result<Rendered, CliError> {
             | Action::CloneProjection { .. }
             | Action::CloneProjectionSelected { .. }
     );
-    let new_folder = (clones && !root.exists()).then(|| NewFolder::make(&root));
+    let new_folder = clones.then(|| NewFolder::make(&root));
     let _new_folder = new_folder.transpose()?;
     let mut data = crate::native_interrupt::run_remote(&root, request(action)).map_err(error)?;
     if partial_publication {

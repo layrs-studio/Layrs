@@ -11,19 +11,25 @@ use layrs_core::scm::{LayerId, StepId};
 use layrs_store_local::scm_v1::NativeStoreOpen;
 use std::path::{Path, PathBuf};
 
-/// A folder made for a command, taken away again if the command leaves it empty.
-pub(crate) struct NewFolder(PathBuf);
+/// The folders made for a command, the deepest first, taken away again if the
+/// command leaves them empty.
+pub(crate) struct NewFolder(Vec<PathBuf>);
 
 impl NewFolder {
     pub fn make(path: &Path) -> Result<Self, CliError> {
-        std::fs::create_dir_all(path).map_err(error)?;
-        Ok(Self(path.to_owned()))
+        let missing = path.ancestors().take_while(|folder| !folder.exists());
+        let made = Self(missing.map(Path::to_owned).collect());
+        std::fs::create_dir_all(path).map_err(|e| {
+            CliError::usage(format!("cannot make the folder {}: {e}", path.display()))
+        })?;
+        Ok(made)
     }
 }
 
 impl Drop for NewFolder {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.0);
+        let mut made = self.0.iter();
+        made.all(|folder| std::fs::remove_dir(folder).is_ok());
     }
 }
 

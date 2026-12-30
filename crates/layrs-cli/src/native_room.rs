@@ -18,7 +18,7 @@ use layrs_store_local::empty_folder;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 /// `layrs room location`: applies a change to this project's or the user's
@@ -192,11 +192,11 @@ pub fn run(cli: &Cli, command: &RoomCommand) -> Result<Rendered, CliError> {
             project.release_session();
             let _lock = project.lock_room(&room.name).map_err(error)?;
             // No Room is made from it meanwhile either, and none merges into it.
-            let is_met = here.rooms.iter().any(|other| other.goes_to(&room));
+            let rooms = project.rooms().map_err(error)?;
+            let is_met = rooms.iter().any(|other| other.goes_to(&room));
             let turn = is_met.then(|| project.lock_merges());
             let _turn = turn.transpose().map_err(error)?;
             let room = found(&room.name, project.room_again(&room))?;
-            let rooms = project.rooms().map_err(error)?;
             let above = room.source_layer_id.clone();
             let above = above.map(|layer| (here.layer_label(&layer), layer));
             let family = Family { rooms, above };
@@ -281,7 +281,13 @@ fn new(
             path.display()
         )));
     }
-    let _new_folder = prepare_empty_folder(&path)?;
+    if std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_some()) {
+        return Err(CliError::usage(format!(
+            "Room folder {} already exists and is not empty",
+            path.display()
+        )));
+    }
+    let _new_folder = NewFolder::make(&path)?;
     workspace.check_worktree_root(&path).map_err(error)?;
     let path_text = path
         .to_str()
@@ -1277,7 +1283,7 @@ pub fn purge_dropped(args: &[String]) -> i32 {
         if !path.exists() {
             return 0;
         }
-        let removed = match empty_folder(&path, identity, UNIX_EPOCH + since) {
+        let removed = match empty_folder(&path, identity, since) {
             // Only an empty folder is removed by path: one that took this name
             // since then keeps its content.
             Ok(Some(true)) => std::fs::remove_dir(&path),
@@ -1305,7 +1311,7 @@ pub fn purge_dropped(args: &[String]) -> i32 {
 /// never following a link. No program was at work in a folder that Windows
 /// renamed. `None`, with nothing deleted, if another folder is there.
 #[cfg(windows)]
-fn empty_folder(path: &Path, identity: &str, _: SystemTime) -> std::io::Result<Option<bool>> {
+fn empty_folder(path: &Path, identity: &str, _: Duration) -> std::io::Result<Option<bool>> {
     // Held in place from the identity check until its content is gone.
     let _pin = pin_folder(path)?;
     if !same_folder(path, identity) {
@@ -1428,20 +1434,6 @@ fn free_room_folder(parent: &Path, name: &str) -> PathBuf {
         .unwrap_or(first)
 }
 
-/// Makes `path`, unless it is an empty folder already: a Room never adopts any
-/// other.
-fn prepare_empty_folder(path: &Path) -> Result<Option<NewFolder>, CliError> {
-    match std::fs::read_dir(path).map(|mut entries| entries.next().is_none()) {
-        Ok(true) => Ok(None),
-        Ok(false) => Err(CliError::usage(format!(
-            "Room folder {} already exists and is not empty",
-            path.display()
-        ))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => NewFolder::make(path).map(Some),
-        Err(e) => Err(error(e)),
-    }
-}
-
 fn kind_text(kind: RoomKind) -> &'static str {
     match kind {
         RoomKind::Virtual => "virtual",
@@ -1450,8 +1442,8 @@ fn kind_text(kind: RoomKind) -> &'static str {
 }
 
 fn unix_millis() -> String {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_millis().to_string())
         .unwrap_or_default()
 }
