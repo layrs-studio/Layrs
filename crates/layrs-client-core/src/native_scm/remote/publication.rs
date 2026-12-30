@@ -41,7 +41,10 @@ impl NativeRemote {
             self.transfer_begin_commit()?;
             prepared
         };
-        binding.observed = Some(remote);
+        // Candidates leave this folder at the View it received.
+        if mode.is_some() {
+            binding.observed = Some(remote);
+        }
         binding.pending = Some(request);
         save_binding(workspace, &binding)?;
         // The lock is held until the matching receipt is recorded.

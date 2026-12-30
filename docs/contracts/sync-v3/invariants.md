@@ -270,7 +270,8 @@ authorization, compare-and-swap behavior and replay.
     head is ancestor-or-equal to a proposed head. Result for that Layer is
     `antichain(proposed)`.
 46. `integrate` may be stale when expected View/generation matches history and
-    each proposed head descends from an observed head. Result is
+    each proposed head descends from an observed head, or every observed head is
+    ancestor-or-equal to a proposed head. Result is
     `antichain(heads(current,L) ∪ heads(proposed,L))`; unrelated concurrent heads
     survive.
 47. `choose` requires expected View/generation equal current, discard

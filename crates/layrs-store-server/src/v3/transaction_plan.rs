@@ -307,14 +307,15 @@ impl LayerChange<'_> {
         old == new || self.history.precedes(old, new)
     }
 
+    /// Whether a wanted head includes `old`.
+    fn kept(&self, old: &StepId) -> bool {
+        self.target.iter().any(|new| self.covers(old, new))
+    }
+
     /// The current heads that no wanted one includes.
     fn discarded(&self) -> Vec<StepId> {
-        let kept = |old: &&StepId| self.target.iter().any(|new| self.covers(old, new));
-        self.previous
-            .iter()
-            .filter(|old| !kept(old))
-            .cloned()
-            .collect()
+        let lost = self.previous.iter().filter(|old| !self.kept(old));
+        lost.cloned().collect()
     }
 
     fn advance(&self) -> Result<Vec<StepId>, Rejection> {
@@ -326,7 +327,8 @@ impl LayerChange<'_> {
 
     fn integrate(&self) -> Result<Vec<StepId>, Rejection> {
         let descends = |new| self.observed.iter().any(|old| self.covers(old, new));
-        if !self.observed.is_empty() && !self.target.iter().all(descends) {
+        // A client that received heads beside its own proposes them all.
+        if !self.target.iter().all(descends) && !self.observed.iter().all(|old| self.kept(old)) {
             return Err(invalid(
                 "integration head does not descend from observed history",
             ));
@@ -607,6 +609,31 @@ mod tests {
         assert_eq!(plan.view.layer_heads()[0].step_ids().len(), 2);
         assert_eq!(plan.view.marker_ids(), current.marker_ids());
         assert!(plan.layers[0].divergence_created);
+    }
+    #[test]
+    fn integration_adds_a_head_beside_all_that_were_observed() {
+        let root = step(1, &[]);
+        let ours = step(2, &[&root]);
+        let theirs = step(3, &[&root]);
+        let later = step(4, &[&theirs]);
+        let graph = [&root, &ours, &theirs, &later];
+        let expected = view(&[&theirs]);
+        let proposed = view(&[&ours, &theirs]);
+        let integration = mutation(&expected, &proposed, LayerMutationMode::Integrate);
+        let resulting = |current: &RepositoryView, generation| {
+            plan_view(
+                &graph,
+                current,
+                generation,
+                &expected,
+                &proposed,
+                &integration,
+            )
+            .unwrap()
+            .view
+        };
+        assert_eq!(resulting(&expected, 1), proposed);
+        assert_eq!(resulting(&view(&[&later]), 2), view(&[&ours, &later]));
     }
     #[test]
     fn stale_advance_and_unrelated_integration_are_rejected() {
