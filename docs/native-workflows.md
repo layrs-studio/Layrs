@@ -79,7 +79,7 @@ layrs release create 1.0.0
 
 Sélecteurs : ID `blake3:…`, nom exact `@layer:…`, `@marker:…` ou `@release:…`. Aucun choix implicite parmi des doublons ou plusieurs têtes. Une page d'historique fournit un curseur JSON réutilisable avec `--cursor` ; il reste ancré sur son Step initial pendant de nouvelles captures. Le filtre chemin suit le chemin exact et ne déduit pas les renommages.
 
-Undo/redo et restauration de View ajoutent des Operations ; l'histoire n'est pas supprimée. Après un nouveau travail, `redo OPERATION_ID` exige une cible explicite. Desktop propose les aperçus avant restauration et transformation. Si un journal de matérialisation reste ouvert après panne, `status` signale `needsRepair` et `layrs recover` vérifie les fichiers puis restaure les originaux ou finalise le résultat déjà commité. Une modification extérieure ambiguë bloque la réparation et conserve les sauvegardes.
+Undo/redo et restauration de View ajoutent des Operations ; l'histoire n'est pas supprimée. L'undo d'un conflit garde dans le dossier les modifications faites depuis. Après un nouveau travail, `redo OPERATION_ID` exige une cible explicite. Desktop propose les aperçus avant restauration et transformation. Si un journal de matérialisation reste ouvert après panne, `status` signale `needsRepair` et `layrs recover` vérifie les fichiers puis restaure les originaux ou finalise le résultat déjà commité. Une modification extérieure ambiguë bloque la réparation et conserve les sauvegardes.
 
 ## Rejouer, inverser et regrouper
 
@@ -130,7 +130,7 @@ layrs remote logout --endpoint https://layrs.example.com
 
 `login` affiche un code à approuver sur la page HTTPS de l'instance. `LAYRS_SERVER_ENDPOINT` évite de répéter `--endpoint`. Une autorité privée peut être fournie avec `--ca certificat.pem` ; la vérification du certificat reste activée. Le dossier de clonage doit déjà exister et être vide.
 
-Une publication dont la réponse a été perdue reste inscrite localement : relancer la publication réutilise sa transaction. `publish --integrate` conserve les têtes concurrentes, sans choisir arbitrairement un contenu. Les Operations et chemins Worktree restent locaux. Layers, markers et releases sont publiés avec leurs identités natives. Les protections et droits sont vérifiés par le serveur, y compris pour les appels directs à l'API.
+Une publication dont la réponse a été perdue reste inscrite localement : relancer la publication réutilise sa transaction. `publish --integrate` conserve les têtes concurrentes, sans choisir arbitrairement un contenu. Quand les deux côtés ont avancé, un Layer a plusieurs têtes après une réception ou cette publication : `layrs weave main --target main` les réunit, puis `publish`. Les Operations et chemins Worktree restent locaux. Layers, markers et releases sont publiés avec leurs identités natives. Les protections et droits sont vérifiés par le serveur, y compris pour les appels directs à l'API.
 
 Desktop et Studio Web exposent les propositions de revue, versions, commentaires, approbations et demandes de modification. Les décisions se rapportent à la version exacte ; une nouvelle proposition ne récupère pas automatiquement les anciennes approbations. Le panneau CI lit les exécutions et preuves produites par le service.
 

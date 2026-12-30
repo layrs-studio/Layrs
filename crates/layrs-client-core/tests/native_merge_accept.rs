@@ -698,7 +698,7 @@ fn store_refuses_a_local_weave_operation_without_canonical_receipt() {
 }
 
 #[test]
-fn undo_and_redo_conflicted_weave_preserve_projection_and_reject_local_edits() {
+fn undo_and_redo_of_a_conflicted_weave_keep_the_files_and_later_edits() {
     let f = Fixture::new();
     let w = f.workspace();
     let source = branch(&f, &w);
@@ -710,16 +710,26 @@ fn undo_and_redo_conflicted_weave_preserve_projection_and_reject_local_edits() {
         .unwrap();
     w.accept_merge(&preview).unwrap();
     let conflicted = w.state().unwrap().view.clone();
-    f.write("code.ts", b"local edits\n");
-    assert!(w.undo().is_err());
-    assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"local edits\n");
-    f.write("code.ts", b"target\n");
     w.undo().unwrap();
     assert_eq!(w.state().unwrap().view, before);
     assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"target\n");
     w.redo(None).unwrap();
     assert_eq!(w.state().unwrap().view, conflicted);
     assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"target\n");
+
+    // Edits cannot be captured on the conflict, nor replaced by older files.
+    f.write("code.ts", b"local edits\n");
+    assert!(w.capture().is_err());
+    let first = w.operations(100).unwrap().last().unwrap().id().clone();
+    assert!(w.restore_operation(&first, OperationKind::Restore).is_err());
+    assert_eq!(w.state().unwrap().view, conflicted);
+    // The undo of the conflict moves no file: it keeps them, to capture.
+    w.undo().unwrap();
+    assert_eq!(w.state().unwrap().view, before);
+    assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"local edits\n");
+    w.capture().unwrap();
+    assert!(!w.is_dirty().unwrap());
+    assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"local edits\n");
 }
 #[test]
 fn manual_binary_then_empty_replacements_are_atomic_partial_stale_safe_and_replayable() {

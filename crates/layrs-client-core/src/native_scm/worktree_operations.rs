@@ -64,7 +64,10 @@ impl<'s> Frontier<'s> {
 }
 
 pub(super) const ON_A_CONFLICT: &str =
-    "the folder stands on a conflict: resolve it, or undo, first";
+    "the folder stands on a conflict: resolve it first, or go back with `layrs undo`, which keeps your edits";
+
+pub(super) const EDITS_ON_A_CONFLICT: &str =
+    "the folder has edits beside its conflict: put them aside, or go back with `layrs undo`, which keeps them";
 
 /// The state in `source` of its own Worktree.
 pub(super) fn own_worktree(source: &WorkspaceState) -> Result<&WorktreeViewState> {

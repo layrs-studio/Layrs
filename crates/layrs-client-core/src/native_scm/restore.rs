@@ -2,7 +2,9 @@ use super::Result;
 use super::{
     prepare,
     references::{admitted_step, base_step, layer_heads},
-    worktree_operations::{moved_heads, next_view, own_worktree, ready_on, view_on_step, Frontier},
+    worktree_operations::{
+        moved_heads, next_view, own_worktree, ready_on, view_on_step, Frontier, EDITS_ON_A_CONFLICT,
+    },
     *,
 };
 use layrs_core::scm::*;
@@ -89,14 +91,16 @@ impl NativeWorkspace {
         let initial = self.state()?;
         let current = own_worktree(&initial)?;
         if current.status() == WorktreeStatus::Conflicted {
-            // A conflicted Layer has no writable projection of its result Tree.
-            // Restoring is safe only while the retained old projection is exact.
-            let snapshot =
-                self.capture_projection_streaming(&initial, SnapshotLimits::streaming())?;
-            if current.materialized_tree_id() != Some(snapshot.root_tree_id()) {
-                return Err(NativeClientError::InvalidState(
-                    "capture or preserve local edits before restoring a conflicted Worktree",
-                ));
+            // Edits cannot be captured on a conflict. They stay in the folder
+            // when it goes back to the Step whose files it holds, as after the
+            // undo of that conflict; no other Step may replace them.
+            let (_, step) = self.view_after(&initial, target)?;
+            if current.base_step_id() != Some(&step) {
+                let snapshot =
+                    self.capture_projection_streaming(&initial, SnapshotLimits::streaming())?;
+                if current.materialized_tree_id() != Some(snapshot.root_tree_id()) {
+                    return Err(NativeClientError::InvalidState(EDITS_ON_A_CONFLICT));
+                }
             }
         } else {
             self.capture_with_reason(CaptureReason::BeforeOperation)?;
@@ -183,6 +187,10 @@ impl NativeWorkspace {
         let [step] = layer_heads(&source, &layer)? else {
             return Err(NativeClientError::NeedsIntegration);
         };
+        let own = own_worktree(&source)?;
+        if own.active_layer_id() == Some(&layer) && own.base_step_id() == Some(step) {
+            return Ok(step.clone());
+        }
         let (before, after) =
             self.read_projections(source.space.id(), &base_step(&source)?, step)?;
         let _span = layrs_store_local::perf::span("switch.apply_transition");

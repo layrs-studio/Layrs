@@ -1,7 +1,9 @@
 use super::accept::PlannedResult;
 use super::*;
 use crate::native_scm::{
-    restore::HeldSessionGuard, worktree_operations::own_worktree, SnapshotLimits,
+    restore::HeldSessionGuard,
+    worktree_operations::{own_worktree, EDITS_ON_A_CONFLICT},
+    SnapshotLimits,
 };
 use layrs_store_local::scm_v1::materialize::NoMaterializationFaults;
 
@@ -97,7 +99,7 @@ impl NativeWorkspace {
         }
         let folder = self.capture_projection_streaming(source, SnapshotLimits::streaming())?;
         if worktree.materialized_tree_id() != Some(folder.root_tree_id()) {
-            return Err(NativeClientError::StaleCapture);
+            return Err(NativeClientError::InvalidState(EDITS_ON_A_CONFLICT));
         }
         Ok(())
     }
