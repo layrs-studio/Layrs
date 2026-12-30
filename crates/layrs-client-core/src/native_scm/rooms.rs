@@ -123,6 +123,19 @@ fn follows(worktree: &Worktree, view: &RepositoryView, layer: &LayerId) -> bool 
     state.and_then(WorktreeViewState::active_layer_id) == Some(layer)
 }
 
+/// `steps`, without any that another one holds.
+fn last_of(store: &NativeStoreOpen, steps: &BTreeSet<StepId>) -> Result<Vec<StepId>> {
+    let reader = NativeScmReader::new(store)?;
+    let mut last = Vec::new();
+    for step in steps {
+        if !reader.is_held(step, steps.iter().filter(|other| *other != step))? {
+            last.push(step.clone());
+        }
+    }
+    Ok(last)
+}
+
+/// Not to be asked of the project, whose `.layrs` is the Store.
 fn is_gone(worktree: &Worktree) -> bool {
     let root = Path::new(worktree.checkout_root());
     is_folder_gone(root, Some(worktree.id().as_str()))
@@ -351,7 +364,7 @@ impl NativeWorkspace {
 
     /// The Worktrees whose files follow `layer`, with what each sees: first those
     /// whose folder is there.
-    pub(super) fn following(
+    fn following(
         store: &NativeStoreOpen,
         layer: &LayerId,
     ) -> Result<Vec<(Worktree, RepositoryView)>> {
@@ -361,21 +374,32 @@ impl NativeWorkspace {
         Ok(following)
     }
 
-    /// The heads of `layer` in the folders whose files follow it, or, if none is
-    /// there, `latest_heads`.
+    /// The heads of `layer` in the folders whose files follow it, without any that
+    /// another one holds, or, if no such folder is there, `latest_heads`.
     pub(super) fn heads_elsewhere(
         &self,
         store: &NativeStoreOpen,
         layer: &LayerId,
     ) -> Result<Vec<StepId>> {
-        let mut following = Self::following(store, layer)?;
-        following.retain(|(worktree, _)| !is_gone(worktree));
-        if following.is_empty() {
+        let project = self.project_identity()?;
+        let mut heads = BTreeSet::new();
+        for (worktree, view) in Self::views(store)? {
+            let is_there = || project == worktree.filesystem_identity() || !is_gone(&worktree);
+            if follows(&worktree, &view, layer) && is_there() {
+                heads.extend(view.heads_of(layer).iter().cloned());
+            }
+        }
+        if heads.is_empty() {
             return self.latest_heads(layer);
         }
-        let heads = following.iter().flat_map(|(_, view)| view.heads_of(layer));
-        let heads: BTreeSet<_> = heads.cloned().collect();
-        Ok(Vec::from_iter(heads))
+        last_of(store, &heads)
+    }
+
+    /// The identity of the project's own folder, which holds the Store.
+    fn project_identity(&self) -> Result<String> {
+        let project = self.store_root().parent();
+        let project = project.ok_or(NativeClientError::Missing("folder of the project"))?;
+        Ok(ordinary_identity(project)?)
     }
 
     /// The Worktrees, with what each sees.
@@ -395,23 +419,15 @@ impl NativeWorkspace {
     pub fn latest_heads(&self, layer: &LayerId) -> Result<Vec<StepId>> {
         let store = self.session_store()?;
         let state = self.state_with(&store)?;
-        let project = self.store_root().parent().map(ordinary_identity);
-        let project = project.transpose()?;
+        let project = self.project_identity()?;
         let mut heads: BTreeSet<_> = state.view.heads_of(layer).iter().cloned().collect();
         for (worktree, view) in Self::views(&store)? {
-            let is_project = project.as_deref() == Some(worktree.filesystem_identity());
+            let is_project = project == worktree.filesystem_identity();
             if is_project || follows(&worktree, &view, layer) {
                 heads.extend(view.heads_of(layer).iter().cloned());
             }
         }
-        let reader = NativeScmReader::new(&store)?;
-        let mut latest = Vec::new();
-        for step in &heads {
-            if !reader.is_held(step, heads.iter().filter(|other| *other != step))? {
-                latest.push(step.clone());
-            }
-        }
-        Ok(latest)
+        last_of(&store, &heads)
     }
 
     /// Whether `layer` holds `step` for good, as one of the folders whose files
