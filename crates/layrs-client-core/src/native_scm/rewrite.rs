@@ -249,6 +249,18 @@ impl NativeWorkspace {
         )
     }
 
+    /// Applies what `prepare` plans, planned again when another command overtook it.
+    pub fn rewrite(
+        &self,
+        prepare: impl Fn() -> Result<NativeRewritePlan>,
+    ) -> Result<(NativeRewritePlan, StepId)> {
+        self.retry(|| {
+            let plan = prepare()?;
+            let step = self.apply_rewrite(&plan)?;
+            Ok((plan, step))
+        })
+    }
+
     /// Does not recapture or reinterpret a stale plan. The materializer verifies
     /// exact disk preconditions and CAS state before publishing the Operation.
     pub fn apply_rewrite(&self, plan: &NativeRewritePlan) -> Result<StepId> {

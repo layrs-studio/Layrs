@@ -190,6 +190,10 @@ impl NativeWorkspace {
     }
 
     pub fn hide_marker(&self, id: &MarkerId) -> Result<()> {
+        self.retry(|| self.hide_marker_once(id))
+    }
+
+    fn hide_marker_once(&self, id: &MarkerId) -> Result<()> {
         let source = self.state()?;
         if !source.view.marker_ids().contains(id) {
             return Err(NativeClientError::Missing("visible Marker"));
@@ -222,6 +226,10 @@ impl NativeWorkspace {
     /// Restore visibility of this exact immutable Marker without moving any
     /// Layer, restoring an old View, or capturing the current worktree.
     pub fn show_marker(&self, id: &MarkerId) -> Result<Marker> {
+        self.retry(|| self.show_marker_once(id))
+    }
+
+    fn show_marker_once(&self, id: &MarkerId) -> Result<Marker> {
         let source = self.state()?;
         let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
@@ -267,14 +275,14 @@ impl NativeWorkspace {
     }
 
     fn create_release_once(&self, version: &str, notes: &str) -> Result<Release> {
-        if self.releases()?.iter().any(|r| r.version() == version) {
-            return Err(NativeClientError::InvalidState(
-                "Release version already visible",
-            ));
-        }
         let stamp = MutationStamp::fresh()?;
         let id = ReleaseId::parse(format!("release:{}", uuid::Uuid::new_v4()))?;
         let (source, release) = self.capture_to_make(CaptureReason::ManualSnapshot, |source| {
+            if self.releases()?.iter().any(|r| r.version() == version) {
+                return Err(NativeClientError::InvalidState(
+                    "Release version already visible",
+                ));
+            }
             Ok(Release::new(
                 id.clone(),
                 source.space.id().clone(),
@@ -288,11 +296,6 @@ impl NativeWorkspace {
                 Metadata::empty(),
             )?)
         })?;
-        if self.releases()?.iter().any(|r| r.version() == version) {
-            return Err(NativeClientError::InvalidState(
-                "Release version already visible",
-            ));
-        }
         let mut ids = source.view.release_ids().to_vec();
         ids.push(release.id().clone());
         let next = RepositoryView::new(

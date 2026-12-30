@@ -189,7 +189,7 @@ impl fmt::Display for NativeClientError {
             ),
             Self::NeedsRepair => write!(
                 f,
-                "another command is writing this folder, or stopped while it did: wait for it, or run `layrs recover`"
+                "a write to this folder stopped part way: run `layrs recover`"
             ),
             Self::Selector(error) => error.fmt(f),
             Self::CreationStopped(cause) => {

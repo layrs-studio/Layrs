@@ -145,8 +145,8 @@ impl NativeWorkspace {
         self.status_report_full(store, state, trust_index)
     }
 
-    /// The status after a write to the folder that had not ended in `state`, or
-    /// that this one is to be recovered.
+    /// The status once the write to the folder that `state` met has ended, or that
+    /// the folder is to be recovered.
     fn status_beside_a_write(
         &self,
         state: super::WorkspaceState,

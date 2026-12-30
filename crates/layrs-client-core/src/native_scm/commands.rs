@@ -467,8 +467,8 @@ fn preview_view(workspace: &NativeWorkspace, operation: &OperationId) -> Result<
 /// The state of the folder and its history. With `known`, only that nothing
 /// changed since the status of that digest, if so.
 fn status(workspace: &NativeWorkspace, known: Option<String>) -> Result<Value> {
-    let state = workspace.state()?;
     let needs_repair = workspace.needs_repair()?;
+    let state = workspace.state()?;
     let changed = if needs_repair {
         None
     } else {

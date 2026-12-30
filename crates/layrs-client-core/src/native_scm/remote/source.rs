@@ -20,12 +20,15 @@ pub(super) fn require_unedited(
     workspace: &NativeWorkspace,
     state: &WorkspaceState,
 ) -> RemoteResult<()> {
-    if is_edited(workspace, state)? {
-        return Err(NativeRemoteError::Invalid(
-            "checkout has edits; capture, resolve or preserve them first",
-        ));
+    if !is_edited(workspace, state)? {
+        return Ok(());
     }
-    Ok(())
+    if !is_same_state(state, &workspace.state()?) {
+        return Err(NativeRemoteError::Local(NativeClientError::StaleCapture));
+    }
+    Err(NativeRemoteError::Invalid(
+        "checkout has edits; capture, resolve or preserve them first",
+    ))
 }
 
 /// The state that holds the files of the checkout, captured from `state`. With
