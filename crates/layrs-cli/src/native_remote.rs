@@ -316,7 +316,7 @@ fn human_answer(data: &Value) -> Result<String, CliError> {
     let layers = data.pointer("/received/divergentLayers");
     if let Some(joins) = layers.and_then(divergent) {
         return Ok(format!(
-            "Received. Both sides moved.\n{joins}, then publish."
+            "Received. Both sides moved: join the heads, then publish.\n{joins}"
         ));
     }
     if data["status"] == "cloned" && data["conflicted"] == true {

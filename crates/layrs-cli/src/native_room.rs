@@ -916,7 +916,7 @@ fn drop_room(
     if !discard_ignored {
         refuse_ignored(&room, &outside, &room.path)?;
     }
-    let on_layer = keep_on_layer(project, &room, &head)?;
+    let kept = keep_on_layer(project, &room, &head)?;
     let purging = match room.kind {
         #[cfg(windows)]
         RoomKind::Virtual => drop_virtual_folder(cli, project, &mut room)?,
@@ -934,36 +934,41 @@ fn drop_room(
             room.name, room.name
         ))
     })?;
-    let kept = if on_layer {
-        format!("its Steps stay on Layer {}", room.layer_name)
+    let place = if kept.is_some() { "on" } else { "not on" };
+    let files = if kept == Some(true) {
+        "; project files updated"
     } else {
-        format!("its last Step is {head}")
+        ""
     };
     Ok(Rendered {
-        human: format!("Room {} dropped; {kept}", room.name),
-        data: json!({ "room": room, "dropped": true, "stepId": head, "unmergedKept": !settled, "purging": purging }),
+        human: format!(
+            "Room {} dropped; its last Step is {head}, {place} Layer {}{files}",
+            room.name, room.layer_name
+        ),
+        data: json!({ "room": room, "dropped": true, "stepId": head, "onLayer": kept.is_some(), "unmergedKept": !settled, "purging": purging }),
     })
 }
 
 /// Moves the Room's Layer to its last Step in the project, which saw that Layer
 /// only as the Room began: with its folder gone, nothing else leads there.
-/// `false` when `head` is on another line than that Layer.
+/// Answers whether the project's files moved with it, `None` when that Step is
+/// on another line than the Layer.
 fn keep_on_layer(
     project: &NativeWorkspace,
     room: &RoomRecord,
     head: &str,
-) -> Result<bool, CliError> {
+) -> Result<Option<bool>, CliError> {
     let layer = LayerId::parse(room.layer_id.clone()).map_err(error)?;
     let head = StepId::parse(head).map_err(error)?;
     if project.layer_contains_step(&layer, &head).map_err(error)? {
-        return Ok(true);
+        return Ok(Some(false));
     }
     let Some(seen) = layer_head(project, room)? else {
-        return Ok(false);
+        return Ok(None);
     };
     match project.fast_forward_layer(&layer, &seen, &head) {
-        Ok(_) => Ok(true),
-        Err(NativeClientError::NeedsIntegration) => Ok(false),
+        Ok(materialized) => Ok(Some(materialized)),
+        Err(NativeClientError::NeedsIntegration) => Ok(None),
         Err(e) => Err(error(e)),
     }
 }
