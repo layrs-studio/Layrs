@@ -34,6 +34,20 @@ impl History {
         self.step(&files, &[from])
     }
 
+    /// `step` with every file of its root executable.
+    fn executable(&mut self, step: &StepId) -> StepId {
+        let step = self.0.steps[step].clone();
+        let entries = self.0.trees[step.root_tree_id()].entries().iter();
+        let entries =
+            entries.map(|entry| TreeEntry::new(entry.name().clone(), entry.target().clone(), true));
+        let tree = Tree::new(entries.collect()).unwrap();
+        let parents = step.parent_step_ids().to_vec();
+        let step = Step::new(parents, tree.id().clone()).unwrap();
+        self.0.trees.insert(tree.id().clone(), tree);
+        self.0.steps.insert(step.id().clone(), step.clone());
+        step.id().clone()
+    }
+
     /// Merges with only what `MergeBases` and `RenameMerge` say that a merge reads.
     fn merge(&mut self, one: &StepId, other: &StepId) -> StepId {
         let mut heads = vec![one.clone(), other.clone()];
@@ -538,6 +552,13 @@ fn a_file_that_each_side_keeps_elsewhere_is_in_a_conflict() {
     let open = history.merge(&open[0], &open[1]);
     let open = history.merge(&open, &bases[1]);
     let merged = history.merge(&one, &open);
+    assert_eq!(history.files(&merged), in_conflict(&["one", "two"]));
+    // It is the same file if one of them is executable.
+    let base = history.executable(&bases[1]);
+    let [plain, other] =
+        ["one", "two"].map(|path| step(&mut history, &[(path, "1")], &[&bases[0], &base]));
+    let other = history.executable(&other);
+    let merged = history.merge(&plain, &other);
     assert_eq!(history.files(&merged), in_conflict(&["one", "two"]));
     // Two of three heads keep it.
     let two = step(&mut history, &[("two", "1")], &parents);
