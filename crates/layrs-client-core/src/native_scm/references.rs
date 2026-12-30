@@ -56,26 +56,10 @@ impl NativeClient {
 }
 
 impl NativeWorkspace {
-    /// Captures the folder, then answers the state after it and what `make`
-    /// makes there. `make` sees the state before first: input it refuses
-    /// captures nothing.
-    fn capture_to_make<T>(
-        &self,
-        make: impl Fn(&WorkspaceState) -> Result<T>,
-    ) -> Result<(WorkspaceState, T)> {
-        let store = self.open_store()?;
-        let state = self.state_with(&store)?;
-        make(&state)?;
-        self.capture_in(store, state)?;
-        let state = self.state()?;
-        let made = make(&state)?;
-        Ok((state, made))
-    }
-
     pub fn create_layer(&self, name: &str) -> Result<Layer> {
         let stamp = MutationStamp::fresh()?;
         let id = LayerId::parse(format!("layer:{}", uuid::Uuid::new_v4()))?;
-        let (source, layer) = self.capture_to_make(|source| {
+        let (source, layer) = self.capture_to_make(CaptureReason::ManualSnapshot, |source| {
             if source.layers.iter().any(|l| l.name() == name) {
                 return Err(NativeClientError::InvalidState(
                     "Layer name already visible",
@@ -94,22 +78,36 @@ impl NativeWorkspace {
                 Metadata::empty(),
             )?)
         })?;
-        let mut heads = source.view.layer_heads().to_vec();
-        heads.push(LayerHeadSet::new(
-            layer.id().clone(),
-            vec![base_step(&source)?],
-        )?);
-        let next = next_view(&source, heads, own_worktree(&source)?.clone())?;
-        let change = self.client().prepare_metadata_change(
-            &source,
-            next,
+        let (step, records) = (
+            base_step(&source)?,
             vec![EntityRecord::Layer(layer.clone())],
+        );
+        self.add_layer(&source, layer.id(), &step, records, "Create Layer", stamp)?;
+        Ok(layer)
+    }
+
+    /// Adds `layer`, on `step`, to those this folder sees.
+    pub(super) fn add_layer(
+        &self,
+        source: &WorkspaceState,
+        layer: &LayerId,
+        step: &StepId,
+        records: Vec<EntityRecord>,
+        summary: &str,
+        stamp: MutationStamp,
+    ) -> Result<()> {
+        let mut heads = source.view.layer_heads().to_vec();
+        heads.push(LayerHeadSet::new(layer.clone(), vec![step.clone()])?);
+        let change = self.client().prepare_metadata_change(
+            source,
+            next_view(source, heads, own_worktree(source)?.clone())?,
+            records,
             OperationKind::MoveLayerHeads,
-            "Create Layer",
+            summary,
             stamp,
         )?;
         self.client().accept(&change)?;
-        Ok(layer)
+        Ok(())
     }
 
     pub fn markers(&self) -> Result<Vec<Marker>> {
@@ -147,7 +145,7 @@ impl NativeWorkspace {
     pub fn create_marker(&self, name: &str, notes: &str) -> Result<Marker> {
         let stamp = MutationStamp::fresh()?;
         let id = MarkerId::parse(format!("marker:{}", uuid::Uuid::new_v4()))?;
-        let (source, marker) = self.capture_to_make(|source| {
+        let (source, marker) = self.capture_to_make(CaptureReason::ManualSnapshot, |source| {
             Ok(Marker::new(
                 id.clone(),
                 source.space.id().clone(),
@@ -264,7 +262,7 @@ impl NativeWorkspace {
         }
         let stamp = MutationStamp::fresh()?;
         let id = ReleaseId::parse(format!("release:{}", uuid::Uuid::new_v4()))?;
-        let (source, release) = self.capture_to_make(|source| {
+        let (source, release) = self.capture_to_make(CaptureReason::ManualSnapshot, |source| {
             Ok(Release::new(
                 id.clone(),
                 source.space.id().clone(),

@@ -2,7 +2,10 @@
 //! prepared once; checkout writes still pass the materializer's lock and CAS.
 use super::Result;
 use super::*;
-use crate::native_scm::worktree_operations::{own_worktree, EDITS_ON_A_CONFLICT};
+use crate::native_scm::{
+    references::base_step,
+    worktree_operations::{own_worktree, EDITS_ON_A_CONFLICT},
+};
 use layrs_core::scm::*;
 use layrs_store::scm::{CanonicalObject, EntityRecord, ScmReader};
 use layrs_store_local::scm_v1::{
@@ -88,10 +91,12 @@ impl NativeWorkspace {
         &self,
         operation: &OperationId,
         expected: &RestoreExpectation,
-    ) -> Result<OperationId> {
+    ) -> Result<RestoredView> {
         let checked = self.check_restore(Target::View(operation))?;
+        let before = base_step(&checked.state)?;
         let source = self.accept_restore_capture(checked, expected, true)?;
-        self.restore_operation_from_state(&source, operation, OperationKind::Restore)
+        let after = self.view_after(&source, operation)?;
+        self.show_view(&before, &source, after, OperationKind::Restore)
     }
 
     fn check_restore(&self, target: Target<'_>) -> Result<Checked> {

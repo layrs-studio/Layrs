@@ -1,6 +1,6 @@
 use super::{
     references::layer_heads, restore::retry_stale, NativeAcceptedMerge, NativeClientError,
-    NativeMergePreview, NativeWorkspace, Result,
+    NativeMergePreview, NativeWorkspace, Result, WorkspaceState,
 };
 use layrs_core::scm::*;
 use layrs_store::scm::{ScmReader, StoreObjectId};
@@ -243,17 +243,29 @@ impl NativeWorkspace {
         } else {
             None
         };
-        match capture {
+        let named = |state: &WorkspaceState| {
+            let heads = if source.starts_with("blake3:")
+                || source.starts_with("@marker:")
+                || source.starts_with("@release:")
+            {
+                vec![self.resolve_step_name(source)?.step_id]
+            } else {
+                layer_heads(state, &Self::layer_named_in(state, source)?)?.to_vec()
+            };
+            Ok::<_, NativeClientError>((Self::layer_named_in(state, target)?, heads))
+        };
+        let after_capture = match capture {
             Some(true) => {
-                self.capture_with_reason(CaptureReason::BeforeOperation)?;
+                let (_, named) = self.capture_to_make(CaptureReason::BeforeOperation, named)?;
+                Some(named)
             }
             Some(false) if self.is_dirty()? => {
                 return Err(NativeClientError::InvalidState(
                     "capture pending edits before requesting a read-only preview",
                 ));
             }
-            _ => {}
-        }
+            _ => None,
+        };
         // The structural preview only reads the Store: one held session. A
         // Lens host may run for long: it reads in sessions of its own, so
         // writers never wait on it.
@@ -262,15 +274,9 @@ impl NativeWorkspace {
         } else {
             None
         };
-        let target = self.layer_named(target)?;
-        let source_heads = if source.starts_with("blake3:")
-            || source.starts_with("@marker:")
-            || source.starts_with("@release:")
-        {
-            vec![self.resolve_step_name(source)?.step_id]
-        } else {
-            let source = self.layer_named(source)?;
-            layer_heads(&self.state()?, &source)?.to_vec()
+        let (target, source_heads) = match after_capture {
+            Some(named) => named,
+            None => named(&self.state()?)?,
         };
         let policy = FileMergePolicy::default();
         match host {

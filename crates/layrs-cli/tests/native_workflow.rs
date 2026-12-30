@@ -331,7 +331,7 @@ fn cli_operation_history_filters_and_cursor_keep_stdout_json() {
 }
 
 #[test]
-fn preview_with_pending_edits_never_captures_or_changes_checkout() {
+fn a_preview_or_a_refused_command_leaves_pending_edits_uncaptured() {
     let checkout = Checkout::new();
     fs::write(checkout.0.join("a"), "base").unwrap();
     checkout.run(&["init", "Preview"]);
@@ -339,11 +339,21 @@ fn preview_with_pending_edits_never_captures_or_changes_checkout() {
     checkout.run(&["layer", "create", "topic"]);
     fs::write(checkout.0.join("a"), "pending edit").unwrap();
     let before = checkout.run(&["status"]);
-    for args in [
-        vec!["weave", "topic", "--target", "main", "--preview"],
-        vec!["replay", "@marker:base", "--preview"],
-        vec!["revert", "@marker:base", "--preview"],
-        vec!["squash", "@marker:base", "--preview"],
+    let (preview, missing) = ("read-only preview", "missing");
+    let unknown = "operation:00000000-0000-0000-0000-000000000000";
+    for (args, why) in [
+        (
+            vec!["weave", "topic", "--target", "main", "--preview"],
+            preview,
+        ),
+        (vec!["replay", "@marker:base", "--preview"], preview),
+        (vec!["revert", "@marker:base", "--preview"], preview),
+        (vec!["squash", "@marker:base", "--preview"], preview),
+        (vec!["layer", "use", "other"], missing),
+        (vec!["weave", "other", "--target", "main"], missing),
+        (vec!["weave", "topic", "--target", "other"], missing),
+        (vec!["redo", unknown], missing),
+        (vec!["restore-view", unknown], missing),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
             .current_dir(&checkout.0)
@@ -351,7 +361,7 @@ fn preview_with_pending_edits_never_captures_or_changes_checkout() {
             .output()
             .unwrap();
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("read-only preview"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(why));
         assert_eq!(checkout.run(&["status"]), before);
         assert_eq!(
             fs::read_to_string(checkout.0.join("a")).unwrap(),
@@ -601,12 +611,19 @@ fn a_command_that_conflicts_says_so_and_where_to_see_it() {
         assert!(listed.starts_with("list.txt  "), "{listed}");
     }
 
-    // The edits that an undo takes away come back as it says.
+    // An undo takes away the edits alone, and they come back as it says.
+    let before = fs::read_to_string(&file).unwrap();
     fs::write(&file, "edited").unwrap();
     let undone = said(&["undo"]);
     assert!(undone.contains("`layrs redo` brings them back"), "{undone}");
-    assert_ne!(fs::read_to_string(&file).unwrap(), "edited");
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
     checkout.run(&["redo"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "edited");
+    // Those the redo shows again were not taken away.
+    checkout.run(&["undo"]);
+    fs::write(&file, "edited").unwrap();
+    let redone = said(&["redo"]);
+    assert!(!redone.contains("brings them back"), "{redone}");
     assert_eq!(fs::read_to_string(&file).unwrap(), "edited");
 }
 
@@ -857,6 +874,13 @@ fn restore_preview_refuses_changed_work_and_marker_visibility_preserves_it() {
         fs::read(checkout.0.join("file.txt")).unwrap(),
         b"changed after preview"
     );
+
+    // A guarded View names the Step that took the edits, as an undo does.
+    fs::write(checkout.0.join("file.txt"), b"edited").unwrap();
+    let view = checkout.run(&["restore-view", first_operation, "--preview"]);
+    let guard = serde_json::to_string(&view["preview"]["expected"]).unwrap();
+    let shown = checkout.run(&["restore-view", first_operation, "--expected", &guard]);
+    assert!(shown["capturedStepId"].is_string(), "{shown}");
 }
 
 #[test]

@@ -476,9 +476,10 @@ fn status(workspace: &NativeWorkspace, known: Option<String>) -> Result<Value> {
         workspace.changed_folder(true)?
     };
     let targets = workspace.undo_targets()?;
+    let can_undo = targets.undo.is_some() || (changed.is_some() && !state.conflicted());
     let markers = workspace.markers()?;
     let releases = workspace.releases()?;
-    let mut answer = json!({"state":state,"needsRepair":needs_repair,"changes":null,"canUndo":targets.undo.is_some(),"canRedo":targets.redo.is_some(),"markers":markers,"releases":releases});
+    let mut answer = json!({"state":state,"needsRepair":needs_repair,"changes":null,"canUndo":can_undo,"canRedo":targets.redo.is_some(),"markers":markers,"releases":releases});
     let digest = known
         .is_some()
         .then(|| status_digest(&answer, changed.as_ref()))

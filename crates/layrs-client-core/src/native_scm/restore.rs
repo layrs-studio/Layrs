@@ -38,7 +38,7 @@ pub(super) struct Transition<'a> {
 #[serde(rename_all = "camelCase")]
 pub struct RestoredView {
     pub operation_id: OperationId,
-    /// The Step that took the edits of the folder first, if it had any.
+    /// The Step that took the edits of the folder out of it, if it had any.
     pub captured_step_id: Option<StepId>,
 }
 
@@ -56,13 +56,23 @@ impl NativeWorkspace {
         )?)
     }
 
-    /// Goes back to before the last work that shows. An undo is not such work:
-    /// the next one goes further back.
+    /// Goes back to before the last work that shows, which is the edits of the
+    /// folder if it has any. An undo is not such work: the next one goes
+    /// further back.
     pub fn undo(&self) -> Result<RestoredView> {
-        let target = self.undo_targets()?.undo;
-        let target = target.ok_or(NativeClientError::InvalidState(
-            "no earlier Operation to go back to",
-        ))?;
+        let target = match self.undo_targets()?.undo {
+            Some(target) => target,
+            // Only edits, if any, are left to take back.
+            None => {
+                let state = self.state()?;
+                if state.conflicted() || !self.is_dirty()? {
+                    return Err(NativeClientError::InvalidState(
+                        "no earlier Operation to go back to",
+                    ));
+                }
+                state.operation.id().clone()
+            }
+        };
         self.restore_operation(&target, OperationKind::Undo)
     }
 
@@ -93,41 +103,42 @@ impl NativeWorkspace {
         }
         let initial = self.state()?;
         let current = own_worktree(&initial)?;
-        let captured_step_id = if current.status() == WorktreeStatus::Conflicted {
+        let before = base_step(&initial)?;
+        if current.status() == WorktreeStatus::Conflicted {
             // Edits cannot be captured on a conflict. They stay in the folder
             // when it goes back to the Step whose files it holds, as after the
             // undo of that conflict; no other Step may replace them.
-            let (_, step) = self.view_after(&initial, target)?;
-            if current.base_step_id() != Some(&step) {
+            let after = self.view_after(&initial, target)?;
+            if before != after.1 {
                 let snapshot =
                     self.capture_projection_streaming(&initial, SnapshotLimits::streaming())?;
                 if current.materialized_tree_id() != Some(snapshot.root_tree_id()) {
                     return Err(NativeClientError::InvalidState(EDITS_ON_A_CONFLICT));
                 }
             }
-            None
-        } else {
-            match self.capture_with_reason(CaptureReason::BeforeOperation)? {
-                CapturePlan::Change(change) => Some(change.step_id().clone()),
-                CapturePlan::Unchanged { .. } => None,
-            }
-        };
-        let source = self.state()?;
-        Ok(RestoredView {
-            operation_id: self.restore_operation_from_state(&source, target, kind)?,
-            captured_step_id,
-        })
+            return self.show_view(&before, &initial, after, kind);
+        }
+        let (source, after) = self.capture_to_make(CaptureReason::BeforeOperation, |state| {
+            // An undo takes back the edits just captured, and only them.
+            let shown = initial.operation.id();
+            let edited = kind == OperationKind::Undo && state.operation.id() != shown;
+            self.view_after(state, if edited { shown } else { target })
+        })?;
+        self.show_view(&before, &source, after, kind)
     }
 
-    pub(super) fn restore_operation_from_state(
+    /// Shows `view`, on `step`, in the folder, which stands on the files of
+    /// `source`, and stood on `before` until its edits were captured.
+    pub(super) fn show_view(
         &self,
+        before: &StepId,
         source: &WorkspaceState,
-        target: &OperationId,
+        (view, step): (RepositoryView, StepId),
         kind: OperationKind,
-    ) -> Result<OperationId> {
-        let (view, step) = self.view_after(source, target)?;
-        let (before, after) =
-            self.read_projections(source.space.id(), &base_step(source)?, &step)?;
+    ) -> Result<RestoredView> {
+        let captured = base_step(source)?;
+        let captured_step_id = (captured != *before && captured != step).then(|| captured.clone());
+        let (before, after) = self.read_projections(source.space.id(), &captured, &step)?;
         self.apply_transition(
             source,
             Transition {
@@ -142,7 +153,10 @@ impl NativeWorkspace {
             },
             &NoMaterializationFaults,
         )?;
-        Ok(self.state()?.operation.id().clone())
+        Ok(RestoredView {
+            operation_id: self.state()?.operation.id().clone(),
+            captured_step_id,
+        })
     }
 
     /// The View after `operation`, which must leave every other Worktree where
@@ -185,26 +199,24 @@ impl NativeWorkspace {
 
     pub fn switch_layer(&self, name_or_id: &str) -> Result<StepId> {
         let _total = layrs_store_local::perf::span("switch.total");
-        {
-            let _span = layrs_store_local::perf::span("switch.capture_before");
-            self.capture_with_reason(CaptureReason::BeforeLayerSwitch)?;
-        }
-        let source = {
-            let _span = layrs_store_local::perf::span("switch.state");
-            self.state()?
-        };
-        let layer = Self::layer_named_in(&source, name_or_id)?;
-        let [step] = layer_heads(&source, &layer)? else {
-            return Err(NativeClientError::NeedsIntegration);
-        };
+        let span = layrs_store_local::perf::span("switch.capture_before");
+        let (source, (layer, step)) =
+            self.capture_to_make(CaptureReason::BeforeLayerSwitch, |state| {
+                let layer = Self::layer_named_in(state, name_or_id)?;
+                match layer_heads(state, &layer)? {
+                    [step] => Ok((layer, step.clone())),
+                    _ => Err(NativeClientError::NeedsIntegration),
+                }
+            })?;
+        drop(span);
         let own = own_worktree(&source)?;
-        if own.active_layer_id() == Some(&layer) && own.base_step_id() == Some(step) {
-            return Ok(step.clone());
+        if own.active_layer_id() == Some(&layer) && own.base_step_id() == Some(&step) {
+            return Ok(step);
         }
         let (before, after) =
-            self.read_projections(source.space.id(), &base_step(&source)?, step)?;
+            self.read_projections(source.space.id(), &base_step(&source)?, &step)?;
         let _span = layrs_store_local::perf::span("switch.apply_transition");
-        let worktree = ready_on(&source, &layer, step, &projection_tree_id(&after)?);
+        let worktree = ready_on(&source, &layer, &step, &projection_tree_id(&after)?);
         self.apply_transition(
             &source,
             Transition {
@@ -219,7 +231,7 @@ impl NativeWorkspace {
             },
             &NoMaterializationFaults,
         )?;
-        Ok(step.clone())
+        Ok(step)
     }
 
     /// Fast-forwards `target` from exactly `expected_head` to `step`, which
@@ -272,20 +284,8 @@ impl NativeWorkspace {
     /// that Layer.
     pub fn show_layer(&self, layer: &LayerId, step: &StepId) -> Result<()> {
         retry_stale(|| {
-            let source = self.state()?;
-            let mut heads = source.view.layer_heads().to_vec();
-            heads.push(LayerHeadSet::new(layer.clone(), vec![step.clone()])?);
-            let next = next_view(&source, heads, own_worktree(&source)?.clone())?;
-            let change = self.client().prepare_metadata_change(
-                &source,
-                next,
-                vec![],
-                OperationKind::MoveLayerHeads,
-                "Show Layer again",
-                MutationStamp::fresh()?,
-            )?;
-            self.client().accept(&change)?;
-            Ok(())
+            let (source, stamp) = (self.state()?, MutationStamp::fresh()?);
+            self.add_layer(&source, layer, step, vec![], "Show Layer again", stamp)
         })
     }
 

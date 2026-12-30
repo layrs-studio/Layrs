@@ -44,6 +44,23 @@ impl NativeWorkspace {
         self.capture_recording(CaptureReason::ManualSnapshot, Some((store, state)))
     }
 
+    /// Captures the folder, then answers the state after it and what `make`
+    /// makes there. `make` sees the state before first: input it refuses
+    /// captures nothing.
+    pub(super) fn capture_to_make<T>(
+        &self,
+        reason: CaptureReason,
+        make: impl Fn(&WorkspaceState) -> Result<T>,
+    ) -> Result<(WorkspaceState, T)> {
+        let store = self.open_store()?;
+        let state = self.state_with(&store)?;
+        make(&state)?;
+        self.capture_recording(reason, Some((store, state)))?;
+        let state = self.state()?;
+        let made = make(&state)?;
+        Ok((state, made))
+    }
+
     fn capture_recording(
         &self,
         reason: CaptureReason,

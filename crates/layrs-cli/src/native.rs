@@ -533,13 +533,14 @@ fn restore_view(
         let view = execute_workspace(state.worktree.checkout_root(), action).map_err(error)?;
         return Ok(json!({ "preview": view }));
     }
-    let Some(expected) = expected else {
-        let restored = workspace.restore_operation(&target, OperationKind::Restore);
-        return Ok(json!(restored.map_err(error)?));
+    let restored = match expected {
+        Some(expected) => {
+            let guard = serde_json::from_str(expectation(expected)?).map_err(error)?;
+            workspace.restore_operation_guarded(&target, &guard)
+        }
+        None => workspace.restore_operation(&target, OperationKind::Restore),
     };
-    let guard = serde_json::from_str(expectation(expected)?).map_err(error)?;
-    let restored = workspace.restore_operation_guarded(&target, &guard);
-    Ok(json!({"operationId":restored.map_err(error)?}))
+    Ok(json!(restored.map_err(error)?))
 }
 
 /// The state a restore must still find, as its preview printed it.
