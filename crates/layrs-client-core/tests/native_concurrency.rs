@@ -267,7 +267,7 @@ fn a_command_waits_for_the_write_that_another_makes_to_its_folder() {
     let Fixture(root, workspace) = &Fixture::new();
     let first = workspace.last_step(workspace.worktree_id()).unwrap();
     type Command = fn(&NativeWorkspace, &StepId);
-    let commands: [(&str, Command); 6] = [
+    let commands: [(&str, Command); 7] = [
         ("status", |w, _| {
             let status = w.status_report(true).unwrap();
             assert_eq!((status.needs_repair, status.dirty), (false, Some(false)));
@@ -284,6 +284,10 @@ fn a_command_waits_for_the_write_that_another_makes_to_its_folder() {
         }),
         ("layer use", |w, _| {
             w.switch_layer("side").unwrap();
+        }),
+        ("undo and redo", |w, _| {
+            w.undo().unwrap();
+            w.redo(None).unwrap();
         }),
     ];
     for (name, command) in commands {

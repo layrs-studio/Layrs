@@ -2,6 +2,7 @@ use super::Result;
 use super::{
     prepare,
     references::{admitted_step, base_step, layer_heads},
+    undo::is_captured_first,
     worktree_operations::{
         moved_heads, next_view, own_worktree, ready_on, view_on_step, Frontier, EDITS_ON_A_CONFLICT,
     },
@@ -102,62 +103,76 @@ impl NativeWorkspace {
     /// folder if it has any. An undo is not such work: the next one goes
     /// further back.
     pub fn undo(&self) -> Result<RestoredView> {
-        let target = match self.undo_targets()?.undo {
-            Some(target) => target,
-            // Only edits, if any, are left to take back.
-            None => {
-                let state = self.state()?;
-                if state.conflicted() || !self.is_dirty()? {
+        self.retry(|| {
+            let shown = self.state()?;
+            let target = match self.undo_targets()?.undo {
+                Some(target) => target,
+                // Only edits, if any, are left to take back.
+                None if shown.conflicted() || !self.is_dirty()? => {
                     return Err(NativeClientError::InvalidState(
                         "no earlier Operation to go back to",
                     ));
                 }
-                state.operation.id().clone()
-            }
-        };
-        self.go_to(&target, OperationKind::Undo)
+                None => shown.operation.id().clone(),
+            };
+            self.go_to(&shown, &target, OperationKind::Undo)
+        })
     }
 
     /// Goes to `target`, or back to before the last undo not redone yet.
     pub fn redo(&self, target: Option<&OperationId>) -> Result<RestoredView> {
-        let target = match target {
-            Some(target) => Some(target.clone()),
-            None => self.undo_targets()?.redo,
-        };
-        let target = target.ok_or(NativeClientError::InvalidState(
-            "nothing to redo since the last work; name an Operation",
-        ))?;
-        self.go_to(&target, OperationKind::Redo)
+        self.retry(|| {
+            let shown = self.state()?;
+            let target = match target {
+                Some(target) => Some(target.clone()),
+                None => self.undo_targets()?.redo,
+            };
+            let target = target.ok_or(NativeClientError::InvalidState(
+                "nothing to redo since the last work; name an Operation",
+            ))?;
+            self.go_to(&shown, &target, OperationKind::Redo)
+        })
     }
 
     /// Shows the project as it was after `target`.
     pub fn restore_operation(&self, target: &OperationId) -> Result<RestoredView> {
-        self.go_to(target, OperationKind::Restore)
+        self.retry(|| self.go_to(&self.state()?, target, OperationKind::Restore))
     }
 
-    fn go_to(&self, target: &OperationId, kind: OperationKind) -> Result<RestoredView> {
-        let initial = self.state()?;
-        let current = own_worktree(&initial)?;
-        let before = base_step(&initial)?;
+    /// Goes to `target`, chosen while the project was as `initial`.
+    pub(super) fn go_to(
+        &self,
+        initial: &WorkspaceState,
+        target: &OperationId,
+        kind: OperationKind,
+    ) -> Result<RestoredView> {
+        let current = own_worktree(initial)?;
+        let before = base_step(initial)?;
         if current.status() == WorktreeStatus::Conflicted {
             // Edits cannot be captured on a conflict. They stay in the folder
             // when it goes back to the Step whose files it holds, as after the
             // undo of that conflict; no other Step may replace them.
-            let after = self.view_after(&initial, target)?;
+            let after = self.view_after(initial, target)?;
             if before != after.1 {
                 let snapshot =
-                    self.capture_projection_streaming(&initial, SnapshotLimits::streaming())?;
+                    self.capture_projection_streaming(initial, SnapshotLimits::streaming())?;
                 if current.materialized_tree_id() != Some(snapshot.root_tree_id()) {
                     return Err(NativeClientError::Refused(EDITS_ON_A_CONFLICT.into()));
                 }
             }
-            return self.show_view(&before, &initial, after, kind);
+            return self.show_view(&before, initial, after, kind);
         }
         let (source, after) = self.capture_to_make(CaptureReason::BeforeOperation, |state| {
+            let (now, shown) = (&state.operation, initial.operation.id());
+            let edited = now.id() != shown;
+            if edited && !(is_captured_first(now) && now.parent_operation_ids() == [shown.clone()])
+            {
+                // The work of another command.
+                return Err(NativeClientError::StaleCapture);
+            }
             // An undo takes back the edits just captured, and only them.
-            let shown = initial.operation.id();
-            let edited = kind == OperationKind::Undo && state.operation.id() != shown;
-            self.view_after(state, if edited { shown } else { target })
+            let takes_edits = edited && kind == OperationKind::Undo;
+            self.view_after(state, if takes_edits { shown } else { target })
         })?;
         self.show_view(&before, &source, after, kind)
     }
