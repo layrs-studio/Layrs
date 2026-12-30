@@ -147,7 +147,7 @@ impl<'a> TreeProjector<'a> {
             TreeEntryTarget::Tree { .. } | TreeEntryTarget::Tombstone { .. } => None,
             TreeEntryTarget::Conflict { .. } => {
                 return Err(NativeClientError::InvalidState(
-                    "a conflict of that Layer is not resolved: see `layrs weave conflicts --layer LAYER`",
+                    "this Step has a conflict that is not resolved: `layrs weave conflicts --layer LAYER` lists those of a Layer",
                 ))
             }
         })

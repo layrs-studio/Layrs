@@ -170,7 +170,7 @@ impl fmt::Display for NativeClientError {
             Self::Missing(kind) => write!(f, "missing native {kind}"),
             Self::NeedsIntegration => write!(
                 f,
-                "the Layer has several heads: `layrs weave LAYER --target LAYER` joins them"
+                "the Layer has several heads: `layrs status` says how to join them"
             ),
             Self::InvalidState(reason) => write!(f, "invalid Worktree state: {reason}"),
             Self::StaleCapture => write!(

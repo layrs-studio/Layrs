@@ -90,6 +90,7 @@ pub(super) fn resolved(
     preview: bool,
 ) -> Result<Value, CliError> {
     if preview {
+        workspace.check_resolution(plan).map_err(error)?;
         let bundle = plan.bundle();
         return Ok(json!({"resultStep":bundle.step,"conflicts":bundle.conflicts}));
     }

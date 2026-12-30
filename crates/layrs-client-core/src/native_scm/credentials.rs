@@ -499,7 +499,8 @@ impl<S: SecretStore> Session<'_, S> {
             }
             Clone { space, name } => {
                 let workspace = remote.clone_into(root, &space, &name)?;
-                Ok(json!({"status":"cloned","state":workspace.state()?}))
+                let state = workspace.state()?;
+                Ok(json!({"status":"cloned","conflicted":state.conflicted(),"state":state}))
             }
             CloneCancellable {
                 space,
@@ -509,7 +510,10 @@ impl<S: SecretStore> Session<'_, S> {
                 let transfer = self.register(&transfer_id)?;
                 let workspace =
                     remote.clone_into_cancellable(root, &space, &name, &transfer.control)?;
-                Ok(json!({"status":"cloned","transferId":transfer_id,"state":workspace.state()?}))
+                let state = workspace.state()?;
+                Ok(
+                    json!({"status":"cloned","transferId":transfer_id,"conflicted":state.conflicted(),"state":state}),
+                )
             }
             CancelTransfer { transfer_id } => {
                 let origin = remote.origin();

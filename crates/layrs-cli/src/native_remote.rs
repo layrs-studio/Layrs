@@ -2,10 +2,10 @@ use crate::{
     args::Cli,
     error::{CliError, error},
     input::read_bounded,
-    render::Rendered,
+    render::{Rendered, divergent},
 };
 use layrs_client_core::native_scm::{
-    NativeRemoteAction as Action, NativeRemoteRequest, execute_remote,
+    NativeRemoteAction as Action, NativeRemoteRequest, NativeWorkspace, execute_remote,
 };
 use serde_json::{Value, json};
 use std::{
@@ -221,6 +221,10 @@ fn execute(prepared: PreparedRequest) -> Result<Rendered, CliError> {
     if let Some(refusal) = refusal.filter(|_| receipt["status"] != "applied") {
         return Err(CliError::runtime(format!("{refusal}{}", reasons(receipt))));
     }
+    if data.pointer("/received/divergent") == Some(&json!(true)) {
+        let state = NativeWorkspace::open(&root).and_then(|received| received.state());
+        data["received"]["divergentLayers"] = json!(state.map_err(error)?.divergent_layers());
+    }
     if let Some((path, preview)) = output.zip(preview) {
         write_preview(&path, data.pointer(preview).unwrap_or(&Value::Null))?;
     }
@@ -309,10 +313,14 @@ fn wait_for_login(
 }
 
 fn human_answer(data: &Value) -> Result<String, CliError> {
-    if data.get("received").is_some_and(|v| v["divergent"] == true) {
-        return Ok(
-            "Received. Both sides moved: a Layer has several heads. Join them with `layrs weave LAYER --target LAYER`, then publish.".into(),
-        );
+    let layers = data.pointer("/received/divergentLayers");
+    if let Some(joins) = layers.and_then(divergent) {
+        return Ok(format!(
+            "Received. Both sides moved.\n{joins}, then publish."
+        ));
+    }
+    if data["status"] == "cloned" && data["conflicted"] == true {
+        return Ok("cloned\nIts conflicts are not resolved, and the folder is empty until they are: see `layrs weave conflicts` there".into());
     }
     let Some(status) = data["status"].as_str() else {
         return serde_json::to_string_pretty(data).map_err(error);

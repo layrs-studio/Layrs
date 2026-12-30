@@ -2,7 +2,7 @@ use crate::{
     args::{Cli, CliCommand},
     error::{CliError, error},
     input::optional,
-    render::Rendered,
+    render::{Rendered, divergent},
 };
 use layrs_client_core::native_scm::{
     CapturePlan, LocalIdentity, NativeClientError, NativeFileChange, NativeWorkspace,
@@ -370,8 +370,9 @@ fn execute(
                 None => workspace.status_report(!*full),
             }
             .map_err(error)?;
-            let (conflicted, divergent) = (report.state.conflicted(), report.state.divergent());
-            json!({"dirty":report.dirty,"needsRepair":report.needs_repair,"conflicted":conflicted,"divergent":divergent,"state":report.state})
+            let (conflicted, divergent) =
+                (report.state.conflicted(), report.state.divergent_layers());
+            json!({"dirty":report.dirty,"needsRepair":report.needs_repair,"conflicted":conflicted,"divergentLayers":divergent,"state":report.state})
         }
         CliCommand::Step { full } => {
             let plan = match opening {
@@ -683,17 +684,17 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
             "{} — {}\n{}",
             data["state"]["space"]["name"].as_str().unwrap_or("Project"),
             if data["needsRepair"] == true {
-                "Interrupted write: run layrs recover"
+                "Interrupted write: run layrs recover".into()
             } else if data["conflicted"] == true && data["dirty"] == true {
-                "Unresolved conflict, and edits beside it: put them aside, or go back with `layrs undo`, which keeps them"
+                "Unresolved conflict, and edits beside it: put them aside, or go back with `layrs undo`, which keeps them".into()
             } else if data["conflicted"] == true {
-                "Unresolved conflict: see `layrs weave conflicts`"
+                "Unresolved conflict: see `layrs weave conflicts`".into()
             } else if data["dirty"] == true {
-                "Changes to capture"
-            } else if data["divergent"] == true {
-                "The Layer has several heads: `layrs weave LAYER --target LAYER` joins them"
+                "Changes to capture".into()
+            } else if let Some(divergent) = divergent(&data["divergentLayers"]) {
+                divergent
             } else {
-                "Working tree clean"
+                "Working tree clean".into()
             },
             data["state"]["worktree"]["checkoutRoot"]
                 .as_str()

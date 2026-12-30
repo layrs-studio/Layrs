@@ -18,6 +18,7 @@ export type Notice = { tone: "success" | "info" | "warning" | "danger"; title: s
 export type OperationReply = {
   receipt?: { status: string };
   received?: { divergent: boolean };
+  conflicted?: boolean;
   state?: { worktree: { checkoutRoot: string } };
 };
 
@@ -137,6 +138,12 @@ export function describeSuccess(action: string, reply: OperationReply): Notice {
       tone: "warning",
       title: "Réception terminée. Plusieurs têtes sont conservées ; une intégration reste nécessaire.",
       body: "Préparez une fusion pour réunir les têtes.",
+    };
+  if (reply.conflicted)
+    return {
+      tone: "warning",
+      title: "Projet récupéré. Ses conflits ne sont pas résolus.",
+      body: "Le dossier reste vide jusqu’à leur résolution.",
     };
   return {
     tone: "success",

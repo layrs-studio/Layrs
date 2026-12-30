@@ -45,10 +45,8 @@ impl NativeWorkspace {
             accepted.already_accepted = true;
             return Ok(accepted);
         }
-        if active {
-            self.release_session();
-            self.check_resolution_folder(source)?;
-        }
+        self.release_session();
+        self.check_resolution(preview)?;
         let result = PlannedResult {
             source,
             target: &preview.target_layer,
@@ -86,9 +84,14 @@ impl NativeWorkspace {
         Ok(true)
     }
 
-    /// The folder must still hold the files the conflict left in it.
-    fn check_resolution_folder(&self, source: &WorkspaceState) -> Result<()> {
+    /// A folder that `preview` would write must still hold the files the
+    /// conflict left in it.
+    pub fn check_resolution(&self, preview: &NativeResolutionPreview) -> Result<()> {
+        let source = &preview.state;
         let worktree = own_worktree(source)?;
+        if worktree.active_layer_id() != Some(&preview.target_layer) {
+            return Ok(());
+        }
         if !matches!(
             worktree.status(),
             WorktreeStatus::Ready | WorktreeStatus::Conflicted
