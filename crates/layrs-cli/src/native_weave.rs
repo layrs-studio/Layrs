@@ -53,10 +53,10 @@ pub fn run(cli: &Cli, asked: &Weave) -> Result<Rendered, CliError> {
         target,
         source,
     };
-    let done = if asked.preview {
-        merge.preview()
-    } else {
-        merge.make()
+    let done = match &merge.source.stopped {
+        Some(why) => merge.refused(&merge.source.room, why.clone()),
+        None if asked.preview => merge.preview(),
+        None => merge.make(),
     };
     merge.folder.workspace.release_session();
     done.map_err(|e| merge.placed(e))
@@ -135,6 +135,8 @@ struct Source {
     unread: Option<String>,
     /// Whether its files were captured first, in a new Step.
     captured: bool,
+    /// Why nothing of the Room can be merged: its Layer has conflicts.
+    stopped: Option<String>,
 }
 
 impl Source {
@@ -159,16 +161,31 @@ impl Source {
         Ok(match named {
             Named::Room(mut room) => {
                 let mut captured = false;
-                if capture {
-                    workspace.release_session();
-                    let step = native_room::step(cli, workspace, &mut room)?;
-                    captured = step["changed"] == true;
-                }
+                let mut last_step = || {
+                    if capture {
+                        workspace.release_session();
+                        let step = native_room::step(cli, workspace, &mut room)?;
+                        captured = step["changed"] == true;
+                    }
+                    native_room::step_to_merge(workspace, &room)
+                };
+                let (steps, stopped) = match last_step() {
+                    Ok(step) => (vec![step], None),
+                    Err(failed) => {
+                        let heads = workspace.latest_heads(&room.layer_id, &[]);
+                        let heads = heads.map_err(error)?;
+                        if workspace.conflicts_at(&heads).map_err(error)?.is_empty() {
+                            return Err(failed);
+                        }
+                        (heads, Some(failed.message))
+                    }
+                };
                 Self {
                     captured,
+                    stopped,
                     name: format!("Room {}", room.name),
                     layer: Some(room.layer_id.clone()),
-                    steps: vec![native_room::step_to_merge(workspace, &room)?],
+                    steps,
                     unread: unread(&room),
                     room: Some(room),
                 }
@@ -191,6 +208,7 @@ impl Source {
                     steps,
                     unread: room.and_then(unread),
                     captured: false,
+                    stopped: None,
                     room: None,
                 }
             }
@@ -200,6 +218,7 @@ impl Source {
                 steps: vec![step],
                 unread: None,
                 captured: false,
+                stopped: None,
                 room: None,
             },
         })
@@ -466,13 +485,14 @@ impl Merge<'_> {
         if brought.is_empty() {
             return Err(error(NativeClientError::Refused(rule)));
         }
-        let first = match &self.source.layer {
-            Some(layer) => {
-                // This one, if that one cannot be opened.
-                let elsewhere = self.here.folder_of(layer).unwrap_or_default();
+        let layer = self.source.layer.as_ref();
+        let place = layer.map(|layer| (layer, self.here.folder_of(layer)));
+        let first = match place {
+            Some((layer, Ok(elsewhere))) => {
                 self.to_resolve(layer, elsewhere.as_ref().unwrap_or(&self.here.folder))
             }
-            None => format!(
+            // A Step, or a folder that cannot be opened.
+            _ => format!(
                 "{} has conflicts to resolve first ({rule})",
                 self.source.name
             ),

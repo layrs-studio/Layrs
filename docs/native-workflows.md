@@ -96,8 +96,8 @@ Pour un Step à plusieurs parents, replay/revert exige `--mainline STEP_PARENT`.
 ## Fusion et résolution
 
 ```text
-layrs weave essai --preview
-layrs weave essai
+layrs weave essai --into main --preview
+layrs weave essai --into main
 layrs weave conflicts --json
 layrs resolve-term CONFLICT_ID TERM_ID --layer main --preview
 layrs resolve-term CONFLICT_ID TERM_ID --layer main
@@ -105,7 +105,7 @@ layrs resolve-file CONFLICT_ID CHEMIN_DU_FICHIER_FINAL --layer main --preview
 layrs resolve-file CONFLICT_ID CHEMIN_DU_FICHIER_FINAL --layer main
 ```
 
-`layrs weave essai` apporte le Layer `essai` dans celui de ce dossier ; `--into LAYER` en choisit un autre. Lancé dans une Room, `layrs weave` fusionne la Room dans son parent. Un conflit donne le code de sortie 3 : voir l'[ADR 0025](decisions/0025-rooms.md).
+Sans `--into`, `layrs weave essai` apporte le Layer `essai` dans celui de ce dossier. Lancé dans une Room, `layrs weave` fusionne la Room dans son parent. Un conflit donne le code de sortie 3 : voir l'[ADR 0025](decisions/0025-rooms.md).
 
 Le résultat contient les deux ascendances et un reçu Weave atomique. Les conflits restent des objets avec leurs variantes identifiées ; choisissez le `termId` d'un élément `document.sides` du conflit affiché. La résolution crée un descendant et conserve le conflit original dans l'histoire. Une résolution partielle conserve les fichiers de la projection précédente ; la résolution complète installe les fichiers résultants. Desktop expose le même aperçu et le choix des variantes. Une fusion sémantique exécutée sans sandbox complète n'est pas acceptée.
 

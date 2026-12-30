@@ -179,9 +179,14 @@ fn a_room_resolves_the_conflict_that_the_project_stands_on() {
     step(&zoe, "zoe.txt", "zoe\n");
     conflicted(&mut layrs(&zoe, &["merge", "main"]));
     let brought = conflicted(&mut layrs(&tom, &["merge", "main"]));
-    let refused = run(&tom, &["weave"], false);
-    let message = refused["message"].as_str().unwrap();
-    assert!(message.contains("on a conflict"), "{message}");
+    for (folder, args) in [
+        (&tom, &["weave"][..]),
+        (&tom, &["weave", "--capture"]),
+        (&family.project, &["merge", "tom", "--preview"]),
+    ] {
+        let refused = conflicted(&mut layrs(folder, args));
+        assert_eq!(refused["conflicts"], brought["conflicts"]);
+    }
     keep(&tom, &brought, &own);
     let preview = run(&tom, &["weave", "--preview"], true);
     assert_eq!(preview["conflicts"], serde_json::json!([]));
