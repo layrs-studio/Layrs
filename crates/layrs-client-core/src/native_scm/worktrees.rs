@@ -320,10 +320,7 @@ impl NativeWorkspace {
             || source.space_id() != intent.worktree.space_id()
             || parent.space_id() != source.space_id()
             || source_view.space_id() != source.space_id()
-            || !source_view
-                .worktrees()
-                .iter()
-                .any(|w| w.worktree_id() == source.id())
+            || source_view.worktree(source.id()).is_none()
             || reader
                 .get_layer(&intent.layer_id)?
                 .as_ref()

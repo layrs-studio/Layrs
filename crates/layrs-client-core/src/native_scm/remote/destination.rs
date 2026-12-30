@@ -352,12 +352,7 @@ mod tests {
         std::fs::write(primary_root.join("keep.txt"), b"local work").unwrap();
         let primary = NativeWorkspace::initialize(&primary_root, "Destination").unwrap();
         let state = primary.state().unwrap();
-        let selected = state
-            .view
-            .worktrees()
-            .iter()
-            .find(|value| value.worktree_id() == primary.worktree_id())
-            .unwrap();
+        let selected = state.view.worktree(primary.worktree_id()).unwrap();
         let secondary = primary
             .create_worktree(
                 &secondary_root,
