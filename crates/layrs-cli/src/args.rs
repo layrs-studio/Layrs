@@ -263,15 +263,18 @@ where
     if asked || args.iter().any(|arg| arg == "--help" || arg == "-h") {
         let topic = args.into_iter().skip(usize::from(asked));
         let topic = topic.filter(|word| !word.starts_with('-') && word != "help");
-        // What a merge takes is no command of its own.
-        let topic = topic.take(if is_merge { 1 } else { usize::MAX });
         let is_room = |word: &str| matches!(word, "loom" | "worktree");
         let topic = topic.map(|word| if is_room(&word) { "room".into() } else { word });
+        let mut topic: Vec<String> = topic.collect();
+        if topic.starts_with(&["room".into(), "merge".into()]) {
+            topic.remove(0);
+        }
+        if is_merge {
+            topic.truncate(1); // what it takes is no command of its own
+        }
         return Ok(Cli {
             globals,
-            command: CliCommand::Help {
-                topic: topic.collect(),
-            },
+            command: CliCommand::Help { topic },
         });
     }
 

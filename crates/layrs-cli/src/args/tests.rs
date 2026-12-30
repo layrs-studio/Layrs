@@ -98,6 +98,7 @@ fn the_help_of_a_command_is_its_own_lines() {
         &["weave", "--help"],
         &["weave", "lea", "-h"],
         &["weave", "status", "--into", "main", "--help"],
+        &["loom", "merge", "lea", "--into", "main", "--help"],
     ] {
         let CliCommand::Help { topic } = parse_args(asked.iter().copied()).unwrap().command else {
             panic!("{asked:?}");
