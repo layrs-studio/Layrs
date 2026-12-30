@@ -67,7 +67,7 @@ impl<'s> Frontier<'s> {
 pub(super) fn check_ready(state: &WorktreeViewState) -> Result<()> {
     match state.status() {
         WorktreeStatus::Ready => Ok(()),
-        WorktreeStatus::Conflicted => Err(NativeClientError::InvalidState(ON_A_CONFLICT)),
+        WorktreeStatus::Conflicted => Err(NativeClientError::Refused(ON_A_CONFLICT.into())),
         _ => Err(NativeClientError::NeedsRepair),
     }
 }

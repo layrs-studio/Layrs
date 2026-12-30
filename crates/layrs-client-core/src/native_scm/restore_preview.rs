@@ -209,7 +209,7 @@ impl NativeWorkspace {
         let worktree = own_worktree(&checked.state)?;
         let operation = if allow_conflicted && worktree.status() == WorktreeStatus::Conflicted {
             if worktree.materialized_tree_id() != Some(checked.snapshot.root_tree_id()) {
-                return Err(NativeClientError::InvalidState(EDITS_ON_A_CONFLICT));
+                return Err(NativeClientError::Refused(EDITS_ON_A_CONFLICT.into()));
             }
             checked.state.operation.id().clone()
         } else {

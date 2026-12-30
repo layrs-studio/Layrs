@@ -83,10 +83,19 @@ fn location(
     })
 }
 
+fn named(here: &Here, name: &str) -> Result<RoomRecord, CliError> {
+    here.folder.workspace.room(name).map_err(|e| match e {
+        NativeClientError::Missing(_) => CliError::usage(format!(
+            "no Room is named {name}: `layrs room list` shows them"
+        )),
+        e => error(e),
+    })
+}
+
 /// The Room named, or the one the command runs in.
 fn selected(here: &Here, name: Option<&String>) -> Result<RoomRecord, CliError> {
     match (name, &here.room) {
-        (Some(name), _) => here.folder.workspace.room(name).map_err(error),
+        (Some(name), _) => named(here, name),
         (None, Some(room)) => Ok(room.clone()),
         (None, None) => Err(CliError::usage(
             "name the Room, or run this command from inside it",
@@ -119,7 +128,7 @@ pub fn run(cli: &Cli, command: &RoomCommand) -> Result<Rendered, CliError> {
         RoomCommand::Location { action, global } => location(Some(workspace), action, *global),
         RoomCommand::List => Ok(list(&here.rooms)),
         RoomCommand::Path { name } => {
-            let room = workspace.room(name).map_err(error)?;
+            let room = named(&here, name)?;
             Ok(Rendered {
                 human: room.path.clone(),
                 data: json!({ "room": room }),

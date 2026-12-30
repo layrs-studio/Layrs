@@ -53,9 +53,12 @@ fn project(words: &[&str], options: &Options) -> Result<Option<Action>, CliError
         ["publish", "--integrate"] => Action::Publish { integrate: true },
         ["publish-candidates"] => Action::PublishCandidates,
         ["receive"] => Action::Receive,
-        ["clone", space, _] => Action::Clone {
+        // Named after its folder, as with `git clone`.
+        ["clone", space, folder] => Action::Clone {
             space: SpaceId::parse(*space).map_err(error)?,
-            name: (*space).into(),
+            name: absolute(folder.as_ref())?
+                .file_name()
+                .map_or_else(|| (*space).into(), |name| name.to_string_lossy().into()),
         },
         _ => return Ok(None),
     }))

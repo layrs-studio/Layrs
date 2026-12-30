@@ -213,7 +213,22 @@ fn execute(prepared: PreparedRequest) -> Result<Rendered, CliError> {
         expected_principal_id: None,
         action,
     };
-    let mut data = crate::native_interrupt::run_remote(&root, request(action)).map_err(error)?;
+    let clones = matches!(
+        action,
+        Action::Clone { .. }
+            | Action::CloneProjection { .. }
+            | Action::CloneProjectionSelected { .. }
+    );
+    let made = clones && !root.exists();
+    if made {
+        std::fs::create_dir_all(&root).map_err(error)?;
+    }
+    let answer = crate::native_interrupt::run_remote(&root, request(action));
+    if made && answer.is_err() {
+        // Only if nothing was written there.
+        let _ = std::fs::remove_dir(&root);
+    }
+    let mut data = answer.map_err(error)?;
     if partial_publication {
         return present_partial_publication(data);
     }

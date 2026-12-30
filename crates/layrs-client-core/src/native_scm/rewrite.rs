@@ -65,7 +65,7 @@ fn reconciliation_error(error: impl std::fmt::Display) -> NativeClientError {
 /// The active Layer and its only head, on which the Worktree stands.
 fn active_head(state: &WorkspaceState) -> Result<(LayerId, StepId)> {
     if state.conflicted() {
-        return Err(NativeClientError::InvalidState(ON_A_CONFLICT));
+        return Err(NativeClientError::Refused(ON_A_CONFLICT.into()));
     }
     let base = base_step(state)?;
     let layer = own_worktree(state)?
