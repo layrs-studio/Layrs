@@ -78,3 +78,20 @@ fn parses_compact() {
     );
     assert!(parse_args(["maintenance", "extra"]).is_err());
 }
+
+#[test]
+fn the_help_of_a_command_is_its_own_lines() {
+    for asked in [
+        &["help", "weave"][..],
+        &["weave", "--help"],
+        &["weave", "lea", "-h"],
+    ] {
+        let CliCommand::Help { topic } = parse_args(asked.iter().copied()).unwrap().command else {
+            panic!("{asked:?}");
+        };
+        let told = usage_of(&topic);
+        assert!(told.contains("layrs weave [ROOM]"), "{told}");
+        assert!(!told.contains("layrs init"), "{told}");
+    }
+    assert_eq!(usage_of(&["nothing".to_owned()]), usage());
+}

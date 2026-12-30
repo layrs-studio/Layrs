@@ -1,5 +1,5 @@
 use crate::{
-    args::{Cli, CliCommand, usage},
+    args::{Cli, CliCommand, usage_of},
     error::{CliError, error, not_found},
     input::{absolute, optional},
     render::{Rendered, divergent},
@@ -32,10 +32,11 @@ type Opening = Option<(NativeStoreOpen, WorkspaceState)>;
 
 pub fn run(cli: &Cli) -> Result<Rendered, CliError> {
     match &cli.command {
-        CliCommand::Help => Ok(Rendered {
-            human: usage().to_string(),
-            data: json!({ "usage": usage() }),
-        }),
+        CliCommand::Help { topic } => {
+            let human = usage_of(topic);
+            let data = json!({ "usage": human });
+            Ok(Rendered { human, data })
+        }
         CliCommand::Offline(command) => crate::native_offline::run(cli, command),
         CliCommand::Vfs(command) => crate::native_vfs::run(cli, command),
         CliCommand::Room(command) => crate::native_room::run(cli, command),
@@ -438,7 +439,7 @@ fn execute(
         CliCommand::ReleaseCreate { version } => {
             json!({"release":workspace.create_release(version,"").map_err(error)?})
         }
-        CliCommand::Help
+        CliCommand::Help { .. }
         | CliCommand::Offline(_)
         | CliCommand::Vfs(_)
         | CliCommand::Room(_)

@@ -1,3 +1,36 @@
+/// What the help says of one command, named by the first words of `topic`: its
+/// own lines, else those that mention it. All of it if there are none.
+pub fn usage_of(topic: &[String]) -> String {
+    let (_, commands) = usage().split_once("Commands:\n").unwrap_or_default();
+    let (commands, _) = commands.split_once("\n\n").unwrap_or_default();
+    // A command starts a line; what is said of it follows, further in.
+    let mut told: Vec<String> = Vec::new();
+    for line in commands.lines() {
+        match told.last_mut().filter(|_| line.starts_with("    ")) {
+            Some(command) => *command += &format!("\n{line}"),
+            None => told.push(line.to_owned()),
+        }
+    }
+    for words in (1..=topic.len()).rev() {
+        let name = format!("layrs {}", topic[..words].join(" "));
+        let names = |text: &str| {
+            text.match_indices(&name).any(|(at, _)| {
+                let next = text[at + name.len()..].chars().next();
+                !next.is_some_and(|next| next.is_alphanumeric() || next == '-')
+            })
+        };
+        let own = |command: &&String| command.lines().next().is_some_and(names);
+        let mut found: Vec<_> = told.iter().filter(own).cloned().collect();
+        if found.is_empty() {
+            found = told.iter().filter(|told| names(told)).cloned().collect();
+        }
+        if !found.is_empty() {
+            return format!("Usage:\n{}", found.join("\n"));
+        }
+    }
+    usage().to_owned()
+}
+
 pub fn usage() -> &'static str {
     "Usage:
   layrs [--space PATH] [--json] COMMAND

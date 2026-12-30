@@ -106,7 +106,10 @@ pub enum CliCommand {
     Partial {
         args: Vec<String>,
     },
-    Help,
+    /// `topic`: the command asked about, or nothing.
+    Help {
+        topic: Vec<String>,
+    },
     Init {
         name: String,
         path: Option<PathBuf>,
@@ -248,11 +251,13 @@ where
     let mut args = args.into_iter().map(Into::into).collect::<Vec<_>>();
     let globals = take_global_flags(&mut args)?;
 
-    if args.is_empty() || take_help_flag(&mut args) {
-        reject_remaining_help_context(&args)?;
+    let asked = args.first().is_none_or(|first| first == "help");
+    if asked || args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        let topic = args.into_iter().skip(usize::from(asked));
+        let topic = topic.filter(|word| !word.starts_with('-')).collect();
         return Ok(Cli {
             globals,
-            command: CliCommand::Help,
+            command: CliCommand::Help { topic },
         });
     }
 
@@ -355,7 +360,7 @@ where
 }
 
 mod help;
-pub use help::usage;
+pub use help::{usage, usage_of};
 
 fn take_layer(args: &mut Vec<String>, command: &str) -> Result<String, CliParseError> {
     take_string_option(args, "--layer")?
@@ -615,21 +620,6 @@ fn take_global_flags(args: &mut Vec<String>) -> Result<GlobalFlags, CliParseErro
     })
 }
 
-fn take_help_flag(args: &mut Vec<String>) -> bool {
-    take_flag_anywhere(args, "--help") || take_flag_anywhere(args, "-h")
-}
-
-fn reject_remaining_help_context(args: &[String]) -> Result<(), CliParseError> {
-    if args.is_empty() {
-        Ok(())
-    } else {
-        Err(CliParseError::new(format!(
-            "unexpected argument `{}` before help flag",
-            args[0]
-        )))
-    }
-}
-
 fn take_optional_positional(
     args: Vec<String>,
     name: &str,
@@ -687,15 +677,6 @@ fn take_bool_flag(args: &mut Vec<String>, flag: &str) -> Result<bool, CliParseEr
     }
 
     Ok(found)
-}
-
-fn take_flag_anywhere(args: &mut Vec<String>, flag: &str) -> bool {
-    if let Some(index) = args.iter().position(|arg| arg == flag) {
-        args.remove(index);
-        true
-    } else {
-        false
-    }
 }
 
 fn take_path_option(args: &mut Vec<String>, flag: &str) -> Result<Option<PathBuf>, CliParseError> {
