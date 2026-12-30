@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Command, Stdio},
 };
 
 /// A project, and Rooms beside it.
@@ -63,15 +63,16 @@ fn read(folder: &Path, file: &str) -> Option<String> {
     fs::read_to_string(folder.join(file)).ok()
 }
 
-/// Resolves the conflict of `merge` in the Room tom: what its Step `kept` holds.
-fn keep(tom: &Path, merge: &Value, kept: &Value) {
+/// Resolves the conflict of `merge` in the folder of a Room: what the Step `kept` holds.
+fn keep(room: &Path, merge: &Value, kept: &Value) {
     let conflict = &merge["conflicts"][0];
     let mut sides = conflict["sides"].as_array().unwrap().iter();
     let side = sides.find(|side| side["provenance"]["stepId"] == *kept);
     let term = side.unwrap()["termId"].as_str().unwrap();
     let conflict = conflict["conflictId"].as_str().unwrap();
-    let resolve = ["resolve-term", conflict, term, "--layer", "room/tom"];
-    run(tom, &resolve, true);
+    let layer = format!("room/{}", text(Path::new(room.file_name().unwrap())));
+    let resolve = ["resolve-term", conflict, term, "--layer", &layer];
+    run(room, &resolve, true);
 }
 
 fn parents(folder: &Path) -> Vec<(String, Option<String>)> {
@@ -167,7 +168,7 @@ fn a_conflict_with_the_parent_is_resolved_in_the_room() {
 }
 
 /// The project kept the conflict of a merge. The Room that brings it there and
-/// resolves it is merged in its place.
+/// resolves it is merged in its place, and one that only carries it takes that.
 #[test]
 fn a_room_resolves_the_conflict_that_the_project_stands_on() {
     let family = Family::new();
@@ -175,6 +176,9 @@ fn a_room_resolves_the_conflict_that_the_project_stands_on() {
     step(&family.project, "a.txt", "main\n");
     let own = step(&tom, "a.txt", "tom\n");
     conflicted(&mut layrs(&family.project, &["merge", "tom"]));
+    let zoe = family.room(&tom, "zoe");
+    step(&zoe, "zoe.txt", "zoe\n");
+    conflicted(&mut layrs(&zoe, &["merge", "main"]));
     let brought = conflicted(&mut layrs(&tom, &["merge", "main"]));
     let refused = run(&tom, &["weave"], false);
     let message = refused["message"].as_str().unwrap();
@@ -182,8 +186,20 @@ fn a_room_resolves_the_conflict_that_the_project_stands_on() {
     keep(&tom, &brought, &own);
     let preview = run(&tom, &["weave", "--preview"], true);
     assert_eq!(preview["conflicts"], serde_json::json!([]));
+    // What stops it now is an edit, no longer the conflict.
+    write(&family.project, "a.txt", "an edit\n");
+    let refused = run(&tom, &["weave"], false);
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("local changes"), "{message}");
+    write(&family.project, "a.txt", "main\n");
     assert_eq!(run(&tom, &["weave"], true)["merged"], true);
     assert_eq!(read(&family.project, "a.txt").unwrap(), "tom\n");
+    let preview = run(&zoe, &["merge", "main", "--preview"], true);
+    assert_eq!(preview["conflicts"], serde_json::json!([]));
+    assert_eq!(run(&zoe, &["merge", "main"], true)["merged"], true);
+    assert_eq!(run(&zoe, &["status"], true)["conflicted"], false);
+    assert_eq!(read(&zoe, "a.txt").unwrap(), "tom\n");
+    assert_eq!(read(&zoe, "zoe.txt").unwrap(), "zoe\n");
     let on_a_conflict = || run(&family.project, &["status"], true)["conflicted"].take();
     assert_eq!(on_a_conflict(), false);
     run(&family.project, &["undo"], true);
@@ -230,11 +246,43 @@ fn a_merge_that_waits_for_its_conflict_is_not_made() {
         let message = refused["message"].as_str().unwrap();
         assert!(message.contains("not merged yet"), "{message}");
         if is_moved {
-            let refused = run(&zoe, &["merge", "main"], false);
-            let message = refused["message"].as_str().unwrap();
-            assert!(message.contains("Layer main has conflicts"), "{message}");
+            // A part of it that zoe changed stops the whole.
+            let refused = conflicted(&mut layrs(&zoe, &["merge", "main"]));
+            assert_eq!(refused["conflicts"], left["conflicts"]);
+            assert_eq!(run(&zoe, &["status"], true)["conflicted"], false);
+            let mut merge = Command::new(env!("CARGO_BIN_EXE_layrs"));
+            let refused = merge.current_dir(&zoe).args(["merge", "main"]).output();
+            let refused = String::from_utf8(refused.unwrap().stdout).unwrap();
+            let see = format!("--layer main` in {}", text(&family.project));
+            assert!(refused.contains(&see), "{refused}");
         }
     }
+}
+
+/// A version of a conflict may hold another one, which is not in the result.
+#[test]
+fn a_merge_counts_the_conflicts_that_it_leaves() {
+    let family = Family::new();
+    let [tom, zoe] = ["tom", "zoe"].map(|name| family.room(&family.project, name));
+    let edited = step(&tom, "a.txt", "tom\n");
+    step(&zoe, "zoe.txt", "zoe\n");
+    fs::create_dir(family.project.join("folder")).unwrap();
+    let [from, to] = ["a.txt", "folder/a.txt"].map(|file| family.project.join(file));
+    fs::rename(from, to).unwrap();
+    let moved = run(&family.project, &["step"], true)["stepId"].take();
+    conflicted(&mut layrs(&family.project, &["merge", "tom"]));
+    // Each resolves it in its own way.
+    for (room, kept) in [(&tom, &edited), (&zoe, &moved)] {
+        let brought = conflicted(&mut layrs(room, &["merge", "main"]));
+        keep(room, &brought, kept);
+    }
+    step(&tom, "folder", "a file\n");
+    step(&zoe, "folder/more.txt", "more\n");
+    let merge = ["merge", "room/zoe", "--into", "room/tom"];
+    let left = conflicted(&mut layrs(&tom, &merge));
+    let listed = run(&tom, &["weave", "conflicts"], true);
+    let documents = |of: &Value| of["conflicts"].as_array().unwrap().len();
+    assert_eq!(documents(&left), documents(&listed), "{left}");
 }
 
 #[test]

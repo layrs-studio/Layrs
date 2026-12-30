@@ -161,8 +161,9 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
 /// A conflict and its versions, with the ids that `resolve-term` takes.
 fn listed(conflict: &Value) -> String {
     let document = &conflict["document"];
-    let paths = document["placements"].as_array().into_iter().flatten();
-    let mut paths: Vec<_> = paths.filter_map(|place| place["path"].as_str()).collect();
+    let places = || document["placements"].as_array().into_iter().flatten();
+    let paths = places().filter_map(|place| place["path"].as_str());
+    let mut paths: Vec<_> = paths.collect();
     paths.sort_unstable();
     let mut output = format!(
         "{}  {}",
@@ -171,12 +172,23 @@ fn listed(conflict: &Value) -> String {
     );
     for terms in ["bases", "sides"] {
         for term in document[terms].as_array().into_iter().flatten() {
+            let values = term["values"].as_array().into_iter().flatten();
+            let absent = values.filter(|value| value["value"]["kind"] == "absent");
+            let absent = absent.filter_map(|value| {
+                let place = places().find(|place| place["placementId"] == value["placementId"]);
+                place?["path"].as_str()
+            });
+            let mut absent: Vec<_> = absent.collect();
+            absent.sort_unstable();
             output.push_str(&format!(
                 "\n  {}  {}  from Step {}",
                 term["termKind"].as_str().unwrap_or(""),
                 term["termId"].as_str().unwrap_or(""),
                 term["provenance"]["stepId"].as_str().unwrap_or("")
             ));
+            if !absent.is_empty() {
+                output.push_str(&format!("  without {}", absent.join(", ")));
+            }
         }
     }
     output

@@ -14,6 +14,7 @@ use layrs_client_core::native_scm::{
 use layrs_core::scm::{LayerId, StepId};
 use layrs_store_local::perf;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// What a merge takes, as the command line names it.
 enum Named {
@@ -126,8 +127,8 @@ fn usual_target(here: &Here, room: &RoomRecord) -> Result<LayerId, CliError> {
 struct Source {
     /// In a sentence.
     name: String,
-    /// In a command to copy.
-    argument: String,
+    /// None for a Step.
+    layer: Option<LayerId>,
     steps: Vec<StepId>,
     /// The Room whose work it is, which records its last merge.
     room: Option<RoomRecord>,
@@ -167,7 +168,7 @@ impl Source {
                 Self {
                     captured,
                     name: format!("Room {}", room.name),
-                    argument: room.layer_name.clone(),
+                    layer: Some(room.layer_id.clone()),
                     steps: vec![native_room::step_to_merge(workspace, &room)?],
                     unread: unread(&room),
                     room: Some(room),
@@ -179,15 +180,15 @@ impl Source {
                 let there = there.unwrap_or_default();
                 let steps = workspace.latest_heads(&layer, there);
                 let steps = steps.map_err(error)?;
-                let argument = here.layer_label(&layer);
+                let label = here.layer_label(&layer);
                 if steps.is_empty() {
-                    let missing = format!("Layer {argument} is not visible from here");
+                    let missing = format!("Layer {label} is not visible from here");
                     return Err(CliError::runtime(missing));
                 }
                 let room = room_on(&here.rooms, &layer).filter(|_| layer != *target);
                 Self {
-                    name: format!("Layer {argument}"),
-                    argument,
+                    name: format!("Layer {label}"),
+                    layer: Some(layer),
                     steps,
                     unread: room.and_then(unread),
                     captured: false,
@@ -196,7 +197,7 @@ impl Source {
             }
             Named::Step(step) => Self {
                 name: format!("Step {step}"),
-                argument: step.to_string(),
+                layer: None,
                 steps: vec![step],
                 unread: None,
                 captured: false,
@@ -252,7 +253,8 @@ impl Merge<'_> {
             Some(moved) => moved.map(|materialized| NativeMerge::FastForward { materialized }),
         };
         let (how, materialized, mut data) = match merge {
-            Err(failed) => return self.refused(&room, failed),
+            Err(NativeClientError::Refused(rule)) => return self.refused(&room, rule),
+            Err(failed) => return Err(error(failed)),
             Ok(NativeMerge::NothingNew) => return self.nothing_new(room, true),
             Ok(NativeMerge::Conflicts(plan, recorded)) => {
                 return self.conflicts(room, &plan, recorded, false);
@@ -328,7 +330,8 @@ impl Merge<'_> {
         let inherited = self.inherited(room.as_ref())?;
         let plan = workspace.plan_merge_steps(&self.source.steps, &self.target);
         let result = match plan {
-            Err(failed) => return self.refused(&room, failed),
+            Err(NativeClientError::Refused(rule)) => return self.refused(&room, rule),
+            Err(failed) => return Err(error(failed)),
             Ok(NativeMergePlan::NothingNew) => return self.nothing_new(room, false),
             Ok(NativeMergePlan::FastForward(_)) => self.source.steps[0].clone(),
             Ok(NativeMergePlan::Merge(plan)) if plan.plan().conflicts().is_empty() => {
@@ -454,25 +457,40 @@ impl Merge<'_> {
         Ok(self.rendered(room, human, data))
     }
 
-    /// A merge that failed: the conflicts of one side may be all that stops it.
-    fn refused(
-        &self,
-        room: &Option<RoomRecord>,
-        failed: NativeClientError,
-    ) -> Result<Rendered, CliError> {
+    /// A merge that the conflicts of one side stop, by the `rule` they break.
+    fn refused(&self, room: &Option<RoomRecord>, rule: String) -> Result<Rendered, CliError> {
         if let Some(refused) = self.unresolved(room)? {
             return Ok(refused);
         }
-        let mut failed = error(failed);
-        if self.brings_conflicts()? {
-            failed.message += &format!(" ({} has conflicts to resolve)", self.source.name);
+        let brought = self.folder.workspace.conflicts_at(&self.source.steps);
+        let brought = brought.map_err(error)?;
+        if brought.is_empty() {
+            return Err(error(NativeClientError::Refused(rule)));
         }
-        Err(failed)
+        let first = match &self.source.layer {
+            Some(layer) => {
+                let elsewhere = self.here.folder_of(layer)?;
+                self.to_resolve(layer, elsewhere.as_ref().unwrap_or(&self.here.folder))
+            }
+            None => format!(
+                "{} has conflicts to resolve first ({rule})",
+                self.source.name
+            ),
+        };
+        Ok(self.nothing_merged(room, &first, &brought))
     }
 
-    fn brings_conflicts(&self) -> Result<bool, CliError> {
-        let brought = self.folder.workspace.conflicts_at(&self.source.steps);
-        Ok(!brought.map_err(error)?.is_empty())
+    /// The answer to a merge that the `conflicts` of one side stop.
+    fn nothing_merged(
+        &self,
+        room: &Option<RoomRecord>,
+        first: &str,
+        conflicts: &[Value],
+    ) -> Rendered {
+        let conflicts = conflicts.iter().map(|conflict| &conflict["document"]);
+        let conflicts: Vec<_> = conflicts.collect();
+        let data = json!({ "merged": false, "conflicts": conflicts });
+        self.rendered(room.clone(), format!("Nothing was merged: {first}"), data)
     }
 
     /// The answer to any merge into a Layer that has conflicts to resolve first.
@@ -486,15 +504,15 @@ impl Merge<'_> {
         if conflicts.is_empty() {
             return Ok(None);
         }
-        let into = self.target_label();
-        let human = format!(
-            "Nothing was merged: {into} has conflicts to resolve first, see `layrs weave conflicts --layer {into}` in {}",
-            folder.root().display()
-        );
-        let conflicts = conflicts.iter().map(|conflict| &conflict["document"]);
-        let conflicts: Vec<_> = conflicts.collect();
-        let data = json!({ "merged": false, "conflicts": conflicts });
-        Ok(Some(self.rendered(room.clone(), human, data)))
+        let first = self.to_resolve(target, folder);
+        Ok(Some(self.nothing_merged(room, &first, &conflicts)))
+    }
+
+    fn to_resolve(&self, layer: &LayerId, folder: &Folder) -> String {
+        let (layer, root) = (self.here.layer_label(layer), folder.root().display());
+        format!(
+            "Layer {layer} has conflicts to resolve first, see `layrs weave conflicts --layer {layer}` in {root}"
+        )
     }
 
     /// A merge that conflicts: `recorded` in this folder, or written nowhere.
@@ -510,17 +528,11 @@ impl Merge<'_> {
                 return Ok(refused);
             }
         }
-        let conflicts: Vec<_> = plan.plan().conflicts().values().collect();
-        let mut paths = Vec::new();
-        for conflict in &conflicts {
-            let places = conflict.document()["placements"].as_array();
-            let places = places.into_iter().flatten();
-            paths.extend(places.filter_map(|place| place["path"].as_str().map(str::to_owned)));
-        }
-        paths.sort_unstable();
+        let (conflicts, paths) = conflicts_of(plan);
         let (source, target) = (&self.source, self.target_label());
         let mut what = format!("{} conflict(s) in {}", conflicts.len(), first_paths(&paths));
-        if self.brings_conflicts()? {
+        let brought = self.folder.workspace.conflicts_at(&source.steps);
+        if !brought.map_err(error)?.is_empty() {
             what += &format!(
                 " (some come from {}, which has conflicts to resolve)",
                 source.name
@@ -563,8 +575,11 @@ impl Merge<'_> {
                 } else {
                     String::new()
                 };
-                let argument = &source.argument;
-                format!("{place}`layrs weave {argument} --into {target}` records them, to resolve.")
+                let named = match &source.layer {
+                    Some(layer) => self.here.layer_label(layer),
+                    None => source.steps[0].to_string(),
+                };
+                format!("{place}`layrs weave {named} --into {target}` records them, to resolve.")
             };
             let nothing = if preview { "" } else { " Nothing was merged." };
             format!(
@@ -572,10 +587,6 @@ impl Merge<'_> {
                 source.name
             )
         };
-        let conflicts: Vec<_> = conflicts
-            .iter()
-            .map(|conflict| conflict.document())
-            .collect();
         let data = json!({ "merged": false, "conflicts": conflicts, "weave": recorded });
         Ok(self.rendered(room, human, data))
     }
@@ -602,4 +613,28 @@ impl Merge<'_> {
         data["captured"] = json!(self.source.captured);
         Rendered { human, data }
     }
+}
+
+/// The conflicts of the result, and their paths. Those that only a version of
+/// another one holds, under its path, are left out.
+fn conflicts_of(plan: &NativeMergePreview) -> (Vec<&Value>, Vec<String>) {
+    let paths = |conflict: &Value| -> BTreeSet<String> {
+        let places = conflict["placements"].as_array().into_iter().flatten();
+        let paths = places.filter_map(|place| place["path"].as_str());
+        paths.map(str::to_owned).collect()
+    };
+    let conflicts = plan.plan().conflicts().values();
+    let mut conflicts: Vec<_> = conflicts.map(|conflict| conflict.document()).collect();
+    let all: BTreeSet<_> = conflicts
+        .iter()
+        .flat_map(|conflict| paths(conflict))
+        .collect();
+    let is_inside = |path: &String| {
+        let mut above = path.match_indices('/').map(|(at, _)| &path[..at]);
+        above.any(|above| all.contains(above))
+    };
+    conflicts.retain(|conflict| !paths(conflict).iter().any(is_inside));
+    let paths = conflicts.iter().flat_map(|conflict| paths(conflict));
+    let paths = paths.collect::<BTreeSet<_>>().into_iter().collect();
+    (conflicts, paths)
 }

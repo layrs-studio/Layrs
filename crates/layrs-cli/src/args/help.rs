@@ -222,5 +222,5 @@ Exit codes:
   1 failed, or refused by the state of a folder.
   2 not done as asked: it takes another argument, or --force.
   3 the merge, replay or revert (or its preview) has conflicts, or the Layer
-    merged into has some to resolve first."
+    merged, or merged into, has some to resolve first."
 }

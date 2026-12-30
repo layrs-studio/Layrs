@@ -326,7 +326,7 @@ impl NativeWorkspace {
     pub fn layer_conflicts(&self, layer: &LayerId) -> Result<Vec<serde_json::Value>> {
         self.conflicts_at(layer_heads(&self.state()?, layer)?)
     }
-    /// The conflict documents that `steps` hold.
+    /// The conflict documents that `steps` hold, by path.
     pub fn conflicts_at(&self, steps: &[StepId]) -> Result<Vec<serde_json::Value>> {
         let state = self.state()?;
         let store = self.open_store()?;
@@ -392,6 +392,12 @@ impl NativeWorkspace {
                 }
             }
         }
+        result.sort_by_cached_key(|conflict| {
+            let places = conflict["document"]["placements"].as_array();
+            let paths = places.into_iter().flatten();
+            let paths = paths.filter_map(|place| place["path"].as_str());
+            paths.min().map(str::to_owned)
+        });
         Ok(result)
     }
 }

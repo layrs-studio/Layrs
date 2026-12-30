@@ -66,6 +66,13 @@ fn merge_error(error: impl std::fmt::Display) -> NativeClientError {
     NativeClientError::InvalidSnapshot(format!("native reconciliation: {error}"))
 }
 
+fn merge_refused(error: GraphMergeError) -> NativeClientError {
+    match error {
+        GraphMergeError::Unsupported(rule) => NativeClientError::Refused(rule),
+        error => merge_error(error),
+    }
+}
+
 impl NativeWorkspace {
     /// A merge that runs no Lens: a file both sides changed is a conflict, which
     /// is a successful immutable result. The preview writes nothing and is
@@ -124,7 +131,7 @@ impl NativeWorkspace {
         )
         .map_err(|error| match error {
             GraphMergeError::NoChanges => NativeClientError::NothingToMerge,
-            error => merge_error(error),
+            error => merge_refused(error),
         })?;
         Ok(NativeMergePreview {
             state,
@@ -190,7 +197,7 @@ impl NativeWorkspace {
         )?;
         let files = Some(&input.files as &dyn graph_merge::MergeFileSource);
         let bundle = graph_merge::resolve_conflicts(&input.objects, files, parent, choices, limits)
-            .map_err(merge_error)?;
+            .map_err(merge_refused)?;
         Ok(NativeResolutionPreview {
             state,
             target_layer: target_layer.clone(),

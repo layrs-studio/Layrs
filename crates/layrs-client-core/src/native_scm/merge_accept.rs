@@ -123,7 +123,11 @@ impl NativeWorkspace {
     /// right before replacing each one; other working changes stay as they are,
     /// unrecorded. A pending recovery refuses, as a capture would.
     fn check_merge_folder(&self, source: &WorkspaceState, clean: bool) -> Result<()> {
-        check_ready(own_worktree(source)?)?;
+        let own = own_worktree(source)?;
+        // A result without conflicts takes the folder off those it stands on.
+        if !clean || own.status() != WorktreeStatus::Conflicted {
+            check_ready(own)?;
+        }
         if recovery_pending(&*self.session_store()?, self.worktree_id())? {
             return Err(NativeClientError::NeedsRepair);
         }
