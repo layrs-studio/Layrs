@@ -105,5 +105,9 @@ fn the_help_of_a_command_is_its_own_lines() {
         assert!(told.contains("layrs weave [ROOM]"), "{told}");
         assert!(!told.contains("layrs init"), "{told}");
     }
-    assert_eq!(usage_of(&["nothing".to_owned()]), None);
+    let wrong = |args: &[&str]| usage_for(args.iter().map(|arg| arg.to_string()).collect());
+    let told = wrong(&["--space", "DIR", "loom", "drop", "--wrong"]).unwrap();
+    assert!(told.starts_with("Usage:\n  layrs room drop"), "{told}");
+    assert!(!told.contains("layrs room new"), "{told}");
+    assert_eq!(wrong(&["nothing"]), None);
 }

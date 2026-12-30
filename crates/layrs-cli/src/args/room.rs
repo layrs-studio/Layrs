@@ -53,9 +53,7 @@ fn optional_name(args: Vec<String>, command: &str) -> Result<Option<String>, Cli
     match args.as_slice() {
         [] => Ok(None),
         [name] if !name.starts_with("--") => Ok(Some(name.clone())),
-        _ => Err(CliParseError::new(format!(
-            "usage: layrs room {command} [NAME]"
-        ))),
+        _ => Err(CliParseError::misused(&format!("room {command}"))),
     }
 }
 
@@ -101,11 +99,7 @@ pub(super) fn parse(invoked_as: &str, mut args: Vec<String>) -> Result<CliComman
                     RoomLocationAction::Set(PathBuf::from(dir))
                 }
                 [verb] if verb == "reset" => RoomLocationAction::Reset,
-                _ => {
-                    return Err(CliParseError::new(
-                        "usage: layrs room location [set DIR | reset] [--global]",
-                    ));
-                }
+                _ => return Err(CliParseError::misused("room location")),
             };
             Ok(CliCommand::Room(RoomCommand::Location { action, global }))
         }
@@ -139,9 +133,7 @@ pub(super) fn parse(invoked_as: &str, mut args: Vec<String>) -> Result<CliComman
             }))
         }
         Some("create" | "open" | "resume") => Ok(CliCommand::Worktree(worktree::parse(args)?)),
-        _ => Err(CliParseError::new(
-            "usage: layrs room new NAME [--virtual | --physical] [--dir PATH] | list | path NAME | location [set DIR | reset] [--global] | status [NAME] | step [NAME] | drop [NAME] [--force] [--full] [--discard-ignored]  (alias: loom)",
-        )),
+        _ => Err(CliParseError::misused("room")),
     }
 }
 

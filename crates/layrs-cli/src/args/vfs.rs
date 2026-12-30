@@ -148,9 +148,7 @@ fn readiness(value: Option<String>) -> Result<u32, CliParseError> {
 }
 
 fn usage() -> CliParseError {
-    CliParseError::new(
-        "usage: layrs vfs create EMPTY_DIR --layer NAME_OR_ID --step EXACT_SELECTOR [--background] | resume WORKTREE_ID [--background] | serve ROOT | start ROOT | status/capture/stop --ticket FILE | export PARENT --ticket FILE; capture/export require --writers-quiesced",
-    )
+    CliParseError::misused("vfs")
 }
 
 #[cfg(test)]

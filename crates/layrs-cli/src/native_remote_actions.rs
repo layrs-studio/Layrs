@@ -18,7 +18,7 @@ pub(super) fn parse(words: &[&str], options: &Options) -> Result<Action, CliErro
         }
     }
     Err(CliError::usage(
-        "usage: layrs remote login | whoami | logout | contexts | projects [--context WORKSPACE_ID] | metrics | storage-budget [SPACE_ID] | provision WORKSPACE_SLUG SPACE_SLUG [--context WORKSPACE_ID] | publish [--integrate] | receive | clone SPACE_ID EMPTY_DIRECTORY --endpoint HTTPS_URL [--ca FILE]",
+        "usage: layrs remote login | whoami | logout | contexts | projects [--context WORKSPACE_ID] | metrics | storage-budget [SPACE_ID] | provision WORKSPACE_SLUG SPACE_SLUG [--context WORKSPACE_ID] | publish [--integrate] | receive | clone SPACE_ID NEW_OR_EMPTY_DIRECTORY --endpoint HTTPS_URL [--ca FILE]",
     ))
 }
 

@@ -230,6 +230,13 @@ impl CliParseError {
         }
     }
 
+    /// The help of `command`, printed below it, says the rest.
+    fn misused(command: &str) -> Self {
+        Self::new(format!(
+            "missing or wrong arguments: see `layrs help {command}`"
+        ))
+    }
+
     pub fn message(&self) -> &str {
         &self.message
     }
@@ -318,7 +325,7 @@ where
             [operation] => CliCommand::Redo {
                 operation: Some(operation.clone()),
             },
-            _ => return Err(CliParseError::new("usage: layrs redo [OPERATION_ID]")),
+            _ => return Err(CliParseError::misused("redo")),
         },
         "recover" => parse_no_extra(args, CliCommand::Recover)?,
         "markers" => parse_no_extra(args, CliCommand::Markers)?,
@@ -326,18 +333,14 @@ where
             [action, name] if action == "create" => CliCommand::MarkerCreate { name: name.clone() },
             [action, id] if action == "hide" => CliCommand::MarkerHide { id: id.clone() },
             [action, id] if action == "show" => CliCommand::MarkerShow { id: id.clone() },
-            _ => {
-                return Err(CliParseError::new(
-                    "usage: layrs marker create NAME | hide MARKER_ID | show MARKER_ID",
-                ));
-            }
+            _ => return Err(CliParseError::misused("marker")),
         },
         "releases" => parse_no_extra(args, CliCommand::Releases)?,
         "release" => match args.as_slice() {
             [action, version] if action == "create" => CliCommand::ReleaseCreate {
                 version: version.clone(),
             },
-            _ => return Err(CliParseError::new("usage: layrs release create VERSION")),
+            _ => return Err(CliParseError::misused("release")),
         },
         "diff" => parse_diff(args)?,
         "timeline" => parse_timeline(args)?,
@@ -364,7 +367,7 @@ where
 }
 
 mod help;
-pub use help::{usage, usage_of};
+pub use help::{usage, usage_for, usage_of};
 
 fn take_layer(args: &mut Vec<String>, command: &str) -> Result<String, CliParseError> {
     take_string_option(args, "--layer")?
@@ -498,7 +501,7 @@ const NO_CONFLICT_SESSION: &str = "A conflict is a Step, not a session to contin
 
 fn parse_conflict(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     let Some(subcommand) = args.first().cloned() else {
-        return Err(CliParseError::new("usage: layrs conflict list | status"));
+        return Err(CliParseError::misused("conflict"));
     };
     args.remove(0);
 
@@ -578,9 +581,7 @@ fn parse_timeline(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
 
 fn parse_layer(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     let Some(subcommand) = args.first().cloned() else {
-        return Err(CliParseError::new(
-            "usage: layrs layer use NAME_OR_ID | create NAME",
-        ));
+        return Err(CliParseError::misused("layer"));
     };
     args.remove(0);
 

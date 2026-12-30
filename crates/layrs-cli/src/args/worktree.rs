@@ -41,9 +41,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<WorktreeCommand, CliParseEr
 }
 
 fn usage() -> CliParseError {
-    CliParseError::new(
-        "usage: layrs room list | open PATH | resume | create EMPTY_DIR --layer NAME_OR_ID --step EXACT_SELECTOR (aliases: loom, worktree)",
-    )
+    CliParseError::misused("room")
 }
 
 #[cfg(test)]

@@ -1,3 +1,5 @@
+use super::{CliCommand, parse_args};
+
 /// What the help says of one command, named by the first words of `topic`: its
 /// own lines, else those that mention it. All of it for no topic.
 pub fn usage_of(topic: &[String]) -> Option<String> {
@@ -32,6 +34,15 @@ pub fn usage_of(topic: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+/// What the help says of the command that `args` ask for, which they do wrong.
+pub fn usage_for(args: Vec<String>) -> Option<String> {
+    let asked = parse_args(args.into_iter().chain(["--help".to_owned()]));
+    match asked.ok()?.command {
+        CliCommand::Help { topic } => usage_of(&topic),
+        _ => None,
+    }
 }
 
 pub fn usage() -> &'static str {
