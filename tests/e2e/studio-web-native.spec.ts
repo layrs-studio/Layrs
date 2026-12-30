@@ -41,19 +41,20 @@ test("Web uses the real native identity, project, review, proof and account serv
   await selection.getByRole("button", { name: "Historique du fichier", exact: true }).click();
   const history = page.getByRole("region", { name: "Historique publié", exact: true });
   await expect(history.getByLabel("Chemin exact", { exact: true })).toHaveValue("docs/readme.txt");
-  const captures = history.getByRole("list", { name: "Captures publiées" });
-  await expect(captures.locator(":scope > li")).toHaveCount(2);
-  await expect(captures.locator(":scope > li").first()).toContainText("Version 0.1.0-ui");
-  await expect(captures.locator(":scope > li").last()).toContainText("Première capture");
-  await captures.locator(":scope > li").last().getByText("Détails techniques", { exact: true }).click();
-  await expect(captures.locator(":scope > li").last().getByText(fixture.firstStepId, { exact: true })).toBeVisible();
+  // The rows come in groups, and hold lists of their own.
+  const captures = history.getByRole("list", { name: "Captures publiées" }).locator(":scope > [role=none] > li");
+  await expect(captures).toHaveCount(2);
+  await expect(captures.first()).toContainText("Version 0.1.0-ui");
+  await expect(captures.last()).toContainText("Première capture");
+  await captures.last().getByText("Détails techniques", { exact: true }).click();
+  await expect(captures.last().getByText(fixture.firstStepId, { exact: true })).toBeVisible();
   if(shared){
     for(const markerName of [shared.markerName,shared.cliMarkerName])
-      await expect(captures.locator(":scope > li").first()).toContainText(`Repère ${markerName}`);
+      await expect(captures.first()).toContainText(`Repère ${markerName}`);
   }
 
   // Read-only capture with its comparison to the parent.
-  await captures.locator(":scope > li").first().getByRole("button").first().click();
+  await captures.first().getByRole("button").first().click();
   const capture = page.getByRole("region", { name: "Capture publiée", exact: true });
   await expect(capture.getByText("Cette capture publiée est en lecture seule.", { exact: false })).toBeVisible();
   await expect(capture.getByRole("region", { name: "Comparaison du fichier sélectionné" })).toContainText("Modification proposée pour la revue.");
