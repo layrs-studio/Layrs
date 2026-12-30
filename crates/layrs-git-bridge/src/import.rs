@@ -109,9 +109,7 @@ impl FrozenMetadata {
             self.warnings.push("Explicit reference selection; each selected tip includes its complete ancestor closure, other references are omitted".into());
         }
         if self.references.is_empty() {
-            return Err(BridgeError::Unsupported(
-                "no local branches or commit tags to import".into(),
-            ));
+            return Err(invalid("no local branches or commit tags to import"));
         }
         Ok(tips)
     }

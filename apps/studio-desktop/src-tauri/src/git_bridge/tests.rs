@@ -292,7 +292,7 @@ fn lfs_and_submodule_refusals_reach_the_desktop_without_native_mutations() {
     let state = GitBridgeState::default();
     let before =
         serde_json::to_value(NativeWorkspace::open(&root).unwrap().state().unwrap()).unwrap();
-    for special in ["lfs", "submodule"] {
+    for (special, reason) in [("lfs", "Git LFS pointer"), ("submodule", "Git submodule")] {
         let source = source(&temp, special, special);
         let prepared = call(
             &state,
@@ -301,7 +301,8 @@ fn lfs_and_submodule_refusals_reach_the_desktop_without_native_mutations() {
         );
         let result = prepared.and_then(|value| call(&state, &root, json!({"action":"reviewImport","checkpoint":value["checkpoint"]["path"],"digest":value["checkpoint"]["digest"]})));
         let error = result.unwrap_err();
-        assert!(error.contains("Unsupported"), "{error}");
+        let refusal = format!("not supported: {reason}");
+        assert!(error.contains(&refusal), "{error}");
         assert_eq!(
             serde_json::to_value(NativeWorkspace::open(&root).unwrap().state().unwrap()).unwrap(),
             before

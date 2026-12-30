@@ -646,8 +646,13 @@ fn separate_imports_of_a_shared_commit_and_derived_native_heads_keep_attribution
 
 #[test]
 fn lfs_gitlinks_shallow_and_noncanonical_paths_are_explicitly_rejected() {
-    for special in [
-        "lfs", "gitlink", "shallow", "non-nfc", "non-utf8", "partial",
+    for (special, reason) in [
+        ("lfs", "not supported: Git LFS pointer"),
+        ("gitlink", "not supported: Git submodule"),
+        ("shallow", "not supported: shallow Git repository"),
+        ("non-nfc", "string is not Unicode NFC"),
+        ("non-utf8", "invalid utf-8 sequence"),
+        ("partial", "not supported: partial/promisor Git repository"),
     ] {
         let temp = Temp::new();
         let source = temp.directory("source");
@@ -683,10 +688,9 @@ fn lfs_gitlinks_shallow_and_noncanonical_paths_are_explicitly_rejected() {
             git.run(&["config", "remote.origin.promisor", "true"], None, 32)
                 .unwrap();
         }
-        assert!(
-            scan_git(&source, GitBridgeLimits::default()).is_err(),
-            "accepted {special}"
-        );
+        let scan = scan_git(&source, GitBridgeLimits::default());
+        let refusal = scan.err().unwrap().to_string();
+        assert!(refusal.starts_with(reason), "{special}: {refusal}");
     }
 }
 

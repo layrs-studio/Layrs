@@ -44,10 +44,8 @@ impl std::fmt::Display for BridgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(error) => error.fmt(f),
-            Self::Invalid(reason)
-            | Self::Unsupported(reason)
-            | Self::Limit(reason)
-            | Self::Git(reason) => f.write_str(reason),
+            Self::Invalid(reason) | Self::Limit(reason) | Self::Git(reason) => f.write_str(reason),
+            Self::Unsupported(reason) => write!(f, "not supported: {reason}"),
             Self::Timeout => f.write_str(
                 "the Git bridge ran out of time: `layrs git` takes more with --timeout-seconds",
             ),
